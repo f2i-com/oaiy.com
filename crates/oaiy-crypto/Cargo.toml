@@ -14,14 +14,14 @@ argon2 = { version = "0.5.3", default-features = false, features = ["zeroize"] }
 blake2 = "0.10.6"
 chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"] }
 crypto_secretbox = { version = "0.1.1", default-features = false, features = ["alloc", "salsa20"] }
-ed25519-dalek = { version = "2.2.0", default-features = false, features = ["std", "fast", "zeroize"] }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "signature", "zeroize"] }
 getrandom = "0.3.4"
 hkdf = "0.12.4"
 hmac = "0.12.1"
 sha2 = "0.10.9"
 subtle = "2.6.1"
 unicode-normalization = "0.1.25"
-x25519-dalek = { version = "2.0.1", default-features = false, features = ["static_secrets", "zeroize"] }
+x25519-dalek = { version = "3.0.0", default-features = false, features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1.8.2", features = ["derive"] }
 
 [features]

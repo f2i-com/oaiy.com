@@ -24,9 +24,9 @@ import { bridgeCurrent, installBridge } from './softn-bridge/install.mjs';
 import { downloadReleaseFile } from './release-download.mjs';
 import { unzipSync } from 'fflate';
 
-const RELEASE = 'v0.0.52';
+const RELEASE = 'v0.0.57';
 const ZIP = `softn-formlogic-runtime-${RELEASE}.zip`;
-const ZIP_SHA256 = process.env.SOFTN_ZIP_SHA256 || 'b81c9617463c3fcf8c5f44519dc644ababf57536d4fd56fe3f7b3440cac4e063';
+const ZIP_SHA256 = process.env.SOFTN_ZIP_SHA256 || '74c1dca6f56b52b6bf37596ffd022415e5031c6eb40c8cef1a12b2251e48391b';
 const PREFIX = 'hosted-runtime/';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -44,20 +44,55 @@ function installed() {
 }
 
 function extractRuntime(zip, stage) {
-  const entries = unzipSync(zip, { filter: ({ name }) => name.replaceAll('\\', '/').startsWith(PREFIX) });
+  const norm = (name) => name.replaceAll('\\', '/');
+  // SoftN v0.0.53+ (formatVersion 2) stores shared files once in the archive and records duplicate
+  // paths in softn-release.json `copies`; expand any `hosted-runtime/` copies from their source.
+  const metaOnly = unzipSync(zip, { filter: ({ name }) => norm(name) === 'softn-release.json' });
+  const rawMeta = Object.values(metaOnly)[0];
+  const copies = [];
+  const copySources = new Set();
+  if (rawMeta) {
+    const releaseMeta = JSON.parse(Buffer.from(rawMeta).toString('utf8'));
+    if (releaseMeta?.copies && typeof releaseMeta.copies === 'object') {
+      for (const [dstRaw, srcRaw] of Object.entries(releaseMeta.copies)) {
+        const dst = norm(dstRaw);
+        const src = norm(String(srcRaw));
+        if (!dst.startsWith(PREFIX)) continue;
+        copies.push([dst, src]);
+        copySources.add(src);
+      }
+    }
+  }
+  const entries = unzipSync(zip, {
+    filter: ({ name }) => {
+      const p = norm(name);
+      return p.startsWith(PREFIX) || copySources.has(p);
+    },
+  });
+  const byPath = new Map();
+  for (const [name, data] of Object.entries(entries)) byPath.set(norm(name), data);
   const digests = new Map();
   let bytes = 0;
-  for (const [name, data] of Object.entries(entries)) {
-    const rel = name.replaceAll('\\', '/').slice(PREFIX.length);
-    if (!rel || rel.endsWith('/')) continue;
+  const writeEntry = (fullName, data) => {
+    const rel = fullName.slice(PREFIX.length);
+    if (!rel || rel.endsWith('/')) return;
     if (rel.split('/').some(part => !part || /[. ]$|[<>:"|?*\x00-\x1f]/.test(part) || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part))) {
-      throw new Error(`invalid hosted runtime path ${name}`);
+      throw new Error(`invalid hosted runtime path ${fullName}`);
     }
     const target = join(stage, rel);
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, data, { flag: 'wx' });
     digests.set(rel, sha256(data));
     bytes += data.byteLength;
+  };
+  for (const [name, data] of byPath) {
+    if (name.startsWith(PREFIX)) writeEntry(name, data);
+  }
+  for (const [dst, src] of copies) {
+    if (byPath.has(dst)) continue;
+    const data = byPath.get(src);
+    if (!data) throw new Error(`the hosted runtime copy ${dst} references missing source ${src}`);
+    writeEntry(dst, data);
   }
   const manifest = JSON.parse(readFileSync(join(stage, 'runtime-manifest.json'), 'utf8'));
   if (!manifest.files?.['index.html']) throw new Error('the hosted runtime manifest names no index.html');

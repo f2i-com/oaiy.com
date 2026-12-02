@@ -105,8 +105,8 @@ Versions are the ones in `Cargo.lock` (the workspace lock, checked with `--locke
 | `blake2` | 0.10.6 | MIT OR Apache-2.0 | keyed BLAKE2b for `crypto_kdf` and the 24-byte nonce of a sealed box |
 | `chacha20poly1305` | 0.10.1 | Apache-2.0 OR MIT | XChaCha20-Poly1305-IETF (RustCrypto). The versions of this row, `x25519-dalek`, `hkdf`, `hmac`, `sha2`, `subtle` and `zeroize` are exactly those in the lock of the `backup` branch (`age 0.11.5`), and `ed25519-dalek 2.2.0` and `curve25519-dalek 4.1.3` those of the desktop's, so when V-05 merges no crate is built twice |
 | `crypto_secretbox` | 0.1.1 | Apache-2.0 OR MIT | XSalsa20-Poly1305 and HSalsa20 for the sealed box. The design names `crypto_box` with `seal`; that crate does no all-zero check on the Diffie-Hellman result, so the sealed box is built here from `x25519` and this crate |
-| `ed25519-dalek` | 2.2.0 | BSD-3-Clause | Ed25519 with `verify_strict` (the line the desktop already uses) |
-| `x25519-dalek` | 2.0.1 | BSD-3-Clause | X25519 with `was_contributory` |
+| `ed25519-dalek` | 3.0.0 | BSD-3-Clause | Ed25519 with `verify_strict` (on `curve25519-dalek 5.1.0`, fixing RUSTSEC-2026-0620) |
+| `x25519-dalek` | 3.0.0 | BSD-3-Clause | X25519 with `was_contributory` (on `curve25519-dalek 5.1.0`) |
 | `hkdf` / `hmac` / `sha2` | 0.12.4 / 0.12.1 / 0.10.9 | MIT OR Apache-2.0 | HKDF-SHA256, HMAC-SHA256, SHA-256, SHA-512 (RustCrypto) |
 | `subtle` | 2.6.1 | BSD-3-Clause | the constant-time comparison |
 | `zeroize` | 1.9.0 (asked `1.8.2`) | Apache-2.0 OR MIT | zeroization; `derive` for the marker trait |

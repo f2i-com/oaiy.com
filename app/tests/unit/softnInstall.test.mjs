@@ -53,3 +53,56 @@ it('keeps the working preview after a missing asset, a bridge failure or an extr
     rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
+
+it('expands softn-release.json formatVersion 2 copies into hosted-runtime and rejects missing copy sources', () => {
+  const app = process.cwd();
+  const scratch = mkdtempSync(join(app, '.softn-fetch-copies-test-'));
+  try {
+    cpSync(join(app, 'scripts'), join(scratch, 'scripts'), { recursive: true });
+    const script = join(scratch, 'scripts', 'fetch-softn.mjs');
+    const release = readFileSync(script, 'utf8').match(/const RELEASE = '(v[\d.]+)'/)[1];
+    const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+    const runtime = join(scratch, 'public', 'softn');
+
+    function installV2({ includeCopySource = true } = {}) {
+      const html = '<html><head></head></html>';
+      const sharedWasm = 'fake-torch-wasm-bytes';
+      const manifest = {
+        files: {
+          'index.html': sha(html),
+          'assets/core-runtime/zipp_torch.wasm': sha(sharedWasm),
+        },
+      };
+      const releaseMeta = {
+        formatVersion: 2,
+        copies: {
+          'hosted-runtime/assets/core-runtime/zipp_torch.wasm': 'zipp-torch/zipp_torch.wasm',
+          'studio/assets/ignored.wasm': 'zipp-torch/zipp_torch.wasm',
+        },
+      };
+      const entries = {
+        'softn-release.json': strToU8(JSON.stringify(releaseMeta)),
+        'hosted-runtime/index.html': strToU8(html),
+        'hosted-runtime/runtime-manifest.json': strToU8(JSON.stringify(manifest)),
+        ...(includeCopySource ? { 'zipp-torch/zipp_torch.wasm': strToU8(sharedWasm) } : {}),
+      };
+      const bytes = zipSync(entries);
+      writeFileSync(join(scratch, 'softn-formlogic-runtime-' + release + '.zip'), bytes);
+      return spawnSync(process.execPath, [script], {
+        encoding: 'utf8',
+        env: { ...process.env, SOFTN_RELEASE_DIR: scratch, SOFTN_ZIP_SHA256: sha(bytes) },
+      });
+    }
+
+    const ok = installV2({ includeCopySource: true });
+    expect(ok.status, ok.stderr).toBe(0);
+    expect(readFileSync(join(runtime, 'assets/core-runtime/zipp_torch.wasm'), 'utf8')).toBe('fake-torch-wasm-bytes');
+
+    const bad = installV2({ includeCopySource: false });
+    expect(bad.status).toBe(1);
+    expect(bad.stderr).toContain('references missing source');
+    expect(readFileSync(join(runtime, 'assets/core-runtime/zipp_torch.wasm'), 'utf8')).toBe('fake-torch-wasm-bytes');
+  } finally {
+    rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
