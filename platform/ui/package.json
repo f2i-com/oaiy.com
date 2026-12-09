@@ -81,6 +81,6 @@
     "vite": "^7.2.4"
   },
   "overrides": {
-    "dompurify": "^3.4.15"
+    "dompurify": "^3.5.1"
   }
 }
