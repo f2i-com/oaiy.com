@@ -128,11 +128,22 @@
 
   // --- SoftN v2 container ShadowRoot tracking (private to this closure) --------
   // SoftN v2 Web Containers draw the app inside a closed ShadowRoot on `[data-softn-box]`
-  // (`[data-softn-docroot]` -> `[data-softn-viewport]`). Tracking that ShadowRoot inside
-  // this private WeakMap lets OAIY's inspect/act/screenshot bridge see and test Container v2
-  // apps without ever exposing the shadow root on window or weakening container isolation.
+  // (`[data-softn-docroot]` -> `[data-softn-viewport]`, or `[data-softn-extension-viewport]`
+  // for sibling ZIPP runtime extensions). Tracking the outer ShadowRoot inside this private
+  // WeakMap lets OAIY's inspect/act/screenshot bridge see and test Container v2 & extension apps
+  // without ever exposing the shadow root on window or weakening container isolation.
   const containerRoots = new WeakMap();
   let lastBox = null;
+  const isTopLevelBox = (el) => {
+    try {
+      const root = el.getRootNode?.();
+      if (root === document) return true;
+      const host = root && root.host;
+      return Boolean(host && host.getRootNode?.() === document);
+    } catch {
+      return false;
+    }
+  };
   const nativeAttachShadow = Element.prototype.attachShadow;
   if (typeof nativeAttachShadow === 'function') {
     Element.prototype.attachShadow = function (init) {
@@ -140,7 +151,8 @@
       try {
         if (this && this.hasAttribute && this.hasAttribute('data-softn-box')) {
           containerRoots.set(this, sr);
-          lastBox = this;
+          // Keep `lastBox` pointing at the outer container when nested `<softn-app>` widgets mount inside it.
+          if (!lastBox || !lastBox.isConnected || isTopLevelBox(this)) lastBox = this;
         }
       } catch {
         /* ignore */
@@ -156,7 +168,10 @@
   const pageRoot = () => {
     const sr = activeShadow();
     if (!sr) return document.body;
-    return sr.querySelector('[data-softn-viewport]') || sr.querySelector('[data-softn-docroot]') || sr;
+    return sr.querySelector('[data-softn-viewport]')
+      || sr.querySelector('[data-softn-extension-viewport]')
+      || sr.querySelector('[data-softn-docroot]')
+      || sr;
   };
   const queryRoot = () => activeShadow() || document;
 
@@ -386,7 +401,7 @@
     if (typeof action.key === 'string') {
       const sr = activeShadow();
       const active = (sr && sr.activeElement) || (document.activeElement && document.activeElement !== document.body ? document.activeElement : null);
-      const target = active || (sr && (sr.querySelector('[data-softn-docroot]') || sr.querySelector('[data-softn-viewport]'))) || document.body;
+      const target = active || (sr && (sr.querySelector('[data-softn-docroot]') || sr.querySelector('[data-softn-extension-viewport]') || sr.querySelector('[data-softn-viewport]'))) || document.body;
       const init = { key: action.key, code: action.key.length === 1 ? `Key${action.key.toUpperCase()}` : action.key, bubbles: true, cancelable: true, composed: true };
       // `hold`: the key kept down that long (ms) before it is let go, as a game that moves while a key is down reads
       // it: down and up in one instant is no time held, and nothing moves. A call's holds are HOLD_MOST in all: a
@@ -538,8 +553,8 @@
     let scrollY;
     let background;
     if (sr) {
-      const docRoot = sr.querySelector('[data-softn-docroot]') || sr;
-      const viewport = sr.querySelector('[data-softn-viewport]') || docRoot;
+      const docRoot = sr.querySelector('[data-softn-docroot]') || sr.querySelector('[data-softn-extension-viewport]') || sr;
+      const viewport = sr.querySelector('[data-softn-viewport]') || sr.querySelector('[data-softn-extension-viewport]') || docRoot;
       scrollY = Math.round(viewport.scrollTop || docRoot.scrollTop || window.scrollY || 0);
       pageHeight = Math.max(viewport.scrollHeight || 0, docRoot.scrollHeight || 0, window.innerHeight);
       const height = fullPage ? Math.min(pageHeight, MAX_PAGE_HEIGHT) : Math.min(pageHeight, scrollY + window.innerHeight);
@@ -559,6 +574,8 @@
           const st = document.createElement('style');
           st.textContent = (child.textContent || '').replace(/:host\b/g, '[data-bot-capture-mirror]');
           mirror.appendChild(st);
+        } else if (child.nodeType === 1 && child.tagName === 'LINK' && child.getAttribute('rel') === 'stylesheet') {
+          mirror.appendChild(child.cloneNode(true));
         }
       }
       if (docRoot.nodeType === 1) {

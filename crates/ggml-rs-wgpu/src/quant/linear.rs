@@ -45,19 +45,27 @@ impl PackedLinear for QuantLinear {
     }
 }
 
-/// A matrix of floats where a chain takes a packed projection: a GGUF's BF16 matrices (Qwen3.8-Flash-Next's
-/// indexer's), on the device as f16 two to a word (each value rounded to the nearest), a recorder's `exl3_rows` of
-/// one its `matmul_f16_rows`. The host's path multiplies the floats it was made of.
+/// A matrix of floats where a chain takes a packed projection: a GGUF's BF16 matrices (or native safetensors
+/// dense projections), on the device as f16 (or exact bf16 when any finite entry exceeds f16's `±65504` range),
+/// two to a word, split into row chunks (`<= 65535` rows and `<= chunk_limit` bytes each) so large vocabularies
+/// such as Qwen4's `248,320 × 2,048` `lm_head` never overflow dispatch or storage-binding limits.
 pub struct HalfLinear {
-    pub(crate) w: DeviceVec,
-    host: Tensor,
+    pub(crate) chunks: Vec<(DeviceVec, usize)>,
+    pub(crate) bf16: bool,
+    bytes: u64,
     shape: [usize; 2],
     backend: WgpuBackend,
 }
 
+impl Drop for HalfLinear {
+    fn drop(&mut self) {
+        self.backend.used.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 impl std::fmt::Debug for HalfLinear {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "HalfLinear({:?})", self.shape)
+        write!(f, "HalfLinear({:?}{})", self.shape, if self.bf16 { ", bf16" } else { "" })
     }
 }
 
@@ -79,10 +87,30 @@ impl PackedLinear for HalfLinear {
         &self.shape
     }
     fn nbytes(&self) -> usize {
-        self.shape[0] * self.shape[1] * 2
+        self.bytes as usize
     }
     fn linear(&self, x: &Tensor) -> Tensor {
-        self.backend.linear(x, &self.host)
+        let [n, k] = self.shape;
+        let xh = x.to_host();
+        let rank = xh.rank();
+        let rows = if rank == 1 { 1 } else { xh.numel() / k };
+        let mut out_shape = xh.shape().to_vec();
+        if let Some(last) = out_shape.last_mut() {
+            *last = n;
+        }
+        if rows == 0 {
+            return Tensor::from_vec(Vec::new(), out_shape);
+        }
+        let b = &self.backend;
+        let xv = DeviceChain::vec(b, rows * k);
+        let yv = DeviceChain::vec(b, rows * n);
+        DeviceChain::upload(b, &xv, xh.data());
+        let mut rec = DeviceChain::begin(b);
+        rec.keep_groups(false);
+        rec.exl3_rows(self, &xv, &yv, rows);
+        rec.read(&yv);
+        let got = rec.finish().pop().expect("HalfLinear readback");
+        Tensor::from_vec(got, out_shape)
     }
 }
 
@@ -153,14 +181,69 @@ impl WgpuBackend {
         Ok(Arc::new(LowRank { base, a, b, shape: [n, k], rank }))
     }
 
-    /// `values` (`[n, k]`, row-major; `k` even) on this device as f16, a packed projection a chain runs. An error
-    /// where a value is past f16's range.
+    /// `values` (`[n, k]`, row-major; `k` even) on this device as f16 (or bf16 if any finite entry exceeds f16's
+    /// `±65504` range), tracked against `self.budget` and chunked to stay within `65,535` rows and `chunk_limit`
+    /// bytes per storage binding.
     pub fn half_linear(&self, values: Vec<f32>, n: usize, k: usize) -> Result<Arc<dyn PackedLinear>, String> {
-        if values.len() != n * k || k % 2 != 0 {
+        use rayon::prelude::*;
+        use std::sync::atomic::Ordering::Relaxed;
+        if n == 0 || k == 0 || values.len() != n * k || k % 2 != 0 {
             return Err(format!("a projection of {} floats as [{n}, {k}]", values.len()));
         }
-        let w = self.vec_f16_rounded(&values).ok_or_else(|| format!("a projection [{n}, {k}] with a value past f16's range"))?;
-        Ok(Arc::new(HalfLinear { w, host: Tensor::from_vec(values, vec![n, k]), shape: [n, k], backend: self.clone() }))
+        let has_non_finite = values.par_chunks(1 << 16).any(|c| c.iter().any(|v| !v.is_finite()));
+        if has_non_finite {
+            return Err(format!("a projection [{n}, {k}] contains NaN or Inf"));
+        }
+        let bf16 = values.par_chunks(1 << 16).any(|c| c.iter().any(|v| v.abs() > 65504.0));
+        let bytes = (n as u64) * (k as u64) * 2;
+        struct UsedGuard<'a>(&'a std::sync::atomic::AtomicU64, u64);
+        impl Drop for UsedGuard<'_> {
+            fn drop(&mut self) {
+                if self.1 != 0 {
+                    self.0.fetch_sub(self.1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        let prev = self.used.fetch_add(bytes, Relaxed);
+        let mut guard = UsedGuard(&self.used, bytes);
+        if prev + bytes > self.budget {
+            return Err(format!("no room on the device for a half projection [{n}, {k}] ({:.1} MiB)", bytes as f64 / 1048576.0));
+        }
+        let row_bytes = (k as u64) * 2;
+        let limit = crate::chunk_limit(&self.gpu.limits);
+        let max_by_buf = (limit / row_bytes).min(65535) as usize;
+        if max_by_buf == 0 {
+            return Err(format!("a projection [{n}, {k}] row ({row_bytes} B) exceeds device binding limit"));
+        }
+        let max_rows = if max_by_buf >= 64 { max_by_buf & !63 } else { max_by_buf };
+        let mut chunks = Vec::with_capacity(n.div_ceil(max_rows));
+        let mut r0 = 0usize;
+        while r0 < n {
+            let take = (n - r0).min(max_rows);
+            let slice = &values[r0 * k..(r0 + take) * k];
+            let dv = if bf16 {
+                let mut raw = vec![0u8; slice.len() * 2];
+                raw.par_chunks_exact_mut(4)
+                    .zip(slice.par_chunks_exact(2))
+                    .for_each(|(dst, pair)| {
+                        let lo = half::bf16::from_f32(pair[0]).to_bits() as u32;
+                        let hi = half::bf16::from_f32(pair[1]).to_bits() as u32;
+                        dst.copy_from_slice(&(lo | (hi << 16)).to_le_bytes());
+                    });
+                self.vec_of_bytes(&raw)
+            } else {
+                match self.vec_f16_rounded(slice) {
+                    Some(v) => v,
+                    None => {
+                        return Err(format!("a projection [{n}, {k}] with a value past f16's range"));
+                    }
+                }
+            };
+            chunks.push((dv, take));
+            r0 += take;
+        }
+        guard.1 = 0;
+        Ok(Arc::new(HalfLinear { chunks, bf16, bytes, shape: [n, k], backend: self.clone() }))
     }
 
     /// `w` (`[n, k]`, a GGUF's blocks) on this device as a packed projection a chain runs. An error where its type
@@ -370,5 +453,50 @@ mod tests {
         // the shapes must agree
         assert!(b.low_rank(b.half_linear(dense.clone(), n, k).unwrap(), vec![0.0; 4 * k], vec![0.0; n * 3], 4).is_err());
         assert!(b.low_rank(b.half_linear(dense, n, k).unwrap(), Vec::new(), Vec::new(), 0).is_err());
+    }
+
+    /// `HalfLinear` chunks rows > 65,535 (so 248k-row `lm_head` never overflows WebGPU's 65,535 workgroup limit),
+    /// auto-selects BF16 for finite outliers with `|v| > 65504.0`, rejects NaN/Inf, and releases its VRAM budget on Drop.
+    #[test]
+    fn half_linear_chunks_large_n_preserves_bf16_outliers_and_tracks_budget() {
+        let Ok(b) = WgpuBackend::new(Some(1 << 30)) else { return };
+        let used_before = b.usage().0;
+        let (n, k) = (70_000usize, 32usize);
+        let mut w = vec![0.0f32; n * k];
+        for r in [0usize, 1, 65_535, 65_536, 69_999] {
+            for c in 0..k {
+                w[r * k + c] = ((r % 17) as f32 + 1.0) * 0.01 * if c % 2 == 0 { 1.0 } else { -1.0 };
+            }
+        }
+        let x: Vec<f32> = (0..k).map(|c| (c as f32 + 1.0) * 0.1).collect();
+        let hl = b.half_linear(w.clone(), n, k).unwrap();
+        assert_eq!(b.usage().0, used_before + (n * k * 2) as u64, "VRAM budget tracked");
+        let y_host = hl.linear(&Tensor::from_vec(x.clone(), vec![1, k]));
+        let (xv, yv) = (DeviceChain::vec(&b, k), DeviceChain::vec(&b, n));
+        DeviceChain::upload(&b, &xv, &x);
+        let mut rec = DeviceChain::begin(&b);
+        rec.exl3_rows(hl.as_ref(), &xv, &yv, 1);
+        rec.read(&yv);
+        let y_chain = rec.finish().pop().unwrap();
+        for r in [0usize, 1, 65_535, 65_536, 69_999] {
+            let want: f32 = (0..k).map(|c| w[r * k + c] * x[c]).sum();
+            assert!((y_host.data()[r] - want).abs() < 2e-2, "row {r} host {} vs {want}", y_host.data()[r]);
+            assert!((y_chain[r] - want).abs() < 2e-2, "row {r} chain {} vs {want}", y_chain[r]);
+        }
+        drop(hl);
+        assert_eq!(b.usage().0, used_before, "VRAM budget released on drop");
+
+        // BF16 outlier preservation (`|v| > 65504.0` overflows F16 to Inf, stays finite in BF16).
+        let mut big = vec![0.0f32; 64 * 32];
+        big[0] = 100_000.0;
+        let hl_bf16 = b.half_linear(big, 64, 32).unwrap();
+        let mut x1 = vec![0.0f32; 32];
+        x1[0] = 1.0;
+        let y_big = hl_bf16.linear(&Tensor::from_vec(x1, vec![1, 32]));
+        assert!(y_big.data()[0].is_finite() && (y_big.data()[0] - 100_000.0).abs() < 1024.0, "got {}", y_big.data()[0]);
+
+        // Non-finite weights are rejected.
+        assert!(b.half_linear(vec![f32::NAN; 64], 2, 32).is_err());
+        assert!(b.half_linear(vec![f32::INFINITY; 64], 2, 32).is_err());
     }
 }

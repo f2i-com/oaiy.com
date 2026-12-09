@@ -145,6 +145,47 @@ Use OAIY's direct XDB SQLite tools to inspect and manage app databases without g
 - `sqlite_query` — run read-only `SELECT` / `PRAGMA` / `EXPLAIN` queries against an app's database
 - `sqlite_execute` — run DDL/DML (`CREATE`, `ALTER`, `INSERT`, `UPDATE`, `DELETE`) and persist updated `.db` bytes in the app
 
+## ZIPP Runtime Extensions (SoftN v0.0.58+)
+
+SoftN Container v2 embeds six Ed25519-signed sibling ZIPP runtime extensions inside the container runtime (`extensions/catalogue.json`) for running legacy and multi-platform applications inside isolated Web Workers (`LicenseRef-ZIPP-Runtime-Proprietary`, free for personal/educational/non-commercial local development in SoftN & OAIY and up to 30 days internal non-production commercial evaluation):
+
+- `zipp-dotnet` — managed `.NET` WinForms/CIL (`pe-managed`) and lazy Classic `VB6` (`vb6`, `optionalModules: ["vb6"]`)
+- `zipp-flash` — player-only Flash `.swf` (AVM1/AVM2) & `.zbc`
+- `zipp-android` — `.apk`, `.dex`, and `.jar` applications
+- `zipp-ios` — **experimental** runtime for authorised, unencrypted ARM64 `.ipa` / Mach-O binaries
+- `zipp-office` — VBA (`vba-source`, `vba-project`, `vba-project-bin`), lazy Access (`access-bundle`, `.mdb`, `.accdb` backed by XDB SQLite), and lazy Excel (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`)
+- `zipp-bi` — PBIP/PBIR/TMDL (`pbip-zip`) and FormLogic native (`bi-native`, `.bi.json`) analytics dashboards with DAX, Power Query M, and SVG visuals (`.pbix`/`.pbit` inspect-only)
+
+### Standalone extension bundle (`manifest.json`)
+
+```json
+{
+  "engine": 2,
+  "name": "Inventory Management",
+  "version": "1.0.0",
+  "main": "app/Inventory.exe",
+  "applicationRuntime": {
+    "id": "zipp-dotnet",
+    "adapterApiVersion": 1,
+    "entry": "app/Inventory.exe",
+    "format": "pe-managed"
+  }
+}
+```
+
+### Embedding inside a Container v2 web app
+
+Container v2 web pages can embed archive-local binaries or nested `.softn` extension bundles directly with `<softn-app>` (and archive-local `.swf` `<embed>` / `<object>` tags):
+
+```html
+<softn-app src="games/vector_clock.swf" width="600" height="450"></softn-app>
+<softn-app src="workbooks/invoice.xlsx" style="display:block;height:560px"></softn-app>
+<softn-app src="reports/sales.bi.json" style="display:block;height:560px"></softn-app>
+<softn-app src="apps/counter-winforms.softn" style="display:block;height:420px"></softn-app>
+```
+
+Only archive-local paths are permitted (never remote URLs, `data:`, `blob:`, or `private/`).
+
 ## Preview, verify, and share
 
 Keep the framework module and its notices with the project. Use `softn_check` with the app folder to validate files, backend config, SQLite schemas/seeds, and live rendering. Use `softn_inspect` to read the live UI, `softn_interact` to click buttons, fill forms, and test real backend/SQLite CRUD flows, `preview_viewport` for responsive sizing, and `preview_screenshot` to visually verify the rendered app! Export the folder as a `.softn` archive to reopen it in SoftN Runtime, Studio or Builder.

@@ -12,16 +12,22 @@ import type { Vfs } from '../vfs/vfs';
 export const REVIEWS_FILE = '/.oaiy/reviews.json';
 /** Tries at one picture before the best one is taken. */
 export const MAX_REDOS = 3;
-/** Reviews without a verdict before a picture may be taken without one. */
+/** Tries at one video clip before the best one is taken (clips take longer to render). */
+export const MAX_VIDEO_REDOS = 2;
+/** Reviews without a verdict before a picture or clip may be taken without one. */
 export const MAX_REVIEW_FAILURES = 2;
+/** Default number of evenly spaced frames split out when verifying a video clip. */
+export const DEFAULT_VIDEO_REVIEW_FRAMES = 6;
 
 export const FRAME_KINDS = ['start', 'end', 'background', 'character', 'prop'] as const;
 export type FrameKind = (typeof FRAME_KINDS)[number];
 
 export interface Review {
-  /** The picture's content when it was made. */
+  /** The picture or clip's content when it was made. */
   hash: string;
   verdict: 'waiting' | 'pass' | 'redo';
+  /** Whether this entry is for a picture (default/omitted) or a video clip. */
+  media?: 'image' | 'video';
   /** How many times it was sent back. */
   redos: number;
   /** Reviews that ended without a verdict. */
@@ -29,9 +35,19 @@ export interface Review {
   kind?: FrameKind;
   shot?: string;
   scene?: string;
-  /** The reference images it was made from. */
+  /** The reference images a picture was made from. */
   references?: string[];
-  /** The reviewer's findings, or what is still off in a picture taken as it is. */
+  /** Video metadata recorded when a clip is generated, used by review_video. */
+  prompt?: string;
+  startImage?: string;
+  endImage?: string;
+  say?: string;
+  soundtrack?: string;
+  model?: string;
+  /** Extracted review frame paths & optional contact sheet saved during review_video. */
+  sampledFrames?: string[];
+  contactSheet?: string;
+  /** The reviewer's findings, or what is still off in a picture or clip taken as it is. */
   notes?: string;
   /** The user flagged it: it is made again, never taken as it is. */
   flagged?: boolean;
@@ -122,9 +138,51 @@ export function reviewOf(vfs: Vfs, reviews: Reviews, path: string): Review | und
   return r.hash === contentHash(vfs.readBytes(`/${path}`)) ? r : undefined;
 }
 
+/** Structured motion/transition/artifact assessment for a reviewed video clip. */
+export interface VideoCheck {
+  motion: 'good' | 'frozen' | 'jumpy' | 'wrong';
+  transition: 'good' | 'missed_start' | 'missed_end' | 'abrupt' | 'no_target';
+  artifacts: string;
+}
+
+/** Issues that prevent a video clip from passing review. */
+export function videoVerdictProblems(check: VideoCheck, opts: { hasStart: boolean; hasEnd: boolean }): string[] {
+  const problems: string[] = [];
+  if (check.motion === 'frozen') problems.push('video motion is frozen or nearly static');
+  if (check.motion === 'wrong') problems.push('video performs the wrong action for the prompt/shot');
+  if (check.motion === 'jumpy') problems.push('video motion is broken or jumpy');
+  if (opts.hasStart && check.transition === 'missed_start') problems.push('opening frame does not match start_image');
+  if (opts.hasEnd && check.transition === 'missed_end') problems.push('clip fails to animate cleanly to end_image');
+  const art = check.artifacts.trim();
+  const clean = !art || /^(nothing|none|no|n\/a|clean)\.?$/i.test(art);
+  if (!clean) problems.push(`artifacts: ${art}`);
+  return problems;
+}
+
 /** Pictures still waiting for a verdict. */
 export function awaitingReview(vfs: Vfs, reviews: Reviews): string[] {
-  return Object.keys(reviews).filter((p) => reviews[p].verdict === 'waiting' && reviewOf(vfs, reviews, p));
+  return Object.keys(reviews).filter((p) => reviews[p].media !== 'video' && reviews[p].verdict === 'waiting' && reviewOf(vfs, reviews, p));
+}
+
+/** What to check across the split frames of a generated video clip. */
+export function videoChecklist(opts: { hasStart: boolean; hasEnd: boolean; hasSpeech: boolean; hasScript: boolean }): string {
+  const items = [
+    '1. Motion & timing: compare the frames in chronological order (#1 first → middle frames → last). The subject must actually animate cleanly from frame to frame (not stay frozen/static, not loop weirdly, not cut abruptly unless asked).',
+    opts.hasStart && opts.hasEnd
+      ? '2. Start-to-end transition: frame #1 must match the start_image, the intermediate frames must show a physically plausible step-by-step path (no teleporting, sudden snap on the last frame, or morphing through empty air), and the final frame must land cleanly on the end_image.'
+      : opts.hasStart
+        ? '2. Start-frame continuity: frame #1 must match the start_image, and the character/setting/lighting/clothes must stay consistent as the action develops forward (no drifting into a different person or room).'
+        : '2. Visual consistency: the character, outfit, props, lighting and setting must stay consistent across all frames from start to finish.',
+    '3. Anatomy & faces across EVERY frame: check each person or animal in EVERY sampled frame — count heads, arms, hands, legs (4 legs for quadrupeds, never 5-6 mid-stride!), and check faces/eyes/mouths for warping, melting, duplicates, severed props, or stray text/watermarks.',
+    opts.hasSpeech
+      ? '4. Action, expression & lip-sync: the described action/reaction beats occur with expressive faces, and the single speaker stays clearly framed with natural mouth movement across the spoken beat.'
+      : '4. Action & comedy/expression beats: the described action, camera movement, and facial reaction beats actually land in order (not flat/wooden when an expressive reaction or gag was asked for).',
+    '5. Audio note: frames show visuals only (you cannot hear the audio track). Check the reported audio stream metadata (present vs silent) matches the clip goal; if a silent shot has an unwanted audio track, mention that `audio: false` (or muting in media_compose) can avoid stray generated noise.',
+  ];
+  if (opts.hasScript) {
+    items.unshift("0. Style & script fit: every sampled frame stays in the script's Style and fits this shot's place in the story.");
+  }
+  return items.join('\n');
 }
 
 /** A part of the script under a heading (## Premise, ### Shot 3 …), up to the next heading as high or higher. */

@@ -63,13 +63,18 @@ impl FlashNext {
         // A request that needs more rows than the device keeps its cache for (`resident_rows`) runs with the cache on
         // the host (`offload.rs`): one device's, and not a check of drafts, whose undoing is the device copy's. So does
         // one whose copy the device has no room for at all.
+        let has_expert_slots = self.layers.iter().any(|l| l.moe.experts.part_held() || l.moe.experts.host_rest());
+        let resident_limit = resident_rows_for(has_expert_slots);
         let offloadable = st.attn_of.len() == 1 && !check && !resumed;
         let mut offload = false;
         for (d, layers) in st.attn_of.iter().enumerate().filter(|_| !resumed) {
             let g = &mut m.kv[d];
             let kept = |g: &ChainKv| if g.owner == kv.id { kv.dirty_from.min(past) } else { 0 };
             let needed = (past + t).max(kv.expect.min(kv.max_len));
-            let mut off = offloadable && needed > resident_rows();
+            // Keep an already-resident GPU cache for this conversation instead of tearing it down and
+            // ping-ponging gigabytes over PCIe between offloaded steps and GPU-resident MTP checks.
+            let already_fits = g.owner == kv.id && g.cap >= past + t;
+            let mut off = offloadable && !already_fits && needed > resident_limit;
             if !off {
                 // (the device's copy of the cache: the offloaded run's stream let go first, for its room)
                 if let Some(o) = g.off.as_mut() {
@@ -118,6 +123,9 @@ impl FlashNext {
                 g.layers.clear();
                 g.raw.clear();
                 g.qsa = None;
+                g.pooled_gpu.clear();
+                g.pooled_gpu_valid.clear();
+                g.pooled_table = None;
                 g.cap = 0;
                 g.owner = 0;
                 g.out = chains[d].vec(1);
@@ -159,6 +167,9 @@ impl FlashNext {
             }
             // (a growth the device refused left nobody's copy: every row is written again)
             let from = kept(g);
+            for v in &mut g.pooled_gpu_valid {
+                *v = (*v).min(from / ratio);
+            }
             if from < past {
                 for (slot, &l) in layers.iter().enumerate() {
                     let (kh, vh) = (kv.k_buffer(l).to_host(), kv.v_buffer(l).to_host());
@@ -175,13 +186,31 @@ impl FlashNext {
                 }
             }
             g.owner = kv.id;
-            if sparse && t <= CHECK_ROWS && !layers.is_empty() && g.qsa.is_none() {
-                g.qsa = Some(self.qsa_vecs(chains[d], CHECK_ROWS, g.cap));
+            if sparse && !layers.is_empty() {
+                if g.pooled_table.as_ref().is_none_or(|tb| tb.len < (g.cap / ratio * rot).max(1)) {
+                    g.pooled_table = Some(self.qsa_block_table(chains[d], g.cap));
+                }
+                if g.pooled_gpu.len() != layers.len() && g.cap >= ratio {
+                    let blocks_cap = g.cap / ratio;
+                    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        (0..layers.len()).map(|_| chains[d].vec(blocks_cap * id_dim)).collect::<Vec<_>>()
+                    }));
+                    if let Ok(bufs) = made {
+                        g.pooled_gpu = bufs;
+                        g.pooled_gpu_valid = vec![0; layers.len()];
+                    }
+                }
+                if t <= CHECK_ROWS && g.qsa.is_none() {
+                    let tb = g.pooled_table.clone();
+                    let has_pool = g.pooled_gpu.len() == layers.len() && g.pooled_gpu.first().is_some_and(|p| p.len >= (g.cap / ratio) * id_dim);
+                    g.qsa = Some(self.qsa_vecs(chains[d], CHECK_ROWS, g.cap, tb.as_ref(), has_pool));
+                }
             }
         }
         // (the host's pooled keys out of the device's state for the run, back at its end; the vectors a layer's rows
         // are in on the device: its copy of the cache, or a prompt's stream of it)
         let mut host_pooled: Vec<HostPooled> = if offload { std::mem::take(&mut m.kv[0].pooled) } else { Vec::new() };
+        let mut pooled_valid_updates: Vec<(usize, usize, usize)> = Vec::new();
         let mut staging: Vec<f32> = Vec::new();
         let cache_vecs = |g: &ChainKv, slot: usize| -> (ggml_rs::DeviceVec, ggml_rs::DeviceVec) {
             match g.off.as_ref().and_then(|o| o.stream.as_ref()).filter(|_| offload) {
@@ -285,8 +314,11 @@ impl FlashNext {
                     .collect()
             })
         });
-        // a step's vectors and a few rows' (their bind groups kept); a prompt's chunk's its own
+        // a step's vectors and a few rows' (their bind groups kept); a prompt's chunk's its own.
+        // Force matching multi-row kernels (`rows_alike`) ONLY when speculative drafting is active,
+        // so non-MTP single-token decode takes single-row split DP4A (`Q8_0`/`Q6_K`) and `DELTA_NET_STEP`.
         let keep = t == 1 || few;
+        let alike = keep && st.mtp.is_some();
         let few_set = few.then(|| {
             st.few[t - 2].get_or_init(|| {
                 let pd = self.layers[cfg.ple_layer].device;
@@ -343,6 +375,26 @@ impl FlashNext {
         for (c, dv) in chains.iter().zip(devs).filter(|_| !resumed) {
             c.upload(&dv.table, &table);
         }
+        // When custom 3D MRoPE positions are supplied (`given.is_some()`), keep QSA indexer
+        // queries in the same 1D sequential RoPE frame (`past..past+t`) as `q.table`, `pool_host`,
+        // and `forward_host` so image grids cannot introduce a position phase mismatch past
+        // `index_budget`.
+        let iq_table_1d: Vec<Option<ggml_rs::DeviceVec>> = if given.is_some() && (sparse || offload) {
+            let seq_table = self.rope_table(past, t);
+            chains
+                .iter()
+                .enumerate()
+                .map(|(d, c)| {
+                    (!st.attn_of[d].is_empty()).then(|| {
+                        let v = c.vec(seq_table.len());
+                        c.upload(&v, &seq_table);
+                        v
+                    })
+                })
+                .collect()
+        } else {
+            vec![None; chains.len()]
+        };
         // a prompt's attention scratch, on every device with attention layers (a few rows' kept, grown as positions are)
         let attn_rows: Vec<Option<ggml_rs::DeviceVec>> = match &parked {
             Some(p) => p.attn_rows.clone(),
@@ -375,7 +427,9 @@ impl FlashNext {
                     .map(|(d, c)| {
                         // (over the device's copy of the cache, or a layer's stream of it)
                         let cap = m.kv[d].off.as_ref().and_then(|o| o.stream.as_ref()).filter(|_| offload).map_or(m.kv[d].cap, |s| s.cap);
-                        (sparse && t > CHECK_ROWS && !st.attn_of[d].is_empty()).then(|| self.qsa_vecs(*c, t, cap))
+                        let tb = (!offload).then(|| m.kv[d].pooled_table.as_ref()).flatten();
+                        let has_pool = !offload && m.kv[d].pooled_gpu.len() == st.attn_of[d].len() && m.kv[d].pooled_gpu.first().is_some_and(|p| p.len >= (cap / ratio) * id_dim);
+                        (sparse && t > CHECK_ROWS && !st.attn_of[d].is_empty()).then(|| self.qsa_vecs(*c, t, cap, tb, has_pool))
                     })
                     .collect(),
             ),
@@ -385,16 +439,21 @@ impl FlashNext {
             None => chains.iter().enumerate().map(|(d, c)| (t > CHECK_ROWS && !st.attn_of[d].is_empty()).then(|| c.vec(t * id_dim))).collect(),
         };
         // the n-gram features (on the n-gram layer's device, where it is chained), then the embedding in every stream
-        // (a prompt's chunk's read already, as the chunk before ran)
-        let ple_emb = match ple {
-            _ if resumed => Vec::new(),
+        // (a prompt's chunk's read already, as the chunk before ran). Defer updating `kv`'s carried n-gram history
+        // until the run actually commits so an early `?` fallback leaves `kv` untouched.
+        let (ple_emb, ple_next_history) = match ple {
+            _ if resumed => (Vec::new(), None),
             Some(f) => {
                 let mut history = self.ple_history(kv);
                 history.extend(tokens.iter().map(|&t| t as i64));
-                self.ple_carry(&history, kv);
-                f
+                (f, Some(history))
             }
-            None => self.ple_embed_host(tokens, kv).ok()?,
+            None => {
+                let mut history = self.ple_history(kv);
+                history.extend(tokens.iter().map(|&t| t as i64));
+                let f = self.ngram_embedding(&history).ok()?;
+                (f, Some(history))
+            }
         };
 
         let ple_owned: Option<Arc<PleVecs>> = (st.ple.is_some() && t != 1 && !few).then(|| match &parked {
@@ -428,9 +487,10 @@ impl FlashNext {
         }
         let hc = |rec: &mut dyn ChainRecorder, dv: &ChainDev, rows: usize, hcv: &HcVecs, pending: Option<(&ggml_rs::DeviceVec, &ggml_rs::DeviceVec)>, post: &ggml_rs::DeviceVec, out: &ggml_rs::DeviceVec| {
             if let Some((y, p)) = pending {
-                rec.stream_apply(&dv.x, y, p, rows, s, h);
+                rec.stream_apply_rmsnorm(&dv.x, y, p, &hcv.norm, &dv.normed, rows, s, h, eps);
+            } else {
+                rec.rmsnorm_streams(&dv.x, &hcv.norm, &dv.normed, rows, s, eps);
             }
-            rec.rmsnorm_streams(&dv.x, &hcv.norm, &dv.normed, rows, s, eps);
             hcv.project(&mut *rec, &dv.normed, &dv.t, post, &dv.logits, out, rows, s, h);
         };
         // The experts are routed on their GPU (each layer's router then its experts, a device's layers one submit; a
@@ -485,7 +545,7 @@ impl FlashNext {
             let mut r = chains[d].begin();
             r.keep_groups(keep);
             // (a step's row by a check's kernels: a check's rows its steps' bit for bit, and its IQ4_XS matrices the faster)
-            r.rows_alike(keep);
+            r.rows_alike(alike);
             r.hold();
             open = Some(r);
         }
@@ -500,7 +560,7 @@ impl FlashNext {
                     let mut r = chains[d].begin();
                     r.keep_groups(keep);
                     // (a step's row by a check's kernels: a check's rows its steps' bit for bit, and its IQ4_XS matrices the faster)
-                    r.rows_alike(keep);
+                    r.rows_alike(alike);
                     r
                 });
                 rec.read(&devs[d].x);
@@ -509,6 +569,14 @@ impl FlashNext {
                 handoffs.push((rec, dev, std::mem::take(&mut attn_reads)));
                 if first_only {
                     // the chunk parked here: its next device's layers after the next chunk's first part
+                    for (pdev, sl, nb) in pooled_valid_updates {
+                        if sl < m.kv[pdev].pooled_gpu_valid.len() {
+                            m.kv[pdev].pooled_gpu_valid[sl] = nb;
+                        }
+                    }
+                    if let Some(history) = &ple_next_history {
+                        self.ple_carry(history, kv);
+                    }
                     kv.commit(t);
                     kv.dirty_from = usize::MAX;
                     return Some(Went::Parked(Box::new(Parked { past, t, e, devs: owned.clone()?, ple: ple_owned.clone(), attn_rows, qsa: prompt_qsa, keys: prompt_keys, handoffs, at: i, kept, tapped })));
@@ -522,7 +590,7 @@ impl FlashNext {
                 let mut r = chains[d].begin();
                 r.keep_groups(keep);
                 // (a step's row by a check's kernels: a check's rows its steps' bit for bit, and its IQ4_XS matrices the faster)
-                r.rows_alike(keep);
+                r.rows_alike(alike);
                 r.hold();
                 open = Some(r);
             } else if dev != d || ple_here && ple_vs.is_none() {
@@ -546,7 +614,7 @@ impl FlashNext {
                     let mut r = chains[d].begin();
                     r.keep_groups(keep);
                     // (a step's row by a check's kernels: a check's rows its steps' bit for bit, and its IQ4_XS matrices the faster)
-                    r.rows_alike(keep);
+                    r.rows_alike(alike);
                     r
                 });
                 if let Some(routed) = pending.take() {
@@ -574,7 +642,7 @@ impl FlashNext {
                 let mut r = chains[d].begin();
                 r.keep_groups(keep);
                 // (a step's row by a check's kernels: a check's rows its steps' bit for bit, and its IQ4_XS matrices the faster)
-                r.rows_alike(keep);
+                r.rows_alike(alike);
                 // a prompt's chunk's work on its first device held till its handoff too, then let go at once: its
                 // pieces submitted one by one as they were recorded ran the GPU's kernels some three times as long
                 // (a chunk of 512 some 340 ms of them where held 100; a step's own few go as they are)
@@ -708,7 +776,12 @@ impl FlashNext {
                     // and into the device's copy of the raw keys (QSA's pool reads them past the dense span)
                     match (t, few_set, &prompt_keys[d], &rawl) {
                         (_, _, _, None) => {}
-                        (1, _, _, Some(rawl)) => rec.copy(&dv.index, iq, rawl, past * id, id),
+                        (1, _, _, Some(rawl)) => {
+                            // `past * id` changes every step; skip caching this bind group so `chain_groups` does not thrash.
+                            rec.keep_groups(false);
+                            rec.copy(&dv.index, iq, rawl, past * id, id);
+                            rec.keep_groups(keep);
+                        }
                         (_, Some(f), _, Some(rawl)) => rec.store_rows(&f.keys[d][*slot], rawl, t, id, past, id, 0),
                         (_, None, Some(keys), Some(rawl)) => {
                             rec.copy_cols(&dv.index, keys, t, id, iq + id, iq);
@@ -739,7 +812,7 @@ impl FlashNext {
                             let (iqv, iqn, out) = (first(&o.iqv, t * ih * id), first(&o.iqn, t * ih * id), first(&o.out, t * ow));
                             rec.copy_cols(&dv.index, &iqv, t, ih * id, iq + id, 0);
                             rec.rmsnorm_rows(&iqv, iq_norm, &iqn, t * ih, eps);
-                            rec.rope_partial_rows(&iqn, t, ih, id, rot, &dv.table);
+                            rec.rope_partial_rows(&iqn, t, ih, id, rot, iq_table_1d[d].as_ref().unwrap_or(&dv.table));
                             rec.flush();
                             let mut r = chains[d].begin();
                             r.read_range(&dv.qn, 0, t * ow);
@@ -764,16 +837,27 @@ impl FlashNext {
                             &hosted_out
                         }
                         (_, Some(q), Some(kvl), Some(rawl)) if sparse => {
-                            // past the dense span: the indexer's queries, the cache's pooled block keys, each row's top
-                            // blocks, and its attention over them and its tail block
+                            // past the dense span: the indexer's queries, incrementally cached pooled+normed+RoPE'd
+                            // block keys (recomputing only newly completed blocks via fused `qsa_pool_norm_rope`),
+                            // each row's top blocks, and its attention over them and its tail block.
                             let (ih, nb, keep) = (cfg.index_heads, (past + t) / ratio, cfg.index_budget / ratio);
-                            let (iqv, iqn, pooled, pooledn) = (first(&q.iq, t * ih * id), first(&q.iqn, t * ih * id), first(&q.pooled, nb * id), first(&q.pooledn, nb * id));
+                            let (iqv, iqn) = (first(&q.iq, t * ih * id), first(&q.iqn, t * ih * id));
                             rec.copy_cols(&dv.index, &iqv, t, ih * id, iq + id, 0);
                             rec.rmsnorm_rows(&iqv, iq_norm, &iqn, t * ih, eps);
-                            rec.rope_partial_rows(&iqn, t, ih, id, rot, &dv.table);
-                            rec.qsa_pool(rawl, &pooled, nb, ratio, id);
-                            rec.rmsnorm_rows(&pooled, ik_norm, &pooledn, nb, eps);
-                            rec.rope_partial_rows(&pooledn, nb, 1, id, rot, &q.table);
+                            rec.rope_partial_rows(&iqn, t, ih, id, rot, iq_table_1d[d].as_ref().unwrap_or(&dv.table));
+                            let pooledn = if streamed.is_none() && *slot < g.pooled_gpu.len() && g.pooled_gpu[*slot].len >= nb * id {
+                                let valid = g.pooled_gpu_valid[*slot].min(past / ratio).min(nb);
+                                let dst = first(&g.pooled_gpu[*slot], nb * id);
+                                if valid < nb {
+                                    rec.qsa_pool_norm_rope(rawl, ik_norm, &q.table, &dst, valid, nb, ratio, id, rot, eps);
+                                }
+                                pooled_valid_updates.push((d, *slot, nb));
+                                dst
+                            } else {
+                                let dst = first(&q.pooledn, nb * id);
+                                rec.qsa_pool_norm_rope(rawl, ik_norm, &q.table, &dst, 0, nb, ratio, id, rot, eps);
+                                dst
+                            };
                             rec.qsa_scores(&iqn, &pooledn, &q.scores, t, ih, id, nb, past, ratio, 1.0 / (id as f32).sqrt());
                             rec.qsa_select(&q.scores, &q.list, t, nb, past, ratio, keep);
                             rec.qsa_attention(&dv.qn, kvl, &q.list, &q.out, t, nh, nkv, hd, past, ratio, keep, scale);
@@ -969,7 +1053,7 @@ impl FlashNext {
             let mut r = chains[d].begin();
             r.keep_groups(keep);
             // (a step's row by a check's kernels: a check's rows its steps' bit for bit, and its IQ4_XS matrices the faster)
-            r.rows_alike(keep);
+            r.rows_alike(alike);
             r
         });
         if let Some(routed) = pending.take() {
@@ -980,7 +1064,29 @@ impl FlashNext {
         // cache over its positions (but the last, whose next token it does not have) and keeps its last row
         let mut hid = None;
         if let (Some(mc), Some(mp)) = (&st.mtp, &self.mtp) {
-            if t <= CHECK_ROWS {
+            // If a checkpoint restore rolled the trunk back behind cached MTP rows, clamp `g.valid`
+            // so speculative drafts never attend to K/V entries from a discarded branch.
+            if !resumed {
+                if let Some(g) = m.mtp_kv.as_mut().filter(|g| g.owner == kv.id) {
+                    let clean = kv.dirty_from.min(past);
+                    if g.valid > clean {
+                        g.valid = clean;
+                        if g.start > g.valid {
+                            g.start = g.valid;
+                        }
+                    }
+                }
+            }
+            if given.is_some() || offload {
+                // Multimodal MRoPE runs have 3D positions that diverge from sequential 1D `past..past+t`,
+                // and host-offloaded single-GPU runs have no VRAM headroom for GPU MTP KV allocations;
+                // invalidate the 1D MTP KV cache instead of filling it or triggering unguarded GPU OOM.
+                if let Some(g) = m.mtp_kv.as_mut() {
+                    g.owner = 0;
+                    g.valid = 0;
+                }
+                hid = Some((0, 0));
+            } else if t <= CHECK_ROWS {
                 rec.copy(&dv.x, 0, &mc.hid, 0, t * s * h);
                 hid = Some((past, t));
             } else {
@@ -1043,10 +1149,18 @@ impl FlashNext {
         if offload {
             m.kv[0].pooled = host_pooled;
         }
+        for (dev, sl, nb) in pooled_valid_updates {
+            if sl < m.kv[dev].pooled_gpu_valid.len() {
+                m.kv[dev].pooled_gpu_valid[sl] = nb;
+            }
+        }
         if let Some(at) = hid {
             m.mtp_hid = at;
         }
         if !resumed {
+            if let Some(history) = &ple_next_history {
+                self.ple_carry(history, kv);
+            }
             kv.commit(t);
         }
         kv.dirty_from = usize::MAX;

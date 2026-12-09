@@ -8,7 +8,7 @@ import { LOCAL_SERVERS, defaultBaseUrl, listModels, type ModelInfo } from '../ag
 import type { LocalServerKind, ProviderConfig, ProviderType } from '../agent/providers/types';
 import { contextWindow, detectContextWindow, formatTokens } from '../agent/context';
 import { DEFAULT_AGENT_SETTINGS, INSTRUCTIONS_MAX, THINK_TOKENS_MAX, THINK_TOKENS_MIN, type AgentSettings } from '../settings';
-import { EMPTY_MEDIA, OAIY_ORIGIN, discoverOaiy, listMediaModels, mediaAbilities, mergeDiscovered, originOf, type Discovery, type MediaSettings } from '../agent/media';
+import { EMPTY_MEDIA, OAIY_ORIGIN, defaultImageEditModel, discoverOaiy, listMediaModels, mediaAbilities, mergeDiscovered, originOf, type Discovery, type MediaPinKind, type MediaSettings } from '../agent/media';
 import { newId } from '../vfs/projects';
 import { looksOnLoad, pageHost } from '@oaiy/shared/capabilities/host';
 import { HERE, IN_WINDOW, KEPT_HERE } from './where';
@@ -181,7 +181,16 @@ export function openSettings(initial: SettingsResult, context: { pairedDesktop?:
     let providers = initial.providers.map((p) => ({ ...p }));
     let activeId = initial.activeId;
     const agent = { ...initial.agent };
-    let media: MediaSettings = { ...initial.media, imageModels: [...initial.media.imageModels], videoModels: [...initial.media.videoModels], speechModels: [...(initial.media.speechModels ?? [])], musicModels: [...(initial.media.musicModels ?? [])], soundModels: [...(initial.media.soundModels ?? [])], model3dModels: [...(initial.media.model3dModels ?? [])] };
+    let media: MediaSettings = {
+      ...initial.media,
+      imageModels: [...initial.media.imageModels],
+      videoModels: [...initial.media.videoModels],
+      speechModels: [...(initial.media.speechModels ?? [])],
+      musicModels: [...(initial.media.musicModels ?? [])],
+      soundModels: [...(initial.media.soundModels ?? [])],
+      model3dModels: [...(initial.media.model3dModels ?? [])],
+      ...(initial.media.pinnedModels ? { pinnedModels: { ...initial.media.pinnedModels } } : {}),
+    };
     let editing: ProviderConfig | null = providers.find((p) => p.id === activeId) ?? providers[0] ?? null;
     // Model lists already fetched, by server address and key, so a re-render
     // (typing a name, switching rows) does not lose them.
@@ -429,7 +438,7 @@ export function openSettings(initial: SettingsResult, context: { pairedDesktop?:
         ? `${serviceWords(media.discovered.service, media.discovered.version)} at ${media.discovered.origin}`
         : media.baseUrl ? 'set up by hand' : 'not set up';
       // What was found when this was drawn: typing another address drops it, and typing the address that was found again gives it back.
-      const found = { discovered: media.discovered, endpoints: media.endpoints };
+      const found = { discovered: media.discovered, endpoints: media.endpoints, pinnedModels: media.pinnedModels ? { ...media.pinnedModels } : undefined };
       const address = h('input', { value: media.baseUrl, placeholder: `${OAIY_ORIGIN}/v1`, title: "OAIY's address, or any service that takes OpenAI's /v1/images/generations, /v1/videos and /v1/audio/speech", oninput: () => {
         media.baseUrl = address.value.trim();
         // The address is what makes this the OAIY that was found: another address, or none, is not that one any more (its routes may
@@ -437,22 +446,82 @@ export function openSettings(initial: SettingsResult, context: { pairedDesktop?:
         if (found.discovered && addressOf(media.baseUrl, found.discovered.origin)) {
           media.discovered = found.discovered;
           media.endpoints = found.endpoints;
+          if (found.pinnedModels) media.pinnedModels = { ...found.pinnedModels };
         } else if (media.discovered) {
           media.discovered = undefined;
           media.endpoints = undefined;
+          delete media.pinnedModels;
         }
       } }) as HTMLInputElement;
       const key = h('input', { type: 'password', value: media.apiKey, placeholder: 'usually none', oninput: () => { media.apiKey = key.value.trim(); } }) as HTMLInputElement;
-      const modelInput = (kind: 'image' | 'video' | 'speech' | 'music' | 'sound' | 'model3d') => {
+      const modelInput = (kind: MediaPinKind) => {
         const listId = `media-${kind}-models`;
-        const field = `${kind}Model` as 'imageModel' | 'videoModel' | 'speechModel' | 'musicModel' | 'soundModel' | 'model3dModel';
-        const ids = ((kind === 'image' ? media.imageModels : kind === 'video' ? media.videoModels : kind === 'speech' ? media.speechModels : kind === 'music' ? media.musicModels : kind === 'sound' ? media.soundModels : media.model3dModels) ?? []).map((m) => m.id);
-        const input = h('input', { list: listId, value: media[field] ?? '', placeholder: ids.length ? 'choose or type a model' : 'type a model name', oninput: () => {
-          media[field] = input.value.trim() || undefined;
-        } }) as HTMLInputElement;
+        const field = `${kind}Model` as 'imageModel' | 'imageEditModel' | 'videoModel' | 'speechModel' | 'musicModel' | 'soundModel' | 'model3dModel';
+        const models = (
+          kind === 'image' ? media.imageModels
+          : kind === 'imageEdit' ? media.imageModels.filter((m) => m.edits !== false)
+          : kind === 'video' ? media.videoModels
+          : kind === 'speech' ? media.speechModels
+          : kind === 'music' ? media.musicModels
+          : kind === 'sound' ? media.soundModels
+          : media.model3dModels
+        ) ?? [];
+        const engineDefault = kind === 'imageEdit'
+          ? defaultImageEditModel({ ...media, imageModel: undefined, imageEditModel: undefined })
+          : (models.find((m) => m.default)?.id ?? models[0]?.id);
+        const ids = models.map((m) => m.id);
+        const following = !!media.discovered && !media.pinnedModels?.[kind];
+        const placeholder = kind === 'imageEdit' && media.discovered && !ids.length
+          ? 'no editing-capable image model on server'
+          : following && engineDefault
+            ? `Engine default (${engineDefault})`
+            : ids.length ? 'choose or type a model' : (kind === 'imageEdit' ? 'optional — defaults to Images model' : 'type a model name');
+        const input = h('input', {
+          list: listId,
+          value: following ? '' : (media[field] ?? ''),
+          placeholder,
+          title: kind === 'imageEdit'
+            ? (media.discovered
+                ? 'Used automatically when editing images or combining reference images. Leave blank to follow the edit default chosen in OAIY Engines; choose or type an editing-capable model to override it here.'
+                : 'Optional model used automatically when editing images or combining reference images.')
+            : (media.discovered
+                ? 'Leave blank to follow the default chosen in OAIY Engines; choose or type a model to override it here.'
+                : undefined),
+          oninput: () => {
+            const v = input.value.trim();
+            if (media.discovered) {
+              const nextPinned = { ...(media.pinnedModels ?? {}) };
+              if (v) {
+                media[field] = v;
+                nextPinned[kind] = true;
+              } else {
+                media[field] = engineDefault;
+                delete nextPinned[kind];
+              }
+              if (Object.keys(nextPinned).length) media.pinnedModels = nextPinned;
+              else delete media.pinnedModels;
+            } else {
+              media[field] = v || undefined;
+            }
+          },
+        }) as HTMLInputElement;
+        const reset = media.discovered && !following
+          ? [h('button', {
+              type: 'button',
+              title: 'Follow the default model chosen in OAIY Engines again',
+              onclick: () => {
+                media[field] = engineDefault;
+                if (media.pinnedModels) {
+                  delete media.pinnedModels[kind];
+                  if (!Object.keys(media.pinnedModels).length) delete media.pinnedModels;
+                }
+                renderMedia();
+              },
+            }, 'Use engine default')]
+          : [];
         // Breeze TTS 2's weights and what they make are for research and non-commercial use.
         const note = (id: string) => kind === 'speech' && media.speechModels?.find((m) => m.id === id)?.engine === 'breeze-tts-2' ? 'Breeze TTS 2: research and non-commercial use only' : undefined;
-        return h('span.model-choice', input, h('datalist', { id: listId }, ...ids.map((id) => h('option', { value: id, label: note(id) }))));
+        return h('span.model-choice', input, ...reset, h('datalist', { id: listId }, ...ids.map((id) => h('option', { value: id, label: note(id) }))));
       };
       // OAIY's own windows look for OAIY as they start; a tab in a browser only when this button is pressed (agent/lookup.ts).
       // What this tab holds (linkWords.ts): a desktop it is paired with, and an OAIY it found or a media address typed by hand, as the
@@ -531,7 +600,8 @@ export function openSettings(initial: SettingsResult, context: { pairedDesktop?:
           // Forget OAIY is for a tab: OAIY's own window finds OAIY again at every opening, so the button would do nothing there.
           h('label', 'Address', h('div.window-picker', address, find, listButton, ...(media.discovered && !looksOnLoad(pageHost()) ? [forget] : []))),
           h('label', 'API key', key),
-          h('label', 'Images', modelInput('image')),
+          h('label', 'Images (text to image)', modelInput('image')),
+          h('label', 'Image editing', modelInput('imageEdit')),
           h('label', 'Video', modelInput('video')),
           h('label', 'Speech', modelInput('speech')),
           h('label', 'Music', modelInput('music')),

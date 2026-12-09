@@ -24,6 +24,8 @@ export interface ImageView {
   /** The size the model sees. */
   shownWidth: number;
   shownHeight: number;
+  /** Approximate percentage of pixels in the shown region with alpha < 255 (when alpha was inspected). */
+  transparentPercent?: number;
 }
 
 const IMAGE_EXT: Record<string, string> = {
@@ -105,24 +107,61 @@ export async function viewImage(bytes: Uint8Array, mime: string, options: ViewOp
     const ctx = canvas.getContext('2d')!;
     ctx.imageSmoothingEnabled = scale < 1;
     ctx.imageSmoothingQuality = 'high';
-    // A transparent image reads better on white than on black.
-    if (mime !== 'image/jpeg') {
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, outW, outH);
-    }
     ctx.drawImage(bitmap, x, y, w, h, 0, 0, outW, outH);
+    let transparentPercent: number | undefined;
+    if (mime !== 'image/jpeg') {
+      let transparent = 0;
+      const total = outW * outH;
+      if (typeof ctx.getImageData === 'function' && total > 0) {
+        const rgba = ctx.getImageData(0, 0, outW, outH).data;
+        // Require genuinely transparent pixels (`alpha < 200`) so tiny 4-channel RGBA VAE quantization noise
+        // on opaque images (e.g. Ming-Image alpha 221–254) does not trigger a false-positive checkerboard.
+        for (let i = 3; i < rgba.length; i += 4) {
+          if (rgba[i]! < 200) transparent++;
+        }
+      }
+      ctx.save();
+      ctx.globalCompositeOperation = 'destination-over';
+      if (transparent / total >= 0.01) {
+        transparentPercent = Math.max(1, Math.round((transparent / total) * 100));
+        // Neutral checkerboard keeps both light and dark subjects legible and makes RGBA cutouts obvious.
+        const cell = Math.max(8, Math.min(24, Math.round(Math.max(outW, outH) / 48)));
+        ctx.fillStyle = '#e2e5ea';
+        ctx.fillRect(0, 0, outW, outH);
+        ctx.fillStyle = '#c5cbd4';
+        for (let cy = 0; cy < outH; cy += cell) {
+          for (let cx = (Math.floor(cy / cell) % 2) * cell; cx < outW; cx += cell * 2) {
+            ctx.fillRect(cx, cy, cell, cell);
+          }
+        }
+      } else {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, outW, outH);
+      }
+      ctx.restore();
+    }
     if (options.grid) drawGrid(ctx, { x, y, w, h }, scale, outW, outH);
-    // Photos as JPEG (smaller), everything else as PNG (crisp text and lines).
+    // Photos as JPEG (smaller), everything else as PNG (crisp text and lines); fall back to high-quality JPEG
+    // when a very large PNG exceeds 2 MB so vision payloads stay under server request-size limits.
     const photo = mime === 'image/jpeg' || mime === 'image/webp' || mime === 'image/avif';
-    const blob = await canvas.convertToBlob(photo ? { type: 'image/jpeg', quality: 0.88 } : { type: 'image/png' });
+    let mediaType: 'image/jpeg' | 'image/png' = photo ? 'image/jpeg' : 'image/png';
+    let blob = await canvas.convertToBlob(photo ? { type: 'image/jpeg', quality: 0.88 } : { type: 'image/png' });
+    if (!photo && blob.size > 2_000_000) {
+      const jpg = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.9 });
+      if (jpg.size < blob.size) {
+        blob = jpg;
+        mediaType = 'image/jpeg';
+      }
+    }
     const data = toBase64(new Uint8Array(await blob.arrayBuffer()));
     return {
-      image: { mediaType: photo ? 'image/jpeg' : 'image/png', data, label: options.label },
+      image: { mediaType, data, label: options.label },
       width: W,
       height: H,
       region: { x, y, width: w, height: h },
       shownWidth: outW,
       shownHeight: outH,
+      ...(transparentPercent !== undefined ? { transparentPercent } : {}),
     };
   } finally {
     bitmap.close();

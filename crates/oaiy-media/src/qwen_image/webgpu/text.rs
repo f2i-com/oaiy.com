@@ -184,6 +184,7 @@ impl WgpuTextEncoder {
         self.resident.iter_mut().for_each(|l| *l = None);
         if had {
             self.gpu.release_cached();
+            self.gpu.settle();
         }
         had
     }
@@ -357,7 +358,7 @@ impl WgpuTextEncoder {
                 let s = p.s;
                 let mul = |r: &mut dyn ChainRecorder, m: &Mat, a: &DeviceVec, y: &DeviceVec| match &m.w {
                     W::F16(v) => r.matmul_f16_rows_f32(v, m.n, m.k, a, y, s),
-                    W::Quant(q) => r.matmul_rows(q, a, y, s),
+                    W::Quant(q) => r.matmul_rows_ranged(q, a, y, s),
                 };
                 r.rmsnorm_rows(&p.x, &l.input, &p.norm, s, EPS);
                 mul(r, &l.q, &p.norm, &p.q);

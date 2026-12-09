@@ -10,6 +10,8 @@ pub mod common;
 // Pictures.
 pub mod flux3;
 pub mod klein;
+pub mod ming_image;
+pub mod minimax_h3;
 pub mod moss_image;
 pub mod picture;
 pub mod qwen_image;

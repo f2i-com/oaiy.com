@@ -1062,6 +1062,7 @@ input.dl-search:focus { outline: none; border-color: var(--gpu); box-shadow: 0 0
                 <span id="img-drop-label">Drop up to 3 images here to edit them, or click to choose</span>
                 <div class="thumbs" id="img-ref-preview"></div>
               </div>
+              <div class="spread small muted" id="img-edit-hint" hidden><span>This model makes images from text only.</span><button class="btn quiet" type="button" id="img-switch-edit"></button></div>
               <div class="f"><span class="small muted">Where the weights live for this job</span><div class="seg" id="img-tier"></div></div>
             </div>
             <div class="go-bar">
@@ -1313,7 +1314,7 @@ input.dl-search:focus { outline: none; border-color: var(--gpu); box-shadow: 0 0
         </div>
       </div>
       <div class="block"><div class="spread"><h2 data-jump="Language">Language models</h2><span class="muted small">Served on chat and completions routes</span></div><div class="list" id="m-llm"></div></div>
-      <div class="block"><div class="spread"><h2 data-jump="Image">Image models</h2><span class="muted small">Served on the images route</span></div><div class="list" id="m-image"></div></div>
+      <div class="block"><div class="spread"><h2 data-jump="Image">Image models</h2><span class="muted small">Served on the images and edits routes</span></div><div id="img-defaults-bar" class="cols" style="gap:12px;margin:10px 0 12px" hidden></div><div class="list" id="m-image"></div></div>
       <div class="block"><div class="spread"><h2 data-jump="Video">Video models</h2><span class="muted small">Served on the videos route</span></div><div class="list" id="m-video"></div></div>
       <div class="block"><div class="spread"><h2 data-jump="Speech">Speech models</h2><span class="muted small">Served on /v1/audio/speech; saved voices on /v1/audio/voices</span></div><div class="list" id="m-speech"></div></div>
       <div class="block"><div class="spread"><h2 data-jump="Music">Music models</h2><span class="muted small">Served on /v1/audio/music, and on /v1/audio/speech by name</span></div><div class="list" id="m-music"></div></div>
@@ -2081,6 +2082,9 @@ const kindName = {llm: "Language model", image: "Image model", video: "Video mod
   flux2_vae: "FLUX.2 VAE", flux3_text_encoder: "FLUX 3 text encoder (Qwen3-VL)", flux3_lora: "FLUX 3 LoRA", klein_text_encoder: "FLUX.2 Klein text encoder",
   klein_tokenizer: "FLUX.2 Klein tokenizer", klein_lora: "FLUX.2 Klein LoRA", moss_text_encoder: "MOSS-Image text encoder (Qwen3.5-9B)", moss_tokenizer: "MOSS-Image tokenizer",
   moss_vae: "MOSS-Image VAE", moss_distill: "MOSS-Image distillation", music_lm: "Music model's language model", music_model: "Music model",
+  minimax_h3_text_encoder: "MiniMax-H3 text encoder (Qwen3-VL-32B)", minimax_h3_image_vae: "MiniMax-H3-Image VAE",
+  minimax_h3_video_vae: "MiniMax-H3 video VAE", minimax_h3_audio_vae: "MiniMax-H3 audio VAE (32 kHz stereo)",
+  minimax_h3_pdd_heads: "MiniMax-H3-Image PDD fused heads", minimax_h3_lora: "MiniMax-H3 LoRA adapter",
   speech_design: "Speech model (its VoiceDesign half)", speech_base: "Speech model (its Base half)",
   faceage_model: "Age check: MiVOLO v2 (reads the age)", faceage_detector: "Age check: YuNet (finds the faces)"};
 // (kinds the Check calls a part, which are a model of their own when added: a new one, or the half one lacks)
@@ -2180,8 +2184,11 @@ function missingOf(section, m) {
   if (section === "image" && m.architecture === "flux2-klein-4b") return ["transformer", "text_encoder", "vae", "tokenizer"].filter(empty);
   if (section === "image" && m.architecture === "flux3-klein") return ["transformer", "text_encoder", "vae"].filter(empty);
   if (section === "image" && m.architecture === "moss-image") return ["transformer", "text_encoder", "vae"].filter(empty);
+  if (section === "image" && m.architecture === "ming-image") return ["base"].filter(empty);
+  if (section === "image" && m.architecture === "minimax-h3-image") return !empty("base") ? [] : ["transformer", "text_encoder", "vae"].filter(empty);
   if (section === "image") return (m.architecture || "qwen-image") === "sdxl" ? ["checkpoint", "tokenizer"].filter(empty)
     : [...(empty("base") ? ["base"] : []), ...(empty("transformer") && empty("safetensors_transformer") ? ["transformer"] : [])];
+  if (m.family === "minimax-h3") return !empty("base") ? [] : ["transformer", "text_encoder", "vae"].filter(empty);
   return [...["transformer", "text_encoder", "vae"].filter(empty), ...(m.family !== "ltx-2.5" && empty("tokenizer") ? ["tokenizer"] : [])];
 }
 function lastResidency(name) {
@@ -2247,9 +2254,22 @@ function renderModels() {
   </div>`).join("") : '<div class="empty">No language model yet. Add a .gguf file or model folder above.</div>';
 
   const img = Object.entries(cfg.media.image.models);
+  renderImageDefaultsBar(img);
   $("#m-image").innerHTML = img.length ? img.map(([name, m]) => {
-    const sdxl = m.architecture === "sdxl", klein = m.architecture === "flux2-klein-4b", flux3 = m.architecture === "flux3-klein", moss = m.architecture === "moss-image", miss = missingOf("image", m);
-    const fields = moss
+    const sdxl = m.architecture === "sdxl", klein = m.architecture === "flux2-klein-4b", flux3 = m.architecture === "flux3-klein", moss = m.architecture === "moss-image", ming = m.architecture === "ming-image", h3 = m.architecture === "minimax-h3-image", miss = missingOf("image", m);
+    const fields = h3
+      ? field("MiniMax-H3-Image transformer (.gguf, .safetensors or folder)", "image", name, "transformer", m.transformer, {missing: miss.includes("transformer")})
+        + field("Qwen3-VL-32B text encoder (.gguf, .safetensors or folder)", "image", name, "text_encoder", m.text_encoder, {missing: miss.includes("text_encoder")})
+        + field("MiniMax-H3-Image VAE (incompatible with video VAE)", "image", name, "vae", m.vae, {missing: miss.includes("vae")})
+        + field("Tokenizer (processor/tokenizer.json, optional if beside weights or embedded)", "image", name, "tokenizer", m.tokenizer)
+        + field("Base diffusers folder (optional)", "image", name, "base", m.base, {dir: true})
+        + field("Vision projector / mmproj (optional if embedded in text encoder)", "image", name, "mmproj", m.mmproj)
+        + field("PDD fused heads (pdd_fused_heads.safetensors, optional)", "image", name, "pdd_heads", m.pdd_heads)
+        + field("Text connector (optional, for 4B/8B encoders)", "image", name, "connector", m.connector)
+        + loraList("image", name, m.loras)
+      : ming
+      ? field("Ming-Image folder (with config.json, mllm/, connector/, mlp/, transformer/, vae/, scheduler/)", "image", name, "base", m.base, {dir: true, missing: miss.includes("base")})
+      : moss
       ? field("MOSS-Image transformer (its folder, a .safetensors or a .gguf)", "image", name, "transformer", m.transformer, {missing: miss.includes("transformer")})
         + field("Qwen3.5-9B text encoder (folder or .gguf)", "image", name, "text_encoder", m.text_encoder, {dir: true, missing: miss.includes("text_encoder")})
         + field("FLUX.2 VAE (MOSS-Image's vae, or FLUX.2's)", "image", name, "vae", m.vae, {missing: miss.includes("vae")})
@@ -2273,7 +2293,7 @@ function renderModels() {
         + field("Text encoder override (optional)", "image", name, "text_encoder", m.text_encoder)
         + field("Vision projector (.gguf, optional)", "image", name, "vision", m.vision)
         + loraList("image", name, m.loras);
-    return mediaItem("image", name, m, moss ? ((m.distill || "").trim() ? `MOSS-Image, ${m.steps || 8} passes` : "MOSS-Image") : flux3 ? "FLUX 3 Image Klein" : klein ? "FLUX.2 Klein 4B" : sdxl ? "SDXL" : "Qwen Image", miss, fields);
+    return mediaItem("image", name, m, h3 ? "MiniMax-H3-Image" : ming ? "Ming-Image" : moss ? ((m.distill || "").trim() ? `MOSS-Image, ${m.steps || 8} passes` : "MOSS-Image") : flux3 ? "FLUX 3 Image Klein" : klein ? "FLUX.2 Klein 4B" : sdxl ? "SDXL" : "Qwen Image", miss, fields);
   }).join("") : '<div class="empty">No image model yet. Get one under Get models, or add a checkpoint, a .gguf or .safetensors file, or a diffusers folder above: Check says what it is.</div>';
 
   const sp = Object.entries(cfg.media.speech?.models || {});
@@ -2323,7 +2343,17 @@ function renderModels() {
   const vid = Object.entries(cfg.media.video.models);
   $("#m-video").innerHTML = vid.length ? vid.map(([name, m]) => {
     const miss = missingOf("video", m);
-    const fields = ["transformer", "vae", "text_encoder", "tokenizer", "audio_vae"]
+    const isH3 = m.family === "minimax-h3";
+    const fields = isH3
+      ? field("MiniMax-H3 video transformer (.gguf, .safetensors or folder)", "video", name, "transformer", m.transformer, {missing: miss.includes("transformer")})
+        + field("MiniMax-H3 video VAE (.safetensors or folder)", "video", name, "vae", m.vae, {missing: miss.includes("vae")})
+        + field("Qwen3-VL-32B text encoder (.gguf, .safetensors or folder)", "video", name, "text_encoder", m.text_encoder, {missing: miss.includes("text_encoder")})
+        + field("Audio VAE (optional, native 32 kHz stereo sound)", "video", name, "audio_vae", m.audio_vae)
+        + field("Tokenizer (processor/tokenizer.json, optional if beside weights)", "video", name, "tokenizer", m.tokenizer)
+        + field("Base diffusers folder (optional)", "video", name, "base", m.base, {dir: true})
+        + field("Vision projector / mmproj (optional)", "video", name, "mmproj", m.mmproj)
+        + loraList("video", name, m.loras)
+      : ["transformer", "vae", "text_encoder", "tokenizer", "audio_vae"]
       .filter(k => k !== "tokenizer" || m.family !== "ltx-2.5")
       .map(k => field({transformer: "Transformer", vae: "VAE", text_encoder: "Text encoder (Gemma)", tokenizer: "Gemma tokenizer.json", audio_vae: "Audio VAE (optional, for sound)"}[k], "video", name, k, m[k], {missing: miss.includes(k)})).join("")
       + `<label class="f"><span>Negative prompt (optional: what its videos should not show, unless a request says otherwise)</span><input type="text" value="${esc(m.negative_prompt || "")}" data-mfield data-section="video" data-model="${esc(name)}" data-key="negative_prompt" placeholder="watermark, text, logo, subtitles"></label>`;
@@ -2372,7 +2402,28 @@ function renderModels() {
       await loadConfig(); refresh();
     } catch (e) { el.checked = !pin; toast(e.message, true); }
   });
-  $$("[data-default]").forEach(b => b.onclick = () => { const {section: s, model: n} = b.dataset; if (s === "llm") cfg.llm.default_model = n; else cfg.media[s].default_model = n; renderModels(); renderSelects(); touch(); });
+  $$("[data-default]").forEach(b => b.onclick = async () => {
+    const {section: s, model: n} = b.dataset;
+    const prev = s === "llm" ? cfg.llm.default_model : cfg.media[s].default_model;
+    const inSaved = s === "llm"
+      ? (saved?.llm?.models || []).some(m => m.name === n)
+      : !!saved?.media?.[s]?.models?.[n];
+    if (s === "llm") cfg.llm.default_model = n; else cfg.media[s].default_model = n;
+    renderModels(); renderSelects();
+    if (!inSaved) { touch(); return; }
+    try {
+      await saveOne(next => { if (s === "llm") next.llm.default_model = n; else next.media[s].default_model = n; });
+      cfg.config_version = saved.config_version;
+      dirty();
+      toast(s === "llm" && ["ready", "starting"].includes(state?.llm?.state) ? `${n} is now the default (loading now)` : s === "image" ? `${n} is now the text-to-image default` : `${n} is now the default`);
+      refresh();
+    } catch (e) {
+      if (s === "llm") cfg.llm.default_model = prev; else cfg.media[s].default_model = prev;
+      renderModels(); renderSelects(); dirty();
+      toast(e.message, true);
+    }
+  });
+  $$("[data-edit-default]").forEach(b => b.onclick = () => saveImageDefault("default_edit_model", b.dataset.model));
   $$("[data-remove]").forEach(b => b.onclick = async () => { const {section, model: name} = b.dataset;
     if (!await ask({title: `Remove ${name}?`, text: "It leaves the model list; the files stay on disk.", buttons: [{label: "Cancel", value: null}, {label: "Remove", value: "ok", kind: "warn"}]})) return;
     try { await api("/api/models/remove", {method: "POST", body: {section, name}}); await loadConfig(); toast("Removed " + name); } catch (e) { toast(e.message, true); } });
@@ -2460,19 +2511,86 @@ const partName = k => PART_NAMES[k] || k.replace(/_/g, " ");
 // A video model's family as people write it ("LTX-2.5" came from the setting's name made upper case).
 function familyName(f) {
   const s = String(f || "");
+  if (s === "minimax-h3") return "MiniMax-H3";
   return /^ltx-?\d/i.test(s) ? "LTX " + s.replace(/^ltx-?/i, "") : s;
+}
+// What each image model family takes (`media::image_request`): reference images for editing, and negative prompts.
+const IMAGE_FAMILIES = {"qwen-image": {refs: 3, negative: false}, "flux3-klein": {refs: 10, negative: false}, "flux2-klein-4b": {refs: 0, negative: false}, sdxl: {refs: 0, negative: true}, "moss-image": {refs: 0, negative: true}, "ming-image": {refs: 4, negative: false}, "minimax-h3-image": {refs: 16, negative: false}};
+function imageCanEdit(m) {
+  const f = IMAGE_FAMILIES[m?.architecture || "qwen-image"] || {refs: 3, negative: false};
+  return f.refs > 0;
+}
+function effectiveImageEditDefault(imgSection = cfg?.media?.image) {
+  const models = imgSection?.models || {};
+  const ok = n => n && models[n] && models[n].enabled !== false && imageCanEdit(models[n]);
+  if (ok(imgSection?.default_edit_model)) return imgSection.default_edit_model;
+  if (ok(imgSection?.default_model)) return imgSection.default_model;
+  return Object.keys(models).find(ok) || "";
+}
+async function saveImageDefault(field, n) {
+  const prev = cfg.media.image[field] || "";
+  const inSaved = !n || !!saved?.media?.image?.models?.[n];
+  cfg.media.image[field] = n;
+  renderModels(); renderSelects();
+  if (!inSaved) { touch(); return; }
+  try {
+    await saveOne(next => { next.media.image[field] = n; });
+    cfg.config_version = saved.config_version;
+    dirty();
+    const label = field === "default_edit_model" ? "image editing default" : "text-to-image default";
+    toast(n ? `${n} is now the ${label}` : `Image editing default set to auto (${effectiveImageEditDefault() || "none"})`);
+    refresh();
+  } catch (e) {
+    cfg.media.image[field] = prev;
+    renderModels(); renderSelects(); dirty();
+    toast(e.message, true);
+  }
+}
+function renderImageDefaultsBar(imgEntries) {
+  const bar = $("#img-defaults-bar");
+  if (!bar) return;
+  if (!imgEntries.length) { bar.hidden = true; bar.innerHTML = ""; return; }
+  bar.hidden = false;
+  const curT2i = cfg.media.image.default_model || "";
+  const curEdit = cfg.media.image.default_edit_model || "";
+  const effEdit = effectiveImageEditDefault();
+  const editEntries = imgEntries.filter(([, m]) => imageCanEdit(m));
+  const t2iOpts = imgEntries.map(([name, m]) =>
+    `<option value="${esc(name)}" ${name === curT2i ? "selected" : ""}>${esc(name)}${imageCanEdit(m) ? "" : " (text to image only)"}${m.enabled === false ? " · off" : ""}</option>`
+  ).join("");
+  const autoFallback = effectiveImageEditDefault({...cfg.media.image, default_edit_model: ""});
+  const editOpts = editEntries.length
+    ? `<option value="" ${!curEdit ? "selected" : ""}>${esc(autoFallback ? `Auto (${autoFallback})` : "Auto")}</option>`
+      + editEntries.map(([name, m]) =>
+        `<option value="${esc(name)}" ${name === curEdit ? "selected" : ""}>${esc(name)}${m.enabled === false ? " · off" : ""}</option>`
+      ).join("")
+    : `<option value="">No editing-capable image model installed</option>`;
+  bar.innerHTML =
+    `<label class="f"><span>Default for text to image</span><select id="img-default-sel">${curT2i ? "" : '<option value="">Auto (first enabled)</option>'}${t2iOpts}</select><small class="help">Used when generating an image from a prompt alone.</small></label>`
+    + `<label class="f"><span>Default for image editing</span><select id="img-edit-default-sel" ${editEntries.length ? "" : "disabled"}>${editOpts}</select><small class="help">${editEntries.length ? `Used automatically when editing or combining reference images${!curEdit && effEdit ? ` (currently ${esc(effEdit)})` : ""}.` : "Add a Qwen Image, FLUX 3, Ming-Image or MiniMax-H3-Image model to edit images."}</small></label>`;
+  $("#img-default-sel").onchange = e => saveImageDefault("default_model", e.target.value);
+  $("#img-edit-default-sel").onchange = e => saveImageDefault("default_edit_model", e.target.value);
 }
 function mediaItem(section, name, m, arch, miss, fields) {
   const isDefault = cfg.media[section].default_model === name;
+  const isImage = section === "image";
+  const canEdit = isImage && imageCanEdit(m);
+  const explicitEditDef = isImage ? (cfg.media.image.default_edit_model || "") : "";
+  const effEditDef = isImage ? effectiveImageEditDefault() : "";
+  const isEditDefault = canEdit && effEditDef === name;
+  const splitDefaults = isImage && !!effEditDef && cfg.media.image.default_model !== effEditDef;
   // (a picture model kept loaded in the picture worker, `media.pinned`: saved as it is ticked, as the pins' own route
   // saves it)
-  const pinnable = section === "image" && !miss.length && m.enabled !== false;
+  const pinnable = isImage && !miss.length && m.enabled !== false;
   const pinned = (saved?.media?.pinned || []).includes(name);
   return `<div class="item"><div class="item-head"><strong>${esc(name)}</strong><span class="tag">${esc(arch)}</span>
-    ${isDefault ? '<span class="tag good">Default</span>' : ""}
+    ${isImage && !canEdit ? '<span class="tag" title="Generates images from text only; cannot edit reference images">Text to image only</span>' : ""}
+    ${isDefault ? `<span class="tag good">${splitDefaults ? "Default (text to image)" : "Default"}</span>` : ""}
+    ${isEditDefault && (splitDefaults || explicitEditDef === name) ? '<span class="tag good" title="Used automatically when editing images or combining reference images">Edit default</span>' : ""}
     ${miss.length ? `<span class="tag bad">Needs ${miss.map(k => esc(partName(k))).join(", ")}</span>` : lastResidency(name)}
-    ${section === "image" ? `<span data-pin-tag="${esc(name)}">${pinTag(name)}</span>` : ""}
+    ${isImage ? `<span data-pin-tag="${esc(name)}">${pinTag(name)}</span>` : ""}
     <span class="item-acts">${isDefault ? "" : `<button class="btn quiet" data-default data-section="${esc(section)}" data-model="${esc(name)}">Make default</button>`}
+    ${canEdit && explicitEditDef !== name && m.enabled !== false ? `<button class="btn quiet" data-edit-default data-model="${esc(name)}" title="Use this model by default when editing images or combining reference images">Make edit default</button>` : ""}
     ${pinnable || pinned ? `<label class="check" title="Kept loaded in the picture worker on its GPU, whatever the keep time: the next picture takes seconds. Other jobs that need that GPU wait, or are refused, until it is let go."><input type="checkbox" data-pin="${esc(name)}" ${pinned ? "checked" : ""}> Keep loaded</label>` : ""}
     <label class="check" ${miss.length ? 'title="It can be switched on once it has the files it needs"' : ""}><input type="checkbox" data-menable data-section="${esc(section)}" data-model="${esc(name)}" ${m.enabled !== false ? "checked" : ""} ${miss.length ? "disabled" : ""}> Enabled</label>
     <button class="btn quiet warn" data-remove data-section="${esc(section)}" data-model="${esc(name)}">Remove</button></span></div>
@@ -3124,7 +3242,6 @@ function renderSelects() {
 // What the Image tab offers for the model chosen, as its family takes it (`media::image_request`): pictures to edit,
 // and how many, and a negative prompt. A paired computer's model's family is that computer's to know: offered, and
 // that computer says where it does not take one.
-const IMAGE_FAMILIES = {"qwen-image": {refs: 3, negative: false}, "flux3-klein": {refs: 10, negative: false}, "flux2-klein-4b": {refs: 0, negative: false}, sdxl: {refs: 0, negative: true}, "moss-image": {refs: 0, negative: true}};
 function imageTakes() {
   const c = chosen("#img-model");
   const m = c.node ? null : cfg?.media?.image?.models?.[c.model];
@@ -3137,6 +3254,16 @@ function renderImageHints() {
   const t = imageTakes();
   $("#img-drop").hidden = !t.refs;
   if (!t.refs && $("#img-refs").files.length) clearImgRefs();
+  const editDef = !t.refs ? effectiveImageEditDefault() : "";
+  const editHint = $("#img-edit-hint");
+  if (editHint) {
+    editHint.hidden = !editDef;
+    if (editDef) {
+      const btn = $("#img-switch-edit");
+      btn.textContent = `Switch to ${editDef} to edit`;
+      btn.onclick = () => { $("#img-model").value = editDef; renderImageHints(); };
+    }
+  }
   const words = `Drop up to ${t.refs} image${t.refs === 1 ? "" : "s"} here to edit them, or click to choose${t.paired ? " (where that computer's model edits pictures)" : ""}`;
   $("#img-drop").setAttribute("aria-label", words);
   if (!$("#img-refs").files.length) $("#img-drop-label").textContent = words;

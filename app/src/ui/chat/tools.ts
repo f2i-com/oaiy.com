@@ -13,6 +13,8 @@ const TOOLS: Record<string, [string, string]> = {
   apply_patch: ['Patched files', 'pencil'],
   ask_user_question: ['Asked you', 'message'],
   exit_plan_mode: ['Presented plan', 'list'],
+  rename_file: ['Renamed', 'pencil'],
+  copy_file: ['Copied', 'copy'],
   delete_file: ['Deleted', 'trash'],
   list_files: ['Listed files', 'folder'],
   file_info: ['Looked at', 'info'],
@@ -25,6 +27,7 @@ const TOOLS: Record<string, [string, string]> = {
   present_file: ['Showed', 'eye'],
   view_image: ['Looked at', 'image'],
   generate_image: ['Made a picture', 'image'],
+  edit_image: ['Edited image', 'image'],
   generate_video: ['Made a video', 'video'],
   generate_speech: ['Made speech', 'music'],
   create_voice: ['Made a voice', 'mic'],
@@ -33,8 +36,14 @@ const TOOLS: Record<string, [string, string]> = {
   generate_3d_model: ['Made a 3D model', 'cube'],
   remove_background: ['Cut out', 'image'],
   upscale_image: ['Enlarged', 'image'],
+  upscale_video: ['Upscaled video', 'video'],
   review_frame: ['Reviewed', 'eye'],
+  review_video: ['Verified video', 'video'],
   media_info: ['Looked at', 'video'],
+  inspect_video: ['Inspected video', 'video'],
+  check_lipsync: ['Checked lip-sync', 'mic'],
+  apply_lipsync: ['Synced lips', 'video'],
+  video_project: ['Edited timeline', 'video'],
   video_frames: ['Took frames from', 'video'],
   video_split: ['Split', 'video'],
   media_compose: ['Put together', 'video'],
@@ -212,7 +221,7 @@ const DOING: Record<string, string> = {
   Edited: 'Editing', Ended: 'Ending', Enlarged: 'Enlarging', Fetched: 'Fetching', Finished: 'Finishing', Forgot: 'Forgetting',
   Found: 'Finding', Gave: 'Giving', Inspected: 'Inspecting', Installed: 'Installing', Let: 'Letting', Listed: 'Listing',
   Looked: 'Looking', Made: 'Making', Marked: 'Marking', Patched: 'Patching', Paused: 'Pausing', Pinned: 'Pinning', Presented: 'Presenting', Put: 'Putting', Queried: 'Querying', Ran: 'Running',
-  Read: 'Reading', Recorded: 'Recording', Remembered: 'Remembering', Removed: 'Removing', Requested: 'Requesting',
+  Read: 'Reading', Recorded: 'Recording', Remembered: 'Remembering', Removed: 'Removing', Renamed: 'Renaming', Requested: 'Requesting',
   Restarted: 'Restarting', Resumed: 'Resuming', Reviewed: 'Reviewing', Searched: 'Searching', Sent: 'Sending', Set: 'Setting',
   Showed: 'Showing', Signed: 'Signing', Split: 'Splitting', Started: 'Starting', Stopped: 'Stopping', Switched: 'Switching',
   Synced: 'Syncing', Texted: 'Texting', Told: 'Telling', Took: 'Taking', Transcribed: 'Transcribing', Unpacked: 'Unpacking',
@@ -253,7 +262,8 @@ export function summarizeCall(call: ToolCall): string {
   const s = (k: string) => (typeof i[k] === 'string' ? String(i[k]) : '');
   switch (own(call.name)) {
     case 'read_file': case 'write_file': case 'append_file': case 'edit_file': case 'delete_file': case 'list_files': return s('path') || '/';
-    case 'review_frame': return `${s('path')}${i.accept === true ? ' (accept)' : ''}`;
+    case 'rename_file': case 'copy_file': return s('from') && s('to') ? `${s('from')} → ${s('to')}` : s('from') || s('to');
+    case 'review_frame': case 'review_video': return `${s('path')}${i.accept === true ? ' (accept)' : ''}`;
     case 'grep': return `${s('pattern')}${s('path') ? ` in ${s('path')}` : ''}`;
     case 'glob': return s('pattern');
     case 'sandbox_shell': return s('command').split('\n')[0];
@@ -292,7 +302,9 @@ export function summarizeCall(call: ToolCall): string {
     }
     case 'calendar_free_times': return s('from');
     case 'generate_image': case 'generate_video': case 'generate_music': case 'generate_sound_effect': case 'generate_3d_model': return s('path') || s('output') || '';
-    case 'remove_background': case 'upscale_image': case 'media_info': case 'video_frames': case 'video_split': return s('path') || s('input') || '';
+    case 'edit_image': return s('output') && s('path') && s('output') !== s('path') ? `${s('path')} → ${s('output')}` : s('output') || s('path') || '';
+    case 'remove_background': case 'upscale_image': case 'upscale_video': case 'media_info': case 'inspect_video': case 'check_lipsync': case 'apply_lipsync': case 'video_frames': case 'video_split': return s('path') || s('input') || '';
+    case 'video_project': return [s('action').replace(/_/g, ' '), s('op'), s('scene_id') || s('track_id') || s('overlay_id') || s('project')].filter(Boolean).join(' · ');
     // OAIY itself: which plugin, service, model or page.
     case 'plugin_setup_open': case 'plugin_setup_step_done': return [s('pluginId'), s('stepId')].filter(Boolean).join(' · ');
     case 'plugin_setup_status': case 'plugin_settings_get': case 'plugin_setup_finish': return s('pluginId');

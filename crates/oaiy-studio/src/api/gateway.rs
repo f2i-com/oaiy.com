@@ -136,22 +136,25 @@ pub fn handle(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream, m: Matched
                 images_openai(studio, req, b, trusted, scratch, caller.as_ref())
             }))
         }
-        ("edits", _) if m.rest.is_empty() => send(w, edit_body(req).and_then(|(mut b, uploads)| {
-            // Everything is parsed and checked before anything is written, so
-            // uploads land in the right folder (an `incognito` form field
-            // counts) and a rejected request leaves no files behind.
-            check_image_body(&b)?;
-            let scratch = scratch_for(studio, req, Some(&b));
-            if !uploads.is_empty() {
-                let saved = save_uploads(studio, scratch.as_deref(), uploads).inspect_err(|_| {
-                    if let Some(s) = &scratch {
-                        let _ = std::fs::remove_dir_all(s);
-                    }
-                })?;
-                crate::util::set(&mut b, "images", Json::Arr(saved));
-            }
-            images_openai(studio, req, b, trusted, scratch, None)
-        })),
+        ("edits", _) if m.rest.is_empty() => {
+            let caller = w.try_clone().ok();
+            send(w, edit_body(req).and_then(|(mut b, uploads)| {
+                // Everything is parsed and checked before anything is written, so
+                // uploads land in the right folder (an `incognito` form field
+                // counts) and a rejected request leaves no files behind.
+                check_image_body(&b)?;
+                let scratch = scratch_for(studio, req, Some(&b));
+                if !uploads.is_empty() {
+                    let saved = save_uploads(studio, scratch.as_deref(), uploads).inspect_err(|_| {
+                        if let Some(s) = &scratch {
+                            let _ = std::fs::remove_dir_all(s);
+                        }
+                    })?;
+                    crate::util::set(&mut b, "images", Json::Arr(saved));
+                }
+                images_openai(studio, req, b, trusted, scratch, caller.as_ref())
+            }))
+        }
         ("images", "oaiy") | ("videos", "oaiy") => {
             let kind = if m.target == "images" { Kind::Image } else { Kind::Video };
             send(w, oaiy_jobs(studio, req, kind, &m.rest, trusted))
@@ -162,8 +165,14 @@ pub fn handle(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream, m: Matched
         ("music", _) => music_openai(studio, req, w, method, &m.rest),
         ("sound", _) => sound_openai(studio, req, w, method, &m.rest),
         ("model3d", _) => model3d_openai(studio, req, w, method, &m.rest, trusted),
-        ("background", _) if m.rest.is_empty() => send(w, parse_body(req).and_then(|b| picture_openai(studio, req, b, trusted, crate::media::picture::Op::RemoveBackground))),
-        ("upscale", _) if m.rest.is_empty() => send(w, parse_body(req).and_then(|b| picture_openai(studio, req, b, trusted, crate::media::picture::Op::Upscale))),
+        ("background", _) if m.rest.is_empty() => {
+            let caller = w.try_clone().ok();
+            send(w, parse_body(req).and_then(|b| picture_openai(studio, req, b, trusted, crate::media::picture::Op::RemoveBackground, caller.as_ref())))
+        }
+        ("upscale", _) if m.rest.is_empty() => {
+            let caller = w.try_clone().ok();
+            send(w, parse_body(req).and_then(|b| picture_openai(studio, req, b, trusted, crate::media::picture::Op::Upscale, caller.as_ref())))
+        }
         _ => send(w, Err(fail(404, format!("no route {} {}", method, req.route())))),
     }
 }
@@ -334,12 +343,19 @@ fn proxy(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream, upstream: &str)
     if !cfg.get("llm").is_some_and(|l| bool_or(l, "enabled", true)) {
         return send(w, Err(fail(503, "the language model is disabled")));
     }
-    // The end of an incognito session: a model that is not running holds
-    // nothing of it, so it is not started just to be told.
-    if studio.llm.endpoint().is_none() {
-        if let Some(session) = Json::parse(&req.body).ok().and_then(|b| b.get("oaiy_forget_session").and_then(Json::as_str).map(str::to_owned)) {
+    // The end of an incognito session: a model that is not running holds nothing of it (never started for this);
+    // when running, forward directly without releasing warm media workers or overwriting `studio.llm.resident`.
+    if let Some(session) = Json::parse(&req.body).ok().and_then(|b| b.get("oaiy_forget_session").and_then(Json::as_str).map(str::to_owned)) {
+        let Some(endpoint) = studio.llm.endpoint() else {
             return json_reply(w, 200, &Json::obj([("object", Json::str("oaiy.session.forgotten")), ("session", Json::str(session))]));
-        }
+        };
+        let auth = format!("Bearer {}", endpoint.key);
+        let ctype = req.header("content-type").unwrap_or("application/json").to_string();
+        let headers = [("Authorization", auth.as_str()), ("Content-Type", ctype.as_str())];
+        return match fetch(&endpoint.addr, &req.method, upstream, &headers, &req.body, Duration::from_secs(130)) {
+            Ok(resp) => relay(w, resp),
+            Err(e) => send(w, Err(fail(502, format!("the language model did not answer: {e}")))),
+        };
     }
     // A model on the media GPU waits for a media job there (and a server that is
     // not running loads its default model first); one on other GPUs goes ahead.
@@ -370,11 +386,20 @@ fn proxy(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream, upstream: &str)
             card_away = Some(name);
         }
     }
-    let exclusive = media::needs_media_gpu(&cfg, model.as_deref()) || (!studio.llm.is_running() && media::needs_media_gpu(&cfg, None));
+    let resident = studio.llm.resident();
+    let switching_off_media_gpu = model.as_deref().is_some_and(|m| resident.as_deref() != Some(m))
+        && resident.as_deref().is_some_and(|r| media::needs_media_gpu(&cfg, Some(r)));
+    let exclusive = media::needs_media_gpu(&cfg, model.as_deref())
+        || switching_off_media_gpu
+        || (!studio.llm.is_running() && media::needs_media_gpu(&cfg, None));
     let lease = match studio.media.chat_lease(exclusive, CHAT_WAIT) {
         Ok(l) => l,
         Err(e) => return send(w, Err(fail(503, e))),
     };
+    if exclusive {
+        // Free any warm local image worker before starting or hot-switching an LLM onto the media GPU.
+        studio.media.let_go_local();
+    }
     // A request that names no model is answered by the model this computer's engine holds where it holds another than
     // the default (the eGPU's, which does not answer), as it was; one that names a model it was started without is
     // refused there, and says why (`Llm::ensure_ready`).
@@ -383,9 +408,6 @@ fn proxy(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream, upstream: &str)
         Ok(e) => e,
         Err(e) => return send(w, Err(fail(503, egpu_model_here(card_away.as_deref(), e)))),
     };
-    if let Some(m) = model {
-        studio.llm.set_resident(m);
-    }
     // (held while it is answered: not stopped for being idle under a long reply)
     let held = studio.llm.hold();
     let auth = format!("Bearer {}", endpoint.key);
@@ -408,15 +430,53 @@ fn proxy(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream, upstream: &str)
     let response = match fetch_while(&endpoint.addr, &req.method, upstream, &headers, &body, UPSTREAM_READ, &wanted) {
         Ok(r) => r,
         Err(e) if e.kind() == io::ErrorKind::ConnectionAborted && !wanted() => {
+            if model.as_deref() != resident.as_deref() {
+                sync_resident_from_upstream(studio, &endpoint.addr, &endpoint.key);
+            }
             studio.log.push(format!("a request to {upstream} was withdrawn from the language model: its caller hung up before the answer"));
             return Ok(false);
         }
-        Err(e) => return send(w, Err(fail(502, format!("the language model did not answer: {e}")))),
+        Err(e) => {
+            if model.as_deref() != resident.as_deref() {
+                sync_resident_from_upstream(studio, &endpoint.addr, &endpoint.key);
+            }
+            return send(w, Err(fail(502, format!("the language model did not answer: {e}"))));
+        }
     };
+    // Sync resident model tracking: on 2xx record the accepted model; on non-2xx during a switch query
+    // upstream `/v1/model-status` in case `active()` loaded the new model before a 400 validation error.
+    if (200..300).contains(&response.status) {
+        if let Some(m) = model {
+            studio.llm.set_resident(m);
+        }
+    } else if model.as_deref() != resident.as_deref() {
+        sync_resident_from_upstream(studio, &endpoint.addr, &endpoint.key);
+    }
     let result = relay(w, response);
     drop(held);
     drop(lease);
     result
+}
+
+/// Ask the running `oaiy-llm-server` which model is actually loaded after a failed or aborted switch,
+/// so `studio.llm.resident` never drifts from VRAM reality.
+fn sync_resident_from_upstream(studio: &Studio, addr: &str, key: &str) {
+    let auth = format!("Bearer {key}");
+    let Ok(resp) = fetch(addr, "GET", "/v1/model-status", &[("Authorization", auth.as_str())], &[], Duration::from_secs(2)) else {
+        return;
+    };
+    if resp.status != 200 {
+        return;
+    }
+    let Ok(bytes) = resp.body(256 * 1024) else {
+        return;
+    };
+    let Ok(doc) = Json::parse(&bytes) else { return };
+    if let Some(models) = doc.get("models").and_then(Json::as_array) {
+        if let Some(live) = models.iter().find(|m| bool_or(m, "loaded", false)).and_then(|m| m.get("model")).and_then(Json::as_str) {
+            studio.llm.set_resident(live.to_string());
+        }
+    }
 }
 
 /// OpenAI model list: oaiy-llm-server's own when it runs, the configured names otherwise,
@@ -1273,7 +1333,7 @@ fn provenance(job: &media::Job, record: Option<&Json>, file: Option<String>) -> 
 
 /// A picture's background removed, or the picture made larger: wait, and answer
 /// as OpenAI Images does, with a base64 PNG or a URL.
-fn picture_openai(studio: &Arc<Studio>, req: &Request, body: Json, trusted: bool, op: crate::media::picture::Op) -> Result<Reply, Reply> {
+fn picture_openai(studio: &Arc<Studio>, req: &Request, body: Json, trusted: bool, op: crate::media::picture::Op, caller: Option<&TcpStream>) -> Result<Reply, Reply> {
     if req.method != "POST" {
         return Err(fail(405, "use POST"));
     }
@@ -1291,7 +1351,7 @@ fn picture_openai(studio: &Arc<Studio>, req: &Request, body: Json, trusted: bool
         fail(400, e)
     })?;
     let job = studio.media.submit(Kind::Picture, request, model, label, 1, 0.0, keep_jobs(&cfg), scratch);
-    let done = studio.media.wait(&job.id, IMAGE_WAIT).ok_or_else(|| fail(500, "the job disappeared"))?;
+    let done = wait_for_caller(studio, &job.id, IMAGE_WAIT, caller).ok_or_else(|| fail(500, "the job disappeared"))?;
     if done.status != "completed" {
         if done.incognito {
             if done.finished() {
@@ -1336,11 +1396,9 @@ fn submit_image(studio: &Arc<Studio>, body: &Json, allow_local: bool, scratch: O
         }
         fail(400, e)
     })?;
-    let job = studio.media.submit(Kind::Image, request, model, size, n, 0.0, keep_jobs(&cfg), scratch);
-    // (`release`: its models let go as soon as it is done, as a flow's last picture asks)
-    if body.get("release").and_then(Json::as_bool) == Some(true) {
-        studio.media.release_after(&job.id);
-    }
+    // (`release`: its models let go as soon as it is done, set atomically before waking the runner)
+    let release = body.get("release").and_then(Json::as_bool) == Some(true);
+    let job = studio.media.submit_with_release(Kind::Image, request, model, size, n, 0.0, keep_jobs(&cfg), scratch, release);
     Ok(job)
 }
 
@@ -1348,6 +1406,37 @@ fn submit_video(studio: &Arc<Studio>, body: &Json, trusted: bool, scratch: Optio
     let cfg = studio.config();
     let root = scratch.clone().unwrap_or_else(|| studio.output_root());
     let prepared = media::video_request(&cfg, &studio.root, &root, body, trusted);
+    let (request, model, size, seconds) = prepared.map_err(|e| {
+        if let Some(s) = &scratch {
+            let _ = std::fs::remove_dir_all(s);
+        }
+        fail(400, e)
+    })?;
+    Ok(studio.media.submit(Kind::Video, request, model, size, 1, seconds, keep_jobs(&cfg), scratch))
+}
+
+fn submit_video_upscale(studio: &Arc<Studio>, body: &Json, trusted: bool, scratch: Option<PathBuf>) -> Result<Job, Reply> {
+    let cfg = studio.config();
+    let root = scratch.clone().unwrap_or_else(|| studio.output_root());
+    let job_file = match body.get("video_id").and_then(Json::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => {
+            let Some(prev) = studio.media.get(id).filter(|j| j.kind == Kind::Video) else {
+                if let Some(s) = &scratch {
+                    let _ = std::fs::remove_dir_all(s);
+                }
+                return Err(fail(404, format!("no such video {id}")));
+            };
+            if prev.status != "completed" {
+                if let Some(s) = &scratch {
+                    let _ = std::fs::remove_dir_all(s);
+                }
+                return Err(fail(409, format!("video {id} is {}", prev.status)));
+            }
+            Some(prev.files.first().cloned().ok_or_else(|| fail(404, "the referenced video file is gone"))?)
+        }
+        None => None,
+    };
+    let prepared = media::video_upscale_request(&cfg, &studio.root, &root, body, trusted, job_file);
     let (request, model, size, seconds) = prepared.map_err(|e| {
         if let Some(s) = &scratch {
             let _ = std::fs::remove_dir_all(s);
@@ -1404,6 +1493,10 @@ fn videos_openai(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream, method:
         ("POST", []) => send(w, parse_body(req).and_then(|b| {
             let scratch = scratch_for(studio, req, Some(&b));
             submit_video(studio, &b, trusted, scratch)
+        }).map(|j| Reply { status: 200, body: video_object(&j) })),
+        ("POST", ["upscale"]) => send(w, parse_body(req).and_then(|b| {
+            let scratch = scratch_for(studio, req, Some(&b));
+            submit_video_upscale(studio, &b, trusted, scratch)
         }).map(|j| Reply { status: 200, body: video_object(&j) })),
         ("GET", []) => {
             let limit = req.query("limit").and_then(|l| l.parse::<usize>().ok()).unwrap_or(20).clamp(1, 100);

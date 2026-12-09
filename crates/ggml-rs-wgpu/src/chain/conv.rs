@@ -40,8 +40,9 @@ impl Recorder<'_> {
                 let range = self.scratch(4);
                 // (over every value of the pixels: a strided input's others too, its range no smaller)
                 let len = ((m - 1) * xs + cin) as u32;
+                let groups = len.div_ceil(256 * 16).clamp(1, 2048);
                 self.dispatch_wide("chain-f16-range-clear", F16_RANGE_CLEAR, [&d, &d, &d, &d, &d, &d, buffer(&range), &drw], &[0], (1, 1, 1));
-                self.dispatch_wide("chain-f16-range-max", F16_RANGE_MAX, [buffer(x), &d, &d, &d, &d, &d, buffer(&range), &drw], &[len], grid(len.div_ceil(256)));
+                self.dispatch_wide("chain-f16-range-max", F16_RANGE_MAX, [buffer(x), &d, &d, &d, &d, &d, buffer(&range), &drw], &[len, groups * 256], (groups, 1, 1));
                 self.dispatch_wide("chain-f16-range-set", F16_RANGE_SET, [&d, &d, &d, &d, &d, &d, buffer(&range), &drw], &[0], (1, 1, 1));
                 let v = self.scratch(m * cp / 2);
                 let conv = self.gpu().named_pipeline("chain-x-f16-padded", || X_F16_PADDED.to_string());
@@ -55,9 +56,8 @@ impl Recorder<'_> {
         let xb = buffer(x).clone();
         let range = self.x16.iter().find(|(b, rows, width, _)| *b == xb && *rows == m && *width == key ^ (3 << 30)).map(|(.., v)| v.clone()).expect("a convolution's input's scale beside its copy");
         let tile = crate::quant::shaders::COOP_TILE;
-        // (a 3x3's and a 1x1's subgroups split, those that gather the pixels apart from those that multiply, where the
-        // device takes it: matmul::split_f16_on)
-        let split = super::matmul::split_f16_on(self.gpu());
+        // (a 3x3's and a 1x1's subgroups split where faster for this adapter: matmul::split_f16_for)
+        let split = super::matmul::split_f16_for(self.backend);
         let pipeline = match (taps, split) {
             (27, _) => self.gpu().named_pipeline("chain-coop-conv3d", || crate::quant::shaders::coop_conv(27)),
             (49, _) => self.gpu().named_pipeline("chain-coop-conv7x7", || crate::quant::shaders::coop_conv(49)),

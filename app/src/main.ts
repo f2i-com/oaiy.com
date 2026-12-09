@@ -21,7 +21,7 @@ import { OUTREACH_TOOL_NAMES, outreachTools } from './outreachTools';
 import { confirmOutreach } from './ui/outreach';
 import { personState } from './ui/chat/outreachCard';
 import { rememberComputers, rememberToolTitles } from './ui/chat/tools';
-import { thinksAs, type Reasoning, type Turn } from './agent/protocol';
+import { isLocalLike, thinksAs, type Reasoning, type Turn } from './agent/protocol';
 import { thinkingChoiceWords, thinkingReachNote } from './ui/chat/thinking';
 import { UNPAIRED, diffModules, followModules, isOn, readModules, sessionShown, whyOff, type Modules } from './modules';
 import { flowSessionTools, flowToolHooks, readFlowStore, type FlowTool } from './desktop/flowTools';
@@ -287,6 +287,8 @@ async function main(): Promise<void> {
   let macLoading: string | null = null;
   /** OAIY's discovery document as last read: its engine's language models and its eGPU, for the header's pickers. */
   let engineFound: Extract<Discovery, { state: 'found' }> | null = null;
+  /** When OAIY's discovery document was last fetched (ms), so runs and focus return pick up default-model changes promptly. */
+  let engineTriedAt = 0;
   /**
    * OAIY's engines did not answer when last looked at (stopped, or not started yet): the model menu says so, rather
    * than what their discovery document said while they ran. Looked at again until they answer (see lookAtEngine).
@@ -440,6 +442,7 @@ async function main(): Promise<void> {
     // (Codex's default, if it is needed, is looked up by the run's preparation after this, once.)
     if (desktop && !desktopProblem && k !== 'call' && Date.now() - agentModelAt > 15_000) await followAgentModel(2000, false);
     if (agentModel.source === 'engine' && !activeProvider()) await lookAgainForOaiy();
+    else if (k !== 'call' && Date.now() - engineTriedAt > (engineAway ? 15_000 : 1_000)) await refreshEngine(1500);
   };
   /**
    * Before a run of a conversation of `kind`: on ChatGPT with no model named,
@@ -1049,11 +1052,12 @@ async function main(): Promise<void> {
     if (changed) renderChips();
   }
 
-  /** OAIY's discovery document read again, after a change made here: the pickers and the providers that follow Engines. */
-  async function refreshEngine(): Promise<void> {
-    const origin = engineFound?.origin;
+  /** OAIY's discovery document read again, after a change made here or in Engines: pickers, providers and media defaults. */
+  async function refreshEngine(timeoutMs = 3000): Promise<void> {
+    const origin = engineFound?.origin ?? whereToFollow({ host: HOST, discovered: media.discovered?.origin });
     if (!origin) return;
-    const found = await discoverOaiy(origin, media.apiKey, undefined, 3000).catch(() => null);
+    engineTriedAt = Date.now();
+    const found = await discoverOaiy(origin, media.apiKey, undefined, timeoutMs).catch(() => null);
     if (found?.state === 'found') followEngine(found);
   }
 
@@ -1115,6 +1119,7 @@ async function main(): Promise<void> {
     try {
       if (desktop) {
         await desktop.chooseEngineModel(model, AbortSignal.timeout(15_000));
+        own.modelId = model;
         own.followEngine = true;
       } else {
         own.modelId = model;
@@ -1367,7 +1372,10 @@ async function main(): Promise<void> {
         // On a local model the person's own conversations list the everyday tools and find the rest, guides as
         // results: a short prompt that stays the same, which the engine reads once and keeps (a call, a text or a
         // flow's task keeps its own short list).
-        discoverTools: () => (kind() === 'project' || kind() === 'runner') && agentProvider(kind())?.type === 'local',
+        discoverTools: () => {
+          const p = agentProvider(kind());
+          return (kind() === 'project' || kind() === 'runner') && !!p && isLocalLike(p);
+        },
         // A run that started calls is not pushed on by its plan while they are going on (the place is the one its campaigns are started from).
         waitingOnCall: () => (kind() === 'runner' || kind() === 'project') && !!outreach?.callLiveFor(place().meta.id),
         prepare: prepareFor(kind),
@@ -1419,6 +1427,16 @@ async function main(): Promise<void> {
         ...(withPreview ? { preview } : {}),
         compactAt: () => agentSettings.compactAt,
         media: () => media,
+        supportsVision: () => {
+          const p = agentProvider(kind());
+          if (!p || p.serverKind !== 'oaiy' || !engineFound) return undefined;
+          try {
+            if (p.baseUrl && originOf(p.baseUrl) !== engineFound.origin) return undefined;
+          } catch {
+            return undefined;
+          }
+          return engineFound.llm.details.find((m) => m.id === p.modelId)?.vision;
+        },
         subAgents: () => {
           const p = agentProvider(kind());
           const window = p ? contextWindow(p).tokens : agentSettings.subAgentTokens;
@@ -1880,6 +1898,7 @@ async function main(): Promise<void> {
   };
 
   const editSettings = async () => {
+    if (!engineAway && Date.now() - engineTriedAt > 3_000) await refreshEngine(500);
     // (in OAIY's window the dialog can show OAIY's own Settings, where the Agent's AI is chosen: the person's own
     // press, through the control API's ui_open, as their conversation's Contact button opens the Contacts page)
     const openOaiySettings = IN_OAIY && control ? (): void => void control!.call('project', 'ui_open', { view: 'settings' }, AbortSignal.timeout(8_000)).catch(() => undefined) : undefined;
@@ -2880,9 +2899,24 @@ With that done, Settings → Images, video and audio → Find OAIY sets it up.`)
    */
   function followEngine(found: Extract<Discovery, { state: 'found' }>): void {
     engineFound = found;
+    engineTriedAt = Date.now();
     // (they answered: not away, and not looked at again for that)
     engineAway = false;
     clearTimeout(engineLook);
+    let mediaOrigin = '';
+    try {
+      mediaOrigin = media.baseUrl.trim() ? originOf(media.baseUrl) : '';
+    } catch {
+      /* keep empty when media.baseUrl is not a valid URL */
+    }
+    if (media.discovered?.origin === found.origin || !media.baseUrl.trim() || mediaOrigin === found.origin) {
+      const merged = mergeDiscovered(media, found.media);
+      const stripAt = (m: typeof media) => ({ ...m, discovered: m.discovered ? { ...m.discovered, at: 0 } : undefined });
+      if (JSON.stringify(stripAt(merged)) !== JSON.stringify(stripAt(media))) {
+        media = merged;
+        void saveMedia(media);
+      }
+    }
     let changed = false;
     for (const p of providers) {
       let origin = '';
@@ -2896,10 +2930,16 @@ With that done, Settings → Images, video and audio → Find OAIY sets it up.`)
         p.followEngine = true;
         changed = true;
       }
-      if (!p.followEngine || p.modelId === found.llm.default) continue;
-      p.modelId = found.llm.default;
-      if (found.llm.contextTokens) p.detectedContext = { model: found.llm.default, tokens: found.llm.contextTokens, how: "OAIY's engine", at: Date.now() };
-      changed = true;
+      if (p.followEngine && p.modelId !== found.llm.default) {
+        p.modelId = found.llm.default;
+        changed = true;
+      }
+      const loadedModel = found.llm.details.find((m) => m.loaded)?.id;
+      const ctxMatchesModel = !loadedModel || p.modelId === loadedModel;
+      if (p.modelId && found.llm.contextTokens && ctxMatchesModel && (p.detectedContext?.tokens !== found.llm.contextTokens || p.detectedContext?.model !== p.modelId)) {
+        p.detectedContext = { model: p.modelId, tokens: found.llm.contextTokens, how: "OAIY's engine", at: Date.now() };
+        changed = true;
+      }
     }
     if (changed) void saveProviders(providers, activeId);
     renderChips();
@@ -3002,9 +3042,9 @@ With that done, Settings → Images, video and audio → Find OAIY sets it up.`)
   // computer just paired in Networking is in the model menu then, not at the minute's look, and the engine is as it is.
   let backAt = 0;
   const lookOnReturn = () => {
-    if (!desktop || Date.now() - backAt < 5000) return;
+    if (Date.now() - backAt < 2000) return;
     backAt = Date.now();
-    void followAgentModel();
+    if (desktop) void followAgentModel();
     void refreshEngine();
   };
   window.addEventListener('focus', lookOnReturn);

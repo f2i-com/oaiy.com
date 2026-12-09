@@ -38,7 +38,7 @@ const LLAMA_CHUNK: usize = 2048;
 /// pictures; its prompt as that template writes it (the system's text, then its tools with Qwen3's preamble and an
 /// example call; a call after the reply's text a blank line on).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Pictures { Qwen, MiniCpmV, Qwen3Vl, None }
+pub enum Pictures { Qwen, Qwen4, MiniCpmV, Qwen3Vl, None }
 
 /// Whether a GGUF's chat template is ChatML that writes Qwen's XML calls (`<tool_call>` around `<function=…>` and
 /// `<parameter=…>`) and opens its replies' `<think>` blocks: a model the Qwen engine can serve whatever its layers'
@@ -103,12 +103,12 @@ fn content(value: Option<&Json>, images: &mut Vec<Json>, style: Pictures) -> Res
                             return Err("this model reads text only, and a message holds an image".into());
                         }
                         images.push(rec);
-                        out.push(match style { Pictures::Qwen | Pictures::Qwen3Vl | Pictures::None => IMAGE, Pictures::MiniCpmV => "<|image_pad|>" }.to_owned());
+                        out.push(match style { Pictures::Qwen | Pictures::Qwen4 | Pictures::Qwen3Vl | Pictures::None => IMAGE, Pictures::MiniCpmV => "<|image_pad|>" }.to_owned());
                     }
                     _ => return Err("unsupported Qwen content block".into()),
                 }
             }
-            Ok(match style { Pictures::Qwen | Pictures::Qwen3Vl | Pictures::None => out.concat(), Pictures::MiniCpmV => out.join("\n").trim().to_owned() })
+            Ok(match style { Pictures::Qwen | Pictures::Qwen4 | Pictures::Qwen3Vl | Pictures::None => out.concat(), Pictures::MiniCpmV => out.join("\n").trim().to_owned() })
         }
         _ => Err("message content must be text or blocks".into()),
     }
@@ -140,6 +140,9 @@ pub fn chatml_prompt(msgs: &[Json], opts: &Options, system: Option<&str>) -> Res
 
 /// [`chat_prompt`], its pictures standing as `style` has them.
 pub fn chat_prompt_as(msgs: &[Json], opts: &Options, style: Pictures) -> Result<Encoded, String> {
+    if style == Pictures::Qwen4 {
+        return chat_prompt_qwen4(msgs, opts);
+    }
     let mut prompt = String::new();
     let mut images = Vec::new();
     for (i,m) in msgs.iter().enumerate() {
@@ -226,6 +229,146 @@ pub fn chat_prompt_as(msgs: &[Json], opts: &Options, style: Pictures) -> Result<
     }
     prompt.push_str("<|im_start|>assistant\n<think>\n");
     if opts.mode != Mode::Thinking { prompt.push_str("\n</think>\n\n"); }
+    Ok(Encoded { prompt, images })
+}
+
+/// Official Qwen4 chat encoding (`encoding_qwen4.py` / `tokenizer.chat_template`):
+/// - Leading system control message `Reasoning effort is set to {off|low|high|xhigh}.` plus `# Tools` block when tools are present.
+/// - Subsequent user-supplied `system`/`developer` messages rendered as `<|im_start|>system\n{text}<|im_end|>\n`.
+/// - `tool` messages rendered as `<|im_start|>tool\n{text}\n<|im_end|>\n`.
+/// - `assistant` turns rendered as `<|im_start|>assistant\n<think>{reasoning}</think>{content}{tool_calls}<|im_end|>\n`.
+/// - Generation prompt opens `<|im_start|>assistant\n<think>` (or `<think></think>` when effort is `off`).
+fn chat_prompt_qwen4(msgs: &[Json], opts: &Options) -> Result<Encoded, String> {
+    let effort = if opts.mode != Mode::Thinking {
+        "off"
+    } else if opts.effort <= BRIEF_EFFORT {
+        "low"
+    } else if opts.effort <= 75 {
+        "high"
+    } else {
+        "xhigh"
+    };
+    let mut prompt = format!("<|im_start|>system\nReasoning effort is set to {effort}.");
+    let tools: Vec<&Json> = msgs
+        .iter()
+        .filter(|m| matches!(m.get("role").and_then(Json::as_str), Some("system" | "developer")))
+        .filter_map(|m| m.get("tools").and_then(Json::as_array))
+        .flatten()
+        .collect();
+    if !tools.is_empty() {
+        prompt.push_str("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+        for t in &tools {
+            if t.get("type").and_then(Json::as_str) == Some("function") && t.get("function").is_some() {
+                prompt.push_str(&t.to_python_json());
+            } else if let Some(f) = t.get("function") {
+                prompt.push_str(&Json::obj([("type", Json::str("function")), ("function", f.clone())]).to_python_json());
+            } else {
+                prompt.push_str(&Json::obj([("type", Json::str("function")), ("function", (*t).clone())]).to_python_json());
+            }
+            prompt.push('\n');
+        }
+        prompt.push_str("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+    }
+    prompt.push_str("<|im_end|>\n");
+
+    let last_user = msgs
+        .iter()
+        .rposition(|m| m.get("role").and_then(Json::as_str) == Some("user"));
+    let mut images = Vec::new();
+    for (i, m) in msgs.iter().enumerate() {
+        let raw_role = m.get("role").and_then(Json::as_str).unwrap_or("user");
+        let role = if raw_role == "developer" { "system" } else { raw_role };
+        if !matches!(role, "system" | "user" | "assistant" | "tool") {
+            return Err("unsupported Qwen message role".into());
+        }
+        let before = images.len();
+        let text = content(m.get("content_blocks").or_else(|| m.get("content")), &mut images, Pictures::Qwen4)?;
+        if role == "system" && images.len() != before {
+            return Err("Qwen system messages cannot contain images".into());
+        }
+        match role {
+            "system" => {
+                let mut sys = text;
+                if let Some(rf) = m.get("response_format") {
+                    let instr = match rf.get("type").and_then(Json::as_str) {
+                        Some("json_object") => Some("Respond with a valid JSON object.".to_owned()),
+                        Some("json_schema") => Some(match rf.get("json_schema") {
+                            Some(js) => format!("Respond with valid JSON matching this schema:\n{}", js.to_python_json()),
+                            None => "Respond with valid JSON matching the requested schema.".to_owned(),
+                        }),
+                        _ => None,
+                    };
+                    if let Some(instr) = instr {
+                        if !sys.is_empty() {
+                            sys.push_str("\n\n");
+                        }
+                        sys.push_str(&instr);
+                    }
+                }
+                // Skip the synthetic empty system message inserted solely to carry `tools`.
+                if sys.is_empty() && (m.get("tools").is_some() || m.get("response_format").is_some()) {
+                    continue;
+                }
+                prompt.push_str(&format!("<|im_start|>system\n{sys}<|im_end|>\n"));
+            }
+            "user" => {
+                prompt.push_str(&format!("<|im_start|>user\n{text}<|im_end|>\n"));
+            }
+            "tool" => {
+                prompt.push_str(&format!("<|im_start|>tool\n{text}\n<|im_end|>\n"));
+            }
+            "assistant" => {
+                let keep_reasoning = !opts.drop_thinking || last_user.is_none_or(|lu| i >= lu);
+                let reasoning = if keep_reasoning {
+                    match m.get("reasoning_content").or_else(|| m.get("reasoning")) {
+                        Some(Json::Str(s)) => s.trim().to_owned(),
+                        Some(v @ Json::Arr(_)) => {
+                            let mut r_imgs = Vec::new();
+                            let r_text = content(Some(v), &mut r_imgs, Pictures::Qwen4)?;
+                            if !r_imgs.is_empty() {
+                                return Err("Qwen assistant reasoning_content cannot contain images".into());
+                            }
+                            r_text.trim().to_owned()
+                        }
+                        _ => String::new(),
+                    }
+                } else {
+                    String::new()
+                };
+                prompt.push_str("<|im_start|>assistant\n<think>");
+                prompt.push_str(&reasoning);
+                prompt.push_str("</think>");
+                prompt.push_str(text.trim());
+                if let Some(calls) = m.get("tool_calls").and_then(Json::as_array) {
+                    for call in calls {
+                        let f = call.get("function").unwrap_or(call);
+                        let name = f.get("name").and_then(Json::as_str).ok_or("tool call without name")?;
+                        identifier(name)?;
+                        let args = match f.get("arguments") {
+                            Some(Json::Str(s)) if s.trim().is_empty() => Json::Obj(vec![]),
+                            Some(Json::Str(s)) => Json::parse(s.as_bytes()).map_err(|e| e.to_string())?,
+                            Some(Json::Null) | None => Json::Obj(vec![]),
+                            Some(v) => v.clone(),
+                        };
+                        let Json::Obj(args) = args else { return Err("tool arguments must be an object".into()); };
+                        prompt.push_str(&format!("<tool_call>\n<function={name}>\n"));
+                        for (k, v) in args {
+                            identifier(&k)?;
+                            let value = v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_python_json());
+                            prompt.push_str(&format!("<parameter={k}>\n{value}\n</parameter>\n"));
+                        }
+                        prompt.push_str("</function>\n</tool_call>");
+                    }
+                }
+                prompt.push_str("<|im_end|>\n");
+            }
+            _ => unreachable!(),
+        }
+    }
+    prompt.push_str("<|im_start|>assistant\n<think>");
+    if opts.mode != Mode::Thinking {
+        prompt.push_str("</think>");
+    }
     Ok(Encoded { prompt, images })
 }
 
@@ -342,6 +485,7 @@ fn without_special_token(s: &str) -> &str {
 fn find_call_outside_thinking(text: &str, mut in_thought: bool) -> Result<Option<usize>, String> {
     const THINK_OPEN: &str = "<think>";
     const THINK_CLOSE: &str = "</think>";
+    let mut thought_closed = false;
     let mut i = 0usize;
     while i < text.len() {
         let tail = &text[i..];
@@ -351,8 +495,9 @@ fn find_call_outside_thinking(text: &str, mut in_thought: bool) -> Result<Option
             };
             i += rel + THINK_CLOSE.len();
             in_thought = false;
+            thought_closed = true;
         } else {
-            let think_rel = tail.find(THINK_OPEN);
+            let think_rel = if thought_closed { None } else { tail.find(THINK_OPEN) };
             let call_rel = tail.find("<tool_call");
             match (think_rel, call_rel) {
                 (Some(t), Some(c)) if t < c => {
@@ -375,6 +520,150 @@ fn find_call_outside_thinking(text: &str, mut in_thought: bool) -> Result<Option
         }
     }
     Ok(None)
+}
+
+/// Returns `true` when `s` begins with a syntactically valid `<parameter=ident>` tag.
+fn starts_with_param_tag(s: &str) -> bool {
+    s.strip_prefix("<parameter=")
+        .and_then(|rest| rest.split_once('>'))
+        .is_some_and(|(key, _)| identifier(key).is_ok())
+}
+
+/// Split at the closing `</parameter>` that ends the current parameter value, skipping literal
+/// `</parameter>` tags embedded inside code/text arguments unless no structural terminator exists.
+fn split_parameter_end(s: &str) -> Option<(&str, &str)> {
+    const CLOSE: &str = "</parameter>";
+    let mut from = 0;
+    while let Some(rel) = s[from..].find(CLOSE) {
+        let at = from + rel;
+        let tail = &s[at + CLOSE.len()..];
+        let after = tail.trim_start();
+        if after.is_empty() || starts_with_param_tag(after) || after.starts_with("</function>") {
+            return Some((&s[..at], tail));
+        }
+        from = at + CLOSE.len();
+    }
+    s.split_once(CLOSE)
+}
+
+/// Split at the closing `</tool_call>` that terminates a Qwen JSON or XML call block, skipping
+/// literal `</tool_call>` strings embedded inside arguments while preserving suffix-error checks.
+fn split_tool_call_end(s: &str) -> Option<(&str, &str)> {
+    const CLOSE: &str = "</tool_call>";
+    let json_form = s.trim_start().starts_with('{');
+    let mut from = 0;
+    while let Some(rel) = s[from..].find(CLOSE) {
+        let at = from + rel;
+        let block = &s[..at];
+        let tail = &s[at + CLOSE.len()..];
+        let trimmed_block = block.trim_end();
+        let valid_end = if json_form {
+            trimmed_block.ends_with('}')
+        } else {
+            trimmed_block.ends_with("</function>") || trimmed_block.ends_with("</parameter>")
+        };
+        let after = tail.trim_start();
+        if valid_end && (after.is_empty() || after.starts_with("<tool_call>")) {
+            return Some((block, tail));
+        }
+        from = at + CLOSE.len();
+    }
+    s.split_once(CLOSE)
+}
+
+/// Returns `true` for an explicitly declared JSON Schema property with no type/union/value constraint (`{}`).
+fn schema_untyped(prop: Option<&Json>) -> bool {
+    let Some(Json::Obj(_)) = prop else { return false };
+    let prop = prop.unwrap();
+    !["type", "anyOf", "oneOf", "allOf", "enum", "const", "properties", "items"]
+        .iter()
+        .any(|k| prop.get(k).is_some())
+}
+
+/// Returns `(accepts_string, accepts_null, accepts_bool)` for a JSON Schema property, supporting
+/// single `type`, nullable type arrays (`["boolean", "null"]`), `enum`/`const`, and `anyOf`/`oneOf`
+/// unions (bounded recursion depth).
+fn schema_value_kinds(prop: Option<&Json>) -> (bool, bool, bool) {
+    fn inner(prop: Option<&Json>, depth: usize) -> (bool, bool, bool) {
+        if depth >= 16 {
+            return (false, false, false);
+        }
+        let Some(prop) = prop else { return (false, false, false) };
+        let mut s = false;
+        let mut n = false;
+        let mut bo = false;
+        if let Some(typ) = prop.get("type") {
+            match typ {
+                Json::Str(t) => {
+                    if t == "string" { s = true; }
+                    if t == "null" { n = true; }
+                    if t == "boolean" { bo = true; }
+                }
+                Json::Arr(a) => {
+                    for t in a {
+                        if t.as_str() == Some("string") { s = true; }
+                        if t.as_str() == Some("null") { n = true; }
+                        if t.as_str() == Some("boolean") { bo = true; }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(values) = prop.get("enum").and_then(Json::as_array) {
+            for v in values {
+                match v {
+                    Json::Str(_) => s = true,
+                    Json::Null => n = true,
+                    Json::Bool(_) => bo = true,
+                    _ => {}
+                }
+            }
+        }
+        match prop.get("const") {
+            Some(Json::Str(_)) => s = true,
+            Some(Json::Null) => n = true,
+            Some(Json::Bool(_)) => bo = true,
+            _ => {}
+        }
+        for key in ["anyOf", "oneOf"] {
+            if let Some(branches) = prop.get(key).and_then(Json::as_array) {
+                for b in branches {
+                    let (bs, bn, bb) = inner(Some(b), depth + 1);
+                    s |= bs;
+                    n |= bn;
+                    bo |= bb;
+                }
+            }
+        }
+        if let Some(branches) = prop.get("allOf").and_then(Json::as_array) {
+            let mut saw_typed = false;
+            let mut all_s = true;
+            let mut all_n = true;
+            let mut all_b = true;
+            for b in branches {
+                if !schema_untyped(Some(b)) {
+                    let (bs, bn, bb) = inner(Some(b), depth + 1);
+                    saw_typed = true;
+                    all_s &= bs;
+                    all_n &= bn;
+                    all_b &= bb;
+                }
+            }
+            if saw_typed {
+                s |= all_s;
+                n |= all_n;
+                bo |= all_b;
+            }
+        }
+        (s, n, bo)
+    }
+    inner(prop, 0)
+}
+
+#[cfg(test)]
+fn schema_string_null(prop: Option<&Json>) -> (bool, bool) {
+    let (s, n, _) = schema_value_kinds(prop);
+    (s, n)
 }
 
 /// Convert a complete, schema-typed native call to the server's existing
@@ -402,7 +691,7 @@ fn normalize_in(text: &str, tools: &[Json], started_in_thought: bool) -> Result<
     let mut rest = &text[at + "<tool_call>".len()..];
     let mut out = format!("{prefix}<{DSML} calls>");
     loop {
-        let (block, tail) = rest.split_once("</tool_call>").ok_or("incomplete Qwen tool call")?;
+        let (block, tail) = split_tool_call_end(rest).ok_or("incomplete Qwen tool call")?;
         // (Qwen3's and Qwen3-VL's own form: `{"name": ..., "arguments": {...}}` in the call's tags)
         if block.trim().starts_with('{') {
             out.push_str(&json_call(block, tools)?);
@@ -423,14 +712,29 @@ fn normalize_in(text: &str, tools: &[Json], started_in_thought: bool) -> Result<
             let p = params.strip_prefix("<parameter=").ok_or("unexpected content in function call")?;
             let (key, value) = p.split_once('>').ok_or("incomplete parameter tag")?;
             identifier(key)?;
-            if !seen.insert(key) { return Err("duplicate Qwen parameter".into()); }
-            let (value, tail) = value.split_once("</parameter>").ok_or("incomplete parameter value")?;
+            if !seen.insert(key) { return Err(format!("duplicate Qwen parameter `{key}` in `{name}`")); }
+            let (value, tail) = split_parameter_end(value).ok_or("incomplete parameter value")?;
             // Remove only the template's framing newline, preserving string whitespace.
             let value = value.strip_prefix('\n').unwrap_or(value);
             let value = value.strip_suffix('\n').unwrap_or(value);
-            let typ = schema.get("parameters").and_then(|p| p.get("properties")).and_then(|p| p.get(key)).and_then(|p|p.get("type"));
-            let is_string = typ.and_then(Json::as_str) == Some("string") || typ.and_then(Json::as_array).is_some_and(|a| a.iter().any(|t| t.as_str() == Some("string")));
-            let raw = if is_string { value.to_owned() } else { Json::parse(value.trim().as_bytes()).map_err(|e| format!("invalid JSON parameter {key}: {e}"))?.to_json() };
+            let prop = schema.get("parameters").and_then(|p| p.get("properties")).and_then(|p| p.get(key));
+            let (accepts_string, accepts_null, accepts_bool) = schema_value_kinds(prop);
+            let trimmed = value.trim();
+            let (is_string, raw) = if accepts_null && trimmed == "null" {
+                (false, "null".to_owned())
+            } else if accepts_string {
+                (true, value.to_owned())
+            } else if accepts_bool && (trimmed == "True" || trimmed == "False") {
+                // Qwen3/Qwen4 XML tool calls frequently emit Python-capitalized booleans.
+                (false, if trimmed == "True" { "true" } else { "false" }.to_owned())
+            } else if schema_untyped(prop) {
+                match Json::parse(trimmed.as_bytes()) {
+                    Ok(parsed) => (false, parsed.to_json()),
+                    Err(_) => (true, value.to_owned()),
+                }
+            } else {
+                (false, Json::parse(trimmed.as_bytes()).map_err(|e| format!("invalid JSON parameter {key}: {e}"))?.to_json())
+            };
             if name.contains(DSML) || key.contains(DSML) || raw.contains(DSML) {
                 return Err("unexpected DSML in Qwen output".into());
             }
@@ -509,6 +813,7 @@ struct NativeStream {
     calls: Calls,
     started_in_thought: bool,
     in_thought: bool,
+    thought_closed: bool,
     thought_scan: usize,
 }
 
@@ -579,6 +884,7 @@ impl NativeStream {
                     if let Some(rel) = tail.find(THINK_CLOSE) {
                         self.thought_scan += rel + THINK_CLOSE.len();
                         self.in_thought = false;
+                        self.thought_closed = true;
                     } else {
                         let held = (1..THINK_CLOSE.len())
                             .rev()
@@ -588,7 +894,7 @@ impl NativeStream {
                         break;
                     }
                 } else {
-                    let think_rel = tail.find(THINK_OPEN);
+                    let think_rel = if self.thought_closed { None } else { tail.find(THINK_OPEN) };
                     let call_rel = tail.find(start);
                     match (think_rel, call_rel) {
                         (Some(t), Some(c)) if t < c => {
@@ -607,7 +913,8 @@ impl NativeStream {
                         }
                         (None, None) => {
                             let mut held = 0usize;
-                            for marker in [THINK_OPEN, tag] {
+                            let markers: &[&str] = if self.thought_closed { &[tag] } else { &[THINK_OPEN, tag] };
+                            for &marker in markers {
                                 let h = (1..marker.len())
                                     .rev()
                                     .find(|&n| tail.ends_with(&marker[..n]))
@@ -966,17 +1273,17 @@ impl Hybrid {
         // prompt and a step already, which made the steps' kernels)
         #[cfg(feature = "webgpu")]
         if let Self::Flash(f) = self {
-            return f.rest_layers().0 == 0;
+            return f.rest_layers().0 == 0 && f.host_layers() == 0;
         }
         matches!(self, Self::Qwen35(Model::Qwen35(m)) if m.backend.chain().is_some())
     }
-    /// Whether a prompt's chunks go to [`Self::forward_chunks`] together: Flash-Next over several GPUs, a chained
-    /// Qwen3.5 hybrid. (One card that runs every layer's experts gains nothing by it: 3.1 to 3.5 s for 4,086 tokens
-    /// either way, and two chunks' vectors and scratch at once are 1.5 GiB more of a card that has none to spare.)
+    /// Whether a prompt's chunks go to [`Self::forward_chunks`] together: Flash-Next over several GPUs
+    /// (or on one GPU with headroom, enabling background PLE prefetch and in-run checkpoint taps),
+    /// a chained Qwen3.5 hybrid, or a split Llama.
     fn pipelines(&self) -> bool {
         #[cfg(feature = "webgpu")]
         if let Self::Flash(f) = self {
-            return f.devices_len() > 1;
+            return f.devices_len() > 1 || f.can_pipeline_single();
         }
         matches!(self, Self::Qwen35(Model::Qwen35(m)) if m.backend.chain().is_some()) || matches!(self, Self::Qwen35(Model::Llama(m)) if m.split())
     }
@@ -1161,13 +1468,7 @@ impl Calls {
     /// A complete reply's calls in the server's tool markup.
     fn normalize_in(self, text: &str, tools: &[Json], started_in_thought: bool) -> Result<String, String> {
         match self {
-            Calls::Qwen => {
-                if started_in_thought {
-                    normalize_in(text, tools, true)
-                } else {
-                    normalize(text, tools)
-                }
-            }
+            Calls::Qwen => normalize_in(text, tools, started_in_thought),
             Calls::Lfm2 => crate::engines::lfm2::normalize_in(text, tools, started_in_thought),
         }
     }
@@ -1246,7 +1547,7 @@ impl QwenEngine {
             // was, every request after failed the same way until the engine was started again.
             if no_room(&result) && !self.replying {
                 if self.log { eprintln!("  Qwen: the GPU had no room for this request; what the model keeps there between requests let go, and the request run again"); }
-                self.kv.reset(); self.covered.clear();
+                self.kv.reset(); self.covered.clear(); self.checkpoints.clear();
                 self.model.let_go_of_spare(true);
                 result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.generate(&job)));
             }
@@ -1262,7 +1563,15 @@ impl QwenEngine {
                 self.model.let_go_of_spare(result.is_err());
             }
             let error = match result { Ok(Ok(())) => None, Ok(Err(e)) => Some(e), Err(_) => Some(past.unwrap_or_else(|| "native Qwen inference failed".into())) };
-            if let Some(e) = error { self.kv.reset(); self.covered.clear(); let _ = job.events.send(Event::Error(e)); }
+            if let Some(e) = error {
+                let keep_kv = e.starts_with("tool_contract_error:") && self.kv.len == self.covered.len();
+                if !keep_kv {
+                    self.kv.reset();
+                    self.covered.clear();
+                    self.checkpoints.clear();
+                }
+                let _ = job.events.send(Event::Error(e));
+            }
             if job.forget {
                 // An incognito request keeps its state for the next incognito request of
                 // its session (of none, where it named none), in memory only (nothing of
@@ -1426,7 +1735,16 @@ impl QwenEngine {
         let hybrid = &self.model;
         // Checkpoints and disk states are the Qwen3.5 hybrid's (Flash-Next continues from memory only).
         let model = hybrid.qwen35();
-        let stops = checkpoint_positions(&job.prompt, hybrid.tokenizer()?.token_id("<|im_start|>"));
+        let tok_ref = hybrid.tokenizer()?;
+        let stops = checkpoint_positions(&job.prompt, tok_ref.token_id("<|im_start|>"));
+        // Qwen4 prepends a short `<|im_start|>system\nReasoning effort is set to ...` control turn
+        // before any user-supplied system prompt; when a second leading system turn is present,
+        // protect its end (`stops[1]`) as `base` so LRU eviction preserves the real system prompt.
+        let sys_prefix = tok_ref.encode("<|im_start|>system\n", false).ok();
+        let base_stop = match (stops.first().copied(), stops.get(1).copied(), sys_prefix.as_deref()) {
+            (Some(s0), Some(s1), Some(pfx)) if !pfx.is_empty() && job.prompt.get(s0..).is_some_and(|rest| rest.starts_with(pfx)) => Some(s1),
+            (first, _, _) => first,
+        };
         let to_disk = disk_positions(&stops, keys.len());
         let common = self.covered.iter().zip(&keys).take_while(|(a,b)| a==b).count();
         // An attention suffix overwritten by a different branch cannot support
@@ -1459,7 +1777,7 @@ impl QwenEngine {
                         // another batching history, so old recurrent-only states
                         // must not be mixed with this attention snapshot.
                         self.checkpoints.clear();
-                        self.checkpoints.push((saved.clone(), RecurrentSnapshot::from_snapshot(&snap), stops.first() == Some(&snap.pos)));
+                        self.checkpoints.push((saved.clone(), RecurrentSnapshot::from_snapshot(&snap), base_stop == Some(snap.pos)));
                         self.covered = saved; start = snap.pos; source = "disk";
                     }
                     Err(e) => { if self.log { eprintln!("Qwen checkpoint skipped: {e}"); } }
@@ -1473,7 +1791,7 @@ impl QwenEngine {
                     Ok(()) => {
                         // (as above: the attention's rows are the disk's now, so no older checkpoint goes with them)
                         self.checkpoints.clear();
-                        self.checkpoints.push((saved.clone(), RecurrentSnapshot::from_snapshot(&snap), stops.first() == Some(&snap.pos)));
+                        self.checkpoints.push((saved.clone(), RecurrentSnapshot::from_snapshot(&snap), base_stop == Some(snap.pos)));
                         self.covered = saved; start = snap.pos; source = "disk";
                     }
                     Err(e) => { if self.log { eprintln!("Qwen checkpoint skipped: {e}"); } }
@@ -1559,7 +1877,7 @@ impl QwenEngine {
                     logits = Some(out);
                     for tap in kept {
                         if self.log { eprintln!("  Qwen checkpoint: {} tokens; from inside the run (after a picture)", tap.at); }
-                        let base = stops.first() == Some(&tap.at);
+                        let base = base_stop == Some(tap.at);
                         self.checkpoints.push((keys[..tap.at].to_vec(), RecurrentSnapshot::tapped(tap.at, tap.states, tap.convs), base));
                         trim_checkpoints(&mut self.checkpoints);
                     }
@@ -1568,7 +1886,7 @@ impl QwenEngine {
                     logits = Some(out);
                     for tap in kept {
                         if self.log { eprintln!("  Qwen checkpoint: {} tokens; from inside the run", tap.at); }
-                        let base = stops.first() == Some(&tap.at);
+                        let base = base_stop == Some(tap.at);
                         self.checkpoints.push((keys[..tap.at].to_vec(), RecurrentSnapshot::tapped(tap.at, tap.states, tap.convs), base));
                         trim_checkpoints(&mut self.checkpoints);
                     }
@@ -1604,7 +1922,7 @@ impl QwenEngine {
             let began = std::time::Instant::now();
             if stops.contains(&pos) && !self.checkpoints.iter().any(|(saved, _, _)| saved == &keys[..pos]) {
                 if self.log { eprintln!("  Qwen checkpoint: {pos} tokens; disk={}", self.disk.is_some()); }
-                let base = stops.first() == Some(&pos);
+                let base = base_stop == Some(pos);
                 // (the disk's state of it is made once the reply is out, from this and the attention cache)
                 let snap = RecurrentSnapshot::capture_later(&self.kv, model.map(|m| &m.backend));
                 self.checkpoints.push((keys[..pos].to_vec(), snap, base));
@@ -1629,6 +1947,9 @@ impl QwenEngine {
         let mut thinking = job.think_budget.is_some() && in_thought;
         // Whether the reply has had its thought (the prompt's, or one the model opened itself): a reply has one.
         let mut thought_seen = in_thought;
+        let last_turn_start = job.prompt.iter().rposition(|&t| t == eos).map_or(0, |p| p + 1);
+        let mut thought_closed = opened.is_some_and(|at| at >= last_turn_start) && !in_thought;
+        let mut seen_output = false;
         // At the budget: the closing words (the job's `think_closing`) and then `</think>`, one a step, in place of what the
         // model would say; `closing` holds what is still to come of them.
         let mut closing: std::collections::VecDeque<u32> = Default::default();
@@ -1637,6 +1958,9 @@ impl QwenEngine {
         let mut decoded = String::with_capacity(4096);
         let mut utf8_pending: Vec<u8> = Vec::with_capacity(8);
         let mut stream = NativeStream::with_thinking(self.calls, in_thought);
+        if thought_closed {
+            stream.thought_closed = true;
+        }
         // The reply's prose (past its thought, outside its tool calls, where code rightly repeats): its recent tokens,
         // for its repeat, presence and frequency penalties (`crate::engines::job::penalize_reply`).
         let (mut in_call, mut prose) = (false, std::collections::VecDeque::<u32>::new());
@@ -1691,18 +2015,33 @@ impl QwenEngine {
         let (mut cycles, mut turned) = (crate::guards::repetition::CycleGuard::default(), 0usize);
         self.replying = true;
         let mut cancelled = false;
-        while generated.len() < job.max_tokens && self.kv.len < self.kv.max_len {
+        while generated.len() < job.max_tokens && self.kv.len.saturating_sub(pending.len()) < self.kv.max_len {
             if job.cancel.load(Ordering::Relaxed) {
                 cancelled = true;
                 break;
             }
             let clock = std::time::Instant::now();
             let in_prose = !in_thought && !in_call && crate::engines::job::penalizes(&job.sampling);
+            let mask_eos = thought_seen && !in_thought && !seen_output && !thinking;
+            let mask_rethink = thought_closed && think_start.is_some();
             let mut next = match &logits {
-                Row::Logits(l) if in_prose => {
-                    let mut penalized = l.data().to_vec();
-                    crate::engines::job::penalize_reply(&mut penalized, &prose, &job.sampling);
-                    sample(&penalized, &job.sampling, &mut rng)
+                Row::Logits(l) if in_prose || mask_eos || mask_rethink => {
+                    let mut adjusted = l.data().to_vec();
+                    if in_prose {
+                        crate::engines::job::penalize_reply(&mut adjusted, &prose, &job.sampling);
+                    }
+                    if mask_eos {
+                        if let Some(x) = adjusted.get_mut(eos as usize) { *x = f32::NEG_INFINITY; }
+                        if let Some(te) = tok.eos().and_then(|id| adjusted.get_mut(id as usize)) { *te = f32::NEG_INFINITY; }
+                    }
+                    if mask_rethink {
+                        if let Some(ts) = think_start.and_then(|id| adjusted.get_mut(id as usize)) { *ts = f32::NEG_INFINITY; }
+                    }
+                    if adjusted.iter().any(|v| v.is_finite()) {
+                        sample(&adjusted, &job.sampling, &mut rng)
+                    } else {
+                        logits.sample(&job.sampling, &mut rng)
+                    }
                 }
                 _ => logits.sample(&job.sampling, &mut rng),
             };
@@ -1756,8 +2095,18 @@ impl QwenEngine {
                 }
             }
             let stop = next == eos || Some(next) == tok.eos();
-            // the check ran this token already where it is the next draft; else its rows from here on are undone
-            let ran = !stop && pending.front().is_some_and(|(d, _)| *d == next);
+            // the check ran this token already where it is the next draft; else its rows from here on are undone.
+            // If `next` closes thinking and the prefetched greedy pick after it is an empty EOS or reopened `<think>`,
+            // roll back so the single-token step reads full logits and can mask it cleanly.
+            let draft_ok = !matches!(
+                pending.front(),
+                Some((d, Row::Pick(p)))
+                    if *d == next
+                        && ((Some(*p) == think_start && (thought_closed || (Some(next) == think_end && thought_seen)))
+                            || ((Some(next) == think_end || (thought_seen && !in_thought && !seen_output))
+                                && (*p == eos || Some(*p) == tok.eos())))
+            );
+            let ran = !stop && draft_ok && pending.front().is_some_and(|(d, _)| *d == next);
             if !ran && !pending.is_empty() {
                 let m = drafter.expect("drafts are a drafter's");
                 let clock = std::time::Instant::now();
@@ -1774,25 +2123,42 @@ impl QwenEngine {
                     prose.pop_front();
                 }
             }
+            let just_closed_think = Some(next) == think_end && in_thought;
             if Some(next) == think_end {
                 in_thought = false;
+                if thought_seen {
+                    thought_closed = true;
+                }
             }
             let clock = std::time::Instant::now();
             let prev_len = decoded.len();
-            tok.decode_token_incremental(next, &mut utf8_pending, &mut decoded);
-            if !in_thought && decoded.len() > prev_len {
-                let mut scan = prev_len.saturating_sub(call_overlap);
-                while scan > 0 && !decoded.is_char_boundary(scan) { scan -= 1; }
-                let tail = &decoded[scan..];
-                match (tail.rfind(open_tag), tail.rfind(close)) {
-                    (Some(o), Some(c)) => in_call = o > c,
-                    (Some(_), None) => in_call = true,
-                    (None, Some(_)) => in_call = false,
-                    (None, None) => {}
+            // If greedy GPU `Row::Pick` emits `<think>` after thinking was already closed,
+            // suppress forwarding the literal tag so downstream `StreamParser` cannot flip back to Reasoning.
+            if !(thought_closed && Some(next) == think_start) {
+                tok.decode_token_incremental(next, &mut utf8_pending, &mut decoded);
+            }
+            if !in_thought && !just_closed_think && !seen_output && decoded.len() > prev_len {
+                if decoded[prev_len..].chars().any(|c| !c.is_whitespace()) {
+                    seen_output = true;
                 }
             }
             let delta = stream.push(&decoded, &job.tools, false)?;
             if !delta.is_empty() { let _ = job.events.send(Event::Text(delta)); }
+            if !in_thought && decoded.len() > prev_len {
+                if self.calls == Calls::Qwen && !job.tools.is_empty() {
+                    in_call = stream.call_start_at.is_some();
+                } else {
+                    let mut scan = prev_len.saturating_sub(call_overlap);
+                    while scan > 0 && !decoded.is_char_boundary(scan) { scan -= 1; }
+                    let tail = &decoded[scan..];
+                    match (tail.rfind(open_tag), tail.rfind(close)) {
+                        (Some(o), Some(c)) => in_call = o > c,
+                        (Some(_), None) => in_call = true,
+                        (None, Some(_)) => in_call = false,
+                        (None, None) => {}
+                    }
+                }
+            }
             if let Some((text,start)) = stream.tool_preview(&decoded)? {
                 let _ = job.events.send(Event::ToolPreview { text, start });
             }
@@ -1820,7 +2186,10 @@ impl QwenEngine {
                 // (a greedy request's next rows read back whole where a run nears its limit, for the guard to have
                 // another token to take than the run's: the model's pick alone has none)
                 // (not in a tool call, where a run is stopped and never turned: no other token is wanted there)
-                let pick = greedy && (in_call || !(self.cycles && (cycles.near(turned, 16) || cycles.nested_near(16, opens))));
+                let need_post_think_logits = !draft_ok || (thought_seen && !in_thought && !seen_output && !thinking);
+                let pick = greedy
+                    && !need_post_think_logits
+                    && (in_call || !(self.cycles && (cycles.near(turned, 16) || cycles.nested_near(16, opens))));
                 // its drafts, then the token and them in one check; else the token alone
                 if let Some((at, asked)) = last_check.take().filter(|_| looks_up) {
                     lookup_k = if drafts_taken - at == asked { lookup_most() } else { LOOKUP_DRAFTS.min(lookup_most()) };
@@ -2159,6 +2528,9 @@ fn checkpoint_positions(prompt: &[u32], im_start: Option<u32>) -> Vec<usize> {
         (i > 0 && Some(t) == im_start).then_some(i)).collect();
     let mut stops = vec![prompt.len().saturating_sub(1)];
     stops.extend(boundaries.first().copied());
+    // Qwen4 prepends a short control turn (`Reasoning effort is set to ...`) before the user's
+    // actual system prompt, so also cache after the second turn boundary when present.
+    stops.extend(boundaries.get(1).copied());
     stops.extend(boundaries.last().copied());
     stops.retain(|&p| p > 0 && p < prompt.len());
     stops.sort_unstable(); stops.dedup(); stops

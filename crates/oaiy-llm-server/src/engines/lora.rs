@@ -38,13 +38,18 @@ impl Base {
     fn accepts(&self, base: &str) -> bool {
         match self {
             Self::Qwen27B => base == "Qwen/Qwen3.8-27B" || base.ends_with("/Qwen/Qwen3.8-27B") || base == "orcarouter/OrcaSAQ-2-27B",
-            Self::FlashNext(_) => base == "Qwen/Qwen3.8-Flash-Next" || base.ends_with("/Qwen3.8-Flash-Next"),
+            Self::FlashNext(_) => {
+                base == "Qwen/Qwen3.8-Flash-Next"
+                    || base.ends_with("/Qwen3.8-Flash-Next")
+                    || base == "Qwen/Qwen4-35B-A3B"
+                    || base.ends_with("/Qwen4-35B-A3B")
+            }
         }
     }
     fn names(&self) -> &'static str {
         match self {
             Self::Qwen27B => "Qwen/Qwen3.8-27B or orcarouter/OrcaSAQ-2-27B",
-            Self::FlashNext(_) => "Qwen/Qwen3.8-Flash-Next",
+            Self::FlashNext(_) => "Qwen/Qwen3.8-Flash-Next or Qwen/Qwen4-35B-A3B",
         }
     }
 }

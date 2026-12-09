@@ -49,15 +49,20 @@ fn parse_config(c: &Json, p: &Json, width: usize) -> Result<MmProjConfig> {
     if v.get("out_hidden_size").and_then(Json::as_i64) != Some(width as i64) {
         return Err(bad("unsupported Qwen vision out_hidden_size"));
     }
-    // Qwen3.8-27B's tower, and Qwen3.8-Flash-Next's (the same, into a 2560-wide model).
-    if !matches!((width, c.get("model_type").and_then(Json::as_str)), (5120, Some("qwen3_5")) | (2560, Some("qwen4_exp")))
+    // Qwen3.8-27B (5120), Qwen3.8-Flash-Next (2560), and Qwen4-35B-A3B (2048) share the same ViT.
+    if !matches!(
+        (width, c.get("model_type").and_then(Json::as_str)),
+        (5120, Some("qwen3_5"))
+            | (2560, Some("qwen4_exp" | "qwen4_exp_text"))
+            | (2048, Some("qwen4_moe" | "qwen4_moe_text"))
+    )
         || v.get("hidden_act").and_then(Json::as_str) != Some("gelu_pytorch_tanh")
         || v.get("deepstack_visual_indexes")
             .and_then(Json::as_array)
-            .is_none_or(|a| !a.is_empty())
+            .is_some_and(|a| !a.is_empty())
     {
         return Err(bad(
-            "vision tower is not the supported Qwen3.8-27B architecture",
+            "vision tower is not a supported Qwen3.8 / Qwen4 architecture",
         ));
     }
     for (key, expected) in [
@@ -92,12 +97,31 @@ fn parse_config(c: &Json, p: &Json, width: usize) -> Result<MmProjConfig> {
     })
 }
 
-fn tensor(idx: &StIndex, b: &dyn Backend, name: &str, shape: &[usize]) -> Result<Tensor> {
+fn fp8_block_size(root: &Path) -> [usize; 2] {
+    let Ok(doc) = json(&root.join("config.json")) else { return [128, 128] };
+    let Some(arr) = doc.get("quantization_config").and_then(|q| q.get("weight_block_size")).and_then(Json::as_array) else {
+        return [128, 128];
+    };
+    if arr.len() == 2 {
+        let br = arr[0].as_i64().and_then(|v| usize::try_from(v).ok()).filter(|&n| n > 0).unwrap_or(128);
+        let bc = arr[1].as_i64().and_then(|v| usize::try_from(v).ok()).filter(|&n| n > 0).unwrap_or(128);
+        [br, bc]
+    } else {
+        [128, 128]
+    }
+}
+
+fn tensor(idx: &StIndex, b: &dyn Backend, name: &str, shape: &[usize], block: [usize; 2]) -> Result<Tensor> {
     let name = format!("model.visual.{name}");
-    if idx.info(&name)?.shape != shape {
+    let info = idx.info(&name)?;
+    if info.shape != shape {
         return Err(bad(format!("{name}: incorrect vision tensor shape")));
     }
-    let values = idx.read_f32(&name)?;
+    let values = if info.dtype == oaiy_engine::safetensors::Dtype::F8E4M3 && shape.len() == 2 {
+        crate::engines::flashnext::safetensors_file::read_matrix_f32(idx, &name, shape[0], shape[1], block)?
+    } else {
+        idx.read_f32(&name)?
+    };
     if values.iter().any(|v| !v.is_finite()) {
         return Err(bad(format!("{name}: non-finite vision weights")));
     }
@@ -135,8 +159,9 @@ pub fn load(root: &Path, backend: Arc<dyn Backend>, width: usize, exl3: Option<E
     if let Some(info) = idx.get("model.visual.blocks.0.mlp.linear_fc1.bias") {
         cfg.ff_dim = info.shape[0];
     }
+    let block = fp8_block_size(root);
     let b = backend.as_ref();
-    let t = |name: &str, shape: &[usize]| tensor(&idx, b, name, shape);
+    let t = |name: &str, shape: &[usize]| tensor(&idx, b, name, shape, block);
     let w = |name: &str, shape: &[usize]| -> Result<Weight> {
         match (&exl3, name.strip_suffix(".weight")) {
             (Some(make), Some(base)) if idx.get(&format!("model.visual.{name}")).is_none() => {

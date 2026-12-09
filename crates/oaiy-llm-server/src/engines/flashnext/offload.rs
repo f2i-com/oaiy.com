@@ -13,12 +13,18 @@
 use super::*;
 use rayon::prelude::*;
 
-/// The positions the GPU holds Flash-Next's attention cache for (OAIY_FN_RESIDENT, 4,096 at least; 32,768 unless
-/// said: what a 24 GB card holds beside its expert slots, the room its slots are sized around). A request that needs
-/// more is run with the cache on the host ([`self`]).
+/// The positions the GPU holds Flash-Next's attention cache for (`OAIY_FN_RESIDENT`, 4,096 at least;
+/// defaults to 32,768 when a device also keeps host-streamed expert slots so slots aren't starved, or
+/// 65,536 when all experts already fit on the GPU — `ChainKv::grow` still catches `no_room` and falls
+/// back to host offload seamlessly on smaller cards).
 pub(crate) fn resident_rows() -> usize {
-    static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *ROWS.get_or_init(|| std::env::var("OAIY_FN_RESIDENT").ok().and_then(|v| v.parse::<usize>().ok()).map_or(32_768, |n| n.max(4096)))
+    resident_rows_for(true)
+}
+
+pub(crate) fn resident_rows_for(has_expert_slots: bool) -> usize {
+    static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| std::env::var("OAIY_FN_RESIDENT").ok().and_then(|v| v.parse::<usize>().ok()).map(|n| n.max(4096)));
+    asked.unwrap_or(if has_expert_slots { 32_768 } else { 65_536 })
 }
 
 /// A layer's pooled indexer keys on the host: the mean of each whole block of its raw keys, normed and rotated at the

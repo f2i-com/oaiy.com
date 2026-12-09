@@ -39,8 +39,241 @@ export interface Finding {
   message: string;
 }
 
-const TEXT_EXT = /\.(ui|html?|logic|js|py|xdb|json|md|txt|css|csv|svg)$/i;
-const CAPABILITIES = ['net', 'camera', 'mic', 'files', 'qr', 'ai', 'gpu', 'sync', 'storage', 'accel'];
+const TEXT_EXT = /\.(ui|html?|logic|js|py|xdb|json|md|txt|css|csv|svg|bas|cls|frm|vba)$/i;
+const CAPABILITIES = [
+  'net',
+  'camera',
+  'mic',
+  'files',
+  'qr',
+  'ai',
+  'gpu',
+  'sync',
+  'storage',
+  'accel',
+  'bluetooth',
+  'location',
+  'haptics',
+  'notifications',
+  'sqlite-workspace',
+  'app-preview',
+  'app-deploy',
+];
+
+/** Allowlisted sibling ZIPP runtime extension identifiers (resolved only via host lock). */
+export const EXTENSION_RUNTIME_IDS = [
+  'zipp-dotnet',
+  'zipp-flash',
+  'zipp-android',
+  'zipp-ios',
+  'zipp-bi',
+  'zipp-office',
+] as const;
+export type ExtensionRuntimeId = (typeof EXTENSION_RUNTIME_IDS)[number];
+
+export const EXTENSION_RUNTIME_FORMATS = new Set([
+  'pe-managed',
+  'vb6',
+  'swf',
+  'zbc',
+  'apk',
+  'dex',
+  'jar',
+  'ipa',
+  'macho-arm64',
+  'pbip-zip',
+  'bi-native',
+  'pbix',
+  'pbit',
+  'vba-source',
+  'vba-project',
+  'vba-project-bin',
+  'access-bundle',
+  'mdb',
+  'accdb',
+  'xlsx',
+  'xlsm',
+  'xlsb',
+  'xls',
+]);
+
+const EXTENSION_RUNTIME_ALLOWED_KEYS = new Set([
+  'id',
+  'adapterApiVersion',
+  'entry',
+  'runtimeVersion',
+  'format',
+  'optionalModules',
+  'args',
+  'display',
+  'experimentalAcknowledged',
+]);
+
+const EXTENSION_DISPLAY_ALLOWED_KEYS = new Set(['width', 'height', 'scale', 'density', 'darkMode', 'fitViewport']);
+
+export interface ApplicationRuntimeInfo {
+  id: ExtensionRuntimeId;
+  adapterApiVersion: 1;
+  entry: string;
+  format?: string;
+  runtimeVersion?: string;
+  optionalModules?: string[];
+  experimental: boolean;
+}
+
+function isUnsafeArchiveRelPath(raw: string): boolean {
+  if (!raw || raw.includes('\\') || /^[a-zA-Z]:/.test(raw) || raw.startsWith('/') || raw.startsWith('//')) return true;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) return true;
+  const segs = raw.split('/');
+  return segs.some((s) => !s || s === '.' || s === '..' || s === '__proto__' || s === 'constructor' || s === 'prototype');
+}
+
+/**
+ * Validate an optional `manifest.applicationRuntime` declaration matching
+ * `@softn/bundle-format`'s `readApplicationRuntime` contract.
+ */
+export function readApplicationRuntime(
+  manifest: unknown,
+  present?: ReadonlySet<string>,
+): { runtime: ApplicationRuntimeInfo | null; errors: string[]; warnings: string[] } {
+  const raw = isRecord(manifest) ? manifest.applicationRuntime : undefined;
+  if (raw === undefined) return { runtime: null, errors: [], warnings: [] };
+  if (!isRecord(raw)) {
+    return { runtime: null, errors: ['manifest.applicationRuntime must be an object.'], warnings: [] };
+  }
+  const errors: string[] = [];
+  const warnings: string[] = [];
+
+  for (const key of Object.keys(raw)) {
+    if (!EXTENSION_RUNTIME_ALLOWED_KEYS.has(key)) {
+      errors.push(`manifest.applicationRuntime contains disallowed field "${key}" (guest archives cannot supply custom adapter URLs or extra hooks).`);
+    }
+  }
+
+  const id = typeof raw.id === 'string' ? raw.id : '';
+  if (!(EXTENSION_RUNTIME_IDS as readonly string[]).includes(id)) {
+    errors.push(`manifest.applicationRuntime.id "${String(raw.id ?? '')}" is not an allowlisted runtime (${EXTENSION_RUNTIME_IDS.join(', ')}).`);
+  }
+
+  if (raw.adapterApiVersion !== 1) {
+    errors.push(`manifest.applicationRuntime.adapterApiVersion must be 1 (got ${JSON.stringify(raw.adapterApiVersion)}).`);
+  }
+
+  const rawEntry = typeof raw.entry === 'string' ? raw.entry.trim() : '';
+  const entry = rawEntry.replace(/^\/+/, '');
+  const hasControlChar = [...rawEntry].some((ch) => {
+    const code = ch.charCodeAt(0);
+    return code <= 0x1f || code === 0x7f;
+  });
+  if (!rawEntry) {
+    errors.push('manifest.applicationRuntime.entry must name a file inside the bundle.');
+  } else if (rawEntry.length > 1024 || hasControlChar) {
+    errors.push('manifest.applicationRuntime.entry exceeds max length or contains control characters.');
+  } else if (isUnsafeArchiveRelPath(rawEntry)) {
+    errors.push(`manifest.applicationRuntime.entry "${rawEntry}" must be a safe relative path inside the archive, never a URL or absolute path.`);
+  } else if (present && !present.has(entry)) {
+    errors.push(`manifest.applicationRuntime.entry "${entry}" is not present in the app.`);
+  }
+
+  let format: string | undefined;
+  if (raw.format !== undefined) {
+    if (typeof raw.format !== 'string' || !EXTENSION_RUNTIME_FORMATS.has(raw.format)) {
+      errors.push(`manifest.applicationRuntime.format "${String(raw.format)}" is not supported.`);
+    } else {
+      format = raw.format;
+    }
+  }
+
+  let runtimeVersion: string | undefined;
+  if (raw.runtimeVersion !== undefined) {
+    if (typeof raw.runtimeVersion !== 'string' || !/^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/.test(raw.runtimeVersion)) {
+      errors.push('manifest.applicationRuntime.runtimeVersion must be a valid SemVer string.');
+    } else {
+      runtimeVersion = raw.runtimeVersion;
+    }
+  }
+
+  let optionalModules: string[] | undefined;
+  if (raw.optionalModules !== undefined) {
+    if (
+      !Array.isArray(raw.optionalModules) ||
+      raw.optionalModules.length > 16 ||
+      raw.optionalModules.some((m) => typeof m !== 'string' || !/^[a-z0-9][a-z0-9-]{0,31}$/.test(m))
+    ) {
+      errors.push('manifest.applicationRuntime.optionalModules must be an array of at most 16 lowercase module identifiers.');
+    } else {
+      optionalModules = [...new Set(raw.optionalModules as string[])];
+    }
+  }
+
+  if (raw.args !== undefined) {
+    if (!Array.isArray(raw.args) || raw.args.length > 64 || raw.args.some((a) => typeof a !== 'string' || a.length > 1024)) {
+      errors.push('manifest.applicationRuntime.args must be an array of at most 64 short strings.');
+    }
+  }
+
+  if (raw.experimentalAcknowledged !== undefined && typeof raw.experimentalAcknowledged !== 'boolean') {
+    errors.push('manifest.applicationRuntime.experimentalAcknowledged must be a boolean.');
+  }
+
+  if (raw.display !== undefined) {
+    if (!isRecord(raw.display)) {
+      errors.push('manifest.applicationRuntime.display must be an object.');
+    } else {
+      for (const dk of Object.keys(raw.display)) {
+        if (!EXTENSION_DISPLAY_ALLOWED_KEYS.has(dk)) {
+          errors.push(`manifest.applicationRuntime.display contains unknown key "${dk}".`);
+        }
+      }
+      const d = raw.display;
+      if (d.width !== undefined && (typeof d.width !== 'number' || !Number.isFinite(d.width) || d.width < 1 || d.width > 8192)) {
+        errors.push('manifest.applicationRuntime.display.width must be a number between 1 and 8192.');
+      }
+      if (d.height !== undefined && (typeof d.height !== 'number' || !Number.isFinite(d.height) || d.height < 1 || d.height > 8192)) {
+        errors.push('manifest.applicationRuntime.display.height must be a number between 1 and 8192.');
+      }
+      if (d.scale !== undefined && (typeof d.scale !== 'number' || !Number.isFinite(d.scale) || d.scale <= 0 || d.scale > 8)) {
+        errors.push('manifest.applicationRuntime.display.scale must be a number in (0, 8].');
+      }
+      if (d.density !== undefined && (typeof d.density !== 'number' || !Number.isFinite(d.density) || d.density <= 0 || d.density > 8)) {
+        errors.push('manifest.applicationRuntime.display.density must be a number in (0, 8].');
+      }
+      if (d.darkMode !== undefined && typeof d.darkMode !== 'boolean') {
+        errors.push('manifest.applicationRuntime.display.darkMode must be a boolean.');
+      }
+      if (d.fitViewport !== undefined && typeof d.fitViewport !== 'boolean') {
+        errors.push('manifest.applicationRuntime.display.fitViewport must be a boolean.');
+      }
+    }
+  }
+
+  const experimental = id === 'zipp-ios';
+  if (errors.length === 0) {
+    warnings.push(
+      `Uses proprietary ZIPP runtime extension "${id}" (LicenseRef-ZIPP-Runtime-Proprietary, Website Live Pty Ltd): free for non-commercial development/testing in SoftN & OAIY, up to 30 days internal non-production commercial evaluation; commercial use or public hosting requires a licence (https://formlogic.com).`,
+    );
+    if (experimental) {
+      warnings.push('zipp-ios is an EXPERIMENTAL research runtime supporting only authorised, unencrypted ARM64 binaries.');
+    }
+  }
+
+  return {
+    runtime:
+      errors.length === 0
+        ? {
+            id: id as ExtensionRuntimeId,
+            adapterApiVersion: 1,
+            entry,
+            ...(format ? { format } : {}),
+            ...(runtimeVersion ? { runtimeVersion } : {}),
+            ...(optionalModules ? { optionalModules } : {}),
+            experimental,
+          }
+        : null,
+    errors,
+    warnings,
+  };
+}
 
 /** A new app's main page, where a site's first page is (`ui/main.ui` in an app made before). */
 export const MAIN_PAGE = 'index.html';
@@ -245,10 +478,12 @@ function isSqliteHeader(bytes: Uint8Array): boolean {
   return true;
 }
 
-/** Is this folder a SoftN app? (A manifest.json whose `main` is a page: `index.html`, a .ui page, or a v2 SSR entry such as `index.php` with `backend`.) */
+/** Is this folder a SoftN app? (A manifest.json whose `main` is a page, a v2 SSR entry with `backend`, or a sibling `applicationRuntime` extension app.) */
 export function isSoftnApp(vfs: Vfs, root = ''): boolean {
   const manifest = readManifest(vfs, root);
-  if (!manifest || typeof manifest.main !== 'string' || !manifest.main.trim()) return false;
+  if (!manifest) return false;
+  if (isRecord(manifest.applicationRuntime)) return true;
+  if (typeof manifest.main !== 'string' || !manifest.main.trim()) return false;
   if (isAppPagePath(manifest.main)) return true;
   if ((manifest.engine === 2 || manifest.container === true || isRecord(manifest.backend)) && isRecord(manifest.backend)) {
     return !/\.ui$/i.test(manifest.main);
@@ -256,10 +491,12 @@ export function isSoftnApp(vfs: Vfs, root = ''): boolean {
   return false;
 }
 
-/** SoftN's manifest-based Container v2 selection. Classic HTML also permits module script tags. */
+/** SoftN's manifest-based Container v2 selection (includes sibling `applicationRuntime` extension apps). */
 export function isWebApp(vfs: Vfs, root = ''): boolean {
   const manifest = readManifest(vfs, root);
-  if (!manifest || typeof manifest.main !== 'string') return false;
+  if (!manifest) return false;
+  if (isRecord(manifest.applicationRuntime)) return true;
+  if (typeof manifest.main !== 'string') return false;
   if (/\.ui$/i.test(manifest.main)) return false;
   if (manifest.engine === 2 || manifest.container === true) {
     return /\.html?$/i.test(manifest.main) || isRecord(manifest.backend);
@@ -375,7 +612,15 @@ export function normalizedManifest(vfs: Vfs, root = ''): SoftnManifest {
   const appFileList = appFiles(vfs, root);
   const files = appFileList.map(([p]) => p);
   if (typeof manifest.main !== 'string' || !manifest.main) {
-    manifest.main = typeof manifest.entry === 'string' && manifest.entry ? manifest.entry : [MAIN_PAGE, 'ui/main.ui'].find((p) => files.includes(p)) ?? files.find(isAppPagePath) ?? MAIN_PAGE;
+    const extEntry =
+      isRecord(manifest.applicationRuntime) && typeof manifest.applicationRuntime.entry === 'string'
+        ? manifest.applicationRuntime.entry.trim()
+        : '';
+    manifest.main =
+      extEntry ||
+      (typeof manifest.entry === 'string' && manifest.entry
+        ? manifest.entry
+        : ([MAIN_PAGE, 'ui/main.ui'].find((p) => files.includes(p)) ?? files.find(isAppPagePath) ?? MAIN_PAGE));
   }
   delete manifest.entry;
   if (typeof manifest.version !== 'string' || !manifest.version) manifest.version = '1.0.0';
@@ -474,8 +719,15 @@ export function describeApp(vfs: Vfs, root: string): string {
   const shown = files.slice(0, 60).map(([path, data]) => `  ${path} (${data.byteLength.toLocaleString()} bytes)`);
   if (files.length > shown.length) shown.push(`  … and ${files.length - shown.length} more`);
   const name = typeof manifest?.name === 'string' ? manifest.name : appLabel(root);
-  const main = typeof manifest?.main === 'string' ? manifest.main : '(none)';
-  return [`SoftN app "${name}" in ${appLabel(root)}: main ${main}, ${files.length} files`, ...shown].join('\n');
+  const extRt = isRecord(manifest?.applicationRuntime) ? manifest.applicationRuntime : null;
+  const main =
+    typeof manifest?.main === 'string' && manifest.main
+      ? manifest.main
+      : typeof extRt?.entry === 'string' && extRt.entry
+        ? extRt.entry
+        : '(none)';
+  const rtTag = typeof extRt?.id === 'string' && extRt.id ? `, runtime ${extRt.id}` : '';
+  return [`SoftN app "${name}" in ${appLabel(root)}: main ${main}${rtTag}, ${files.length} files`, ...shown].join('\n');
 }
 
 /** What Studio's validator would say before the app is even rendered. Paths are the app's own. */
@@ -496,8 +748,30 @@ export function checkProject(vfs: Vfs, root = ''): Finding[] {
   const files = appFiles(vfs, root);
   const present = new Set(files.map(([p]) => p));
   if (manifest && isWebApp(vfs, root)) {
-    const mainPath = typeof manifest.main === 'string' ? normalizePath(manifest.main) : '';
-    if (!mainPath || !present.has(mainPath)) err('manifest.json', `Entry page ${manifest.main} is missing.`);
+    const appRuntime = readApplicationRuntime(manifest, present);
+    for (const msg of appRuntime.errors) err('manifest.json', msg);
+    for (const msg of appRuntime.warnings) warn('manifest.json', msg);
+
+    let frontendRoot = '';
+    if (manifest.frontendRoot !== undefined && manifest.frontendRoot !== null) {
+      if (typeof manifest.frontendRoot !== 'string') {
+        err('manifest.json', '`frontendRoot` must be a string path.');
+      } else {
+        const cleanFe = manifest.frontendRoot.trim().replace(/^\/+|\/+$/g, '');
+        if (cleanFe) {
+          if (isUnsafeArchiveRelPath(cleanFe)) err('manifest.json', `\`frontendRoot\` is not a safe relative folder path: ${manifest.frontendRoot}`);
+          else frontendRoot = cleanFe;
+        }
+      }
+    }
+    const rawMain = typeof manifest.main === 'string' ? manifest.main.trim() : '';
+    const mainPath = rawMain ? normalizePath(rawMain) : appRuntime.runtime?.entry ?? '';
+    const mainUnderFeRoot = frontendRoot && mainPath ? normalizePath(`${frontendRoot}/${mainPath}`) : '';
+    if (!mainPath && manifest.applicationRuntime === undefined) {
+      err('manifest.json', `Entry page ${manifest.main} is missing.`);
+    } else if (mainPath && !present.has(mainPath) && !(mainUnderFeRoot && present.has(mainUnderFeRoot))) {
+      err('manifest.json', `Entry ${manifest.applicationRuntime !== undefined ? 'file' : 'page'} ${manifest.main ?? mainPath} is missing.`);
+    }
     if (typeof manifest.name !== 'string' || !manifest.name.trim()) warn('manifest.json', 'Give this app a name for the library.');
     // Validate optional embedded Container v2 backend configuration
     if (manifest.backend !== undefined) {
@@ -550,6 +824,41 @@ export function checkProject(vfs: Vfs, root = ''): Finding[] {
                 JSON.parse(vfs.readText(inApp(root, seedPath)));
               } catch (error) {
                 err(seedPath, `not valid JSON: ${(error as Error).message}`);
+              }
+            }
+          }
+          if (entry.migrations !== undefined) {
+            if (!Array.isArray(entry.migrations)) {
+              err('manifest.json', '`databases[].migrations` must be an array.');
+            } else {
+              const seenVersions = new Set<number>();
+              let prevVersion = 0;
+              let maxVersion = 0;
+              for (const mig of entry.migrations) {
+                if (!isRecord(mig)) {
+                  err('manifest.json', 'Each item in `databases[].migrations` must be an object.');
+                  continue;
+                }
+                const ver = mig.version;
+                if (typeof ver !== 'number' || !Number.isInteger(ver) || ver < 1) {
+                  err('manifest.json', '`databases[].migrations[].version` must be a positive integer.');
+                } else {
+                  if (seenVersions.has(ver)) err('manifest.json', `\`databases[].migrations\` contains duplicate version ${ver}.`);
+                  if (ver < prevVersion) err('manifest.json', `\`databases[].migrations\` must be ordered by ascending version (found ${ver} after ${prevVersion}).`);
+                  seenVersions.add(ver);
+                  prevVersion = ver;
+                  if (ver > maxVersion) maxVersion = ver;
+                }
+                const hasFile = typeof mig.file === 'string' && mig.file.trim().length > 0;
+                const hasSql = typeof mig.sql === 'string' && mig.sql.trim().length > 0;
+                if (!hasFile && !hasSql) err('manifest.json', 'Each migration must specify a `file` or inline `sql`.');
+                if (hasFile) {
+                  const migFile = normalizePath((mig.file as string).trim());
+                  if (!present.has(migFile)) err('manifest.json', `\`databases[].migrations[].file\` names ${migFile}, which does not exist in the app.`);
+                }
+              }
+              if (typeof entry.schemaVersion === 'number' && Number.isInteger(entry.schemaVersion) && maxVersion > entry.schemaVersion) {
+                err('manifest.json', `\`databases[].schemaVersion\` (${entry.schemaVersion}) is lower than highest migration version (${maxVersion}).`);
               }
             }
           }

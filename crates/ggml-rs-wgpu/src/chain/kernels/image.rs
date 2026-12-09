@@ -436,16 +436,39 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 "#;
 
 /// The largest magnitude of `x` (`p[0].x` values) into `range[2]` (its bits: a non-negative f32's order is its bits'),
-/// zeroed first ([`F16_RANGE_CLEAR`]).
+/// zeroed first ([`F16_RANGE_CLEAR`]). Reduces across a grid-stride loop (`stride = p[0].y`) in workgroup shared
+/// memory so each workgroup issues at most one global `atomicMax` instead of one per element.
 pub(in crate::chain) const F16_RANGE_MAX: &str = r#"
 @group(0) @binding(0) var<storage, read> x: array<f32>;
 @group(0) @binding(6) var<storage, read_write> range: array<atomic<u32>>;
 @group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
 
+var<workgroup> range_smem: array<u32, 256>;
+
 @compute @workgroup_size(256)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let i = id.x + id.y * 16776960u;
-    if (i < p[0].x) { atomicMax(&range[2], bitcast<u32>(abs(x[i]))); }
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) li: u32,
+) {
+    let n = p[0].x;
+    let stride = p[0].y;
+    var best = 0u;
+    var i = wg.x * 256u + li;
+    while (i < n) {
+        best = max(best, bitcast<u32>(abs(x[i])));
+        i += stride;
+    }
+    range_smem[li] = best;
+    workgroupBarrier();
+    for (var s = 128u; s > 0u; s >>= 1u) {
+        if (li < s) {
+            range_smem[li] = max(range_smem[li], range_smem[li + s]);
+        }
+        workgroupBarrier();
+    }
+    if (li == 0u && range_smem[0] > 0u) {
+        atomicMax(&range[2], range_smem[0]);
+    }
 }
 "#;
 
@@ -478,7 +501,7 @@ fn main() {
 "#;
 
 /// `x[i] = x[i] * range[1]` for `i < p[0].x`: a scaled matmul's sums back to their range
-/// ([`Recorder::matmul_f16_scaled`]).
+/// ([`Recorder::matmul_f16_scaled`]). Early-exits without touching `x` when `range[1] == 1.0`.
 pub(in crate::chain) const UNSCALE_ROWS: &str = r#"
 @group(0) @binding(0) var<storage, read> range: array<f32>;
 @group(0) @binding(6) var<storage, read_write> x: array<f32>;
@@ -486,8 +509,20 @@ pub(in crate::chain) const UNSCALE_ROWS: &str = r#"
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let i = id.x + id.y * 16776960u;
-    if (i < p[0].x) { x[i] = x[i] * range[1]; }
+    let s = range[1];
+    if (s == 1.0) { return; }
+    let n = p[0].x;
+    let base = (id.x + id.y * 16776960u) * 4u;
+    if (base + 3u < n) {
+        x[base] *= s;
+        x[base + 1u] *= s;
+        x[base + 2u] *= s;
+        x[base + 3u] *= s;
+    } else {
+        for (var k = 0u; k < 4u; k++) {
+            if (base + k < n) { x[base + k] *= s; }
+        }
+    }
 }
 "#;
 
@@ -725,3 +760,70 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
 /// The most work (FLOPs) one dispatch of a convolution without tensor cores takes on: its voxels' tiles in chunks past
 /// it, as a prompt's attention's ([`ATTENTION_DISPATCH_FLOPS`]).
 pub(in crate::chain) const CONV_DISPATCH_FLOPS: f64 = (1u64 << 37) as f64;
+
+/// 2D reflect padding on HWC `[h, w, c]` -> `[oh, ow, c]`. `p[0]`: `h, w, c, oh`; `p[1]`: `ow, pt, pl, 0`.
+pub(in crate::chain) const REFLECT_PAD_2D_ROWS: &str = r#"
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(6) var<storage, read_write> y: array<f32>;
+@group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
+
+fn reflect_idx(idx: i32, len: i32) -> u32 {
+    if (len <= 1) { return 0u; }
+    var v = idx;
+    let last = len - 1;
+    loop {
+        if (v >= 0 && v <= last) { break; }
+        if (v < 0) { v = -v; }
+        if (v > last) { v = 2 * last - v; }
+    }
+    return u32(v);
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let h = p[0].x;
+    let w = p[0].y;
+    let c = p[0].z;
+    let oh = p[0].w;
+    let ow = p[1].x;
+    let pt = i32(p[1].y);
+    let pl = i32(p[1].z);
+    let i = id.x + id.y * 16776960u;
+    if (i >= oh * ow * c) { return; }
+    let ch = i % c;
+    let px = i / c;
+    let oy = i32(px / ow);
+    let ox = i32(px % ow);
+    let sy = reflect_idx(oy - pt, i32(h));
+    let sx = reflect_idx(ox - pl, i32(w));
+    y[i] = x[(sy * w + sx) * c + ch];
+}
+"#;
+
+/// 2D valid crop + uniform stride on HWC `[h, w, c]` -> `[oh, ow, c]`.
+/// `p[0]`: `w, c, oh, ow`; `p[1]`: `off_y, off_x, stride, 0`.
+pub(in crate::chain) const CROP_STRIDE_2D_ROWS: &str = r#"
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(6) var<storage, read_write> y: array<f32>;
+@group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let w = p[0].x;
+    let c = p[0].y;
+    let oh = p[0].z;
+    let ow = p[0].w;
+    let off_y = p[1].x;
+    let off_x = p[1].y;
+    let stride = p[1].z;
+    let i = id.x + id.y * 16776960u;
+    if (i >= oh * ow * c) { return; }
+    let ch = i % c;
+    let px = i / c;
+    let oy = px / ow;
+    let ox = px % ow;
+    let sy = off_y + oy * stride;
+    let sx = off_x + ox * stride;
+    y[i] = x[(sy * w + sx) * c + ch];
+}
+"#;

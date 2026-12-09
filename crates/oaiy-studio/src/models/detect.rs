@@ -171,6 +171,8 @@ struct Gguf {
     tensors: Vec<String>,
     /// Every tensor's type, by its GGML id, once each.
     types: std::collections::BTreeSet<u32>,
+    /// Shape of `model.embed_tokens.weight` (GGUF dim order `[hidden, vocab]`) when present.
+    embed_dims: Option<Vec<u64>>,
 }
 
 /// A GGML tensor type's name, as llama.cpp names it.
@@ -277,24 +279,113 @@ fn read_gguf(path: &Path, max_tensors: usize) -> Result<Gguf, String> {
     // Every tensor's type (its header is a few dozen bytes); the first ones' names.
     let mut tensors = Vec::new();
     let mut types = std::collections::BTreeSet::new();
+    let mut embed_dims = None;
     for i in 0..n_tensors {
         let name = string(&mut r, (i as usize) < max_tensors).map_err(|e| bad(&e))?;
-        if (i as usize) < max_tensors {
-            tensors.push(name);
-        }
         let dims = u32_(&mut r)?;
         if dims > 8 {
             return Err(bad("implausible tensor"));
         }
-        r.seek_relative(8 * dims as i64).map_err(|e| bad(&e.to_string()))?;
+        if name == "model.embed_tokens.weight" {
+            let mut d = Vec::with_capacity(dims as usize);
+            for _ in 0..dims {
+                d.push(u64_(&mut r)?);
+            }
+            embed_dims = Some(d);
+        } else {
+            r.seek_relative(8 * dims as i64).map_err(|e| bad(&e.to_string()))?;
+        }
+        if (i as usize) < max_tensors {
+            tensors.push(name);
+        }
         types.insert(u32_(&mut r)?);
         r.seek_relative(8).map_err(|e| bad(&e.to_string()))?;
     }
-    Ok(Gguf { kv, tensors, types })
+    Ok(Gguf { kv, tensors, types, embed_dims })
+}
+
+/// Look up sibling companion files next to a MiniMax-H3 GGUF or safetensors transformer
+/// (including `../MiniMax-H3/` for the shared Qwen3-VL-32B text encoder).
+fn attach_h3_siblings(path: &Path, is_video: bool, d: &mut Detected) {
+    let Some(dir) = path.parent() else { return };
+    let parent = dir.parent();
+    let has_field = |d: &Detected, k: &str| d.fields.iter().any(|(fk, _)| fk == k);
+    let set_part = |d: &mut Detected, k: &str, p: &Path| {
+        if !has_field(d, k) {
+            d.fields.push((k.into(), path_json(p)));
+            d.missing.retain(|m| m != k);
+        }
+    };
+    let find_matching = |dirs: &[PathBuf], pred: &dyn Fn(&str) -> bool| -> Option<PathBuf> {
+        for base in dirs {
+            let Ok(rd) = std::fs::read_dir(base) else { continue };
+            let mut hits: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| pred(&n.to_ascii_lowercase()))
+                })
+                .collect();
+            hits.sort();
+            if let Some(hit) = hits.into_iter().next() {
+                return Some(hit);
+            }
+        }
+        None
+    };
+    let mut te_dirs = vec![dir.to_path_buf(), dir.join("text_encoders")];
+    if let Some(p) = parent {
+        te_dirs.push(p.to_path_buf());
+        te_dirs.push(p.join("MiniMax-H3"));
+        te_dirs.push(p.join("text_encoders"));
+    }
+    if let Some(te) = find_matching(&te_dirs, &|n| {
+        (n.contains("qwen3vl") || n.contains("qwen3_vl") || n.contains("qwen3-vl"))
+            && n.contains("minimax")
+            && (n.ends_with(".gguf") || n.ends_with(".safetensors"))
+    }) {
+        set_part(d, "text_encoder", &te);
+    } else if dir.join("text_encoder").is_dir() && has_ext(&dir.join("text_encoder"), "safetensors") {
+        set_part(d, "text_encoder", &dir.join("text_encoder"));
+    }
+    let vae_dirs = vec![dir.join("vae"), dir.to_path_buf(), dir.join("video_vae")];
+    if is_video {
+        if let Some(v) = find_matching(&vae_dirs, &|n| n.contains("video_vae") && n.ends_with(".safetensors")) {
+            set_part(d, "vae", &v);
+        }
+        let av_dirs = vec![dir.join("vae"), dir.join("audio_vae"), dir.to_path_buf()];
+        if let Some(av) = find_matching(&av_dirs, &|n| n.contains("audio_vae") && n.ends_with(".safetensors")) {
+            set_part(d, "audio_vae", &av);
+        }
+    } else {
+        if let Some(v) = find_matching(&vae_dirs, &|n| n.contains("image_vae") && n.ends_with(".safetensors")) {
+            set_part(d, "vae", &v);
+        }
+        let pdd = dir.join("pdd_fused_heads.safetensors");
+        if pdd.is_file() {
+            set_part(d, "pdd_heads", &pdd);
+        }
+    }
+    for rel in [
+        "processor/tokenizer.json",
+        "tokenizer/tokenizer.json",
+        "tokenizer.json",
+        "FL2VA/processor/tokenizer.json",
+        "Ref2VA/processor/tokenizer.json",
+    ] {
+        let tok = dir.join(rel);
+        if tok.is_file() {
+            set_part(d, "tokenizer", &tok);
+            break;
+        }
+    }
 }
 
 fn gguf_file(path: &Path) -> Result<Detected, String> {
-    let g = read_gguf(path, 64)?;
+    let g = read_gguf(path, 2048)?;
     let get = |k: &str| g.kv.iter().find(|(key, _)| key == k).and_then(|(_, v)| v.as_str()).unwrap_or("").to_string();
     let arch = get("general.architecture");
     let name = get("general.name");
@@ -313,6 +404,48 @@ fn gguf_file(path: &Path) -> Result<Detected, String> {
     // its first picture)
     if arch == "qwen_image" || g.tensors.iter().any(|t| t.starts_with("transformer_blocks.0.attn.add_k_proj")) {
         return Err(format!("{}: the first Qwen-Image's transformer ({label}), which OAIY does not make pictures with: it makes them with Qwen Image 2.1's", path.display()));
+    }
+    // MiniMax-H3 / MiniMax-H3-Image GGUFs: Unsloth writes `general.architecture = "hyvid"` on image
+    // checkpoints and empty KV metadata on video checkpoints and truncated 50-layer Qwen3-VL-32B encoders,
+    // so classify strictly by tensor names rather than `general.architecture`.
+    let has_t = |needle: &str| g.tensors.iter().any(|t| t == needle || t.ends_with(&format!(".{needle}")));
+    let has_t_prefix = |prefix: &str| g.tensors.iter().any(|t| t.starts_with(prefix));
+    if has_t("video_patch_proj.weight") && has_t("rope.inv_freq") {
+        let is_video = has_t("audio_patch_proj.weight");
+        if is_video {
+            let variant = if file.contains("ref2va") { "Ref2VA" } else if file.contains("fl2va") { "FL2VA" } else { "joint video+audio" };
+            let mut d = detected(
+                Role::Video { family: "minimax-h3" },
+                "gguf",
+                format!("MiniMax-H3 {variant} transformer, quantized GGUF; 24 fps video + native 32 kHz stereo audio ({label})"),
+                vec![("family", Json::str("minimax-h3")), ("transformer", path_json(path))],
+            );
+            d.missing.extend(["text_encoder", "vae"].into_iter().map(String::from));
+            attach_h3_siblings(path, true, &mut d);
+            return Ok(d);
+        }
+        let mut d = detected(
+            Role::Image { architecture: "minimax-h3-image" },
+            "gguf",
+            format!("MiniMax-H3-Image transformer, quantized GGUF; 6-step PDD pictures & up to 16-reference editing ({label})"),
+            vec![("architecture", Json::str("minimax-h3-image")), ("transformer", path_json(path)), ("steps", Json::Int(6)), ("cfg", Json::Num(1.0))],
+        );
+        d.missing.extend(["text_encoder", "vae"].into_iter().map(String::from));
+        attach_h3_siblings(path, false, &mut d);
+        return Ok(d);
+    }
+    // Truncated 50-layer Qwen3-VL-32B text (+ vision) encoder for MiniMax-H3 & MiniMax-H3-Image.
+    let is_h3_qwen3vl_32b = has_t("model.embed_tokens.weight")
+        && has_t_prefix("model.layers.49.")
+        && !has_t_prefix("model.layers.50.")
+        && g.embed_dims.as_deref().is_none_or(|d| d == [5120, 151936] || d == [151936, 5120]);
+    if is_h3_qwen3vl_32b || (file.contains("minimax") && file.contains("qwen3vl")) {
+        return Ok(detected(
+            Role::Component { kind: "minimax_h3_text_encoder" },
+            "gguf",
+            format!("Qwen3-VL-32B text & vision encoder for MiniMax-H3, quantized GGUF ({label})"),
+            vec![("text_encoder", path_json(path))],
+        ));
     }
     // MOSS-Image's transformer (realrebelai's GGUFs of MOSS-Image-SFT and -Base)
     if arch == "moss_image" {
@@ -412,12 +545,48 @@ fn safetensors_file(path: &Path) -> Result<Detected, String> {
             return directory(dir);
         }
     }
-    // An Inkling-2 native safetensors weight shard stands for its checkpoint folder.
-    if has(&h, "model.llm.attn_res.") || (has(&h, "attn_res.") && (has(&h, "attn_sconv.") || has(&h, "middle_cycle_"))) {
-        if let Some(dir) = path.parent() {
-            if dir.join("config.json").is_file() {
+    // An Inkling-2, Qwen4-MoE / Flash-Next, or Unlimited-SVG safetensors weight shard stands for its checkpoint folder.
+    if let Some(dir) = path.parent() {
+        if let Some(cfg) = std::fs::read(dir.join("config.json")).ok().and_then(|b| Json::parse(&b).ok()) {
+            let mt = str_or(&cfg, "model_type", "");
+            let arch_unlimited = cfg.get("architectures").and_then(Json::as_array).is_some_and(|a| {
+                a.iter()
+                    .filter_map(Json::as_str)
+                    .any(|s| matches!(s, "UnlimitedSVGForCausalLM" | "DeepseekOCRForCausalLM"))
+            });
+            let use_mla = cfg
+                .get("language_config")
+                .unwrap_or(&cfg)
+                .get("use_mla")
+                .and_then(Json::as_bool)
+                .unwrap_or(false);
+            if matches!(mt, "qwen4_moe" | "qwen4_moe_text" | "qwen4_exp" | "qwen4_exp_text")
+                || ((arch_unlimited || mt == "unlimited_svg") && !use_mla)
+            {
                 return directory(dir);
             }
+        }
+        // A Ming-Image component shard inside mllm/, connector/, mlp/, transformer/, or vae/ stands for the root folder.
+        let is_ming_sub = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| matches!(n, "mllm" | "connector" | "mlp" | "transformer" | "vae"));
+        if is_ming_sub {
+            if let Some(root) = dir.parent() {
+                if let Some(cfg) = std::fs::read(root.join("config.json")).ok().and_then(|b| Json::parse(&b).ok()) {
+                    if str_or(&cfg, "model_type", "") == "bailingmm_moe_v2_lite" {
+                        return directory(root);
+                    }
+                }
+            }
+        }
+        if (has(&h, "model.llm.attn_res.")
+            || (has(&h, "attn_res.") && (has(&h, "attn_sconv.") || has(&h, "middle_cycle_")))
+            || has(&h, "attn_hyper_connection.")
+            || has(&h, "ple_embedding.ngram_embedding."))
+            && dir.join("config.json").is_file()
+        {
+            return directory(dir);
         }
     }
     // MiVOLO v2's weights, the age check's age model.
@@ -451,6 +620,23 @@ fn classify_header(h: &Header, path: &Path, format: &'static str) -> Result<Dete
             return Ok(detected(Role::Component { kind: "flux3_lora" }, format,
                 format!("FLUX 3 Image Klein LoRA ({label})"), vec![("loras", Json::Arr(vec![p]))]));
         }
+        let minimax_h3_lora = has(h, "token_refiner.blocks.")
+            || has(h, "token_refiner.refiner_blocks.")
+            || has(h, "adaln_proj.linear.lora_")
+            || has(h, "adaln_proj.linear.diff_b")
+            || h.metadata
+                .get("base_model")
+                .and_then(Json::as_str)
+                .is_some_and(|v| v.to_ascii_lowercase().contains("minimax-h3"));
+        if minimax_h3_lora {
+            let entry = Json::obj([("path", p), ("strength", Json::Num(1.0))]);
+            return Ok(detected(
+                Role::Component { kind: "minimax_h3_lora" },
+                format,
+                format!("MiniMax-H3 LoRA adapter ({label}); attach to a MiniMax-H3 video or image model"),
+                vec![("loras", Json::Arr(vec![entry]))],
+            ));
+        }
         return Ok(detected(Role::Component { kind: "adapter" }, format,
             format!("LoRA adapter ({label}); attach it to a Qwen Image model as its turbo adapter"), vec![("adapter", p)]));
     }
@@ -466,6 +652,75 @@ fn classify_header(h: &Header, path: &Path, format: &'static str) -> Result<Dete
     }
     // (a shard of a folder of them stands for its folder)
     let folder_of_shards = || if label.contains("-of-") { path.parent().map_or(p.clone(), path_json) } else { p.clone() };
+    // MiniMax-H3 / MiniMax-H3-Image safetensors (single file or sharded folder) and dedicated VAEs / PDD heads.
+    if (has(h, "video_patch_proj.weight") && (has(h, "rope.inv_freq") || has(h, "token_refiner.blocks.")))
+        || (has(h, "blocks.0.adaln_proj.") && has(h, "adaln_t_table"))
+    {
+        let is_video = has(h, "audio_patch_proj.weight") || has(h, "final_layer.audio_out.weight");
+        let tr = folder_of_shards();
+        if is_video {
+            let mut d = detected(
+                Role::Video { family: "minimax-h3" },
+                format,
+                format!("MiniMax-H3 video+audio transformer; 24 fps video + native 32 kHz stereo audio ({label})"),
+                vec![("family", Json::str("minimax-h3")), ("transformer", tr)],
+            );
+            d.missing.extend(["text_encoder", "vae"].into_iter().map(String::from));
+            attach_h3_siblings(path, true, &mut d);
+            return Ok(d);
+        }
+        let mut d = detected(
+            Role::Image { architecture: "minimax-h3-image" },
+            format,
+            format!("MiniMax-H3-Image transformer; 6-step PDD pictures & up to 16-reference editing ({label})"),
+            vec![("architecture", Json::str("minimax-h3-image")), ("transformer", tr), ("steps", Json::Int(6)), ("cfg", Json::Num(1.0))],
+        );
+        d.missing.extend(["text_encoder", "vae"].into_iter().map(String::from));
+        attach_h3_siblings(path, false, &mut d);
+        return Ok(d);
+    }
+    if has(h, "decoder.transformer_blocks.0.scale1")
+        && shape_of(h, "decoder.x_embedder.weight").and_then(|s| s.get(1).copied()) == Some(24)
+    {
+        if let Some(out_dim) = shape_of(h, "decoder.proj_out.weight").and_then(|s| s.first().copied()) {
+            if out_dim == 3072 {
+                return Ok(detected(
+                    Role::Component { kind: "minimax_h3_video_vae" },
+                    format,
+                    format!("MiniMax-H3 video ViT VAE ({label})"),
+                    vec![("vae", p)],
+                ));
+            }
+            if out_dim == 768 {
+                return Ok(detected(
+                    Role::Component { kind: "minimax_h3_image_vae" },
+                    format,
+                    format!("MiniMax-H3-Image ViT VAE ({label})"),
+                    vec![("vae", p)],
+                ));
+            }
+        }
+    }
+    if has(h, "dec_in_proj.weight") && shape_of(h, "latents_mean") == Some(&[32]) {
+        return Ok(detected(
+            Role::Component { kind: "minimax_h3_audio_vae" },
+            format,
+            format!("MiniMax-H3 BigVGAN audio VAE, 32 kHz stereo ({label})"),
+            vec![("audio_vae", p)],
+        ));
+    }
+    if h.tensors.len() <= 16
+        && has(h, "final_layer.video_out.weight")
+        && !has(h, "blocks.0.")
+        && shape_of(h, "final_layer.video_out.weight").and_then(|s| s.first().copied()) == Some(576)
+    {
+        return Ok(detected(
+            Role::Component { kind: "minimax_h3_pdd_heads" },
+            format,
+            format!("MiniMax-H3-Image PDD fused heads ({label})"),
+            vec![("pdd_heads", p)],
+        ));
+    }
     // MOSS-Image's transformer (ComfyUI's file of it, or a shard of diffusers' folder): picture and text tokens in one
     // stream, every block modulated by the one shared modulation
     if shape_of(h, "video_embedder.weight") == Some(&[3072, 128]) && shape_of(h, "text_embedder.proj.weight") == Some(&[3072, 4096]) && has(h, "shared_block_modulation.") {
@@ -736,6 +991,83 @@ fn directory(dir: &Path) -> Result<Detected, String> {
             }
             return Ok(detected(Role::Component { kind: "sound_model" }, "diffusers", format!("MOSS-SoundEffect: sound effects from a description ({label})"), vec![("path", path_json(dir))]));
         }
+        if class == "MiniMaxH3ImagePipeline" {
+            let mut d = detected(
+                Role::Image { architecture: "minimax-h3-image" },
+                "diffusers",
+                format!("MiniMax-H3-Image pipeline folder; 6-step PDD pictures & up to 16-reference editing ({label})"),
+                vec![("architecture", Json::str("minimax-h3-image")), ("steps", Json::Int(6)), ("cfg", Json::Num(1.0))],
+            );
+            let tr_dir = dir.join("transformer");
+            let vae_dir = dir.join("vae");
+            let te_dir = dir.join("text_encoder");
+            let tok = dir.join("processor").join("tokenizer.json");
+            let pdd = dir.join("pdd_fused_heads.safetensors");
+            if tr_dir.is_dir() && has_ext(&tr_dir, "safetensors") {
+                d.fields.push(("transformer".into(), path_json(&tr_dir)));
+            } else if let Some(g) = first_with_ext(dir, "gguf") {
+                d.fields.push(("transformer".into(), path_json(&g)));
+            } else {
+                d.missing.push("transformer".into());
+            }
+            if vae_dir.is_dir() && has_ext(&vae_dir, "safetensors") {
+                let target = first_with_ext(&vae_dir, "safetensors").unwrap_or(vae_dir);
+                d.fields.push(("vae".into(), path_json(&target)));
+            } else {
+                d.missing.push("vae".into());
+            }
+            if te_dir.is_dir() && has_ext(&te_dir, "safetensors") {
+                d.fields.push(("text_encoder".into(), path_json(&te_dir)));
+            } else {
+                d.missing.push("text_encoder".into());
+            }
+            if tok.is_file() {
+                d.fields.push(("tokenizer".into(), path_json(&tok)));
+            }
+            if pdd.is_file() {
+                d.fields.push(("pdd_heads".into(), path_json(&pdd)));
+            }
+            attach_h3_siblings(&dir.join("model_index.json"), false, &mut d);
+            return Ok(d);
+        }
+        if class == "MiniMaxH3Pipeline" {
+            let mut d = detected(
+                Role::Video { family: "minimax-h3" },
+                "diffusers",
+                format!("MiniMax-H3 pipeline folder; 24 fps video + native 32 kHz stereo audio ({label})"),
+                vec![("family", Json::str("minimax-h3"))],
+            );
+            let tr_dir = dir.join("transformer");
+            let vae_dir = dir.join("video_vae");
+            let av_dir = dir.join("audio_vae");
+            let te_dir = dir.join("text_encoder");
+            let tok = dir.join("processor").join("tokenizer.json");
+            if tr_dir.is_dir() && has_ext(&tr_dir, "safetensors") {
+                d.fields.push(("transformer".into(), path_json(&tr_dir)));
+            } else {
+                d.missing.push("transformer".into());
+            }
+            if vae_dir.is_dir() && has_ext(&vae_dir, "safetensors") {
+                let target = first_with_ext(&vae_dir, "safetensors").unwrap_or(vae_dir);
+                d.fields.push(("vae".into(), path_json(&target)));
+            } else {
+                d.missing.push("vae".into());
+            }
+            if av_dir.is_dir() && has_ext(&av_dir, "safetensors") {
+                let target = first_with_ext(&av_dir, "safetensors").unwrap_or(av_dir);
+                d.fields.push(("audio_vae".into(), path_json(&target)));
+            }
+            if te_dir.is_dir() && has_ext(&te_dir, "safetensors") {
+                d.fields.push(("text_encoder".into(), path_json(&te_dir)));
+            } else {
+                d.missing.push("text_encoder".into());
+            }
+            if tok.is_file() {
+                d.fields.push(("tokenizer".into(), path_json(&tok)));
+            }
+            attach_h3_siblings(&dir.join("model_index.json"), true, &mut d);
+            return Ok(d);
+        }
         // MOSS-Image (OpenMOSS's MOSS-Image-SFT or -Base): its transformer, VAE and tokenizer, and its text encoder
         // (Qwen3.5-9B) where the folder holds it
         if class == "MOSSImagePipeline" {
@@ -802,6 +1134,36 @@ fn directory(dir: &Path) -> Result<Detected, String> {
             let licence = if rmbg { "RMBG-2.0 weights: non-commercial use only" } else { "MIT" };
             return Ok(detected(Role::Component { kind: "model3d_matte" }, "safetensors", format!("BiRefNet: cuts objects out of pictures for 3D models ({licence})"), vec![("matte", path_json(dir))]));
         }
+        // Baidu Unlimited-SVG / DeepSeek-OCR (`deepseek_vl_v2` with `use_mla: false` + DeepEncoder).
+        let is_unlimited_svg = (config
+            .get("architectures")
+            .and_then(Json::as_array)
+            .is_some_and(|a| {
+                a.iter()
+                    .filter_map(Json::as_str)
+                    .any(|s| matches!(s, "UnlimitedSVGForCausalLM" | "DeepseekOCRForCausalLM"))
+            })
+            || model_type == "unlimited_svg")
+            && !config
+                .get("language_config")
+                .unwrap_or(&config)
+                .get("use_mla")
+                .and_then(Json::as_bool)
+                .unwrap_or(false);
+        if is_unlimited_svg {
+            if !has_ext(dir, "safetensors") {
+                return Err(format!("{label}: an Unlimited-SVG checkpoint folder needs its .safetensors weights"));
+            }
+            let fields = vec![("path", path_json(dir)), ("vision_projector", path_json(dir))];
+            let mut d = detected(
+                Role::Llm,
+                "checkpoint",
+                format!("{label} — Unlimited-SVG safetensors checkpoint (image-to-SVG, built-in DeepEncoder)"),
+                fields,
+            );
+            d.architecture = Some("unlimited_svg".into());
+            return Ok(d);
+        }
         if quant == "exl3" || arch.starts_with("Deepseek") || model_type.starts_with("deepseek") {
             let mut fields = vec![("path", path_json(dir))];
             // A Qwen EXL3 folder that kept its vision tower (config, preprocessor and
@@ -810,6 +1172,29 @@ fn directory(dir: &Path) -> Result<Detected, String> {
                 fields.push(("vision_projector", path_json(dir)));
             }
             return Ok(detected(Role::Llm, "checkpoint", format!("{label} — {} checkpoint folder ({arch})", if quant == "exl3" { "EXL3" } else { "safetensors" }), fields));
+        }
+        // Qwen4-MoE / Qwen3.8-Flash-Next native safetensors checkpoint (base BF16/F16/F32 or FP8).
+        if (matches!(model_type, "qwen4_moe" | "qwen4_moe_text" | "qwen4_exp" | "qwen4_exp_text")
+            || arch.starts_with("Qwen4Moe")
+            || arch.starts_with("Qwen4Exp"))
+            && matches!(quant, "" | "fp8")
+        {
+            if !has_ext(dir, "safetensors") {
+                return Err(format!("{label}: a Qwen4 checkpoint folder needs its .safetensors weights"));
+            }
+            let mut fields = vec![("path", path_json(dir))];
+            if config.get("vision_config").is_some() && dir.join("preprocessor_config.json").is_file() {
+                fields.push(("vision_projector", path_json(dir)));
+            }
+            let tag = if quant == "fp8" { "FP8 safetensors" } else { "safetensors" };
+            let mut d = detected(
+                Role::Llm,
+                "checkpoint",
+                format!("{label} — Qwen4 {tag} checkpoint ({model_type})"),
+                fields,
+            );
+            d.architecture = Some(if model_type.is_empty() { "qwen4_moe".into() } else { model_type.into() });
+            return Ok(d);
         }
         // Thinking Machines Lab Inkling-2 / Inkling-2-Mini native safetensors checkpoint.
         if matches!(model_type, "inkling2" | "inkling2_loop")
@@ -830,6 +1215,40 @@ fn directory(dir: &Path) -> Result<Detected, String> {
             );
             d.architecture = Some(if model_type.is_empty() { "inkling2_loop".into() } else { model_type.into() });
             return Ok(d);
+        }
+        // Ming-Image (e.g. inclusionAI/Ming-Image-0.2-Design): self-contained design image generation/editing folder.
+        if model_type == "bailingmm_moe_v2_lite" {
+            for part in ["mllm", "connector", "mlp", "transformer", "vae", "scheduler"] {
+                if !dir.join(part).is_dir() {
+                    return Err(format!("{label}: a Ming-Image folder needs its {part}/ folder"));
+                }
+            }
+            if dir.join("byt5").exists() {
+                return Err(format!("{label}: Ming-Image checkpoints with byt5/ are not supported"));
+            }
+            if let Some(tr_cfg) = std::fs::read(dir.join("transformer").join("config.json"))
+                .ok()
+                .and_then(|b| Json::parse(&b).ok())
+            {
+                let pad_mode = tr_cfg.get("alignment_padding_mode").and_then(Json::as_str);
+                let multi_frame = tr_cfg.get("multi_frame_output").and_then(Json::as_bool);
+                if pad_mode.is_some_and(|m| m != "zero_masked") || multi_frame == Some(true) {
+                    return Err(format!(
+                        "{label}: unsupported Ming-Image variant (only generation_edit checkpoints with zero_masked padding and multi_frame_output=false are supported)"
+                    ));
+                }
+            }
+            return Ok(detected(
+                Role::Image { architecture: "ming-image" },
+                "safetensors",
+                format!("Ming-Image: visual design generation and editing with native RGBA output (MIT) ({label})"),
+                vec![
+                    ("architecture", Json::str("ming-image")),
+                    ("base", path_json(dir)),
+                    ("steps", Json::Int(12)),
+                    ("cfg", Json::Num(1.0)),
+                ],
+            ));
         }
         // MiniMax Music 3: the whole pipeline in one folder.
         if model_type == "minimax_music3" {
@@ -1346,5 +1765,234 @@ mod tests {
         let field = |k: &str| r.fields.iter().find(|(f, _)| f == k).and_then(|(_, v)| v.as_str()).unwrap_or("").to_string();
         assert_eq!(field("architecture"), "trellis2");
         assert_eq!(r.missing, vec!["dino".to_string()]);
+    }
+
+    #[test]
+    fn qwen4_moe_gguf_bf16_and_fp8_checkpoints_are_recognised() {
+        let d = tmp("qwen4-moe");
+        let field = |r: &Detected, k: &str| r.fields.iter().find(|(f, _)| f == k).and_then(|(_, v)| v.as_str()).unwrap_or("").to_string();
+
+        // GGUF file (qwen4exp architecture).
+        let gfile = d.0.join("Qwen4-35B-A3B-33G.gguf");
+        gguf(&gfile, &[("general.architecture", "qwen4exp"), ("general.name", "Qwen4 35B A3B")], &["token_embd.weight"]);
+        let rg = detect(&gfile).unwrap();
+        assert_eq!(rg.role, Role::Llm);
+        assert_eq!(rg.format, "gguf");
+        assert_eq!(rg.architecture.as_deref(), Some("qwen4exp"));
+
+        // Base BF16 Hugging Face checkpoint folder (with vision tower + preprocessor_config.json).
+        let bf16 = d.0.join("Qwen4-35B-A3B");
+        std::fs::create_dir_all(&bf16).unwrap();
+        std::fs::write(
+            bf16.join("config.json"),
+            r#"{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe","text_config":{"model_type":"qwen4_moe_text","num_experts":256},"vision_config":{"depth":27}}"#,
+        )
+        .unwrap();
+        std::fs::write(bf16.join("preprocessor_config.json"), r#"{"patch_size":16}"#).unwrap();
+        let shard = bf16.join("model-00001-of-00033.safetensors");
+        safetensors(
+            &shard,
+            r#"{"model.language_model.layers.0.attn_hyper_connection.norm.weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}"#,
+        );
+        for p in [bf16.clone(), bf16.join("config.json"), shard] {
+            let r = detect(&p).unwrap();
+            assert_eq!(r.role, Role::Llm);
+            assert_eq!(r.format, "checkpoint");
+            assert_eq!(r.architecture.as_deref(), Some("qwen4_moe"));
+            assert!(field(&r, "path").ends_with("Qwen4-35B-A3B"));
+            assert!(field(&r, "vision_projector").ends_with("Qwen4-35B-A3B"));
+        }
+
+        // FP8 checkpoint folder without preprocessor_config.json + PLE shard redirect.
+        let fp8 = d.0.join("Qwen4-35B-A3B-FP8");
+        std::fs::create_dir_all(&fp8).unwrap();
+        std::fs::write(
+            fp8.join("config.json"),
+            r#"{"model_type":"qwen4_moe","quantization_config":{"quant_method":"fp8"},"text_config":{"model_type":"qwen4_moe_text","num_experts":256},"vision_config":{"depth":27}}"#,
+        )
+        .unwrap();
+        let ple_shard = fp8.join("model-00020-of-00025.safetensors");
+        safetensors(
+            &ple_shard,
+            r#"{"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight":{"dtype":"F8_E4M3","shape":[1,1],"data_offsets":[0,1]}}"#,
+        );
+        for p in [fp8.clone(), ple_shard] {
+            let r = detect(&p).unwrap();
+            assert_eq!(r.role, Role::Llm);
+            assert_eq!(r.format, "checkpoint");
+            assert_eq!(r.architecture.as_deref(), Some("qwen4_moe"));
+            assert!(field(&r, "path").ends_with("Qwen4-35B-A3B-FP8"));
+            assert!(field(&r, "vision_projector").is_empty(), "vision requires preprocessor_config.json");
+        }
+
+        // Pure expert shard without attn_hyper_connection or ple_embedding still redirects via sibling config.json.
+        let exp_shard = bf16.join("model-00010-of-00033.safetensors");
+        safetensors(
+            &exp_shard,
+            r#"{"model.language_model.layers.5.mlp.experts.gate_up_proj":{"dtype":"BF16","shape":[1,2,1],"data_offsets":[0,4]}}"#,
+        );
+        let re = detect(&exp_shard).unwrap();
+        assert_eq!(re.role, Role::Llm);
+        assert_eq!(re.format, "checkpoint");
+        assert!(field(&re, "path").ends_with("Qwen4-35B-A3B"));
+    }
+
+    #[test]
+    fn unlimited_svg_folder_and_shard_are_recognised() {
+        let d = tmp("unlimited-svg");
+        let dir = d.0.join("Unlimited-SVG");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"architectures":["UnlimitedSVGForCausalLM","DeepseekOCRForCausalLM"],"model_type":"deepseek_vl_v2","language_config":{"use_mla":false,"hidden_size":1280}}"#,
+        )
+        .unwrap();
+        assert!(detect(&dir).unwrap_err().contains(".safetensors"));
+        let shard = dir.join("model-00001-of-000001.safetensors");
+        safetensors(
+            &shard,
+            r#"{"model.embed_tokens.weight":{"dtype":"BF16","shape":[129280,1280],"data_offsets":[0,4]}}"#,
+        );
+        let field = |r: &Detected, k: &str| r.fields.iter().find(|(f, _)| f == k).and_then(|(_, v)| v.as_str()).unwrap_or("").to_string();
+        for p in [dir.clone(), dir.join("config.json"), shard] {
+            let r = detect(&p).unwrap();
+            assert_eq!(r.role, Role::Llm);
+            assert_eq!(r.format, "checkpoint");
+            assert_eq!(r.architecture.as_deref(), Some("unlimited_svg"));
+            assert!(field(&r, "path").ends_with("Unlimited-SVG"));
+            assert!(field(&r, "vision_projector").ends_with("Unlimited-SVG"));
+        }
+    }
+
+    #[test]
+    fn ming_image_folder_and_component_shard_are_recognised() {
+        let d = tmp("ming-image");
+        let dir = d.0.join("Ming-Image-0.2-Design");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"architectures":["BailingMM2NativeForConditionalGeneration"],"model_type":"bailingmm_moe_v2_lite"}"#,
+        )
+        .unwrap();
+        assert!(detect(&dir).unwrap_err().contains("mllm/"));
+        for sub in ["mllm", "connector", "mlp", "transformer", "vae", "scheduler"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let shard = dir.join("transformer").join("diffusion_pytorch_model-00001-of-00005.safetensors");
+        safetensors(
+            &shard,
+            r#"{"all_x_embedder.2-1.weight":{"dtype":"BF16","shape":[3840,64],"data_offsets":[0,4]}}"#,
+        );
+        let field = |r: &Detected, k: &str| r.fields.iter().find(|(f, _)| f == k).and_then(|(_, v)| v.as_str()).unwrap_or("").to_string();
+        for p in [dir.clone(), dir.join("config.json"), shard] {
+            let r = detect(&p).unwrap();
+            assert_eq!(r.role, Role::Image { architecture: "ming-image" });
+            assert_eq!(r.format, "safetensors");
+            assert!(r.missing.is_empty());
+            assert!(field(&r, "base").ends_with("Ming-Image-0.2-Design"));
+        }
+        // Unrelated sibling subfolder inside a Ming root does NOT hijack detection as ming-image.
+        let other = dir.join("extras").join("unrelated.safetensors");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        safetensors(&other, r#"{"foo.weight":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]}}"#);
+        assert!(detect(&other).is_err());
+        // Layer-decompose variant (multi_frame_output=true) is rejected at detection time.
+        std::fs::write(
+            dir.join("transformer").join("config.json"),
+            r#"{"alignment_padding_mode":"learned","multi_frame_output":true}"#,
+        )
+        .unwrap();
+        assert!(detect(&dir).unwrap_err().contains("generation_edit"));
+        std::fs::write(
+            dir.join("transformer").join("config.json"),
+            r#"{"alignment_padding_mode":"zero_masked","multi_frame_output":false}"#,
+        )
+        .unwrap();
+        assert!(detect(&dir).is_ok());
+        // byt5/ checkpoints are rejected at detection time.
+        std::fs::create_dir_all(dir.join("byt5")).unwrap();
+        assert!(detect(&dir).unwrap_err().contains("byt5"));
+    }
+
+    #[test]
+    fn minimax_h3_gguf_safetensors_and_diffusers_detection() {
+        let write_gguf = |path: &Path, arch: Option<&str>, tensors: &[(&str, &[u64])]| {
+            let mut b = Vec::new();
+            b.extend_from_slice(b"GGUF");
+            b.extend_from_slice(&3u32.to_le_bytes());
+            b.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+            b.extend_from_slice(&(if arch.is_some() { 1u64 } else { 0u64 }).to_le_bytes());
+            let push_s = |b: &mut Vec<u8>, s: &str| {
+                b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                b.extend_from_slice(s.as_bytes());
+            };
+            if let Some(a) = arch {
+                push_s(&mut b, "general.architecture");
+                b.extend_from_slice(&8u32.to_le_bytes());
+                push_s(&mut b, a);
+            }
+            for (name, dims) in tensors {
+                push_s(&mut b, name);
+                b.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+                for &d in *dims {
+                    b.extend_from_slice(&d.to_le_bytes());
+                }
+                b.extend_from_slice(&0u32.to_le_bytes());
+                b.extend_from_slice(&0u64.to_le_bytes());
+            }
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b).unwrap();
+        };
+        let d = tmp("minimax-h3");
+        let vid_dir = d.0.join("MiniMax-H3");
+        let img_dir = d.0.join("MiniMax-H3-Image");
+        std::fs::create_dir_all(vid_dir.join("vae")).unwrap();
+        std::fs::create_dir_all(vid_dir.join("FL2VA/processor")).unwrap();
+        std::fs::create_dir_all(img_dir.join("vae")).unwrap();
+        std::fs::create_dir_all(img_dir.join("processor")).unwrap();
+        std::fs::write(vid_dir.join("FL2VA/processor/tokenizer.json"), "{}").unwrap();
+        std::fs::write(img_dir.join("processor/tokenizer.json"), "{}").unwrap();
+
+        let te = vid_dir.join("qwen3vl_32b_minimax_h3-Q4_K_M.gguf");
+        write_gguf(&te, None, &[
+            ("model.embed_tokens.weight", &[5120, 151936]),
+            ("model.layers.49.mlp.down_proj.weight", &[5120, 25600]),
+        ]);
+        let r_te = detect(&te).unwrap();
+        assert_eq!(r_te.role, Role::Component { kind: "minimax_h3_text_encoder" });
+
+        let iv = img_dir.join("vae/minimax_h3_image_vae_fp16.safetensors");
+        safetensors(&iv, r#"{"decoder.transformer_blocks.0.scale1":{"dtype":"F16","shape":[1024],"data_offsets":[0,2]},"decoder.x_embedder.weight":{"dtype":"F16","shape":[1024,24],"data_offsets":[2,4]},"decoder.proj_out.weight":{"dtype":"F16","shape":[768,1024],"data_offsets":[4,6]}}"#);
+        assert_eq!(detect(&iv).unwrap().role, Role::Component { kind: "minimax_h3_image_vae" });
+
+        let vv = vid_dir.join("vae/minimax_h3_video_vae_fp16.safetensors");
+        safetensors(&vv, r#"{"decoder.transformer_blocks.0.scale1":{"dtype":"F16","shape":[2048],"data_offsets":[0,2]},"decoder.x_embedder.weight":{"dtype":"F16","shape":[2048,24],"data_offsets":[2,4]},"decoder.proj_out.weight":{"dtype":"F16","shape":[3072,2048],"data_offsets":[4,6]}}"#);
+        assert_eq!(detect(&vv).unwrap().role, Role::Component { kind: "minimax_h3_video_vae" });
+
+        let av = vid_dir.join("vae/minimax_h3_audio_vae_fp32.safetensors");
+        safetensors(&av, r#"{"decoder.dec_in_proj.weight":{"dtype":"F32","shape":[2048,32,1],"data_offsets":[0,4]},"latents_mean":{"dtype":"F32","shape":[32],"data_offsets":[4,8]}}"#);
+        assert_eq!(detect(&av).unwrap().role, Role::Component { kind: "minimax_h3_audio_vae" });
+
+        // Image GGUF uses Unsloth's `general.architecture = "hyvid"` and puts `video_patch_proj.weight` after >64 tensors.
+        let mut pad: Vec<String> = (0..70).map(|i| format!("blocks.{i}.norm1.weight")).collect();
+        pad.push("rope.inv_freq".into());
+        pad.push("video_patch_proj.weight".into());
+        let refs_img: Vec<(&str, &[u64])> = pad.iter().map(|s| (s.as_str(), &[8u64][..])).collect();
+        let img_g = img_dir.join("minimax_h3_image_pruned-Q4_K_M.gguf");
+        write_gguf(&img_g, Some("hyvid"), &refs_img);
+        let r_img = detect(&img_g).unwrap();
+        assert_eq!(r_img.role, Role::Image { architecture: "minimax-h3-image" });
+        assert!(r_img.missing.is_empty(), "expected auto-paired sibling TE & image VAE, missing: {:?}", r_img.missing);
+
+        // Video GGUF has empty KV metadata (`nkv = 0`) and includes `audio_patch_proj.weight`.
+        let mut vpad = pad.clone();
+        vpad.push("audio_patch_proj.weight".into());
+        let refs_vid: Vec<(&str, &[u64])> = vpad.iter().map(|s| (s.as_str(), &[8u64][..])).collect();
+        let vid_g = vid_dir.join("minimax_h3_fl2va_pruned-Q4_K.gguf");
+        write_gguf(&vid_g, None, &refs_vid);
+        let r_vid = detect(&vid_g).unwrap();
+        assert_eq!(r_vid.role, Role::Video { family: "minimax-h3" });
+        assert!(r_vid.missing.is_empty(), "expected auto-paired TE & video VAE, missing: {:?}", r_vid.missing);
+        assert!(r_vid.fields.iter().any(|(k, _)| k == "audio_vae"));
     }
 }

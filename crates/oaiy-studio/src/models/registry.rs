@@ -129,8 +129,8 @@ fn field_of(d: &Detected, key: &str) -> Option<Json> {
 fn companion(cfg: &Json, section: &str, entry: &Json, missing: &str, picked: &Path) -> Option<Json> {
     let arch = str_or(entry, "architecture", "");
     let family = str_or(entry, "family", "");
-    // LTX 2.3 and its fine-tunes share Gemma 3; LTX 2.5 has its own encoder.
-    let same_group = |f: &str| (f == "ltx-2.5") == (family == "ltx-2.5");
+    // LTX 2.3 and its fine-tunes share Gemma 3; LTX 2.5 and MiniMax-H3 each have their own encoders and VAEs.
+    let same_group = |f: &str| if family == "minimax-h3" || f == "minimax-h3" { f == family } else { (f == "ltx-2.5") == (family == "ltx-2.5") };
     if let Some(v) = companion_nearby(section, &arch, family, missing, picked, 1) {
         return Some(v);
     }
@@ -157,10 +157,17 @@ fn companion_nearby(section: &str, arch: &str, family: &str, missing: &str, pick
         ("image", "text_encoder") if arch == "moss-image" => &|d| d.kind() == "moss_text_encoder",
         ("image", "tokenizer") if arch == "moss-image" => &|d| d.kind() == "moss_tokenizer",
         ("image", "text_encoder") if arch == "flux3-klein" => &|d| d.kind() == "flux3_text_encoder",
+        ("image", "text_encoder") if arch == "minimax-h3-image" => &|d| d.kind() == "minimax_h3_text_encoder",
+        ("image", "vae") if arch == "minimax-h3-image" => &|d| d.kind() == "minimax_h3_image_vae",
+        ("image", "pdd_heads") if arch == "minimax-h3-image" => &|d| d.kind() == "minimax_h3_pdd_heads",
         ("image", "tokenizer") => &|d| d.kind() == "clip_tokenizer",
+        ("video", "tokenizer") if family == "minimax-h3" => return None,
         ("video", "tokenizer") => &|d| d.kind() == "tokenizer",
+        ("video", "vae") if family == "minimax-h3" => &|d| d.kind() == "minimax_h3_video_vae",
         ("video", "vae") => &|d| d.kind() == "vae",
+        ("video", "audio_vae") if family == "minimax-h3" => &|d| d.kind() == "minimax_h3_audio_vae",
         ("video", "audio_vae") => &|d| d.kind() == "audio_vae",
+        ("video", "text_encoder") if family == "minimax-h3" => &|d| d.kind() == "minimax_h3_text_encoder",
         ("video", "text_encoder") if family == "ltx-2.5" => &|d| d.kind() == "video_text_encoder" && d.summary.contains("2.5"),
         ("video", "text_encoder") => &|d| d.kind() == "video_text_encoder" && !d.summary.contains("2.5"),
         _ => return None,
@@ -460,6 +467,34 @@ fn attach(cfg: &mut Json, d: &Detected, target: Option<(&str, &str)>, picked: &P
         "vision_projector" => ("llm", "vision_projector", Box::new(|_| true)),
         // (not a distilled Turbo checkpoint: it takes no adapter)
         "adapter" => ("image", "adapter", Box::new(|m| str_or(m, "architecture", "qwen-image") == "qwen-image" && !bool_or(m, "distilled", false))),
+        "minimax_h3_lora" => {
+            let added = field_of(d, "loras").ok_or("detected LoRA has no path")?;
+            let items = added.as_array().ok_or("detected LoRA list is invalid")?;
+            let append_to = |cfg: &mut Json, sec: &'static str, match_fn: fn(&Json) -> bool, target: Option<(&str, &str)>| -> Option<Added> {
+                let Json::Obj(models) = obj_mut(cfg, &["media", sec, "models"])? else { return None };
+                let (name, model) = models.iter_mut().find(|(n, m)| match_fn(m) && target.is_none_or(|(ts, tn)| ts == sec && n == tn))?;
+                let mut list = model.get("loras").and_then(Json::as_array).unwrap_or(&[]).to_vec();
+                for value in items {
+                    let vp = value.as_str().or_else(|| value.get("path").and_then(Json::as_str));
+                    let exists = list.iter().any(|e| {
+                        e == value || (vp.is_some() && e.as_str().or_else(|| e.get("path").and_then(Json::as_str)) == vp)
+                    });
+                    if !exists {
+                        list.push(value.clone());
+                    }
+                }
+                set(model, "loras", Json::Arr(list));
+                let missing = missing_fields(sec, model);
+                Some(Added { section: sec, name: name.clone(), enabled: missing.is_empty(), missing })
+            };
+            if let Some(a) = append_to(cfg, "video", |m| str_or(m, "family", "") == "minimax-h3", target) {
+                return Ok(a);
+            }
+            if let Some(a) = append_to(cfg, "image", |m| str_or(m, "architecture", "") == "minimax-h3-image", target) {
+                return Ok(a);
+            }
+            return Err("add or select a MiniMax-H3 video or MiniMax-H3-Image model before its LoRA".into());
+        }
         kind @ ("klein_lora" | "flux3_lora") => {
             let (arch, what) = if kind == "klein_lora" { ("flux2-klein-4b", "a Klein 4B image model before its style LoRA") } else { ("flux3-klein", "a FLUX 3 Image Klein model before its LoRA") };
             let Some(Json::Obj(models)) = obj_mut(cfg, &["media", "image", "models"]) else { return Err("no image models".into()) };
@@ -479,11 +514,54 @@ fn attach(cfg: &mut Json, d: &Detected, target: Option<(&str, &str)>, picked: &P
         "moss_text_encoder" => ("image", "text_encoder", Box::new(|m| str_or(m, "architecture", "") == "moss-image")),
         "moss_tokenizer" => ("image", "tokenizer", Box::new(|m| str_or(m, "architecture", "") == "moss-image")),
         "flux3_text_encoder" => ("image", "text_encoder", Box::new(|m| str_or(m, "architecture", "") == "flux3-klein")),
+        "minimax_h3_image_vae" => ("image", "vae", Box::new(|m| str_or(m, "architecture", "") == "minimax-h3-image")),
+        "minimax_h3_pdd_heads" => ("image", "pdd_heads", Box::new(|m| str_or(m, "architecture", "") == "minimax-h3-image")),
+        "minimax_h3_video_vae" => ("video", "vae", Box::new(|m| str_or(m, "family", "") == "minimax-h3")),
+        "minimax_h3_audio_vae" => ("video", "audio_vae", Box::new(|m| str_or(m, "family", "") == "minimax-h3")),
+        "minimax_h3_text_encoder" => {
+            let value = field_of(d, "text_encoder").ok_or("detected part has no path")?;
+            let mut attached: Option<(&'static str, String, Vec<String>, bool)> = None;
+            let try_section = |cfg: &mut Json, sec: &'static str, match_fn: fn(&Json) -> bool, value: &Json, target: Option<(&str, &str)>| -> Option<(String, Vec<String>, bool)> {
+                let Json::Obj(models) = obj_mut(cfg, &["media", sec, "models"])? else { return None };
+                let idx = if let Some((ts, tn)) = target {
+                    if ts != sec { return None; }
+                    models.iter().position(|(n, m)| n == tn && match_fn(m))?
+                } else {
+                    models.iter().position(|(_, m)| match_fn(m) && str_or(m, "text_encoder", "").trim().is_empty())?
+                };
+                let (name, model) = &mut models[idx];
+                set(model, "text_encoder", value.clone());
+                let missing = missing_fields(sec, model);
+                let enabled = missing.is_empty();
+                set(model, "enabled", Json::Bool(enabled));
+                let name = name.clone();
+                if enabled {
+                    if let Some(sec_obj) = obj_mut(cfg, &["media", sec]) {
+                        if str_or(sec_obj, "default_model", "").is_empty() {
+                            set(sec_obj, "default_model", Json::str(&name));
+                        }
+                    }
+                }
+                Some((name, missing, enabled))
+            };
+            if let Some((n, m, e)) = try_section(cfg, "image", |m| str_or(m, "architecture", "") == "minimax-h3-image", &value, target) {
+                attached = Some(("image", n, m, e));
+            }
+            if target.is_none() || attached.is_none() {
+                if let Some((n, m, e)) = try_section(cfg, "video", |m| str_or(m, "family", "") == "minimax-h3", &value, target) {
+                    if attached.is_none() {
+                        attached = Some(("video", n, m, e));
+                    }
+                }
+            }
+            let (section, name, missing, enabled) = attached.ok_or_else(|| format!("{}: add a MiniMax-H3 or MiniMax-H3-Image model first", d.summary))?;
+            return Ok(Added { section, name, missing, enabled });
+        }
         "image_base" => ("image", "base", Box::new(|m| str_or(m, "architecture", "qwen-image") == "qwen-image")),
         "text_encoder" => ("image", "text_encoder", Box::new(|m| str_or(m, "architecture", "qwen-image") == "qwen-image")),
         "clip_tokenizer" => ("image", "tokenizer", Box::new(|m| str_or(m, "architecture", "") == "sdxl")),
-        "tokenizer" => ("video", "tokenizer", Box::new(|m| str_or(m, "family", "") != "ltx-2.5")),
-        "vae" => ("video", "vae", Box::new(|_| true)),
+        "tokenizer" => ("video", "tokenizer", Box::new(|m| !matches!(str_or(m, "family", ""), "ltx-2.5" | "minimax-h3"))),
+        "vae" => ("video", "vae", Box::new(|m| str_or(m, "family", "") != "minimax-h3")),
         "audio_vae" => {
             // One vocoder serves every LTX model (their audio VAEs share one
             // layout): each that lacks it gets it.
@@ -491,6 +569,9 @@ fn attach(cfg: &mut Json, d: &Detected, target: Option<(&str, &str)>, picked: &P
             let Some(Json::Obj(models)) = obj_mut(cfg, &["media", "video", "models"]) else { return Err("no video models".into()) };
             let mut named = None;
             for (n, m) in models.iter_mut() {
+                if str_or(m, "family", "") == "minimax-h3" {
+                    continue;
+                }
                 let chosen = target.is_some_and(|(_, t)| n == t);
                 if (chosen || str_or(m, "audio_vae", "").trim().is_empty()) && !str_or(m, "transformer", "").is_empty() {
                     set(m, "audio_vae", value.clone());
@@ -502,7 +583,7 @@ fn attach(cfg: &mut Json, d: &Detected, target: Option<(&str, &str)>, picked: &P
         }
         "video_text_encoder" => {
             let v25 = d.summary.contains("2.5");
-            ("video", "text_encoder", Box::new(move |m| (str_or(m, "family", "") == "ltx-2.5") == v25))
+            ("video", "text_encoder", Box::new(move |m| str_or(m, "family", "") != "minimax-h3" && (str_or(m, "family", "") == "ltx-2.5") == v25))
         }
         "speech_design" | "speech_base" | "speech_breeze" => return attach_speech(cfg, d, target),
         "music_model" | "music_lm" => return attach_music(cfg, d, target),
@@ -597,6 +678,14 @@ pub fn missing_fields(section: &str, m: &Json) -> Vec<String> {
             if empty("tokenizer") && !empty("text_encoder") && !moss_tokenizer_beside(Path::new(str_or(m, "text_encoder", ""))) {
                 out.push("tokenizer".into());
             }
+        } else if str_or(m, "architecture", "qwen-image") == "ming-image" {
+            if empty("base") {
+                out.push("base".into());
+            }
+        } else if str_or(m, "architecture", "qwen-image") == "minimax-h3-image" {
+            if empty("base") {
+                out.extend(["transformer", "text_encoder", "vae"].into_iter().filter(|k| empty(k)).map(String::from));
+            }
         } else {
             if empty("base") {
                 out.push("base".into());
@@ -604,6 +693,10 @@ pub fn missing_fields(section: &str, m: &Json) -> Vec<String> {
             if empty("transformer") && empty("safetensors_transformer") {
                 out.push("transformer".into());
             }
+        }
+    } else if str_or(m, "family", "") == "minimax-h3" {
+        if empty("base") {
+            out.extend(["transformer", "text_encoder", "vae"].into_iter().filter(|k| empty(k)).map(String::from));
         }
     } else {
         out.extend(["transformer", "text_encoder", "vae"].into_iter().filter(|k| empty(k)).map(String::from));
@@ -627,6 +720,8 @@ fn backfill(cfg: &mut Json, section: &str, new_name: &str) -> Vec<String> {
     for (name, m) in models.iter_mut().filter(|(n, _)| n != new_name) {
         let compatible = if section == "image" {
             str_or(m, "architecture", "qwen-image") == arch
+        } else if family == "minimax-h3" || str_or(m, "family", "") == "minimax-h3" {
+            str_or(m, "family", "") == family
         } else {
             (str_or(m, "family", "") == "ltx-2.5") == (family == "ltx-2.5")
         };
@@ -699,6 +794,11 @@ pub fn add(cfg: &mut Json, path: &Path, name: Option<&str>, target: Option<(&str
                     set(&mut entry, "tokenizer", t);
                 }
             }
+            if section == "image" && str_or(&entry, "architecture", "") == "minimax-h3-image" && str_or(&entry, "tokenizer", "").is_empty() {
+                if let Some(t) = companion(cfg, "image", &entry, "tokenizer", path) {
+                    set(&mut entry, "tokenizer", t);
+                }
+            }
             if section == "image" && str_or(&entry, "architecture", "") == "qwen-image" && str_or(&entry, "adapter", "").is_empty() && !bool_or(&entry, "distilled", false) {
                 // Reuse the turbo adapter another Qwen Image model already runs with.
                 if let Some(a) = companion(cfg, "image", &entry, "adapter", path) {
@@ -741,7 +841,7 @@ const LORAS: &str = "loras";
 /// The media sections a models file carries, each with its path keys, its settings beside `MEDIA_SETTINGS` and the
 /// routes its models are served on.
 const MEDIA_SECTIONS: [(&str, &[&str], &[&str], &[&str]); 6] = [
-    ("image", &IMAGE_PATHS, &[], &["images", "edits", "files"]),
+    ("image", &IMAGE_PATHS, &["default_edit_model"], &["images", "edits", "files"]),
     ("video", &VIDEO_PATHS, &["fps", "ffmpeg"], &["videos", "files"]),
     ("speech", &SPEECH_PATHS, &[], &["speech", "voices"]),
     ("music", &MUSIC_PATHS, &[], &["music"]),
@@ -892,6 +992,18 @@ pub fn import(cfg: &mut Json, doc: &Json, replace: bool, root: &Path) -> Result<
             set(section, "default_model", Json::str(&d));
         } else if replace {
             set(section, "default_model", Json::str(""));
+        }
+        if kind == "image" {
+            let de = str_or(section_in, "default_edit_model", "").to_string();
+            let valid_edit = !de.is_empty()
+                && section.get("models").and_then(|m| m.get(&de)).is_some_and(|m| {
+                    crate::media::image_arch_supports_edits(str_or(m, "architecture", "qwen-image"))
+                });
+            if valid_edit {
+                set(section, "default_edit_model", Json::str(&de));
+            } else if replace {
+                set(section, "default_edit_model", Json::str(""));
+            }
         }
     }
     if replace {

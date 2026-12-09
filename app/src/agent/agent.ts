@@ -13,10 +13,12 @@ import { CHATGPT_SIGN_IN } from './providers/chatgpt';
 import { DEFAULT_COMPACT_AT, budgetFor, contextWindow, formatTokens, outputLimit, overflowWindow } from './context';
 import { normalizePath, type Vfs } from '../vfs/vfs';
 import type { ProviderConfig } from './providers/types';
-import { sendTurn, type Attachment, type FrameReview, type Reasoning, type Reply, type ToolCall, type ToolResult, type Turn, type Usage } from './protocol';
-import { EDIT_TOOLS, EDIT_TOOLS_WINDOW, MAIN_AGENT_ONLY, SENT_CODE_FILE, TOOLS, checkApp, mediaTools, planChanges, readPlan, readTasks, runTool, settlePlan, type Plan, type PreviewHost, type ReadSpanRecord, type ToolContext } from './tools';
+import { isLocalLike, parseToolArgs, replaysReasoning, sendTurn, type Attachment, type FrameReview, type Reasoning, type Reply, type ToolCall, type ToolResult, type Turn, type Usage, type VideoReview } from './protocol';
+import { EDIT_TOOLS, EDIT_TOOLS_WINDOW, IMAGE_EDIT_TOOLS, MAIN_AGENT_ONLY, SENT_CODE_FILE, TOOLS, VIDEO_EDIT_TOOLS, checkApp, mediaDefaultsNote, mediaTools, planChanges, readPlan, readTasks, runTool, settlePlan, type Plan, type PreviewHost, type ReadSpanRecord, type ToolContext } from './tools';
 import { readProjectVoices } from './voices';
-import { MAX_REDOS, MAX_REVIEW_FAILURES, checklist, contentHash, countProblems, type PersonCount, readReviews, reviewOf, scriptExcerpt, storyFolder, writeReviews } from './review';
+import { DEFAULT_VIDEO_REVIEW_FRAMES, MAX_REDOS, MAX_REVIEW_FAILURES, MAX_VIDEO_REDOS, checklist, contentHash, countProblems, type PersonCount, type VideoCheck, readReviews, reviewOf, scriptExcerpt, storyFolder, videoChecklist, videoVerdictProblems, writeReviews } from './review';
+import { findProjectFiles, readVideoProject, recordSceneCheck } from '../media/project';
+import { runProgrammaticClipAudit } from './videoTools';
 import type { MediaSettings } from './media';
 import { queueFor } from './queue';
 import type { ToolSpec } from './protocol';
@@ -25,10 +27,10 @@ import { findPages } from '../preview/page';
 import { findModels } from '../preview/model';
 import { imageMimeFor, viewImage, type ImagePart } from './images';
 import { createCheckpoint, diffSnapshots, revertCheckpoint, snapshotVfs, type DeliverableFile, type TurnCheckpoint } from './deliverables';
-import { pruneOldToolResults } from './pruner';
+import { pruneOldToolResults, type PruneConfig } from './pruner';
 import { RepeatToolGuard, type RepeatReminder } from './repeatGuard';
 import { WorkspaceInstructions } from './instructions';
-import { abortedToolResult, executeToolBatch, isParallelSafeCall, type BatchCallSpec } from './toolBatch';
+import { abortedToolResult, executeToolBatch, isParallelSafeCall, markParallelImageBatches, type BatchCallSpec } from './toolBatch';
 import { repairDanglingToolCalls } from './repair';
 import { ASK_USER_TOOL, parseAskUserInput, type AskUserHandler } from './askUser';
 import {
@@ -154,6 +156,30 @@ const REVIEWER_ROLE = `
 You are a reviewer: the main agent made a picture for a scripted video and goes on only once you have judged it. You look and read; you do not make or change anything. Your job is to find what is wrong before a viewer does, so look for mistakes, not for reasons to pass: image models often give a person an extra arm, hand or leg, merge two people, blend faces, change clothes, or put things where they cannot be, and a picture can look right at a glance and still have them.
 How to look: the picture and its reference images are attached to your task, small, for a quick once-over. Go over the picture person by person: count their heads, arms, hands and legs one by one, following every limb to where it joins the body, and compare each person and prop with their reference. Where something is unclear (a hand, a crowded part, a face), zoom in with view_image's x, y, width and height; look at the script (read_file), the scene's background or earlier frames only when you need them. Be quick: judge from what you see, in few steps.
 Be strict about what a viewer would notice: a picture not in the script's art style (its Style line: a photographic background in a cartoon, a drawn face in a realistic film); a wrong count of limbs, fingers or faces; a character who does not match their reference (face, hair, build, clothes); a missing or extra person or prop; something duplicated, merged, floating or the wrong size; the wrong place or light; a pose or expression that does not fit the moment or the story; more than the speaker in view in a shot with dialogue; an end frame that is not its start frame moved on; stray text. Let small things pass (a fold of cloth, a detail far in the background). When in doubt about a body or a face, send it back. Then call give_verdict once, and reply with one line.`;
+const VIDEO_VERDICT_TOOL: ToolSpec = {
+  name: 'give_video_verdict',
+  description:
+    'Your verdict on the video clip after inspecting its extracted frames (and start/end reference images when present): pass (the video animates cleanly and matches the prompt/shot) or redo (something major is broken). ' +
+    'A pass requires `motion: "good"`, `transition` not `"missed_start"` or `"missed_end"`, and `artifacts: "none"`. ' +
+    'With redo, give concrete actionable fixes in `notes` (e.g. simplify the action, give 4–5 s for a large pose jump, omit end_image for more natural motion, tweak prompt wording, change seed, or pass `audio: false` if a silent clip is wanted).',
+  parameters: {
+    type: 'object',
+    required: ['verdict', 'motion', 'transition', 'artifacts', 'notes'],
+    properties: {
+      verdict: { type: 'string', enum: ['pass', 'redo'] },
+      motion: { type: 'string', enum: ['good', 'frozen', 'jumpy', 'wrong'], description: 'Overall motion quality across the chronological frames' },
+      transition: { type: 'string', enum: ['good', 'missed_start', 'missed_end', 'abrupt', 'no_target'], description: 'How well frame #1 matches start_image and the final frame reaches end_image (`no_target` when neither was given)' },
+      artifacts: { type: 'string', description: 'Visible frame-by-frame issues (extra/missing limbs or legs, warped face, flickering clothes, disappearing prop, stray text/watermark); "none" when clean' },
+      notes: { type: 'string', description: 'What you observed across the timeline, and (for redo) exactly what to change when regenerating' },
+    },
+  },
+};
+const VIDEO_REVIEWER_ROLE = `
+
+You are a video reviewer: the main agent generated a video clip and split it into evenly spaced chronological frames (#1 opening → middle frames → last frame, plus a labelled contact sheet when available). You look and read; you do not make or change anything.
+Your job is to catch broken videos before the viewer sees them: frozen or static clips where nothing moves, clips that ignore start_image or fail to animate smoothly to end_image (teleporting, morphing wildly, or jumping on the last frame), extra limbs or extra animal legs appearing mid-motion, melted/distorted faces, swapped/drifting characters or outfits, disappearing props, or stray text/watermarks.
+How to look: the contact sheet and/or individual frames (plus start_image and optional end_image when provided) are attached to your task in order. Inspect any suspicious frame closer with view_image (and zoom with x, y, width, height on hands, faces, or limbs when unsure). Keep in mind you cannot hear the audio track from PNG frames — check the reported audio stream metadata instead.
+Be strict on real viewer-noticeable defects (frozen video, wrong action, failed start→end transition, extra limbs/legs, distorted faces, wrong character/style). Ignore minor natural motion blur during fast movement or tiny background texture jitter. Call give_video_verdict once, then reply with one line.`;
 const KEEP_RECENT_TURNS = 8;
 /** How much of a step's thinking the saved conversation keeps (for the chat; the model never reads it again). */
 const MAX_KEPT_THINKING = 20_000;
@@ -191,11 +217,11 @@ const IMAGE_TOKENS = 1600;
 const SUMMARIZER_PROMPT = `You compress the conversation of a coding agent (OAIY's) so it can carry on with less context. Write a summary the agent can continue from as if it had read everything, with these sections (leave out empty ones):
 Goal: what the user asked for, in their words where it matters, including the request being worked on now.
 Decisions and constraints: what was agreed or ruled out, and why.
-Files: the files read, and the files created or changed with what changed in each.
+Files: exact paths read, created, edited, renamed (old -> new), or deleted, plus generated images/assets and what changed in each.
 Plan: the steps and which are done.
-Current state: what works, errors still open, and what the agent was about to do next.
-Facts to remember: names, values, paths, commands, ids, anything that would be expensive to find again.
-Be specific and complete. Keep code only where it is essential. At most about 1200 words. Write only the summary.`;
+Current state: what works, unresolved errors verbatim (short), and the immediate next step.
+Facts to remember: names, values, paths, commands, ids, anything expensive to rediscover.
+Be specific, concrete, and brief. Keep code only where essential. At most about 800 words. Write only the summary.`;
 /** A run that stops short of its goal is asked to carry on at most this many times… */
 const MAX_NUDGES = 30;
 /** …and not again after this many in a row with no progress (no step done, no file changed). */
@@ -229,7 +255,7 @@ interface AppendedPart { head: string; length: number }
  * The input keys whose numbers say which part of something a call reads (a page of a file, its characters), kept in the
  * same-step signature where other numbers (a wait) are set aside: paging through a log of numbers is no step repeated.
  */
-const PLACE_KEYS = new Set(['offset', 'limit', 'char_start', 'char_count', 'line', 'page', 'start_line', 'end_line']);
+const PLACE_KEYS = new Set(['offset', 'limit', 'char_start', 'char_count', 'line', 'page', 'start_line', 'end_line', 'x', 'y', 'width', 'height', 'max_size', 'yaw', 'pitch']);
 /**
  * Replies cut off at the output limit in the middle of a tool call, this many in a row, stop the run: each is told to
  * write a large file in parts, and one that is cut off again has not done so.
@@ -245,42 +271,45 @@ const KEEP_IMAGE_TURNS = 3;
 const KEEP_IMAGE_TURNS_FOUND = 8;
 
 /** How to make media: only when the media service's tools are there. */
-const MEDIA_MAKE_GUIDE = `- generate_image, generate_video, generate_speech, create_voice, generate_music and generate_sound_effect, when they are among your tools, make pictures, short videos (talking ones too), speech, music and sound effects with the user's media service and save them in the project; media_compose lays sound effects and music under clips. remove_background (when it is among your tools) cuts a picture's subject out onto a transparent background, for sprites, icons and product shots, and upscale_image makes a picture two or four times larger with its detail restored. Write concrete prompts, save under sensible paths, and look at an image with view_image before relying on it. Every video clip is at most 5 seconds and has a start and an end frame, each made new with generate_image from the scene's background and the character images (never a character image itself), and animates between them, its prompt describing the motion from start to end (what the characters do, how the camera moves), not the scene the frames already show. For dialogue, give each character a saved voice with create_voice and use it for every line they speak, and show only the speaker, alone in close-up, while they talk (see generate_video for how).
+const MEDIA_MAKE_GUIDE = `- generate_image, edit_image (AI semantic edits via the editing default + instant Canvas crop/resize/pad/rotate/flip/adjust/layers/texts/title cards), generate_video, generate_speech, create_voice, generate_music and generate_sound_effect make and edit media; video_project persists a JSON timeline for surgical scene/frame/audio/overlay edits with undo, media_compose mixes clips/audio/overlays, inspect_video/check_lipsync/review_video verify motion & mouth sync, apply_lipsync repairs dialogue clips, remove_background makes cutouts, upscale_image/upscale_video enlarge 2×/4×, rename_file moves/renames files (auto-updating project.json paths), copy_file backs up binary takes. STRONGLY RECOMMENDED: omit \`model\` to use the user's defaults (OAIY auto-routes text-to-image vs editing defaults when \`reference_images\` or \`edit_image\` is used).
+  Prompt images concretely (framing, separated limbs, expressive face, lighting, ONE unambiguous style — never contradictory hybrids like "cartoon-realistic" that split wide shots and close-ups into different mediums!) and check with view_image. For any multi-shot video/story: ALWAYS generate each recurring character's reference image FIRST (\`frame: "character"\`, full length, neutral, blank white background) and empty scene backgrounds (\`frame: "background"\`), then pass the background + EVERY visible character's reference image in \`reference_images\` when generating each shot frame for visual consistency! Call \`generate_video\` ONE clip at a time (never batch multiple video jobs at once). Prompt videos (<= 5 s) with 1–2 chronological physical motion beats starting from what the start frame actually shows + camera + explicit ambience/SFX (leave native audio ON for frame-synced Foley like pen clicks, stamps, mug clinks; set \`audio: false\` only when silent). \`end_image\` is optional. Reuse a clip's last frame (\`save_last_frame\` / \`video_frames\` \`last: true\`) for continuous shots. For dialogue: save each speaker's voice once with \`create_voice\`, frame them solo in close-up, pass \`say\` + \`voice\` directly (do NOT also pre-generate the same line with \`generate_speech\`, or if you did, pass that file as \`soundtrack\` + \`transcript\`), OMIT \`seconds\` so lines never cut off mid-sentence, and put SPEAKING FIRST in the prompt (if a silent reaction comes before the line, pass \`audio_offset\` in seconds so lips match the actual audio!).
 `;
 /** How to make a 3D model: only when the 3D model tool is there. */
 const MODEL3D_GUIDE = `- generate_3d_model makes a 3D model (a GLB mesh) of one object from a picture of it: a 3D asset for a game, a scene or a product page. Make the picture first with generate_image: the object alone, the whole of it in view and centred, on a plain background (the service may remove any background, as generate_3d_model says), in soft even light, from a three-quarter view (its front and one side visible), with no text and no other objects; look at it with view_image and make it again if it is off. Then make the model from it with generate_3d_model, and look at it before using it: preview_screenshot with the model's path shows it from four sides in one image (yaw and pitch show it from any other angle); make it again, from a better picture, if it is off. To use it, put it in a SoftN app's assets/ folder and show it with a Scene3D (the app guide has the syntax), or render it in an interactive web page using the bundled offline Three.js with GLTFLoader/GLTFExporter (the web guide has the syntax).
 `;
 /** How to make a video with a story: from a script, shot by shot. */
-const VIDEO_SCRIPT_GUIDE = `- Every video the user asks for is made from a plan and a script, however short or vague the request, written and revised before any picture or clip is made. What the user asked for comes first: everything their request says (the story and what happens in it, the characters and how they look, what they say, the places, how many scenes or how long, the style, what to do or avoid) goes into the script as they said it. The rules below only fill in what the request leaves open, and never override it. Start with update_plan: writing the script is its first step, then one step per scene, then joining the clips. A vague request ("a video of a cat", "make something fun") becomes a short scene of your own making: a premise with a small beginning, middle and end, told in 3 to 6 shots of varied framing (an establishing wide shot, closer shots of the action, a reaction or a detail), about 10 to 25 seconds in all, joined with media_compose. Only when the user asks for exactly one clip is it a single shot. Give the video its own folder (video/NAME/) with script.md in it, and its frames, clips and audio beside it. The script has these parts, under these headings (a reviewer finds each picture's part of the script by them):
-  ## Premise: what the video is about, in a few sentences: who wants what, what stands in their way, and how it ends. Every scene moves this story on; nothing happens at random.
-  ## Style: the look of the whole video, from what the user asked for (a cartoon, anime, a realistic film, a painting…; realistic when they did not say): the medium and art style, the line and shading, the colour palette and the mood of the light, ending in one Style line of prompt words, e.g. "Style: 2D anime, clean line art, cel shading, soft pastel palette" or "Style: photorealistic, 35mm film, natural light". Every picture's prompt ends with that Style line, word for word: the character and prop references, the backgrounds and every frame, so nothing comes out in another style (no photographic street behind a cartoon character, no drawn face in a realistic film).
-  ## Characters: every person or animal in the story (anything alive is a character, never a prop), and any part of one seen on its own (a hand reaching in, a paw) belongs to its character: described in their look and shown in their frames, never made as a prop. For each, their look (face, age, build, hair, clothes: the same in every frame), their voice (for create_voice), and what they want. Their reference image shows only them, full length, facing the camera with a neutral expression, on a blank white background with nothing else in it: the frames give them their place and their expressions. It is a reference, never a frame. A character from a picture the user gave says so (From: uploads/NAME.jpg), and their look describes that person as the picture shows them; their reference image is then made from it (the user's picture as reference_images): the same person, recognisably, in the video's Style.
-  ## Props: every non-living object (a thing, a vehicle, a piece of furniture; never a body part, a person or an animal) that is seen in more than one shot or matters to the story, with its look (shape, size, colour, material, markings), so it never changes. Each gets a reference image of its own, alone on a blank white background. A prop or a place from a picture the user gave is made from that picture the same way (From: uploads/NAME.jpg).
-  ## Scene 2: a title (one heading per scene, numbered from 1): where and when it is, what happens and why it matters to the story, in a line or two, and a Background line: the empty place as a prompt for generate_image (the setting, its light and time of day, the props that stay in it), with no people in it. Then its shots, each at most 5 seconds and numbered on through the whole script, every one written out in full like this:
+const VIDEO_SCRIPT_GUIDE = `- Every video the user asks for is made from a plan and a script, however short or vague the request, written and revised before any picture or clip is made. What the user asked for comes first: everything their request says (the story and what happens in it, the characters and how they look, what they say, the places, how many scenes or how long, the style, what to do or avoid) goes into the script as they said it. The rules below only fill in what the request leaves open, and never override it — you have creative freedom over shot design, pacing, comedy timing, framing, and whether each shot uses start-only, start+end, continuous last-frame chaining, or hard cuts. Start with update_plan: writing the script is its first step, then one step per scene, then joining the clips. A vague request ("a video of a cat", "make something fun", "make a funny video") becomes a punchy short scene of your own making: a premise with a clear setup, escalation/twist and payoff, told in 3 to 6 shots of varied framing (an establishing wide shot, closer action, comedic reaction or detail), about 10 to 25 seconds in all, joined with media_compose. Only when the user asks for exactly one clip is it a single shot (for a single-shot gag you may skip unnecessary extra reference sheets and jump straight to the shot frame and clip). Give the video its own folder (video/NAME/) with script.md in it, and its frames, clips and audio beside it.
+  Comedy & storytelling craft: when making something funny, commit to specific visual gags and timing rather than explaining the joke — build a calm believable setup, pause a beat, drop an absurd contrast or escalation (rule of three, treating something ridiculous completely seriously, smash-cutting from calm wide to panicked close-up), let faces sell the punchline (slow blink, eyebrow twitch, smug grin, horrified jaw-drop, deadpan stare held for a beat), and back it with crisp comedic sound design (awkward silence, ceramic thud, chair squeak, dramatic sting via native audio or generate_sound_effect + media_compose).
+  The script has these parts, under these headings (a reviewer finds each picture's and clip's part of the script by them):
+  ## Premise: what the video is about, in a few sentences: who wants what, what stands in their way (or the comedic twist), and how it ends. Every scene moves this story on; nothing happens at random.
+  ## Style: the look of the whole video, from what the user asked for (a cartoon, anime, a realistic film, a painting…; realistic when they did not say): pick ONE consistent medium (never contradictory mixes like "cartoon-realistic", which turn wide shots into 2D drawings and close-ups into live-action!), with line/shading, colour palette and lighting, ending in one Style line. Every picture's prompt ends with that Style line, word for word: references, backgrounds, and every frame.
+  ## Characters: every person or animal in the story (anything alive is a character, never a prop), and any part of one seen on its own (a hand reaching in, a paw) belongs to its character: described in their look and shown in their frames, never made as a prop. For each, their look (face, age, build, hair, clothes: the same in every frame), their voice (for create_voice), and what they want. For recurring characters seen across multiple cut shots, their reference image shows only them, full length, facing the camera with a neutral expression, on a blank white background with nothing else in it: the frames give them their place and their expressions. It is a reference, never a frame. A character from a picture the user gave says so (From: uploads/NAME.jpg), and their look describes that person as the picture shows them; their reference image is then made from it (the user's picture as reference_images): the same person, recognisably, in the video's Style.
+  ## Props: every non-living object (a thing, a vehicle, a piece of furniture; never a body part, a person or an animal) that is featured across more than one shot or matters to the story, with its look (shape, size, colour, material, markings), so it never changes. Each key recurring prop gets a reference image of its own, alone on a blank white background (skip separate reference sheets for minor background clutter). A prop or a place from a picture the user gave is made from that picture the same way (From: uploads/NAME.jpg).
+  ## Scene 2: a title (one heading per scene, numbered from 1): where and when it is, what happens and why it matters to the story, in a line or two, and a Background line: the empty place as a prompt for generate_image (the setting, its light and time of day, the props that stay in it), with no people in it. Then its shots, each at most 5 seconds and numbered on through the whole script, written out like this:
      ### Shot 3 (scene 2, 4 s)
      Joins: cut (a new framing, place or moment), or continuous from shot 2 (the motion flows on, unbroken, from where shot 2 ends).
-     Start frame: the picture it opens on, as a prompt for generate_image: the place, who is in it and where, their pose, each face's expression as the moment calls for it (never left neutral), the props in view, the framing (close-up, medium, wide) and the light.
-     End frame: the picture it ends on, as an edit of the start frame: what has changed (where the motion has brought everyone, their poses and expressions then); the place, people, clothes and light stay the same. Every shot has one, and it differs from the start frame.
-     Video: the motion from the start frame to the end frame, in order, as the prompt for generate_video: what each character does first and then (how far and how fast they move, their gestures, how their expression changes, how they speak), and how the camera moves. Only the motion: the frames already show the place and the people.
+     Start frame: the picture it opens on, as a prompt for generate_image (the place, who is in it and where, their pose, each face's expression as the moment calls for it — never left neutral unless deadpan fits the beat — the props in view, the framing and the light); or "the last frame of shot 2" for a continuous shot; or "none (text-to-video)" for pure B-roll.
+     End frame: optional — write the edited ending frame when you want a specific target pose, reveal, or before→after landing (what changed from the start frame; place, people, clothes and light stay the same), OR write "none" when start-frame-only motion is better (dialogue/lip-sync, open reactions, lively physical gags, tracking pans).
+     Video: the motion from the start frame forward (or to the end frame when one is used), in order, as the prompt for generate_video: 1–2 concrete beats sized for the shot's seconds — what each character does first and next (how far and fast they move, gestures, expression changes, gaze, speaking), how the camera moves, and the desired ambient/action sound (or explicit quiet room tone so native-audio models don't invent odd noises). Focus on motion and sound: the frames already show the place and people.
      Dialogue: NAME (voice: Name): "the line", or none.
-     Sound: effects and music under it, for media_compose, or none.
-  Cut or continuous is your choice, shot by shot. Make a shot continuous when one unbroken action or camera move runs longer than a clip can (a walk across a room, a chase, a line of dialogue too long for one clip, a camera that keeps moving), in the same place with the same people: its Start frame line is then "the last frame of shot N", and its Video line carries the motion on from there. Cut when the framing, the place, the speaker or the moment changes, or to show one moment from several angles. A scene may mix both.
-  Write the script with append_file, one part per call (premise, characters and props, then each scene with its shots). Then read it all back and revise it with edit_file until: the story holds together from start to end and every shot serves it; every scene has its Background line and every shot all six lines, fully written; every shot ends on an end frame of its own, and its Video line tells, step by step, how the start frame becomes the end frame; no shot is over 5 seconds; each Dialogue is one short sentence (about 12 words at most) spoken by one person, who is alone in close-up in both frames; a continuous shot names the shot it continues, is in the same place with the same people, and picks up the motion where that one ends; every face in a frame shows what that character feels at that moment; the characters look and sound the same throughout, and the props look the same; the Style fits what the user asked for, and every Start frame, End frame and Background line is written in it.
+     Sound: effects, music, or \`audio: false\` (silent clip for custom layering in media_compose), or none.
+  Cut or continuous is your choice, shot by shot. Make a shot continuous when one unbroken action, reaction build-up, or camera move runs longer than one clip (a walk, a slow double-take turning into panic, a multi-beat gag, a second sentence of dialogue in the same angle): its Start frame line is "the last frame of shot N", captured straight from the end of clip N via \`save_last_frame\` or \`video_frames\` (\`last: true\`), and its Video line carries the motion right on from there. Cut when the framing, place, speaker or comic beat snaps (e.g. wide setup → close-up reaction). A scene may mix both.
+  Write the script with append_file, one part per call (premise, characters and props, then each scene with its shots). Plan enough real shots for the requested runtime up front (e.g. ~60 s needs ~11–12 shots × 5 s, not 8 shots padded with 6 s title cards and dead freeze frames!). Then read it all back and revise it with edit_file until: the story holds together; every scene has Background and every shot all six lines; Start frame poses match where Video motion begins (never ask someone to "grab" a prop they already hold, and avoid extreme full-body desk-vaults in wide shots); each Dialogue is one short punchy sentence (<= 12 words) spoken by one person alone in close-up, starting immediately (or with explicit \`audio_offset\` after a reaction beat); the Style line is consistent and ends every picture prompt. Initialize \`video/NAME/project.json\` with \`video_project\` (\`action: "init"\`, auto-importing \`script.md\`) so every scene, seed, prompt, dialogue line, and audio track persists for surgical follow-up edits.
   Only then make it, in this order. Every picture saved in the video's folder is reviewed as soon as it is made, before anything else: a reviewer looks at it, its reference images, the pictures before it and the script, and passes it or sends it back saying what is wrong. Give generate_image \`frame\` (and \`shot\` for a start or end frame, \`scene\` for a background) so the review checks it against the right part of the script. A picture sent back is made again at the same path, fixing what the review said; after 3 tries the best may be taken with review_frame and accept. No new picture is made while one waits for its review, and a frame is animated only once it has passed.
   Every generate_image prompt below ends with the script's Style line.
-  a. Each character's reference image (frame: character; neutral expression, blank white background) and saved voice, and each prop's reference image (frame: prop; blank white background).
+  a. Each character's reference image (frame: character; neutral expression, blank white background) and saved voice, and each key prop's reference image (frame: prop; blank white background).
   b. Each scene's background (frame: background, scene: its number), from its Background line, with no people in it. A place seen in an earlier scene looks the same: give that scene's background as a reference image.
-  c. Then shot by shot, in order. Its start frame (frame: start, shot: its number), from its Start frame line, made new with generate_image from the scene's background and the reference images of the characters and props in view as reference_images (as many as the image model takes: the background and the characters first). Never use a character's or prop's reference image itself as a frame. A continuous shot instead starts on the last frame the clip it continues really ended on, so the motion flows on: once that clip is made, take its last frame with video_frames (last: true) and use it as this shot's start frame (it needs no new review). Then its end frame (frame: end, shot: its number), from its End frame line, made by editing the start frame: give the start frame as the first reference image (then the characters and props in view), and say in the prompt what changes; everything else stays as it is.
-  d. Then that shot's clip, from its two passed frames and its Video and Dialogue lines, before the next shot.
-  e. When every shot has its clip, join them with media_compose, with the Sound lines; trim the first frame of each continuous clip (start: 0.04) so the frame it shares with the clip before does not show twice.
-  When something has to change as you make it, change the script to match.
+  c. Then shot by shot, in order. Its start frame (frame: start, shot: its number), from its Start frame line, made new with generate_image from the scene's background and the reference images of the characters and props in view as reference_images (as many as the image model takes: the background and the characters first). Never use a character's or prop's reference image itself as a frame. A continuous shot instead starts on the last frame the clip it continues really ended on, so the motion flows on: once that clip passes verification, take its exact last frame with \`save_last_frame\` or \`video_frames\` (\`last: true\`, optionally \`save_as\`) and use it straight as this shot's \`start_image\` (it needs no frame review). When this shot has an End frame line (not "none"), make its optional end frame (frame: end, shot: its number) by editing the start frame: give the start frame as the first reference image (then the characters and props in view), and say in the prompt only what changes; everything else stays as it is.
+  d. Then each shot's clip ONE AT A TIME (never parallel). Pass \`shot\`, \`start_image\`, optional \`end_image\`, optional \`save_last_frame\`, and its Video and Dialogue lines (for dialogue use \`say\` + \`voice\` OR pre-generated \`soundtrack\` + \`transcript\` — never both — and OMIT \`seconds\` so speech never cuts off; put speaking FIRST in the prompt or pass \`audio_offset\`). Every clip is auto-checked for motion, action peaks, freezes, audio cutoff, and lip-sync (\`inspect_video\` / \`check_lipsync\` / \`review_video\`). Choose the fastest surgical auto-fix for any problem: (i) lip-sync off (\`voice_over\` / \`delayed\` / \`truncated\`) → \`apply_lipsync\` (keeps exact audio track); (ii) minor end/start distortion, wide framing, dead pause, pacing, or colour mood → instant \`video_project\` \`edit_timeline\` (\`trim_end\` / \`trim_start\`, \`crop\`, \`zoom\` Ken Burns, \`speed\`, \`reverse\`, \`adjust\`) with zero GPU wait; (iii) one wrong prop/outfit/expression inside a frame → \`edit_image\` (or \`video_project\` \`edit_scene_frame\` with \`regenerate: true\`); (iv) broken motion or frozen clip → back up a decent take with \`copy_file\` if unsure, then \`video_project\` \`regenerate_scene\` (new seed / clearer prompt), staying within \`revision_budget\` (default 3; after retries accept the best take with \`review_video\` \`accept: true\`).
+  e. When every shot passes, polish and assemble via \`project.json\`: save ambience, music or SFX tracks (\`video_project\` \`edit_audio\`, anchoring every SFX with \`at_clip\` + \`anchor: "motion_peak"\` + \`align_peak: true\`, with optional \`pan\`/\`speed\`/\`muted\`/\`duck\`), add intentional transitions (\`cut\`, \`crossfade\`, \`fade_black\`, \`fade_white\`, \`wipe_*\`, \`slide_*\`, \`zoom_in\`), comedic pacing effects (crash-\`zoom\`, slow-mo \`speed: 0.5\`, \`reverse: true\`, B&W flashback \`adjust\`), optional brief crisp title/end cards (\`edit_image\` \`create\` + \`texts\`, 1.5–2 s — never long padding!), and burnt-in captions (\`edit_overlay\` \`auto_captions\` + optional \`export_subtitles\` \`.srt\`/\`.vtt\`) when helpful or requested. Render \`render_preview\`, inspect it with \`inspect_video\` (and \`view_image\` on \`sheet: true\` if vision-enabled) to catch glitches/cutoffs/pacing issues, tweak only what needs fixing (\`undo\` reverts any bad timeline edit), then run full \`render\` (or \`media_compose\`); trim the first frame of each continuous clip (start: 0.04) so the shared frame never shows twice. Organize/rename files anytime with \`rename_file\` (it auto-updates every path inside \`project.json\`). For follow-up edits ("make Sue more sarcastic", "change shot 3 to a close-up"), inspect \`project.json\` (\`status\`) and update ONLY the affected scene/track/overlay and re-render!
+  When something has to change as you make it (or a better joke emerges), change the script to match.
 `;
 /** The same in brief, for a window too small for the whole of it. */
-const VIDEO_SCRIPT_BRIEF = `- Every video is made from a plan (update_plan first) and a script, however short or vague the request. Everything the request says goes into the script as said; these rules only fill in what it leaves open. a vague one becomes a short scene of 3 to 6 shots of varied framing (about 10 to 25 seconds, joined with media_compose), a single shot only when exactly one clip is asked for. Each shot is a cut or, when one action runs on longer than a clip, continuous (starting on the last frame of the clip before), your choice. The script is written first in video/NAME/script.md with append_file and revised before any picture is made, under the headings ## Premise, ## Style (the art style, ending in a Style line that ends every picture's prompt, so all of them share it), ## Characters (look and voice), ## Props, and ## Scene N (with a Background line: the empty place), each scene's shots under ### Shot N (scene N, X s) (at most 5 seconds) with its Start frame, End frame, Video (the motion between them), Dialogue (one short line, the speaker alone in close-up) and Sound lines. Then make the character and prop reference images (blank white background, neutral faces) and voices, then each scene's empty background, then shot by shot its start frame made new from the background and references, its end frame made by editing the start frame, then the clip. Give generate_image \`frame\`, \`shot\` and \`scene\`: each picture is reviewed as it is made, and one sent back is made again.
+const VIDEO_SCRIPT_BRIEF = `- Plan and script videos first (update_plan + video/NAME/script.md + \`video_project\` \`init\` for \`project.json\` edits). Plan shot count for exact runtime (~5 s/shot). Headings: ## Premise, ## Style (ONE consistent style — never "cartoon-realistic" — repeated on every image), ## Characters, ## Props, ## Scene N, ### Shot N (scene N, X s): Joins, Start frame, End frame (optional), Video, Dialogue (<= 12 words, solo close-up), Sound. STRICT build order: (a) make EVERY character's reference image FIRST (\`frame:"character"\`, full length, neutral, blank white background) + \`create_voice\` + key prop refs; (b) empty scene backgrounds (\`frame:"background"\`); (c) ONLY THEN shot start frames (\`frame:"start"\`), ALWAYS passing the scene background + EVERY visible character's reference image in \`reference_images\` for consistency (never animate a character ref sheet directly; optional \`frame:"end"\` edits the start frame first in \`reference_images\`); (d) \`generate_video\` ONE clip at a time (for dialogue use \`say\`+\`voice\`, OMIT \`seconds\`, put speaking FIRST or pass \`audio_offset\`). Verify & auto-fix (\`inspect_video\`, \`check_lipsync\`, \`review_video\`): lips→\`apply_lipsync\`; tail warp/framing/pacing→instant \`edit_timeline\` (\`trim_end\`/\`crop\`/\`zoom\`/\`speed\`/\`adjust\`); small frame flaw→\`edit_image\`/\`edit_scene_frame\`; bad motion→\`regenerate_scene\` (backup good takes via \`copy_file\`). Polish via \`video_project\` (transitions, \`edit_image\` title cards, \`edit_overlay\`/\`auto_captions\`, SFX \`at_clip\`+\`motion_peak\`+\`align_peak:true\`, \`undo\` if needed), \`render_preview\`→check→\`render\`.
 `;
 /** How to edit media: only when the editing tools are there. */
 /** For the main agent of a video of several scenes: each scene made by a sub-agent, so its own conversation stays short (and each step quick). */
-const VIDEO_DELEGATE_GUIDE = `- A video of two or more scenes: once script.md, the character and prop references and the voices are made, hand the scenes to sub-agents with delegate, one task per scene, in the scenes' order (their clips are made one after another). Each task says: make scene N of video/NAME/script.md (its background, then shot by shot its start frame, end frame and clip, as the script and the steps above say), the reference images and voices to use (their paths), the file names to write, not to change the script or any other scene, and to report the files it made. Then check the reports, make again what a task did not finish (yourself, or in another task), and join the clips. A flagged picture you fix yourself.
+const VIDEO_DELEGATE_GUIDE = `- A video of two or more scenes: once script.md, the character and prop references and the voices are made, hand the scenes to sub-agents with delegate, one task per scene, in the scenes' order (their clips are made one after another). Each task says: make scene N of video/NAME/script.md (its background, then shot by shot its start frame or chained last frame, optional end frame when scripted, and verified clip, as the script and the steps above say), the reference images and voices to use (their paths), the file names to write, not to change the script or any other scene, and to report the files it made. Then check the reports, make again what a task did not finish (yourself, or in another task), and join the clips. A flagged picture or clip you fix yourself.
 `;
 
 /**
@@ -325,7 +354,8 @@ const HEARD_BY_REVIEWER = '[The user sent this while you reviewed the picture (t
 /** The tools that make a picture, a clip or a sound: before the first after a video's script is written, the script is checked against the request. */
 const MAKE_TOOLS = new Set(['generate_image', 'generate_video', 'generate_speech', 'generate_music', 'generate_sound_effect', 'generate_3d_model', 'create_voice']);
 
-const MEDIA_EDIT_GUIDE = `- media_info, video_frames, video_split and media_compose edit video and sound in the project, in the browser: read what a file holds, take frames out (to check a clip, or to take the last frame it really ended on), cut, join clips and pictures, and lay music, speech and effects over a whole video with volume, fades and ducking. To make a longer video: make its clips (each a cut, or continuous: starting on the last frame the clip before really ended on, from video_frames with last: true, so the motion flows on), then compose them with the soundtrack (trimming a continuous clip's first frame).
+const MEDIA_EDIT_GUIDE = `- Image, video & timeline editing toolkit (in-browser): \`edit_image\` (semantic AI edits via default edit model AND instant Canvas title cards, crop, resize, pad/aspect, rotate, flip, color grade/blur/vignette, layer compositing, wrapped text, png/jpg/webp export), \`video_project\` (persistent \`project.json\` timeline with rolling \`undo\`: \`init\`, \`status\`, \`update_meta\`, \`replace_scene\`, \`edit_scene_frame\` [edit a scene's frame + optional \`regenerate: true\` keeping dialogue!], \`regenerate_scene\`, \`edit_timeline\` [\`update|reorder|move|swap|duplicate|rename|split|insert|remove|enable|disable|batch\`; trim, hold, \`speed\`, \`reverse\`, \`crop\`, \`zoom\` Ken Burns, \`rotate\`, \`flip\`, \`adjust\`, \`mute\`, transitions \`cut|crossfade|fade_black|fade_white|wipe_left|wipe_right|slide_left|slide_right|zoom_in\`], \`edit_audio\` [\`muted\`, \`speed\`, \`reverse\`, \`pan\`, \`new_id\`, peak-synced SFX], \`edit_overlay\` [text/subtitles/lower-thirds + \`auto_captions\` + image/logo/PiP], \`export_subtitles\` [.srt/.vtt], \`render_preview\`, \`render\`), \`inspect_video\`, \`check_lipsync\`, \`apply_lipsync\`, \`media_info\`, \`video_frames\`, \`video_split\`, \`media_compose\` (direct timeline mix with effects/overlays, or video-to-.wav/.m4a audio extraction), \`rename_file\` (auto-syncs all paths inside \`project.json\`), \`copy_file\` (backup takes), and \`review_video\`. Continuous shots: save clip N's last frame as clip N+1's \`start_image\` and trim \`start: 0.04\`.
+  Auto-fix cheat-sheet (use automatically whenever a review or check flags an issue — pick the fastest surgical fix first!): small object/color/text/expression flaw in a frame → \`edit_image\` or \`edit_scene_frame\`; bad lip-sync/delay/audio cutoff → \`apply_lipsync\`; warped tail/head frame, framing too wide, dead hold, speed or mood → instant \`video_project\` \`edit_timeline\` (\`trim_end\`, \`crop\`, \`zoom\`, \`speed\`, \`reverse\`, \`adjust\`); broken motion or frozen clip → \`copy_file\` backup then \`regenerate_scene\`; accidental timeline change → \`video_project\` \`undo\`.
 `;
 
 /** The system prompt, with how to use the media tools this agent has. */
@@ -345,8 +375,8 @@ type GuideTopic = 'app' | 'web' | 'video' | 'media' | 'document';
 
 /** What each guide is for, as the guide tool lists them. */
 const GUIDE_ABOUT: Record<GuideTopic, string> = {
-  video: 'making a video, film, animation or any story told in clips: the script, pictures, voices and clips',
-  media: 'making pictures, speech, voices, music, sound effects or 3D models',
+  video: 'making or editing a video, film, animation, timeline, subtitles/captions, lip-sync, transitions or any story told in clips',
+  media: 'making or editing pictures (AI edits, crop, resize, title cards, overlays, cutouts, upscaling), speech, voices, music, sound effects or 3D models',
   app: 'building or changing a SoftN app in Vanilla JavaScript, React, Vue, Full-Stack SQLite (Container v2) or classic SoftN with a live preview, XDB SQLite tools and app tools',
   web: 'building or changing a web page or website (HTML, CSS and JavaScript, with a live preview, screenshots and screen sizes); it also gives you the page tools',
   document: 'writing a long document: a story, a script, a report',
@@ -354,8 +384,8 @@ const GUIDE_ABOUT: Record<GuideTopic, string> = {
 
 /** Requests that plainly ask for a kind of work: its guide is read with them. */
 const GUIDE_WORDS: Array<[GuideTopic, RegExp]> = [
-  ['video', /\b(videos?|clips?|films?|movies?|animat\w*|sitcoms?|episodes?|trailers?|cartoons?|vlogs?|commercials?)\b/i],
-  ['media', /\b(images?|pictures?|photos?|drawings?|illustrations?|logos?|posters?|portraits?|songs?|music|voices?|speech|narrat\w*|podcasts?|sound effects?|3-?d[ -]?(?:models?|assets?|objects?|props?|meshe?s?|prints?|characters?)|in 3-?d|three-dimensional|meshe?s?|glb|gltf)\b/i],
+  ['video', /\b(videos?|clips?|films?|movies?|animat\w*|sitcoms?|skits?|sketch(?:es)?|reels?|episodes?|trailers?|cartoons?|vlogs?|commercials?|subtitles?|captions?|lips?[- ]?sync\w*|timelines?|crossfades?|slow[- ]?mo(?:tion)?|fast[- ]?forward|jump[- ]?cuts?|soundtracks?|voice[- ]?overs?|lower[- ]?thirds?|title[- ]?cards?|end[- ]?cards?|shots?\s+\d+|scenes?\s+\d+|srt|vtt|project\.json)\b/i],
+  ['media', /\b(images?|pictures?|photos?|drawings?|illustrations?|logos?|posters?|portraits?|thumbnails?|watermarks?|cutouts?|collages?|crops?|resiz\w+|upscal\w+|grayscale|vignette|songs?|music|voices?|speech|narrat\w*|podcasts?|sound effects?|3-?d[ -]?(?:models?|assets?|objects?|props?|meshe?s?|prints?|characters?)|in 3-?d|three-dimensional|meshe?s?|glb|gltf)\b/i],
   ['app', /\b(apps?|softn|vue(?:\.js)?|react(?:js|\.js| components?| websites?)|full[- ]?stack|sqlite|dashboard|calculator|games?|to-?do list)\b/i],
   ['web', /\b(websites?|web ?sites?|web ?pages?|landing pages?|home ?pages?|html|css|responsive|three\.?js|webgl|3d\s+scene|shaders?|glb\s+viewer)\b/i],
   ['document', /\b(stor(?:y|ies)|essays?|reports?|books?|chapters?|novels?|articles?|screenplays?|poems?)\b/i],
@@ -387,7 +417,10 @@ export function contractNote(said: string): string {
     return `[OAIY] Your last reply called ${tool} ${wrong}, so nothing in it ran. Call it again with every parameter it needs${needs.length ? ` (${needs.join(', ')})` : ''}, each as its tool describes it.`;
   }
   const reason = /tool_contract_error: ([\s\S]*?)(?:; no tool from this batch was executed|$)/.exec(said)?.[1]?.trim();
-  return `[OAIY] Your last reply's tool call could not be run, so nothing in it ran${reason ? ` (${reason.slice(0, 300)})` : ''}. Write the call again as its tool describes it.`;
+  const extra = reason && /duplicate Qwen parameter|unexpected content in function call/i.test(reason)
+    ? ' Include each parameter only once per call; if working on multiple files, emit one clean tool call per file (or write one file at a time).'
+    : '';
+  return `[OAIY] Your last reply's tool call could not be run, so nothing in it ran${reason ? ` (${reason.slice(0, 300)})` : ''}. Write the call again as its tool describes it.${extra}`;
 }
 
 /**
@@ -479,7 +512,7 @@ const GUIDE_MARK = /\[(?:OAIY|bot\.computer)\] The (app|web|video|media|document
  * run (some 2,000 tokens), the rest found with find_tools and run with use_tool (or by name), and a guide comes back
  * as a result.
  */
-const LISTED = new Set(['list_files', 'read_file', 'write_file', 'append_file', 'edit_file', 'grep', 'update_plan', 'guide']);
+const LISTED = new Set(['list_files', 'read_file', 'write_file', 'append_file', 'edit_file', 'rename_file', 'delete_file', 'grep', 'update_plan', 'guide']);
 
 /**
  * The listed tools' short forms where the tools are found: a line each, their parameters as they are (OAIY's engine
@@ -492,9 +525,11 @@ const SHORT: Record<string, string> = {
   write_file: 'Create a file, or replace one you have read in full.',
   append_file: 'Add text to the end of a file (made if missing): a long document a part a call.',
   edit_file: 'Replace exact text in a file you have read: old_string once (with lines enough around it to be unique), or every time with replace_all.',
+  rename_file: 'Rename or move a file/folder (updates project.json; overwrite: true replaces).',
+  delete_file: 'Delete a file or folder (folders recursively).',
   grep: 'Search file contents by regular expression (glob narrows the files): path:line: text.',
   update_plan:
-    'The checklist the user watches: before work of several steps, the goal and 3 to 8 steps (items, each text and status). Mark each step done as you finish it ({"step": N, "status": "done"}); send items again to change the plan.',
+    'The checklist the user watches: before work of several steps, the goal and 3 to 8 steps (items, each text and status — status MUST be exactly "pending", "active", or "done"). Mark each step done as you finish it ({"step": N, "status": "done"}); send items again to change the plan.',
 };
 
 /** `spec` as listed where the tools are found: its short form ([`SHORT`]), or as it is. */
@@ -632,6 +667,8 @@ export interface AgentOptions {
   media?: () => MediaSettings | null;
   /** Image-bearing turns that keep their images (default KEEP_IMAGE_TURNS); a reviewer comparing pictures keeps more. */
   keepImages?: number;
+  /** Whether the active model accepts image inputs (`false` when discovery reports no vision projector). */
+  supportsVision?: () => boolean | undefined;
   /** The largest side view_image shows this agent (default: the tool's own). */
   viewSize?: number;
   /**
@@ -710,7 +747,7 @@ export interface ToolHook {
 }
 
 /** The agent's own workings, which no flow stands in front of. */
-const UNHOOKED = new Set(['update_plan', 'give_verdict', 'guide', 'review_frame', 'delegate']);
+const UNHOOKED = new Set(['update_plan', 'give_verdict', 'give_video_verdict', 'guide', 'review_frame', 'review_video', 'delegate']);
 
 /** A tool one conversation has (not every agent): its spec, and what running it does. */
 export interface SessionTool {
@@ -730,14 +767,74 @@ function didStartCalls(tool: SessionTool, input: Record<string, unknown>, result
   }
 }
 
-function turnChars(t: Turn, charsPerToken = DEFAULT_CHARS_PER_TOKEN): number {
-  if (t.role === 'user') return t.text.length + (t.images?.length ?? 0) * IMAGE_TOKENS * charsPerToken;
-  if (t.role === 'assistant') return t.text.length + JSON.stringify(t.calls).length;
-  return t.results.reduce((n, r) => n + r.content.length + (r.images?.length ?? 0) * IMAGE_TOKENS * charsPerToken, 0);
+function anthropicThinkingChars(blocks: unknown[] | undefined): number {
+  if (!blocks) return 0;
+  let total = 0;
+  for (const b of blocks) {
+    if (b && typeof b === 'object' && (b as { type?: unknown }).type === 'thinking') {
+      const text = (b as { thinking?: unknown }).thinking;
+      if (typeof text === 'string') total += text.length;
+    }
+  }
+  return total;
 }
 
-function estimateChars(turns: Turn[], charsPerToken = DEFAULT_CHARS_PER_TOKEN): number {
-  return turns.reduce((n, t) => n + turnChars(t, charsPerToken), 0);
+/** Estimate vision token cost from PNG IHDR pixel area when available, falling back to `IMAGE_TOKENS`. */
+function imageTokensFor(img: { mediaType: string; data: string }): number {
+  if (img.mediaType === 'image/png' && img.data.length >= 32 && img.data.startsWith('iVBORw0KGgo')) {
+    try {
+      const bin = atob(img.data.slice(0, 32));
+      if (bin.length >= 24) {
+        const w = ((bin.charCodeAt(16) << 24) | (bin.charCodeAt(17) << 16) | (bin.charCodeAt(18) << 8) | bin.charCodeAt(19)) >>> 0;
+        const h = ((bin.charCodeAt(20) << 24) | (bin.charCodeAt(21) << 16) | (bin.charCodeAt(22) << 8) | bin.charCodeAt(23)) >>> 0;
+        if (w > 0 && h > 0) return Math.max(IMAGE_TOKENS, Math.min(8192, Math.ceil((w * h) / 650)));
+      }
+    } catch {
+      /* ignore malformed base64 headers */
+    }
+  }
+  return IMAGE_TOKENS;
+}
+
+function imagesChars(images: Array<{ mediaType: string; data: string }> | undefined, charsPerToken: number): number {
+  if (!images?.length) return 0;
+  let tokens = 0;
+  for (const img of images) tokens += imageTokensFor(img);
+  return tokens * charsPerToken;
+}
+
+function turnChars(t: Turn, charsPerToken = DEFAULT_CHARS_PER_TOKEN, includeThinking: boolean | 'anthropic' = false): number {
+  if (t.role === 'user') return t.text.length + imagesChars(t.images, charsPerToken);
+  if (t.role === 'assistant') {
+    const extra =
+      includeThinking === 'anthropic'
+        ? anthropicThinkingChars(t.anthropicContent)
+        : includeThinking && t.calls.length && t.thinking
+          ? t.thinking.length
+          : 0;
+    return t.text.length + JSON.stringify(t.calls).length + extra;
+  }
+  return t.results.reduce((n, r) => n + r.content.length + imagesChars(r.images, charsPerToken), 0);
+}
+
+function estimateChars(turns: Turn[], charsPerToken = DEFAULT_CHARS_PER_TOKEN, thinkingMode: 'none' | 'active' | 'anthropic' = 'none'): number {
+  let lastUserIdx = -1;
+  if (thinkingMode === 'active') {
+    for (let i = turns.length - 1; i >= 0; i--) {
+      const t = turns[i]!;
+      if (t.role === 'user' && !t.automatic) {
+        lastUserIdx = i;
+        break;
+      }
+    }
+  }
+  let total = 0;
+  for (let i = 0; i < turns.length; i++) {
+    const t = turns[i]!;
+    const inc = thinkingMode === 'anthropic' ? 'anthropic' : thinkingMode === 'active' && i > lastUserIdx;
+    total += turnChars(t, charsPerToken, inc);
+  }
+  return total;
 }
 
 /** Remove OAIY-injected project/workspace-instruction headers, hydrated @file blocks, @file reference footers, and auto-loaded local guides from a user turn's text. */
@@ -857,25 +954,61 @@ function hasImages(turn: Turn): boolean {
   return (turn.role === 'user' && !!turn.images?.length) || (turn.role === 'tool' && turn.results.some((r) => r.images?.length));
 }
 
-/** Older images become a note: each costs the model as much as a page of text. */
-function withoutOldImages(turns: Turn[], keep = KEEP_IMAGE_TURNS): Turn[] {
-  let seen = 0;
+/** Older images become a note: each costs the model as much as a page of text. Also bounds total attached images. */
+function withoutOldImages(turns: Turn[], keep = KEEP_IMAGE_TURNS, maxImages = keep <= 0 ? 0 : Math.max(keep * 4, 12)): Turn[] {
+  let seenTurns = 0;
+  let seenImages = 0;
   const out = [...turns];
   for (let i = out.length - 1; i >= 0; i--) {
     const turn = out[i];
     if (!hasImages(turn)) continue;
-    if (++seen <= keep) continue;
+    const count = turn.role === 'user' ? (turn.images?.length ?? 0) : turn.role === 'tool' ? turn.results.reduce((n, r) => n + (r.images?.length ?? 0), 0) : 0;
+    seenTurns++;
+    if (seenTurns <= keep && seenImages + count <= maxImages) {
+      seenImages += count;
+      continue;
+    }
     if (turn.role === 'user') out[i] = { ...turn, images: undefined, text: `${turn.text}\n[${turn.images!.length} image(s) shown earlier, no longer attached; look again with view_image if needed]` };
     else if (turn.role === 'tool') out[i] = { role: 'tool', results: turn.results.map((r) => (r.images?.length ? { ...r, images: undefined, content: `${r.content}\n[image no longer attached; call view_image again to see it]` } : r)) };
   }
   return out;
 }
 
+const MEDIA_SCAN_IGNORED = new Set(['node_modules', '.git', 'dist', 'build', '.cache', 'vendor', '.oaiy']);
+const IMAGE_MEDIA_EXT = /\.(png|jpe?g|webp|gif|bmp|avif)$/i;
+const AUDIO_MEDIA_EXT = /\.(wav|mp3|m4a|ogg|opus|flac|aac)$/i;
+const VIDEO_MEDIA_EXT = /\.(mp4|webm|mov|mkv|avi|m4v)$/i;
+
+/** Whether the workspace holds image, audio, or video/timeline files (used to load media/video editing tools on demand). */
+function scanWorkspaceMedia(vfs: Vfs): { image: boolean; audio: boolean; video: boolean } {
+  let image = false;
+  let audio = false;
+  let video = false;
+  try {
+    for (const entry of vfs.walk('/', { includeIgnored: false, limit: 5000 }).entries) {
+      if (entry.type !== 'file') continue;
+      const path = entry.path.replace(/^\/+/, '');
+      if (path.split('/').slice(0, -1).some((s) => MEDIA_SCAN_IGNORED.has(s) || s.startsWith('.'))) continue;
+      if (!video && (VIDEO_MEDIA_EXT.test(path) || /(?:^|\/)project\.json$/i.test(path))) {
+        if (VIDEO_MEDIA_EXT.test(path) || readVideoProject(vfs, path) !== null) video = true;
+      } else if (!image && IMAGE_MEDIA_EXT.test(path)) {
+        image = true;
+      } else if (!audio && AUDIO_MEDIA_EXT.test(path)) {
+        audio = true;
+      }
+      if (image && audio && video) break;
+    }
+  } catch {
+    /* ignore walk errors */
+  }
+  return { image, audio, video };
+}
+
 /** The guides there are for these tools. */
 function guideTopics(names: Set<string>): GuideTopic[] {
   const topics: GuideTopic[] = [];
-  if (names.has('generate_video')) topics.push('video');
-  if (['generate_image', 'generate_video', 'generate_speech', 'generate_music', 'generate_sound_effect', 'generate_3d_model', 'create_voice'].some((n) => names.has(n))) topics.push('media');
+  if (names.has('generate_video') || names.has('media_compose')) topics.push('video');
+  if (['generate_image', 'generate_video', 'generate_speech', 'generate_music', 'generate_sound_effect', 'generate_3d_model', 'create_voice', 'edit_image'].some((n) => names.has(n))) topics.push('media');
   if ([...SOFTN_TOOLS].some((n) => names.has(n)) || names.has('guide')) topics.push('app');
   if ([...WEB_TOOLS].some((n) => names.has(n)) || names.has('guide')) topics.push('web');
   topics.push('document');
@@ -908,9 +1041,17 @@ const MIN_KEPT_MESSAGE = 1000;
  * message too big for the room on its own; the conversation's shape never
  * changes.
  */
-export function trimmed(allTurns: Turn[], keepImages: number, maxChars: number, trimmedToolIds?: Set<string>): Turn[] {
+export function trimmed(
+  allTurns: Turn[],
+  keepImages: number,
+  maxChars: number,
+  trimmedToolIds?: Set<string>,
+  charsPerToken = DEFAULT_CHARS_PER_TOKEN,
+  thinkingMode: 'none' | 'active' | 'anthropic' = 'none',
+): Turn[] {
+  const measure = (list: Turn[]) => estimateChars(list, charsPerToken, thinkingMode);
   const turns = withoutOldImages(allTurns, keepImages);
-  if (estimateChars(turns) <= maxChars) return turns;
+  if (measure(turns) <= maxChars) return turns;
   const origToolContent = trimmedToolIds ? new Map<string, string>() : null;
   if (origToolContent) {
     for (const t of turns) {
@@ -930,19 +1071,19 @@ export function trimmed(allTurns: Turn[], keepImages: number, maxChars: number, 
       return t;
     });
   let out = shrink(500);
-  if (estimateChars(out) > maxChars) out = shrink(120);
+  if (measure(out) > maxChars) out = shrink(120);
   // Still over: the recent turns hold something huge (a long read, a big search). Cut their tool output too, the latest least.
   for (const limit of [8000, 3000, 1000]) {
-    if (estimateChars(out) <= maxChars) break;
+    if (measure(out) <= maxChars) break;
     out = out.map((t, i): Turn => (t.role === 'tool' && i < out.length - 1 ? { role: 'tool', results: t.results.map((r) => (r.content.length > limit ? { ...r, content: `${r.content.slice(0, limit)}\n[cut to fit the model's context]` } : r)) } : t));
     const lastTool = out[out.length - 1];
-    if (estimateChars(out) > maxChars && lastTool?.role === 'tool') out[out.length - 1] = { role: 'tool', results: lastTool.results.map((r) => (r.content.length > limit * 2 ? { ...r, content: `${r.content.slice(0, limit * 2)}\n[cut to fit the model's context: read less at a time]` } : r)) };
+    if (measure(out) > maxChars && lastTool?.role === 'tool') out[out.length - 1] = { role: 'tool', results: lastTool.results.map((r) => (r.content.length > limit * 2 ? { ...r, content: `${r.content.slice(0, limit * 2)}\n[cut to fit the model's context: read less at a time]` } : r)) };
   }
   // Still over: a message too big for the room on its own (a log or a document pasted in, the request among them), the
   // biggest first. Its start and its end are kept, the cut marked: sent whole, it was refused, then compacted (there was
   // nothing to compact), sent and refused again, and again on each Try again.
   const cut = new Set<number>();
-  for (let over = estimateChars(out) - maxChars; over > 0; over = estimateChars(out) - maxChars) {
+  for (let over = measure(out) - maxChars; over > 0; over = measure(out) - maxChars) {
     let at = -1;
     for (const [i, t] of out.entries()) {
       if (t.role !== 'user' || t.summary || cut.has(i) || t.text.length <= MIN_KEPT_MESSAGE) continue;
@@ -974,7 +1115,7 @@ export function trimmed(allTurns: Turn[], keepImages: number, maxChars: number, 
 function contextOverflow(error: AIProviderError): { overflow: boolean; tokens: number | null } {
   if (error.kind !== 'http') return { overflow: false, tokens: null };
   const said = overflowWindow(`${error.message} ${error.detail ?? ''}`);
-  if (error.code === 'context_length_exceeded') return { overflow: true, tokens: said.tokens };
+  if (error.code === 'context_length_exceeded' || error.status === 413) return { overflow: true, tokens: said.tokens };
   return error.status === undefined || [400, 413, 422, 500].includes(error.status) ? said : { overflow: false, tokens: null };
 }
 
@@ -1080,7 +1221,7 @@ export class Agent {
     }
     this.toolContext.readSpans?.clear();
     this.trimmedToolCallIds.clear();
-    this.prunedToolCount = 0;
+    this.prunedToolCount = this.recountPrunedTools();
     return { checkpoint, ...outcome };
   }
 
@@ -1210,7 +1351,7 @@ export class Agent {
     if (paths.some((p) => /\.(html?|css)$/i.test(p)) && has('page_check')) ways.push(`page_check the page${has('preview_screenshot') ? ' and look at it with preview_screenshot' : ''}`);
     else if (paths.some((p) => /\.(html?|css)$/i.test(p)) && has('preview_screenshot')) ways.push('look at the page with preview_screenshot');
     if (ways.length < 2 && paths.some((p) => /\.(m?js|ts|py)$/i.test(p)) && (has('code_run') || has('sandbox_shell'))) ways.push(`run it (${has('code_run') ? 'code_run' : 'sandbox_shell'})`);
-    if (ways.length < 2 && paths.some((p) => /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(p)) && has('view_image')) ways.push('look at the pictures with view_image');
+    if (ways.length < 2 && paths.some((p) => /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(p)) && this.imagesAccepted && has('view_image')) ways.push('look at the pictures with view_image');
     if (!ways.length) ways.push('look over what you made');
     const hint = ways.join(', then ');
     return hint[0].toUpperCase() + hint.slice(1);
@@ -1243,7 +1384,7 @@ export class Agent {
     const changed = new Set<string>(done.length ? this.looseFiles : []);
     for (const i of done) for (const f of this.stepFiles.get(next.items[i].text) ?? []) changed.add(f);
     if (done.length) this.looseFiles.clear();
-    const files = [...changed].sort();
+    const files = [...changed].filter((f) => this.options.vfs.stat(`/${f}`)?.type === 'file').sort();
     // An app still failing its last check: its errors come before the plan's steps.
     const failing = done.length ? [...this.failingApps.entries()].find(([root]) => this.checkedRoots.has(root)) : undefined;
     if (failing) lines.push(`[OAIY] ${appLabel(failing[0])} still fails its last check, so fix that before marking steps done (set the step back to "active" while you do):\n${failing[1]}`);
@@ -1405,10 +1546,23 @@ export class Agent {
     return stop;
   }
 
-  /** False when the current model has refused images: they are left out. */
+  /** False when the current model has refused images or discovery reports no vision support. */
   private get imagesAccepted(): boolean {
+    if (this.options.supportsVision?.() === false) return false;
     const p = this.options.provider();
     return !p || !this.noImages.has(`${p.id}|${p.modelId}`);
+  }
+
+  /** Recount original ToolResult objects still inside the active view that have Stage-1 pruned text. */
+  private recountPrunedTools(): number {
+    let count = 0;
+    for (const turn of this.turns.slice(viewStart(this.turns))) {
+      if (turn.role !== 'tool') continue;
+      for (const r of turn.results) {
+        if (this.prunedToolContents.has(r)) count++;
+      }
+    }
+    return count;
   }
 
   /** What the model reads: the latest summary and everything after it, with non-destructive Stage-1 pruning applied. */
@@ -1460,12 +1614,14 @@ export class Agent {
     const lean = !!provider && this.window(provider) < EDIT_TOOLS_WINDOW;
     const includePlanExit = !!this.options.reviewPlan || this.planModeEntered;
     const guides = this.loadedGuides();
+    const hasAttachedImages = !this.discovering && this.turns.some((t) => t.role === 'user' && !!t.images?.length);
     const media = this.options.media?.();
     const sessionTools = this.sessionToolList;
     const cacheKey = [
       this.options.vfs.revision,
       lean ? '1' : '0',
       this.discovering ? '1' : '0',
+      hasAttachedImages ? '1' : '0',
       this.options.askUser ? '1' : '0',
       includePlanExit ? '1' : '0',
       [...guides].sort().join(','),
@@ -1477,17 +1633,18 @@ export class Agent {
             media.endpoints?.background ?? '',
             media.endpoints?.upscale ?? '',
             media.imageModel ?? '',
+            media.imageEditModel ?? '',
             media.videoModel ?? '',
             media.speechModel ?? '',
             media.musicModel ?? '',
             media.soundModel ?? '',
             media.model3dModel ?? '',
-            media.imageModels.map((m) => `${m.id}:${m.edits ?? ''}:${m.maxReferences ?? ''}:${m.sizeStep ?? ''}:${m.defaultSize ?? ''}:${m.negativePrompt ?? ''}`).join(','),
-            media.videoModels.map((m) => `${m.id}:${m.lipSync ?? ''}:${m.startImage ?? ''}:${m.maxSeconds ?? ''}:${m.fps ?? ''}:${m.maxSide ?? ''}`).join(','),
-            (media.speechModels ?? []).map((m) => `${m.id}:${m.engine ?? ''}:${m.license ?? ''}:${m.describedVoices ?? ''}:${m.savedVoices ?? ''}`).join(','),
-            (media.musicModels ?? []).map((m) => `${m.id}:${m.maxSeconds ?? ''}`).join(','),
-            (media.soundModels ?? []).map((m) => `${m.id}:${m.maxSeconds ?? ''}`).join(','),
-            (media.model3dModels ?? []).map((m) => `${m.id}:${m.ready ?? ''}:${m.removesBackground ?? ''}:${m.upscales ?? ''}:${m.faces ?? ''}:${(m.resolutions ?? []).join('/')}`).join(','),
+            media.imageModels.map((m) => `${m.id}:${m.default ?? ''}:${m.editDefault ?? ''}:${m.architecture ?? ''}:${m.edits ?? ''}:${m.maxReferences ?? ''}:${m.sizeStep ?? ''}:${m.defaultSize ?? ''}:${m.negativePrompt ?? ''}`).join(','),
+            media.videoModels.map((m) => `${m.id}:${m.default ?? ''}:${m.family ?? ''}:${m.lipSync ?? ''}:${m.startImage ?? ''}:${m.endImage ?? ''}:${m.maxSeconds ?? ''}:${m.fps ?? ''}:${m.maxSide ?? ''}`).join(','),
+            (media.speechModels ?? []).map((m) => `${m.id}:${m.default ?? ''}:${m.engine ?? ''}:${m.license ?? ''}:${m.describedVoices ?? ''}:${m.savedVoices ?? ''}`).join(','),
+            (media.musicModels ?? []).map((m) => `${m.id}:${m.default ?? ''}:${m.maxSeconds ?? ''}`).join(','),
+            (media.soundModels ?? []).map((m) => `${m.id}:${m.default ?? ''}:${m.maxSeconds ?? ''}`).join(','),
+            (media.model3dModels ?? []).map((m) => `${m.id}:${m.default ?? ''}:${m.ready ?? ''}:${m.removesBackground ?? ''}:${m.upscales ?? ''}:${m.faces ?? ''}:${(m.resolutions ?? []).join('/')}`).join(','),
             (media.backgroundModels ?? []).map((m) => m.id).join(','),
             (media.upscaleModels ?? []).map((m) => `${m.id}:${m.maxPixels ?? ''}:${(m.scales ?? []).join('/')}`).join(','),
             (media.openaiVoices ?? []).join(','),
@@ -1507,12 +1664,24 @@ export class Agent {
       ...(includePlanExit ? [EXIT_PLAN_MODE_SPEC] : []),
       ...mediaTools(media, readProjectVoices(this.options.vfs)),
     ];
-    // The app tools only once there is an app to work on: otherwise they only distract.
+    // App, web, and media/video editing tools join on demand once the work needs them: otherwise they crowd the context.
     const apps = guides.has('app') || findApps(this.options.vfs).length > 0;
     const web = guides.has('web') || findPages(this.options.vfs).length > 0;
     // The preview also shows 3D models: those in the project, and those the agent can make.
     const models = all.some((t) => t.name === 'generate_3d_model') || findModels(this.options.vfs).length > 0;
-    const tools = all.filter((t) => (apps || !SOFTN_TOOLS.has(t.name)) && (web || !WEB_TOOLS.has(t.name)) && (apps || web || models || !PREVIEW_TOOLS.has(t.name)));
+    // Where tools are found on demand (discoverTools), keeping media/video editors in `usable` costs zero prompt tokens.
+    const wsMedia = this.discovering ? { image: true, audio: true, video: true } : scanWorkspaceMedia(this.options.vfs);
+    const videoEdit = this.discovering || guides.has('video') || wsMedia.video;
+    const audioCompose = videoEdit || guides.has('media') || wsMedia.audio;
+    const imageEdit = audioCompose || wsMedia.image || hasAttachedImages;
+    const tools = all.filter(
+      (t) =>
+        (apps || !SOFTN_TOOLS.has(t.name)) &&
+        (web || !WEB_TOOLS.has(t.name)) &&
+        (apps || web || models || !PREVIEW_TOOLS.has(t.name)) &&
+        (videoEdit || !VIDEO_EDIT_TOOLS.has(t.name) || (t.name === 'media_compose' && audioCompose)) &&
+        (imageEdit || !IMAGE_EDIT_TOOLS.has(t.name)),
+    );
     const topics = guideTopics(new Set(all.map((t) => t.name)));
     // (where the tools are found, in brief: its result is the guide)
     const description = this.discovering
@@ -1541,40 +1710,78 @@ export class Agent {
     const said = (content: string): ToolResult => ({ id: call.id, name: call.name, content, isError: false });
     if (!words.length) return said(`Your other tools: ${names}.\n\nfind_tools with what you need to do gives a tool's parameters; run it with use_tool.`);
     // (a tool asked for by its name, a listed one's too: its whole description)
+    const defaultsBanner = (specs: ToolSpec[]) => {
+      if (!specs.some((t) => MAKE_TOOLS.has(t.name) || t.name === 'edit_image')) return '';
+      const note = mediaDefaultsNote(this.options.media?.());
+      return note ? `${note}\n\n` : '';
+    };
     const named = usable.find((t) => t.name === query.replace(/\s+/g, '_'));
-    if (named) return said(`${named.name}: ${named.description}\nParameters: ${JSON.stringify(named.parameters)}${listed.has(named.name) ? '' : '\n\nRun it with use_tool: {"name": "…", "arguments": {…}}.'}`);
-    const scored = others
+    if (named) return said(`${defaultsBanner([named])}${named.name}: ${named.description}\nParameters: ${JSON.stringify(named.parameters)}${listed.has(named.name) ? '' : '\n\nRun it with use_tool: {"name": "…", "arguments": {…}}.'}`);
+    const expanded = new Set(words);
+    const SYNONYMS: Array<[RegExp, string[]]> = [
+      [/^(subtitles?|captions?|srt|vtt)$/, ['overlay', 'auto_captions', 'export_subtitles', 'video_project', 'media_compose']],
+      [/^(watermark|logo|sticker|pip|badge|banner|lower|title)$/, ['edit_image', 'overlay', 'layers', 'texts']],
+      [/^(slowmo|slomo|slow|fast|speed|rewind|backwards?|reverse)$/, ['speed', 'reverse', 'video_project', 'media_compose']],
+      [/^(flashback|monochrome|bw|noir|filter|grade|grading|color|colour|bright\w*|dark\w*|blur|sepia|vignette)$/, ['adjust', 'edit_image', 'video_project', 'media_compose']],
+      [/^(closeup|punch|zoom|pan|ken|reframe|crop|resize|letterbox|pillarbox|aspect|rotate|flip)$/, ['crop', 'zoom', 'edit_image', 'video_project']],
+      [/^(backup|duplicate|clone|copy|snapshot)$/, ['copy_file', 'duplicate', 'undo']],
+      [/^(undo|revert|rollback)$/, ['undo', 'video_project']],
+      [/^(lipsync|lip|mouth|dub|sync)$/, ['lipsync', 'apply_lipsync', 'check_lipsync']],
+      [/^(transition|fade|wipe|slide|crossfade|cut)$/, ['transition', 'video_project', 'media_compose']],
+      [/^(cutout|transparent|matte)$/, ['remove_background', 'edit_image']],
+      [/^(extract|strip)$/, ['media_compose', 'video_frames']],
+      [/^(fix|repair|replace|redo|regenerate|swap|reorder|trim|split|rename)$/, ['video_project', 'edit_image', 'apply_lipsync']],
+    ];
+    for (const w of words) {
+      for (const [re, extra] of SYNONYMS) {
+        if (re.test(w)) for (const e of extra) expanded.add(e);
+      }
+    }
+    const allScored = others
       .map((t) => {
         const name = t.name.toLowerCase().replace(/_/g, ' ');
         const text = t.description.toLowerCase();
-        const score = words.reduce((s, w) => s + (name.includes(w) ? 3 : text.includes(w) ? 1 : 0), 0);
-        return { t, score };
+        const direct = words.reduce((s, w) => s + (name.includes(w) ? 4 : text.includes(w) ? 2 : 0), 0);
+        const syn = [...expanded].filter((w) => !words.includes(w)).reduce((s, w) => s + (name.includes(w.replace(/_/g, ' ')) || t.name === w ? 2 : text.includes(w) ? 1 : 0), 0);
+        return { t, score: direct + syn };
       })
       .filter((x) => x.score > 0)
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 6);
+      .sort((a, b) => b.score - a.score);
+    const scored = allScored.slice(0, 6);
     if (!scored.length) return said(`No tool matches "${query}". Your other tools: ${names}.`);
     const found = scored.map(({ t }) => `${t.name}: ${t.description}\nParameters: ${JSON.stringify(t.parameters)}`).join('\n\n');
-    return said(`${found}\n\nRun one with use_tool: {"name": "…", "arguments": {…}}.`);
+    const more = allScored.slice(6).map((x) => x.t.name);
+    const moreNote = more.length ? `\n\nAlso matched (call find_tools with exact name for parameters): ${more.join(', ')}.` : '';
+    return said(`${defaultsBanner(scored.map((x) => x.t))}${found}${moreNote}\n\nRun one with use_tool: {"name": "…", "arguments": {…}}.`);
   }
 
   /** A use_tool call as the call of the tool it names (its arguments a JSON text too: some models write them so). */
   private unwrapped(call: ToolCall): ToolCall {
     if (call.parseError) return call;
     const name = typeof call.input.name === 'string' ? call.input.name.trim() : '';
-    let args: unknown = call.input.arguments;
-    let parseError: string | undefined;
-    if (typeof args === 'string' && args.trim()) {
-      try {
-        const parsed = JSON.parse(args);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed;
-        else parseError = 'arguments must be a JSON object';
-      } catch (error) {
-        parseError = `invalid JSON in arguments: ${error instanceof Error ? error.message : String(error)}`;
-      }
+    if (!name || name === 'use_tool') {
+      return {
+        ...call,
+        name: 'use_tool',
+        input: {},
+        parseError: name === 'use_tool' ? 'use_tool cannot wrap itself; pass the target tool name in "name"' : 'use_tool requires a non-empty target tool name in "name"',
+      };
     }
-    const input = args && typeof args === 'object' && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
-    return { ...call, name: name || 'use_tool', input, ...(parseError ? { parseError } : {}) };
+    const rawArgs: unknown = call.input.arguments;
+    let input: Record<string, unknown> = {};
+    let parseError: string | undefined;
+    if (typeof rawArgs === 'string') {
+      if (rawArgs.trim()) {
+        const parsed = parseToolArgs(rawArgs);
+        input = parsed.input;
+        parseError = parsed.parseError;
+      }
+    } else if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+      input = rawArgs as Record<string, unknown>;
+    } else if (rawArgs !== undefined && rawArgs !== null) {
+      parseError = 'arguments must be a JSON object';
+    }
+    return { ...call, name, input, ...(parseError ? { parseError } : {}) };
   }
 
   /** Guides read so far: the parent's, those read with a request, and those read since (their note in a result). */
@@ -1592,38 +1799,81 @@ export class Agent {
     return loaded;
   }
 
+  /** Topics offered by this agent's `guide` tool (includes unlockable domains whose tools load on demand). */
+  private availableGuideTopics(): GuideTopic[] {
+    const guide = this.usable.find((t) => t.name === 'guide');
+    const props = guide?.parameters?.properties as { topic?: { enum?: unknown } } | undefined;
+    if (Array.isArray(props?.topic?.enum)) return props.topic.enum as GuideTopic[];
+    return guideTopics(new Set(this.usable.map((t) => t.name)));
+  }
+
   /** A guide's text, for the tools there are (a small window gets the video guide in brief). */
   private guideText(topic: GuideTopic, names: Set<string>): string {
     const has = (name: string) => names.has(name);
-    const edit = has('media_compose') ? MEDIA_EDIT_GUIDE : '';
+    const edit = has('media_compose') || has('edit_image') ? MEDIA_EDIT_GUIDE : '';
     if (topic === 'app') return this.discovering ? APP_BRIEF + (has('generate_3d_model') ? APP_3D : APP_3D_BRIEF) : APP_GUIDE;
     if (topic === 'web') return this.discovering ? WEB_BRIEF : WEB_GUIDE;
     if (topic === 'document') return DOCUMENT_GUIDE;
-    const make = MEDIA_MAKE_GUIDE + (has('generate_3d_model') ? MODEL3D_GUIDE : '');
+    const hasMake = [...MAKE_TOOLS].some((n) => has(n));
+    const defaultsLine = hasMake ? mediaDefaultsNote(this.options.media?.()) : '';
+    const make = hasMake ? `${defaultsLine ? `- ${defaultsLine}\n` : ''}${MEDIA_MAKE_GUIDE}${has('generate_3d_model') ? MODEL3D_GUIDE : ''}` : '';
     if (topic === 'media') return make + edit;
-    // (where the tools are found, in brief too: a local model reads its every token)
-    const script = has('media_compose') && !this.discovering ? VIDEO_SCRIPT_GUIDE : VIDEO_SCRIPT_BRIEF;
+    if (!has('generate_video')) return make + edit;
+    // (where the tools are found or on a tight window, in brief too: a local model reads its every token)
+    const provider = this.options.provider();
+    const wideWindow = !provider || this.window(provider) >= 32_000;
+    const script = has('media_compose') && wideWindow && !this.discovering ? VIDEO_SCRIPT_GUIDE : VIDEO_SCRIPT_BRIEF;
     return make + script + (has('media_compose') && this.canDelegate ? VIDEO_DELEGATE_GUIDE : '') + edit;
   }
 
   /** The guide tool: the guide joins the instructions (from the next step on). */
   private readGuide(call: ToolCall): ToolResult {
     const topic = call.input.topic as GuideTopic;
-    const names = new Set(this.usable.map((t) => t.name));
-    const topics = guideTopics(names);
+    const topics = this.availableGuideTopics();
     if (!topics.includes(topic)) return { id: call.id, name: call.name, content: `Error: no guide "${String(topic)}". The guides: ${topics.join(', ')}.`, isError: true };
     // (where the tools are found, the guide is its result, again when asked again: an early one may be summarized away)
-    if (this.discovering) return { id: call.id, name: call.name, content: this.guideGivenText(topic, names), isError: false };
+    if (this.discovering) {
+      const names = new Set(this.usable.map((t) => t.name));
+      return { id: call.id, name: call.name, content: this.guideGivenText(topic, names), isError: false };
+    }
     if (this.loadedGuides().has(topic)) return { id: call.id, name: call.name, content: `The ${topic} guide is already in your instructions: follow it.`, isError: false };
     this.persistentGuides.add(topic);
     this.guideCache = null;
-    const tools = topic === 'app' ? ' The app tools (softn_docs, softn_components, softn_examples, softn_check, softn_inspect, softn_interact, softn_import, sqlite_list_databases, sqlite_schema, sqlite_query, sqlite_execute, preview_screenshot, preview_viewport) are yours from now on too.' : topic === 'web' ? ' The page tools (page_check, page_inspect, page_interact, preview_screenshot, preview_viewport) are yours from now on too.' : '';
+    this.usableCache = null;
+    const afterNames = new Set(this.usable.map((t) => t.name));
+    const tools =
+      topic === 'app'
+        ? ' The app tools (softn_docs, softn_components, softn_examples, softn_check, softn_inspect, softn_interact, softn_import, sqlite_list_databases, sqlite_schema, sqlite_query, sqlite_execute, preview_screenshot, preview_viewport) are yours from now on too.'
+        : topic === 'web'
+          ? ' The page tools (page_check, page_inspect, page_interact, preview_screenshot, preview_viewport) are yours from now on too.'
+          : topic === 'video' && afterNames.has('video_project')
+            ? ' The video and image editing tools (video_project, media_compose, edit_image, inspect_video, check_lipsync, apply_lipsync, video_frames, video_split, media_info) are yours from now on too.'
+            : topic === 'media' && afterNames.has('edit_image')
+              ? ' The image and audio editing tools (edit_image, media_info, media_compose) are yours from now on too.'
+              : '';
     return { id: call.id, name: call.name, content: `${guideLoaded(topic)}: follow it from now on.${tools}`, isError: false };
   }
 
   /** A guide given where the tools are found: its mark, its text, and where its tools are. */
   private guideGivenText(topic: GuideTopic, names: Set<string>): string {
-    const tools = topic === 'app' ? '\n\nThe app tools (softn_docs, softn_components, softn_examples, softn_check, softn_inspect, softn_interact, softn_import, sqlite_list_databases, sqlite_schema, sqlite_query, sqlite_execute, preview_screenshot, preview_viewport) are yours: run each with use_tool (find_tools gives their parameters), not by its own name.' : topic === 'web' ? '\n\nThe page tools (page_check, page_inspect, page_interact, preview_screenshot, preview_viewport) are yours: run each with use_tool (find_tools gives their parameters), not by its own name.' : '';
+    const mediaToolList = [
+      'generate_image', 'edit_image', 'view_image', 'remove_background', 'upscale_image',
+      'generate_video', 'upscale_video', 'video_project', 'media_compose', 'inspect_video',
+      'check_lipsync', 'apply_lipsync', 'video_frames', 'video_split', 'media_info',
+      'generate_speech', 'create_voice', 'generate_music', 'generate_sound_effect', 'generate_3d_model',
+      'copy_file', 'review_frame', 'review_video',
+    ].filter((n) => names.has(n));
+    const existingProjects = (topic === 'video' || topic === 'media') ? findProjectFiles(this.options.vfs) : [];
+    const projNote = existingProjects.length
+      ? `\nExisting video project timeline(s): ${existingProjects.map((p) => `/${p}`).join(', ')} (inspect with video_project action: "status" before editing).`
+      : '';
+    const tools = topic === 'app'
+      ? '\n\nThe app tools (softn_docs, softn_components, softn_examples, softn_check, softn_inspect, softn_interact, softn_import, sqlite_list_databases, sqlite_schema, sqlite_query, sqlite_execute, preview_screenshot, preview_viewport) are yours: run each with use_tool (find_tools gives their parameters), not by its own name.'
+      : topic === 'web'
+        ? '\n\nThe page tools (page_check, page_inspect, page_interact, preview_screenshot, preview_viewport) are yours: run each with use_tool (find_tools gives their parameters), not by its own name.'
+        : (topic === 'video' || topic === 'media') && mediaToolList.length
+          ? `\n\nAvailable media/editing tools (call find_tools with the exact name for parameters, then run with use_tool): ${mediaToolList.join(', ')} (plus listed rename_file which auto-updates project.json).${projNote}`
+          : '';
     return `${guideGiven(topic)} (follow it from now on; read it again with guide if it is out of view):\n${this.guideText(topic, names)}${tools}`;
   }
 
@@ -1635,9 +1885,10 @@ export class Agent {
   private guideFirst(call: ToolCall): string | null {
     if (!MAKE_TOOLS.has(call.name) || !this.usable.some((t) => t.name === 'guide')) return null;
     const loaded = this.loadedGuides();
-    if (loaded.has('video') || loaded.has('media')) return null;
     const names = new Set(this.usable.map((t) => t.name));
     const video = names.has('generate_video') && (call.name === 'generate_video' || GUIDE_WORDS[0][1].test(this.requestText()));
+    // Reading `media` alone must NOT skip the `video` guide on a video request or generate_video call!
+    if (video ? loaded.has('video') : (loaded.has('video') || loaded.has('media'))) return null;
     const topic: GuideTopic = video ? 'video' : 'media';
     const how = `how ${video ? 'a video (its script, pictures, voices and clips) is' : 'pictures and sounds are'} made here. Follow it: ${video ? 'if the script it asks for is not written yet, write it first; then ' : ''}call ${call.name} again as the guide says.`;
     if (this.discovering) return `Not made yet. The ${topic} guide below says ${how}\n\n${this.guideGivenText(topic, names)}`;
@@ -1653,7 +1904,7 @@ export class Agent {
   private get keepImages(): number {
     if (!this.imagesAccepted) return 0;
     const keep = this.options.keepImages ?? (this.discovering ? KEEP_IMAGE_TURNS_FOUND : KEEP_IMAGE_TURNS);
-    const withImages = this.turns.filter(hasImages).length;
+    const withImages = this.view().filter(hasImages).length;
     return withImages <= keep ? keep : keep + ((withImages - keep) % keep);
   }
 
@@ -1667,7 +1918,7 @@ export class Agent {
 
   private get systemPrompt(): string {
     const names = new Set(this.usable.map((t) => t.name));
-    const topics = guideTopics(names);
+    const topics = this.availableGuideTopics();
     const loaded = this.loadedGuides();
     // (where the tools are found, the guides are results and the request is in view, until a summary takes its turn: the
     // prompt stays the same)
@@ -1682,7 +1933,7 @@ export class Agent {
     const summarized = this.requestOutOfView();
     // Avoid mutating systemPrompt on live mid-run interjections that are still verbatim in `this.view()`;
     // only include interjections that were compacted out of view so the prompt KV-cache prefix stays warm.
-    const request = video || summarized ? this.requestWords(true, summarized) : '';
+    const request = video || summarized ? this.requestWords(true, summarized, summarized ? viewStart(this.turns) : undefined) : '';
     const quoted = summarized ? headAndTail(request, video ? Math.max(4000, this.quoteRoom()) : this.quoteRoom(), "to fit the model's context") : request.length > 4000 ? `${request.slice(0, 4000)} […]` : request;
     const why = [summarized ? 'the part of the conversation it was in was summarized to make room' : '', video ? "the script and everything made follow it; the guide's rules only fill in what it leaves open" : ''].filter(Boolean).join('; ');
     const asked = request ? `\n\nThe user's request being worked on, word for word, for reference (${why}):\n"""\n${quoted}\n"""` : '';
@@ -1808,7 +2059,7 @@ ${personInstructionsText(own)}` : ''}`;
         if (path && path !== '.oaiy' && !path.startsWith('.oaiy/') && this.options.vfs.stat(`/${path}`)?.type !== 'dir') files.add(path);
       }),
       provider: () => provider,
-      tools: this.usable.filter((t) => !MAIN_AGENT_ONLY.has(t.name)),
+      tools: this.usable.filter((t) => !MAIN_AGENT_ONLY.has(t.name) && (contextTokens >= EDIT_TOOLS_WINDOW || !EDIT_TOOLS.has(t.name))),
       guides: [...this.loadedGuides()],
       role: `${SUB_AGENT_ROLE}\n\nYour task: ${task.title}${own ? `\n\n${helperInstructionsText(own)}` : ''}`,
       personInstructions: undefined,
@@ -1887,12 +2138,16 @@ ${personInstructionsText(own)}` : ''}`;
   private verdict: { verdict: 'pass' | 'redo'; notes: string } | null = null;
   /** For a reviewer: the picture it judges, and how it has looked at it so far. */
   private reviewing: { path: string; references: string[]; whole: boolean; zooms: number; seen: Set<string>; flagged: boolean } | null = null;
+  /** For a video reviewer: the clip it judges, sampled frames shown, and target images. */
+  private reviewingVideo: { path: string; frames: string[]; sheet?: string; hasStart: boolean; hasEnd: boolean; seen: Set<string>; flagged: boolean } | null = null;
 
   /** A reviewer's view_image: the whole picture, a zoom into it, or another picture. */
   private noteLook(input: Record<string, unknown>): void {
-    const r = this.reviewing;
-    if (!r || typeof input.path !== 'string') return;
+    if (typeof input.path !== 'string') return;
     const path = normalizePath(input.path);
+    if (this.reviewingVideo) this.reviewingVideo.seen.add(path);
+    const r = this.reviewing;
+    if (!r) return;
     r.seen.add(path);
     if (path !== r.path) return;
     const zoomed = ['x', 'y', 'width', 'height'].some((k) => typeof input[k] === 'number' && (input[k] as number) > 0);
@@ -1902,6 +2157,15 @@ ${personInstructionsText(own)}` : ''}`;
 
   /** For a reviewer: the looks a pass still needs (the whole picture, references not seen), as give_verdict asks for them. */
   private looksMissing(): string[] {
+    if (this.reviewingVideo) {
+      const rv = this.reviewingVideo;
+      const sawSheet = !!rv.sheet && rv.seen.has(rv.sheet);
+      const sawAnyFrame = rv.frames.some((f) => rv.seen.has(f));
+      if (!sawSheet && !sawAnyFrame && rv.frames.length > 0) {
+        return [`view the extracted frames (${rv.sheet ? `/${rv.sheet}` : `/${rv.frames[0]}`})`];
+      }
+      return [];
+    }
     const r = this.reviewing;
     if (!r) return [];
     const unseen = r.references.filter((ref) => !r.seen.has(ref));
@@ -1994,7 +2258,7 @@ ${personInstructionsText(own)}` : ''}`;
       lines.push(
         outcome.verdict === 'pass'
           ? `Review of /${picture.path}: passed. ${outcome.notes}`
-          : `Review of /${picture.path}: sent back (try ${redos} of ${MAX_REDOS}). ${outcome.notes}\nMake it again at the same path, fixing that (a clearer prompt, other reference images or another seed)${redos >= MAX_REDOS ? `; or, if this is the best of the tries, take it with review_frame and accept, noting what is still off` : ''}. It cannot be animated until it passes.`,
+          : `Review of /${picture.path}: sent back (try ${redos} of ${MAX_REDOS}). ${outcome.notes}\nFix it at the same path: use edit_image for a targeted fix (change one object/color/expression via \`prompt\`, or instant \`crop\`/\`adjust\`/\`texts\`), OR remake it from scratch with generate_image (clearer prompt, reference_images, or another seed)${redos >= MAX_REDOS ? `; or, if this is the best of the tries, take it with review_frame and accept, noting what is still off` : ''}. It cannot be animated until it passes.`,
       );
     }
     return lines.length ? `\n\n${lines.join('\n\n')}` : '';
@@ -2123,6 +2387,364 @@ ${personInstructionsText(own)}` : ''}`;
     return reply(text.trim());
   }
 
+  private takeVideoVerdict(call: ToolCall): ToolResult {
+    const verdict = call.input.verdict;
+    const motion = call.input.motion;
+    const transition = call.input.transition;
+    const artifacts = typeof call.input.artifacts === 'string' ? call.input.artifacts.trim() : '';
+    const notes = typeof call.input.notes === 'string' ? call.input.notes.trim() : '';
+    const error = (text: string): ToolResult => ({ id: call.id, name: call.name, content: `Error: ${text}`, isError: true });
+    if (this.toolContext.images === false) return error('this model does not take images, so it cannot visually verify video frames');
+    if (verdict !== 'pass' && verdict !== 'redo') return error('verdict is pass or redo');
+    if (motion !== 'good' && motion !== 'frozen' && motion !== 'jumpy' && motion !== 'wrong') return error('motion must be good, frozen, jumpy, or wrong');
+    if (transition !== 'good' && transition !== 'missed_start' && transition !== 'missed_end' && transition !== 'abrupt' && transition !== 'no_target') {
+      return error('transition must be good, missed_start, missed_end, abrupt, or no_target');
+    }
+    const rv = this.reviewingVideo;
+    if (verdict === 'pass' && rv?.flagged) return error('the user flagged this video as wrong, so it cannot pass: look closer at the frames and give verdict redo saying what to fix');
+    const check: VideoCheck = { motion, transition, artifacts };
+    if (verdict === 'pass') {
+      const missing = this.looksMissing();
+      if (missing.length) return error(`before passing it, ${missing.join('; ')}`);
+      const problems = videoVerdictProblems(check, { hasStart: !!rv?.hasStart, hasEnd: !!rv?.hasEnd });
+      if (problems.length) return error(`the video cannot pass with what you found: ${problems.join('; ')}. Give verdict redo with concrete fixes in notes.`);
+    }
+    if (verdict === 'redo' && !notes) return error('say in notes what went wrong in the frames and what to change when regenerating');
+    const cleanArt = !artifacts || /^(nothing|none|no|n\/a|clean)\.?$/i.test(artifacts);
+    const summary = `[motion: ${motion}, transition: ${transition}${!cleanArt ? `, artifacts: ${artifacts}` : ''}]`;
+    this.verdict = { verdict, notes: [notes, summary].filter(Boolean).join(' ') };
+    return { id: call.id, name: call.name, content: 'Recorded. Reply with one line to finish.', isError: false };
+  }
+
+  /** Split each generated clip into evenly spaced frames and run a visual verification reviewer. */
+  private async reviewVideos(callId: string, videos: VideoReview[], emit: (e: AgentEvent) => void, signal?: AbortSignal): Promise<string> {
+    if (this.toolContext.images === false) return '';
+    const vfs = this.options.vfs;
+    const lines: string[] = [];
+    for (const [i, clip] of videos.entries()) {
+      const id = `${callId}#vreview${i}`;
+      const title = `verify /${clip.path}`;
+      emit({ type: 'agent_task', callId, id, title, state: 'running', activity: 'splitting frames' });
+      const desired = Math.min(12, Math.max(3, Math.round(clip.frameCount ?? DEFAULT_VIDEO_REVIEW_FRAMES)));
+      let sampled: string[] = [];
+      let sheetPath: string | undefined;
+      let factsLine = '';
+      let frameMeta: Array<{ path: string; frame: number; time: number }> = [];
+      try {
+        const edit = await import('../media/edit');
+        const bytes = vfs.readBytes(`/${clip.path}`);
+        const [info, extracted] = await Promise.all([
+          edit.mediaInfo(bytes, clip.path).catch(() => null),
+          edit.videoFrames(bytes, clip.path, { count: desired, maxSize: REVIEW_VIEW_SIZE }),
+        ]);
+        if (!extracted.frames.length) throw new Error('no video frames could be decoded');
+        const stem = clip.path.replace(/\.[a-z0-9]+$/i, '');
+        const dir = `${stem}-review`;
+        frameMeta = extracted.frames.map((f) => {
+          const p = `${dir}/frame-${String(f.frame).padStart(5, '0')}.png`;
+          vfs.writeFile(`/${p}`, f.png, { parents: true });
+          return { path: p, frame: f.frame, time: f.time };
+        });
+        sampled = frameMeta.map((f) => f.path);
+        try {
+          const sheet = await edit.framesContactSheet(extracted.frames, { cellMaxSide: 420 });
+          sheetPath = `${dir}/sheet.png`;
+          vfs.writeFile(`/${sheetPath}`, sheet.png, { parents: true });
+        } catch {
+          /* individual frames are still attached */
+        }
+        const audioDesc = info?.audio
+          ? `audio present (${info.audio.codec ?? 'unknown'}, ${info.audio.sampleRate} Hz, ${info.audio.channels} ch)`
+          : info
+            ? 'no audio track (silent)'
+            : 'audio unknown';
+        factsLine = `${extracted.count} frames at ${extracted.fps} fps, ${extracted.duration} s, ${extracted.frames[0]!.width}×${extracted.frames[0]!.height} sampled; ${audioDesc}`;
+      } catch (err) {
+        const msg = signal?.aborted ? 'stopped before splitting frames' : (err as Error).message;
+        emit({ type: 'agent_task', callId, id, title, state: 'failed', result: `could not split frames: ${msg}` });
+        const reviews = readReviews(vfs);
+        const rev = reviewOf(vfs, reviews, clip.path);
+        if (rev) {
+          rev.failures = (rev.failures ?? 0) + 1;
+          writeReviews(vfs, reviews);
+        }
+        lines.push(`Video check of /${clip.path}: could not split frames (${msg}). Check manually with video_frames + view_image, or mark it accepted with review_video if it plays fine.`);
+        continue;
+      }
+
+      const reviewsBefore = readReviews(vfs);
+      const existing = reviewOf(vfs, reviewsBefore, clip.path);
+      if (existing) {
+        existing.sampledFrames = sampled;
+        existing.contactSheet = sheetPath;
+        writeReviews(vfs, reviewsBefore);
+      }
+
+      const progAudit = await runProgrammaticClipAudit(vfs, clip.path, {
+        hasSpeech: Boolean(clip.say || clip.soundtrack),
+        audioPath: clip.soundtrack,
+      });
+      const enrichedFacts = progAudit?.note ? `${factsLine}\nProgrammatic check: ${progAudit.note}` : factsLine;
+
+      let outcome: { verdict: 'pass' | 'redo'; notes: string } | { error: string; trail?: string[]; noVision?: boolean } = { error: 'not reviewed' };
+      const tries: string[] = [];
+      for (let attempt = 1; attempt <= MAX_REVIEW_FAILURES; attempt++) {
+        try {
+          outcome = await this.runVideoReviewer(
+            clip,
+            frameMeta,
+            sheetPath,
+            enrichedFacts,
+            (activity) => emit({ type: 'agent_task', callId, id, title, state: 'running', activity: attempt > 1 ? `again: ${activity}` : activity }),
+            signal,
+          );
+        } catch (error) {
+          outcome = { error: signal?.aborted ? 'stopped before it finished' : (error as Error).message };
+        }
+        if (!('error' in outcome) || outcome.noVision || signal?.aborted) break;
+        tries.push(`Try ${attempt}: ${outcome.error}${outcome.trail?.length ? `\n${outcome.trail.join('\n')}` : ''}`);
+        const reviews = readReviews(vfs);
+        const rev = reviewOf(vfs, reviews, clip.path);
+        if (rev) {
+          rev.failures = (rev.failures ?? 0) + 1;
+          writeReviews(vfs, reviews);
+        }
+      }
+      const whereFrames = sheetPath ? `/${sheetPath} and ${sampled.length} frames` : `${sampled.length} frames (${sampled.map((p) => `/${p}`).join(', ')})`;
+      if ('error' in outcome) {
+        if (outcome.noVision) {
+          const auditSuffix = progAudit?.note ? ` Programmatic check: ${progAudit.note}` : '';
+          emit({ type: 'agent_task', callId, id, title, state: 'done', result: `skipped visual check (model has no vision); saved ${whereFrames}` });
+          lines.push(`Video check of /${clip.path} (${factsLine}; saved ${whereFrames}): skipped visual review because this model does not accept images.${auditSuffix}`);
+          continue;
+        }
+        emit({ type: 'agent_task', callId, id, title, state: 'failed', result: tries.join('\n\n') || outcome.error });
+        lines.push(
+          signal?.aborted
+            ? `Video check of /${clip.path}: stopped before it finished (frames saved: ${whereFrames}). Run review_video on it.`
+            : `Video check of /${clip.path}: no verdict after ${tries.length} tries (${outcome.error}). Frames saved: ${whereFrames}. Inspect them with view_image; if clean, accept with review_video (accept: true), otherwise regenerate /${clip.path}.`,
+        );
+        continue;
+      }
+      // Enforce critical programmatic lip-sync / audio-cutoff failures even if the visual frames look pretty.
+      if (outcome.verdict === 'pass' && progAudit?.failedReason) {
+        outcome = {
+          verdict: 'redo',
+          notes: `${outcome.notes} However, programmatic check failed: ${progAudit.failedReason}`,
+        };
+      }
+      const reviews = readReviews(vfs);
+      const rev = reviewOf(vfs, reviews, clip.path);
+      if (rev) {
+        rev.verdict = outcome.verdict;
+        rev.notes = outcome.notes;
+        rev.sampledFrames = sampled;
+        rev.contactSheet = sheetPath;
+        if (outcome.verdict === 'redo') rev.redos += 1;
+        writeReviews(vfs, reviews);
+      }
+      recordSceneCheck(vfs, clip.path, {
+        status: outcome.verdict === 'pass' ? 'pass' : 'redo',
+        notes: outcome.notes,
+      });
+      const redos = rev?.redos ?? 0;
+      emit({ type: 'agent_task', callId, id, title, state: 'done', result: `${outcome.verdict === 'pass' ? 'passed' : 'sent back'}: ${outcome.notes}` });
+      lines.push(
+        outcome.verdict === 'pass'
+          ? `Video check of /${clip.path} (${factsLine}; saved ${whereFrames}): passed. ${outcome.notes}`
+          : `Video check of /${clip.path} (${factsLine}; saved ${whereFrames}): sent back (try ${redos} of ${MAX_VIDEO_REDOS}). ${outcome.notes}\nPick the fastest surgical fix: lip-sync/delay/cutoff → \`apply_lipsync\` (keeps existing voice track); bad detail in the start frame → \`video_project\` \`edit_scene_frame\` (\`prompt\` + \`regenerate: true\`); minor warped tail/edge or wide framing/pacing only → accept or trim/crop/speed via \`video_project\` \`edit_timeline\` (\`trim_end\`, \`crop\`, \`zoom\`, \`speed\`, \`adjust\`); broken/frozen motion → back up if partially usable (\`copy_file\`) then regenerate /${clip.path} via \`video_project\` \`regenerate_scene\` or \`generate_video\` (clearer motion beats, omit end_image if constraining, new seed)${redos >= MAX_VIDEO_REDOS ? `; or, if this is the best take, accept it with review_video (accept: true, notes: ...)` : ''}.`,
+      );
+    }
+    return lines.length ? `\n\n${lines.join('\n\n')}` : '';
+  }
+
+  private async runVideoReviewer(
+    clip: VideoReview,
+    frameMeta: Array<{ path: string; frame: number; time: number }>,
+    sheetPath: string | undefined,
+    factsLine: string,
+    activity: (text: string) => void,
+    signal?: AbortSignal,
+  ): Promise<{ verdict: 'pass' | 'redo'; notes: string } | { error: string; trail?: string[]; noVision?: boolean }> {
+    const provider = this.options.provider();
+    if (!provider) return { error: 'no AI provider' };
+    if (this.toolContext.images === false) return { error: 'this model does not accept images', noVision: true };
+    const vfs = this.options.vfs;
+    const scriptPath = clip.story !== null ? (clip.story ? `${clip.story}/script.md` : 'script.md') : null;
+    const script = scriptPath && vfs.exists(`/${scriptPath}`) ? vfs.readText(`/${scriptPath}`) : '';
+    const excerpt = script ? scriptExcerpt(script, 'start', clip.shot) : '';
+    const frameList = frameMeta.map((f, idx) => `- #${idx + 1}: /${f.path} (frame ${f.frame}, ${f.time} s)`).join('\n');
+    const task = [
+      `Verify this generated video clip: /${clip.path}`,
+      `Facts: ${factsLine}${clip.model ? `; model: ${clip.model}` : ''}${clip.shot ? `; shot: ${clip.shot}` : ''}.`,
+      clip.prompt ? `Prompt used:\n"""\n${clip.prompt}\n"""` : '',
+      clip.startImage ? `Expected start_image: /${clip.startImage}` : 'Expected start_image: none (text-to-video)',
+      clip.endImage ? `Expected end_image: /${clip.endImage}` : 'Expected end_image: none (open-ended end)',
+      clip.say ? `Spoken dialogue (\`say\`): "${clip.say}"` : clip.soundtrack ? `Audio soundtrack: /${clip.soundtrack}` : '',
+      excerpt ? `Script excerpt (/${scriptPath}):\n\n${excerpt}` : '',
+      clip.flagged
+        ? clip.flagged === true
+          ? 'The user flagged this clip as wrong. Find what is broken across the frames (it cannot pass) and say how to fix it.'
+          : `The user flagged this clip as wrong: "${clip.flagged}". Check that and any other defect (it cannot pass) and say how to fix it.`
+        : '',
+      clip.fix ? `The previous take failed verification for: ${clip.fix}\nConfirm above all that this is fixed.` : '',
+      `Extracted chronological frames:\n${frameList}${sheetPath ? `\nLabelled contact sheet: /${sheetPath}` : ''}`,
+      `Check:\n${videoChecklist({ hasStart: !!clip.startImage, hasEnd: !!clip.endImage, hasSpeech: !!(clip.say || clip.soundtrack), hasScript: !!script })}`,
+      'Inspect the attached images (zoom into any questionable hand, face or limb with view_image if needed), then call give_video_verdict.',
+    ].filter(Boolean).join('\n\n');
+    const settings = this.options.subAgents?.() ?? { contextTokens: 32_000, parallel: 1 };
+    const reviewer: Agent = new Agent({
+      ...this.options,
+      provider: () => provider,
+      tools: [...this.usable.filter((t) => REVIEW_TOOLS.has(t.name)), VIDEO_VERDICT_TOOL],
+      sessionTools: [],
+      role: VIDEO_REVIEWER_ROLE,
+      personInstructions: undefined,
+      maxSteps: REVIEW_STEPS,
+      keepImages: REVIEW_KEEP_IMAGES,
+      viewSize: REVIEW_VIEW_SIZE,
+      maxContext: settings.contextTokens,
+      subAgents: undefined,
+      finish: {
+        tool: 'give_video_verdict',
+        after: REVIEW_LOOK_STEPS,
+        say: 'You have looked enough. Give your verdict now with give_video_verdict: pass or redo with concrete notes.',
+        done: () => !!reviewer.verdict || reviewer.toolContext.images === false,
+      },
+    });
+    for (const key of this.noImages) reviewer.noImages.add(key);
+    reviewer.reviewingVideo = {
+      path: clip.path,
+      frames: frameMeta.map((f) => f.path),
+      sheet: sheetPath,
+      hasStart: !!clip.startImage,
+      hasEnd: !!clip.endImage,
+      seen: new Set(),
+      flagged: !!clip.flagged,
+    };
+    const attached: ImagePart[] = [];
+    const shown: string[] = [];
+    const attachImg = async (p: string, label: string, maxSize: number) => {
+      const mime = imageMimeFor(p);
+      if (!mime || !vfs.exists(`/${p}`)) return;
+      try {
+        const view = await viewImage(vfs.readBytes(`/${p}`), mime, { maxSize, label: p });
+        attached.push(view.image);
+        shown.push(`${attached.length}. ${label}`);
+        reviewer.reviewingVideo!.seen.add(p);
+      } catch {
+        /* reviewer can inspect via view_image */
+      }
+    };
+    if (sheetPath) {
+      await attachImg(sheetPath, `contact sheet of all ${frameMeta.length} chronological frames, /${sheetPath}`, 1024);
+      // Also attach first & last individual frames when verifying against start/end references for sharper inspection.
+      if (frameMeta.length >= 2) {
+        await attachImg(frameMeta[0]!.path, `first frame #1 (${frameMeta[0]!.time} s), /${frameMeta[0]!.path}`, REVIEW_REFERENCE_SIZE);
+        const last = frameMeta[frameMeta.length - 1]!;
+        await attachImg(last.path, `last frame #${frameMeta.length} (${last.time} s), /${last.path}`, REVIEW_REFERENCE_SIZE);
+      }
+    } else {
+      for (const [idx, fm] of frameMeta.slice(0, 6).entries()) {
+        await attachImg(fm.path, `frame #${idx + 1} (f${fm.frame}, ${fm.time} s), /${fm.path}`, REVIEW_REFERENCE_SIZE);
+      }
+    }
+    if (clip.startImage) await attachImg(clip.startImage, `expected start_image, /${clip.startImage}`, REVIEW_REFERENCE_SIZE);
+    if (clip.endImage) await attachImg(clip.endImage, `expected end_image, /${clip.endImage}`, REVIEW_REFERENCE_SIZE);
+    const brief = shown.length ? `${task}\n\nAttached, in order:\n${shown.join('\n')}` : task;
+    let failure = '';
+    const trail: string[] = [];
+    await this.withHelper(reviewer, HEARD_BY_REVIEWER, () => reviewer.run(brief, (e) => {
+      if (e.type === 'tool_call') {
+        const arg = ['path', 'pattern'].map((k) => e.call.input[k]).find((v) => typeof v === 'string') as string | undefined;
+        activity(`${e.call.name}${arg ? ` ${arg.slice(0, 80)}` : ''}`);
+        trail.push(`${e.call.name}${arg ? ` ${arg.slice(0, 80)}` : ''}`);
+      } else if (e.type === 'tool_result' && e.result.isError) {
+        trail.push(`  ${e.result.content.slice(0, 240)}`);
+      } else if (e.type === 'error') {
+        failure = e.message;
+      }
+    }, signal, attached));
+    if (reviewer.toolContext.images === false) {
+      for (const key of reviewer.noImages) this.noImages.add(key);
+      this.toolContext.images = false;
+      return { error: 'this model does not accept images', noVision: true };
+    }
+    if (reviewer.verdict) return reviewer.verdict;
+    return { error: failure || 'the video reviewer finished without a verdict', trail: trail.slice(-10) };
+  }
+
+  /** review_video: split any project video into frames and run visual verification, or accept after retries. */
+  private async reviewVideo(call: ToolCall, emit: (e: AgentEvent) => void, signal?: AbortSignal): Promise<ToolResult> {
+    const vfs = this.options.vfs;
+    const reply = (content: string, isError = false): ToolResult => ({ id: call.id, name: call.name, content: isError ? `Error: ${content}` : content, isError });
+    const path = typeof call.input.path === 'string' ? normalizePath(call.input.path) : '';
+    if (!path) return reply('path is required', true);
+    if (vfs.stat(`/${path}`)?.type !== 'file') return reply(`/${path} does not exist`, true);
+    const reviews = readReviews(vfs);
+    let review = reviewOf(vfs, reviews, path);
+    const optStr = (k: string) => (typeof call.input[k] === 'string' && (call.input[k] as string).trim() ? (call.input[k] as string).trim() : undefined);
+    const frameCount = typeof call.input.frames === 'number' && Number.isFinite(call.input.frames)
+      ? Math.min(12, Math.max(3, Math.round(call.input.frames)))
+      : undefined;
+    if (call.input.accept === true) {
+      if (!review || review.media !== 'video') return reply(`/${path} has no video review record yet: run review_video on it first`, true);
+      if (review.verdict === 'pass') return reply(`/${path} has already passed video verification.`);
+      if (review.flagged) return reply(`the user flagged /${path} (${review.notes ?? ''}): regenerate it fixing that`, true);
+      if (review.redos < MAX_VIDEO_REDOS && (review.failures ?? 0) < MAX_REVIEW_FAILURES) {
+        return reply(`/${path} has failed verification ${review.redos} time${review.redos === 1 ? '' : 's'}: regenerate it fixing the notes (it can be taken as it is after ${MAX_VIDEO_REDOS} tries, or when ${MAX_REVIEW_FAILURES} checks could not reach a verdict)`, true);
+      }
+      const notes = optStr('notes') ?? 'not said';
+      review.verdict = 'pass';
+      review.notes = `taken as it is (${review.redos} tries, ${review.failures ?? 0} checks without a verdict); still off: ${notes}`;
+      writeReviews(vfs, reviews);
+      recordSceneCheck(vfs, path, { status: 'accepted', notes: review.notes });
+      return reply(`Took /${path} as it is. Tell the user what is still off in it: ${notes}.`);
+    }
+    if (this.toolContext.images === false) {
+      const prog = await runProgrammaticClipAudit(vfs, path, {
+        hasSpeech: Boolean(review?.say || review?.soundtrack),
+        audioPath: review?.soundtrack,
+      });
+      if (prog) {
+        return reply(`Programmatic review of /${path} (visual check skipped: model is text-only):\n${prog.note || 'No motion/audio anomalies detected.'}${prog.failedReason ? `\nFAILED: ${prog.failedReason}` : '\nStatus: OK (use inspect_video / check_lipsync for detailed metrics).'}`);
+      }
+      return reply('this model does not take images, so it cannot verify video frames visually (use inspect_video or check_lipsync for programmatic checks)', true);
+    }
+    if (!review) {
+      review = {
+        hash: contentHash(vfs.readBytes(`/${path}`)),
+        verdict: 'waiting',
+        media: 'video',
+        redos: 0,
+        shot: typeof call.input.shot === 'number' ? String(call.input.shot) : optStr('shot'),
+        prompt: optStr('prompt'),
+        startImage: optStr('start_image') ? normalizePath(optStr('start_image')!) : undefined,
+        endImage: optStr('end_image') ? normalizePath(optStr('end_image')!) : undefined,
+      };
+      reviews[path] = review;
+      writeReviews(vfs, reviews);
+    } else if (review.verdict === 'redo' && frameCount === undefined && !(review.flagged && /^flagged by the user/.test(review.notes ?? ''))) {
+      return reply(`/${path} is the same clip that failed verification: ${review.notes ?? 'see its review'}. Regenerate it at /${path} fixing that (or pass a larger \`frames\` count to inspect more frames)${review.redos >= MAX_VIDEO_REDOS && !review.flagged ? `, or take it as it is with review_video and accept: true` : ''}.`, true);
+    }
+    const flagged = review.flagged ? (/^flagged by the user: ([\s\S]+)$/.exec(review.notes ?? '')?.[1] ?? true) : undefined;
+    const text = await this.reviewVideos(call.id, [{
+      path,
+      shot: (typeof call.input.shot === 'number' ? String(call.input.shot) : optStr('shot')) ?? review.shot,
+      prompt: optStr('prompt') ?? review.prompt,
+      startImage: (optStr('start_image') ? normalizePath(optStr('start_image')!) : undefined) ?? review.startImage,
+      endImage: (optStr('end_image') ? normalizePath(optStr('end_image')!) : undefined) ?? review.endImage,
+      say: review.say,
+      soundtrack: review.soundtrack,
+      model: review.model,
+      frameCount,
+      story: storyFolder(vfs, path),
+      fix: review.fix,
+      flagged,
+    }], emit, signal);
+    return reply(text.trim());
+  }
+
   private budget(provider: ProviderConfig): { window: number; fixed: number; prompt: number; reply: number } {
     const window = this.window(provider);
     const fixed = Math.ceil(this.fixedChars() / this.charsPerToken);
@@ -2137,14 +2759,20 @@ ${personInstructionsText(own)}` : ''}`;
 
   /** Tokens the conversation part of the next prompt will take. */
   private estimate(turns: Turn[]): number {
-    return Math.ceil(estimateChars(withoutOldImages(turns, this.keepImages), this.charsPerToken) / this.charsPerToken);
+    return Math.ceil(estimateChars(withoutOldImages(turns, this.keepImages), this.charsPerToken, this.thinkingCharMode(this.options.provider())) / this.charsPerToken);
+  }
+
+  private thinkingCharMode(provider: ProviderConfig | null | undefined, stripAnthropicThinking = false): 'none' | 'active' | 'anthropic' {
+    if (!provider) return 'none';
+    if (provider.type === 'anthropic') return stripAnthropicThinking || this.prunedToolCount > 0 ? 'none' : 'anthropic';
+    return replaysReasoning(provider) ? 'active' : 'none';
   }
 
   /** Apply Stage-1 tool-result pruning into `prunedToolContents` without mutating `this.turns` (saved chat history stays verbatim). */
-  private applyStage1Pruning(minReclaimChars = 0): { prunedResults: number; charsRemoved: number } {
+  private applyStage1Pruning(minReclaimChars = 0, config?: PruneConfig): { prunedResults: number; charsRemoved: number } {
     const start = viewStart(this.turns);
     const currentView = this.view();
-    const pruned = pruneOldToolResults(currentView, 0);
+    const pruned = pruneOldToolResults(currentView, 0, config);
     if (pruned.prunedResults > 0 && pruned.charsRemoved >= minReclaimChars) {
       for (let i = 0; i < currentView.length; i++) {
         const origTurn = this.turns[start + i];
@@ -2167,8 +2795,9 @@ ${personInstructionsText(own)}` : ''}`;
 
   /**
    * Before a request: if the prompt would pass the compaction threshold, first run Stage-1
-   * deterministic, model-free tool-result pruning (with hysteresis so tiny prunes don't bust KV cache
-   * on every step); if still over threshold (or forced), run Stage-2 LLM summarization.
+   * deterministic, model-free tool-result pruning (superseded-read dedup + gentle head/tail trim,
+   * followed by a tighter pass if still over budget, with hysteresis so tiny prunes don't bust KV
+   * cache on every step); if still over threshold (or forced), run Stage-2 LLM summarization.
    */
   private async fit(provider: ProviderConfig, emit: (e: AgentEvent) => void, signal?: AbortSignal, force = false): Promise<void> {
     const b = this.budget(provider);
@@ -2179,16 +2808,34 @@ ${personInstructionsText(own)}` : ''}`;
     const threshold = b.prompt * (this.options.compactAt?.() ?? DEFAULT_COMPACT_AT);
     if (!force && used <= threshold) return;
 
-    // Stage 1: deterministic, model-free, code-point-safe pruning of oversized older tool results.
+    // Stage 1a: deduplicate superseded read_file/list_files results + gentle trim of oversized older outputs.
     // Hysteresis: require reclaiming a meaningful batch (min 12 KB or 12% of prompt budget) unless forced,
     // avoiding 1-turn prefix mutations on every consecutive step near the threshold.
     const minBatchChars = force ? 0 : Math.min(12_000, Math.floor(b.prompt * this.charsPerToken * 0.12));
     const pruned = this.applyStage1Pruning(minBatchChars);
+    let totalPruned = pruned.prunedResults;
+    let usedAfter = used;
     if (pruned.prunedResults > 0) {
+      usedAfter = this.estimate(this.view());
+    }
+    // Stage 1b: on larger windows (>16k) with deep history (>=10 turns), run a tighter deterministic prune
+    // before invoking LLM summarization; on small windows, prefer coherent summarization over aggressive truncation.
+    if ((force || usedAfter > threshold) && b.window > 16_384 && this.view().length >= 10) {
+      const tight = this.applyStage1Pruning(totalPruned > 0 ? 0 : minBatchChars, {
+        thresholdChars: 4_096,
+        headChars: 1_800,
+        tailChars: 600,
+        protectRecentTurns: 6,
+      });
+      if (tight.prunedResults > 0) {
+        totalPruned += tight.prunedResults;
+        usedAfter = this.estimate(this.view());
+      }
+    }
+    if (totalPruned > 0) {
       const before = used + b.fixed;
-      const usedAfter = this.estimate(this.view());
       const after = usedAfter + b.fixed;
-      emit({ type: 'compact', turns: pruned.prunedResults, before, after, how: 'pruned' });
+      emit({ type: 'compact', turns: totalPruned, before, after, how: 'pruned' });
       emit({ type: 'context', used: after, window: b.window });
       if (!force && usedAfter <= threshold) return;
     }
@@ -2237,11 +2884,26 @@ ${personInstructionsText(own)}` : ''}`;
     // Respect Stage-1 pruned tool contents so already-pruned turns don't blow up tail sizing or summarizer input.
     const view = this.view();
     const before = this.estimate(view) + b.fixed;
-    const tailChars = b.prompt * 0.3 * this.charsPerToken;
+    // Cap the kept verbatim tail on large windows (especially local engines) so compaction reclaims real
+    // headroom and drops active context back into the fast decode band instead of clinging to 16k+ tokens.
+    const maxTailTokens = Math.min(b.prompt * 0.3, isLocalLike(provider) ? 6_000 : 12_000);
+    const tailChars = maxTailTokens * this.charsPerToken;
     let keepFrom = view.length;
     let chars = 0;
+    const thinkMode = this.thinkingCharMode(provider, provider.type === 'anthropic');
+    let lastUserIdx = -1;
+    if (thinkMode === 'active') {
+      for (let i = view.length - 1; i >= 0; i--) {
+        const t = view[i]!;
+        if (t.role === 'user' && !t.automatic) {
+          lastUserIdx = i;
+          break;
+        }
+      }
+    }
     for (let i = view.length - 1; i >= 1; i--) {
-      chars += turnChars(view[i], this.charsPerToken);
+      const inc = thinkMode === 'anthropic' ? 'anthropic' : thinkMode === 'active' && i > lastUserIdx;
+      chars += turnChars(view[i], this.charsPerToken, inc);
       if (chars > tailChars && keepFrom < view.length) break;
       keepFrom = i;
     }
@@ -2258,24 +2920,34 @@ ${personInstructionsText(own)}` : ''}`;
     emit({ type: 'status', message: `Summarizing ${old.length} earlier turns to make room in the context…` });
     let summary: string;
     let how: 'summary' | 'trimmed' = 'summary';
+    const oldChars = estimateChars(old, this.charsPerToken);
     try {
-      summary = await this.summarize(old, provider, b, signal);
+      // Preserve the exact image-stripping decisions from `view` so prefix-aligned summarization never re-attaches dropped images.
+      const prefixOld = withoutOldImages(view, this.keepImages).slice(0, keepFrom);
+      const written = await this.summarize(old, provider, b, signal, prefixOld);
+      // Guard against runaway/non-compressing LLM summaries on non-trivial histories.
+      if (oldChars > 4_000 && written.length > oldChars * 0.85) {
+        summary = `${written.slice(0, Math.floor(oldChars * 0.45)).trimEnd()} […]`;
+      } else {
+        summary = written;
+      }
     } catch (error) {
       if (signal?.aborted) throw error;
       summary = this.mechanicalSummary(old, start);
       how = 'trimmed';
     }
+    const anchor = how === 'summary' ? this.anchoredCompactionState(old) : '';
     const note: Turn = {
       role: 'user',
       automatic: true,
       summary: true,
-      text: `[OAIY] The conversation before this point (${old.length} turns) was summarized to fit the model's context.\n<project>\n${this.options.projectSummary()}\n</project>\n\n${summary}`,
+      text: `[OAIY] The conversation before this point (${old.length} turns) was summarized to fit the model's context.\n<project>\n${this.options.projectSummary()}\n</project>\n\n${summary}${anchor ? `\n\n${anchor}` : ''}`,
     };
     this.turns.splice(start + keepFrom, 0, note);
     // Earlier read_file results are now summarized out of view — allow fresh full reads if requested again.
     this.toolContext.readSpans?.clear();
     this.trimmedToolCallIds.clear();
-    this.prunedToolCount = 0;
+    this.prunedToolCount = this.recountPrunedTools();
     // (the instructions now quote the request, if it was among the turns summarized: counted with them)
     const after = this.estimate(this.view()) + this.budget(provider).fixed;
     emit({ type: 'compact', turns: old.length, before, after, how });
@@ -2286,20 +2958,20 @@ ${personInstructionsText(own)}` : ''}`;
    * request reusing the identical `systemPrompt` and `listed` tools so local/cloud KV caches hit ~99%;
    * falls back transparently to tool-free chunked summarization on overflow or if the model tries to call a tool.
    */
-  private async summarize(old: Turn[], provider: ProviderConfig, b: { window: number; reply: number }, signal?: AbortSignal): Promise<string> {
-    const maxSummaryTokens = Math.min(4096, b.reply);
+  private async summarize(old: Turn[], provider: ProviderConfig, b: { window: number; reply: number }, signal?: AbortSignal, prefixOld?: Turn[]): Promise<string> {
+    const maxSummaryTokens = Math.min(2048, b.reply);
     const silentSink = { text: () => {}, thinking: () => {}, toolStart: () => {}, toolArgs: () => {} };
 
-    // Fast path: prefix-aligned compaction reusing the warm systemPrompt + tools + conversation prefix.
+    // Fast path: prefix-aligned compaction reusing the warm systemPrompt + tools + conversation prefix (including kept images).
     const prefixTurns = wellFormed([
-      ...withoutOldImages(old, 0),
+      ...(prefixOld ?? withoutOldImages(old, this.keepImages)),
       {
         role: 'user',
         text: `${SUMMARIZER_PROMPT}\n\nDo NOT call any tools. Write only the summary of the conversation above.`,
       },
     ]);
     const warmLimitChars = Math.max(0, (b.window - maxSummaryTokens - 1024) * 0.78 * this.charsPerToken);
-    if (this.fixedChars() + estimateChars(prefixTurns, this.charsPerToken) < warmLimitChars) {
+    if (this.fixedChars() + estimateChars(prefixTurns, this.charsPerToken, this.thinkingCharMode(provider, provider.type === 'anthropic')) < warmLimitChars) {
       let emptyReply = false;
       try {
         const reply = await sendTurn(provider, this.systemPrompt, prefixTurns, this.listed, {
@@ -2346,35 +3018,107 @@ ${personInstructionsText(own)}` : ''}`;
     return summary;
   }
 
-  /**
-   * Without the model: the requests before the one being worked on (each cut short; that one, with what the user added
-   * while it ran, the instructions quote whole: requestOutOfView), the files touched, the plan. `from`: where `old`
-   * starts in the conversation.
-   */
-  private mechanicalSummary(old: Turn[], from: number): string {
-    const asked = requestIndex(this.turns);
-    const requests = old.filter((t, i): t is Extract<Turn, { role: 'user' }> => t.role === 'user' && !t.automatic && !t.summary && (asked < 0 || from + i < asked)).map((t) => `- ${(t.displayText ?? stripInjectedUserContext(t.text)).slice(0, 300)}`);
-    const touched = new Set<string>();
-    // (append_file and apply_patch among them: long documents and multi-file patches)
+  /** Extract deterministic factual state (plan, touched/renamed/deleted paths, open errors) from compacted turns. */
+  private extractCompactionFacts(old: Turn[]): { read: string[]; changed: string[]; renamed: string[]; deleted: string[]; recentErrors: string[]; lastNote: string } {
+    const read = new Set<string>();
+    const changed = new Set<string>();
+    const renamed: string[] = [];
+    const deleted = new Set<string>();
+    const seenRenames = new Set<string>();
+    let lastNote = '';
+    const failedIds = new Set<string>();
+    for (const t of old) {
+      if (t.role !== 'tool') continue;
+      for (const r of t.results) {
+        if (r.isError) failedIds.add(r.id);
+      }
+    }
     for (const t of old) {
       if (t.role !== 'assistant') continue;
-      for (const c of t.calls) {
-        if (typeof c.input.path === 'string' && /write|edit|delete|append/.test(c.name)) {
-          touched.add(c.input.path);
+      if (t.text.trim()) lastNote = t.text.trim().replace(/\s+/g, ' ').slice(0, 220);
+      for (const rawCall of t.calls) {
+        if (failedIds.has(rawCall.id)) continue;
+        const c = rawCall.name === 'use_tool' ? this.unwrapped(rawCall) : rawCall;
+        if (c.parseError) continue;
+        if (c.name === 'read_file' && typeof c.input.path === 'string') {
+          read.add(c.input.path);
+        } else if (c.name === 'rename_file' && typeof c.input.from === 'string' && typeof c.input.to === 'string') {
+          const entry = `${c.input.from} -> ${c.input.to}`;
+          if (!seenRenames.has(entry)) {
+            seenRenames.add(entry);
+            renamed.push(entry);
+          }
+        } else if (c.name === 'delete_file' && typeof c.input.path === 'string') {
+          deleted.add(c.input.path);
+        } else if (c.name === 'copy_file' && typeof c.input.to === 'string') {
+          changed.add(c.input.to);
+        } else if ((c.name === 'edit_image' || c.name === 'remove_background' || c.name === 'upscale_image' || c.name === 'upscale_video' || c.name === 'media_compose') && typeof (c.input.output ?? c.input.path) === 'string') {
+          changed.add(String(c.input.output ?? c.input.path));
+        } else if (typeof c.input.path === 'string' && /write|edit|append|generate_/.test(c.name)) {
+          changed.add(c.input.path);
         } else if (c.name === 'apply_patch' && typeof c.input.patch === 'string') {
-          for (const m of c.input.patch.matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/gm)) {
-            const p = m[1]?.trim();
-            if (p) touched.add(p);
+          for (const m of c.input.patch.matchAll(/^\*\*\* (Add File|Update File|Delete File|Move to): (.+)$/gm)) {
+            const p = m[2]?.trim();
+            if (!p) continue;
+            if (m[1] === 'Delete File') deleted.add(p);
+            else changed.add(p);
           }
         }
       }
     }
+    const recentErrors: string[] = [];
+    for (const t of old.slice(-10)) {
+      if (t.role !== 'tool') continue;
+      for (const r of t.results) {
+        if (!r.isError) continue;
+        const line = `${r.name}: ${r.content.replace(/\s+/g, ' ').slice(0, 140)}`;
+        if (!recentErrors.includes(line)) recentErrors.push(line);
+      }
+    }
+    return {
+      read: [...read].slice(-20),
+      changed: [...changed].slice(-25),
+      renamed: renamed.slice(-15),
+      deleted: [...deleted].slice(-15),
+      recentErrors: recentErrors.slice(-3),
+      lastNote,
+    };
+  }
+
+  /** Compact factual anchor appended after an LLM summary so exact paths, renames, plan state, and open errors survive compaction. */
+  private anchoredCompactionState(old: Turn[]): string {
+    const f = this.extractCompactionFacts(old);
+    const lines: string[] = [];
+    if (f.changed.length) lines.push(`- Modified/created: ${f.changed.join(', ')}`);
+    if (f.renamed.length) lines.push(`- Renamed/moved: ${f.renamed.join(', ')}`);
+    if (f.deleted.length) lines.push(`- Deleted: ${f.deleted.join(', ')}`);
+    if (this.plan?.items.length) {
+      lines.push(`- Plan: ${this.plan.items.map((i) => `[${i.status}] ${i.text}`).join('; ')}`);
+    }
+    if (f.recentErrors.length) lines.push(`- Recent errors in compacted turns: ${f.recentErrors.join(' | ')}`);
+    return lines.length ? `Verified state snapshot:\n${lines.join('\n')}` : '';
+  }
+
+  /**
+   * Without the model: the requests before the one being worked on (each cut short; that one, with what the user added
+   * while it ran, the instructions quote whole: requestOutOfView), the files read/changed/renamed/deleted, recent
+   * errors, last note, and the plan. `from`: where `old` starts in the conversation.
+   */
+  private mechanicalSummary(old: Turn[], from: number): string {
+    const asked = requestIndex(this.turns);
+    const requests = old.filter((t, i): t is Extract<Turn, { role: 'user' }> => t.role === 'user' && !t.automatic && !t.summary && (asked < 0 || from + i < asked)).map((t) => `- ${(t.displayText ?? stripInjectedUserContext(t.text)).slice(0, 300)}`);
+    const f = this.extractCompactionFacts(old);
     const earlier = old.find((t) => t.role === 'user' && t.summary) as Extract<Turn, { role: 'user' }> | undefined;
     return [
       earlier ? `Earlier summary:\n${earlier.text.replace(/^\[(?:OAIY|bot\.computer)\][^\n]*\n(<project>[\s\S]*?<\/project>\n\n)?/, '')}` : '',
       requests.length ? `Requests:\n${requests.join('\n')}` : '',
-      touched.size ? `Files changed: ${[...touched].join(', ')}` : '',
+      f.changed.length ? `Files changed: ${f.changed.join(', ')}` : '',
+      f.renamed.length ? `Renamed/moved: ${f.renamed.join(', ')}` : '',
+      f.deleted.length ? `Deleted: ${f.deleted.join(', ')}` : '',
+      f.read.length ? `Files read: ${f.read.join(', ')}` : '',
       this.plan ? `Plan: ${this.plan.items.map((i) => `[${i.status}] ${i.text}`).join('; ')}` : '',
+      f.recentErrors.length ? `Recent errors:\n${f.recentErrors.map((e) => `- ${e}`).join('\n')}` : '',
+      f.lastNote ? `Last assistant note: ${f.lastNote}` : '',
       '(A model-written summary could not be made; read files again where details matter.)',
     ].filter(Boolean).join('\n\n');
   }
@@ -2393,12 +3137,28 @@ ${personInstructionsText(own)}` : ''}`;
     let networkRetries = 0;
     let serverRetries = 0;
     let stripAnthropicThinking = provider.type === 'anthropic' && this.prunedToolCount > 0;
+    let imageKeepCap: number | null = null;
+    let hadPartialStream = false;
     const jitter = (ms: number) => Math.round(ms * (0.8 + Math.random() * 0.4));
     // (each kind of failure below has a bound of its own; this one ends a step that meets several)
     for (let attempt = 0; attempt < 10; attempt++) {
+      if (hadPartialStream) {
+        emit({ type: 'stream_reset' });
+        hadPartialStream = false;
+      }
       const b = this.budget(provider);
       const nextTrimmed = new Set<string>();
-      const sent = wellFormed(trimmed(this.view(), this.keepImages, b.prompt * this.charsPerToken, nextTrimmed));
+      const effectiveKeep: number = imageKeepCap === null ? this.keepImages : Math.min(this.keepImages, imageKeepCap);
+      const sent = wellFormed(
+        trimmed(
+          this.view(),
+          effectiveKeep,
+          b.prompt * this.charsPerToken,
+          nextTrimmed,
+          this.charsPerToken,
+          this.thinkingCharMode(provider, stripAnthropicThinking),
+        ),
+      );
       this.trimmedToolCallIds = nextTrimmed;
       this.streamed = '';
       try {
@@ -2410,9 +3170,10 @@ ${personInstructionsText(own)}` : ''}`;
         if (attempt === 0) emit({ type: 'prompt', system: this.systemPrompt, turns: sent, tools: tools.map((t) => t.name) });
         let thought = false;
         let drafted = false;
+        let thoughtCounted = false;
         const varied = this.varyNext;
         const nowMs = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
-        const reqStartMs = nowMs();
+        let reqStartMs = nowMs();
         let prefillDoneMs: number | null = null;
         let firstTokenMs: number | null = null;
         let readingTotal = 0;
@@ -2427,35 +3188,51 @@ ${personInstructionsText(own)}` : ''}`;
           stripAnthropicThinking,
           ...this.thinking(b.reply),
           onFallback: () => {
-            if (this.streamed || thought || drafted) emit({ type: 'stream_reset' });
+            if (this.streamed || thought || drafted || thoughtCounted) emit({ type: 'stream_reset' });
             this.streamed = '';
             thought = false;
             drafted = false;
+            thoughtCounted = false;
+            hadPartialStream = false;
+            reqStartMs = nowMs();
+            prefillDoneMs = null;
+            firstTokenMs = null;
+            readingTotal = 0;
+            readingReused = 0;
           },
           sink: {
             text: (delta) => {
               markFirstToken();
+              hadPartialStream = true;
               this.streamed += delta;
               emit({ type: 'text', delta });
             },
             thinking: (delta) => {
               markFirstToken();
+              hadPartialStream = true;
               thought = true;
               emit({ type: 'thinking', delta });
             },
-            thinkingCount: (used, budget, done) => emit({ type: 'thinking_count', used, budget, done }),
+            thinkingCount: (used, budget, done) => {
+              hadPartialStream = true;
+              thoughtCounted = true;
+              emit({ type: 'thinking_count', used, budget, done });
+            },
             toolStart: (index, _id, name) => {
               markFirstToken();
+              hadPartialStream = true;
               drafted = true;
               emit({ type: 'tool_start', index, name });
             },
             toolArgs: (index, delta) => {
               markFirstToken();
+              hadPartialStream = true;
               drafted = true;
               emit({ type: 'tool_draft', text: delta, start: false, index });
             },
             draft: (text, start) => {
               markFirstToken();
+              hadPartialStream = true;
               drafted = true;
               emit({ type: 'tool_draft', text, start });
             },
@@ -2506,7 +3283,7 @@ ${personInstructionsText(own)}` : ''}`;
         // counted in characters it doubled the ratio, so that text was then taken for half its size and compaction came late.
         if (reply.usage.inputTokens > 200) {
           if (!sent.some(hasImages)) {
-            const ratio = (this.fixedChars() + estimateChars(sent, this.charsPerToken)) / reply.usage.inputTokens;
+            const ratio = (this.fixedChars() + estimateChars(sent, this.charsPerToken, this.thinkingCharMode(provider, stripAnthropicThinking))) / reply.usage.inputTokens;
             if (ratio > 1 && ratio < 10) this.charsPerToken = ratio;
           }
           emit({ type: 'context', used: reply.usage.inputTokens + reply.usage.outputTokens, window: b.window });
@@ -2519,6 +3296,9 @@ ${personInstructionsText(own)}` : ''}`;
         const overflow = contextOverflow(error);
         if (overflow.overflow && !overflowRetried) {
           overflowRetried = true;
+          if (sent.some(hasImages)) {
+            imageKeepCap = effectiveKeep <= 1 ? 0 : Math.floor(effectiveKeep / 2);
+          }
           if (overflow.tokens && overflow.tokens < b.window) {
             this.windowOverride = { key: `${provider.id}|${provider.modelId}`, tokens: overflow.tokens };
             this.options.onWindow?.(overflow.tokens);
@@ -2540,6 +3320,7 @@ ${personInstructionsText(own)}` : ''}`;
         const unreadableCall = /tool_contract_error/.test(said);
         if (unreadableCall && callRetries < 2) {
           callRetries++;
+          this.varyNext = true;
           // (a tool found but called by its name, where the server takes only the listed ones: asked again, through use_tool)
           const unlisted = this.discovering ? unlistedCalls(said, new Set(this.listed.map((t) => t.name)), new Set(this.usable.map((t) => t.name))) : [];
           if (unlisted.length) {
@@ -2572,7 +3353,7 @@ ${personInstructionsText(own)}` : ''}`;
           continue;
         }
         // A model without vision refuses image content: carry on in text (an image that is too big is not that).
-        if (this.imagesAccepted && error.kind === 'http' && !unreadableCall && /image|vision|multimodal|image_url|content.*array/i.test(said) && !/too (large|big)|exceeds?|dimension|resolution|megapixel/i.test(said) && this.turns.some(hasImages)) {
+        if (this.imagesAccepted && error.kind === 'http' && !unreadableCall && /image|vision|multimodal|image_url|content.*array/i.test(said) && !/too (large|big)|exceeds?|dimension|resolution|megapixel/i.test(said) && sent.some(hasImages)) {
           this.noImages.add(`${provider.id}|${provider.modelId}`);
           this.toolContext.images = false;
           emit({ type: 'status', message: `This model does not take images (the server said: ${error.message.slice(0, 200)}); continuing with text only` });
@@ -2602,7 +3383,7 @@ ${personInstructionsText(own)}` : ''}`;
           if (serverRetries === 1) {
             emit({ type: 'status', message: `The provider failed (${failureWords(error)}); retrying in ${SERVER_RETRY_MS / 1000} s` });
             await sleep(SERVER_RETRY_MS, signal);
-          } else if (provider.type === 'local' || provider.serverKind === 'oaiy' || this.estimate(this.view()) > b.prompt * 0.55) {
+          } else if (isLocalLike(provider) || this.estimate(this.view()) > b.prompt * 0.55) {
             emit({ type: 'status', message: `The provider failed again (${failureWords(error)}); compacting the conversation and retrying once more` });
             await this.compact(provider, this.budget(provider), emit, signal);
           } else {
@@ -2633,7 +3414,7 @@ ${personInstructionsText(own)}` : ''}`;
    */
   async warm(signal?: AbortSignal): Promise<void> {
     const provider = this.options.provider();
-    if (!provider || provider.type !== 'local') return;
+    if (!provider || !isLocalLike(provider)) return;
     const b = this.budget(provider);
     const sent = wellFormed(trimmed(this.view(), this.keepImages, b.prompt * this.charsPerToken));
     if (sent.at(-1)?.role !== 'user') return;
@@ -2782,9 +3563,20 @@ ${personInstructionsText(own)}` : ''}`;
   private guidesFor(prompt: string): GuideTopic[] {
     const names = new Set(this.usable.map((t) => t.name));
     if (!names.has('guide')) return [];
-    const topics = guideTopics(names);
+    const topics = this.availableGuideTopics();
     const loaded = this.loadedGuides();
     const wanted = GUIDE_WORDS.filter(([t, words]) => topics.includes(t) && !loaded.has(t) && words.test(prompt)).map(([t]) => t);
+    // In a workspace that already holds a video `project.json`, follow-up revision prompts
+    // ("make her sound more sarcastic, change the ending, punch in closer") auto-load the video guide too.
+    if (
+      topics.includes('video') &&
+      !loaded.has('video') &&
+      !wanted.includes('video') &&
+      /\b(edit|change|fix|redo|remake|tweak|adjust|update|replace|swap|move|reorder|rename|trim|cut|split|undo|revert|sarcastic|funnier|louder|quieter|faster|slower|brighter|darker|zoom|crop|close[- ]?up|ending|opening|intro|outro|dialogue|render|preview|export|caption|subtitle|shot|scene|take|lip)\b/i.test(prompt) &&
+      findProjectFiles(this.options.vfs).length > 0
+    ) {
+      wanted.push('video');
+    }
     // The video guide holds the media one.
     return wanted.includes('video') ? wanted.filter((t) => t !== 'media') : wanted;
   }
@@ -2849,8 +3641,8 @@ ${personInstructionsText(own)}` : ''}`;
     return text.length > 8000 ? `${text.slice(0, 8000)} […]` : text;
   }
 
-  /** The same, whole; `bare`: without the guides given with it where the tools are found; `includeLater`: include live interjections (skip in systemPrompt while they are still in `view()`). */
-  private requestWords(bare = false, includeLater = true): string {
+  /** The same, whole; `bare`: without the guides given with it where the tools are found; `includeLater`: include interjections (up to `stopBefore` when quoting only compacted-out interjections in systemPrompt). */
+  private requestWords(bare = false, includeLater = true, stopBefore?: number): string {
     const at = requestIndex(this.turns);
     if (at < 0) return '';
     const firstTurn = this.turns[at]!;
@@ -2861,7 +3653,7 @@ ${personInstructionsText(own)}` : ''}`;
         : own(firstTurn);
     if (!includeLater) return first.trim();
     const later = this.turns
-      .slice(at + 1)
+      .slice(at + 1, stopBefore)
       .filter((t) => t.role === 'user' && !t.automatic && t.text.startsWith(DURING_PREFIX))
       .map((t) => (t.role === 'user' && t.displayText !== undefined ? t.displayText : own(t).replace(/^\[[^\]]*\]\n\n/, '')));
     return [first, ...later.map((t) => `Then, while you worked: ${t}`)].join('\n\n').trim();
@@ -2880,10 +3672,10 @@ ${personInstructionsText(own)}` : ''}`;
     return at >= 0 && at < start && first?.role === 'user' && !!first.summary;
   }
 
-  /** The most of a summarized request the instructions quote, in characters: about a sixth of the window. */
+  /** The most of a summarized request the instructions quote, in characters: about a sixth of the window (fixed chars/token so recalibration never mutates systemPrompt and busts KV cache). */
   private quoteRoom(): number {
     const provider = this.options.provider();
-    return provider ? Math.max(2000, Math.floor(this.window(provider) * 0.15 * this.charsPerToken)) : 8000;
+    return provider ? Math.max(2000, Math.floor(this.window(provider) * 0.15 * DEFAULT_CHARS_PER_TOKEN)) : 8000;
   }
 
   /** Messages a run ended before it could read: to send as the next request. */
@@ -3110,6 +3902,7 @@ ${personInstructionsText(own)}` : ''}`;
       let startedCalls = false;
       // How many times it was asked to say what it started (its own limit: a tool call in between is not progress).
       let speakNudges = 0;
+      let emptyThinkNudged = false;
       const maxSteps = this.options.maxSteps ?? MAX_STEPS;
       const runStartMs = Date.now();
       const trackDeliverables = !this.options.role && !this.options.conversation;
@@ -3161,6 +3954,16 @@ ${personInstructionsText(own)}` : ''}`;
           if (this.inbox.length) continue;
           // A flag fixed: the next is given, or it goes back to its work (one not fixed is nudged below).
           if (this.flagStep(emit)) continue;
+          // A thinking model that emitted only internal reasoning and stopped (or hit max_tokens mid-thought) with no visible reply or tool call: ask once for a concise answer or tool call.
+          if (!reply.text.trim() && reply.thinking.trim() && !emptyThinkNudged && !finish && !this.options.conversation) {
+            emptyThinkNudged = true;
+            const msg = reply.truncated
+              ? 'Your last reply hit the token limit while thinking before giving a visible answer. Respond concisely right now with the direct answer or your next tool call.'
+              : 'Your last reply contained only internal reasoning with no visible response or tool call. Give your concise direct answer or call the next tool now.';
+            emit({ type: 'nudge', message: reply.truncated ? 'It ran out of tokens while thinking; asked for a direct reply.' : 'It returned only thinking with no answer; asked for a reply.' });
+            this.turns.push({ role: 'user', text: `[OAIY] ${msg}`, automatic: true });
+            continue;
+          }
           // In a conversation its words are the answer.
           if (this.options.conversation) {
             emit({ type: 'done', text: reply.text, steps: step });
@@ -3272,6 +4075,24 @@ ${personInstructionsText(own)}` : ''}`;
             !isSession;
           return { index, call, parallel };
         });
+        if (!this.planModeActive) {
+          markParallelImageBatches(batchSpecs, (spec) => {
+            if (spec.call.parseError) return false;
+            if (!this.usable.some((t) => t.name === spec.call.name)) return false;
+            if (sessionToolNames.has(spec.call.name)) return false;
+            const hooks = this.hooksFor(spec.call.name);
+            if (hooks.before || hooks.instead) return false;
+            const rawPath = spec.call.input?.path;
+            if (typeof rawPath !== 'string' || !rawPath.trim()) return false;
+            try {
+              const p = normalizePath(rawPath);
+              if (this.toolContext.images !== false && storyFolder(this.options.vfs, p) !== null) return false;
+            } catch {
+              return false;
+            }
+            return true;
+          });
+        }
 
         const batch = await executeToolBatch<PreparedOutcome>(batchSpecs, {
           signal,
@@ -3359,9 +4180,13 @@ ${personInstructionsText(own)}` : ''}`;
                 ? await this.delegate(call, emit, signal)
                 : call.name === 'review_frame'
                   ? await this.reviewFrame(call, emit, signal)
-                  : call.name === 'give_verdict'
-                    ? this.takeVerdict(call)
-                    : call.name === 'guide'
+                  : call.name === 'review_video'
+                    ? await this.reviewVideo(call, emit, signal)
+                    : call.name === 'give_verdict'
+                      ? this.takeVerdict(call)
+                      : call.name === 'give_video_verdict'
+                        ? this.takeVideoVerdict(call)
+                        : call.name === 'guide'
                       ? this.readGuide(call)
                       : await runTool(call, this.toolContext);
             if (flowNote) result.content = `${flowNote}\n${result.content}`;
@@ -3386,14 +4211,30 @@ ${personInstructionsText(own)}` : ''}`;
             const { call, result, stopped, scriptCheck, usedInsteadHook } = outcome;
             if (!result.isError && typeof call.input.path === 'string') {
               touchedPaths.push(normalizePath(call.input.path));
+            } else if (!result.isError && call.name === 'rename_file' && typeof call.input.from === 'string' && typeof call.input.to === 'string') {
+              touchedPaths.push(normalizePath(call.input.from), normalizePath(call.input.to));
             }
-            // The parts this run appended to each file, as they went in (a file written anew or deleted starts again).
-            if (!result.isError && !stopped && !scriptCheck && !usedInsteadHook && typeof call.input.path === 'string') {
-              const path = normalizePath(call.input.path);
-              if (call.name === 'append_file' && typeof call.input.content === 'string') {
-                const part = call.input.content.trim();
-                appended.set(path, [...(appended.get(path) ?? []), { head: part.slice(0, 400), length: part.length }]);
-              } else if (call.name === 'write_file' || call.name === 'delete_file') appended.delete(path);
+            // The parts this run appended to each file, as they went in (a file written anew, renamed, or deleted starts again).
+            if (!result.isError && !stopped && !scriptCheck && !usedInsteadHook) {
+              if (typeof call.input.path === 'string') {
+                const path = normalizePath(call.input.path);
+                if (call.name === 'append_file' && typeof call.input.content === 'string') {
+                  const part = call.input.content.trim();
+                  appended.set(path, [...(appended.get(path) ?? []), { head: part.slice(0, 400), length: part.length }]);
+                } else if (call.name === 'write_file') {
+                  appended.delete(path);
+                } else if (call.name === 'delete_file') {
+                  for (const k of [...appended.keys()]) {
+                    if (k === path || k.startsWith(`${path}/`)) appended.delete(k);
+                  }
+                }
+              } else if (call.name === 'rename_file' && typeof call.input.from === 'string' && typeof call.input.to === 'string') {
+                const from = normalizePath(call.input.from);
+                const to = normalizePath(call.input.to);
+                for (const k of [...appended.keys()]) {
+                  if (k === from || k.startsWith(`${from}/`) || k === to || k.startsWith(`${to}/`)) appended.delete(k);
+                }
+              }
             }
             if (call.name === 'write_file' && !result.isError && typeof call.input.path === 'string') {
               const path = normalizePath(call.input.path);
@@ -3405,9 +4246,11 @@ ${personInstructionsText(own)}` : ''}`;
             const writtenPaths =
               !result.isError && /^(write_file|append_file|edit_file)$/.test(call.name) && typeof call.input.path === 'string'
                 ? [call.input.path]
-                : !result.isError && call.name === 'apply_patch'
-                  ? changes.filter((c) => c.index === _spec.index).map((c) => c.path)
-                  : [];
+                : !result.isError && call.name === 'rename_file' && typeof call.input.to === 'string'
+                  ? [call.input.to]
+                  : !result.isError && call.name === 'apply_patch'
+                    ? changes.filter((c) => c.index === _spec.index).map((c) => c.path)
+                    : [];
             if (writtenPaths.some((p) => APP_FILE.test(p)) && !this.loadedGuides().has('app') && this.usable.some((t) => t.name === 'guide')) {
               this.persistentGuides.add('app');
               this.guideCache = null;
@@ -3422,6 +4265,8 @@ ${personInstructionsText(own)}` : ''}`;
             if (result.startedCalls) startedCalls = true;
             // A picture for a scripted video is reviewed before anything else is made.
             if (result.review?.length && !result.isError && !signal?.aborted) result.content += await this.reviewPictures(call.id, result.review, emit, signal);
+            // A generated video clip is split into evenly spaced frames and visually verified right away.
+            if (result.videoReview?.length && !result.isError && !signal?.aborted) result.content += await this.reviewVideos(call.id, result.videoReview, emit, signal);
             results.push(result);
             ran.push(call);
             // softn_check keeps the record of failing apps current, as the automatic check does.

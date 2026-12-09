@@ -15,6 +15,8 @@ export const PLAN_MODE_RESTRICTED_TOOLS = new Set([
   'write_file',
   'append_file',
   'edit_file',
+  'rename_file',
+  'copy_file',
   'delete_file',
   'apply_patch',
   'code_run',
@@ -27,6 +29,7 @@ export const PLAN_MODE_RESTRICTED_TOOLS = new Set([
   'video_frames',
   'create_voice',
   'generate_image',
+  'edit_image',
   'generate_video',
   'generate_speech',
   'generate_music',
@@ -34,8 +37,10 @@ export const PLAN_MODE_RESTRICTED_TOOLS = new Set([
   'generate_3d_model',
   'remove_background',
   'upscale_image',
+  'upscale_video',
   'media_compose',
   'video_split',
+  'apply_lipsync',
 ]);
 
 /** Call-aware Plan Mode restriction check (also blocks mutating options and session tools). */
@@ -46,6 +51,8 @@ export function isToolBlockedInPlanMode(
 ): boolean {
   if (PLAN_MODE_RESTRICTED_TOOLS.has(name)) return true;
   if (sessionToolNames?.has(name)) return true;
+  if (name === 'video_project' && input?.action !== 'status') return true;
+  if (name === 'inspect_video' && input?.sheet === true) return true;
   if (name === 'softn_examples' && typeof input?.install_to === 'string') {
     return true;
   }

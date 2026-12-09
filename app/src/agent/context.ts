@@ -15,6 +15,7 @@
  *   - cloud models: a table of known windows.
  * A person's own number in Settings wins over all of them.
  */
+import { isLocalLike, isOaiyLike, type ThinkingProvider } from './protocol';
 import { providerEndpoints, providerHeaders } from './providers/providerConnection';
 import type { ProviderConfig } from './providers/types';
 
@@ -29,6 +30,7 @@ const KNOWN: Array<[RegExp, number]> = [
   [/gemini-(1\.5|2|2\.5|3)/i, 1_048_576],
   [/llama-?3\.[1-3]|llama-?4/i, 131_072],
   [/deepseek/i, 131_072],
+  [/qwen-?4|qwen4/i, 131_072],
   [/qwen-?3|qwen3/i, 32_768],
   [/qwen-?2\.5/i, 32_768],
   [/mistral-large|mixtral/i, 131_072],
@@ -47,22 +49,22 @@ export const DEFAULT_LOCAL_WINDOW = 8_192;
  */
 export const OAIY_ENGINE_WINDOW = 65_536;
 
-export function knownWindow(provider: Pick<ProviderConfig, 'type' | 'modelId'>): number | null {
+export function knownWindow(provider: Pick<ProviderConfig, 'type' | 'modelId'> & Partial<ThinkingProvider>): number | null {
   const id = provider.modelId ?? '';
-  // A local server runs a model with whatever window it was loaded with, not its maximum.
-  if (provider.type === 'local') return null;
+  // A local server (direct or routed) runs a model with whatever window it was loaded with, not its maximum.
+  if (isLocalLike(provider)) return null;
   for (const [pattern, tokens] of KNOWN) if (pattern.test(id)) return tokens;
   return null;
 }
 
 /** The window to plan for, and where the number came from. */
-export function contextWindow(provider: ProviderConfig): { tokens: number; source: 'yours' | 'server' | 'known' | 'default' } {
+export function contextWindow(provider: ProviderConfig & Partial<ThinkingProvider>): { tokens: number; source: 'yours' | 'server' | 'known' | 'default' } {
   if (provider.contextTokens && provider.contextTokens >= 1024) return { tokens: provider.contextTokens, source: 'yours' };
   if (provider.detectedContext && provider.detectedContext.model === provider.modelId && provider.detectedContext.tokens >= 1024) return { tokens: provider.detectedContext.tokens, source: 'server' };
   const known = knownWindow(provider);
   if (known) return { tokens: known, source: 'known' };
-  if (provider.serverKind === 'oaiy') return { tokens: OAIY_ENGINE_WINDOW, source: 'default' };
-  return { tokens: provider.type === 'local' ? DEFAULT_LOCAL_WINDOW : DEFAULT_CLOUD_WINDOW, source: 'default' };
+  if (isOaiyLike(provider)) return { tokens: OAIY_ENGINE_WINDOW, source: 'default' };
+  return { tokens: isLocalLike(provider) ? DEFAULT_LOCAL_WINDOW : DEFAULT_CLOUD_WINDOW, source: 'default' };
 }
 
 const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v >= 512 ? Math.floor(v) : typeof v === 'string' && /^\d+$/.test(v) && Number(v) >= 512 ? Number(v) : null);
@@ -81,8 +83,9 @@ async function getJson(url: string, init: RequestInit, signal?: AbortSignal): Pr
  * ask again once the model has answered.
  */
 export async function detectContextWindow(provider: ProviderConfig, signal?: AbortSignal): Promise<{ tokens: number; how: string; guess?: boolean } | null> {
-  const model = provider.modelId?.trim();
-  if (!model || provider.type === 'anthropic') return null;
+  const model = provider.modelId?.trim() ?? '';
+  const isOaiyDirect = provider.serverKind === 'oaiy';
+  if ((!model && !isOaiyDirect) || provider.type === 'anthropic') return null;
   const endpoints = providerEndpoints(provider);
   const headers = providerHeaders(provider);
   let origin: string;
@@ -94,7 +97,7 @@ export async function detectContextWindow(provider: ProviderConfig, signal?: Abo
   const isLocal = provider.type === 'local';
   const noAuthHeaders = Object.fromEntries(Object.entries(headers).filter(([k]) => k.toLowerCase() !== 'authorization'));
   const attempts: Array<() => Promise<{ tokens: number; how: string; guess?: boolean } | null>> = [];
-  const isOllama = isLocal && (provider.serverKind === 'ollama' || /:11434$/.test(origin));
+  const isOllama = isLocal && !!model && (provider.serverKind === 'ollama' || /:11434$/.test(origin));
   if (isOllama) {
     attempts.push(async () => {
       const body = (await getJson(`${origin}/api/ps`, { headers: noAuthHeaders }, signal)) as { models?: Array<Record<string, unknown>> };
@@ -110,7 +113,7 @@ export async function detectContextWindow(provider: ProviderConfig, signal?: Abo
       return null;
     });
   }
-  if (isLocal && (provider.serverKind === 'lmstudio' || /:1234$/.test(origin))) {
+  if (isLocal && !!model && (provider.serverKind === 'lmstudio' || /:1234$/.test(origin))) {
     attempts.push(async () => {
       const body = (await getJson(`${origin}/api/v0/models/${encodeURIComponent(model)}`, { headers }, signal)) as Record<string, unknown>;
       const tokens = num(body.loaded_context_length) ?? num(body.max_context_length);
@@ -129,7 +132,7 @@ export async function detectContextWindow(provider: ProviderConfig, signal?: Abo
   // Any OpenAI-compatible server: the models list (strictly within the provider's configured base path).
   attempts.push(async () => {
     const body = (await getJson(endpoints.models, { headers }, signal)) as { data?: Array<Record<string, unknown>> };
-    const entry = body.data?.find((m) => m.id === model) ?? (body.data?.length === 1 ? body.data[0] : undefined);
+    const entry = (model ? body.data?.find((m) => m.id === model) : undefined) ?? (body.data?.length === 1 ? body.data[0] : undefined);
     if (!entry) return null;
     const meta = (entry.meta ?? {}) as Record<string, unknown>;
     const tokens = num(entry.max_model_len) ?? num(entry.context_length) ?? num(entry.context_window) ?? num(entry.max_context_length) ?? num(meta.n_ctx) ?? num((entry.top_provider as Record<string, unknown> | undefined)?.context_length) ?? num(meta.n_ctx_train);

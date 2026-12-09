@@ -20,8 +20,8 @@ pub const TARGETS: [&str; 16] = ["chat", "completions", "models", "images", "edi
 /// `OAIY` is oaiy-llm-server's own asynchronous media job API (what coder-cli uses).
 pub const SPECS: [&str; 2] = ["openai", "oaiy"];
 pub const MEMORY: [&str; 4] = ["auto", "gpu", "ram", "ssd"];
-pub const VIDEO_FAMILIES: [&str; 2] = ["ltx-2.3", "ltx-2.5"];
-pub const IMAGE_ARCHITECTURES: [&str; 5] = ["qwen-image", "sdxl", "flux2-klein-4b", "flux3-klein", "moss-image"];
+pub const VIDEO_FAMILIES: [&str; 3] = ["ltx-2.3", "ltx-2.5", "minimax-h3"];
+pub const IMAGE_ARCHITECTURES: [&str; 7] = ["qwen-image", "sdxl", "flux2-klein-4b", "flux3-klein", "moss-image", "ming-image", "minimax-h3-image"];
 /// How media jobs share GPUs with the LLM: `auto` pauses the LLM only when the
 /// media device is one of its devices; `pause_llm` always; `coexist` never.
 pub const LLM_POLICIES: [&str; 3] = ["auto", "pause_llm", "coexist"];
@@ -94,6 +94,7 @@ pub const DEFAULT: &str = r#"{
     "image": {
       "enabled": true,
       "default_model": "",
+      "default_edit_model": "",
       "memory": "auto",
       "ram_gb": 32,
       "vram_gb": null,
@@ -431,7 +432,7 @@ fn failing_entry(v: &Json, e: &str) -> Option<Failing> {
         let name = v.get("llm").and_then(|l| l.get("models")).and_then(Json::as_array).and_then(|m| m.get(i)).map_or(String::new(), |m| format!("#{i}:{}", str_or(m, "name", "")));
         return Some(Failing::Model { at: "llm.models".into(), name });
     }
-    for at in ["llm.default_model", "llm.egpu.fallback_model", "media.image.default_model", "media.video.default_model", "media.speech.default_model", "media.music.default_model", "media.sound.default_model", "media.model3d.default_model"] {
+    for at in ["llm.default_model", "llm.egpu.fallback_model", "media.image.default_model", "media.image.default_edit_model", "media.video.default_model", "media.speech.default_model", "media.music.default_model", "media.sound.default_model", "media.model3d.default_model"] {
         if e.starts_with(&format!("{at} ")) {
             return Some(Failing::Default { at: at.into() });
         }
@@ -868,6 +869,8 @@ pub fn validate(v: &Json) -> Result<(), String> {
             "flux3-klein" => &["transformer", "text_encoder", "vae"],
             // (its tokenizer beside its text encoder, or a GGUF text encoder's own, where none is named)
             "moss-image" => &["transformer", "text_encoder", "vae"],
+            "ming-image" => &["base"],
+            "minimax-h3-image" => if !str_or(m, "base", "").trim().is_empty() { &["base"] } else { &["transformer", "text_encoder", "vae"] },
             _ => &["base"],
         };
         for key in required {
@@ -930,6 +933,30 @@ pub fn validate(v: &Json) -> Result<(), String> {
                 return Err(format!("image model {name}: uncond_skip_layers must be a list of block numbers"));
             }
         }
+        if arch == "ming-image" {
+            if m.get("transformer").is_some_and(|v| !matches!(v, Json::Null) && v.as_str().is_none()) {
+                return Err(format!("image model {name}: transformer must be a file or folder path"));
+            }
+            if m.get("steps").is_some_and(|v| !v.as_i64().is_some_and(|n| (1..=100).contains(&n))) {
+                return Err(format!("image model {name}: steps must be an integer from 1 to 100"));
+            }
+            if m.get("cfg").is_some_and(|v| !v.as_f64().is_some_and(|c| c.is_finite() && (0.0..=20.0).contains(&c))) {
+                return Err(format!("image model {name}: cfg must be a number from 0 to 20"));
+            }
+        }
+        if arch == "minimax-h3-image" {
+            for key in ["base", "transformer", "text_encoder", "vae", "tokenizer", "mmproj", "vision", "connector", "pdd_heads"] {
+                if m.get(key).is_some_and(|v| !matches!(v, Json::Null) && v.as_str().is_none()) {
+                    return Err(format!("image model {name}: {key} must be a file or folder path"));
+                }
+            }
+            if m.get("steps").is_some_and(|v| !matches!(v, Json::Null) && !v.as_i64().is_some_and(|n| (1..=50).contains(&n))) {
+                return Err(format!("image model {name}: steps must be an integer from 1 to 50"));
+            }
+            if m.get("cfg").is_some_and(|v| !matches!(v, Json::Null) && !v.as_f64().is_some_and(|c| c.is_finite() && (0.0..=20.0).contains(&c))) {
+                return Err(format!("image model {name}: cfg must be a number from 0 to 20"));
+            }
+        }
         memory(m, &format!("image model {name}"))?;
     }
     let video = object(media, "video")?;
@@ -942,6 +969,32 @@ pub fn validate(v: &Json) -> Result<(), String> {
             return Err(format!("video model {name}: family must be one of {}", VIDEO_FAMILIES.join(", ")));
         }
         if !bool_or(m, "enabled", true) {
+            continue;
+        }
+        if family == "minimax-h3" {
+            if str_or(m, "base", "").trim().is_empty() {
+                for key in ["transformer", "text_encoder", "vae"] {
+                    if str_or(m, key, "").trim().is_empty() {
+                        return Err(format!("video model {name} needs {key} (or base folder)"));
+                    }
+                }
+            }
+            for key in ["base", "transformer", "text_encoder", "vae", "audio_vae", "tokenizer", "mmproj", "vision", "connector"] {
+                if m.get(key).is_some_and(|v| !matches!(v, Json::Null) && v.as_str().is_none()) {
+                    return Err(format!("video model {name}: {key} must be a file or folder path"));
+                }
+            }
+            if m.get("steps").is_some_and(|v| !matches!(v, Json::Null) && !v.as_i64().is_some_and(|n| (1..=50).contains(&n))) {
+                return Err(format!("video model {name}: steps must be an integer from 1 to 50"));
+            }
+            if m.get("cfg").is_some_and(|v| !matches!(v, Json::Null) && !v.as_f64().is_some_and(|c| c.is_finite() && (0.0..=20.0).contains(&c))) {
+                return Err(format!("video model {name}: cfg must be a number from 0 to 20"));
+            }
+            for key in ["video_shift", "audio_shift"] {
+                if m.get(key).is_some_and(|v| !matches!(v, Json::Null) && !v.as_f64().is_some_and(|c| c.is_finite() && (0.1..=50.0).contains(&c))) {
+                    return Err(format!("video model {name}: {key} must be a number from 0.1 to 50"));
+                }
+            }
             continue;
         }
         for key in ["transformer", "text_encoder", "vae"] {
@@ -987,6 +1040,16 @@ pub fn validate(v: &Json) -> Result<(), String> {
         let d = str_or(section, "default_model", "");
         if !d.is_empty() && models.get(d).is_none() {
             return Err(format!("media.{kind}.default_model {d} is not one of its models"));
+        }
+    }
+    let edit_default = str_or(image, "default_edit_model", "");
+    if !edit_default.is_empty() {
+        let Some(m) = image_models.get(edit_default) else {
+            return Err(format!("media.image.default_edit_model {edit_default} is not one of its models"));
+        };
+        let arch = str_or(m, "architecture", "qwen-image");
+        if !crate::media::image_arch_supports_edits(arch) {
+            return Err(format!("media.image.default_edit_model {edit_default} cannot edit images; pick a Qwen Image, FLUX 3, Ming-Image or MiniMax-H3-Image model"));
         }
     }
     Ok(())

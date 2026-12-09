@@ -273,6 +273,11 @@ pub trait ChainRecorder {
     }
     /// `y[r] = W x[r]` for `rows` rows of `x` (`[rows, k]`) into `y` (`[rows, n]`): a prompt's.
     fn matmul_rows(&mut self, w: &QuantizedTensor, x: &DeviceVec, y: &DeviceVec, rows: usize);
+    /// [`Self::matmul_rows`] with power-of-two input scaling when the device uses cooperative f16 tensor cores,
+    /// keeping BF16 outlier activations above `65,504` from overflowing into `Inf`/`NaN`.
+    fn matmul_rows_ranged(&mut self, w: &QuantizedTensor, x: &DeviceVec, y: &DeviceVec, rows: usize) {
+        self.matmul_rows(w, x, y, rows);
+    }
     /// `acc += W x` for one row `x` (a projection into a residual stream), `tmp` (`[n]`) the matmul's where the device
     /// adds it after (its default: [`Self::matmul`] into `tmp`, then [`Self::add`]).
     fn matmul_add(&mut self, w: &QuantizedTensor, x: &DeviceVec, acc: &DeviceVec, tmp: &DeviceVec) {
@@ -472,6 +477,13 @@ pub trait ChainRecorder {
     /// width): a hyper-connection's per-stream norm (`Backend::hc_norm`).
     #[allow(clippy::too_many_arguments)]
     fn rmsnorm_streams(&mut self, x: &DeviceVec, w: &DeviceVec, out: &DeviceVec, rows: usize, streams: usize, eps: f32);
+    /// Fused [`Self::stream_apply`] (`x[r, s] += post[r, s] * y[r]`) followed by
+    /// [`Self::rmsnorm_streams`] (`out[r, s] = rmsnorm(x[r, s], eps) * w[s]`) in one dispatch.
+    #[allow(clippy::too_many_arguments)]
+    fn stream_apply_rmsnorm(&mut self, x: &DeviceVec, y: &DeviceVec, post: &DeviceVec, w: &DeviceVec, out: &DeviceVec, rows: usize, streams: usize, d: usize, eps: f32) {
+        self.stream_apply(x, y, post, rows, streams, d);
+        self.rmsnorm_streams(x, w, out, rows, streams, eps);
+    }
     /// A hyper-connection's gates (`Backend::hc_gates`): of each of `rows` rows of `t` (`[rows, rank + writes]`) the
     /// first `rank` become `silu(t / streams)`, the rest 0, and `post` (`[rows, writes]`) gets `2 sigmoid(t /
     /// streams)` of them.
@@ -557,6 +569,15 @@ pub trait ChainRecorder {
     fn qsa_pool(&mut self, raw: &DeviceVec, pooled: &DeviceVec, blocks: usize, ratio: usize, d: usize) {
         let _ = (raw, pooled, blocks, ratio, d);
         unimplemented!("QSA on this device")
+    }
+    /// Fused incremental QSA block key pooling + RMSNorm (`w`) + partial NeoX RoPE (`table`, `[.., rot]`)
+    /// for block indices `from_block..to_block`, writing `out[b * d .. (b + 1) * d]` (`from_block < to_block`).
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_pool_norm_rope(&mut self, raw: &DeviceVec, w: &DeviceVec, table: &DeviceVec, out: &DeviceVec, from_block: usize, to_block: usize, ratio: usize, d: usize, rot: usize, eps: f32) {
+        assert_eq!(from_block, 0, "default qsa_pool_norm_rope fallback requires from_block == 0");
+        self.qsa_pool(raw, out, to_block, ratio, d);
+        self.rmsnorm_rows(out, w, out, to_block, eps);
+        self.rope_partial_rows(out, to_block, 1, d, rot, table);
     }
     /// QSA's block scores (`Backend::qsa_block_scores`): `scores[r, j] = scale * sum over the heads of relu(q[r, h] .
     /// pooled[j])` for the `nb` blocks query `r` (at position `first + r`) sees whole, `-inf` for the rest.
@@ -717,6 +738,23 @@ pub trait ChainRecorder {
         let _ = (w, d, len);
         unimplemented!("an f16 matrix's sum on this device")
     }
+    /// [`Self::add_f16`] starting at packed f16 word offset `w_word_off` inside `w` (for row-chunked LoRA merges).
+    fn add_f16_at(&mut self, w: &DeviceVec, w_word_off: usize, d: &DeviceVec, len: usize) {
+        let _ = (w, w_word_off, d, len);
+        unimplemented!("an f16 matrix's offset sum on this device")
+    }
+    /// Reflect-pad an HWC `[h, w, c]` image by `(pl, pr, pt, pb)` into `[h + pt + pb, w + pl + pr, c]`.
+    #[allow(clippy::too_many_arguments)]
+    fn reflect_pad_2d_rows(&mut self, x: &DeviceVec, out: &DeviceVec, h: usize, w: usize, c: usize, pl: usize, pr: usize, pt: usize, pb: usize) {
+        let _ = (x, out, h, w, c, pl, pr, pt, pb);
+        unimplemented!("2D reflect padding on this device")
+    }
+    /// Sample an HWC `[h, w, c]` image at `(off_y + y * stride, off_x + x * stride)` into `[oh, ow, c]`.
+    #[allow(clippy::too_many_arguments)]
+    fn crop_stride_2d_rows(&mut self, x: &DeviceVec, out: &DeviceVec, h: usize, w: usize, c: usize, off_y: usize, off_x: usize, stride: usize, oh: usize, ow: usize) {
+        let _ = (x, out, h, w, c, off_y, off_x, stride, oh, ow);
+        unimplemented!("2D strided crop on this device")
+    }
     /// `out[i] = gelu(x[i])` exactly (`x (1 + erf(x / sqrt 2)) / 2`) for `i < len`: a vision tower's mergers'.
     fn gelu_erf(&mut self, x: &DeviceVec, out: &DeviceVec, len: usize) {
         let _ = (x, out, len);
@@ -726,6 +764,32 @@ pub trait ChainRecorder {
     fn gelu(&mut self, x: &DeviceVec, out: &DeviceVec, len: usize) {
         let _ = (x, out, len);
         unimplemented!("GELU on this device")
+    }
+    /// `out[i] = x[i] / (1 + exp(-1.702 * x[i]))` (OpenAI CLIP `quick_gelu`) for `i < len`.
+    fn quick_gelu(&mut self, x: &DeviceVec, out: &DeviceVec, len: usize) {
+        let _ = (x, out, len);
+        unimplemented!("quick_gelu on this device")
+    }
+    /// SAM ViT decomposed 2D relative-position bidirectional attention (online softmax, O(1) extra memory):
+    /// reads fused `qkv` (`[batch, h * w, 3, heads, head_dim]`), pre-interpolated `rel_h` (`[2 * h - 1, head_dim]`)
+    /// and `rel_w` (`[2 * w - 1, head_dim]`), and writes `out` (`[batch, h * w, heads, head_dim]`).
+    /// `rel_h` / `rel_w` dot products are added unscaled to `(Q K^T) * scale` (matching PyTorch SDPA `attn_mask`).
+    #[allow(clippy::too_many_arguments)]
+    fn sam_rel_attention(
+        &mut self,
+        qkv: &DeviceVec,
+        rel_h: &DeviceVec,
+        rel_w: &DeviceVec,
+        out: &DeviceVec,
+        batch: usize,
+        h: usize,
+        w: usize,
+        heads: usize,
+        head_dim: usize,
+        scale: f32,
+    ) {
+        let _ = (qkv, rel_h, rel_w, out, batch, h, w, heads, head_dim, scale);
+        unimplemented!("SAM relative-position attention on this device")
     }
     /// [`Self::attention_rows`] with no causal mask: each of `rows` queries over all `kv_len` positions of `kv` (a
     /// diffusion transformer's image tokens over a text prefix's and their own, or a video's over a text's: fewer

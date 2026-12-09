@@ -23,7 +23,80 @@ pub(in crate::chain) const ADD_F16: &str = r#"
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.x + id.y * 16776960u;
     if (i >= p[0].x) { return; }
-    w[i] = pack2x16float(unpack2x16float(w[i]) + vec2<f32>(d[2u * i], d[2u * i + 1u]));
+    let wi = p[0].y + i;
+    w[wi] = pack2x16float(unpack2x16float(w[wi]) + vec2<f32>(d[2u * i], d[2u * i + 1u]));
+}
+"#;
+
+/// Quantize packed f16 pairs (`[rows, cols]`, `cols % 64 == 0`, two halves per `u32`) straight into standard
+/// ggml `Q8_0` 34-byte blocks on the GPU without a host round-trip. Each thread packs one pair of consecutive
+/// 32-element blocks (64 values -> 68 bytes = 17 aligned `u32` words). `p[0]`: `first_row`, `chunk_rows`, `cols`.
+pub(in crate::chain) const F16_TO_Q8_0: &str = r#"
+@group(0) @binding(0) var<storage, read> src: array<u32>;
+@group(0) @binding(6) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
+
+fn round_away(v: f32) -> f32 {
+    return select(floor(v + 0.5), ceil(v - 0.5), v < 0.0);
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let first_row = p[0].x;
+    let chunk_rows = p[0].y;
+    let cols = p[0].z;
+    let cols_pairs = cols / 64u;
+    let pair_idx = id.x + id.y * 16776960u;
+    if (pair_idx >= chunk_rows * cols_pairs) { return; }
+    let lr = pair_idx / cols_pairs;
+    let cp = pair_idx % cols_pairs;
+    let in_base = (first_row + lr) * (cols / 2u) + cp * 32u;
+
+    var x0: array<f32, 32>;
+    var amax0 = 0.0;
+    for (var i = 0u; i < 16u; i++) {
+        let v = unpack2x16float(src[in_base + i]);
+        x0[2u * i] = v.x;
+        x0[2u * i + 1u] = v.y;
+        amax0 = max(amax0, max(abs(v.x), abs(v.y)));
+    }
+    let d0 = amax0 / 127.0;
+    let id0 = select(0.0, 1.0 / d0, d0 != 0.0);
+    let d0_bits = pack2x16float(vec2<f32>(d0, 0.0)) & 0xffffu;
+    var q0: array<u32, 32>;
+    for (var i = 0u; i < 32u; i++) {
+        let qf = clamp(round_away(x0[i] * id0), -127.0, 127.0);
+        q0[i] = bitcast<u32>(i32(qf)) & 0xffu;
+    }
+
+    var x1: array<f32, 32>;
+    var amax1 = 0.0;
+    for (var i = 0u; i < 16u; i++) {
+        let v = unpack2x16float(src[in_base + 16u + i]);
+        x1[2u * i] = v.x;
+        x1[2u * i + 1u] = v.y;
+        amax1 = max(amax1, max(abs(v.x), abs(v.y)));
+    }
+    let d1 = amax1 / 127.0;
+    let id1 = select(0.0, 1.0 / d1, d1 != 0.0);
+    let d1_bits = pack2x16float(vec2<f32>(d1, 0.0)) & 0xffffu;
+    var q1: array<u32, 32>;
+    for (var i = 0u; i < 32u; i++) {
+        let qf = clamp(round_away(x1[i] * id1), -127.0, 127.0);
+        q1[i] = bitcast<u32>(i32(qf)) & 0xffu;
+    }
+
+    let out_base = lr * (cols_pairs * 17u) + cp * 17u;
+    dst[out_base] = d0_bits | (q0[0] << 16u) | (q0[1] << 24u);
+    for (var k = 0u; k < 7u; k++) {
+        let j = 2u + 4u * k;
+        dst[out_base + 1u + k] = q0[j] | (q0[j + 1u] << 8u) | (q0[j + 2u] << 16u) | (q0[j + 3u] << 24u);
+    }
+    dst[out_base + 8u] = q0[30] | (q0[31] << 8u) | (d1_bits << 16u);
+    for (var k = 0u; k < 8u; k++) {
+        let j = 4u * k;
+        dst[out_base + 9u + k] = q1[j] | (q1[j + 1u] << 8u) | (q1[j + 2u] << 16u) | (q1[j + 3u] << 24u);
+    }
 }
 "#;
 

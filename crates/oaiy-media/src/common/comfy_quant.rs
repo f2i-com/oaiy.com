@@ -6,10 +6,42 @@ use candle_core::{DType, Device, Result, Tensor};
 use oaiy_engine::safetensors::{Dtype, StIndex};
 use oaiy_engine::json::Json;
 
+/// Look up a layer's Comfy Kitchen quantization config from either the legacy per-tensor
+/// `{prefix}.comfy_quant` sidecar tensor or the safetensors header `__metadata__["_quantization_metadata"]`
+/// (`format_version: "1.0"`, `layers[prefix]`).
+fn layer_config(s: &StIndex, prefix: &str) -> Result<Option<Json>> {
+    let sidecar = format!("{prefix}.comfy_quant");
+    if s.get(&sidecar).is_some() {
+        let cfg = Json::parse(&s.read(&sidecar).map_err(candle_core::Error::wrap)?)
+            .map_err(candle_core::Error::wrap)?;
+        return Ok(Some(cfg));
+    }
+    let Some(raw) = s.metadata("_quantization_metadata") else {
+        return Ok(None);
+    };
+    let meta = Json::parse(raw.as_bytes()).map_err(candle_core::Error::wrap)?;
+    Ok(meta.get("layers").and_then(|l| l.get(prefix)).cloned())
+}
+
+/// Whether `name` (`*.weight`) carries a Comfy Kitchen quantization note (per-tensor sidecar or
+/// header `_quantization_metadata`).
+pub fn has_config(s: &StIndex, name: &str) -> bool {
+    let Some(prefix) = name.strip_suffix(".weight") else {
+        return false;
+    };
+    if s.get(&format!("{prefix}.comfy_quant")).is_some() {
+        return true;
+    }
+    s.metadata("_quantization_metadata")
+        .and_then(|raw| Json::parse(raw.as_bytes()).ok())
+        .and_then(|meta| meta.get("layers").and_then(|l| l.get(prefix)).map(|_| ()))
+        .is_some()
+}
+
 /// `name`'s shape as [`load`] gives it, where its storage's is not: a W4A8 matrix's columns twice its bytes'.
 pub fn logical_shape(s: &StIndex, name: &str) -> Option<Vec<usize>> {
     let prefix = name.strip_suffix(".weight")?;
-    let config = Json::parse(&s.read(&format!("{prefix}.comfy_quant")).ok()?).ok()?;
+    let config = layer_config(s, prefix).ok()??;
     let info = s.info(name).ok()?;
     match (config.get("format").and_then(Json::as_str), info.shape.as_slice()) {
         (Some("asym_w4a8_int8"), &[rows, cols]) => Some(vec![rows, cols * 2]),
@@ -21,12 +53,9 @@ pub fn load(s: &StIndex, name: &str, dev: &Device, dtype: DType) -> Result<Optio
     let Some(prefix) = name.strip_suffix(".weight") else {
         return Ok(None);
     };
-    let metadata = format!("{prefix}.comfy_quant");
-    if s.get(&metadata).is_none() {
+    let Some(config) = layer_config(s, prefix)? else {
         return Ok(None);
-    }
-    let config = Json::parse(&s.read(&metadata).map_err(candle_core::Error::wrap)?)
-        .map_err(candle_core::Error::wrap)?;
+    };
     let format = config.get("format").and_then(Json::as_str).unwrap_or("");
     // (a Comfy fp8 weight is an ordinary scaled fp8 one: read as any is)
     if format == "float8_e4m3fn" {
@@ -156,7 +185,7 @@ fn w4a8_scales(s: &StIndex, name: &str, prefix: &str, config: &Json, rows: usize
     let rel_info = s.info(&rel_name).map_err(candle_core::Error::wrap)?;
     if cols % 16 != 0
         || rel_info.shape != [rows, cols / 16]
-        || rel_info.dtype != Dtype::F8E4M3
+        || !matches!(rel_info.dtype, Dtype::F8E4M3 | Dtype::U8)
     {
         candle_core::bail!("{name}: invalid W4A8 FP8 group scales");
     }
@@ -189,7 +218,16 @@ fn convrot(config: &Json, name: &str, cols: usize) -> Result<usize> {
             .ok_or_else(|| {
                 candle_core::Error::Msg(format!("{name}: missing or invalid ConvRot group size"))
             })?,
-        None | Some(Json::Bool(false)) => 0,
+        Some(Json::Bool(false)) => 0,
+        None => match config.get("convrot_groupsize") {
+            None | Some(Json::Null) => 0,
+            Some(v) => v
+                .as_i64()
+                .filter(|&n| n == 0 || n >= 4)
+                .ok_or_else(|| {
+                    candle_core::Error::Msg(format!("{name}: missing or invalid ConvRot group size"))
+                })?,
+        },
         _ => candle_core::bail!("{name}: invalid convrot flag"),
     };
     if rotation != 0
@@ -220,11 +258,9 @@ pub struct W4a8 {
 /// `name` as a [`W4a8`], where it is ComfyUI's W4A8 (None for anything else).
 pub fn w4a8(s: &StIndex, name: &str) -> Result<Option<W4a8>> {
     let Some(prefix) = name.strip_suffix(".weight") else { return Ok(None) };
-    let metadata = format!("{prefix}.comfy_quant");
-    if s.get(&metadata).is_none() {
+    let Some(config) = layer_config(s, prefix)? else {
         return Ok(None);
-    }
-    let config = Json::parse(&s.read(&metadata).map_err(candle_core::Error::wrap)?).map_err(candle_core::Error::wrap)?;
+    };
     if config.get("format").and_then(Json::as_str) != Some("asym_w4a8_int8") {
         return Ok(None);
     }
@@ -239,6 +275,80 @@ pub fn w4a8(s: &StIndex, name: &str) -> Result<Option<W4a8>> {
     Ok(Some(W4a8 { codes, rel, channel, book, rows, cols: packed_cols * 2, rotation }))
 }
 
+/// A Comfy Kitchen `int8_tensorwise` matrix as stored, for streaming multi-core decode directly into
+/// `Q8_0` blocks or packed `F16` words without allocating full-matrix `Vec<f32>` intermediates.
+pub struct Int8Tensorwise {
+    pub codes: Vec<u8>,
+    /// Either length `1` (scalar per-tensor scale) or length `rows` (per-row scale), all finite.
+    pub scale: Vec<f32>,
+    pub rows: usize,
+    pub cols: usize,
+    /// ConvRot Hadamard group size (`0` when unrotated; otherwise a power of 4 dividing `cols`).
+    pub rotation: usize,
+}
+
+impl Int8Tensorwise {
+    /// Decode a contiguous slice `codes` starting at flat element offset `at` into `x` (applying
+    /// scalar/per-row scale and optional ConvRot inverse Hadamard rotation in place).
+    /// `codes.len()` must equal `x.len()` and be a multiple of `self.rotation` when rotated.
+    pub fn fill_group(&self, at: usize, codes: &[u8], x: &mut [f32]) {
+        if self.scale.len() == 1 {
+            let s = self.scale[0];
+            for (dst, &b) in x.iter_mut().zip(codes) {
+                *dst = b as i8 as f32 * s;
+            }
+        } else if (at % self.cols) + codes.len() <= self.cols {
+            let s = self.scale[at / self.cols];
+            for (dst, &b) in x.iter_mut().zip(codes) {
+                *dst = b as i8 as f32 * s;
+            }
+        } else {
+            for (j, (dst, &b)) in x.iter_mut().zip(codes).enumerate() {
+                *dst = b as i8 as f32 * self.scale[(at + j) / self.cols];
+            }
+        }
+        if self.rotation != 0 {
+            x.chunks_exact_mut(self.rotation).for_each(rotate);
+        }
+    }
+}
+
+/// `name` as an [`Int8Tensorwise`], where it is ComfyUI's `int8_tensorwise` (None for anything else).
+pub fn int8_tensorwise(s: &StIndex, name: &str) -> Result<Option<Int8Tensorwise>> {
+    let Some(prefix) = name.strip_suffix(".weight") else { return Ok(None) };
+    let Some(config) = layer_config(s, prefix)? else {
+        return Ok(None);
+    };
+    if config.get("format").and_then(Json::as_str) != Some("int8_tensorwise") {
+        return Ok(None);
+    }
+    let info = s.info(name).map_err(candle_core::Error::wrap)?;
+    let &[rows, cols] = info.shape.as_slice() else {
+        candle_core::bail!("{name}: INT8 ConvRot expects a matrix");
+    };
+    if info.dtype != Dtype::I8 {
+        candle_core::bail!("{name}: INT8 ConvRot expects I8 storage");
+    }
+    if rows == 0 || cols == 0 {
+        candle_core::bail!("{name}: empty quantized tensor");
+    }
+    let scale = s
+        .read_f32(&format!("{prefix}.weight_scale"))
+        .map_err(candle_core::Error::wrap)?;
+    if (scale.len() != 1 && scale.len() != rows) || scale.iter().any(|v| !v.is_finite()) {
+        candle_core::bail!("{name}: expected finite scalar or per-row INT8 scale");
+    }
+    let rotation = convrot(&config, name, cols)?;
+    let codes = s.read_par(name).map_err(candle_core::Error::wrap)?;
+    let expect = rows
+        .checked_mul(cols)
+        .ok_or_else(|| candle_core::Error::Msg(format!("{name}: INT8 shape overflow")))?;
+    if codes.len() != expect {
+        candle_core::bail!("{name}: truncated INT8 payload ({} != {expect})", codes.len());
+    }
+    Ok(Some(Int8Tensorwise { codes, scale, rows, cols, rotation }))
+}
+
 /// The ConvRot group size of a Comfy `int8_tensorwise` weight, when its note
 /// says it was rotated (the stored rows are then Hadamard-rotated in groups).
 /// None for weights without a note, or not rotated, and for Comfy's fp8 ones
@@ -246,17 +356,20 @@ pub fn w4a8(s: &StIndex, name: &str) -> Result<Option<W4a8>> {
 /// checkpoint stores them, the note saying only so: LTX 2.3's mixed releases).
 pub fn rotation(s: &StIndex, name: &str) -> Result<Option<usize>> {
     let Some(prefix) = name.strip_suffix(".weight") else { return Ok(None) };
-    let metadata = format!("{prefix}.comfy_quant");
-    if s.get(&metadata).is_none() {
+    let Some(config) = layer_config(s, prefix)? else {
         return Ok(None);
-    }
-    let config = Json::parse(&s.read(&metadata).map_err(candle_core::Error::wrap)?).map_err(candle_core::Error::wrap)?;
+    };
+    let rotated = match config.get("convrot") {
+        Some(Json::Bool(b)) => *b,
+        None => config.get("convrot_groupsize").and_then(Json::as_i64).is_some_and(|n| n != 0),
+        _ => candle_core::bail!("{name}: invalid convrot flag"),
+    };
     match config.get("format").and_then(Json::as_str) {
         Some("int8_tensorwise") => {}
-        Some("float8_e4m3fn") if !matches!(config.get("convrot"), Some(Json::Bool(true))) => return Ok(None),
+        Some("float8_e4m3fn") if !rotated => return Ok(None),
         other => candle_core::bail!("{name}: unsupported comfy_quant format {other:?}"),
     }
-    if !matches!(config.get("convrot"), Some(Json::Bool(true))) {
+    if !rotated {
         return Ok(None);
     }
     let gs = config.get("convrot_groupsize").and_then(Json::as_i64).unwrap_or(0);
@@ -530,5 +643,104 @@ mod tests {
                 0.5, 0.5, 0.5, -0.5, 0.5, 0.5, -0.5, 0.5, 0.5, -0.5, 0.5, 0.5, -0.5, 0.5, 0.5, 0.5
             ]
         );
+    }
+    #[test]
+    fn header_quantization_metadata_w4a8_u8_rel_and_implicit_convrot() {
+        let root = std::env::temp_dir().join(format!("oaiy-hdr-w4a8-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&root);
+        let file = root.join("hdr_w4a8.safetensors");
+        // 1 row, 16 logical columns (8 packed I8 bytes), group_size=16, convrot_groupsize=4 (no explicit convrot flag), U8 s_rel (0x38 = 1.0 in fp8_e4m3).
+        let qmeta = r#"{"format_version":"1.0","layers":{"blocks.0.proj":{"format":"asym_w4a8_int8","group_size":16,"convrot_groupsize":4}}}"#;
+        let book: Vec<f32> = (0..16).map(|i| i as f32).collect();
+        let mut data = Vec::new();
+        let mut header = vec![("__metadata__".to_string(), Json::obj([("_quantization_metadata", Json::str(qmeta))]))];
+        let mut add = |name: &str, ty: &str, shape: &[i64], bytes: &[u8]| {
+            let s = data.len();
+            data.extend_from_slice(bytes);
+            header.push((
+                name.to_string(),
+                Json::obj([
+                    ("dtype", Json::str(ty)),
+                    ("shape", Json::Arr(shape.iter().copied().map(Json::Int).collect())),
+                    ("data_offsets", Json::Arr(vec![Json::Int(s as i64), Json::Int(data.len() as i64)])),
+                ]),
+            ));
+        };
+        // Low nibble = 1, high nibble = 1 across all 8 bytes -> all 16 decoded elements = 1.0 * 0.5 = 0.5 before Hadamard.
+        add("blocks.0.proj.weight", "I8", &[1, 8], &[0x11u8; 8]);
+        add("blocks.0.proj.weight_s_rel", "U8", &[1, 1], &[0x38u8]);
+        add("blocks.0.proj.weight_s_channel", "F32", &[1], &0.5f32.to_le_bytes());
+        let book_bytes: Vec<u8> = book.iter().flat_map(|f| f.to_le_bytes()).collect();
+        add("blocks.0.proj.weight_codebook", "F32", &[16], &book_bytes);
+        let hjson = Json::Obj(header).to_json();
+        let mut raw = (hjson.len() as u64).to_le_bytes().to_vec();
+        raw.extend_from_slice(hjson.as_bytes());
+        raw.extend_from_slice(&data);
+        std::fs::write(&file, raw).unwrap();
+
+        let s = StIndex::open_file(&file).unwrap();
+        assert!(has_config(&s, "blocks.0.proj.weight"));
+        assert!(!has_config(&s, "blocks.0.other.weight"));
+        assert_eq!(logical_shape(&s, "blocks.0.proj.weight"), Some(vec![1, 16]));
+        let q = w4a8(&s, "blocks.0.proj.weight").unwrap().expect("header W4A8 detected");
+        assert_eq!((q.rows, q.cols, q.rotation), (1, 16, 4));
+        let dec = load(&s, "blocks.0.proj.weight", &Device::Cpu, DType::F32).unwrap().unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        // Constant 0.5 vector times H_4 (each column sums to 1.0) stays 0.5.
+        for &v in &dec {
+            assert!((v - 0.5).abs() < 1e-5, "got {v}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn int8_tensorwise_streaming_matches_load_per_row_convrot_256() {
+        let root = std::env::temp_dir().join(format!("oaiy-cq-i8-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&root);
+        let file = root.join("i8.safetensors");
+        let (rows, cols) = (3usize, 512usize);
+        let mut codes = Vec::with_capacity(rows * cols);
+        let mut seed = 0x1357_9bdfu32;
+        for _ in 0..rows * cols {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            codes.push((((seed >> 24) as i32) - 128).clamp(-127, 127) as i8 as u8);
+        }
+        let scales = [0.0031f32, 0.0047, 0.0019];
+        let note = br#"{"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256, "per_row": true}"#;
+        let mut data = Vec::new();
+        let mut header = Vec::new();
+        let mut add = |name: &str, ty: &str, shape: &[i64], bytes: &[u8]| {
+            let s = data.len();
+            data.extend_from_slice(bytes);
+            header.push((
+                name.to_string(),
+                Json::obj([
+                    ("dtype", Json::str(ty)),
+                    ("shape", Json::Arr(shape.iter().copied().map(Json::Int).collect())),
+                    ("data_offsets", Json::Arr(vec![Json::Int(s as i64), Json::Int(data.len() as i64)])),
+                ]),
+            ));
+        };
+        add("model.diffusion_model.blocks.0.attn.out_proj.weight", "I8", &[rows as i64, cols as i64], &codes);
+        let sb: Vec<u8> = scales.iter().flat_map(|f| f.to_le_bytes()).collect();
+        add("model.diffusion_model.blocks.0.attn.out_proj.weight_scale", "F32", &[rows as i64, 1], &sb);
+        add("model.diffusion_model.blocks.0.attn.out_proj.comfy_quant", "U8", &[note.len() as i64], note);
+        let hjson = Json::Obj(header).to_json();
+        let mut raw = (hjson.len() as u64).to_le_bytes().to_vec();
+        raw.extend_from_slice(hjson.as_bytes());
+        raw.extend_from_slice(&data);
+        std::fs::write(&file, raw).unwrap();
+
+        let s = StIndex::open_file(&file).unwrap();
+        let key = "model.diffusion_model.blocks.0.attn.out_proj.weight";
+        let want = load(&s, key, &Device::Cpu, DType::F32).unwrap().unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let q = int8_tensorwise(&s, key).unwrap().expect("int8_tensorwise detected");
+        assert_eq!((q.rows, q.cols, q.rotation), (rows, cols, 256));
+        let mut got = vec![0.0f32; rows * cols];
+        for (gi, (c, out)) in q.codes.chunks_exact(256).zip(got.chunks_exact_mut(256)).enumerate() {
+            q.fill_group(gi * 256, c, out);
+        }
+        let max_diff = want.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-6, "streaming int8_tensorwise diverged from load: {max_diff}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

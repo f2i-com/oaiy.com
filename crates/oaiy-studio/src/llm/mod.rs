@@ -154,7 +154,7 @@ pub struct Llm {
     changed: Condvar,
     pub log: Arc<LogRing>,
     /// Called before the server starts, whatever starts it ([`Llm::before_start`]).
-    before_start: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    before_start: Mutex<Option<Arc<dyn Fn(&Json, Option<&str>) + Send + Sync>>>,
 }
 
 /// A request's hold on the server ([`Llm::hold`]).
@@ -388,7 +388,7 @@ impl Llm {
 
     /// `f` called before the server starts, whatever starts it (a chat, the page, a configuration's change, media's
     /// end): what holds the GPU it will want let go first (a picture worker kept between pictures, `media`).
-    pub fn before_start(&self, f: impl Fn() + Send + Sync + 'static) {
+    pub fn before_start(&self, f: impl Fn(&Json, Option<&str>) + Send + Sync + 'static) {
         *self.before_start.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(f));
     }
 
@@ -473,7 +473,7 @@ impl Llm {
         }
         let hook = self.before_start.lock().unwrap_or_else(|p| p.into_inner()).clone();
         if let Some(f) = hook {
-            f();
+            f(cfg, first);
         }
         let mut plan = launches(llm, root);
         // (the GPUs asked before the lock is taken: nvidia-smi can take seconds, and the page's status waited on it)

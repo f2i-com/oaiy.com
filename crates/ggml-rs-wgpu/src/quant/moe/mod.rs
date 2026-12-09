@@ -21,7 +21,7 @@
 //!
 //! A model that routes and combines its experts itself keeps them in slots ([`QuantSlots`]), as an EXL3 checkpoint's
 //! are kept in [`crate::exl3::Exl3Slots`].
-use crate::exl3::{coop_on, many_order, moe_rows_for, record_route, record_route_sigmoid, record_route_sigmoid_step_fused, Step, FEW_MAX, GROUP, MANY_CLEAR, MANY_COUNT, MANY_SCAN, MANY_SCATTER, WSUM_APPLY, WSUM_ROWS};
+use crate::exl3::{coop_on, many_order, moe_rows_for, record_route, record_route_sigmoid, record_route_sigmoid_step_fused, record_route_softmax_step_fused, record_route_softmax_unnorm, Step, FEW_MAX, GROUP, MANY_CLEAR, MANY_COUNT, MANY_SCAN, MANY_SCATTER, WSUM_APPLY, WSUM_ROWS};
 use crate::{chunk_limit, Gpu, WgpuBackend};
 use ggml_quants::GgmlType;
 use ggml_rs::exl3::{Experts, Routing};
@@ -198,13 +198,21 @@ impl QuantMoe {
         }
         let shared_bytes = if data.shared.is_some() { (3 * h * f * 4) as u64 } else { 0 };
         let total = (gu_bytes + d_bytes) / e as u64 * held as u64 + shared_bytes + if part { ((4 * e + 4 + 3 * TAKE) * 4) as u64 } else { 0 };
+        struct UsedGuard<'a>(&'a std::sync::atomic::AtomicU64, u64);
+        impl Drop for UsedGuard<'_> {
+            fn drop(&mut self) {
+                if self.1 != 0 {
+                    self.0.fetch_sub(self.1, Ordering::Relaxed);
+                }
+            }
+        }
         let prev = b.used.fetch_add(total, Ordering::Relaxed);
+        let mut used_guard = UsedGuard(&b.used, total);
         if prev + total > b.budget.saturating_sub(reserve) {
-            b.used.fetch_sub(total, Ordering::Relaxed);
             return Err(data);
         }
         // a group's rows packed on every core, a matrix's after another (`which`: the tensors a matrix comes from in turn)
-        let group = |which: &[&(GgmlType, Vec<u8>)], kind: Kind, n: usize, k: usize| -> Group {
+        let group = |which: &[&(GgmlType, Vec<u8>)], kind: Kind, n: usize, k: usize| -> Option<Group> {
             let (rw, rb) = (kind.row_words(k), row_bytes(which[0].0, k));
             let mwords = n * rw;
             let mut words = vec![0u32; e * which.len() * mwords];
@@ -222,11 +230,15 @@ impl QuantMoe {
             });
             // (the card's slots: the first experts' to begin with; all of them in the host's memory beside)
             let hot = &bytes[..held * which.len() * mwords * 4];
-            let cold = part.then(|| b.gpu.host_buffer(bytes).expect("a storage buffer in the host's memory"));
-            Group { words: b.gpu.upload_rows(hot, hot.len(), 1).remove(0).0, kind, k, n, rw, mwords, table, cold, mats: which.len() }
+            let cold = if part { Some(b.gpu.host_buffer(bytes)?) } else { None };
+            Some(Group { words: b.gpu.upload_rows(hot, hot.len(), 1).remove(0).0, kind, k, n, rw, mwords, table, cold, mats: which.len() })
         };
-        let gu = group(&[&data.gate, &data.up], kg, f, h);
-        let down = group(&[&data.down], kd, h, f);
+        let Some(gu) = group(&[&data.gate, &data.up], kg, f, h) else {
+            return Err(data);
+        };
+        let Some(down) = group(&[&data.down], kd, h, f) else {
+            return Err(data);
+        };
         let shared = data.shared.as_ref().map(|s| [Dense::stacked(b, &s[0], &s[1], 2 * f, h), Dense::new(b, &s[2], h, f)]);
         let bias = match &data.routing {
             Routing::Sigmoid { bias, .. } => {
@@ -234,7 +246,7 @@ impl QuantMoe {
                 DeviceChain::upload(b, &v, bias);
                 Some(v)
             }
-            Routing::Softmax => None,
+            Routing::Softmax | Routing::SoftmaxUnnorm { .. } => None,
         };
         let coop = coop_on(&b.gpu) && std::env::var_os("OAIY_QUANT_MOE_NO_COOP").is_none();
         let cache = part.then(|| {
@@ -268,6 +280,7 @@ impl QuantMoe {
                 counts: [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)],
             })
         });
+        used_guard.1 = 0;
         Ok(QuantMoe { b: b.clone(), routed: e, hidden: h, ff: f, gu, down, shared, routing: data.routing, bias, coop, bytes: total, cache, situ: None })
     }
 
@@ -421,7 +434,7 @@ impl QuantMoe {
                 jobs_d.extend([e as u32, (r * top_k + j) as u32]);
                 w.push(wt);
             }
-            w.push(a[top_k].1);
+            w.push(if self.shared.is_some() { a[top_k].1 } else { 0.0 });
         }
         let b = rec.backend().clone();
         // a step's one row: the kept scratch (its bind groups kept); else this call's (from the pool, given back when
@@ -496,6 +509,13 @@ impl QuantMoe {
                     let pick = rec.scratch(rows * (self.routed + 1));
                     record_route_sigmoid(rec, &buf(logits), &buf(bias), Some(&buf(&pick)), &st, self.routed, top_k, rows, *scale);
                 }
+            }
+            (Routing::SoftmaxUnnorm { scale }, _) => {
+                record_route_softmax_unnorm(rec, &buf(logits), &st, self.routed, top_k, rows, *scale);
+            }
+            (Routing::Softmax, _) if rows == 1 && self.routed <= 256 && self.cache.is_none() => {
+                record_route_softmax_step_fused(rec, &buf(logits), &st, self.routed, top_k);
+                fused_route = true;
             }
             _ => record_route(rec, &buf(logits), &st, self.routed, top_k, rows),
         }
@@ -655,17 +675,18 @@ impl QuantMoe {
             }
             shared[1].rows(rec, &st.part_gu, &st.sd, rows);
         }
-        // (no shared expert: its place weighted 0, the sums reading the routed experts' outputs there, which hold
-        // numbers, where the shared one's vector holds whatever its last user left)
+        // When there is no shared expert, pass `no_shared = 1` in `p[1].x` so `WSUM_*` skips the shared slot even
+        // under `Routing::Softmax` (where `record_route` still populates `sigmoid(logits[routed])`).
+        let no_shared = u32::from(self.shared.is_none());
         let sd = if self.shared.is_some() { buf(&st.sd) } else { buf(&st.out_d) };
         let g = ((rows * h) as u32).div_ceil(256);
         let groups = (g.min(65535), g.div_ceil(65535).max(1), 1);
         match into {
             Some((xs, post, streams)) => {
                 assert!(xs.len >= rows * streams * h && post.len >= rows * streams, "moe: {rows} rows' {streams} streams");
-                rec.dispatch_wide("moe-wsum-apply", WSUM_APPLY, [&buf(&st.out_d), &sd, &buf(&st.w), &buf(post), &d, &d, &buf(xs), &drw], &[h as u32, top_k as u32, rows as u32, streams as u32], groups);
+                rec.dispatch_wide("moe-wsum-apply", WSUM_APPLY, [&buf(&st.out_d), &sd, &buf(&st.w), &buf(post), &d, &d, &buf(xs), &drw], &[h as u32, top_k as u32, rows as u32, streams as u32, no_shared], groups);
             }
-            None => rec.dispatch_wide("moe-wsum-rows", WSUM_ROWS, [&buf(&st.out_d), &sd, &buf(&st.w), &d, &d, &d, &buf(out), &drw], &[h as u32, top_k as u32, rows as u32], groups),
+            None => rec.dispatch_wide("moe-wsum-rows", WSUM_ROWS, [&buf(&st.out_d), &sd, &buf(&st.w), &d, &d, &d, &buf(out), &drw], &[h as u32, top_k as u32, rows as u32, 0, no_shared], groups),
         }
     }
 
@@ -717,6 +738,13 @@ impl QuantMoe {
                     let pick = rec.scratch(self.routed + 1);
                     record_route_sigmoid(rec, &buf(logits), &buf(bias), Some(&buf(&pick)), &st, self.routed, top_k, 1, *scale);
                 }
+            }
+            (Routing::SoftmaxUnnorm { scale }, _) => {
+                record_route_softmax_unnorm(rec, &buf(logits), &st, self.routed, top_k, 1, *scale);
+            }
+            (Routing::Softmax, _) if self.routed <= 256 && self.cache.is_none() => {
+                record_route_softmax_step_fused(rec, &buf(logits), &st, self.routed, top_k);
+                fused_route = true;
             }
             _ => record_route(rec, &buf(logits), &st, self.routed, top_k, 1),
         }

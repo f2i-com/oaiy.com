@@ -13,6 +13,7 @@
 //! asked for WebGPU by name).
 pub mod birefnet;
 pub mod esrgan;
+pub mod video_upscale;
 use candle_core::{Device, Result};
 use image::{imageops::FilterType, Rgba, RgbaImage};
 use oaiy_engine::json::Json;

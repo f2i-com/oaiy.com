@@ -195,6 +195,9 @@ impl Request {
             return Err("the distilled Turbo checkpoint takes no turbo adapter".into());
         }
         self.sigmas()?;
+        if schedule::is_hybrid_turbo(self.steps, self.adapter.is_some()) && !self.webgpu {
+            return Err("9-step hybrid turbo refinement requires the WebGPU backend".into());
+        }
         if self
             .seed
             .checked_add(self.count as u64 - 1)
@@ -336,6 +339,15 @@ impl Model {
             (Model::Wgpu(m), Prefix::Wgpu(p)) => m.conditioned(latent, p, sigma, h, w)?.to_device(latent.device())?.to_dtype(latent.dtype()),
             #[cfg(feature = "webgpu")]
             _ => candle_core::bail!("a prompt's conditioning from another model"),
+        }
+    }
+
+    /// Enable or disable the turbo adapter side branch (for Viggle's 9-step hybrid refinement tail).
+    fn set_adapter_enabled(&mut self, enabled: bool) {
+        match self {
+            Model::Candle(_) => {}
+            #[cfg(feature = "webgpu")]
+            Model::Wgpu(m) => m.set_adapter_enabled(enabled),
         }
     }
 
@@ -614,6 +626,41 @@ pub fn generate_kept(r: &Request, mut kept: Option<&mut Kept>, mut event: impl F
         ]))
     };
     let had = kept.as_mut().and_then(|k| k.model.take()).filter(|(k, _)| *k == keys.1).map(|(_, m)| m);
+    // Before loading a fresh non-GGUF (f16/BF16) transformer, release cached decoder/text-encoder layers if they
+    // would crowd out the f16 weights and falsely trip `weights_q8()` on a card that fits f16 (e.g. 24–32 GB).
+    #[cfg(feature = "webgpu")]
+    if had.is_none() && r.webgpu {
+        let is_gguf = r.transformer.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+            && std::env::var_os("OAIY_WEBGPU_DEQUANTIZE").is_none();
+        if !is_gguf {
+            if let Some(k) = kept.as_mut() {
+                let lora_bytes: u64 = r
+                    .adapter
+                    .iter()
+                    .chain(r.loras.iter().map(|(p, _)| p))
+                    .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                    .sum();
+                let need = (13u64 << 30).saturating_add(lora_bytes).saturating_add(5u64 << 30);
+                let short = |k: &Kept| {
+                    let gpu = k
+                        .encoder
+                        .as_ref()
+                        .and_then(|(_, e)| e.backend())
+                        .or_else(|| k.decoder.as_ref().and_then(|(_, d)| d.backend()));
+                    free_on(gpu).is_some_and(|free| free < need)
+                };
+                if k.decoder.is_some() && short(k) {
+                    k.decoder = None;
+                    eprintln!("the kept VAE decoder let go: the f16 transformer wants its room");
+                    say_memory("the decoder let go before transformer load", k.encoder.as_ref().and_then(|(_, e)| e.backend()));
+                }
+                if short(k) && k.encoder.as_mut().is_some_and(|(_, e)| e.let_go_layers()) {
+                    eprintln!("the text encoder's kept layers let go: the f16 transformer wants their room");
+                    say_memory("the encoder's layers let go before transformer load", k.encoder.as_ref().and_then(|(_, e)| e.backend()));
+                }
+            }
+        }
+    }
     #[cfg(feature = "webgpu")]
     let mut model = match had {
         Some(m) => m,
@@ -625,6 +672,7 @@ pub fn generate_kept(r: &Request, mut kept: Option<&mut Kept>, mut event: impl F
         Some(m) => m,
         None => Model::Candle(Transformer::load(&r.transformer, r.adapter.as_deref(), &r.loras, &dev, dtype, &r.budget, progress)?),
     };
+    model.set_adapter_enabled(true);
     dev.synchronize()?;
     let transformer_load_seconds = load_start.elapsed().as_secs_f64();
     #[cfg(feature = "webgpu")]
@@ -652,8 +700,10 @@ pub fn generate_kept(r: &Request, mut kept: Option<&mut Kept>, mut event: impl F
         }
     }
     let sigmas = r.sigmas().map_err(candle_core::Error::Msg)?;
+    let hybrid = schedule::is_hybrid_turbo(r.steps, r.adapter.is_some());
     let mut files = Vec::new();
     let mut prefix = None;
+    let mut prefix_turbo = true;
     let negative_prefix = negative
         .as_ref()
         .map(|n| model.prepare(n, &references))
@@ -675,16 +725,29 @@ pub fn generate_kept(r: &Request, mut kept: Option<&mut Kept>, mut event: impl F
     let mut failure = None;
     for i in 0..r.count {
         let picture = (|| -> Result<Sampled> {
-            if prefix.is_none() || embeddings.len() > 1 {
+            model.set_adapter_enabled(true);
+            let pi = if embeddings.len() == 1 { 0 } else { i };
+            if prefix.is_none() || embeddings.len() > 1 || !prefix_turbo {
                 drop(prefix.take());
                 event(Json::obj([("stage", Json::str("preparing_conditioning"))]));
-                prefix = Some(model.prepare(&embeddings[if embeddings.len() == 1 { 0 } else { i }], &references)?);
+                prefix = Some(model.prepare(&embeddings[pi], &references)?);
+                prefix_turbo = true;
             }
             let image_start = Instant::now();
-            let pi = if embeddings.len() == 1 { 0 } else { i };
             let seed = r.seed + i as u64;
             let mut latent = Tensor::from_vec(noise(seed, h * w * 64), (1, h * w, 64), &dev)?.to_dtype(dtype)?;
             for (step, pair) in sigmas.windows(2).enumerate() {
+                if hybrid && step == schedule::HYBRID_TURBO_STEPS {
+                    // Viggle 9-step hybrid: switch off the turbo adapter after step 7 and re-extract base KV cache.
+                    model.set_adapter_enabled(false);
+                    drop(prefix.take());
+                    if !references.is_empty() {
+                        model.release_scratch();
+                    }
+                    event(Json::obj([("stage", Json::str("preparing_conditioning"))]));
+                    prefix = Some(model.prepare(&embeddings[pi], &references)?);
+                    prefix_turbo = false;
+                }
                 let step_start = Instant::now();
                 let mut velocity = model.conditioned(&latent, prefix.as_ref().unwrap(), pair[0], h, w)?;
                 if let Some(neg) = &negative_prefix {
@@ -720,6 +783,7 @@ pub fn generate_kept(r: &Request, mut kept: Option<&mut Kept>, mut event: impl F
             (Err(e), _) => return Err(e),
         }
     }
+    model.set_adapter_enabled(true);
     let transformer_residency = model.residency();
     drop(prefix);
     drop(negative_prefix);

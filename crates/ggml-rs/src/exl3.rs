@@ -96,19 +96,21 @@ pub fn route(logits: &[f32], top_k: usize) -> Vec<(usize, f32)> {
     let k = top_k.min(routed);
     // the top k in one pass (a prompt routes each of its rows at every layer): the list kept by logit, a tie after the
     // lower index already in it, as the experts come in order
+    let clean = |x: f32| if x.is_nan() { f32::NEG_INFINITY } else { x };
     let mut top: Vec<usize> = Vec::with_capacity(k + 1);
-    for (e, &v) in logits[..routed].iter().enumerate() {
-        if top.len() == k && (k == 0 || v <= logits[top[k - 1]]) {
+    for (e, &raw) in logits[..routed].iter().enumerate() {
+        let v = clean(raw);
+        if top.len() == k && (k == 0 || v <= clean(logits[top[k - 1]])) {
             continue;
         }
-        let at = top.partition_point(|&o| logits[o] >= v);
+        let at = top.partition_point(|&o| clean(logits[o]) >= v);
         top.insert(at, e);
         top.truncate(k);
     }
     let mut out: Vec<(usize, f32)> = if let Some(&first) = top.first() {
-        let max = logits[first];
-        let sum: f32 = top.iter().map(|&e| (logits[e] - max).exp()).sum();
-        top.iter().map(|&e| (e, (logits[e] - max).exp() / sum)).collect()
+        let max = clean(logits[first]);
+        let sum: f32 = top.iter().map(|&e| (clean(logits[e]) - max).exp()).sum();
+        top.iter().map(|&e| (e, (clean(logits[e]) - max).exp() / sum)).collect()
     } else {
         Vec::with_capacity(1)
     };
@@ -128,6 +130,10 @@ pub enum Routing {
     /// the scores' sum (plus 1e-6, as transformers' `norm_topk_prob` divides) times `scale`; no shared expert (its
     /// place in the row weighted 0, its logit unread).
     Sigmoid { bias: Vec<f32>, scale: f32 },
+    /// DeepSeek-V2 / Unlimited-SVG (`scoring_func = "softmax"`, `norm_topk_prob = false`): full softmax over all
+    /// routed experts, top k picked by logit (tie to lower index) and weighted by their unrenormalized full-softmax
+    /// probability times `scale`; shared expert slot weighted 0 (run separately if present).
+    SoftmaxUnnorm { scale: f32 },
 }
 
 impl Routing {
@@ -136,8 +142,37 @@ impl Routing {
         match self {
             Routing::Softmax => route(logits, top_k),
             Routing::Sigmoid { bias, scale } => route_sigmoid(logits, top_k, bias, *scale),
+            Routing::SoftmaxUnnorm { scale } => route_softmax_unnorm(logits, top_k, *scale),
         }
     }
+}
+
+/// [`Routing::SoftmaxUnnorm`]'s routing of one row: full softmax over all `routed` logits, top `top_k` kept without
+/// renormalizing among themselves, scaled by `scale`, with shared slot weight 0.
+pub fn route_softmax_unnorm(logits: &[f32], top_k: usize, scale: f32) -> Vec<(usize, f32)> {
+    if logits.is_empty() {
+        return Vec::new();
+    }
+    let routed = logits.len() - 1;
+    let k = top_k.min(routed);
+    let mut top: Vec<usize> = Vec::with_capacity(k + 1);
+    for (e, &v) in logits[..routed].iter().enumerate() {
+        if top.len() == k && (k == 0 || v <= logits[top[k - 1]]) {
+            continue;
+        }
+        let at = top.partition_point(|&o| logits[o] >= v);
+        top.insert(at, e);
+        top.truncate(k);
+    }
+    let mut out: Vec<(usize, f32)> = if let Some(&first) = top.first() {
+        let max = logits[first];
+        let sum: f32 = logits[..routed].iter().map(|&l| (l - max).exp()).sum();
+        top.iter().map(|&e| (e, (logits[e] - max).exp() / sum * scale)).collect()
+    } else {
+        Vec::with_capacity(1)
+    };
+    out.push((routed, 0.0));
+    out
 }
 
 /// [`Routing::Sigmoid`]'s routing of one row: the top `top_k` by score plus bias (a tie to the lower index), their

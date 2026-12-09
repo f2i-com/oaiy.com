@@ -52,13 +52,15 @@ pub enum ImagePrep {
     MiniCpmV { pixels: ggml_rs::Tensor, size: (usize, usize), merge: usize },
     /// Inkling-2 / Inkling-2-Mini picture: merged-block HWC patches + merged grid dimensions.
     Inkling2(crate::llm::arch::inkling2::vision::PreparedInkling2Image),
+    /// Baidu Unlimited-SVG picture: padded square `[-1, 1]` CHW float pixels (`2048x2048` default -> 1057 tokens).
+    UnlimitedSvg { pixels_chw: Vec<f32>, side: usize, tokens: usize },
 }
 impl ImagePrep {
     pub fn n_tokens(&self) -> usize {
         match self {
             Self::Deepseek(p) => p.n_tokens(),
             Self::Qwen { side, .. } => side * side,
-            Self::Gemma { tokens, .. } | Self::Glm { tokens, .. } => *tokens,
+            Self::Gemma { tokens, .. } | Self::Glm { tokens, .. } | Self::UnlimitedSvg { tokens, .. } => *tokens,
             Self::MiniCpmV { size, merge, .. } => crate::llm::vision::mmproj::minicpmv::tile_tokens(*size, *merge),
             Self::Inkling2(p) => p.n_tokens(),
         }

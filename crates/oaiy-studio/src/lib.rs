@@ -548,11 +548,15 @@ impl Studio {
 }
 
 /// The language model's supervisor and media's runner: a picture worker media keeps on this computer's GPU makes way for
-/// the language model whenever it starts.
+/// the language model whenever a model that uses that GPU starts.
 fn llm_and_media() -> (Arc<llm::Llm>, Arc<media::Media>) {
     let (llm, media) = (Arc::new(llm::Llm::new()), Arc::new(media::Media::new()));
     let kept = Arc::clone(&media);
-    llm.before_start(move || kept.let_go_local());
+    llm.before_start(move |cfg, first| {
+        if media::needs_media_gpu(cfg, first) {
+            kept.let_go_local();
+        }
+    });
     (llm, media)
 }
 

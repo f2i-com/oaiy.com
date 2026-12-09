@@ -47,25 +47,63 @@ pub(crate) struct Low {
     pub(crate) y: DeviceVec,
 }
 
-/// `y = W x` for `rows` rows, each kept LoRA's `B A x` added: the tensor cores' f16 inputs, or (`exact`) an f16
-/// weight's inputs as f32 (a K-quant's matmul takes them as f16).
+/// Add each runtime LoRA branch (`B (A x)`) into `y` for `rows` rows.
+fn add_lora(rec: &mut dyn ChainRecorder, lora: &[(DeviceVec, DeviceVec, usize)], n: usize, k: usize, x: &DeviceVec, y: &DeviceVec, rows: usize, exact: bool, low: &Low) {
+    for (a, b, rank) in lora {
+        // (the inputs as f32 where the weight's own take them so: the text prefix's states, a few channels far past f16)
+        if exact {
+            rec.matmul_f16_rows_f32(a, *rank, k, x, &low.t, rows);
+            rec.matmul_f16_rows_f32(b, n, *rank, &low.t, &low.y, rows);
+        } else {
+            rec.matmul_f16_rows(a, *rank, k, x, &low.t, rows);
+            rec.matmul_f16_rows(b, n, *rank, &low.t, &low.y, rows);
+        }
+        rec.add(&first(y, rows * n), &first(&low.y, rows * n));
+    }
+}
+
+/// `y = W x` for `rows` rows, each kept LoRA's `B A x` added: the tensor cores' f16 inputs, or (`exact`) f32 inputs
+/// for f16 weights and ranged/f32 inputs (avoiding int8 activation quantization and f16 fold-window overflow) for
+/// quantized weights.
 pub(crate) fn mul(rec: &mut dyn ChainRecorder, m: &Mat, x: &DeviceVec, y: &DeviceVec, rows: usize, exact: bool, low: &Low) {
     match &m.w {
         W::F16(v) if exact => rec.matmul_f16_rows_f32(v, m.n, m.k, x, y, rows),
         W::F16(v) => rec.matmul_f16_rows(v, m.n, m.k, x, y, rows),
+        W::Quant(q) if exact => rec.matmul_rows_ranged(q, x, y, rows),
         W::Quant(q) => rec.matmul_rows(q, x, y, rows),
     }
-    for (a, b, rank) in &m.lora {
-        // (the inputs as f32 where the weight's own take them so: the text prefix's states, a few channels far past f16)
-        if exact {
-            rec.matmul_f16_rows_f32(a, *rank, m.k, x, &low.t, rows);
-            rec.matmul_f16_rows_f32(b, m.n, *rank, &low.t, &low.y, rows);
-        } else {
-            rec.matmul_f16_rows(a, *rank, m.k, x, &low.t, rows);
-            rec.matmul_f16_rows(b, m.n, *rank, &low.t, &low.y, rows);
+    add_lora(rec, &m.lora, m.n, m.k, x, y, rows, exact, low);
+}
+
+/// Upload `lora`'s factors for projection `name` (`[n, k]`) as packed f16 `(A, B, padded_rank)` side branches.
+fn upload_lora(lora: &mut Loras, gpu: &ggml_rs_wgpu::WgpuBackend, name: &str, n: usize, k: usize) -> Result<Vec<(DeviceVec, DeviceVec, usize)>> {
+    let mut low = Vec::new();
+    if !lora.is_empty() {
+        for (a, b) in lora.factors(name, n, k, &Device::Cpu, DType::F32)? {
+            let rank = a.dim(0)?;
+            if rank == 0 {
+                continue;
+            }
+            let a_raw = a.flatten_all()?.to_vec1::<f32>()?;
+            let b_raw = b.flatten_all()?.to_vec1::<f32>()?;
+            let (a_pad, b_pad, padded_rank) = crate::common::webgpu_weights::pad_lora_even_rank(&a_raw, &b_raw, n, k, rank);
+            let a_words = crate::common::webgpu_weights::f16_words_f32(&a_pad).ok_or_else(|| err(format!("{name}: past f16's range")))?;
+            let b_words = crate::common::webgpu_weights::f16_words_f32(&b_pad).ok_or_else(|| err(format!("{name}: past f16's range")))?;
+            let (av, bv) = (gpu.vec(a_words.len()), gpu.vec(b_words.len()));
+            gpu.upload(&av, &a_words);
+            gpu.upload(&bv, &b_words);
+            low.push((av, bv, padded_rank));
         }
-        rec.add(&first(y, rows * m.n), &first(&low.y, rows * m.n));
     }
+    Ok(low)
+}
+
+/// A Qwen Image 2.1 projection keeping the optional turbo adapter in its own runtime side branch (`turbo`) so
+/// small distillation deltas (`~0.1%` of `|W|`) are never lost to f16/Q8_0 merge rounding and can be disabled for
+/// Viggle's 9-step hybrid refinement tail while user LoRAs (`mat.lora`) remain active.
+struct QMat {
+    mat: Mat,
+    turbo: Vec<(DeviceVec, DeviceVec, usize)>,
 }
 
 /// `v`'s first `len` values.
@@ -96,13 +134,13 @@ fn f16_vec(gpu: &ggml_rs_wgpu::WgpuBackend, t: &Tensor, what: &str) -> Result<De
 }
 
 struct Block {
-    q: Mat,
-    k: Mat,
-    v: Mat,
-    o: Mat,
-    gate: Mat,
-    up: Mat,
-    down: Mat,
+    q: QMat,
+    k: QMat,
+    v: QMat,
+    o: QMat,
+    gate: QMat,
+    up: QMat,
+    down: QMat,
     qn: DeviceVec,
     kn: DeviceVec,
 }
@@ -147,16 +185,18 @@ struct Scratch {
 
 pub struct WgpuTransformer {
     gpu: ggml_rs_wgpu::WgpuBackend,
-    /// The largest rank of the LoRA factors kept beside quantized weights (0: none).
+    /// The largest rank of the LoRA factors kept beside weights (0: none).
     rank: usize,
-    img: Mat,
-    text1: Mat,
-    text2: Mat,
-    time1: Mat,
-    time2: Mat,
-    modulation: Mat,
-    norm_out: Mat,
-    out: Mat,
+    /// Whether the turbo adapter side branches are applied (`false` for the 2 base refinement steps of 9-step hybrid).
+    adapter_enabled: bool,
+    img: QMat,
+    text1: QMat,
+    text2: QMat,
+    time1: QMat,
+    time2: QMat,
+    modulation: QMat,
+    norm_out: QMat,
+    out: QMat,
     /// `1 + w` of the text states' RMS norm.
     text_norm: DeviceVec,
     blocks: Vec<Block>,
@@ -221,29 +261,22 @@ pub(crate) fn matrix_as(w: &mut Weights, lora: &mut Loras, gpu: &ggml_rs_wgpu::W
             if !q.is_device() {
                 candle_core::bail!("{key}: no room on the GPU for its {} MB", size >> 20);
             }
-            let mut low = Vec::new();
-            if !lora.is_empty() {
-                for (a, b) in lora.factors(name, n, k, &Device::Cpu, DType::F32)? {
-                    let rank = a.dim(0)?;
-                    if rank == 0 {
-                        continue;
-                    }
-                    let a_raw = a.flatten_all()?.to_vec1::<f32>()?;
-                    let b_raw = b.flatten_all()?.to_vec1::<f32>()?;
-                    let (a_pad, b_pad, padded_rank) = crate::common::webgpu_weights::pad_lora_even_rank(&a_raw, &b_raw, n, k, rank);
-                    let a_words = crate::common::webgpu_weights::f16_words_f32(&a_pad).ok_or_else(|| err(format!("{name}: past f16's range")))?;
-                    let b_words = crate::common::webgpu_weights::f16_words_f32(&b_pad).ok_or_else(|| err(format!("{name}: past f16's range")))?;
-                    let (av, bv) = (gpu.vec(a_words.len()), gpu.vec(b_words.len()));
-                    gpu.upload(&av, &a_words);
-                    gpu.upload(&bv, &b_words);
-                    low.push((av, bv, padded_rank));
-                }
-            }
+            let low = upload_lora(lora, gpu, name, n, k)?;
             return Ok(Mat { w: W::Quant(q), n, k, lora: low });
         }
     }
     let (v, n, k) = crate::common::webgpu_weights::f16_matrix(w, gpu, name, lora)?;
     Ok(Mat { w: W::F16(v), n, k, lora: Vec::new() })
+}
+
+/// Load a Qwen Image 2.1 projection keeping both `turbo` and `user` LoRAs unmerged as f16 runtime side branches
+/// (`y = W x + B A x`), matching diffusers/PEFT and Viggle's official `ViggleTurboLora` guidance.
+fn qwen_matrix_as(w: &mut Weights, turbo: &mut Loras, user: &mut Loras, gpu: &ggml_rs_wgpu::WgpuBackend, name: &str, q8: bool) -> Result<QMat> {
+    let mut none = Loras::default();
+    let mut mat = matrix_as(w, &mut none, gpu, name, q8)?;
+    mat.lora = upload_lora(user, gpu, name, mat.n, mat.k)?;
+    let turbo = upload_lora(turbo, gpu, name, mat.n, mat.k)?;
+    Ok(QMat { mat, turbo })
 }
 
 /// `name` (a norm's weight) as f32 on `gpu`, plus `add`.
@@ -303,16 +336,18 @@ impl WgpuTransformer {
     }
 
     /// The transformer at `path` on GPU `device` (as CUDA counts them; OAIY_WEBGPU_ADAPTER naming one instead), with
-    /// the turbo `adapter` and `loras` merged into its weights. `progress(block)` as each block loads.
+    /// the turbo `adapter` and `loras` loaded as unmerged runtime side branches (`y = W x + B A x`). `progress(block)`
+    /// as each block loads.
     pub fn load(path: &Path, device: usize, adapter: Option<&Path>, loras: &[(PathBuf, f64)], mut progress: impl FnMut(usize)) -> Result<Self> {
         let gpu = ggml_rs_wgpu::WgpuBackend::nth(device, None).map_err(err)?;
         let mut w = Weights::open(path)?;
-        let list: Vec<(PathBuf, f64)> = adapter.map(|a| (a.to_owned(), 1.)).into_iter().chain(loras.iter().cloned()).collect();
-        let mut lora = Loras::open(&list)?;
-        if adapter.is_some() && !lora.first_adapts("transformer_blocks.0.attn.to_q") {
+        let adapter_list: Vec<(PathBuf, f64)> = adapter.map(|a| (a.to_owned(), 1.)).into_iter().collect();
+        let mut turbo = Loras::open(&adapter_list)?;
+        if adapter.is_some() && !turbo.first_adapts("transformer_blocks.0.attn.to_q") {
             candle_core::bail!("not a supported turbo adapter (expected LoRA factors for transformer_blocks.0.attn.to_q)");
         }
-        // (the blocks' matrices as Q8_0 where the card has no room for them as f16: `weights_q8`)
+        let mut user = Loras::open(loras)?;
+        // (the blocks' matrices as Q8_0 where the card has no room for them + unmerged adapters as f16: `weights_q8`)
         let block_names = ["attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0", "img_mlp.gate_layer", "img_mlp.proj", "img_mlp.out"];
         let mut f16_bytes = 0u64;
         for i in 0..BLOCKS {
@@ -320,21 +355,29 @@ impl WgpuTransformer {
                 f16_bytes += w.shape(&format!("transformer_blocks.{i}.{n}.weight"))?.iter().product::<usize>() as u64 * 2;
             }
         }
-        let q8 = weights_q8(&gpu, f16_bytes);
+        let lora_bytes: u64 = adapter
+            .into_iter()
+            .chain(loras.iter().map(|(p, _)| p.as_path()))
+            .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+            .sum();
+        let q8 = weights_q8(&gpu, f16_bytes.saturating_add(lora_bytes));
         if q8 {
             eprintln!("its transformer's {:.1} GB as f16 leave the GPU too little room: its matrices as Q8_0", f16_bytes as f64 / 1e9);
         }
-        let mut m = |name: &str| matrix(&mut w, &mut lora, &gpu, name);
+        let mut m = |name: &str| qwen_matrix_as(&mut w, &mut turbo, &mut user, &gpu, name, false);
         let (img, text1, text2) = (m("img_in")?, m("txt_in.in_layer")?, m("txt_in.out_layer")?);
         let (time1, time2) = (m("time_text_embed.timestep_embedder.linear_1")?, m("time_text_embed.timestep_embedder.linear_2")?);
         let (modulation, norm_out, out) = (m("modulation.1")?, m("norm_out.linear")?, m("proj_out")?);
-        if img.n != D || img.k != CH || modulation.n != 4 * D || norm_out.n != D || out.n != CH {
-            candle_core::bail!("not a Qwen Image 2.1 transformer (img_in {}x{}, modulation {}, norm_out {}, proj_out {})", img.n, img.k, modulation.n, norm_out.n, out.n);
+        if img.mat.n != D || img.mat.k != CH || modulation.mat.n != 4 * D || norm_out.mat.n != D || out.mat.n != CH {
+            candle_core::bail!(
+                "not a Qwen Image 2.1 transformer (img_in {}x{}, modulation {}, norm_out {}, proj_out {})",
+                img.mat.n, img.mat.k, modulation.mat.n, norm_out.mat.n, out.mat.n
+            );
         }
         let mut blocks = Vec::with_capacity(BLOCKS);
         for i in 0..BLOCKS {
             let p = format!("transformer_blocks.{i}");
-            let mut m = |name: &str| matrix_as(&mut w, &mut lora, &gpu, &format!("{p}.{name}"), q8);
+            let mut m = |name: &str| qwen_matrix_as(&mut w, &mut turbo, &mut user, &gpu, &format!("{p}.{name}"), q8);
             blocks.push(Block {
                 q: m("attn.to_q")?,
                 k: m("attn.to_k")?,
@@ -350,10 +393,22 @@ impl WgpuTransformer {
         }
         let text_norm = vector(&mut w, &gpu, "txt_in.text_norm.weight", 1.)?;
         // every block has been read once: an adapter that fit nothing is for another model
-        let lora_notes = lora.check()?;
-        let mats = [&img, &text1, &text2, &time1, &time2, &modulation, &norm_out, &out].into_iter().chain(blocks.iter().flat_map(|b| [&b.q, &b.k, &b.v, &b.o, &b.gate, &b.up, &b.down]));
-        let rank = mats.flat_map(|m| m.lora.iter().map(|l| l.2)).max().unwrap_or(0);
-        Ok(Self { gpu, rank, img, text1, text2, time1, time2, modulation, norm_out, out, text_norm, blocks, lora_notes, scratch: None })
+        let mut lora_notes = turbo.check()?;
+        lora_notes.extend(user.check()?);
+        let mats = [&img, &text1, &text2, &time1, &time2, &modulation, &norm_out, &out]
+            .into_iter()
+            .chain(blocks.iter().flat_map(|b| [&b.q, &b.k, &b.v, &b.o, &b.gate, &b.up, &b.down]));
+        let rank = mats
+            .flat_map(|m| m.mat.lora.iter().chain(&m.turbo).map(|l| l.2))
+            .max()
+            .unwrap_or(0);
+        Ok(Self { gpu, rank, adapter_enabled: true, img, text1, text2, time1, time2, modulation, norm_out, out, text_norm, blocks, lora_notes, scratch: None })
+    }
+
+    /// Toggle the turbo adapter side branches (used by Viggle's 9-step hybrid schedule to run the last 2 steps on the
+    /// base weights while keeping user LoRAs enabled).
+    pub fn set_adapter_enabled(&mut self, enabled: bool) {
+        self.adapter_enabled = enabled;
     }
 
     /// LoRA adapters that fit only in part, and what of them was left out.
@@ -372,27 +427,32 @@ impl WgpuTransformer {
         self.gpu.vec(len.max(1))
     }
 
-    /// A LoRA's running vectors for `rows` rows (nothing to speak of where no factors are kept).
+    /// A LoRA's running vectors for `rows` rows (nothing to speak of where no factors are kept; `y` always has room
+    /// for `modulation.1`'s `4 * D = 16384` single-row output when `rows == 1`).
     fn low(&self, rows: usize) -> Low {
         let rows = if self.rank == 0 { 0 } else { rows };
-        Low { t: self.vec(rows * self.rank), y: self.vec(rows * FF) }
+        let y_len = if rows == 0 { 0 } else { (rows * FF).max(4 * D) };
+        Low { t: self.vec(rows * self.rank), y: self.vec(y_len) }
     }
 
-    /// [`mul`].
-    fn mul(rec: &mut dyn ChainRecorder, m: &Mat, x: &DeviceVec, y: &DeviceVec, rows: usize, exact: bool, low: &Low) {
-        mul(rec, m, x, y, rows, exact, low)
+    /// `y = W x` with user LoRAs and (when `adapter_enabled`) the turbo adapter side branch.
+    fn qmul(&self, rec: &mut dyn ChainRecorder, m: &QMat, x: &DeviceVec, y: &DeviceVec, rows: usize, exact: bool, low: &Low) {
+        mul(rec, &m.mat, x, y, rows, exact, low);
+        if self.adapter_enabled {
+            add_lora(rec, &m.turbo, m.mat.n, m.mat.k, x, y, rows, exact, low);
+        }
     }
 
     /// The modulation of a timestep: `mods` the blocks' (`[scale, gate, scale, gate]`, each `D`) and `scale` the
     /// output norm's, from `t` (its sinusoids) through the time embedder; `time` its four vectors.
     fn time(&self, rec: &mut dyn ChainRecorder, t: &DeviceVec, time: &[DeviceVec; 4], mods: &DeviceVec, scale: &DeviceVec, low: &Low) {
         let [t1, t1s, emb, embs] = time;
-        Self::mul(rec, &self.time1, t, t1, 1, true, low);
+        self.qmul(rec, &self.time1, t, t1, 1, true, low);
         rec.mul_sigmoid(t1, t1, t1s, D);
-        Self::mul(rec, &self.time2, t1s, emb, 1, true, low);
+        self.qmul(rec, &self.time2, t1s, emb, 1, true, low);
         rec.mul_sigmoid(emb, emb, embs, D);
-        Self::mul(rec, &self.modulation, embs, mods, 1, true, low);
-        Self::mul(rec, &self.norm_out, embs, scale, 1, true, low);
+        self.qmul(rec, &self.modulation, embs, mods, 1, true, low);
+        self.qmul(rec, &self.norm_out, embs, scale, 1, true, low);
     }
 
     /// The vectors of a step of `ni` image tokens after `nt` of the prefix's (kept for the next of the same size, the
@@ -511,11 +571,11 @@ impl WgpuTransformer {
         rec.keep_groups(false);
         let r = rec.as_mut();
         r.rmsnorm_rows(&sv, &self.text_norm, &sn, nt, EPS);
-        Self::mul(r, &self.text1, &sn, &t1, nt, true, &low);
+        self.qmul(r, &self.text1, &sn, &t1, nt, true, &low);
         r.gelu(&t1, &t1g, nt * D);
-        Self::mul(r, &self.text2, &t1g, &xt, nt, true, &low);
+        self.qmul(r, &self.text2, &t1g, &xt, nt, true, &low);
         for (lv, xi, n) in &images {
-            Self::mul(r, &self.img, lv, xi, *n, true, &low);
+            self.qmul(r, &self.img, lv, xi, *n, true, &low);
         }
         // the parts into the prefix's rows: the text's projected states but its images' vision tokens, the images'
         for ((from, n, _), &at) in parts.iter().zip(&spans) {
@@ -534,9 +594,9 @@ impl WgpuTransformer {
             rec.keep_groups(false);
             let r = rec.as_mut();
             r.layernorm_mod_rows(&x, &norm, np, D, &mods, 0, None, EPS);
-            Self::mul(r, &b.q, &norm, &q, np, true, &low);
-            Self::mul(r, &b.k, &norm, &k, np, true, &low);
-            Self::mul(r, &b.v, &norm, &v, np, true, &low);
+            self.qmul(r, &b.q, &norm, &q, np, true, &low);
+            self.qmul(r, &b.k, &norm, &k, np, true, &low);
+            self.qmul(r, &b.v, &norm, &v, np, true, &low);
             r.rmsnorm_rows(&q, &b.qn, &qq, np * HEADS, EPS);
             r.rmsnorm_rows(&k, &b.kn, &kk, np * HEADS, EPS);
             r.rope_rows(&qq, np, HEADS, HD, &table, false);
@@ -553,13 +613,13 @@ impl WgpuTransformer {
                 }
                 r.copy(&atts, 0, &att, at * D, n * D);
             }
-            Self::mul(r, &b.o, &att, &o, np, true, &low);
+            self.qmul(r, &b.o, &att, &o, np, true, &low);
             r.add_gated_rows(&x, &o, np, D, &mods, D, true);
             r.layernorm_mod_rows(&x, &norm, np, D, &mods, 2 * D, None, EPS);
-            Self::mul(r, &b.gate, &norm, &g, np, true, &low);
-            Self::mul(r, &b.up, &norm, &u, np, true, &low);
+            self.qmul(r, &b.gate, &norm, &g, np, true, &low);
+            self.qmul(r, &b.up, &norm, &u, np, true, &low);
             r.silu_mul(&g, &u, &act, np * FF);
-            Self::mul(r, &b.down, &act, &o, np, true, &low);
+            self.qmul(r, &b.down, &act, &o, np, true, &low);
             r.add_gated_rows(&x, &o, np, D, &mods, 3 * D, true);
             rec.finish();
         }
@@ -583,14 +643,14 @@ impl WgpuTransformer {
         rec.keep_groups(false);
         let r = rec.as_mut();
         self.time(r, &s.t, &s.time, &s.mods, &s.scale, &s.low);
-        Self::mul(r, &self.img, &s.lat, &s.x, ni, false, &s.low);
+        self.qmul(r, &self.img, &s.lat, &s.x, ni, false, &s.low);
         let scale = 1.0 / (HD as f32).sqrt();
         for (b, pkv) in self.blocks.iter().zip(&prefix.kv) {
             r.copy(pkv, 0, &s.kv, 0, nt * ROW);
             r.layernorm_mod_rows(&s.x, &s.norm, ni, D, &s.mods, 0, None, EPS);
-            Self::mul(r, &b.q, &s.norm, &s.q, ni, false, &s.low);
-            Self::mul(r, &b.k, &s.norm, &s.k, ni, false, &s.low);
-            Self::mul(r, &b.v, &s.norm, &s.v, ni, false, &s.low);
+            self.qmul(r, &b.q, &s.norm, &s.q, ni, false, &s.low);
+            self.qmul(r, &b.k, &s.norm, &s.k, ni, false, &s.low);
+            self.qmul(r, &b.v, &s.norm, &s.v, ni, false, &s.low);
             r.rmsnorm_rows(&s.q, &b.qn, &s.qq, ni * HEADS, EPS);
             r.rmsnorm_rows(&s.k, &b.kn, &s.kk, ni * HEADS, EPS);
             r.rope_rows(&s.qq, ni, HEADS, HD, &s.table, false);
@@ -598,17 +658,17 @@ impl WgpuTransformer {
             r.store_rows(&s.kk, &s.kv, ni, D, nt, ROW, 0);
             r.store_rows(&s.v, &s.kv, ni, D, nt, ROW, D);
             r.attention_rows_full(&s.qq, &s.kv, &s.att, ni, HEADS, HEADS, HD, nt + ni, scale);
-            Self::mul(r, &b.o, &s.att, &s.o, ni, false, &s.low);
+            self.qmul(r, &b.o, &s.att, &s.o, ni, false, &s.low);
             r.add_gated_rows(&s.x, &s.o, ni, D, &s.mods, D, true);
             r.layernorm_mod_rows(&s.x, &s.norm, ni, D, &s.mods, 2 * D, None, EPS);
-            Self::mul(r, &b.gate, &s.norm, &s.g, ni, false, &s.low);
-            Self::mul(r, &b.up, &s.norm, &s.u, ni, false, &s.low);
+            self.qmul(r, &b.gate, &s.norm, &s.g, ni, false, &s.low);
+            self.qmul(r, &b.up, &s.norm, &s.u, ni, false, &s.low);
             r.silu_mul(&s.g, &s.u, &s.act, ni * FF);
-            Self::mul(r, &b.down, &s.act, &s.o, ni, false, &s.low);
+            self.qmul(r, &b.down, &s.act, &s.o, ni, false, &s.low);
             r.add_gated_rows(&s.x, &s.o, ni, D, &s.mods, 3 * D, true);
         }
         r.layernorm_mod_rows(&s.x, &s.norm, ni, D, &s.scale, 0, None, EPS);
-        Self::mul(r, &self.out, &s.norm, &s.vel, ni, false, &s.low);
+        self.qmul(r, &self.out, &s.norm, &s.vel, ni, false, &s.low);
         r.read(&s.vel);
         let vel = rec.finish().pop().ok_or_else(|| err("the step's velocity was not read"))?;
         self.scratch = Some(s);

@@ -337,6 +337,7 @@ export function parsePatch(patch: string): PatchOperation[] {
 
 /** Apply parsed hunks to LF-normalized text with 4-pass fuzzy matching. */
 export function applyHunks(before: string, hunks: readonly PatchHunk[]): ApplyHunksResult {
+  const hadTrailingNewline = before === '' || before.endsWith('\n');
   const original = before.split('\n');
   if (original[original.length - 1] === '') original.pop();
   const replacements: Array<{ start: number; oldLength: number; newLines: readonly string[] }> = [];
@@ -402,7 +403,8 @@ export function applyHunks(before: string, hunks: readonly PatchHunk[]): ApplyHu
     const r = replacements[i]!;
     lines = [...lines.slice(0, r.start), ...r.newLines, ...lines.slice(r.start + r.oldLength)];
   }
-  if (lines[lines.length - 1] !== '') lines.push('');
+  if (lines.length === 0) return { ok: true, after: '' };
+  if (hadTrailingNewline) lines.push('');
   return { ok: true, after: lines.join('\n') };
 }
 

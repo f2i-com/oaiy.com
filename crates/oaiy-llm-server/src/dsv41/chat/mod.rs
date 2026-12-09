@@ -86,7 +86,7 @@ pub fn parse_effort(v: &Json) -> Option<u32> {
         Json::Str(s) => match s.as_str() {
             "low" => Some(50),
             "medium" | "high" => Some(75),
-            "max" => Some(100),
+            "max" | "xhigh" => Some(100),
             _ => None,
         },
         Json::Int(i) if (1..=100).contains(i) => Some(*i as u32),
@@ -890,6 +890,7 @@ impl StreamParser {
                     let prefix = self.pending[..p].to_string();
                     self.literal.push(&prefix);
                     let literal = !(self.phase == Phase::Reasoning && marker == THINK_END)
+                        && marker != calls_start
                         && self.literal.contains_next_marker();
                     let shown = if !literal && marker == calls_start {
                         prefix.strip_suffix("\n\n").unwrap_or(&prefix).to_string()
@@ -1167,6 +1168,23 @@ mod tests {
         assert_eq!(shown, r"C:\dir\");
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "ping");
+
+        // 3. Unclosed backtick or code fence in content before `<｜DSML｜ calls>` must NOT suppress tool calls.
+        for prefix in ["Check `unclosed\n\n", "```js\nconst x = 1;\n\n"] {
+            let full = format!("{prefix}{call}");
+            let mut p = StreamParser::new(Mode::Chat);
+            let mut shown = String::new();
+            for ch in full.chars() {
+                for d in p.push(&ch.to_string()) {
+                    if let Delta::Content(s) = d { shown.push_str(&s); }
+                }
+            }
+            let (rest, calls) = p.finish();
+            assert!(rest.is_empty(), "{prefix}: {rest:?}");
+            assert!(!shown.contains(DSML), "{prefix}: leaked DSML in {shown:?}");
+            assert_eq!(calls.len(), 1, "{prefix}");
+            assert_eq!(calls[0].name, "ping");
+        }
     }
 
     #[test]

@@ -914,3 +914,197 @@ fn a_thought_the_model_opens_itself_is_budgeted_too() {
     let (text, counts, _) = run_fake_model(stuck(), None, 10, vec![90, 91], &[]);
     assert!(!text.contains("</think>") && !text.contains("90.91.") && counts.is_empty(), "{text}");
 }
+
+#[test]
+fn qwen4_chat_prompt_matches_official_template() {
+    let msgs = Json::parse(br#"[
+        {"role":"system","content":"","tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}}]},
+        {"role":"system","content":"Be concise."},
+        {"role":"user","content":"First"},
+        {"role":"assistant","reasoning_content":"old thought","content":"First answer"},
+        {"role":"user","content":"Second"},
+        {"role":"assistant","reasoning_content":"recent thought","content":"","tool_calls":[{"function":{"name":"lookup","arguments":"{\"q\":\"abc\"}"}}]},
+        {"role":"tool","content":"result text"}
+    ]"#).unwrap();
+
+    for (mode, effort, want_label, want_tail) in [
+        (Mode::Chat, 75, "off", "<|im_start|>assistant\n<think></think>"),
+        (Mode::Thinking, 50, "low", "<|im_start|>assistant\n<think>"),
+        (Mode::Thinking, 75, "high", "<|im_start|>assistant\n<think>"),
+        (Mode::Thinking, 100, "xhigh", "<|im_start|>assistant\n<think>"),
+    ] {
+        let encoded = chat_prompt_as(
+            msgs.as_array().unwrap(),
+            &Options { mode, effort, drop_thinking: true },
+            Pictures::Qwen4,
+        )
+        .unwrap();
+        let p = &encoded.prompt;
+        assert!(p.starts_with(&format!("<|im_start|>system\nReasoning effort is set to {want_label}.\n\n# Tools\n")), "{p}");
+        // Synthetic empty tools-holder system message is omitted; user system prompt follows the control message.
+        assert!(!p.contains("<|im_start|>system\n<|im_end|>"), "{p}");
+        assert!(p.contains("<|im_end|>\n<|im_start|>system\nBe concise.<|im_end|>\n"), "{p}");
+        // Reasoning before the last user turn is dropped when drop_thinking=true; reasoning after it is kept.
+        assert!(p.contains("<|im_start|>assistant\n<think></think>First answer<|im_end|>\n"), "{p}");
+        assert!(
+            p.contains("<|im_start|>assistant\n<think>recent thought</think><tool_call>\n<function=lookup>\n<parameter=q>\nabc\n</parameter>\n</function>\n</tool_call><|im_end|>\n"),
+            "{p}"
+        );
+        assert!(p.contains("<|im_start|>tool\nresult text\n<|im_end|>\n"), "{p}");
+        assert!(p.ends_with(want_tail), "{p}");
+    }
+
+    // With drop_thinking=false, earlier reasoning is preserved.
+    let kept = chat_prompt_as(
+        msgs.as_array().unwrap(),
+        &Options { mode: Mode::Thinking, effort: 75, drop_thinking: false },
+        Pictures::Qwen4,
+    )
+    .unwrap();
+    assert!(kept.prompt.contains("<|im_start|>assistant\n<think>old thought</think>First answer<|im_end|>\n"), "{}", kept.prompt);
+}
+
+#[test]
+fn schema_string_null_and_xml_nullable_union() {
+    let s_only = Json::parse(br#"{"type":"string"}"#).unwrap();
+    let s_arr = Json::parse(br#"{"type":["string","null"]}"#).unwrap();
+    let any_of = Json::parse(br#"{"anyOf":[{"type":"string"},{"type":"null"}]}"#).unwrap();
+    let one_of = Json::parse(br#"{"oneOf":[{"type":"null"},{"type":"integer"}]}"#).unwrap();
+    assert_eq!(schema_string_null(Some(&s_only)), (true, false));
+    assert_eq!(schema_string_null(Some(&s_arr)), (true, true));
+    assert_eq!(schema_string_null(Some(&any_of)), (true, true));
+    assert_eq!(schema_string_null(Some(&one_of)), (false, true));
+    // Deeply nested unions stop cleanly at the recursion depth cap without stack overflow.
+    let mut deep = Json::parse(br#"{"type":"string"}"#).unwrap();
+    for _ in 0..32 {
+        deep = Json::obj([("anyOf", Json::Arr(vec![deep]))]);
+    }
+    assert_eq!(schema_string_null(Some(&deep)), (false, false));
+
+    let tools = vec![Json::parse(br#"{
+        "type":"function",
+        "function":{
+            "name":"set_note",
+            "parameters":{
+                "type":"object",
+                "properties":{
+                    "label":{"type":["string","null"]},
+                    "strict":{"type":"string"},
+                    "alt":{"anyOf":[{"type":"string"},{"type":"null"}]}
+                }
+            }
+        }
+    }"#).unwrap()];
+    let xml = "<tool_call>\n<function=set_note>\n<parameter=label>\nnull\n</parameter>\n<parameter=strict>\nnull\n</parameter>\n<parameter=alt>\nnull\n</parameter>\n</function>\n</tool_call>";
+    let norm = normalize(xml, &tools).unwrap();
+    assert!(norm.contains(r#"name="label" string="false">null<"#), "nullable type array should map literal null to JSON null: {norm}");
+    assert!(norm.contains(r#"name="strict" string="true">null<"#), "plain string must stay literal string: {norm}");
+    assert!(norm.contains(r#"name="alt" string="false">null<"#), "nullable anyOf union should map literal null to JSON null: {norm}");
+}
+
+#[test]
+fn qwen4_checkpoint_positions_includes_second_turn_boundary() {
+    let im = super::real::IM;
+    // Control turn [0..6], user system turn [6..20], user turn [20..30], assistant header [30..33].
+    let mut prompt = vec![10u32; 33];
+    prompt[0] = im;
+    prompt[6] = im;
+    prompt[20] = im;
+    prompt[30] = im;
+    let stops = checkpoint_positions(&prompt, Some(im));
+    assert!(stops.contains(&6), "first boundary missing: {stops:?}");
+    assert!(stops.contains(&20), "second boundary (real system prompt end) missing: {stops:?}");
+    assert!(stops.contains(&30), "last boundary missing: {stops:?}");
+}
+
+#[test]
+fn post_think_masks_empty_eos_and_reopened_think() {
+    use super::real::{END, THINK};
+    // Prompt opens `<think>` (22 tokens total; `FakeModel::stuck` indexes by `kv.len % run.len()`,
+    // so `22 % 5 == 2` starts at `50`, then `3` (`</think>`), then three `END` attempts).
+    let stuck_eos = Some((vec![END, END, 50, 3, END], 99));
+    let (text_eos, _, done_eos) = run_fake_model(stuck_eos, None, 6, vec![], &[THINK]);
+    assert!(done_eos, "{text_eos}");
+    let (_, after_eos) = text_eos.split_once("</think>").expect("closed thought");
+    assert!(!after_eos.trim().is_empty(), "empty post-thinking EOS should be masked: {text_eos}");
+
+    // Model closes `</think>` (3) then tries to reopen `<think>` (`THINK`). Engine masks `THINK`.
+    let stuck_reopen = Some((vec![THINK, THINK, 50, 3, THINK], 99));
+    let (text_re, _, done_re) = run_fake_model(stuck_reopen, None, 6, vec![], &[THINK]);
+    assert!(done_re, "{text_re}");
+    let (_, after_re) = text_re.split_once("</think>").expect("closed thought");
+    assert!(!after_re.contains("<think>"), "reopened <think> after </think> should be masked: {text_re}");
+    assert!(!after_re.trim().is_empty(), "expected fallback answer text: {text_re}");
+}
+
+#[test]
+fn qwen_calls_preserve_embedded_closing_tags_and_thinking_off_think_end() {
+    let tools = vec![Json::parse(br#"{
+        "type":"function",
+        "function":{
+            "name":"write_file",
+            "parameters":{
+                "type":"object",
+                "properties":{
+                    "path":{"type":"string"},
+                    "content":{"type":"string"},
+                    "mode":{"enum":["overwrite","append",null]},
+                    "tag":{"const":"v1"},
+                    "extra":{}
+                }
+            }
+        }
+    }"#).unwrap()];
+    // Literal `</think>`, `</parameter>`, and `</tool_call>` inside a thinking-OFF tool argument.
+    let xml = "<tool_call>\n<function=write_file>\n<parameter=path>\n/docs.md\n</parameter>\n<parameter=content>\nClose with </think> or </parameter> or </tool_call> in prose.\n</parameter>\n<parameter=mode>\nappend\n</parameter>\n<parameter=tag>\nv1\n</parameter>\n<parameter=extra>\nplain-text\n</parameter>\n</function>\n</tool_call>";
+    let norm = Calls::Qwen.normalize_in(xml, &tools, false).expect("embedded tags should normalize");
+    assert!(norm.contains("Close with </think> or </parameter> or </tool_call> in prose."), "{norm}");
+    assert!(norm.contains(r#"name="mode" string="true">append<"#), "{norm}");
+    assert!(norm.contains(r#"name="tag" string="true">v1<"#), "{norm}");
+    assert!(norm.contains(r#"name="extra" string="true">plain-text<"#), "{norm}");
+
+    // Trailing junk after the real closing `</tool_call>` is still rejected.
+    let trailing = "<tool_call>\n<function=write_file>\n<parameter=path>\n/a.txt\n</parameter>\n</function>\n</tool_call>junk";
+    let err = Calls::Qwen.normalize_in(trailing, &tools, false).unwrap_err();
+    assert!(err.contains("unexpected suffix"), "{err}");
+
+    // Missing `</tool_call>` between two calls stops at `</function>` instead of merging across calls into duplicate parameter.
+    let merged = "<tool_call>\n<function=write_file>\n<parameter=path>\n/a.css\n</parameter>\n<parameter=content>\nbody{}\n</parameter>\n</function>\n<tool_call>\n<function=write_file>\n<parameter=path>\n/b.js\n</parameter>\n<parameter=content>\nconsole.log(1);\n</parameter>\n</function>\n</tool_call>";
+    let merged_err = Calls::Qwen.normalize_in(merged, &tools, false).unwrap_err();
+    assert!(merged_err.contains("unexpected content in function call"), "{merged_err}");
+
+    // True duplicate parameter reports the parameter and tool name.
+    let dup = "<tool_call>\n<function=write_file>\n<parameter=path>\n/a.css\n</parameter>\n<parameter=path>\n/b.css\n</parameter>\n</function>\n</tool_call>";
+    let dup_err = Calls::Qwen.normalize_in(dup, &tools, false).unwrap_err();
+    assert!(dup_err.contains("duplicate Qwen parameter `path` in `write_file`"), "{dup_err}");
+}
+
+#[test]
+fn qwen_xml_normalizes_python_booleans_for_boolean_schemas() {
+    let tools = vec![Json::parse(br#"{
+        "type": "function",
+        "function": {
+            "name": "generate_video",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "audio": { "type": "boolean" },
+                    "last": { "type": ["boolean", "null"] },
+                    "label": { "type": "string" }
+                }
+            }
+        }
+    }"#).unwrap()];
+
+    let py_bool = "<tool_call>\n<function=generate_video>\n<parameter=audio>\nFalse\n</parameter>\n<parameter=last>\nTrue\n</parameter>\n<parameter=label>\nFalse\n</parameter>\n</function>\n</tool_call>";
+    let norm = Calls::Qwen.normalize_in(py_bool, &tools, false).unwrap();
+    assert!(norm.contains("name=\"audio\" string=\"false\">false<"), "{norm}");
+    assert!(norm.contains("name=\"last\" string=\"false\">true<"), "{norm}");
+    // String properties keep their literal casing untouched.
+    assert!(norm.contains("name=\"label\" string=\"true\">False<"), "{norm}");
+
+    // Non-boolean garbage is still rejected on boolean parameters.
+    let bad = "<tool_call>\n<function=generate_video>\n<parameter=audio>\nyes\n</parameter>\n</function>\n</tool_call>";
+    let err = Calls::Qwen.normalize_in(bad, &tools, false).unwrap_err();
+    assert!(err.contains("invalid JSON parameter audio"), "{err}");
+}

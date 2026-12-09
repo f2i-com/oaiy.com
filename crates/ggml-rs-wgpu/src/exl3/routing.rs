@@ -4,7 +4,8 @@
 use super::*;
 
 /// Each row's experts summed in its own order, each weighted (as `Exl3MoeHost::forward`): `out[r, i] = sum over j < K
-/// of w[r, j] * d[r K + j, i]`, then `+ w[r, K] * sh[r, i]` (the shared expert). `p[0]`: hidden, K, rows.
+/// of w[r, j] * d[r K + j, i]`, then `+ w[r, K] * sh[r, i]` (the shared expert, skipped when `p[1].x != 0`).
+/// `p[0]`: hidden, K, rows; `p[1].x`: 1 when there is no shared expert.
 pub(crate) const WSUM_ROWS: &str = r#"
 @group(0) @binding(0) var<storage, read> d: array<f32>;
 @group(0) @binding(1) var<storage, read> sh: array<f32>;
@@ -26,13 +27,17 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let wj = w[r * (kk + 1u) + j];
         if (wj != 0.0) { acc += wj * d[(r * kk + j) * h + c]; }
     }
-    acc += w[r * (kk + 1u) + kk] * sh[r * h + c];
+    if (p[1].x == 0u) {
+        let ws = w[r * (kk + 1u) + kk];
+        if (ws != 0.0) { acc += ws * sh[r * h + c]; }
+    }
     out[i] = acc;
 }
 "#;
 
 /// [`WSUM_ROWS`] with each row's sum added to its streams (`xs[r, s] += post[r, s] * sum`, `p[0].w` streams), as
-/// `ChainRecorder::stream_apply` writes it back. `p[0]`: hidden, K, rows, streams.
+/// `ChainRecorder::stream_apply` writes it back. `p[0]`: hidden, K, rows, streams; `p[1].x`: 1 when there is no
+/// shared expert.
 pub(crate) const WSUM_APPLY: &str = r#"
 @group(0) @binding(0) var<storage, read> d: array<f32>;
 @group(0) @binding(1) var<storage, read> sh: array<f32>;
@@ -56,7 +61,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let wj = w[r * (kk + 1u) + j];
         if (wj != 0.0) { acc += wj * d[(r * kk + j) * h + c]; }
     }
-    acc += w[r * (kk + 1u) + kk] * sh[r * h + c];
+    if (p[1].x == 0u) {
+        let ws = w[r * (kk + 1u) + kk];
+        if (ws != 0.0) { acc += ws * sh[r * h + c]; }
+    }
     for (var s = 0u; s < streams; s++) {
         let at = (r * streams + s) * h + c;
         xs[at] = xs[at] + post[r * streams + s] * acc;
@@ -173,6 +181,49 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) j
 }
 "#;
 
+/// DeepSeek-V2 / Unlimited-SVG unrenormalized softmax weights (`Routing::SoftmaxUnnorm`): sums `exp(logits - max)`
+/// across ALL `n` routed experts, then writes `exp(logits[e] - max) / total * scale` for each top-`k` expert and
+/// `0.0` in the shared expert slot. `p[0]`: routed, k, bitcast<u32>(scale).
+pub(crate) const ROUTE_WEIGHTS_UNNORM: &str = r#"
+@group(0) @binding(0) var<storage, read> logits: array<f32>;
+@group(0) @binding(1) var<storage, read> jd: array<u32>;
+@group(0) @binding(6) var<storage, read_write> jobs: array<u32>;
+@group(0) @binding(7) var<storage, read_write> w: array<f32>;
+@group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
+
+var<workgroup> part: array<f32, 32>;
+
+@compute @workgroup_size(32)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) j: u32) {
+    let n = p[0].x;
+    let k = p[0].y;
+    let scale = bitcast<f32>(p[0].z);
+    let r = wg.x;
+    let lr = r * (n + 1u);
+    let mx = logits[lr + jd[2u * r * k]];
+    var local_sum = 0.0;
+    for (var e = j; e < n; e += 32u) {
+        local_sum += exp(logits[lr + e] - mx);
+    }
+    part[j] = local_sum;
+    workgroupBarrier();
+    var total = 0.0;
+    for (var i = 0u; i < 32u; i++) { total += part[i]; }
+    if (j < k) {
+        let e = jd[2u * (r * k + j)];
+        w[r * (k + 1u) + j] = exp(logits[lr + e] - mx) / total * scale;
+        let at = 4u * (r * k + j);
+        jobs[at] = 2u * e;
+        jobs[at + 1u] = r;
+        jobs[at + 2u] = 2u * e + 1u;
+        jobs[at + 3u] = r;
+    }
+    if (j == 0u) {
+        w[r * (k + 1u) + k] = 0.0;
+    }
+}
+"#;
+
 /// A row's routed experts sent to the slots a device holds them in (`map[e]`, [`NONE`] for one it does not), before
 /// [`ROUTE_SLOT_JOBS`]: an expert it does not hold weighted 0, for the host to add (its place in the jobs is slot 0's,
 /// whose output the weighted sums then pass over). A thread a pair. `p[0]`: pairs, k.
@@ -235,6 +286,88 @@ pub(crate) fn record_route(rec: &mut crate::chain::Recorder<'_>, logits: &wgpu::
     let jd = buf(&st.jobs_d);
     rec.dispatch_wide("moe-route-rank", ROUTE_RANK, [logits, &d, &d, &d, &d, &d, &jd, &drw], &words, (rows as u32, (routed as u32).div_ceil(64), 1));
     rec.dispatch_wide("moe-route-weights", ROUTE_WEIGHTS, [logits, &jd, &d, &d, &d, &d, &buf(&st.jobs_gu), &buf(&st.w)], &words, (rows as u32, 1, 1));
+}
+
+/// Single-row (`rows == 1`, `routed <= 256`, `top_k <= 32`) fully fused softmax top-k routing:
+/// writes `jobs_gu` (`[2*e, 0, 2*e+1, 0]` per rank) and renormalized softmax weights `w[0..k]` plus
+/// the shared expert's gate `w[k] = sigmoid(logits[n])` in ONE dispatch, matching [`ROUTE_RANK`] +
+/// [`ROUTE_WEIGHTS`] (ties broken by lower expert index, NaN treated as `-inf`, exponentials summed
+/// in rank order). `p[0]`: routed, top_k.
+pub(crate) const ROUTE_SOFTMAX_STEP_FUSED: &str = r#"
+@group(0) @binding(0) var<storage, read> logits: array<f32>;
+@group(0) @binding(6) var<storage, read_write> jobs_gu: array<u32>;
+@group(0) @binding(7) var<storage, read_write> w: array<f32>;
+@group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
+
+var<workgroup> vals: array<f32, 256>;
+var<workgroup> top_e: array<u32, 32>;
+var<workgroup> top_l: array<f32, 32>;
+var<workgroup> ex: array<f32, 32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_index) li: u32) {
+    let n = p[0].x;
+    let k = p[0].y;
+    if (li < n) {
+        let raw = logits[li];
+        vals[li] = select(bitcast<f32>(0xff800000u), raw, (bitcast<u32>(raw) & 0x7fffffffu) <= 0x7f800000u);
+    }
+    workgroupBarrier();
+    if (li < n) {
+        let v = vals[li];
+        var above = 0u;
+        for (var e = 0u; e < n; e++) {
+            let u = vals[e];
+            if (u > v || (u == v && e < li)) { above += 1u; }
+        }
+        if (above < k) {
+            top_e[above] = li;
+            top_l[above] = v;
+        }
+    }
+    workgroupBarrier();
+    if (li < k) {
+        let mx = top_l[0];
+        ex[li] = exp(top_l[li] - mx);
+    }
+    workgroupBarrier();
+    if (li < k) {
+        var sum = 0.0;
+        for (var i = 0u; i < k; i++) { sum += ex[i]; }
+        let e = top_e[li];
+        w[li] = ex[li] / sum;
+        let at = 4u * li;
+        jobs_gu[at] = 2u * e;
+        jobs_gu[at + 1u] = 0u;
+        jobs_gu[at + 2u] = 2u * e + 1u;
+        jobs_gu[at + 3u] = 0u;
+    }
+    if (li == 0u) {
+        w[k] = 1.0 / (1.0 + exp(-logits[n]));
+    }
+}
+"#;
+
+/// Single-dispatch fused softmax routing for `rows == 1 && routed <= 256`: writes `st.jobs_gu` and `st.w`
+/// directly (down pass reads `e = jobs_gu[4*j] >> 1`, row `j` via `Order::DownFromGu`, eliminating
+/// `jobs_d` write and one serial GPU dispatch per layer).
+pub(crate) fn record_route_softmax_step_fused(rec: &mut crate::chain::Recorder<'_>, logits: &wgpu::Buffer, st: &Step, routed: usize, top_k: usize) {
+    let buf = |v: &DeviceVec| v.inner.downcast_ref::<wgpu::Buffer>().expect("a WebGPU chain's vector").clone();
+    assert!(routed <= 256 && top_k <= 32 && top_k <= routed, "moe: the top {top_k} of {routed} experts");
+    let d = rec.gpu().dummy().clone();
+    rec.dispatch_wide("moe-route-softmax-step-fused", ROUTE_SOFTMAX_STEP_FUSED, [logits, &d, &d, &d, &d, &d, &buf(&st.jobs_gu), &buf(&st.w)], &[routed as u32, top_k as u32], (1, 1, 1));
+}
+
+/// [`record_route`] for [`ggml_rs::exl3::Routing::SoftmaxUnnorm`]: full-softmax weights times `scale`, shared weight 0.
+pub(crate) fn record_route_softmax_unnorm(rec: &mut crate::chain::Recorder<'_>, logits: &wgpu::Buffer, st: &Step, routed: usize, top_k: usize, rows: usize, scale: f32) {
+    let buf = |v: &DeviceVec| v.inner.downcast_ref::<wgpu::Buffer>().expect("a WebGPU chain's vector").clone();
+    assert!(routed <= 1024 && top_k <= 32 && top_k <= routed, "moe: the top {top_k} of {routed} experts");
+    let d = rec.gpu().dummy().clone();
+    let drw = rec.gpu().dummy_rw().clone();
+    let words = [routed as u32, top_k as u32, scale.to_bits()];
+    let jd = buf(&st.jobs_d);
+    rec.dispatch_wide("moe-route-rank", ROUTE_RANK, [logits, &d, &d, &d, &d, &d, &jd, &drw], &[routed as u32, top_k as u32], (rows as u32, (routed as u32).div_ceil(64), 1));
+    rec.dispatch_wide("moe-route-weights-unnorm", ROUTE_WEIGHTS_UNNORM, [logits, &jd, &d, &d, &d, &d, &buf(&st.jobs_gu), &buf(&st.w)], &words, (rows as u32, 1, 1));
 }
 
 /// LFM2's routing ([`ggml_rs::exl3::Routing::Sigmoid`]) on the GPU, the first of three kernels

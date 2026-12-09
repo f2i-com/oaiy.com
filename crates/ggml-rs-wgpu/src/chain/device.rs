@@ -114,6 +114,79 @@ impl WgpuBackend {
         DeviceChain::upload(self, &v, &words);
         Some(v)
     }
+
+    /// Whether this GPU supports 16x16 cooperative matrix (tensor-core) attention & matmul kernels.
+    pub fn has_coop16(&self) -> bool {
+        self.gpu.coop16()
+    }
+
+    /// Maximum single storage-buffer binding size in bytes supported by this adapter.
+    pub fn max_binding_bytes(&self) -> u64 {
+        self.gpu.limits.max_storage_buffer_binding_size as u64
+    }
+
+    /// Quantize an on-device packed f16 matrix (`[rows, cols]`, `cols % 64 == 0`, two halves per word)
+    /// directly into a GPU-resident `Q8_0` [`QuantizedTensor`] without copying weights back to the host.
+    /// Returns `None` if `cols % 64 != 0`, `Q8_0` is unsupported, or the weight budget has no room.
+    pub fn quantize_f16_to_q8_0(&self, f16_words: &DeviceVec, rows: usize, cols: usize) -> Option<QuantizedTensor> {
+        use std::sync::atomic::Ordering;
+        if rows == 0 || cols == 0 || cols % 64 != 0 || f16_words.len < rows * (cols / 2) {
+            return None;
+        }
+        let dtype = ggml_quants::GgmlType::Q8_0;
+        self.gpu.pipeline(dtype, 2)?;
+        let row_bytes = (cols / 32) * 34;
+        let limit = crate::chunk_limit(&self.gpu.limits) as usize;
+        if row_bytes > limit {
+            return None;
+        }
+        let nbytes = row_bytes.checked_mul(rows)?;
+        let prev = self.used.fetch_add(nbytes as u64, Ordering::Relaxed);
+        if prev.saturating_add(nbytes as u64) > self.budget {
+            self.used.fetch_sub(nbytes as u64, Ordering::Relaxed);
+            return None;
+        }
+        let per = (limit / row_bytes).max(1);
+        let mut chunks = Vec::with_capacity(rows.div_ceil(per));
+        let cols_pairs = cols / 64;
+        let dm = self.gpu.dummy().clone();
+        let drw = self.gpu.dummy_rw().clone();
+        let mut rec = Recorder::new(self);
+        rec.keep_groups(false);
+        let mut r = 0usize;
+        while r < rows {
+            let take = per.min(rows - r);
+            let bytes = take * row_bytes;
+            let buf = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("oaiy-weight-q8"),
+                size: bytes as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let pairs = (take * cols_pairs) as u32;
+            rec.dispatch_wide(
+                "chain-f16-to-q8-0",
+                F16_TO_Q8_0,
+                [buffer(f16_words), &dm, &dm, &dm, &dm, &dm, &buf, &drw],
+                &[r as u32, take as u32, cols as u32],
+                grid(pairs.div_ceil(256)),
+            );
+            chunks.push((buf, r as u32, take as u32));
+            r += take;
+        }
+        Box::new(rec).send();
+        let storage = crate::quant::WgpuQuant {
+            gpu: Arc::clone(&self.gpu),
+            dtype,
+            chunks,
+            row_bytes,
+            nbytes,
+            used: Some(Arc::clone(&self.used)),
+            host: false,
+            file: None,
+        };
+        Some(QuantizedTensor::from_device(Box::new(storage), vec![rows, cols]))
+    }
 }
 
 impl DeviceChain for WgpuBackend {
@@ -348,6 +421,9 @@ impl DeviceChain for WgpuBackend {
         // the selection sorts 4096 blocks' keys and indices in a workgroup's memory (32 KB, past WebGPU's default 16)
         if self.gpu.limits.max_compute_workgroup_storage_size < 32768 {
             return 0;
+        }
+        if rows >= 16 && ratio > 0 && matches!(head_dim, 64 | 128 | 256) && self.gpu.coop16() {
+            return rows.div_ceil(32) * 32 * n_h * head_dim;
         }
         rows * n_h * head_dim + rows * n_h * (keep * ratio + ratio).div_ceil(256) * (head_dim + 2)
     }

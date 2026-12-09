@@ -115,7 +115,25 @@ impl FlashNext {
     pub fn prompt_rows(&self) -> usize {
         static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
         let asked = *ASKED.get_or_init(|| std::env::var("OAIY_FN_ROWS").ok().and_then(|v| v.parse().ok()).filter(|n| (64..=1024).contains(n)));
-        asked.unwrap_or(if self.devices.len() == 1 && self.layers.iter().any(|l| l.moe.experts.part_held() || l.moe.experts.host_rest()) { 1024 } else { 512 })
+        asked.unwrap_or(
+            if self.devices.len() == 1
+                && (self.layers.iter().any(|l| l.moe.experts.part_held() || l.moe.experts.host_rest())
+                    || self.devices[0].chain().is_some_and(|c| c.has_room(2 << 30)))
+            {
+                1024
+            } else {
+                512
+            },
+        )
+    }
+
+    /// Whether a single-GPU Flash-Next instance has enough headroom to run prompt chunks through
+    /// [`Self::forward_chunks_tapped`], gaining background PLE n-gram prefetch and in-run checkpoint taps
+    /// instead of splitting extra tiny forward passes at prompt boundaries.
+    pub fn can_pipeline_single(&self) -> bool {
+        self.devices.len() == 1
+            && self.layers.iter().all(|l| !l.moe.experts.host_rest() && !l.moe.experts.on_host())
+            && self.devices[0].chain().is_some_and(|c| c.has_room(2 << 30))
     }
 
     /// Which of its cache's slots hold keys and values a token ([`Self::new_kv_cache`]'s: the attention layers' and
@@ -150,19 +168,30 @@ impl FlashNext {
     }
 
     /// QSA's vectors on `c` for runs of up to `rows` rows over a cache of `cap` positions.
-    pub(super) fn qsa_vecs(&self, c: &dyn ggml_rs::DeviceChain, rows: usize, cap: usize) -> QsaVecs {
+    pub(super) fn qsa_block_table(&self, c: &dyn ggml_rs::DeviceChain, cap: usize) -> ggml_rs::DeviceVec {
+        let cfg = &self.config;
+        let blocks = cap / cfg.index_ratio;
+        let table = c.vec((blocks * cfg.rope_dim).max(1));
+        if blocks > 0 {
+            c.upload(&table, &self.rope_table_of((0..blocks).map(|j| j * cfg.index_ratio)));
+        }
+        table
+    }
+
+    pub(super) fn qsa_vecs(&self, c: &dyn ggml_rs::DeviceChain, rows: usize, cap: usize, cached_table: Option<&ggml_rs::DeviceVec>, has_pooled_cache: bool) -> QsaVecs {
         let cfg = &self.config;
         let (ratio, id, keep) = (cfg.index_ratio, cfg.index_dim, cfg.index_budget / cfg.index_ratio);
         let blocks = cap / ratio;
         let v = |n: usize| c.vec(n.max(1));
-        let table = v(blocks * cfg.rope_dim);
-        c.upload(&table, &self.rope_table_of((0..blocks).map(|j| j * ratio)));
+        let table = cached_table
+            .filter(|t| t.len >= (blocks * cfg.rope_dim).max(1))
+            .cloned()
+            .unwrap_or_else(|| self.qsa_block_table(c, cap));
         QsaVecs {
             rows,
             iq: v(rows * cfg.index_heads * id),
             iqn: v(rows * cfg.index_heads * id),
-            pooled: v(blocks * id),
-            pooledn: v(blocks * id),
+            pooledn: v(if has_pooled_cache { 0 } else { blocks * id }),
             table,
             scores: v(rows * blocks),
             list: v(rows * keep),
@@ -235,6 +264,7 @@ impl FlashNext {
         rec.rmsnorm_rows(&ev, &mc.enorm, &en, rows, eps);
         rec.exl3_rows(fc_e, &en, &e2, rows);
         let xv = ggml_rs::DeviceVec { len: rows * s * h, inner: Arc::clone(&x.inner) };
+        // Global RMSNorm across all `streams * hidden` elements matches the Qwen4Exp MTP reference (llama.cpp #33723).
         rec.rmsnorm_rows(&xv, &mc.hnorm, &hn, rows, eps);
         rec.exl3_rows(fc_h, &hn, &xs, rows * s);
         let ones = v(rows * s);
@@ -289,12 +319,13 @@ impl FlashNext {
         // entries from the streams' first row on; before it, the run of true ones if it reaches it, else none
         if g.owner != kv.id || g.valid < hid_at || g.valid > n {
             g.start = hid_at;
+            g.valid = hid_at;
         }
         g.owner = kv.id;
         let dev = |rows: usize| {
             mc.devs[rows - 1].get_or_init(|| {
                 let v = |n: usize| c.vec(rows * n);
-                MtpDev { dv: chain_dev(c, cfg, st.rank, rows, 1), e: v(h), en: v(h), e2: v(h), hin: v(s * h), hn: v(s * h), att: v(qh), q1: c.vec(qh) }
+                MtpDev { dv: chain_dev(c, cfg, st.rank, rows, 1), e: v(h), en: v(h), e2: v(h), hin: v(s * h), hn: v(s * h) }
             })
         };
         let one = dev(1);
@@ -312,9 +343,7 @@ impl FlashNext {
             c.upload(&dv.table, &self.rope_table(at, rows));
             let mut rec = c.begin();
             rec.keep_groups(true);
-            // (a GGUF's head from int8 activations, as the trunk's rows take it: half a draft's GPU time in f32, and
-            // a draft is only what a check then takes or refuses)
-            rec.rows_alike(true);
+            // A draft is verified by the trunk later, so let single-row steps take split DP4A kernels (`decode-split`).
             if pass == 0 {
                 rec.copy(&mc.hid, 0, &md.hin, 0, rows * s * h);
             } else {
@@ -323,46 +352,50 @@ impl FlashNext {
             // the inputs: the embedding's projection in every stream of the streams' own
             rec.rmsnorm_rows(&md.e, &mc.enorm, &md.en, rows, eps);
             rec.exl3_rows(packed(&mp.fc_e), &md.en, &md.e2, rows);
+            // Global RMSNorm across all `streams * hidden` elements matches the Qwen4Exp MTP reference (llama.cpp #33723).
             rec.rmsnorm_rows(&md.hin, &mc.hnorm, &md.hn, rows, eps);
             rec.exl3_rows(packed(&mp.fc_h), &md.hn, &dv.x, rows * s);
             rec.stream_apply(&dv.x, &md.e2, &mc.ones, rows, s, h);
             let hc = |rec: &mut dyn ChainRecorder, hcv: &HcVecs, pending: Option<(&ggml_rs::DeviceVec, &ggml_rs::DeviceVec)>, post: &ggml_rs::DeviceVec, out: &ggml_rs::DeviceVec, dv: &ChainDev, rows: usize| {
                 if let Some((y, p)) = pending {
-                    rec.stream_apply(&dv.x, y, p, rows, s, h);
+                    rec.stream_apply_rmsnorm(&dv.x, y, p, &hcv.norm, &dv.normed, rows, s, h, eps);
+                } else {
+                    rec.rmsnorm_streams(&dv.x, &hcv.norm, &dv.normed, rows, s, eps);
                 }
-                rec.rmsnorm_streams(&dv.x, &hcv.norm, &dv.normed, rows, s, eps);
                 hcv.project(&mut *rec, &dv.normed, &dv.t, post, &dv.logits, out, rows, s, h);
             };
-            // attention over its own cache, a row at a time from its entries' start
+            // Populate K and V cache entries for all caught-up rows, then run Q, attention, O, and MoE
+            // only on the final row (earlier rows' output streams are never read).
             hc(&mut *rec, &mc.attn_hc, None, &dv.post, &dv.y_in, dv, rows);
-            rec.exl3_rows(packed(&mp.q), &dv.y_in, &dv.qfull, rows);
             rec.exl3_rows(packed(&mp.k), &dv.y_in, &dv.k, rows);
             rec.exl3_rows(packed(&mp.v), &dv.y_in, &dv.v, rows);
-            rec.copy_cols(&dv.qfull, &dv.q, rows * nh, hd, 2 * hd, 0);
-            rec.copy_cols(&dv.qfull, &dv.gate, rows * nh, hd, 2 * hd, hd);
-            rec.rmsnorm_rows(&dv.q, &mc.q_norm, &dv.qn, rows * nh, eps);
             rec.rmsnorm_rows(&dv.k, &mc.k_norm, &dv.kn, rows * nkv, eps);
-            rec.rope_partial_rows(&dv.qn, rows, nh, hd, rot, &dv.table);
             rec.rope_partial_rows(&dv.kn, rows, nkv, hd, rot, &dv.table);
             rec.store_rows(&dv.kn, &g.layer, rows, kvd, at, row, 0);
             rec.store_rows(&dv.v, &g.layer, rows, kvd, at, row, kvd);
-            for r in 0..rows {
-                rec.copy(&dv.qn, r * qh, &md.q1, 0, qh);
-                rec.attention(&md.q1, &g.layer, &g.out, nh, nkv, hd, g.start.min(at + r), at + r + 1, g.cap, scale);
-                rec.copy(&g.out, 0, &md.att, r * qh, qh);
-            }
-            rec.mul_sigmoid(&md.att, &dv.gate, &dv.gated, rows * qh);
-            rec.exl3_rows(packed(&mp.o), &dv.gated, &dv.y_out, rows);
-            // the experts, their write the layer's output streams
-            hc(&mut *rec, &mc.mlp_hc, Some((&dv.y_out, &dv.post)), &dv.post2, &dv.y2_in, dv, rows);
-            mc.router.mul(&mut *rec, cfg.experts + 1, h, &dv.y2_in, &dv.router, rows);
-            assert!(rec.moe_routed_into(mp.experts.as_ref(), &dv.y2_in, &dv.x, &dv.post2, &dv.router, cfg.top_k, rows, s), "the prediction layer's experts route on their GPU");
-            // the last row's streams (the next pass's input), collapsed, then the head: the next draft
+            let last_r = rows - 1;
+            let od = &one.dv;
             if rows > 1 {
-                rec.copy(&dv.x, (rows - 1) * s * h, &one.dv.x, 0, s * h);
+                rec.copy(&dv.y_in, last_r * h, &od.y_in, 0, h);
+                rec.copy(&dv.x, last_r * s * h, &od.x, 0, s * h);
+                rec.copy(&dv.post, last_r * s, &od.post, 0, s);
+                rec.copy(&dv.table, last_r * rot, &od.table, 0, rot);
             }
-            hc(&mut *rec, &mc.mixer, None, &one.dv.post, &one.dv.mixed, &one.dv, 1);
-            rec.exl3_rows(chain_packed(&self.head)?, &one.dv.mixed, &one.dv.head, 1);
+            rec.exl3_rows(packed(&mp.q), &od.y_in, &od.qfull, 1);
+            rec.copy_cols(&od.qfull, &od.q, nh, hd, 2 * hd, 0);
+            rec.copy_cols(&od.qfull, &od.gate, nh, hd, 2 * hd, hd);
+            rec.rmsnorm_rows(&od.q, &mc.q_norm, &od.qn, nh, eps);
+            rec.rope_partial_rows(&od.qn, 1, nh, hd, rot, &od.table);
+            rec.attention(&od.qn, &g.layer, &g.out, nh, nkv, hd, g.start.min(at + last_r), at + last_r + 1, g.cap, scale);
+            rec.mul_sigmoid(&g.out, &od.gate, &od.gated, qh);
+            rec.exl3_rows(packed(&mp.o), &od.gated, &od.y_out, 1);
+            // the experts on the last row alone, writing its output streams (the next pass's input)
+            hc(&mut *rec, &mc.mlp_hc, Some((&od.y_out, &od.post)), &od.post2, &od.y2_in, od, 1);
+            mc.router.mul(&mut *rec, cfg.experts + 1, h, &od.y2_in, &od.router, 1);
+            assert!(rec.moe_routed_into(mp.experts.as_ref(), &od.y2_in, &od.x, &od.post2, &od.router, cfg.top_k, 1, s), "the prediction layer's experts route on their GPU");
+            // the last row's streams collapsed, then the head: the next draft
+            hc(&mut *rec, &mc.mixer, None, &od.post, &od.mixed, od, 1);
+            rec.exl3_rows(chain_packed(&self.head)?, &od.mixed, &od.head, 1);
             // the draft and its probability under the layer (the largest logit's share of their exponentials)
             rec.argmax_softmax(&one.dv.head, &mc.best);
             rec.read(&mc.best);

@@ -656,7 +656,7 @@ export class Preview {
       if (target.kind === 'app') {
         if (target.root && !key.startsWith(`${target.root}/`)) return;
         const rel = target.root ? key.slice(target.root.length + 1) : key;
-        if (!/(^|\/)(manifest\.json|permission\.json|\.htaccess|Cargo\.toml)$|\.(ui|html?|logic|js|mjs|cjs|jsx|ts|tsx|mts|vue|py|php|phtml|rs|sql|db|sqlite|sqlite3|xdb|css|json|svg)$|(^|\/)(assets|backend|server|db|database|migrations)\//i.test(rel)) return;
+        if (!/(^|\/)(manifest\.json|permission\.json|\.htaccess|Cargo\.toml)$|\.(ui|html?|logic|js|mjs|cjs|jsx|ts|tsx|mts|vue|py|php|phtml|rs|sql|db|sqlite|sqlite3|xdb|css|json|svg|exe|dll|swf|zbc|apk|dex|jar|class|ipa|macho|mdb|accdb|xlsx|xlsm|xlsb|xls|pbip|pbix|pbit|bas|cls|frm|vba)$|(^|\/)(app|assets|backend|server|db|database|migrations)\//i.test(rel)) return;
       } else if (target.kind === 'model') {
         // A .glb is all there is to it; a .gltf also reads its folder.
         const folder = target.path.includes('/') ? `${target.path.slice(0, target.path.lastIndexOf('/'))}/` : '';
@@ -1141,9 +1141,9 @@ export class Preview {
     this.showProblems();
   }
 
-  /** The app's files as the frame takes them: its text files by path, and the rest (pictures, sounds, fonts, SQLite .db, WASM) as base64. */
+  /** The app's files as the frame takes them: its text files by path, and the rest (pictures, sounds, fonts, SQLite .db, WASM, extension binaries) as base64. */
   private appSource(root: string): { client: Record<string, string>; assets: Record<string, string> } {
-    const BINARY_ASSET_EXT = /\.(?:db|db-wal|db-shm|db-journal|sqlite|sqlite3|wasm|png|jpe?g|gif|webp|avif|ico|bmp|mp3|wav|ogg|m4a|mp4|webm|woff2?|ttf|otf|glb|fbx|stl|zip|gz|br|pdf|bin)$/i;
+    const BINARY_ASSET_EXT = /\.(?:db|db-wal|db-shm|db-journal|sqlite|sqlite3|wasm|png|jpe?g|gif|webp|avif|ico|bmp|mp3|wav|ogg|m4a|mp4|webm|woff2?|ttf|otf|glb|fbx|stl|zip|gz|br|pdf|bin|exe|dll|swf|zbc|apk|dex|jar|class|ipa|macho|mdb|accdb|xlsx|xlsm|xlsb|xls|pbip|pbix|pbit)$/i;
     const client: Record<string, string> = {};
     const assets: Record<string, string> = {};
     for (const [path, data] of appFiles(this.vfs, root)) {
@@ -1437,6 +1437,9 @@ export class Preview {
           link.drawn = true;
           if (this.settleTimer) clearTimeout(this.settleTimer);
           this.settleTimer = setTimeout(() => void opened(), DRAWN_GRACE_MS);
+        } else if (data?.type === 'status') {
+          const msg = typeof (data as { message?: unknown }).message === 'string' ? (data as { message: string }).message : '';
+          if (msg) this.setStatus(msg, 'busy');
         } else if (data?.type === 'error' && data.phase === 'runtime') {
           // The app is drawn and something in it failed: a problem of a running app (the banner, "Fix with agent"),
           // not an app that could not be opened.
@@ -1473,6 +1476,8 @@ export class Preview {
           if (outside) this.linkBar.show(outside);
         }
       };
+      const hostOrigin = typeof location !== 'undefined' && location.origin && location.origin !== 'null' ? location.origin : undefined;
+      const hostName = typeof location !== 'undefined' && location.hostname ? location.hostname : undefined;
       frame.contentWindow!.postMessage(
         // dark: OAIY's own theme (the dashboard's choice in its window), which the system's setting need not be.
         { type: 'formlogic:init', client, assets, appId, dark: theme() === 'dark', ...(web
@@ -1482,6 +1487,16 @@ export class Preview {
               python: true,
               storage: this.storage.get(webStorageKey) ?? {},
               storageLimits: { value: 4 * 1024 * 1024, entries: 1000, map: 32 * 1024 * 1024, input: 4 * 1024 * 1024 + 4096, queued: 32 * 1024 * 1024 },
+              extensionRuntime: {
+                hostKind: 'oaiy',
+                usageMode: 'personal-noncommercial',
+                ...(hostOrigin ? { allowedOrigin: hostOrigin } : {}),
+                ...(hostName ? { hostname: hostName } : {}),
+                allowExperimental: true,
+                showLicenseNotice: true,
+                compactLicenseNotice: true,
+                requireLicenseAcceptance: false,
+              },
             }
           : { engine: 'zipp-web-python', zippWasm: bytes!.slice(0) }) },
         '*',

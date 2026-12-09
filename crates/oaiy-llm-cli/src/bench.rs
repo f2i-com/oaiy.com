@@ -503,26 +503,34 @@ fn bench_gguf(o: &Opts) -> i32 {
     };
     r.prompt_tokens = ids.len() as u64;
 
-    // -- prefill: one standalone forward over the prompt, timed on its own.
-    let kv_len = (ids.len() + o.max_tokens as usize + 8).max(2048);
+    // -- prefill: one standalone forward over the prompt, timed on its own
+    // (excluding KV cache allocation and drop).
+    let kv_len = (ids.len() + o.max_tokens as usize + 8).max(o.ctx as usize).max(2048);
     let stats0 = model.expert_cache_stats();
-    let t = Instant::now();
-    {
+    let prefill_ms = {
         let mut kv = model.new_kv_cache(kv_len);
         r.kv_bytes = vec![kv.size_bytes() as u64];
         model.backend().synchronize();
+        let t = Instant::now();
         let logits = model.forward(&ids, &mut kv);
         model.backend().synchronize();
+        let elapsed = t.elapsed().as_secs_f64() * 1000.0;
         drop(logits);
-    }
-    r.prefill_ms = Some(t.elapsed().as_secs_f64() * 1000.0);
+        if let Some(e) = model.expert_stream_error() {
+            eprintln!("\nexpert stream: {e}");
+            return 1;
+        }
+        elapsed
+    };
+    r.prefill_ms = Some(prefill_ms);
     r.prefill_tokens_per_second =
-        Some(ids.len() as f64 / (r.prefill_ms.unwrap() / 1000.0).max(1e-9));
+        Some(ids.len() as f64 / (prefill_ms / 1000.0).max(1e-9));
 
-    // -- decode: the generate iterator (its creation re-prefills; that cost
-    // is part of TTFT, not of the steady-state inter-token samples).
+    // -- decode: the generate iterator with an appropriately sized KV cache
+    // (its creation re-prefills; that cost is part of TTFT, not of steady-state inter-token samples).
+    let mut decode_kv = model.new_kv_cache(kv_len);
     let t_gen = Instant::now();
-    let mut iter = model.generate(&ids, sample_params(o), o.max_tokens as usize);
+    let mut iter = model.generate_with_kv(&ids, sample_params(o), o.max_tokens as usize, &mut decode_kv);
     model.backend().synchronize();
     let setup_ms = t_gen.elapsed().as_secs_f64() * 1000.0;
     let mut it_ms: Vec<f64> = Vec::new();
@@ -656,7 +664,7 @@ pub fn write_route_trace(
 
 /* ---- entry --------------------------------------------------------------- */
 
-/// `oaiy-llm bench MODEL.gguf [-n N] [--budget N] [--cuda] [--json [FILE]]`
+/// `oaiy-llm bench MODEL.gguf [-n N] [--ctx N] [--budget N] [--webgpu] [--json [FILE]]`
 ///
 /// `--json` alone prints the schema JSON to stdout; `--json FILE` (rewritten
 /// to `--json-out FILE` by cmd_bench's pre-scan) writes it to a file and

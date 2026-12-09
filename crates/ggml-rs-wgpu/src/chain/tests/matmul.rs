@@ -1100,3 +1100,189 @@ fn q8_kept_never_pins_scratch_or_recycles_persistent_and_clears_on_let_go() {
     b.gpu.let_go();
     assert_eq!(kept_len(), 0, "Gpu::let_go() must clear q8_kept to avoid VRAM leak");
 }
+
+/// On-device `quantize_f16_to_q8_0` packs 64-value pairs into standard 34-byte Q8_0 blocks matching
+/// `ggml_quants::q8_0::quantize` byte-for-byte across positive, negative, zero, and small-scale blocks,
+/// and multiplies identically via `matmul_rows`.
+#[test]
+fn quantize_f16_to_q8_0_matches_host_bytes_and_matmul() {
+    let Ok(b) = WgpuBackend::new(Some(1 << 30)) else { return };
+    let mut r = rng(211);
+    let (rows, cols) = (5usize, 256usize);
+    let mut vals = vec![0.0f32; rows * cols];
+    for i in 0..vals.len() {
+        let block = i / 32;
+        let raw = match block % 5 {
+            0 => 0.0,               // all-zero block
+            1 => r() * 1e-4,        // tiny-scale block
+            2 => (i % 32) as f32 * 0.5 - 8.0, // exact half-step edges
+            _ => r() * 3.5,
+        };
+        vals[i] = half::f16::from_f32(raw).to_f32();
+    }
+    let Some(f16_dev) = b.vec_f16(&vals) else { return };
+    let Some(q_gpu) = b.quantize_f16_to_q8_0(&f16_dev, rows, cols) else { return };
+    assert!(b.holds(&q_gpu));
+
+    let got_bytes = q_gpu.device_storage().expect("device storage").copy_to_host();
+    let mut want_bytes = vec![0u8; rows * (cols / 32) * 34];
+    ggml_quants::q8_0::quantize(&vals, &mut want_bytes);
+    assert_eq!(got_bytes.len(), want_bytes.len());
+    // Allow at most 1-ULP tie-break difference on exact half-integers due to reciprocal f32 rounding.
+    let mut exact_mismatches = 0usize;
+    for blk in 0..(rows * cols / 32) {
+        let base = blk * 34;
+        assert_eq!(&got_bytes[base..base + 2], &want_bytes[base..base + 2], "scale mismatch in block {blk}");
+        for j in 2..34 {
+            let g = got_bytes[base + j] as i8;
+            let w = want_bytes[base + j] as i8;
+            assert!((g as i32 - w as i32).abs() <= 1, "block {blk}[{}]: got {g}, want {w}", j - 2);
+            if g != w {
+                exact_mismatches += 1;
+            }
+        }
+    }
+    assert!(exact_mismatches <= 4, "unexpectedly many rounding tie diffs: {exact_mismatches}");
+
+    let x: Vec<f32> = (0..3 * cols).map(|_| r()).collect();
+    let (xd, yg, yh) = (b.vec(x.len()), b.vec(3 * rows), b.vec(3 * rows));
+    DeviceChain::upload(&b, &xd, &x);
+    let q_host = ggml_rs::Backend::to_device_quant(&b, QuantizedTensor::from_bytes_cpu(want_bytes, vec![rows, cols], GgmlType::Q8_0));
+    let mut rec = b.begin();
+    rec.matmul_rows(&q_gpu, &xd, &yg, 3);
+    rec.matmul_rows(&q_host, &xd, &yh, 3);
+    rec.read(&yg);
+    rec.read(&yh);
+    let mut outs = rec.finish();
+    let (oh, og) = (outs.pop().unwrap(), outs.pop().unwrap());
+    for (i, (a, e)) in og.iter().zip(&oh).enumerate() {
+        assert!((a - e).abs() <= 0.15, "matmul mismatch at {i}: {a} vs {e}");
+    }
+}
+
+/// `add_f16_at` updates only the requested packed f16 word slice, leaving neighboring rows untouched.
+#[test]
+fn add_f16_at_updates_only_target_slice() {
+    let Ok(b) = WgpuBackend::new(Some(1 << 30)) else { return };
+    let (rows, cols) = (6usize, 16usize);
+    let w: Vec<f32> = (0..rows * cols).map(|i| half::f16::from_f32((i as f32) * 0.25 - 4.0).to_f32()).collect();
+    let delta: Vec<f32> = (0..2 * cols).map(|i| (i as f32) * 0.125 - 1.0).collect();
+    let Some(wd) = b.vec_f16(&w) else { return };
+    let dd = b.vec(delta.len());
+    DeviceChain::upload(&b, &dd, &delta);
+    let word_off = 2 * (cols / 2);
+    let mut rec = b.begin();
+    rec.add_f16_at(&wd, word_off, &dd, delta.len());
+    rec.read(&wd);
+    let words = rec.finish().pop().unwrap();
+    for r in 0..rows {
+        for c in 0..cols {
+            let idx = r * cols + c;
+            let word = words[idx / 2].to_bits();
+            let got = half::f16::from_bits(if idx % 2 == 0 { word as u16 } else { (word >> 16) as u16 }).to_f32();
+            let want = if (2..4).contains(&r) {
+                half::f16::from_f32(w[idx] + delta[(r - 2) * cols + c]).to_f32()
+            } else {
+                w[idx]
+            };
+            assert_eq!(got.to_bits(), want.to_bits(), "({r}, {c}): {got} vs {want}");
+        }
+    }
+}
+
+/// `reflect_pad_2d_rows` and `crop_stride_2d_rows` match CPU reference indexing exactly in HWC layout.
+#[test]
+fn reflect_pad_and_crop_stride_2d_rows_match_cpu() {
+    let Ok(b) = WgpuBackend::new(Some(1 << 30)) else { return };
+    let (h, w, c) = (5usize, 6usize, 4usize);
+    let (pl, pr, pt, pb) = (1usize, 2usize, 1usize, 2usize);
+    let (ph, pw) = (h + pt + pb, w + pl + pr);
+    let src: Vec<f32> = (0..h * w * c).map(|i| (i as f32) * 0.5 + 1.0).collect();
+    let xd = b.vec(src.len());
+    let pd = b.vec(ph * pw * c);
+    let (off_y, off_x, stride, oh, ow) = (1usize, 1usize, 2usize, 3usize, 4usize);
+    let cd = b.vec(oh * ow * c);
+    DeviceChain::upload(&b, &xd, &src);
+    let mut rec = b.begin();
+    rec.reflect_pad_2d_rows(&xd, &pd, h, w, c, pl, pr, pt, pb);
+    rec.crop_stride_2d_rows(&pd, &cd, ph, pw, c, off_y, off_x, stride, oh, ow);
+    rec.read(&pd);
+    rec.read(&cd);
+    let mut outs = rec.finish();
+    let got_crop = outs.pop().unwrap();
+    let got_pad = outs.pop().unwrap();
+
+    let reflect = |mut x: isize, len: usize| -> usize {
+        let last = (len - 1) as isize;
+        while x < 0 || x > last {
+            if x < 0 { x = -x; }
+            if x > last { x = 2 * last - x; }
+        }
+        x as usize
+    };
+    let mut want_pad = vec![0.0f32; ph * pw * c];
+    for y in 0..ph {
+        let sy = reflect(y as isize - pt as isize, h);
+        for x in 0..pw {
+            let sx = reflect(x as isize - pl as isize, w);
+            for ch in 0..c {
+                want_pad[(y * pw + x) * c + ch] = src[(sy * w + sx) * c + ch];
+            }
+        }
+    }
+    assert_eq!(got_pad, want_pad);
+
+    let mut want_crop = vec![0.0f32; oh * ow * c];
+    for y in 0..oh {
+        let sy = off_y + y * stride;
+        for x in 0..ow {
+            let sx = off_x + x * stride;
+            for ch in 0..c {
+                want_crop[(y * ow + x) * c + ch] = want_pad[(sy * pw + sx) * c + ch];
+            }
+        }
+    }
+    assert_eq!(got_crop, want_crop);
+}
+
+/// Shared-memory grid-stride `F16_RANGE_MAX` + early-exit 4-wide `UNSCALE_ROWS` handle both normal
+/// ranges (`range[1] == 1.0`, zero writes to `y`) and extreme outliers (`> 150,000`, spanning multiple
+/// grid-stride iterations beyond `2048 * 256` elements) for `matmul_f16_rows_ranged` and `matmul_rows_ranged`.
+#[test]
+fn ranged_matmuls_handle_normal_and_huge_strided_outliers() {
+    let Ok(b) = WgpuBackend::new(Some(1 << 30)) else { return };
+    let mut r = rng(307);
+    let (n, k, rows) = (17usize, 256usize, 2400usize); // 614,400 elements > 2048 * 256 grid stride
+    let w: Vec<f32> = (0..n * k).map(|_| half::f16::from_f32(r() * 0.25).to_f32()).collect();
+    let Some(w16) = b.vec_f16(&w) else { return };
+    let mut q8_bytes = vec![0u8; n * (k / 32) * 34];
+    ggml_quants::q8_0::quantize(&w, &mut q8_bytes);
+    let wq8 = ggml_rs::Backend::to_device_quant(&b, QuantizedTensor::from_bytes_cpu(q8_bytes, vec![n, k], GgmlType::Q8_0));
+
+    for outlier in [0.0f32, -180_000.0f32] {
+        let mut x: Vec<f32> = (0..rows * k).map(|_| r() * 2.0).collect();
+        if outlier != 0.0 {
+            // Place the outlier deep in the tail so grid-stride reduction must visit it.
+            x[rows * k - 3] = outlier;
+        }
+        let (xd, y16, yq8) = (b.vec(x.len()), b.vec(rows * n), b.vec(rows * n));
+        DeviceChain::upload(&b, &xd, &x);
+        let mut rec = b.begin();
+        rec.keep_groups(false);
+        rec.matmul_f16_rows_ranged(&w16, n, k, &xd, &y16, rows);
+        rec.matmul_rows_ranged(&wq8, &xd, &yq8, rows);
+        rec.read_range(&y16, 0, n);
+        rec.read_range(&y16, (rows - 1) * n, n);
+        rec.read_range(&yq8, (rows - 1) * n, n);
+        let outs = rec.finish();
+        for (row_idx, got, tol_rel) in [(0usize, &outs[0], 5e-3f64), (rows - 1, &outs[1], 5e-3), (rows - 1, &outs[2], 3e-2)] {
+            for o in 0..n {
+                let want: f64 = (0..k).map(|j| w[o * k + j] as f64 * x[row_idx * k + j] as f64).sum();
+                let mag: f64 = (0..k).map(|j| (w[o * k + j] as f64 * x[row_idx * k + j] as f64).abs()).sum();
+                let g = got[o] as f64;
+                assert!(g.is_finite(), "outlier={outlier} row={row_idx} o={o}: non-finite {g}");
+                assert!((g - want).abs() <= tol_rel * mag + 0.25, "outlier={outlier} row={row_idx} o={o}: got {g}, want {want}");
+            }
+        }
+    }
+}

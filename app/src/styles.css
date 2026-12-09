@@ -993,7 +993,7 @@ pre.tool-arg-value, .tool pre, .thinking pre { margin: 0; padding: 7px 9px; whit
 .tool-empty { font-size: 12px; color: var(--faint); }
 .tool-more { align-self: flex-start; margin-top: 5px; height: 24px; padding: 0 9px; border-radius: var(--r-sm); font-size: 11.5px; color: var(--accent-text); background: transparent; border-color: var(--border); }
 .tool.draft pre { max-height: 180px; margin: 0 10px 10px; }
-.tool-image { display: block; max-width: 100%; max-height: 320px; margin-top: 6px; border: 1px solid var(--border); border-radius: var(--r-sm); }
+.tool-image { display: block; max-width: 100%; max-height: 320px; margin-top: 6px; border: 1px solid var(--border); border-radius: var(--r-sm); background: repeating-conic-gradient(#8882 0% 25%, transparent 0% 50%) 50% / 16px 16px; }
 details.tool.auto summary .tool-name { font-style: italic; }
 /* A text the agent sent, as a text. */
 .tool.sms-out { align-self: flex-start; max-width: 92%; border-radius: var(--r-tail) var(--r-bubble) var(--r-bubble) var(--r-bubble); border-color: color-mix(in srgb, var(--accent) 26%, var(--border)); background: color-mix(in srgb, var(--accent) 7%, var(--panel)); }
@@ -1922,7 +1922,7 @@ button.stat-pill:hover:not(:disabled) {
 .media-name { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 .clickable { cursor: pointer; }
 .media-name.clickable:hover { text-decoration: underline; }
-.msg-attachments .media-thumb img, .presented .media-thumb img { max-width: 220px; max-height: 160px; border-radius: var(--r-ctl); border: 1px solid var(--border); display: block; }
+.msg-attachments .media-thumb img, .presented .media-thumb img { max-width: 220px; max-height: 160px; border-radius: var(--r-ctl); border: 1px solid var(--border); display: block; background: repeating-conic-gradient(#8882 0% 25%, transparent 0% 50%) 50% / 16px 16px; }
 .msg-attachments .media.compact, .presented .media.compact { display: flex; flex-direction: column; gap: 2px; max-width: 100%; }
 .msg-attachments audio, .presented audio { width: min(300px, 100%); height: 36px; }
 .msg-attachments video, .presented video { max-width: min(320px, 100%); max-height: 220px; border-radius: var(--r-ctl); }

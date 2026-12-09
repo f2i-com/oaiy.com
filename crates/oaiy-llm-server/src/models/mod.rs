@@ -48,10 +48,12 @@ pub(crate) fn needs_tool_precision(body: &oaiy_engine::json::Json) -> bool {
 pub enum Kind {
     /// Qwen hybrid with original EXL3 trellis safetensors.
     OrcaSaq,
-    /// Qwen3.8-Flash-Next (`qwen4_exp`) with EXL3 trellis safetensors.
+    /// Qwen3.8-Flash-Next (`qwen4_exp`) or Qwen4-MoE (`qwen4_moe`) checkpoint folder (EXL3, BF16/F16/F32, or FP8 safetensors).
     FlashNext,
     /// Thinking Machines Lab Inkling-2 / Inkling-2-Mini native safetensors checkpoint directory.
     Inkling2,
+    /// Baidu Unlimited-SVG / DeepSeek-OCR (`deepseek_vl_v2` `use_mla=false`) safetensors checkpoint directory.
+    UnlimitedSvg,
     /// `dsv41-cuda`: a safetensors checkpoint directory with Engram tables.
     Deepseek,
     /// `llm`: a GGUF file, or a directory holding one.
@@ -65,6 +67,7 @@ impl Kind {
         if orcasaq_checkpoint(path) { return Kind::OrcaSaq; }
         if flashnext_checkpoint(path) { return Kind::FlashNext; }
         if crate::llm::arch::inkling2::safetensors::is_inkling2_checkpoint(path) { return Kind::Inkling2; }
+        if crate::engines::unlimited_svg::is_unlimited_svg_checkpoint(path) { return Kind::UnlimitedSvg; }
         // (DeepSeek-V4.1 from a GGUF, llama.cpp's `deepseek41`: the DeepSeek engine reads it)
         if crate::dsv41::gguf_file::backbone(path).is_some() { return Kind::Deepseek; }
         if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
@@ -134,6 +137,9 @@ pub enum Flavour {
     /// Thinking Machines Lab Inkling-2 / Inkling-2-Mini (GGUF or native safetensors):
     /// native `<|message_*|>` / `<|content_*|>` chat template, tool declarations, and optional vision (`bool`).
     Inkling2(Arc<tokenizer::Tokenizer>, bool),
+    /// Baidu Unlimited-SVG / DeepSeek-OCR (`deepseek_vl_v2` `use_mla=false`): plain prompt with DeepEncoder
+    /// image tokens (`bool`: vision enabled). Preserves the 3,463 non-special SVG added tokens verbatim.
+    UnlimitedSvg(Arc<crate::dsv41::tokenizer::Tokenizer>, bool),
     /// A dense GGUF (Llama, Mistral, Qwen2, Qwen3, Gemma 3 / 3n / 4): its own architecture's template, whether its
     /// own template opens the reply on an empty thought channel (see `dense_prompt`), the marker a picture
     /// stands as in its prompt where it reads pictures (Gemma 4's `<|image|>`, with its vision projector), and the
@@ -144,7 +150,7 @@ pub enum Flavour {
 impl Flavour {
     pub fn encode(&self, text: &str) -> Vec<u32> {
         match self {
-            Self::Deepseek(t) => t.encode(text),
+            Self::Deepseek(t) | Self::UnlimitedSvg(t, _) => t.encode(text),
             // `llm` applies BOS through the template, so not again here.
             Self::Gguf(t, _) | Self::Qwen(t, _) | Self::Chatml(t, _) | Self::Lfm2(t) | Self::Inkling2(t, _) | Self::Dense(t, ..) => t.encode(text, false).unwrap_or_default(),
         }
@@ -157,7 +163,7 @@ impl Flavour {
             Self::Qwen(..) | Self::Chatml(..) => Some("<|image_pad|>"),
             Self::Gguf(_, marker) | Self::Dense(_, _, _, marker, _) => *marker,
             Self::Inkling2(_, true) => Some(crate::engines::inkling2::IMAGE_PLACEHOLDER),
-            Self::Inkling2(_, false) | Self::Lfm2(_) => None,
+            Self::Inkling2(_, false) | Self::UnlimitedSvg(_, _) | Self::Lfm2(_) => None,
         }
     }
 
@@ -167,6 +173,10 @@ impl Flavour {
         let keep = self.written_picture();
         match self {
             Self::Deepseek(t) => t.literal(text, keep).into_owned(),
+            // Unlimited-SVG carries 3,463 `special: false` SVG added tokens (`<svg`, `<path`, `</svg>`, ...);
+            // `dsv41::Tokenizer::literal()` would split them. Control markers (BOS/EOS and unbacked `<image>`)
+            // are stripped on the joined message body inside `engines::unlimited_svg::chat_prompt`.
+            Self::UnlimitedSvg(_, _) => text.to_owned(),
             Self::Gguf(t, _) | Self::Qwen(t, _) | Self::Chatml(t, _) | Self::Lfm2(t) | Self::Inkling2(t, _) | Self::Dense(t, ..) => t.literal(text, keep).into_owned(),
         }
     }
@@ -176,6 +186,9 @@ impl Flavour {
     /// byte, and a template added later is held to this too.
     fn literal_json(&self, value: &oaiy_engine::json::Json) -> oaiy_engine::json::Json {
         use oaiy_engine::json::Json;
+        if matches!(self, Self::UnlimitedSvg(_, _)) {
+            return value.clone();
+        }
         match value {
             Json::Str(s) => Json::Str(self.literal(s)),
             Json::Arr(items) => Json::Arr(items.iter().map(|v| self.literal_json(v)).collect()),
@@ -185,7 +198,7 @@ impl Flavour {
                     .map(|(k, v)| {
                         let held = match k.as_str() {
                             "arguments" => self.literal_arguments(v, 2),
-                            "content" | "content_blocks" => sealed_parts(self.literal_json(v)),
+                            "content" | "content_blocks" | "reasoning_content" | "reasoning" => sealed_parts(self.literal_json(v)),
                             _ => self.literal_json(v),
                         };
                         (self.literal(k), held)
@@ -234,6 +247,7 @@ impl Flavour {
             Self::Chatml(_, system) => crate::engines::qwen::chatml_prompt(msgs, opts, system.as_deref()),
             Self::Lfm2(_) => crate::engines::lfm2::chat_prompt(msgs, opts),
             Self::Inkling2(_, allow_images) => crate::engines::inkling2::chat_prompt(msgs, opts, *allow_images),
+            Self::UnlimitedSvg(_, allow_images) => crate::engines::unlimited_svg::chat_prompt(msgs, *allow_images),
             Self::Gguf(_, marker) => {
                 // The same messages through `llm`'s GLM template. `reasoning
                 // effort` maps onto the three the reference Jinja accepts; the
@@ -284,6 +298,7 @@ impl Flavour {
         match self {
             Self::Qwen(_, crate::engines::qwen::Pictures::Qwen3Vl)
             | Self::Inkling2(_, _)
+            | Self::UnlimitedSvg(_, _)
             | Self::Dense(_, _, _, _, Some(_)) => false,
             Self::Dense(_, arch, _, _, None) => *arch == crate::llm::Architecture::Qwen3,
             Self::Deepseek(_) => {
@@ -617,7 +632,16 @@ fn host_free() -> Option<u64> {
 
 /// a vision tower made on its GPU now and the host's copy of its matrices let go (`MmProj::
 /// keep_on_device`: one copy of the tower, the GPU's, not the GPU's and the host's): what the load's line says of it.
-pub(crate) fn on_device_only(mm: &mut crate::llm::MmProj) -> String {
+pub(crate) fn has_builtin_vision(path: &Path) -> bool {
+    path.is_dir()
+        && path.join("preprocessor_config.json").is_file()
+        && std::fs::read(path.join("config.json"))
+            .ok()
+            .and_then(|b| oaiy_engine::json::Json::parse(&b).ok())
+            .is_some_and(|c| c.get("vision_config").is_some())
+}
+
+fn on_device_only(mm: &mut crate::llm::MmProj) -> String {
     match mm.keep_on_device() {
         0 => String::new(),
         bytes => format!(" (its tower on the GPU alone: {:.1} GB of the host's copy let go)", bytes as f64 / 1e9),
@@ -778,8 +802,8 @@ impl Models {
             }
         }
         for name in opts.vision_projectors.keys() {
-            if !specs.iter().any(|s| &s.name==name && matches!(s.kind, Kind::Gguf | Kind::OrcaSaq | Kind::FlashNext | Kind::Inkling2 | Kind::Deepseek)) {
-                return Err(Error::Arg(format!("vision projector {name} must name a configured GGUF, OrcaSAQ, Flash-Next, Inkling-2 or DeepSeek-V4.1 model")));
+            if !specs.iter().any(|s| &s.name==name && matches!(s.kind, Kind::Gguf | Kind::OrcaSaq | Kind::FlashNext | Kind::Inkling2 | Kind::UnlimitedSvg | Kind::Deepseek)) {
+                return Err(Error::Arg(format!("vision projector {name} must name a configured GGUF, OrcaSAQ, Flash-Next, Inkling-2, Unlimited-SVG or DeepSeek-V4.1 model")));
             }
         }
         for name in opts.tool_expert_sources.keys().chain(opts.tools_experts.iter().map(|_| &opts.name)) {
@@ -823,7 +847,7 @@ impl Models {
         let models = self.specs.iter().map(|s| Json::obj([
             ("model",Json::str(&s.name)),
             ("loaded",Json::Bool(loaded.as_deref()==Some(&s.name))),
-            ("vision_configured",Json::Bool(self.opts.vision && (self.opts.vision_projectors.contains_key(&s.name) || s.kind == Kind::Inkling2))),
+            ("vision_configured",Json::Bool(self.opts.vision && (self.opts.vision_projectors.contains_key(&s.name) || matches!(s.kind, Kind::Inkling2 | Kind::UnlimitedSvg) || (matches!(s.kind, Kind::FlashNext) && has_builtin_vision(&s.path))))),
             ("timing",timings.get(&s.name).cloned().unwrap_or(Json::Null)),
         ])).collect();
         Json::obj([("models",Json::Arr(models)),("resident_model_limit",Json::Int(1)),
@@ -949,7 +973,7 @@ impl Models {
             #[cfg(feature = "webgpu")]
             Kind::FlashNext => self.load_flashnext_portable(&spec),
             #[cfg(not(feature = "webgpu"))]
-            Kind::OrcaSaq | Kind::FlashNext => Err(Error::Arg(format!("{} is an EXL3 checkpoint, which needs the CUDA or the WebGPU build", spec.name))),
+            Kind::OrcaSaq | Kind::FlashNext => Err(Error::Arg(format!("{} is a Qwen4 / EXL3 checkpoint, which needs the WebGPU build", spec.name))),
             // DeepSeek-V4.1's CPU model with its dense trunk on any GPU through WebGPU (else the CPU).
             #[cfg(feature = "webgpu")]
             Kind::Deepseek => self.load_deepseek_portable(&spec),
@@ -959,6 +983,7 @@ impl Models {
                 spec.name
             ))),
             Kind::Inkling2 => self.load_inkling2_safetensors(&spec),
+            Kind::UnlimitedSvg => self.load_unlimited_svg(&spec),
             Kind::Gguf => self.load_gguf(&spec),
         }
         .map_err(|e| format!("loading {}: {e}", spec.name))?;
@@ -1041,6 +1066,7 @@ impl Models {
             gemma_vision: None,
             glm_vision: None,
             inkling_vision: None,
+            unlimited_svg_vision: None,
             image_token_id: None,
             local_images: o.local_images_or_default(self.loopback),
         }
@@ -1051,6 +1077,9 @@ impl Models {
     /// adapters and no vision tower (both CUDA's); conversations set aside in host RAM as on CUDA.
     #[cfg(feature = "webgpu")]
     fn load_flashnext_portable(&self, spec: &Spec) -> Result<Live> {
+        if crate::engines::flashnext::detect_safetensors(&spec.path) {
+            return self.load_flashnext_safetensors(spec);
+        }
         let o = &self.opts;
         // Every adapter for the alias, applied together, each at its strength (else the alias's).
         let default_strength = o.lora_strengths.get(&spec.name).copied().unwrap_or(1.0);
@@ -1200,6 +1229,11 @@ impl Models {
         };
         let (jobs, rx) = std::sync::mpsc::channel();
         let park = crate::engines::qwen::park::budget(o.park_gb, ggml_rs_wgpu::host_memory().map(|(free, _)| free as u64));
+        let pictures = if model.config.is_qwen4 {
+            crate::engines::qwen::Pictures::Qwen4
+        } else {
+            crate::engines::qwen::Pictures::Qwen
+        };
         let mut e = crate::engines::qwen::QwenEngine::new(crate::engines::qwen::Hybrid::Flash(Box::new(model)), projector, max_seq, !o.quiet && !o.silent).park_up_to(park).repetition_guard(o.repetition_guard);
         // Its prompt states on the disk (a whole state of its cache at a prompt's boundaries): a conversation, or a
         // system prompt, is not read again by the next process to load the model. The states are this checkpoint's
@@ -1209,8 +1243,12 @@ impl Models {
             fp = disk::fnv(spec.path.as_os_str().as_encoded_bytes(), fp);
             let mut files: Vec<_> = std::fs::read_dir(&spec.path)?
                 .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.extension().is_some_and(|x| x == "safetensors" || x == "json"))
+                .filter(|p| p.extension().is_some_and(|x| x == "safetensors" || x == "json" || x == "model"))
                 .collect();
+            let compat_tok = spec.path.join("tokenizer-compat").join("tokenizer.json");
+            if compat_tok.is_file() {
+                files.push(compat_tok);
+            }
             files.sort();
             for p in files {
                 let meta = std::fs::metadata(&p)?;
@@ -1226,7 +1264,273 @@ impl Models {
             }
         }
         let thread = std::thread::Builder::new().name("flashnext-model".into()).spawn(move || e.run(rx))?;
-        Ok(Live { name: spec.name.clone(), jobs, thread, cfg: Arc::new(cfg), flavour: Arc::new(Flavour::Qwen(tok, crate::engines::qwen::Pictures::Qwen)) })
+        Ok(Live { name: spec.name.clone(), jobs, thread, cfg: Arc::new(cfg), flavour: Arc::new(Flavour::Qwen(tok, pictures)) })
+    }
+
+    /// Base (BF16/F16/F32) or block-scaled FP8 Qwen4-MoE / Qwen3.8-Flash-Next safetensors checkpoint
+    /// read directly in place (e.g. `Qwen/Qwen4-35B-A3B` and `Qwen/Qwen4-35B-A3B-FP8`).
+    /// Its n-gram table and token embeddings stay on disk; routed experts run on WebGPU (`Kind::BF16`/`Kind::F16`,
+    /// caching cold experts in pinned host RAM when VRAM alone is too small) or stream straight from disk
+    /// (`SafetensorsDiskExperts`) when VRAM + free RAM cannot hold them all.
+    #[cfg(feature = "webgpu")]
+    fn load_flashnext_safetensors(&self, spec: &Spec) -> Result<Live> {
+        use crate::engines::flashnext::gguf_file::ExpertBlocks;
+        use crate::engines::flashnext::safetensors_file::{self, ExpertMode, HostLinear};
+        use std::sync::atomic::Ordering::Relaxed;
+        let o = &self.opts;
+        if o.lora_adapters.contains_key(&spec.name) {
+            return Err(Error::Arg(format!("{}: LoRA adapters are not yet applied to unquantized/FP8 Qwen4 safetensors", spec.name)));
+        }
+        let devices = self.devices_of(spec);
+        let picked = crate::engines::backend::open(o, &devices)?;
+        self.say(format!("{} runs on {} (safetensors read in place)", spec.name, picked.label));
+        let wgpu = picked.backend.as_any().downcast_ref::<ggml_rs_wgpu::WgpuBackend>();
+        let others: Vec<Arc<ggml_rs_wgpu::WgpuBackend>> = wgpu
+            .map(|b| crate::engines::backend::others(o, &devices, b))
+            .unwrap_or_default()
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        let gpus: Vec<&ggml_rs_wgpu::WgpuBackend> = wgpu.into_iter().chain(others.iter().map(|g| g.as_ref())).collect();
+        let backends: Vec<Arc<dyn ggml_rs::Backend>> = std::iter::once(Arc::clone(&picked.backend))
+            .chain(others.iter().map(|g| Arc::clone(g) as Arc<dyn ggml_rs::Backend>))
+            .collect();
+        let tower_backend = backends.last().map(Arc::clone);
+
+        let (routed_bytes, layers) = safetensors_file::routed_expert_layout(&spec.path)?;
+        let mtp_present = safetensors_file::has_mtp(&spec.path);
+        let mtp_asked = o.mtp.contains(&spec.name) && mtp_present;
+        if o.mtp.contains(&spec.name) && !mtp_present {
+            self.say(format!("{}: --mtp asked for, but checkpoint has no MTP layer", spec.name));
+        }
+        let mtp_bytes: u64 = if mtp_asked { routed_bytes / layers.max(1) as u64 + (1 << 29) } else { 0 };
+        let base_reserve = safetensors_file::dense_bytes(&spec.path)? / backends.len().max(1) as u64 + (1 << 30);
+        // `lm_head` and the optional MTP block live on the last GPU.
+        let reserve_for = |d: usize| base_reserve + if d + 1 == gpus.len() { mtp_bytes } else { 0 };
+        let gpu_room: u64 = gpus
+            .iter()
+            .enumerate()
+            .map(|(d, g)| g.usage().1.saturating_sub(g.usage().0).saturating_sub(reserve_for(d)))
+            .sum();
+        let ram_raw = ggml_rs_wgpu::host_memory().map_or(0, |(free, _)| free as u64);
+        let ram_free = if o.ram_gb > 0 {
+            let cap = (o.ram_gb as u64).saturating_mul(1 << 30);
+            if ram_raw > 0 { cap.min(ram_raw) } else { cap }
+        } else {
+            ram_raw
+        };
+        let disk_stream = match std::env::var("OAIY_FN_TIERED").ok().as_deref() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => routed_bytes > gpu_room + ram_free / 4 * 3,
+        };
+        let float = |device: usize, values: Vec<f32>, n: usize, k: usize| match gpus.get(device).copied() {
+            Some(b) => b.half_linear(values, n, k),
+            None => HostLinear::new(values, n, k),
+        };
+        let part = !disk_stream
+            && !gpus.is_empty()
+            && gpus.iter().all(|g| g.host_weights())
+            && routed_bytes <= ram_free / 10 * 8
+            && std::env::var("OAIY_EXPERT_CACHE").map_or(true, |v| v != "0");
+        let none = std::env::var_os("OAIY_EXPERTS_ON_HOST").is_some();
+        let allowance: Vec<u64> = gpus
+            .iter()
+            .enumerate()
+            .map(|(d, g)| if none { 0 } else { g.usage().1.saturating_sub(g.usage().0).saturating_sub(reserve_for(d)) })
+            .collect();
+        let placed: Vec<std::sync::atomic::AtomicU64> = gpus.iter().map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+        let shares: Vec<std::sync::atomic::AtomicUsize> = gpus.iter().map(|_| std::sync::atomic::AtomicUsize::new(0)).collect();
+        let experts = |device: usize, e: ExpertBlocks| -> Result<Box<dyn ggml_rs::exl3::Experts>> {
+            let data = ggml_rs_wgpu::quant::moe::QuantExpertsData {
+                hidden: e.hidden,
+                ff: e.ff,
+                experts: e.experts,
+                gate: e.gate,
+                up: e.up,
+                down: e.down,
+                shared: Some(e.shared),
+                routing: ggml_rs::exl3::Routing::Softmax,
+            };
+            match gpus.get(device) {
+                Some(b) => {
+                    let shared = (3 * data.hidden * data.ff * 4) as u64;
+                    let bytes = (data.gate.1.len() + data.up.1.len() + data.down.1.len()) as u64 + shared;
+                    let (here, routed) = (layers.div_ceil(gpus.len()) as u64, routed_bytes / gpus.len() as u64);
+                    let asked: Option<usize> = std::env::var("OAIY_EXPERT_SLOTS").ok().and_then(|v| v.parse().ok());
+                    let fits = asked.is_none() && allowance[device] >= here * shared + routed;
+                    let scratch: u64 = if gpus.len() == 1 { 5 << 28 } else { 1 << 29 };
+                    let share = allowance[device].saturating_sub(here * shared + scratch) as f64 / routed.max(1) as f64;
+                    if part && !fits {
+                        let slots = asked.unwrap_or((data.experts as f64 * share * 0.98) as usize);
+                        if slots >= 32 {
+                            shares[device].store(slots.min(data.experts) * 1024 + data.experts.min(1023), Relaxed);
+                            b.quant_experts_cached(data, slots)
+                        } else {
+                            ggml_rs_wgpu::quant::host::quant_experts_host_beside(b, data)
+                        }
+                    } else if placed[device].fetch_add(bytes, Relaxed) + bytes <= allowance[device] {
+                        let made = b.quant_experts(data);
+                        if made.as_ref().is_ok_and(|x| x.on_host()) {
+                            placed[device].fetch_sub(bytes, Relaxed);
+                        }
+                        made
+                    } else {
+                        placed[device].fetch_sub(bytes, Relaxed);
+                        ggml_rs_wgpu::quant::host::quant_experts_host_beside(b, data)
+                    }
+                }
+                None => ggml_rs_wgpu::quant::host::quant_experts_host(data),
+            }
+            .map_err(Error::Arg)
+        };
+        let load_mtp = mtp_asked && !disk_stream && (part || routed_bytes + mtp_bytes <= gpu_room || std::env::var_os("OAIY_DRAFT_OVER_HOST_LAYERS").is_some());
+        let mode = if disk_stream {
+            let fc = crate::engines::flashnext::Config::read(&spec.path)?;
+            let per_expert_f32 = (3 * fc.hidden * fc.moe_ff * 4) as u64;
+            let cache_budget = (ram_free / 2).min(32 << 30);
+            let max_experts = fc.experts.max(1);
+            let slots = std::env::var("OAIY_FN_SLOTS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(((cache_budget / (layers.max(1) as u64 * per_expert_f32.max(1))) as usize).clamp(4.min(max_experts), max_experts));
+            self.say(format!(
+                "{}: streaming {:.1} GB of routed experts directly from safetensors ({slots} cached per layer; GPU room {:.1} GB, RAM free {:.1} GB)",
+                spec.name,
+                routed_bytes as f64 / 1e9,
+                gpu_room as f64 / 1e9,
+                ram_free as f64 / 1e9
+            ));
+            ExpertMode::DiskStream { cache_slots: slots }
+        } else {
+            ExpertMode::Resident(&experts)
+        };
+        let model = safetensors_file::load(&spec.path, backends, &float, mode, load_mtp)?;
+        for (device, share) in shares.iter().enumerate() {
+            let share = share.load(Relaxed);
+            if share > 0 {
+                self.say(format!(
+                    "{}: GPU {device} holds {} of each layer's {} experts (LRU); the others read from host RAM",
+                    spec.name,
+                    share / 1024,
+                    share % 1024
+                ));
+            }
+        }
+        let warm = std::time::Instant::now();
+        if !disk_stream && model.warm_up() {
+            self.say(format!(
+                "{}: its chained steps ready in {:.1} s{}",
+                spec.name,
+                warm.elapsed().as_secs_f64(),
+                if model.drafts() { ", drafting with its MTP layer" } else { "" }
+            ));
+        }
+        let on_host = model.host_layers();
+        if on_host > 0 {
+            self.say(format!("{}: {on_host} of its {} layers' experts run on the host", spec.name, model.config.layers));
+        }
+        for (d, g) in gpus.iter().enumerate() {
+            let (used, budget) = g.usage();
+            self.say(format!(
+                "{}: {:.1} GB of weights on GPU {d} ({} at {}, budget {:.0} GB)",
+                spec.name,
+                used as f64 / 1e9,
+                g.adapter().name,
+                g.adapter().pci_bus_id,
+                budget as f64 / 1e9
+            ));
+        }
+        let tok = Arc::new(model.tokenizer.clone());
+        let builtin_vision = o.vision
+            && !o.vision_projectors.contains_key(&spec.name)
+            && has_builtin_vision(&spec.path);
+        let vision_path = o.vision.then(|| {
+            o.vision_projectors
+                .get(&spec.name)
+                .map(PathBuf::as_path)
+                .or_else(|| builtin_vision.then_some(spec.path.as_path()))
+        }).flatten();
+        // Load vision projector BEFORE auto_context so its VRAM is accounted for in KV sizing.
+        let mut qwen_vision_cfg = None;
+        let projector = match (vision_path, tower_backend) {
+            (Some(path), Some(backend)) if path.is_file() => {
+                let file = gguf::GgufFile::open(path).map_err(|e| Error::Arg(format!("{}: {e}", path.display())))?;
+                let mut mm = crate::llm::MmProj::from_gguf(&file, backend).map_err(|e| Error::Arg(format!("{}: {e}", path.display())))?;
+                let width = match &mm {
+                    crate::llm::MmProj::Qwen3Vl(q) => Some(q.projector.mm2.shape()[0]),
+                    _ => None,
+                };
+                if width != Some(model.config.hidden) {
+                    return Err(Error::Arg(format!(
+                        "{}: {} is not a projector for this model (expected width {})",
+                        spec.name,
+                        path.display(),
+                        model.config.hidden
+                    )));
+                }
+                qwen_vision_cfg = Some(mm.config().clone());
+                self.say(format!("{}: vision projector loaded from {} (576 tokens an image){}", spec.name, path.display(), on_device_only(&mut mm)));
+                Some(mm)
+            }
+            (Some(path), Some(backend)) => {
+                match crate::engines::qwen::vision::load(path, backend, model.config.hidden, None) {
+                    Ok(mut mm) => {
+                        qwen_vision_cfg = Some(mm.config().clone());
+                        self.say(format!("{}: Qwen vision tower loaded (576 tokens an image){}", spec.name, on_device_only(&mut mm)));
+                        Some(mm)
+                    }
+                    Err(e) if builtin_vision && path == spec.path.as_path() => {
+                        self.say(format!("{}: skipping built-in vision tower ({e}); running text-only", spec.name));
+                        None
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            _ => None,
+        };
+        let base = self.dense_context(model.config.context_length);
+        let most = if gpus.len() > 1 { AUTO_CTX } else { AUTO_CTX.min(crate::engines::flashnext::resident_rows()) };
+        let max_seq = self.auto_context(&spec.name, base, model.config.context_length, most, |n| {
+            model.cache_fits(n, self.activations_spare())
+        });
+        let mut cfg = self.base_cfg(spec, max_seq);
+        cfg.image_token_id = tok.token_id("<|image_pad|>");
+        cfg.qwen_vision = qwen_vision_cfg;
+        let pictures = if model.config.is_qwen4 {
+            crate::engines::qwen::Pictures::Qwen4
+        } else {
+            crate::engines::qwen::Pictures::Qwen
+        };
+        let (jobs, rx) = std::sync::mpsc::channel();
+        let park = crate::engines::qwen::park::budget(o.park_gb, ggml_rs_wgpu::host_memory().map(|(free, _)| free as u64));
+        let mut e = crate::engines::qwen::QwenEngine::new(crate::engines::qwen::Hybrid::Flash(Box::new(model)), projector, max_seq, !o.quiet && !o.silent)
+            .park_up_to(park)
+            .repetition_guard(o.repetition_guard);
+        if let Some(dir) = &o.prompt_cache {
+            let mut fp = disk::fnv(b"flashnext-safetensors-state-v1", 0);
+            fp = disk::fnv(spec.path.as_os_str().as_encoded_bytes(), fp);
+            let mut files: Vec<_> = std::fs::read_dir(&spec.path)?
+                .filter_map(|ev| ev.ok().map(|ev| ev.path()))
+                .filter(|p| p.extension().is_some_and(|x| x == "safetensors" || x == "json" || x == "model"))
+                .collect();
+            let compat_tok = spec.path.join("tokenizer-compat").join("tokenizer.json");
+            if compat_tok.is_file() {
+                files.push(compat_tok);
+            }
+            files.sort();
+            for p in files {
+                let meta = std::fs::metadata(&p)?;
+                fp = disk::fnv(p.as_os_str().as_encoded_bytes(), fp);
+                fp = disk::fnv(&meta.len().to_le_bytes(), fp);
+            }
+            match disk::DiskCache::open(dir, fp, (o.prompt_cache_gb * 1e9) as u64) {
+                Ok(cache) => e.disk = Some(cache),
+                Err(err) => self.say(format!("{}: prompt cache unavailable: {err}", spec.name)),
+            }
+        }
+        let thread = std::thread::Builder::new().name("qwen4-safetensors".into()).spawn(move || e.run(rx))?;
+        Ok(Live { name: spec.name.clone(), jobs, thread, cfg: Arc::new(cfg), flavour: Arc::new(Flavour::Qwen(tok, pictures)) })
     }
 
     /// DeepSeek-V4.1 without CUDA: the CPU model (`crate::dsv41::model`, the reference the CUDA path is tested against), its
@@ -1574,13 +1878,15 @@ impl Models {
         let gpus: Vec<&ggml_rs_wgpu::WgpuBackend> = wgpu.into_iter().chain(others.iter().map(|g| g.as_ref())).collect();
         let backends: Vec<Arc<dyn ggml_rs::Backend>> =
             std::iter::once(Arc::clone(&picked.backend)).chain(others.iter().map(|g| Arc::clone(g) as Arc<dyn ggml_rs::Backend>)).collect();
-        // (its draft layer: the GGUFs carry none, so from the same model's EXL3 checkpoint where one is named)
+        let tower_backend = backends.last().map(Arc::clone);
+        // Draft layer: prefer an explicit `--mtp-from`, else use the GGUF's own embedded NextN block if present.
         let drafting = o.mtp.contains(&spec.name);
         let mtp_from = o.mtp_from.get(&spec.name).filter(|_| drafting);
-        if drafting && mtp_from.is_none() {
+        let embedded_mtp = drafting && mtp_from.is_none() && crate::engines::flashnext::gguf_file::has_mtp(path);
+        if drafting && mtp_from.is_none() && !embedded_mtp {
             self.say(format!("{}: its GGUF has no MTP layer; name the model's EXL3 checkpoint with --mtp-from {}=DIR for it to draft", spec.name, spec.name));
         }
-        let model = flashnext_gguf_on(path, &gpus, backends, mtp_from.map(|p| p.as_path()))?;
+        let model = flashnext_gguf_on_with_mtp(path, &gpus, backends, mtp_from.map(|p| p.as_path()), embedded_mtp)?;
         let warm = std::time::Instant::now();
         if model.warm_up() {
             self.say(format!("{}: its chained steps ready in {:.1} s{}", spec.name, warm.elapsed().as_secs_f64(), if model.drafts() { ", drafting with its MTP layer" } else { "" }));
@@ -1589,7 +1895,7 @@ impl Models {
         if on_host > 0 {
             self.say(format!("{}: {on_host} of its {} layers' experts run on the host (no room on the GPU for them, or no kernel there for their type)", spec.name, model.config.layers));
         }
-        if mtp_from.is_some() && !model.drafts() {
+        if (mtp_from.is_some() || embedded_mtp) && !model.drafts() {
             let why = if on_host > 0 { "a check of drafts costs the host's experts more than the steps it saves" } else { "its MTP layer is not all on a GPU" };
             self.say(format!("{}: it does not draft: {why}", spec.name));
         }
@@ -1598,17 +1904,79 @@ impl Models {
             self.say(format!("{}: {:.1} GB of its weights on GPU {d} ({} at {}, budget {:.0} GB), the rest on the CPU", spec.name, used as f64 / 1e9, g.adapter().name, g.adapter().pci_bus_id, budget as f64 / 1e9));
         }
         let tok = Arc::new(model.tokenizer.clone());
+        let image_pad = tok.token_id("<|image_pad|>").ok_or_else(|| Error::Arg("Flash-Next tokenizer lacks image_pad".into()))?;
+        // Load vision projector BEFORE auto_context so its VRAM is accounted for in KV sizing.
+        let vision_path = o.vision.then(|| o.vision_projectors.get(&spec.name)).flatten();
+        let mut qwen_vision_cfg = None;
+        let projector = match (vision_path, tower_backend) {
+            (Some(vpath), Some(backend)) if vpath.is_file() => {
+                let file = gguf::GgufFile::open(vpath).map_err(|e| Error::Arg(format!("{}: {e}", vpath.display())))?;
+                let mut mm = crate::llm::MmProj::from_gguf(&file, backend).map_err(|e| Error::Arg(format!("{}: {e}", vpath.display())))?;
+                let width = match &mm {
+                    crate::llm::MmProj::Qwen3Vl(q) => Some(q.projector.mm2.shape()[0]),
+                    _ => None,
+                };
+                if width != Some(model.config.hidden) {
+                    return Err(Error::Arg(format!(
+                        "{}: {} is not a projector for this model (a Qwen vision tower into {} wide, where it {})",
+                        spec.name,
+                        vpath.display(),
+                        model.config.hidden,
+                        width.map_or("is not a Qwen one".to_string(), |w| format!("is into {w}"))
+                    )));
+                }
+                qwen_vision_cfg = Some(mm.config().clone());
+                self.say(format!("{}: vision projector loaded from {} (576 tokens an image){}", spec.name, vpath.display(), on_device_only(&mut mm)));
+                Some(mm)
+            }
+            (Some(vpath), Some(backend)) => {
+                let mut mm = crate::engines::qwen::vision::load(vpath, backend, model.config.hidden, None)?;
+                qwen_vision_cfg = Some(mm.config().clone());
+                self.say(format!("{}: Qwen vision tower loaded (576 tokens an image){}", spec.name, on_device_only(&mut mm)));
+                Some(mm)
+            }
+            _ => None,
+        };
         // (made longer where nobody set it and the GPUs have room, as the EXL3 checkpoint's: `load_flashnext_portable`)
         let base = self.dense_context(model.config.context_length);
         let most = if gpus.len() > 1 { AUTO_CTX } else { AUTO_CTX.min(crate::engines::flashnext::resident_rows()) };
         let max_seq = self.auto_context(&spec.name, base, model.config.context_length, most, |n| model.cache_fits(n, self.activations_spare()));
         let mut cfg = self.base_cfg(spec, max_seq);
-        cfg.image_token_id = Some(tok.token_id("<|image_pad|>").ok_or_else(|| Error::Arg("Flash-Next tokenizer lacks image_pad".into()))?);
+        cfg.image_token_id = Some(image_pad);
+        cfg.qwen_vision = qwen_vision_cfg;
+        let pictures = if model.config.is_qwen4 {
+            crate::engines::qwen::Pictures::Qwen4
+        } else {
+            crate::engines::qwen::Pictures::Qwen
+        };
         let (jobs, rx) = std::sync::mpsc::channel();
         let park = crate::engines::qwen::park::budget(o.park_gb, ggml_rs_wgpu::host_memory().map(|(free, _)| free as u64));
-        let e = crate::engines::qwen::QwenEngine::new(crate::engines::qwen::Hybrid::Flash(Box::new(model)), None, max_seq, !o.quiet && !o.silent).park_up_to(park).repetition_guard(o.repetition_guard);
+        let mut e = crate::engines::qwen::QwenEngine::new(crate::engines::qwen::Hybrid::Flash(Box::new(model)), projector, max_seq, !o.quiet && !o.silent).park_up_to(park).repetition_guard(o.repetition_guard);
+        if let Some(dir) = &o.prompt_cache {
+            let mut fp = disk::fnv(b"flashnext-gguf-state-v1", 0);
+            fp = disk::fnv(path.as_os_str().as_encoded_bytes(), fp);
+            let shard_list = gguf::GgufFile::open_streaming(path)
+                .ok()
+                .and_then(|g| {
+                    if g.n_shards() > 1 {
+                        gguf::reader::split_shard_paths(path, g.n_shards())
+                    } else {
+                        Some(vec![path.to_path_buf()])
+                    }
+                })
+                .unwrap_or_else(|| vec![path.to_path_buf()]);
+            for sp in shard_list {
+                let meta = std::fs::metadata(&sp)?;
+                fp = disk::fnv(sp.as_os_str().as_encoded_bytes(), fp);
+                fp = disk::fnv(&meta.len().to_le_bytes(), fp);
+            }
+            match disk::DiskCache::open(dir, fp, (o.prompt_cache_gb * 1e9) as u64) {
+                Ok(cache) => e.disk = Some(cache),
+                Err(err) => self.say(format!("{}: prompt cache unavailable: {err}", spec.name)),
+            }
+        }
         let thread = std::thread::Builder::new().name("flashnext-model".into()).spawn(move || e.run(rx))?;
-        Ok(Live { name: spec.name.clone(), jobs, thread, cfg: Arc::new(cfg), flavour: Arc::new(Flavour::Qwen(tok, crate::engines::qwen::Pictures::Qwen)) })
+        Ok(Live { name: spec.name.clone(), jobs, thread, cfg: Arc::new(cfg), flavour: Arc::new(Flavour::Qwen(tok, pictures)) })
     }
 
     /// Says where a GGUF model's weights are once it is loaded on a GPU ([`placement`]).
@@ -1619,6 +1987,58 @@ impl Models {
         }
         #[cfg(not(feature = "webgpu"))]
         let _ = (name, backend);
+    }
+
+    // ---------------------------------------------------------------- Unlimited-SVG
+    fn load_unlimited_svg(&self, spec: &Spec) -> Result<Live> {
+        let o = &self.opts;
+        let devices = self.devices_of(spec);
+        let picked = crate::engines::backend::open(o, &devices)?;
+        self.say(format!(
+            "{} runs on {} (Unlimited-SVG native BF16 safetensors + DeepEncoder)",
+            spec.name, picked.label
+        ));
+        let backend = Arc::clone(&picked.backend);
+        let dcfg = crate::engines::unlimited_svg::model::DecoderConfig::read(&spec.path)?;
+        let requested_ctx = if o.ctx_asked && o.ctx > 0 {
+            o.ctx.min(dcfg.max_pos.max(1))
+        } else {
+            // 0 = auto-size KV cache against remaining GPU memory after DeepEncoder + decoder weights.
+            0
+        };
+        let (eng, tok, max_seq) = crate::engines::unlimited_svg::UnlimitedSvgEngine::load(
+            &spec.path,
+            Arc::clone(&backend),
+            o.vision,
+            requested_ctx,
+            o.repetition_guard,
+            !o.quiet && !o.silent,
+        )?;
+        self.say_placement(&spec.name, backend.as_ref());
+        let mut cfg = self.base_cfg(spec, max_seq);
+        cfg.thinking = false;
+        cfg.image_token_id = Some(eng.image_token_id());
+        if o.vision {
+            let side = eng.default_image_size();
+            cfg.unlimited_svg_vision = Some(side);
+            self.say(format!(
+                "{}: built-in DeepEncoder loaded ({side}x{side} global -> {} tokens per image, ctx {max_seq})",
+                spec.name,
+                crate::engines::unlimited_svg::vision::num_image_tokens(side)
+            ));
+        }
+        let (jobs, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("unlimited-svg".into())
+            .spawn(move || eng.run(rx))
+            .map_err(Error::Io)?;
+        Ok(Live {
+            name: spec.name.clone(),
+            jobs,
+            thread,
+            cfg: Arc::new(cfg),
+            flavour: Arc::new(Flavour::UnlimitedSvg(tok, o.vision)),
+        })
     }
 
     // ---------------------------------------------------------------- Inkling-2
@@ -2289,15 +2709,17 @@ fn orcasaq_checkpoint(path: &Path) -> bool {
     })
 }
 
-/// A Qwen3.8-Flash-Next checkpoint (`qwen4_exp`, EXL3). Read here so a build without CUDA
-/// still recognises one and says why it cannot serve it.
+/// A Qwen3.8-Flash-Next or Qwen4-MoE checkpoint (`qwen4_exp` / `qwen4_moe`, EXL3, base BF16/F16/F32, or FP8).
+/// Read here so a build without WebGPU still recognises one and says why it cannot serve it.
 fn flashnext_checkpoint(path: &Path) -> bool {
     std::fs::read(path.join("config.json")).ok().and_then(|b| oaiy_engine::json::Json::parse(&b).ok()).is_some_and(|c| {
-        c.get("model_type").and_then(oaiy_engine::json::Json::as_str) == Some("qwen4_exp")
-            && c.get("quantization_config")
-                .and_then(|q| q.get("quant_method"))
-                .and_then(oaiy_engine::json::Json::as_str)
-                == Some("exl3")
+        let mt = c.get("model_type").and_then(oaiy_engine::json::Json::as_str);
+        let qm = c
+            .get("quantization_config")
+            .and_then(|q| q.get("quant_method"))
+            .and_then(oaiy_engine::json::Json::as_str);
+        matches!(mt, Some("qwen4_exp" | "qwen4_exp_text" | "qwen4_moe" | "qwen4_moe_text"))
+            && matches!(qm, None | Some("exl3" | "fp8"))
     })
 }
 
@@ -2514,37 +2936,65 @@ fn gpu_selection_adapts_to_single_device() {
 /// whole layers' experts are on the host (a chain runs those between the layer's submits).
 #[cfg(feature = "webgpu")]
 pub(crate) fn flashnext_gguf_on(path: &Path, gpus: &[&ggml_rs_wgpu::WgpuBackend], backends: Vec<Arc<dyn ggml_rs::Backend>>, mtp_from: Option<&Path>) -> Result<crate::engines::flashnext::FlashNext> {
-    use crate::engines::flashnext::gguf_file::{dense_bytes, experts_layout, load, ExpertBlocks};
-    let on = |device: usize| gpus.get(device).copied().ok_or_else(|| "no GPU to hold it".to_string());
-    let quant = |device: usize, w: ggml_rs::QuantizedTensor| on(device)?.quant_linear(w);
-    let float = |device: usize, values: Vec<f32>, n: usize, k: usize| on(device)?.half_linear(values, n, k);
-    // The prediction layer (an EXL3 checkpoint's, its experts some 1 GB at 3 bits a weight, on the last device) only
-    // where the GPUs have room for every layer's experts beside it: where some run on the host a check's rows each
-    // cost those experts a row, and drafting saved nothing (one RTX 5090, 300 tokens: 6.0 to 6.5 s drafting one to
-    // three deep where 5.75 to 6.07 without), so its room is the experts'. OAIY_DRAFT_OVER_HOST_LAYERS asks for it all
-    // the same (OAIY_DRAFTS is the drafts' depth, whatever loads).
+    flashnext_gguf_on_with_mtp(path, gpus, backends, mtp_from, false)
+}
+
+#[cfg(feature = "webgpu")]
+pub(crate) fn flashnext_gguf_on_with_mtp(
+    path: &Path,
+    gpus: &[&ggml_rs_wgpu::WgpuBackend],
+    backends: Vec<Arc<dyn ggml_rs::Backend>>,
+    mtp_from: Option<&Path>,
+    embedded_mtp: bool,
+) -> Result<crate::engines::flashnext::FlashNext> {
+    use crate::engines::flashnext::gguf_file::{dense_bytes, experts_layout, load_with_mtp, ExpertBlocks};
+    use crate::engines::flashnext::safetensors_file::HostLinear;
+    let quant = |device: usize, w: ggml_rs::QuantizedTensor| match gpus.get(device).copied() {
+        Some(b) => b.quant_linear(w),
+        None => {
+            let &[n, k] = w.shape() else { return Err(format!("unexpected quantized shape {:?}", w.shape())) };
+            let mut vals = vec![0f32; n * k];
+            ggml_quants::dequantize(w.dtype(), w.bytes(), &mut vals).map_err(|e| e.to_string())?;
+            HostLinear::new(vals, n, k)
+        }
+    };
+    let float = |device: usize, values: Vec<f32>, n: usize, k: usize| match gpus.get(device).copied() {
+        Some(b) => b.half_linear(values, n, k),
+        None => HostLinear::new(values, n, k),
+    };
+    // The prediction layer (either embedded in the GGUF or from an EXL3 checkpoint) only loads where the GPUs have
+    // room for every trunk layer's experts beside it, unless `OAIY_DRAFT_OVER_HOST_LAYERS` is set.
     let mtp_bytes: u64 = 5 << 28;
     let room: u64 = gpus.iter().map(|g| g.usage().1.saturating_sub(g.usage().0)).sum();
-    let whole = std::fs::metadata(path).map_or(0, |m| m.len());
-    // A card with no room for all its layers' experts holds the same share of each layer's, the ones last used, and
-    // its kernels read the others from the host's memory over the bus (`quant_experts_cached`): no layer's experts
-    // on the host's cores, so no trip to the host between a layer's router and its experts, and it drafts. Where
-    // the cards' kernels read the host's memory and that has room for every routed expert within 80% of what is
-    // free (they are all there, whichever the card holds); OAIY_EXPERT_CACHE=0: as before, whole layers' experts on
-    // the host's cores. OAIY_EXPERT_SLOTS=N: N of each layer's on every card whatever its room (a check's: cards
-    // that hold them all answer the same with a part held).
+    let dense = dense_bytes(path)?;
     let (routed_bytes, layers) = experts_layout(path)?;
+    let trunk_bytes = dense + routed_bytes;
     let ram = ggml_rs_wgpu::host_memory().map_or(0, |(free, _)| free as u64);
     let part = !gpus.is_empty() && gpus.iter().all(|g| g.host_weights()) && routed_bytes <= ram / 10 * 8 && std::env::var("OAIY_EXPERT_CACHE").map_or(true, |v| v != "0");
-    let mtp_from = mtp_from.filter(|_| part || whole + mtp_bytes + ((gpus.len() as u64) << 30) <= room || std::env::var_os("OAIY_DRAFT_OVER_HOST_LAYERS").is_some());
-    let reserve = dense_bytes(path)? / backends.len().max(1) as u64 + (1 << 30) + if mtp_from.is_some() { mtp_bytes } else { 0 };
-    // Each device's experts by an allowance of their own: its budget less that reserve, counted as they are placed
-    // (the layers load four at a time, each with its dense matrices: the device's own count of its weights already
-    // holds the dense ones loaded so far, and the reserve taken off that left a card 3.8 GB short of its budget).
+    let allow_mtp = !gpus.is_empty() && (part || trunk_bytes + mtp_bytes + ((gpus.len() as u64) << 30) <= room || std::env::var_os("OAIY_DRAFT_OVER_HOST_LAYERS").is_some());
+    let mtp_from = mtp_from.filter(|_| allow_mtp);
+    let load_embedded_mtp = embedded_mtp && mtp_from.is_none() && allow_mtp;
+    let base_reserve = dense / backends.len().max(1) as u64 + (1 << 30);
+    let mtp_extra = if mtp_from.is_some() || load_embedded_mtp { mtp_bytes } else { 0 };
+    // Each device's experts by an allowance of their own: its budget less that reserve (`mtp` sits on the last GPU),
+    // counted as they are placed (the layers load four at a time, each with its dense matrices: the device's own count
+    // of its weights already holds the dense ones loaded so far, and the reserve taken off that left a card 3.8 GB
+    // short of its budget).
     // (OAIY_EXPERTS_ON_HOST: no allowance, every layer's routed experts on the host: for studying what a model routes
     // to, with OAIY_HOST_ROUTE_LOG)
     let none = std::env::var_os("OAIY_EXPERTS_ON_HOST").is_some();
-    let allowance: Vec<u64> = gpus.iter().map(|g| if none { 0 } else { g.usage().1.saturating_sub(g.usage().0).saturating_sub(reserve) }).collect();
+    let allowance: Vec<u64> = gpus
+        .iter()
+        .enumerate()
+        .map(|(d, g)| {
+            if none {
+                0
+            } else {
+                let r = base_reserve + if d + 1 == gpus.len() { mtp_extra } else { 0 };
+                g.usage().1.saturating_sub(g.usage().0).saturating_sub(r)
+            }
+        })
+        .collect();
     let placed: Vec<std::sync::atomic::AtomicU64> = gpus.iter().map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
     // (a device's share of each of its layers' experts, where it holds only some: the slots and the experts, for
     // the load's line)
@@ -2591,7 +3041,7 @@ pub(crate) fn flashnext_gguf_on(path: &Path, gpus: &[&ggml_rs_wgpu::WgpuBackend]
         }
         .map_err(Error::Arg)
     };
-    let mut model = load(path, backends, &quant, &float, &experts)?;
+    let mut model = load_with_mtp(path, backends, &quant, &float, &experts, load_embedded_mtp)?;
     for (device, share) in shares.iter().enumerate() {
         let share = share.load(std::sync::atomic::Ordering::Relaxed);
         if share > 0 {

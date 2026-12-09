@@ -169,8 +169,10 @@ pub(crate) struct Recorder<'a> {
     backend: &'a WgpuBackend,
     /// Every op's dispatch, in order, run in one compute pass (a pass an op cost more than the ops).
     dispatches: Vec<Dispatch>,
-    /// What to read back once they have run: the vector, the element it starts at, a staging buffer, the length.
-    reads: Vec<(wgpu::Buffer, usize, wgpu::Buffer, usize)>,
+    /// What to read back once they have run: the vector, the element it starts at, an optional
+    /// per-read staging buffer (allocated lazily in [`Self::copy_reads`] only when not packed into
+    /// a joined buffer), and the length.
+    reads: Vec<(wgpu::Buffer, usize, Option<wgpu::Buffer>, usize)>,
     /// Whether bind groups are kept for the steps after ([`ChainRecorder::keep_groups`]).
     keep: bool,
     /// The scratch it took from the GPU's pool ([`Recorder::scratch`]), given back when it has run.
@@ -449,8 +451,7 @@ impl Recorder<'_> {
     /// A read of `len` elements of `buffer` from `offset`, as [`ChainRecorder::read_range`] records a vector's: its
     /// place among the recording's reads.
     pub(crate) fn read_of(&mut self, buffer: &wgpu::Buffer, offset: usize, len: usize) -> usize {
-        let staging = self.gpu().staging(((len.max(1) * 4) as u64).next_power_of_two().max(256));
-        self.reads.push((buffer.clone(), offset, staging, len));
+        self.reads.push((buffer.clone(), offset, None, len));
         self.reads.len() - 1
     }
 
@@ -459,19 +460,27 @@ impl Recorder<'_> {
     /// each had its own, and a card behind a link pays a round trip a mapping, TinyGPU's 50 us, nine a 9B's step); else
     /// each into its own (a prompt chunk's rows, copied out on every core).
     pub(crate) fn copy_reads(&mut self, enc: &mut wgpu::CommandEncoder) {
+        let gpu = self.gpu();
         let sizes: Vec<u64> = self.reads[self.copied..].iter().map(|r| (r.3 as u64 * 4).max(4)).collect();
         let total: u64 = sizes.iter().sum();
         let group = if sizes.len() >= 2 && total <= 8 << 20 {
-            self.joined.push((self.gpu().staging(total.next_power_of_two().max(256)), total));
+            self.joined.push((gpu.staging(total.next_power_of_two().max(256)), total));
             Some(self.joined.len() - 1)
         } else {
             None
         };
         let mut at = 0;
-        for (i, (from, offset, staging, len)) in self.reads[self.copied..].iter().enumerate() {
+        let copied = self.copied;
+        for (i, (from, offset, staging, len)) in self.reads[copied..].iter_mut().enumerate() {
             let place = group.map(|g| (g, at));
+            if place.is_none() && staging.is_none() {
+                *staging = Some(self.backend.gpu.staging(((*len).max(1) as u64 * 4).next_power_of_two().max(256)));
+            }
             if *len > 0 {
-                let (to, to_at) = place.map_or((staging, 0), |(g, at)| (&self.joined[g].0, at));
+                let (to, to_at) = match place {
+                    Some((g, at)) => (&self.joined[g].0, at),
+                    None => (staging.as_ref().expect("individual staging buffer"), 0),
+                };
                 enc.copy_buffer_to_buffer(from, (*offset * 4) as u64, to, to_at, (*len * 4) as u64);
             }
             self.places.push(place);
@@ -649,8 +658,18 @@ impl Recorder<'_> {
     /// with the read-only `dummy` buffer at binding 7 so consecutive independent wide dispatches never serialize
     /// on a false `dummy_rw` WAW hazard.
     pub(crate) fn dispatch_wide(&mut self, name: &'static str, body: &str, bufs: [&wgpu::Buffer; 8], words: &[u32], groups: (u32, u32, u32)) {
-        let rw5 = body.contains("@binding(5) var<storage, read_write>");
-        let ro7 = !rw5 && !body.contains("@binding(7)");
+        self.dispatch_wide_with(self.keep, name, body, bufs, words, groups);
+    }
+
+    /// Like [`Self::dispatch_wide`], but never caches the bind group in `chain_groups_wide`
+    /// (for ops whose uniform `words` include per-step dynamic offsets like `past` or `nb`).
+    pub(crate) fn dispatch_wide_uncached(&mut self, name: &'static str, body: &str, bufs: [&wgpu::Buffer; 8], words: &[u32], groups: (u32, u32, u32)) {
+        self.dispatch_wide_with(false, name, body, bufs, words, groups);
+    }
+
+    fn dispatch_wide_with(&mut self, keep: bool, name: &'static str, body: &str, bufs: [&wgpu::Buffer; 8], words: &[u32], groups: (u32, u32, u32)) {
+        let (pipeline, kind) = self.gpu().wide_pipeline_auto(name, body);
+        let (rw5, ro7) = (kind == 2, kind == 1);
         if rw5 {
             self.wrote(bufs[5]);
         }
@@ -659,34 +678,57 @@ impl Recorder<'_> {
             self.wrote(bufs[7]);
         }
         let dummy_ro;
-        let (pipeline, bg_layout, eff_bufs) = if rw5 {
-            (self.gpu().named_pipeline_wide_rw3(name, || body.to_string()), &self.gpu().wide_rw3_layout().0, bufs)
+        let (bg_layout, eff_bufs) = if rw5 {
+            (&self.gpu().wide_rw3_layout().0, bufs)
         } else if ro7 {
             dummy_ro = self.gpu().dummy().clone();
             let mut b = bufs;
             b[7] = &dummy_ro;
-            (self.gpu().named_pipeline_wide_ro7(name, || body.to_string()), &self.gpu().wide_ro7_layout().0, b)
+            (&self.gpu().wide_ro7_layout().0, b)
         } else {
-            (self.gpu().named_pipeline_wide(name, || body.to_string()), &self.gpu().wide_layout().0, bufs)
+            (&self.gpu().wide_layout().0, bufs)
         };
-        let key: WideKey = (Arc::as_ptr(&pipeline) as usize, eff_bufs.map(|b| b.clone()), words8(words));
-        let kept = if self.keep { self.gpu().chain_groups_wide.lock().unwrap_or_else(|p| p.into_inner()).get(&key).cloned() } else { None };
-        let group = match kept {
-            Some(group) => group,
-            None => {
-                let params = self.uniform(words);
-                let mut entries: Vec<wgpu::BindGroupEntry> = eff_bufs.iter().enumerate().map(|(i, b)| wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() }).collect();
-                entries.push(wgpu::BindGroupEntry { binding: 8, resource: params.as_entire_binding() });
-                let group = self.gpu().device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("oaiy-chain-wide"), layout: bg_layout, entries: &entries });
-                if self.keep {
+        let group = if keep {
+            let key: WideKey = (Arc::as_ptr(&pipeline) as usize, eff_bufs.map(|b| b.clone()), words8(words));
+            let kept = self.gpu().chain_groups_wide.lock().unwrap_or_else(|p| p.into_inner()).get(&key).cloned();
+            match kept {
+                Some(group) => group,
+                None => {
+                    let params = self.uniform(words);
+                    let entries = [
+                        wgpu::BindGroupEntry { binding: 0, resource: eff_bufs[0].as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: eff_bufs[1].as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: eff_bufs[2].as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 3, resource: eff_bufs[3].as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 4, resource: eff_bufs[4].as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 5, resource: eff_bufs[5].as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 6, resource: eff_bufs[6].as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 7, resource: eff_bufs[7].as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 8, resource: params.as_entire_binding() },
+                    ];
+                    let group = self.gpu().device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("oaiy-chain-wide"), layout: bg_layout, entries: &entries });
                     let mut groups = self.gpu().chain_groups_wide.lock().unwrap_or_else(|p| p.into_inner());
                     if groups.len() >= KEEP_GROUPS {
                         groups.clear();
                     }
                     groups.insert(key, group.clone());
+                    group
                 }
-                group
             }
+        } else {
+            let params = self.uniform(words);
+            let entries = [
+                wgpu::BindGroupEntry { binding: 0, resource: eff_bufs[0].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: eff_bufs[1].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: eff_bufs[2].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: eff_bufs[3].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: eff_bufs[4].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: eff_bufs[5].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: eff_bufs[6].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: eff_bufs[7].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 8, resource: params.as_entire_binding() },
+            ];
+            self.gpu().device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("oaiy-chain-wide"), layout: bg_layout, entries: &entries })
         };
         self.push((pipeline, group, groups));
     }

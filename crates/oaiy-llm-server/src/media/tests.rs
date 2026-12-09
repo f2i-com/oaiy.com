@@ -342,7 +342,7 @@ fn rejects_invalid_batches_before_creating_output() {
     for json in [
         r#"{"prompt":"x","n":0}"#,
         r#"{"prompt":"x","n":1001}"#,
-        r#"{"prompt":"x","steps":5}"#,
+        r#"{"prompt":"x","steps":8}"#,
         r#"{"prompt":"x","width":257}"#,
         r#"{"prompt":"x","output_dir":"../escape"}"#,
         r#"{"prompts":["a","b"],"n":3}"#,
@@ -515,4 +515,36 @@ fn moss_image_catalog_dispatch_takes_its_settings() {
     assert_eq!(fast.get("steps").and_then(Json::as_i64),Some(8));
     assert!(["cfg","shift","negative_prompt","uncond_skip_layers"].iter().all(|k| fast.get(k).is_none()),"{}",fast.to_json());
     let _=std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ming_image_catalog_dispatch_takes_its_settings() {
+    let mut cfg = config();
+    let root = std::env::temp_dir().join(format!("oaiy-ming-catalog-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let base = root.join("Ming-Image-0.2-Design");
+    std::fs::create_dir_all(&base).unwrap();
+    for i in 0..5 {
+        std::fs::write(root.join(format!("r{i}.png")), b"fixture").unwrap();
+    }
+    std::fs::write(
+        root.join("image.json"),
+        br#"{"default_model":"ming","models":{"ming":{"architecture":"ming-image","base":"Ming-Image-0.2-Design","steps":12,"cfg":1.0}}}"#,
+    )
+    .unwrap();
+    cfg.media_dir = Some(root.clone());
+    cfg.output_root = root.join("output");
+    let req = prepare(&cfg, &Json::parse(br#"{"prompt":"minimal geometric logo","base":"untrusted"}"#).unwrap()).unwrap();
+    assert_eq!(req.get("architecture").and_then(Json::as_str), Some("ming-image"));
+    assert_eq!(req.get("base").and_then(Json::as_str), base.to_str());
+    assert_eq!(req.get("steps").and_then(Json::as_i64), Some(12));
+    assert_eq!(req.get("cfg").and_then(Json::as_f64), Some(1.0));
+    // Accepts up to 4 references, rejects 5 and rejects non-string negative_prompt.
+    let refs4: Vec<Json> = (0..4).map(|i| Json::str(root.join(format!("r{i}.png")).to_string_lossy())).collect();
+    let edit = prepare(&cfg, &Json::obj([("prompt", Json::str("recolor green")), ("images", Json::Arr(refs4))])).unwrap();
+    assert_eq!(edit.get("images").and_then(Json::as_array).map(|a| a.len()), Some(4));
+    let refs5: Vec<Json> = (0..5).map(|i| Json::str(root.join(format!("r{i}.png")).to_string_lossy())).collect();
+    assert!(prepare(&cfg, &Json::obj([("prompt", Json::str("too many")), ("images", Json::Arr(refs5))])).is_err());
+    assert!(prepare(&cfg, &Json::parse(br#"{"prompt":"x","negative_prompt":123}"#).unwrap()).is_err());
+    let _ = std::fs::remove_dir_all(&root);
 }

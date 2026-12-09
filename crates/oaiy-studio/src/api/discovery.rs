@@ -20,6 +20,7 @@ fn operations(target: &str, spec: &str, path: &str) -> Vec<Json> {
     match (target, spec) {
         ("videos", "openai") => vec![
             sub("POST", path.into(), "create a video job (JSON: prompt, model, seconds, size, input_reference (start frame), end_image, speech {text, voice}: on a model with lip_sync the speech is generated with the picture in that voice, lips in sync; input_audio (with its transcript) is kept exactly and followed (soundtrack_mode inpaint or frozen; lip_sync: voice to speak it again in that voice instead, off to follow speech as a soundtrack))"),
+            sub("POST", format!("{path}/upscale"), "upscale a video 2× or 4× with Real-ESRGAN (JSON: video (data URL or {data, format}) or video_id, scale 2|4 (default 2), optional crf 0-51 (default 16)); returns a standard video job polled at /{id} and downloaded at /{id}/content"),
             sub("GET", path.into(), "list video jobs"),
             sub("GET", format!("{path}/{{id}}"), "poll a job: status queued | in_progress | completed | failed, progress 0-100"),
             sub("GET", format!("{path}/{{id}}/content"), "download the MP4; ?variant=thumbnail for its first frame (PNG)"),
@@ -113,8 +114,8 @@ fn names(section: Option<&Json>) -> Vec<(String, Json)> {
 
 /// The files each kind of model names, by field (what `missing_files` checks).
 const LLM_FILES: [&str; 3] = ["path", "vision_projector", "lora"];
-const IMAGE_FILES: [&str; 10] = ["base", "transformer", "safetensors_transformer", "adapter", "text_encoder", "vision", "checkpoint", "tokenizer", "vae", "distill"];
-const VIDEO_FILES: [&str; 8] = ["transformer", "text_encoder", "vae", "tokenizer", "audio_vae", "dev_transformer", "spatial_upscaler", "id_lora"];
+const IMAGE_FILES: [&str; 13] = ["base", "transformer", "safetensors_transformer", "adapter", "text_encoder", "vision", "mmproj", "connector", "pdd_heads", "checkpoint", "tokenizer", "vae", "distill"];
+const VIDEO_FILES: [&str; 11] = ["base", "transformer", "text_encoder", "vae", "tokenizer", "audio_vae", "mmproj", "connector", "dev_transformer", "spatial_upscaler", "id_lora"];
 const SPEECH_FILES: [&str; 3] = ["design", "base", "breeze"];
 const MUSIC_FILES: [&str; 2] = ["path", "language_model"];
 const SOUND_FILES: [&str; 1] = ["path"];
@@ -175,29 +176,41 @@ pub fn document(studio: &Studio, base: &str, authorized: bool) -> Json {
     let media = cfg.get("media").cloned().unwrap_or(Json::Null);
     let status = studio.llm.status();
     let loaded: Vec<String> = if status.get("state").and_then(Json::as_str) == Some("ready") {
-        status.get("models").and_then(Json::as_array).unwrap_or(&[]).iter().take(1).filter_map(Json::as_str).map(String::from).collect()
+        if let Some(resident) = status.get("resident").and_then(Json::as_str) {
+            vec![resident.to_string()]
+        } else {
+            status.get("models").and_then(Json::as_array).unwrap_or(&[]).iter().take(1).filter_map(Json::as_str).map(String::from).collect()
+        }
     } else {
         Vec::new()
     };
-    let llm_default = {
-        let d = str_or(&llm, "default_model", "");
-        let first = llm.get("models").and_then(Json::as_array).and_then(|m| m.iter().find(|m| bool_or(m, "enabled", true))).map(|m| str_or(m, "name", "").to_string());
-        if d.is_empty() { first.unwrap_or_default() } else { d.to_string() }
-    };
-    let llm_models: Vec<Json> = llm
+    let enabled_llms: Vec<&Json> = llm
         .get("models")
         .and_then(Json::as_array)
         .unwrap_or(&[])
         .iter()
         .filter(|m| bool_or(m, "enabled", true))
+        .collect();
+    let llm_default = {
+        let d = str_or(&llm, "default_model", "");
+        if !d.is_empty() && enabled_llms.iter().any(|m| str_or(m, "name", "") == d) {
+            d.to_string()
+        } else {
+            enabled_llms.first().map(|m| str_or(m, "name", "").to_string()).unwrap_or_default()
+        }
+    };
+    let llm_models: Vec<Json> = enabled_llms
+        .into_iter()
         .map(|m| {
             let name = str_or(m, "name", "");
+            let has_vision = !str_or(m, "vision_projector", "").is_empty()
+                || has_builtin_llm_vision(&studio.root, m);
             with_files(
                 Json::obj([
                     ("id", Json::str(name)),
                     ("default", Json::Bool(name == llm_default)),
                     ("loaded", Json::Bool(loaded.iter().any(|l| l == name))),
-                    ("vision", Json::Bool(!str_or(m, "vision_projector", "").is_empty())),
+                    ("vision", Json::Bool(has_vision)),
                     // set to run on the eGPU (a Mac's card in a Thunderbolt enclosure, `crate::llm::egpu`), where it is on
                     ("egpu", Json::Bool(crate::llm::egpu::assigned(&llm, name))),
                 ]),
@@ -207,25 +220,32 @@ pub fn document(studio: &Studio, base: &str, authorized: bool) -> Json {
         .collect();
     let section = |kind: &str| media.get(kind).filter(|s| bool_or(s, "enabled", true));
     let image = section("image");
-    // What a request without `model` gets: the default, else the first enabled.
+    // What a request without `model` gets: the default when enabled, else the first enabled.
     let effective = |section: Option<&Json>| {
-        let d = section.map_or("", |s| str_or(s, "default_model", "")).to_string();
-        if d.is_empty() { names(section).first().map(|(n, _)| n.clone()).unwrap_or_default() } else { d }
+        let enabled = names(section);
+        let d = section.map_or("", |s| str_or(s, "default_model", ""));
+        if !d.is_empty() && enabled.iter().any(|(n, _)| n == d) {
+            d.to_string()
+        } else {
+            enabled.first().map(|(n, _)| n.clone()).unwrap_or_default()
+        }
     };
     let image_default = effective(image);
+    let image_edit_default = crate::media::effective_image_edit_default(image);
     let image_models: Vec<Json> = names(image)
         .into_iter()
         .map(|(name, m)| {
             let arch = str_or(&m, "architecture", "qwen-image");
             let sdxl = arch == "sdxl";
-            let edits = arch == "qwen-image" || arch == "flux3-klein";
+            let edits = crate::media::image_arch_supports_edits(arch);
             let entry = Json::obj([
                 ("id", Json::str(&name)),
                 ("default", Json::Bool(name == image_default)),
+                ("edit_default", Json::Bool(edits && name == image_edit_default)),
                 ("architecture", Json::str(arch)),
                 ("edits", Json::Bool(edits)),
-                ("max_references", Json::Int(if arch == "flux3-klein" { 10 } else if edits { 3 } else { 0 })),
-                ("size_step", Json::Int(if sdxl { 64 } else if matches!(arch, "flux2-klein-4b" | "flux3-klein" | "moss-image") { 16 } else { 32 })),
+                ("max_references", Json::Int(if arch == "minimax-h3-image" { 16 } else if arch == "flux3-klein" { 10 } else if arch == "ming-image" { 4 } else if edits { 3 } else { 0 })),
+                ("size_step", Json::Int(if sdxl { 64 } else if matches!(arch, "flux2-klein-4b" | "flux3-klein" | "moss-image" | "ming-image") { 16 } else { 32 })),
                 ("default_size", Json::str(format!("{}x{}", int_or(&m, "width", 1024), int_or(&m, "height", 1024)))),
                 // (a MOSS-Image distillation's passes take none)
                 ("negative_prompt", Json::Bool(sdxl || (arch == "moss-image" && str_or(&m, "distill", "").trim().is_empty()))),
@@ -239,17 +259,27 @@ pub fn document(studio: &Studio, base: &str, authorized: bool) -> Json {
     let video_models: Vec<Json> = names(video)
         .into_iter()
         .map(|(name, m)| {
+            let fam = str_or(&m, "family", &name);
+            let is_h3 = fam == "minimax-h3";
+            let model_fps = if is_h3 { 24 } else { fps };
             let entry = Json::obj([
                 ("id", Json::str(&name)),
                 ("default", Json::Bool(name == video_default)),
-                ("family", Json::str(str_or(&m, "family", &name))),
-                ("fps", Json::Int(fps)),
-                ("max_frames", Json::Int(121)),
-                ("max_seconds", Json::Num(120.0 / fps as f64)),
-                ("max_side", Json::Int(1024)),
+                ("family", Json::str(fam)),
+                ("fps", Json::Int(model_fps)),
+                ("max_frames", Json::Int(if is_h3 { 379 } else { 121 })),
+                ("max_seconds", Json::Num(if is_h3 { 379.0 / 24.0 } else { 120.0 / model_fps as f64 })),
+                ("max_side", Json::Int(if is_h3 { 1920 } else { 1024 })),
                 ("start_image", Json::Bool(true)),
-                // Speech generated with the picture, lips in sync, in a saved voice (ID-LoRA).
-                ("lip_sync", Json::Bool(!str_or(&m, "id_lora", "").trim().is_empty())),
+                ("end_image", Json::Bool(true)),
+                // Speech/audio followed with lips in sync (ID-LoRA for LTX; native audio VAE latent conditioning for MiniMax-H3).
+                ("lip_sync", Json::Bool(if is_h3 {
+                    !str_or(&m, "audio_vae", "").trim().is_empty()
+                        || (!str_or(&m, "base", "").trim().is_empty()
+                            && crate::config::resolve(&studio.root, str_or(&m, "base", "")).join("audio_vae").exists())
+                } else {
+                    !str_or(&m, "id_lora", "").trim().is_empty()
+                })),
             ]);
             with_files(entry, missing_files(&studio.root, &m, &VIDEO_FILES))
         })
@@ -427,6 +457,7 @@ pub fn document(studio: &Studio, base: &str, authorized: bool) -> Json {
             Json::obj([
                 ("llm", Json::str(&llm_default)),
                 ("image", Json::str(&image_default)),
+                ("image_edit", Json::str(&image_edit_default)),
                 ("video", Json::str(&video_default)),
                 ("speech", Json::str(&speech_default)),
                 ("music", Json::str(&music_default)),
@@ -501,6 +532,36 @@ fn egpu_context(studio: &Studio, llm: &Json) -> Option<Json> {
     matches!(e.get("state").and_then(Json::as_str), Some("ready" | "starting")).then(|| e.get("context_tokens").cloned()).flatten()
 }
 
+fn has_builtin_llm_vision(root: &std::path::Path, model: &Json) -> bool {
+    let raw = str_or(model, "path", "");
+    if raw.is_empty() {
+        return false;
+    }
+    let path = {
+        let p = std::path::Path::new(raw);
+        if p.is_absolute() { p.to_path_buf() } else { root.join(p) }
+    };
+    if !path.is_dir() {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(path.join("config.json")) else {
+        return false;
+    };
+    let Ok(cfg) = Json::parse(&bytes) else {
+        return false;
+    };
+    let model_type = cfg.get("model_type").and_then(Json::as_str).unwrap_or("");
+    let arch_has = |needle: &str| {
+        cfg.get("architectures")
+            .and_then(Json::as_array)
+            .is_some_and(|a| a.iter().any(|v| v.as_str().is_some_and(|s| s.contains(needle))))
+    };
+    if model_type == "deepseek_vl_v2" || arch_has("DeepseekOCR") || arch_has("UnlimitedSVG") || model_type == "inkling2" {
+        return true;
+    }
+    path.join("preprocessor_config.json").is_file() && cfg.get("vision_config").is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -508,8 +569,9 @@ mod tests {
     #[test]
     fn video_and_job_routes_list_their_operations() {
         let ops = operations("videos", "openai", "/v1/videos");
-        assert_eq!(ops.len(), 5);
-        assert_eq!(ops[3].get("path").and_then(Json::as_str), Some("/v1/videos/{id}/content"));
+        assert_eq!(ops.len(), 6);
+        assert_eq!(ops[1].get("path").and_then(Json::as_str), Some("/v1/videos/upscale"));
+        assert_eq!(ops[4].get("path").and_then(Json::as_str), Some("/v1/videos/{id}/content"));
         assert_eq!(operations("images", "oaiy", "/oaiy/images")[1].get("path").and_then(Json::as_str), Some("/oaiy/images/status"));
         assert!(operations("chat", "openai", "/v1/chat/completions").is_empty());
         let ops = operations("model3d", "openai", "/v1/3d/models");
@@ -617,5 +679,55 @@ mod tests {
             assert_eq!(e.get("models").and_then(Json::as_array).map(|a| a.len()), Some(1));
         }
         assert_eq!(doc.get("defaults").and_then(|d| d.get("upscale")).and_then(Json::as_str), Some("real-esrgan-x4plus"));
+    }
+
+    #[test]
+    fn disabled_default_falls_back_to_first_enabled_model() {
+        let root = std::env::temp_dir();
+        let mut cfg = crate::config::default_json();
+        let llm = crate::models::registry::obj_mut(&mut cfg, &["llm"]).unwrap();
+        crate::util::set(llm, "models", Json::parse(br#"[{"name":"off","path":"off.gguf","enabled":false},{"name":"on","path":"on.gguf"}]"#).unwrap());
+        crate::util::set(llm, "default_model", Json::str("off"));
+        let image = crate::models::registry::obj_mut(&mut cfg, &["media", "image"]).unwrap();
+        crate::util::set(image, "models", Json::parse(br#"{"old":{"architecture":"sdxl","enabled":false},"fresh":{"architecture":"moss-image"}}"#).unwrap());
+        crate::util::set(image, "default_model", Json::str("old"));
+        let doc = document(&studio_with(&root, cfg), "http://127.0.0.1:8080", true);
+        assert_eq!(doc.get("defaults").and_then(|d| d.get("llm")).and_then(Json::as_str), Some("on"));
+        assert_eq!(doc.get("defaults").and_then(|d| d.get("image")).and_then(Json::as_str), Some("fresh"));
+        let imgs = doc.get("models").and_then(|m| m.get("image")).and_then(Json::as_array).unwrap();
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].get("default"), Some(&Json::Bool(true)));
+        let llms = doc.get("models").and_then(|m| m.get("llm")).and_then(Json::as_array).unwrap();
+        assert_eq!(llms.len(), 1);
+        assert_eq!(llms[0].get("default"), Some(&Json::Bool(true)));
+        assert_eq!(doc.get("defaults").and_then(|d| d.get("image_edit")).and_then(Json::as_str), Some(""));
+        assert_eq!(imgs[0].get("edit_default"), Some(&Json::Bool(false)));
+    }
+
+    #[test]
+    fn discovery_reports_separate_image_and_image_edit_defaults() {
+        let root = std::env::temp_dir();
+        let mut cfg = crate::config::default_json();
+        let image = crate::models::registry::obj_mut(&mut cfg, &["media", "image"]).unwrap();
+        crate::util::set(image, "models", Json::parse(br#"{
+            "moss":{"architecture":"moss-image"},
+            "qwen":{"architecture":"qwen-image"},
+            "ming":{"architecture":"ming-image"}
+        }"#).unwrap());
+        crate::util::set(image, "default_model", Json::str("moss"));
+        crate::util::set(image, "default_edit_model", Json::str("ming"));
+        let doc = document(&studio_with(&root, cfg.clone()), "http://127.0.0.1:8080", true);
+        assert_eq!(doc.get("defaults").and_then(|d| d.get("image")).and_then(Json::as_str), Some("moss"));
+        assert_eq!(doc.get("defaults").and_then(|d| d.get("image_edit")).and_then(Json::as_str), Some("ming"));
+        let imgs = doc.get("models").and_then(|m| m.get("image")).and_then(Json::as_array).unwrap();
+        let flag = |id: &str, k: &str| imgs.iter().find(|m| str_or(m, "id", "") == id).and_then(|m| m.get(k)).cloned();
+        assert_eq!(flag("moss", "default"), Some(Json::Bool(true)));
+        assert_eq!(flag("moss", "edit_default"), Some(Json::Bool(false)));
+        assert_eq!(flag("ming", "edit_default"), Some(Json::Bool(true)));
+        assert_eq!(flag("qwen", "edit_default"), Some(Json::Bool(false)));
+        // When default_edit_model is unset and default_model is T2I-only, falls back to first enabled editable model.
+        crate::util::set(crate::models::registry::obj_mut(&mut cfg, &["media", "image"]).unwrap(), "default_edit_model", Json::str(""));
+        let doc2 = document(&studio_with(&root, cfg), "http://127.0.0.1:8080", true);
+        assert_eq!(doc2.get("defaults").and_then(|d| d.get("image_edit")).and_then(Json::as_str), Some("qwen"));
     }
 }

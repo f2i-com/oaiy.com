@@ -614,8 +614,9 @@ const COOP_Q6K_AHEAD_STEP: &str = r#"let at4 = buf + lr * S4 + lh * 4u;
 const COOP_Q8_0_AHEAD_REGS: &str = r#"    var q8w = vec4<u32>();
     var q8d = 0u;"#;
 const COOP_Q8_0_AHEAD_LOAD: &str = r#"let l8 = rl * p.row_bytes + b * 34u;
-        q8w = words4_at(l8 + 2u + lh * 16u);
-        q8d = byte(l8) | (byte(l8 + 1u) << 8u);"#;
+        let dw = w[l8 >> 2u];
+        q8d = select(dw & 0xffffu, dw >> 16u, (l8 & 2u) != 0u);
+        q8w = words4_at(l8 + 2u + lh * 16u);"#;
 const COOP_Q8_0_AHEAD_STEP: &str = r#"let at4 = buf + lr * S4 + lh * 4u;
         {
             let d = unpack2x16float(q8d).x;
@@ -1222,8 +1223,9 @@ const COOP_SPLIT_Q6K_DECODE: &str = r#"            let qd = b % 4u;
 /// Q8_0's ([`COOP_Q8_0_AHEAD_LOAD`]'s words, as a set).
 const COOP_SPLIT_Q8_0_REGS: &str = "    var q8wSET = vec4<u32>();\n    var q8dSET = 0u;\n";
 const COOP_SPLIT_Q8_0_LOAD: &str = r#"            let l8 = rl * p.row_bytes + b * 34u;
+            let dw = w[l8 >> 2u];
+            q8dSET = select(dw & 0xffffu, dw >> 16u, (l8 & 2u) != 0u);
             q8wSET = words4_at(l8 + 2u + lh * 16u);
-            q8dSET = byte(l8) | (byte(l8 + 1u) << 8u);
 "#;
 const COOP_SPLIT_Q8_0_DECODE: &str = r#"            let d = unpack2x16float(q8dSET).x;
             wt[at4] = vec4<f16>(d * byte_less(q8wSET.x ^ 0x80808080u, 128.0));
@@ -1349,6 +1351,13 @@ pub fn coop_tiled(dtype: GgmlType) -> Option<String> {
     }
     let (binding, helpers, regs, load, step) = coop_parts_of(dtype)?;
     Some(coop_source(binding, helpers, regs, load, "", step, COOP_X_TILED))
+}
+
+/// [`coop_tiled`] with `f32` tensor-core accumulators throughout (no `f16` fold windows that can
+/// overflow on scaled high-magnitude inputs), matching [`coop_tiled_split`]'s numeric range while
+/// keeping all multiplying subgroups active.
+pub fn coop_tiled_f32(dtype: GgmlType) -> Option<String> {
+    coop_tiled(dtype).map(|s| f32_sums(&s))
 }
 
 /// A type's parts of [`coop_tiled`] and [`coop8_tiled`]: its weights' binding, helpers, registers, a block's loads and

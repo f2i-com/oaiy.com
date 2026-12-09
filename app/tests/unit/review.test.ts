@@ -5,7 +5,7 @@ import { Vfs } from '../../src/vfs/vfs';
 import { EMPTY_MEDIA } from '../../src/agent/media';
 import type { FrameReview } from '../../src/agent/protocol';
 import { runTool, type ToolContext } from '../../src/agent/tools';
-import { REVIEWS_FILE, checklist, contentHash, countProblems, flagPicture, readReviews, scriptExcerpt, storyFolder, writeReviews } from '../../src/agent/review';
+import { MAX_VIDEO_REDOS, REVIEWS_FILE, checklist, contentHash, countProblems, flagPicture, readReviews, scriptExcerpt, storyFolder, videoVerdictProblems, writeReviews } from '../../src/agent/review';
 import { LOCAL, OPENAI, fakeProvider, type Step } from './fakeProvider';
 
 // No canvas here: a look at a picture gives a stand-in image of the region asked for.
@@ -19,6 +19,46 @@ vi.mock('../../src/agent/images', async (original) => {
       const region = { x: o.x ?? 0, y: o.y ?? 0, width: o.width ?? 100, height: o.height ?? 100 };
       return { image: { mediaType: 'image/png', data: btoa(String.fromCharCode(...bytes)) }, width: 100, height: 100, region, shownWidth: region.width, shownHeight: region.height };
     },
+  };
+});
+
+// No WebCodecs here: mock frame extraction & mediaInfo for review_video / save_last_frame tests.
+vi.mock('../../src/media/edit', async (original) => {
+  const real = await original<typeof import('../../src/media/edit')>();
+  return {
+    ...real,
+    mediaInfo: async () => ({
+      kind: 'video' as const,
+      container: 'mp4',
+      duration: 2.33,
+      width: 832,
+      height: 480,
+      video: { codec: 'avc1', width: 832, height: 480, fps: 24, frames: 56 },
+      audio: { codec: 'mp4a', sampleRate: 32_000, channels: 2 },
+    }),
+    videoFrames: async (_bytes: Uint8Array, _name: string, req: { count?: number; last?: boolean; first?: boolean }) => {
+      const total = 56;
+      const indices = req.count
+        ? Array.from({ length: req.count }, (_, k) => Math.round((k * (total - 1)) / Math.max(1, req.count! - 1)))
+        : [req.first ? 0 : total - 1];
+      return {
+        fps: 24,
+        duration: 2.33,
+        count: total,
+        frames: indices.map((frame) => ({
+          frame,
+          time: Math.round((frame / 24) * 100) / 100,
+          png: new Uint8Array([137, 80, 78, 71, frame, 42]),
+          width: 832,
+          height: 480,
+        })),
+      };
+    },
+    framesContactSheet: async (frames: Array<{ frame: number }>) => ({
+      png: new Uint8Array([137, 80, 78, 71, 99, frames.length]),
+      width: 1260,
+      height: 480,
+    }),
   };
 });
 
@@ -485,5 +525,169 @@ describe('generate_image for a scripted video', () => {
     expect(blind.isError).toBe(false);
     expect(blind.review).toBeUndefined();
     expect(vfs.exists(REVIEWS_FILE)).toBe(false);
+  });
+});
+
+describe('video verification (review_video) and continuous last-frame reuse', () => {
+  it('blocks passing verdicts when motion, transition, or frame artifacts are broken', () => {
+    expect(videoVerdictProblems({ motion: 'good', transition: 'good', artifacts: 'none' }, { hasStart: true, hasEnd: true })).toEqual([]);
+    expect(videoVerdictProblems({ motion: 'good', transition: 'no_target', artifacts: 'nothing.' }, { hasStart: false, hasEnd: false })).toEqual([]);
+    expect(videoVerdictProblems({ motion: 'frozen', transition: 'missed_end', artifacts: 'extra leg on frame 24' }, { hasStart: true, hasEnd: true })).toEqual([
+      'video motion is frozen or nearly static',
+      'clip fails to animate cleanly to end_image',
+      'artifacts: extra leg on frame 24',
+    ]);
+    // Without end_image, missed_end is ignored.
+    expect(videoVerdictProblems({ motion: 'good', transition: 'missed_end', artifacts: 'none' }, { hasStart: true, hasEnd: false })).toEqual([]);
+  });
+
+  it('splits a generated clip into frames, verifies it automatically, blocks composing a failed clip, and passes on remake', async () => {
+    const vfs = film();
+    vfs.writeFile('/video/film/s1-start.png', new Uint8Array([137, 80, 78, 71, 10]));
+    vfs.writeFile('/video/film/s1-end.png', new Uint8Array([137, 80, 78, 71, 20]));
+    writeReviews(vfs, {
+      'video/film/s1-start.png': { hash: contentHash(vfs.readBytes('/video/film/s1-start.png')), verdict: 'pass', redos: 0, kind: 'start', shot: '1' },
+      'video/film/s1-end.png': { hash: contentHash(vfs.readBytes('/video/film/s1-end.png')), verdict: 'pass', redos: 0, kind: 'end', shot: '1' },
+    });
+    let takes = 0;
+    const chat = fakeProvider('openai', [
+      { calls: [{ name: 'generate_video', input: { path: 'video/film/shot1.mp4', shot: '1', prompt: 'Gary reacts dramatically', start_image: 'video/film/s1-start.png', end_image: 'video/film/s1-end.png', save_last_frame: 'video/film/shot2-start.png' } }] },
+      // Video reviewer gets contact sheet, first/last frames, start & end references; passing a frozen clip is refused.
+      (body) => {
+        const text = JSON.stringify(body.messages);
+        expect(text).toContain('You are a video reviewer');
+        expect(text).toContain('audio present (mp4a, 32000 Hz, 2 ch)');
+        expect(text).toContain('expected start_image, /video/film/s1-start.png');
+        expect(text).toContain('expected end_image, /video/film/s1-end.png');
+        const tools = (body.tools as Array<{ function: { name: string } }>).map((t) => t.function.name);
+        expect(tools).toContain('give_video_verdict');
+        expect(tools).not.toContain('generate_video');
+        return { calls: [{ name: 'give_video_verdict', input: { verdict: 'pass', motion: 'frozen', transition: 'missed_end', artifacts: 'none', notes: 'Looks fine' } }] };
+      },
+      (body) => {
+        expect(lastToolText(body)).toContain('the video cannot pass with what you found');
+        expect(lastToolText(body)).toContain('clip fails to animate cleanly to end_image');
+        return { calls: [{ name: 'give_video_verdict', input: { verdict: 'redo', motion: 'frozen', transition: 'missed_end', artifacts: 'none', notes: 'Give 4 s and describe setting the mug down first.' } }] };
+      },
+      // Main agent sees redo verdict, and media_compose refuses the failed clip.
+      (body) => {
+        const t = lastToolText(body);
+        expect(t).toContain('sent back (try 1 of 2)');
+        expect(t).toContain('Saved exact last frame (frame 55, 2.29 s) to /video/film/shot2-start.png');
+        return { calls: [{ name: 'media_compose', input: { output: 'video/film/final.mp4', clips: [{ path: 'video/film/shot1.mp4' }] } }] };
+      },
+      (body) => {
+        expect(lastToolText(body)).toContain('failed video verification');
+        // Note: a failed video does NOT block generating a fresh replacement image or regenerating the video at the same path.
+        return { calls: [{ name: 'generate_video', input: { path: 'video/film/shot1.mp4', shot: '1', seconds: 4, prompt: 'Gary sets mug down, gasps wide-eyed', start_image: 'video/film/s1-start.png', end_image: 'video/film/s1-end.png' } }] };
+      },
+      (body) => {
+        expect(JSON.stringify(body.messages)).toContain('The previous take failed verification for: Give 4 s');
+        return { calls: [{ name: 'give_video_verdict', input: { verdict: 'pass', motion: 'good', transition: 'good', artifacts: 'none', notes: 'Smooth mug drop and expressive gasp matching end frame.' } }] };
+      },
+      (body) => {
+        expect(lastToolText(body)).toContain('passed. Smooth mug drop');
+        return { text: 'verified' };
+      },
+    ]);
+    const llm = globalThis.fetch;
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      const s = String(url);
+      if (s.endsWith('/v1/videos') && init?.method === 'POST') {
+        takes++;
+        return new Response(JSON.stringify({ id: `v${takes}`, status: 'completed', model: 'minimax-h3', seconds: '2.3', size: '832x480' }), { headers: { 'Content-Type': 'application/json' } });
+      }
+      if (s.endsWith('/content')) return new Response(new Uint8Array([0, 0, 0, 24, takes, takes * 11]));
+      return llm(url, init);
+    });
+    const agent = new Agent({ vfs, gate: new NetGate(), provider: () => ({ ...LOCAL, contextTokens: 32_000 }), projectSummary: () => '', media: () => MEDIA, guides: ['video'] });
+    const events: AgentEvent[] = [];
+    await agent.run('make shot 1', (e) => events.push(e));
+    expect(events.at(-1)).toMatchObject({ type: 'done', text: 'verified' });
+    expect(chat.bodies.length).toBeGreaterThan(0);
+    expect(vfs.exists('/video/film/shot1-review/sheet.png')).toBe(true);
+    expect(vfs.exists('/video/film/shot1-review/frame-00000.png')).toBe(true);
+    expect(vfs.exists('/video/film/shot1-review/frame-00055.png')).toBe(true);
+    // Saved last frame is unblocked for continuous-shot reuse (not marked waiting in reviews.json).
+    expect(vfs.exists('/video/film/shot2-start.png')).toBe(true);
+    expect(readReviews(vfs)['video/film/shot2-start.png']).toBeUndefined();
+    expect(readReviews(vfs)['video/film/shot1.mp4']).toMatchObject({ verdict: 'pass', media: 'video', redos: 1 });
+  });
+
+  it('supports standalone review_video, accept after MAX_VIDEO_REDOS, and video_frames save_as/count/sheet clearing stale reviews', async () => {
+    const vfs = new Vfs();
+    vfs.writeFile('/clips/gag.mp4', new Uint8Array([0, 0, 0, 32, 7]), { parents: true });
+    // Seed a stale redo review on target path to verify video_frames save_as clears it cleanly.
+    vfs.writeFile('/clips/next-start.png', new Uint8Array([1, 2, 3]), { parents: true });
+    writeReviews(vfs, {
+      'clips/next-start.png': { hash: contentHash(vfs.readBytes('/clips/next-start.png')), verdict: 'redo', redos: 1, notes: 'old frame' },
+    });
+    const ctx: ToolContext = { vfs, gate: new NetGate(), reads: new Map(), shell: { cwd: '/', env: {} }, media: () => MEDIA };
+    const extracted = await runTool({ id: 'vf1', name: 'video_frames', input: { path: 'clips/gag.mp4', last: true, save_as: 'clips/next-start.png' } }, ctx);
+    expect(extracted.isError).toBe(false);
+    expect(extracted.content).toContain('/clips/next-start.png (frame 55, 2.29 s)');
+    expect(readReviews(vfs)['clips/next-start.png']).toBeUndefined();
+
+    const strip = await runTool({ id: 'vf2', name: 'video_frames', input: { path: 'clips/gag.mp4', count: 4, sheet: true } }, ctx);
+    expect(strip.isError).toBe(false);
+    expect(strip.content).toContain('Contact sheet: /clips/gag-frames/sheet.png');
+    expect(vfs.exists('/clips/gag-frames/sheet.png')).toBe(true);
+
+    // Standalone review_video on a clip outside any script.md folder + accept after MAX_VIDEO_REDOS.
+    writeReviews(vfs, {
+      'clips/gag.mp4': { hash: contentHash(vfs.readBytes('/clips/gag.mp4')), verdict: 'redo', media: 'video', redos: MAX_VIDEO_REDOS, notes: 'minor jitter' },
+    });
+    fakeProvider('openai', [
+      { calls: [{ name: 'review_video', input: { path: 'clips/gag.mp4', accept: true, notes: 'minor hand blur on frame 33' } }] },
+      (body) => {
+        expect(lastToolText(body)).toContain('Took /clips/gag.mp4 as it is.');
+        return { text: 'ok' };
+      },
+    ]);
+    const agent = new Agent({ vfs, gate: new NetGate(), provider: () => ({ ...LOCAL, contextTokens: 32_000 }), projectSummary: () => '', media: () => MEDIA });
+    await agent.run('accept gag clip', () => {});
+    expect(readReviews(vfs)['clips/gag.mp4']).toMatchObject({ verdict: 'pass', media: 'video' });
+  });
+
+  it('skips blind video verdicts and propagates no-vision when the provider rejects images', async () => {
+    const vfs = new Vfs();
+    vfs.writeFile('/clips/silent.mp4', new Uint8Array([0, 0, 0, 32, 9]), { parents: true });
+    let chatCalls = 0;
+    fakeProvider('openai', [
+      // Turn 1: main agent calls review_video
+      () => {
+        chatCalls++;
+        return { calls: [{ name: 'review_video', input: { path: 'clips/silent.mp4' } }] };
+      },
+      // Turn 2: video reviewer sends attached frames -> server rejects with HTTP 400 no vision
+      () => {
+        chatCalls++;
+        return { error: { status: 400, body: JSON.stringify({ error: { message: 'qwen4 has no vision here; images are not supported' } }) } };
+      },
+      // Turn 3: child reviewer retries text-only and tries to call give_video_verdict(pass) -> refused!
+      () => {
+        chatCalls++;
+        return { calls: [{ name: 'give_video_verdict', input: { verdict: 'pass', motion: 'good', transition: 'no_target', artifacts: 'none', notes: 'blind guess' } }] };
+      },
+      // Turn 4: child reviewer sees refusal and exits in text
+      (body) => {
+        chatCalls++;
+        expect(lastToolText(body)).toContain('does not take images');
+        return { text: 'Cannot inspect frames without vision.' };
+      },
+      // Turn 5: main agent gets friendly skip note (no 2nd retry loop!) and finishes
+      (body) => {
+        chatCalls++;
+        expect(lastToolText(body)).toContain('skipped visual review because this model does not accept images');
+        expect(lastToolText(body)).toContain('/clips/silent-review/sheet.png');
+        return { text: 'done' };
+      },
+    ]);
+    const agent = new Agent({ vfs, gate: new NetGate(), provider: () => ({ ...LOCAL, contextTokens: 32_000 }), projectSummary: () => '', media: () => MEDIA });
+    await agent.run('verify clips/silent.mp4', () => {});
+    // Frames and contact sheet were still saved, and NO blind pass verdict was written.
+    expect(vfs.exists('/clips/silent-review/sheet.png')).toBe(true);
+    expect(readReviews(vfs)['clips/silent.mp4']?.verdict).toBe('waiting');
+    expect(chatCalls).toBe(5);
   });
 });

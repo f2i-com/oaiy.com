@@ -289,7 +289,13 @@ pub fn f16_matrix(w: &mut Weights, gpu: &ggml_rs_wgpu::WgpuBackend, name: &str, 
                 None => match w.raw_f16(&key)? {
                     // (an F16 file's: its bytes as they are)
                     Some((b, _)) => f16_words_halves(&b),
-                    None => f16_words_f32(&w.tensor(&key, &Device::Cpu, DType::F32)?.flatten_all()?.to_vec1::<f32>()?),
+                    None => match w.int8_tensorwise(&key)? {
+                        Some(q) if k % 2 == 0 => {
+                            let group = q.rotation.max(2);
+                            f16_words_codes(&q.codes, group, |at, c, x| q.fill_group(at, c, x))
+                        }
+                        _ => f16_words_f32(&w.tensor(&key, &Device::Cpu, DType::F32)?.flatten_all()?.to_vec1::<f32>()?),
+                    },
                 },
             }
             .ok_or_else(|| err(format!("{name}: a weight past f16's range")))?;

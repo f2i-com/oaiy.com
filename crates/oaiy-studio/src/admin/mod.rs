@@ -493,6 +493,9 @@ fn remove_model(cfg: &mut Json, section: &str, name: &str) -> Result<(), String>
         if str_or(sec, "default_model", "") == name {
             crate::util::set(sec, "default_model", Json::str(""));
         }
+        if str_or(sec, "default_edit_model", "") == name {
+            crate::util::set(sec, "default_edit_model", Json::str(""));
+        }
     };
     let Json::Obj(top) = cfg else { return Err("bad configuration".into()) };
     match section {
@@ -809,6 +812,15 @@ mod tests {
             remove_model(&mut cfg, section, "m").unwrap();
             assert_eq!(cfg.get("media").unwrap().get(section).unwrap().get("default_model").and_then(Json::as_str), Some(""));
         }
+        // Removing the image edit default clears default_edit_model so config remains valid.
+        let img = crate::models::registry::obj_mut(&mut cfg, &["media", "image"]).unwrap();
+        crate::util::set(img, "models", Json::parse(br#"{"t2i":{"architecture":"sdxl","checkpoint":"a.safetensors","tokenizer":"t.json"},"ed":{"architecture":"qwen-image","base":"q","transformer":"q.gguf"}}"#).unwrap());
+        crate::util::set(img, "default_model", Json::str("t2i"));
+        crate::util::set(img, "default_edit_model", Json::str("ed"));
+        config::validate(&cfg).unwrap();
+        remove_model(&mut cfg, "image", "ed").unwrap();
+        assert_eq!(cfg.get("media").unwrap().get("image").unwrap().get("default_edit_model").and_then(Json::as_str), Some(""));
+        assert_eq!(cfg.get("media").unwrap().get("image").unwrap().get("default_model").and_then(Json::as_str), Some("t2i"));
         config::validate(&cfg).unwrap();
     }
 

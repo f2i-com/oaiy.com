@@ -7,8 +7,11 @@ use super::*;
 #[allow(non_camel_case_types)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Kind {
+    F16,
+    BF16,
     Q2_0,
     IQ4_NL,
+    IQ4_XS,
     Q8_0,
     IQ2_S,
     IQ2_XXS,
@@ -22,8 +25,11 @@ pub(super) enum Kind {
 impl Kind {
     pub(super) fn of(t: GgmlType) -> Option<Kind> {
         match t {
+            GgmlType::F16 => Some(Kind::F16),
+            GgmlType::BF16 => Some(Kind::BF16),
             GgmlType::Q2_0 => Some(Kind::Q2_0),
             GgmlType::IQ4_NL => Some(Kind::IQ4_NL),
+            GgmlType::IQ4_XS => Some(Kind::IQ4_XS),
             GgmlType::Q8_0 => Some(Kind::Q8_0),
             GgmlType::IQ2_S => Some(Kind::IQ2_S),
             GgmlType::IQ2_XXS => Some(Kind::IQ2_XXS),
@@ -38,8 +44,11 @@ impl Kind {
 
     pub(super) fn tag(self) -> &'static str {
         match self {
+            Kind::F16 => "f16",
+            Kind::BF16 => "bf16",
             Kind::Q2_0 => "q2_0",
             Kind::IQ4_NL => "iq4_nl",
+            Kind::IQ4_XS => "iq4_xs",
             Kind::Q8_0 => "q8_0",
             Kind::IQ2_S => "iq2_s",
             Kind::IQ2_XXS => "iq2_xxs",
@@ -55,7 +64,8 @@ impl Kind {
     /// to whole ones).
     fn block(self) -> Option<(usize, usize)> {
         match self {
-            Kind::Q2_0 | Kind::IQ4_NL | Kind::Q8_0 => None,
+            Kind::F16 | Kind::BF16 | Kind::Q2_0 | Kind::IQ4_NL | Kind::Q8_0 => None,
+            Kind::IQ4_XS => Some((136, 34)),
             Kind::IQ2_S => Some((82, 21)),
             Kind::IQ2_XXS => Some((66, 17)),
             Kind::IQ2_XS => Some((74, 19)),
@@ -70,7 +80,7 @@ impl Kind {
     pub(super) fn fits(self, k: usize) -> bool {
         let blk = match self {
             Kind::Q2_0 => 64,
-            Kind::IQ4_NL | Kind::Q8_0 => 32,
+            Kind::F16 | Kind::BF16 | Kind::IQ4_NL | Kind::Q8_0 => 32,
             _ => 256,
         };
         k % blk == 0
@@ -79,6 +89,8 @@ impl Kind {
     /// The words a row of `k` weights takes on the GPU.
     pub(super) fn row_words(self, k: usize) -> usize {
         match self {
+            // F16 / BF16: 32 weights = 16 words (2 values packed per u32)
+            Kind::F16 | Kind::BF16 => (k / 32) * 16,
             // Q2_0: a word 16 weights' codes, then a word two blocks' scales
             Kind::Q2_0 => k / 16 + (k / 64).div_ceil(2),
             // IQ4_NL: 32 weights = 1 word f16 scale + 4 words of nibbles
@@ -93,6 +105,11 @@ impl Kind {
     pub(super) fn pack_row(self, src: &[u8], k: usize, dst: &mut [u32]) {
         let le = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
         match self {
+            Kind::F16 | Kind::BF16 => {
+                for (c, o) in src.chunks_exact(4).zip(dst.iter_mut()) {
+                    *o = le(c);
+                }
+            }
             Kind::Q2_0 => {
                 let kw = k / 16;
                 dst[kw..].fill(0);
@@ -171,7 +188,7 @@ impl Kind {
     pub(super) fn grid(self) -> Option<(&'static [u64], bool)> {
         use ggml_quants::iq_tables as t;
         match self {
-            Kind::Q2_0 | Kind::IQ4_NL | Kind::Q8_0 | Kind::Q4_K | Kind::Q5_K | Kind::Q6_K => None,
+            Kind::F16 | Kind::BF16 | Kind::Q2_0 | Kind::IQ4_NL | Kind::IQ4_XS | Kind::Q8_0 | Kind::Q4_K | Kind::Q5_K | Kind::Q6_K => None,
             Kind::IQ2_S => Some((&t::IQ2S_GRID, false)),
             Kind::IQ2_XXS => Some((&t::IQ2XXS_GRID, false)),
             Kind::IQ2_XS => Some((&t::IQ2XS_GRID, false)),
@@ -191,7 +208,10 @@ impl Kind {
     /// `fn grp(h: Sub, l: u32) -> array<f32, 8>`, its group `l` of four; `BLOCK_WORDS`; and the grid's binding.
     fn wgsl(self) -> String {
         match self {
+            Kind::F16 => return W8_F16.to_string(),
+            Kind::BF16 => return W8_BF16.to_string(),
             Kind::IQ4_NL => return W8_IQ4_NL.to_string(),
+            Kind::IQ4_XS => return format!("{I8_AND_IQ4_HELPERS}{SUB_IQ4_XS}"),
             Kind::Q8_0 => return W8_Q8_0.to_string(),
             Kind::Q4_K => return SUB_Q4_K.to_string(),
             Kind::Q5_K => return SUB_Q5_K.to_string(),
@@ -542,6 +562,58 @@ fn w8(rb: u32, kt: u32, hf: u32, kw: u32) -> array<f32, 8> {
 }
 "#;
 
+const SUB_IQ4_XS: &str = r#"
+// IQ4_XS, a block of 34 words (136 bytes as the GGUF holds them): word 0 holds f16 d (low 16) and scales_h (high 16,
+// 2 high bits per sub-block), word 1 holds scales_l (4 low bits per sub-block, little-endian nibbles), words 2..34
+// hold 128 bytes of KVALUES_IQ4NL indices (4 words per 32-weight sub-block: low nibbles 0..15, high nibbles 16..31).
+const BLOCK_WORDS: u32 = 34u;
+struct Sub {
+    q: u32,
+    s: f32,
+}
+fn sub_of(bw: u32, sub: u32) -> Sub {
+    let w0 = words[bw];
+    let d = unpack2x16float(w0).x;
+    let lo4 = (words[bw + 1u] >> (4u * sub)) & 15u;
+    let hi2 = ((w0 >> (16u + 2u * sub)) & 3u) << 4u;
+    return Sub(bw + 2u + 4u * sub, d * (f32(lo4 | hi2) - 32.0));
+}
+fn grp(h: Sub, l: u32) -> array<f32, 8> {
+    let at = h.q + 2u * (l & 1u);
+    let sh = 4u * (l >> 1u);
+    let v0 = h.s * iq4_f4((words[at] >> sh) & 0x0f0f0f0fu);
+    let v1 = h.s * iq4_f4((words[at + 1u] >> sh) & 0x0f0f0f0fu);
+    return array<f32, 8>(v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w);
+}
+"#;
+
+const W8_F16: &str = r#"
+// F16: 32 weights per 16-word block (2 IEEE f16 values per u32).
+fn w8(rb: u32, kt: u32, hf: u32, kw: u32) -> array<f32, 8> {
+    let at = rb + kt * 8u + hf * 4u;
+    let a = unpack2x16float(words[at]);
+    let b = unpack2x16float(words[at + 1u]);
+    let c = unpack2x16float(words[at + 2u]);
+    let d = unpack2x16float(words[at + 3u]);
+    return array<f32, 8>(a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y);
+}
+"#;
+
+const W8_BF16: &str = r#"
+// BF16: 32 weights per 16-word block (2 bfloat16 values per u32).
+fn bf16x2(w: u32) -> vec2<f32> {
+    return vec2<f32>(bitcast<f32>(w << 16u), bitcast<f32>(w & 0xffff0000u));
+}
+fn w8(rb: u32, kt: u32, hf: u32, kw: u32) -> array<f32, 8> {
+    let at = rb + kt * 8u + hf * 4u;
+    let a = bf16x2(words[at]);
+    let b = bf16x2(words[at + 1u]);
+    let c = bf16x2(words[at + 2u]);
+    let d = bf16x2(words[at + 3u]);
+    return array<f32, 8>(a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y);
+}
+"#;
+
 const W8_Q8_0: &str = r#"
 // Q8_0: 32 weights per 9-word block (1 f16 scale word + 8 words of signed int8 bytes).
 fn i8x4_f4(w: u32) -> vec4<f32> {
@@ -566,7 +638,7 @@ fn w8(rb: u32, kt: u32, hf: u32, kw: u32) -> array<f32, 8> {
 /// A grid type's lanes take a group of eight weights at a turn, ten such a lane or more (the same 80 weights; 64 and
 /// 128 lanes of Flash-Next's 2,560 were slower: a check's four rows 1.78 ms a step's layers with 64 where 1.53).
 pub(super) fn few_lanes(kind: Kind, k: usize) -> usize {
-    if matches!(kind, Kind::IQ4_NL | Kind::Q8_0) {
+    if matches!(kind, Kind::F16 | Kind::BF16 | Kind::IQ4_NL | Kind::Q8_0) {
         return (k / 160).next_power_of_two().clamp(8, 32);
     }
     let turn = if kind.block().is_some() { 8 } else { 16 };
@@ -606,7 +678,7 @@ fn sg_reduce_a0(lanes: usize) -> &'static str {
 fn few_source(kind: Kind, rows: usize, lanes: usize, skip: bool, subgroups: bool) -> String {
     assert!((1..=FEW_MAX).contains(&rows), "a block of 1 to {FEW_MAX} rows");
     assert!(matches!(lanes, 8 | 16 | 32), "8, 16 or 32 lanes a row");
-    if matches!(kind, Kind::IQ4_NL | Kind::Q8_0) {
+    if matches!(kind, Kind::F16 | Kind::BF16 | Kind::IQ4_NL | Kind::Q8_0) {
         return few_source_32(kind, rows, lanes, skip, subgroups);
     }
     if kind != Kind::Q2_0 {
@@ -775,6 +847,34 @@ fn few_source_32(kind: Kind, rows: usize, lanes: usize, skip: bool, subgroups: b
             let c5 = i8x4_f4(words[bw + 6u]);
             let c6 = i8x4_f4(words[bw + 7u]);
             let c7 = i8x4_f4(words[bw + 8u]);"#,
+        Kind::F16 => r#"            let bw = rb_eff + bi * 16u;
+            let d = 1.0;
+            let c0 = vec4<f32>(unpack2x16float(words[bw]), unpack2x16float(words[bw + 1u]));
+            let c1 = vec4<f32>(unpack2x16float(words[bw + 2u]), unpack2x16float(words[bw + 3u]));
+            let c2 = vec4<f32>(unpack2x16float(words[bw + 4u]), unpack2x16float(words[bw + 5u]));
+            let c3 = vec4<f32>(unpack2x16float(words[bw + 6u]), unpack2x16float(words[bw + 7u]));
+            let c4 = vec4<f32>(unpack2x16float(words[bw + 8u]), unpack2x16float(words[bw + 9u]));
+            let c5 = vec4<f32>(unpack2x16float(words[bw + 10u]), unpack2x16float(words[bw + 11u]));
+            let c6 = vec4<f32>(unpack2x16float(words[bw + 12u]), unpack2x16float(words[bw + 13u]));
+            let c7 = vec4<f32>(unpack2x16float(words[bw + 14u]), unpack2x16float(words[bw + 15u]));"#,
+        Kind::BF16 => r#"            let bw = rb_eff + bi * 16u;
+            let d = 1.0;
+            let b0 = words[bw]; let b1 = words[bw + 1u];
+            let b2 = words[bw + 2u]; let b3 = words[bw + 3u];
+            let b4 = words[bw + 4u]; let b5 = words[bw + 5u];
+            let b6 = words[bw + 6u]; let b7 = words[bw + 7u];
+            let b8 = words[bw + 8u]; let b9 = words[bw + 9u];
+            let b10 = words[bw + 10u]; let b11 = words[bw + 11u];
+            let b12 = words[bw + 12u]; let b13 = words[bw + 13u];
+            let b14 = words[bw + 14u]; let b15 = words[bw + 15u];
+            let c0 = vec4<f32>(bitcast<f32>(b0 << 16u), bitcast<f32>(b0 & 0xffff0000u), bitcast<f32>(b1 << 16u), bitcast<f32>(b1 & 0xffff0000u));
+            let c1 = vec4<f32>(bitcast<f32>(b2 << 16u), bitcast<f32>(b2 & 0xffff0000u), bitcast<f32>(b3 << 16u), bitcast<f32>(b3 & 0xffff0000u));
+            let c2 = vec4<f32>(bitcast<f32>(b4 << 16u), bitcast<f32>(b4 & 0xffff0000u), bitcast<f32>(b5 << 16u), bitcast<f32>(b5 & 0xffff0000u));
+            let c3 = vec4<f32>(bitcast<f32>(b6 << 16u), bitcast<f32>(b6 & 0xffff0000u), bitcast<f32>(b7 << 16u), bitcast<f32>(b7 & 0xffff0000u));
+            let c4 = vec4<f32>(bitcast<f32>(b8 << 16u), bitcast<f32>(b8 & 0xffff0000u), bitcast<f32>(b9 << 16u), bitcast<f32>(b9 & 0xffff0000u));
+            let c5 = vec4<f32>(bitcast<f32>(b10 << 16u), bitcast<f32>(b10 & 0xffff0000u), bitcast<f32>(b11 << 16u), bitcast<f32>(b11 & 0xffff0000u));
+            let c6 = vec4<f32>(bitcast<f32>(b12 << 16u), bitcast<f32>(b12 & 0xffff0000u), bitcast<f32>(b13 << 16u), bitcast<f32>(b13 & 0xffff0000u));
+            let c7 = vec4<f32>(bitcast<f32>(b14 << 16u), bitcast<f32>(b14 & 0xffff0000u), bitcast<f32>(b15 << 16u), bitcast<f32>(b15 & 0xffff0000u));"#,
         _ => unreachable!("few_source_32 called for non-32-block kind"),
     };
     format!(

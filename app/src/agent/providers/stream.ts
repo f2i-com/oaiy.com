@@ -426,14 +426,25 @@ export class OpenAIStream {
       }
     }
     if (index === null || index < 0 || index >= MAX_STREAM_INDEX) return;
-    // A call's first fragment (its name, with an id of its own) at an index whose call already has a name and another
-    // id: a server that sends each call whole at the same index. A new call, and the index's later fragments are its own
-    // (the two were merged into one call, its arguments two objects run together, and neither ran).
+    // A call carrying a different id at an index already occupied by another call: some servers
+    // reuse index 0 for sequential calls (sometimes emitting `id` one chunk before `function.name`).
+    // Allocate a new slot so later fragments stay separated instead of overwriting the earlier call's id.
     const there = this.calls.get(index);
-    if (rawIndex !== null && id && typeof fn.name === 'string' && fn.name && there?.name && there.id && there.id !== id) {
-      const allocated = this.allocateCallIndex();
-      if (allocated === null) return;
-      index = allocated;
+    if (rawIndex !== null && id && there?.id && there.id !== id) {
+      let existing: number | null = null;
+      for (const [k, c] of this.calls) {
+        if (c.id === id) {
+          existing = k;
+          break;
+        }
+      }
+      if (existing !== null) {
+        index = existing;
+      } else {
+        const allocated = this.allocateCallIndex();
+        if (allocated === null) return;
+        index = allocated;
+      }
       this.moved.set(rawIndex, index);
     }
     if (index >= this.nextIndex) this.nextIndex = index + 1;

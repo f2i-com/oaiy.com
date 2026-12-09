@@ -116,6 +116,78 @@ fn moss_image_requests_take_its_settings_and_a_negative_prompt() {
 }
 
 #[test]
+fn ming_image_requests_take_refs_auto_size_and_boundaries() {
+    let mut c = cfg("", "");
+    let m = body(r#"{"architecture":"ming-image","base":"Ming-Image-0.2-Design","steps":12,"cfg":1.0}"#);
+    let mut media = c.get("media").unwrap().clone();
+    let mut image = media.get("image").unwrap().clone();
+    let mut models = image.get("models").unwrap().clone();
+    crate::util::set(&mut models, "ming", m);
+    crate::util::set(&mut image, "models", models);
+    crate::util::set(&mut media, "image", image);
+    crate::util::set(&mut c, "media", media);
+    config::validate(&c).unwrap();
+    let root = Path::new("/install");
+    // Accepts null steps, rounds to 16, validates ratio AFTER rounding (271x1072 -> 256x1072 < 0.25 must fail).
+    let (r, ..) = image_request(&c, root, root, &body(r#"{"model":"ming","prompt":"a logo","steps":null,"size":"2048x2048"}"#), false).unwrap();
+    assert_eq!(r.get("architecture").and_then(Json::as_str), Some("ming-image"));
+    assert!(r.get("transformer").is_none());
+    assert_eq!((r.get("width").and_then(Json::as_i64), r.get("height").and_then(Json::as_i64)), (Some(2048), Some(2048)));
+    // Optional quantized GGUF transformer override is validated and forwarded.
+    let mut c_gguf = c.clone();
+    crate::util::set(&mut c_gguf, "media", {
+        let mut media = c.get("media").unwrap().clone();
+        let mut image = media.get("image").unwrap().clone();
+        let mut models = image.get("models").unwrap().clone();
+        let mut mm = models.get("ming").unwrap().clone();
+        crate::util::set(&mut mm, "transformer", Json::str("Ming-Image-0.2-Design-Q4_K_M.gguf"));
+        crate::util::set(&mut models, "ming", mm);
+        crate::util::set(&mut image, "models", models);
+        crate::util::set(&mut media, "image", image);
+        media
+    });
+    config::validate(&c_gguf).unwrap();
+    let (rg, ..) = image_request(&c_gguf, root, root, &body(r#"{"model":"ming","prompt":"a logo"}"#), false).unwrap();
+    assert!(rg.get("transformer").and_then(Json::as_str).is_some_and(|s| s.ends_with("Ming-Image-0.2-Design-Q4_K_M.gguf")));
+    assert_eq!((r.get("steps").and_then(Json::as_i64), r.get("cfg").and_then(Json::as_f64)), (Some(12), Some(1.0)));
+    assert!(image_request(&c, root, root, &body(r#"{"model":"ming","prompt":"a logo","width":271,"height":1072}"#), false).is_err());
+    assert!(image_request(&c, root, root, &body(r#"{"model":"ming","prompt":"a logo","negative_prompt":"blur"}"#), false).is_err());
+    // Auto-sized edit omits width/height (including up to 4 refs) and rejects 5 refs.
+    let out = std::env::temp_dir().join(format!("oaiy-ming-studio-refs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).unwrap();
+    // 1x1 valid PNG data URL
+    let px = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let edit_body = Json::obj([
+        ("model", Json::str("ming")),
+        ("prompt", Json::str("make it green")),
+        ("images", Json::Arr(vec![Json::str(px); 4])),
+    ]);
+    let (er, ..) = image_request(&c, root, &out, &edit_body, false).unwrap();
+    assert_eq!(er.get("images").and_then(Json::as_array).map(|a| a.len()), Some(4));
+    assert!(er.get("width").is_none() && er.get("height").is_none());
+    let too_many = Json::obj([
+        ("model", Json::str("ming")),
+        ("prompt", Json::str("make it green")),
+        ("images", Json::Arr(vec![Json::str(px); 5])),
+    ]);
+    assert!(image_request(&c, root, &out, &too_many, false).is_err());
+    // Progress moves monotonically across Ming-Image stages.
+    let events = [
+        body(r#"{"stage":"encoding_text","component":"mllm","layer":1,"layers":20}"#),
+        body(r#"{"stage":"encoding_text","component":"mllm","layer":20,"layers":20}"#),
+        body(r#"{"stage":"encoding_text","component":"connector","layer":28,"layers":28}"#),
+        body(r#"{"stage":"encoding_reference"}"#),
+        body(r#"{"stage":"loading_transformer","block":34,"blocks":34}"#),
+        body(r#"{"stage":"loading_vae"}"#),
+        body(r#"{"stage":"sampling","image":1,"step":1,"steps":12}"#),
+    ];
+    let ps: Vec<f64> = events.iter().map(|e| progress_of(Kind::Image, 1, e).unwrap().0).collect();
+    assert!(ps.windows(2).all(|w| w[0] <= w[1]), "non-monotonic progress: {ps:?}");
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
 fn klein_requests_use_native_paths_fixed_distilled_recipe_and_optional_style_loras() {
     let mut c=cfg("","");
     let m=body(r#"{"architecture":"flux2-klein-4b","transformer":"klein.safetensors","text_encoder":"qwen_3_4b.safetensors","vae":"flux2-vae.safetensors","tokenizer":"qwen-tokenizer.json","loras":[{"path":"style.safetensors","strength":0.75}]}"#);
@@ -164,8 +236,17 @@ fn image_requests_map_openai_fields_onto_the_worker() {
     assert_eq!((s.get("width").and_then(Json::as_i64), s.get("steps").and_then(Json::as_i64)), (Some(960), Some(24)));
     assert_eq!(s.get("memory").and_then(Json::as_str), Some("ssd"));
     assert_eq!(s.get("ram_gb").and_then(Json::as_i64), Some(8));
+    for ok_steps in [4, 5, 6, 7, 9] {
+        let (t, ..) = image_request(&c, root, out, &body(&format!(r#"{{"prompt":"x","steps":{ok_steps}}}"#)), false).unwrap();
+        assert_eq!(t.get("steps").and_then(Json::as_i64), Some(ok_steps));
+    }
+    let with_lora = cfg(r#","loras":[{"path":"style.safetensors","strength":0.75}]"#, "");
+    let (on, ..) = image_request(&with_lora, root, out, &body(r#"{"prompt":"x"}"#), false).unwrap();
+    assert_eq!(on.get("loras").and_then(Json::as_array).map(|a| a.len()), Some(1));
+    let (off, ..) = image_request(&with_lora, root, out, &body(r#"{"prompt":"x","use_loras":false}"#), false).unwrap();
+    assert!(off.get("loras").is_none(), "use_loras:false must skip Qwen Image LoRAs");
     for bad in [r#"{"prompt":""}"#, r#"{"prompt":"x","n":17}"#, r#"{"prompt":"x","size":"big"}"#, r#"{"prompt":"x","ram_gb":33}"#,
-        r#"{"prompt":"x","memory":"disk"}"#, r#"{"prompt":"x","model":"missing"}"#, r#"{"prompt":"x","steps":5}"#, r#"{"prompt":"x","size":"4096x4096"}"#] {
+        r#"{"prompt":"x","memory":"disk"}"#, r#"{"prompt":"x","model":"missing"}"#, r#"{"prompt":"x","steps":8}"#, r#"{"prompt":"x","size":"4096x4096"}"#] {
         assert!(image_request(&c, root, out, &body(bad), false).is_err(), "{bad}");
     }
 }
@@ -1042,4 +1123,282 @@ fn a_language_model_media_paused_comes_back_while_the_card_is_lent() {
     studio.shutdown();
     until("the runner to end", || runner.is_finished());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn local_kept_worker_lingers_when_resident_llm_uses_another_gpu_despite_unloaded_multigpu_models() {
+    let dir = std::env::temp_dir().join(format!("oaiy-media-dual-gpu-linger-{}", std::process::id()));
+    let studio = quiet_studio(&dir, |c| {
+        let llm = crate::models::registry::obj_mut(c, &["llm"]).unwrap();
+        crate::util::set(llm, "devices", Json::Arr(vec![Json::Int(0)]));
+        crate::util::set(llm, "default_model", Json::str("qwen4"));
+        crate::util::set(
+            llm,
+            "models",
+            Json::Arr(vec![
+                Json::obj([("name", Json::str("qwen4")), ("path", Json::str("q.gguf")), ("devices", Json::Arr(vec![Json::Int(0)]))]),
+                Json::obj([("name", Json::str("big")), ("path", Json::str("b.gguf")), ("devices", Json::Arr(vec![Json::Int(0), Json::Int(1)]))]),
+            ]),
+        );
+        let media = crate::models::registry::obj_mut(c, &["media"]).unwrap();
+        crate::util::set(media, "device", Json::Int(1));
+        crate::util::set(media, "llm_policy", Json::str("auto"));
+    });
+    assert!(pauses_llm(&studio.config()), "config includes an unloaded [0,1] model");
+    let _said = stand_in(&studio, &[("ming-image", "ming")]);
+    studio.media.serving.lock().unwrap().as_mut().unwrap().local = true;
+    let keep = Duration::from_secs(300);
+
+    // Resident model qwen4 is GPU-0-only -> warm Ming worker on GPU 1 must stay loaded!
+    studio.llm.set_resident("qwen4".into());
+    assert!(studio.media.lingers_here(&studio, keep));
+
+    // Explicit release drops it immediately.
+    studio.media.release_now();
+    assert!(!studio.media.lingers_here(&studio, keep));
+    studio.media.releasing.store(false, Ordering::Relaxed);
+
+    // Paused LLM (e.g. pause_llm / shared GPU) stops lingering once queue empties so LLM resumes.
+    studio.llm.set_paused(true);
+    assert!(!studio.media.lingers_here(&studio, keep));
+    studio.llm.set_paused(false);
+
+    studio.media.end_serving(true, "the test is done");
+    studio.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn let_go_local_respects_busy_and_submit_with_release_is_atomic() {
+    let dir = std::env::temp_dir().join(format!("oaiy-media-let-go-atomic-{}", std::process::id()));
+    let studio = quiet_studio(&dir, |_| {});
+    let job = studio.media.submit_with_release(
+        Kind::Image,
+        body(r#"{"prompt":"x"}"#),
+        "ming".into(),
+        "1024x1024".into(),
+        1,
+        0.0,
+        10,
+        None,
+        true,
+    );
+    assert!(job.release, "submit_with_release should set release before queueing");
+
+    let _said = stand_in(&studio, &[("ming-image", "ming")]);
+    {
+        let mut guard = studio.media.serving.lock().unwrap();
+        let s = guard.as_mut().unwrap();
+        s.local = true;
+        s.busy = true;
+    }
+    // A busy local worker must not be dropped mid-job.
+    studio.media.let_go_local();
+    assert!(studio.media.serving.lock().unwrap().is_some(), "busy worker must stay");
+
+    // Once idle and unpinned, let_go_local drops it atomically under the same lock guard.
+    studio.media.serving.lock().unwrap().as_mut().unwrap().busy = false;
+    studio.media.let_go_local();
+    assert!(studio.media.serving.lock().unwrap().is_none(), "idle unpinned local worker must be released");
+
+    studio.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn minimax_h3_image_and_video_requests_and_progress() {
+    let dir = std::env::temp_dir().join(format!("oaiy-h3-req-{}", std::process::id()));
+    let out = dir.join("out");
+    let _ = std::fs::create_dir_all(&out);
+    let mut c = body(crate::config::DEFAULT);
+    crate::util::set(
+        crate::models::registry::obj_mut(&mut c, &["media", "image"]).unwrap(),
+        "models",
+        Json::obj([(
+            "h3img",
+            body(r#"{"architecture":"minimax-h3-image","transformer":"h3_img.gguf","text_encoder":"qwen3vl.gguf","vae":"h3_img_vae.safetensors","pdd_heads":"pdd.safetensors","cfg":1.5}"#),
+        )]),
+    );
+    crate::util::set(
+        crate::models::registry::obj_mut(&mut c, &["media", "video"]).unwrap(),
+        "models",
+        Json::obj([(
+            "h3vid",
+            body(r#"{"family":"minimax-h3","transformer":"h3_fl2va.gguf","text_encoder":"qwen3vl.gguf","vae":"h3_vid_vae.safetensors","audio_vae":"h3_aud_vae.safetensors","loras":[{"path":"turbo.safetensors","strength":1.0}]}"#),
+        )]),
+    );
+    crate::config::validate(&c).expect("minimax-h3 config must validate");
+    assert!(crate::media::pins::check(&c, "h3img").is_ok(), "minimax-h3-image must be pinnable");
+
+    // Image T2I defaults: 6 steps, step-32 rounding, null cfg falls back to model cfg 1.5.
+    let (r, ..) = image_request(&c, &dir, &out, &body(r#"{"model":"h3img","prompt":"a lighthouse","width":1000,"height":1000,"cfg":null}"#), false).unwrap();
+    assert_eq!(r.get("architecture").and_then(Json::as_str), Some("minimax-h3-image"));
+    assert_eq!(r.get("steps").and_then(Json::as_i64), Some(6));
+    assert_eq!(r.get("cfg").and_then(Json::as_f64), Some(1.5));
+    assert_eq!((r.get("width").and_then(Json::as_i64), r.get("height").and_then(Json::as_i64)), (Some(992), Some(992)));
+    assert!(kept_on_card(Kind::Image, &r));
+    assert!(r.get("pdd_heads").and_then(Json::as_str).is_some_and(|s| s.ends_with("pdd.safetensors")));
+
+    // Reject negative_prompt & turbo; accept up to 16 reference images, reject 17.
+    assert!(image_request(&c, &dir, &out, &body(r#"{"model":"h3img","prompt":"x","negative_prompt":"bad"}"#), false).is_err());
+    assert!(image_request(&c, &dir, &out, &body(r#"{"model":"h3img","prompt":"x","turbo":true}"#), false).is_err());
+    let px = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let ok16 = Json::obj([("model", Json::str("h3img")), ("prompt", Json::str("<Picture 1>")), ("images", Json::Arr(vec![Json::str(px); 16]))]);
+    assert_eq!(image_request(&c, &dir, &out, &ok16, false).unwrap().0.get("images").and_then(Json::as_array).map(|a| a.len()), Some(16));
+    let bad17 = Json::obj([("model", Json::str("h3img")), ("prompt", Json::str("<Picture 1>")), ("images", Json::Arr(vec![Json::str(px); 17]))]);
+    assert!(image_request(&c, &dir, &out, &bad17, false).is_err());
+
+    // Video request: fixed 24 fps, upward 17k+5 frame alignment, native audio toggle, LTX-only feature rejections.
+    let (vr, ..) = video_request(&c, &dir, &out, &body(r#"{"model":"h3vid","prompt":"waves crashing","frames":10,"size":"512x320"}"#), false).unwrap();
+    assert_eq!(vr.get("model").and_then(Json::as_str), Some("minimax-h3"));
+    assert_eq!(vr.get("fps").and_then(Json::as_i64), Some(24));
+    assert_eq!(vr.get("frames").and_then(Json::as_i64), Some(22));
+    assert_eq!(vr.get("steps").and_then(Json::as_i64), Some(8));
+    assert_eq!(vr.get("video_shift").and_then(Json::as_f64), Some(12.0));
+    assert_eq!(vr.get("audio_shift").and_then(Json::as_f64), Some(3.0));
+    assert!(vr.get("audio_vae").is_some());
+    assert_eq!(vr.get("loras").and_then(Json::as_array).map(|a| a.len()), Some(1));
+    let (vr_silent, ..) = video_request(&c, &dir, &out, &body(r#"{"model":"h3vid","prompt":"quiet","frames":5,"audio":false,"use_loras":false}"#), false).unwrap();
+    assert!(vr_silent.get("audio_vae").is_none());
+    assert!(vr_silent.get("loras").is_none());
+    assert!(video_request(&c, &dir, &out, &body(r#"{"model":"h3vid","prompt":"x","fps":30}"#), false).is_err());
+    assert!(video_request(&c, &dir, &out, &body(r#"{"model":"h3vid","prompt":"x","pipeline":"two_stage"}"#), false).is_err());
+    assert!(video_request(&c, &dir, &out, &body(r#"{"model":"h3vid","prompt":"x","lip_sync":"voice"}"#), false).is_err());
+    // MiniMax-H3 supports input_audio / transcript / soundtrack_mode and auto-sizing when frames/seconds are omitted.
+    let h3_wav = format!(
+        r#"{{"model":"h3vid","prompt":"woman speaks warmly","input_audio":{{"data":"{}","format":"wav"}},"transcript":"Hello there!","soundtrack_mode":"frozen"}}"#,
+        crate::util::base64_encode(b"RIFF")
+    );
+    let (vr_aud, ..) = video_request(&c, &dir, &out, &body(&h3_wav), false).unwrap();
+    assert!(vr_aud.get("audio_file").and_then(Json::as_str).is_some_and(|p| Path::new(p).is_file()));
+    assert_eq!(vr_aud.get("transcript").and_then(Json::as_str), Some("Hello there!"));
+    assert_eq!(vr_aud.get("soundtrack_mode").and_then(Json::as_str), Some("frozen"));
+    assert!(vr_aud.get("frames").is_none(), "omitted length should let worker size clip to input audio");
+    assert!(video_request(&c, &dir, &out, &body(&h3_wav.replace(r#""frozen""#, r#""bad""#)), false).is_err());
+    assert!(video_request(&c, &dir, &out, &body(&h3_wav.replace(r#""model":"h3vid""#, r#""model":"h3vid","audio":false"#)), false).is_err());
+    assert!(video_request(&c, &dir, &out, &body(&h3_wav.replace(r#""model":"h3vid""#, r#""model":"h3vid","speech":{"text":"hi"}"#)), false).is_err());
+    let conflict = Json::obj([("model", Json::str("h3vid")), ("prompt", Json::str("x")), ("image", Json::str(px)), ("images", Json::Arr(vec![Json::str(px)]))]);
+    assert!(video_request(&c, &dir, &out, &conflict, false).is_err());
+    // Accept start_image / first_frame / last_frame aliases without silently dropping keyframes, and ignore leading null.
+    let fl_alias = Json::obj([
+        ("model", Json::str("h3vid")),
+        ("prompt", Json::str("pan across")),
+        ("frames", Json::Int(5)),
+        ("input_reference", Json::Null),
+        ("start_image", Json::str(px)),
+        ("last_frame", Json::str(px)),
+    ]);
+    let (vr_fl, ..) = video_request(&c, &dir, &out, &fl_alias, false).unwrap();
+    assert!(vr_fl.get("image").and_then(Json::as_str).is_some_and(|p| Path::new(p).is_file()));
+    assert!(vr_fl.get("end_image").and_then(Json::as_str).is_some_and(|p| Path::new(p).is_file()));
+    let ff_only = Json::obj([
+        ("model", Json::str("h3vid")),
+        ("prompt", Json::str("zoom in")),
+        ("frames", Json::Int(5)),
+        ("first_frame", Json::str(px)),
+    ]);
+    let (vr_ff, ..) = video_request(&c, &dir, &out, &ff_only, false).unwrap();
+    assert!(vr_ff.get("image").and_then(Json::as_str).is_some_and(|p| Path::new(p).is_file()));
+    assert!(vr_ff.get("end_image").is_none());
+
+    // Monotonic progress across MiniMax-H3 image & video worker events (`step`/`total`).
+    let img_ev = [
+        body(r#"{"stage":"encoding_prompt","step":0,"total":50}"#),
+        body(r#"{"stage":"encoding_prompt","step":50,"total":50}"#),
+        body(r#"{"stage":"encoding_references","step":1,"total":2}"#),
+        body(r#"{"stage":"loading_transformer","step":25,"total":50}"#),
+        body(r#"{"stage":"denoising","step":1,"total":6}"#),
+        body(r#"{"stage":"denoising","step":6,"total":6}"#),
+        body(r#"{"stage":"loading_vae","step":1,"total":1}"#),
+        body(r#"{"stage":"decoding","step":1,"total":1}"#),
+    ];
+    let ips: Vec<f64> = img_ev.iter().map(|e| progress_of(Kind::Image, 1, e).unwrap().0).collect();
+    assert!(ips.windows(2).all(|w| w[0] <= w[1]), "non-monotonic H3 image progress: {ips:?}");
+    let vid_ev = [
+        body(r#"{"stage":"encoding_references","step":1,"total":1}"#),
+        body(r#"{"stage":"encoding_prompt","step":50,"total":50}"#),
+        body(r#"{"stage":"loading_transformer","step":50,"total":50}"#),
+        body(r#"{"stage":"denoising","step":8,"total":8}"#),
+        body(r#"{"stage":"loading_vae","step":1,"total":1}"#),
+        body(r#"{"stage":"decoding","step":1,"total":1}"#),
+        body(r#"{"stage":"decoding_audio","step":1,"total":1}"#),
+        body(r#"{"stage":"encoding_video","step":1,"total":1}"#),
+    ];
+    let vps: Vec<f64> = vid_ev.iter().map(|e| progress_of(Kind::Video, 1, e).unwrap().0).collect();
+    assert!(vps.windows(2).all(|w| w[0] <= w[1]), "non-monotonic H3 video progress: {vps:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pick_model_skips_disabled_default_unless_explicitly_requested() {
+    let sec = body(r#"{"default_model":"off","models":{"off":{"enabled":false},"live":{"enabled":true}}}"#);
+    assert_eq!(pick_model(&sec, &body("{}"), "image").unwrap().0, "live");
+    assert_eq!(pick_model(&sec, &body(r#"{"model":"dall-e-3"}"#), "image").unwrap().0, "live");
+    assert!(pick_model(&sec, &body(r#"{"model":"off"}"#), "image").unwrap_err().contains("disabled"));
+
+    let no_default = body(r#"{"default_model":"","models":{"off":{"enabled":false},"live":{"enabled":true}}}"#);
+    assert_eq!(pick_model(&no_default, &body("{}"), "image").unwrap().0, "live");
+
+    let all_off = body(r#"{"default_model":"","models":{"off":{"enabled":false}}}"#);
+    assert!(pick_model(&all_off, &body("{}"), "image").unwrap_err().contains("no image model is enabled"));
+}
+
+#[test]
+fn image_request_routes_edits_to_default_edit_model_and_validates_config() {
+    let px = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let mut cfg = crate::config::default_json();
+    let img = crate::models::registry::obj_mut(&mut cfg, &["media", "image"]).unwrap();
+    crate::util::set(img, "models", body(r#"{
+        "moss":{"architecture":"moss-image","transformer":"t","text_encoder":"te","vae":"v.safetensors"},
+        "qwen":{"architecture":"qwen-image","base":"qwen-base","transformer":"qwen.gguf"},
+        "ming":{"architecture":"ming-image","base":"ming-base"}
+    }"#));
+    crate::util::set(img, "default_model", Json::str("moss"));
+    crate::util::set(img, "default_edit_model", Json::str("ming"));
+    crate::config::validate(&cfg).expect("editable default_edit_model validates");
+
+    let root = Path::new("/install");
+    let out = std::env::temp_dir().join(format!("oaiy-edit-default-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&out);
+
+    // T2I without model -> moss (text-to-image default).
+    let (t2i, name, ..) = image_request(&cfg, root, &out, &body(r#"{"prompt":"a red fox"}"#), false).unwrap();
+    assert_eq!(name, "moss");
+    assert_eq!(t2i.get("architecture").and_then(Json::as_str), Some("moss-image"));
+
+    // Empty images array still routes as text-to-image.
+    let (_, name_empty, ..) = image_request(&cfg, root, &out, &body(r#"{"prompt":"a red fox","images":[]}"#), false).unwrap();
+    assert_eq!(name_empty, "moss");
+
+    // Edit request without model -> ming (default_edit_model).
+    let edit_body = Json::obj([("prompt", Json::str("add a scarf")), ("images", Json::Arr(vec![Json::str(px)]))]);
+    let (ed, ed_name, ..) = image_request(&cfg, root, &out, &edit_body, false).unwrap();
+    assert_eq!(ed_name, "ming");
+    assert_eq!(ed.get("architecture").and_then(Json::as_str), Some("ming-image"));
+
+    // OpenAI alias on an edit request also routes to default_edit_model.
+    let alias_edit = Json::obj([("model", Json::str("gpt-image-1")), ("prompt", Json::str("add a scarf")), ("image", Json::str(px))]);
+    assert_eq!(image_request(&cfg, root, &out, &alias_edit, false).unwrap().1, "ming");
+
+    // Explicit non-editing model on an edit request is still refused with a clear error.
+    let explicit_moss = Json::obj([("model", Json::str("moss")), ("prompt", Json::str("add a scarf")), ("images", Json::Arr(vec![Json::str(px)]))]);
+    assert!(image_request(&cfg, root, &out, &explicit_moss, false).unwrap_err().contains("from text alone"));
+
+    // Explicit alternative editing model overrides default_edit_model.
+    let explicit_qwen = Json::obj([("model", Json::str("qwen")), ("prompt", Json::str("add a scarf")), ("images", Json::Arr(vec![Json::str(px)]))]);
+    assert_eq!(image_request(&cfg, root, &out, &explicit_qwen, false).unwrap().1, "qwen");
+
+    // Unset default_edit_model with T2I-only default_model falls back to first enabled editable model (qwen).
+    crate::util::set(crate::models::registry::obj_mut(&mut cfg, &["media", "image"]).unwrap(), "default_edit_model", Json::str(""));
+    assert_eq!(image_request(&cfg, root, &out, &edit_body, false).unwrap().1, "qwen");
+
+    // Setting default_edit_model to a non-editing model fails config validation.
+    crate::util::set(crate::models::registry::obj_mut(&mut cfg, &["media", "image"]).unwrap(), "default_edit_model", Json::str("moss"));
+    assert!(crate::config::validate(&cfg).unwrap_err().contains("cannot edit images"));
+
+    // Setting default_edit_model to a missing model fails config validation.
+    crate::util::set(crate::models::registry::obj_mut(&mut cfg, &["media", "image"]).unwrap(), "default_edit_model", Json::str("ghost"));
+    assert!(crate::config::validate(&cfg).unwrap_err().contains("not one of its models"));
+
+    let _ = std::fs::remove_dir_all(&out);
 }

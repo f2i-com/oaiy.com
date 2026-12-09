@@ -33,6 +33,17 @@ impl ChainRecorder for Recorder<'_> {
         self.weigh(2.0 * m as f64 * w.shape().iter().product::<usize>() as f64);
     }
 
+    fn matmul_rows_ranged(&mut self, w: &QuantizedTensor, x: &DeviceVec, y: &DeviceVec, m: usize) {
+        let staged = self.stage(w, m);
+        let w = staged.as_ref().unwrap_or(w);
+        if m > crate::quant::shaders::MULTI_MAX && self.matmul_rows_coop_scaled(w, x, y, m) {
+            self.weigh(2.0 * m as f64 * w.shape().iter().product::<usize>() as f64);
+            return;
+        }
+        self.matmul_rows_f32(w, x, y, m);
+        self.weigh(2.0 * m as f64 * w.shape().iter().product::<usize>() as f64);
+    }
+
     fn matmul_add(&mut self, w: &QuantizedTensor, x: &DeviceVec, acc: &DeviceVec, tmp: &DeviceVec) {
         // (a step's row from int8 activations with the k-split kernel: its sums added where they are stored, a weight on
         // the card (one in its file is written into the card's slots first: as `matmul_rows` has it))
@@ -167,13 +178,47 @@ impl ChainRecorder for Recorder<'_> {
         for list in std::mem::take(&mut self.lists) {
             self.gpu().feed(list);
         }
-        self.submit_piece();
+        let profiled = crate::profile::chain_on();
+        if profiled || self.fed() {
+            self.submit_piece();
+            let mut enc = self.gpu().device.create_command_encoder(&Default::default());
+            self.copy_reads(&mut enc);
+            if let Some(staging) = self.resolve_pieces(&mut enc) {
+                self.stamped = Some(staging);
+            }
+            self.flushed = Some(self.gpu().submit_after(vec![enc.finish()]));
+            return;
+        }
+        let _one = self.backend.serial.lock().unwrap_or_else(|p| p.into_inner());
+        let start = std::time::Instant::now();
         let mut enc = self.gpu().device.create_command_encoder(&Default::default());
+        if !self.dispatches.is_empty() {
+            if let Some(cap) = &mut self.capture {
+                cap.push(self.dispatches.clone());
+            }
+            let i = self.next_stamp();
+            let timestamp_writes = self.stamp_writes(i);
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes });
+            let mut last_pipe: Option<*const wgpu::ComputePipeline> = None;
+            for (pipeline, group, (x, y, z)) in &self.dispatches {
+                let ptr = Arc::as_ptr(pipeline);
+                if last_pipe != Some(ptr) {
+                    pass.set_pipeline(pipeline);
+                    last_pipe = Some(ptr);
+                }
+                pass.set_bind_group(0, group, &[]);
+                pass.dispatch_workgroups(*x, *y, *z);
+            }
+            self.dispatches.clear();
+            self.weight = 0.0;
+        }
         self.copy_reads(&mut enc);
         if let Some(staging) = self.resolve_pieces(&mut enc) {
             self.stamped = Some(staging);
         }
-        self.flushed = Some(self.gpu().submit_after(vec![enc.finish()]));
+        let cmd = enc.finish();
+        crate::profile::add(&crate::profile::CHAIN_ENCODE, start);
+        self.flushed = Some(self.gpu().submit_after(vec![cmd]));
     }
 
     fn send(mut self: Box<Self>) {
@@ -207,6 +252,36 @@ impl ChainRecorder for Recorder<'_> {
         };
         let r = (rows * streams) as u32;
         self.dispatch_kept(&pipeline, buffer(w), buffer(x), buffer(out), &[n as u32, eps.to_bits(), streams as u32, r], (r.min(65535), r.div_ceil(65535), 1));
+    }
+
+    fn stream_apply_rmsnorm(&mut self, x: &DeviceVec, y: &DeviceVec, post: &DeviceVec, w: &DeviceVec, out: &DeviceVec, rows: usize, streams: usize, d: usize, eps: f32) {
+        assert!(
+            rows > 0 && streams > 0 && d > 0 && x.len == rows * streams * d && y.len >= rows * d && post.len >= rows * streams && w.len >= streams * d && out.len >= x.len,
+            "chain: fused stream_apply_rmsnorm of {rows} rows of {streams} streams of {d}"
+        );
+        if d % 4 != 0
+            || !self.gpu().subgroups32()
+            || Arc::ptr_eq(&x.inner, &out.inner)
+            || Arc::ptr_eq(&y.inner, &x.inner)
+            || Arc::ptr_eq(&y.inner, &out.inner)
+            || Arc::ptr_eq(&post.inner, &x.inner)
+            || Arc::ptr_eq(&post.inner, &out.inner)
+            || Arc::ptr_eq(&w.inner, &x.inner)
+            || Arc::ptr_eq(&w.inner, &out.inner)
+        {
+            self.stream_apply(x, y, post, rows, streams, d);
+            self.rmsnorm_streams(x, w, out, rows, streams, eps);
+            return;
+        }
+        let dummy = self.gpu().dummy().clone();
+        let r = (rows * streams) as u32;
+        self.dispatch_wide(
+            "chain-stream-apply-rmsnorm-sg",
+            STREAM_APPLY_RMSNORM_SG,
+            [buffer(y), buffer(post), buffer(w), &dummy, &dummy, &dummy, buffer(x), buffer(out)],
+            &[d as u32, eps.to_bits(), streams as u32, r],
+            (r.min(65535), r.div_ceil(65535), 1),
+        );
     }
 
     fn hc_down_gates(&mut self, w: &DeviceVec, k: usize, x: &DeviceVec, t: &DeviceVec, post: &DeviceVec, rows: usize, rank: usize, writes: usize, streams: usize) {
@@ -433,11 +508,48 @@ impl ChainRecorder for Recorder<'_> {
     }
 
     fn add_f16(&mut self, w: &DeviceVec, d: &DeviceVec, len: usize) {
-        assert!(len % 2 == 0 && w.len * 2 >= len && d.len >= len, "chain: {len} f16 values plus f32");
+        self.add_f16_at(w, 0, d, len);
+    }
+
+    fn add_f16_at(&mut self, w: &DeviceVec, w_word_off: usize, d: &DeviceVec, len: usize) {
+        assert!(
+            len % 2 == 0 && w_word_off + len / 2 <= w.len && d.len >= len,
+            "chain: {len} f16 values plus f32 at word {w_word_off} of {}",
+            w.len
+        );
         let dm = self.gpu().dummy().clone();
         let drw = self.gpu().dummy_rw().clone();
         let words = (len / 2) as u32;
-        self.dispatch_wide("chain-add-f16", ADD_F16, [buffer(d), &dm, &dm, &dm, &dm, &dm, buffer(w), &drw], &[words], grid(words.div_ceil(256)));
+        self.dispatch_wide("chain-add-f16", ADD_F16, [buffer(d), &dm, &dm, &dm, &dm, &dm, buffer(w), &drw], &[words, w_word_off as u32], grid(words.div_ceil(256)));
+    }
+
+    fn reflect_pad_2d_rows(&mut self, x: &DeviceVec, out: &DeviceVec, h: usize, w: usize, c: usize, pl: usize, pr: usize, pt: usize, pb: usize) {
+        let (oh, ow) = (h + pt + pb, w + pl + pr);
+        let total = oh * ow * c;
+        assert!(
+            h > 0 && w > 0 && c > 0 && x.len >= h * w * c && out.len >= total,
+            "chain: reflect pad {h}x{w}x{c} by ({pl},{pr},{pt},{pb})"
+        );
+        let dm = self.gpu().dummy().clone();
+        let drw = self.gpu().dummy_rw().clone();
+        let words = [h as u32, w as u32, c as u32, oh as u32, ow as u32, pt as u32, pl as u32, 0];
+        self.dispatch_wide("chain-reflect-pad-2d-rows", REFLECT_PAD_2D_ROWS, [buffer(x), &dm, &dm, &dm, &dm, &dm, buffer(out), &drw], &words, grid((total as u32).div_ceil(256)));
+    }
+
+    fn crop_stride_2d_rows(&mut self, x: &DeviceVec, out: &DeviceVec, h: usize, w: usize, c: usize, off_y: usize, off_x: usize, stride: usize, oh: usize, ow: usize) {
+        let total = oh * ow * c;
+        assert!(
+            stride > 0 && oh > 0 && ow > 0 && c > 0
+                && off_y + (oh - 1) * stride < h
+                && off_x + (ow - 1) * stride < w
+                && x.len >= h * w * c
+                && out.len >= total,
+            "chain: crop_stride {h}x{w}x{c} -> {oh}x{ow}x{c} (off=({off_y},{off_x}), stride={stride})"
+        );
+        let dm = self.gpu().dummy().clone();
+        let drw = self.gpu().dummy_rw().clone();
+        let words = [w as u32, c as u32, oh as u32, ow as u32, off_y as u32, off_x as u32, stride as u32, 0];
+        self.dispatch_wide("chain-crop-stride-2d-rows", CROP_STRIDE_2D_ROWS, [buffer(x), &dm, &dm, &dm, &dm, &dm, buffer(out), &drw], &words, grid((total as u32).div_ceil(256)));
     }
 
     fn conv3d_rows(&mut self, w: &DeviceVec, b: &DeviceVec, cout: usize, cin: usize, x: &DeviceVec, frames: usize, h: usize, wd: usize, y: &DeviceVec) {
@@ -767,6 +879,66 @@ impl ChainRecorder for Recorder<'_> {
         self.dispatch_kept(&pipeline, buffer(x), buffer(x), buffer(out), &[len as u32], grid((len as u32).div_ceil(256)));
     }
 
+    fn quick_gelu(&mut self, x: &DeviceVec, out: &DeviceVec, len: usize) {
+        assert!(x.len >= len && out.len >= len, "chain: a quick_gelu of {len}");
+        let pipeline = self.named("chain-quick-gelu", QUICK_GELU);
+        self.dispatch_kept(&pipeline, buffer(x), buffer(x), buffer(out), &[len as u32], grid((len as u32).div_ceil(256)));
+    }
+
+    fn sam_rel_attention(
+        &mut self,
+        qkv: &DeviceVec,
+        rel_h: &DeviceVec,
+        rel_w: &DeviceVec,
+        out: &DeviceVec,
+        batch: usize,
+        h: usize,
+        w: usize,
+        heads: usize,
+        head_dim: usize,
+        scale: f32,
+    ) {
+        let hw = h * w;
+        assert!(
+            head_dim == 64 && batch > 0 && h > 0 && w > 0 && heads > 0
+                && qkv.len >= batch * hw * 3 * heads * head_dim
+                && rel_h.len >= (2 * h - 1) * head_dim
+                && rel_w.len >= (2 * w - 1) * head_dim
+                && out.len >= batch * hw * heads * head_dim,
+            "chain: sam_rel_attention bad shape batch={batch} {h}x{w} heads={heads} hd={head_dim}"
+        );
+        let bh_total = batch * heads;
+        let per_bh = hw * (h + w);
+        // Cap temporary bias_h + bias_w scratch at ~64 MiB (16M f32s) per chunk.
+        let chunk_cap = (16_777_216usize / per_bh.max(1)).clamp(1, bh_total);
+        let bias_h = self.scratch(chunk_cap * hw * h);
+        let bias_w = self.scratch(chunk_cap * hw * w);
+        let d = self.gpu().dummy().clone();
+        let drw = self.gpu().dummy_rw().clone();
+        let mut bh_start = 0usize;
+        while bh_start < bh_total {
+            let chunk_bh = (bh_total - bh_start).min(chunk_cap);
+            let groups = (chunk_bh * hw * (h + w)).div_ceil(64) as u32;
+            let bias_grid = (groups.min(65535), groups.div_ceil(65535).max(1), 1);
+            self.dispatch_wide(
+                "chain-sam-rel-bias-64",
+                SAM_REL_BIAS_64,
+                [buffer(qkv), buffer(rel_h), buffer(rel_w), &d, &d, &d, buffer(&bias_h), buffer(&bias_w)],
+                &[h as u32, w as u32, heads as u32, bh_start as u32, chunk_bh as u32],
+                bias_grid,
+            );
+            let q_tiles = hw.div_ceil(32) as u32;
+            self.dispatch_wide(
+                "chain-sam-rel-attn-64",
+                SAM_REL_ATTN_64,
+                [buffer(qkv), buffer(&bias_h), buffer(&bias_w), &d, &d, &d, buffer(out), &drw],
+                &[h as u32, w as u32, heads as u32, bh_start as u32, scale.to_bits()],
+                (q_tiles, chunk_bh as u32, 1),
+            );
+            bh_start += chunk_bh;
+        }
+    }
+
     fn attention_rows_full(&mut self, q: &DeviceVec, kv: &DeviceVec, out: &DeviceVec, rows: usize, n_h: usize, n_kv: usize, head_dim: usize, kv_len: usize, scale: f32) {
         assert!(rows > 0 && kv_len > 0, "chain: a full attention of {rows} queries over {kv_len} positions");
         // (a full attention's `past` is its positions: no query's own place among them)
@@ -836,6 +1008,9 @@ impl ChainRecorder for Recorder<'_> {
 
     fn mul_sigmoid(&mut self, x: &DeviceVec, gate: &DeviceVec, out: &DeviceVec, len: usize) {
         assert!(x.len >= len && gate.len >= len && out.len >= len && !Arc::ptr_eq(&x.inner, &out.inner), "chain: a gate of {len}");
+        if self.mul_sigmoid_q8(x, gate, out, len) {
+            return;
+        }
         let pipeline = self.named("chain-mul-sigmoid", MUL_SIGMOID);
         self.dispatch_kept(&pipeline, buffer(x), buffer(gate), buffer(out), &[len as u32], grid((len as u32).div_ceil(256)));
     }
@@ -1188,38 +1363,77 @@ impl ChainRecorder for Recorder<'_> {
         let dd = self.gpu().dummy().clone();
         let drw = self.gpu().dummy_rw().clone();
         let b = blocks as u32;
-        self.dispatch_wide("chain-qsa-pool", QSA_POOL, [buffer(raw), &dd, &dd, &dd, &dd, &dd, buffer(pooled), &drw], &[b, ratio as u32, d as u32], (b.min(65535), b.div_ceil(65535), 1));
+        self.dispatch_wide_uncached("chain-qsa-pool", QSA_POOL, [buffer(raw), &dd, &dd, &dd, &dd, &dd, buffer(pooled), &drw], &[b, ratio as u32, d as u32], (b.min(65535), b.div_ceil(65535), 1));
+    }
+
+    fn qsa_pool_norm_rope(&mut self, raw: &DeviceVec, w: &DeviceVec, table: &DeviceVec, out: &DeviceVec, from_block: usize, to_block: usize, ratio: usize, d: usize, rot: usize, eps: f32) {
+        if from_block >= to_block {
+            return;
+        }
+        assert!(
+            d > 0 && d <= 256 && rot > 0 && rot % 2 == 0 && rot <= d && raw.len >= to_block * ratio * d && w.len >= d && table.len >= to_block * rot && out.len >= to_block * d,
+            "chain: QSA pool+norm+rope of {from_block}..{to_block}"
+        );
+        let dd = self.gpu().dummy().clone();
+        let drw = self.gpu().dummy_rw().clone();
+        let count = (to_block - from_block) as u32;
+        self.dispatch_wide_uncached(
+            "chain-qsa-pool-norm-rope",
+            QSA_POOL_NORM_ROPE,
+            [buffer(raw), buffer(w), buffer(table), &dd, &dd, &dd, buffer(out), &drw],
+            &[from_block as u32, count, ratio as u32, d as u32, rot as u32, eps.to_bits()],
+            (count.min(65535), count.div_ceil(65535), 1),
+        );
     }
 
     fn qsa_scores(&mut self, q: &DeviceVec, pooled: &DeviceVec, scores: &DeviceVec, rows: usize, heads: usize, d: usize, nb: usize, first: usize, ratio: usize, scale: f32) {
         assert!(heads * d <= 2048 && q.len >= rows * heads * d && pooled.len >= nb * d && scores.len >= rows * nb, "chain: QSA's scores of {rows} rows over {nb} blocks");
+        static SCORES_F1: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static SCORES_NOSG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let f1 = *SCORES_F1.get_or_init(|| std::env::var_os("OAIY_QSA_SCORES_F1").is_some());
+        let nosg = *SCORES_NOSG.get_or_init(|| std::env::var_os("OAIY_QSA_SCORES_NOSG").is_some());
         let dd = self.gpu().dummy().clone();
         let drw = self.gpu().dummy_rw().clone();
+        // Subgroup-coalesced path: 32 lanes read one pooled key contiguously (1 or 4 query rows per workgroup).
+        if !f1 && !nosg && d % 4 == 0 && d / 4 <= 64 && (1..=8).contains(&heads) && self.gpu().subgroups32() {
+            let rtile = if rows >= 4 && heads <= 4 && (nb as u32).div_ceil(8) <= 65535 { 4 } else { 1 };
+            let gx = (nb as u32).div_ceil(8);
+            let gy = (rows as u32).div_ceil(rtile as u32);
+            if gx <= 65535 && gy <= 65535 {
+                const NAMES1: [&str; 9] = ["", "chain-qsa-scores4-sg1-1", "chain-qsa-scores4-sg1-2", "chain-qsa-scores4-sg1-3", "chain-qsa-scores4-sg1-4", "chain-qsa-scores4-sg1-5", "chain-qsa-scores4-sg1-6", "chain-qsa-scores4-sg1-7", "chain-qsa-scores4-sg1-8"];
+                const NAMES4: [&str; 5] = ["", "chain-qsa-scores4-sg4-1", "chain-qsa-scores4-sg4-2", "chain-qsa-scores4-sg4-3", "chain-qsa-scores4-sg4-4"];
+                let name = if rtile == 4 { NAMES4[heads] } else { NAMES1[heads] };
+                let src = self.gpu().named_source(name, || qsa_scores4_sg(heads, rtile));
+                self.dispatch_wide_uncached(name, src, [buffer(q), buffer(pooled), &dd, &dd, &dd, &dd, buffer(scores), &drw], &[rows as u32, heads as u32, d as u32, nb as u32, first as u32, ratio as u32, scale.to_bits()], (gx, gy, 1));
+                return;
+            }
+        }
         // a head a multiple of 4 wide, 8 heads at most: each pooled key read once for them all, a vec4 at a time
-        if d % 4 == 0 && (1..=8).contains(&heads) && std::env::var_os("OAIY_QSA_SCORES_F1").is_none() {
+        if !f1 && d % 4 == 0 && (1..=8).contains(&heads) {
             const NAMES: [&str; 9] = ["", "chain-qsa-scores4-1", "chain-qsa-scores4-2", "chain-qsa-scores4-3", "chain-qsa-scores4-4", "chain-qsa-scores4-5", "chain-qsa-scores4-6", "chain-qsa-scores4-7", "chain-qsa-scores4-8"];
-            let src = qsa_scores4(heads);
-            self.dispatch_wide(NAMES[heads], &src, [buffer(q), buffer(pooled), &dd, &dd, &dd, &dd, buffer(scores), &drw], &[rows as u32, heads as u32, d as u32, nb as u32, first as u32, ratio as u32, scale.to_bits()], ((nb as u32).div_ceil(256), rows as u32, 1));
+            let src = self.gpu().named_source(NAMES[heads], || qsa_scores4(heads));
+            self.dispatch_wide_uncached(NAMES[heads], src, [buffer(q), buffer(pooled), &dd, &dd, &dd, &dd, buffer(scores), &drw], &[rows as u32, heads as u32, d as u32, nb as u32, first as u32, ratio as u32, scale.to_bits()], ((nb as u32).div_ceil(256), rows as u32, 1));
             return;
         }
-        self.dispatch_wide("chain-qsa-scores", QSA_SCORES, [buffer(q), buffer(pooled), &dd, &dd, &dd, &dd, buffer(scores), &drw], &[rows as u32, heads as u32, d as u32, nb as u32, first as u32, ratio as u32, scale.to_bits()], ((nb as u32).div_ceil(256), rows as u32, 1));
+        self.dispatch_wide_uncached("chain-qsa-scores", QSA_SCORES, [buffer(q), buffer(pooled), &dd, &dd, &dd, &dd, buffer(scores), &drw], &[rows as u32, heads as u32, d as u32, nb as u32, first as u32, ratio as u32, scale.to_bits()], ((nb as u32).div_ceil(256), rows as u32, 1));
     }
 
     fn qsa_select(&mut self, scores: &DeviceVec, list: &DeviceVec, rows: usize, nb: usize, first: usize, ratio: usize, keep: usize) {
         assert!(keep > 0 && scores.len >= rows * nb && list.len >= rows * keep, "chain: QSA's selection of {keep} of {nb} blocks");
+        static SELECT_OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let old = *SELECT_OLD.get_or_init(|| std::env::var_os("OAIY_QSA_SELECT_OLD").is_some());
         let dd = self.gpu().dummy().clone();
         let drw = self.gpu().dummy_rw().clone();
-        // (a step's query or a check's few, of few blocks: each block placed by how many come before it, the shorter
-        // wait; a prompt's queries, or many blocks: sorted, the less work; more blocks than a workgroup's memory
-        // holds to sort, past 16,384 positions of 4: the least key kept found a bit at a time)
-        let (name, body) = if nb > QSA_SORTED {
+        let (name, body) = if !old && nb > QSA_RANKED && self.gpu().subgroups32() {
+            ("chain-qsa-select-radix", QSA_SELECT_RADIX)
+        } else if nb > QSA_SORTED {
             ("chain-qsa-select-wide", QSA_SELECT_WIDE)
         } else if nb <= QSA_RANKED && rows <= 8 {
             ("chain-qsa-select-ranked", QSA_SELECT_RANKED)
         } else {
             ("chain-qsa-select", QSA_SELECT)
         };
-        self.dispatch_wide(name, body, [buffer(scores), &dd, &dd, &dd, &dd, &dd, buffer(list), &drw], &[rows as u32, nb as u32, first as u32, ratio as u32, keep as u32], (rows as u32, 1, 1));
+        self.dispatch_wide_uncached(name, body, [buffer(scores), &dd, &dd, &dd, &dd, &dd, buffer(list), &drw], &[rows as u32, nb as u32, first as u32, ratio as u32, keep as u32], (rows as u32, 1, 1));
     }
 
     fn qsa_attention(&mut self, q: &DeviceVec, kv: &DeviceVec, list: &DeviceVec, out: &DeviceVec, rows: usize, n_h: usize, n_kv: usize, head_dim: usize, first: usize, ratio: usize, keep: usize, scale: f32) {
@@ -1724,8 +1938,7 @@ impl ChainRecorder for Recorder<'_> {
 
     fn read_range(&mut self, v: &DeviceVec, offset: usize, len: usize) {
         assert!(offset + len <= v.len, "chain: reading {len} at {offset} of {}", v.len);
-        let staging = self.gpu().staging(((len.max(1) * 4) as u64).next_power_of_two().max(256));
-        self.reads.push((buffer(v).clone(), offset, staging, len));
+        self.reads.push((buffer(v).clone(), offset, None, len));
     }
 
     fn finish(self: Box<Self>) -> Vec<Vec<f32>> {
@@ -1817,7 +2030,13 @@ impl<'a> Recorder<'a> {
         // Flip `mapped` only after EVERY async staging mapping callback has completed, so
         // `wait_soon` cannot return while an earlier mapping is still pending.
         let count = self.reads.len();
-        let mut mappings: Vec<(&wgpu::Buffer, u64)> = self.reads.iter().zip(&self.places).filter(|(_, place)| place.is_none()).map(|((_, _, staging, len), _)| (staging, (*len as u64 * 4).max(4))).collect();
+        let mut mappings: Vec<(&wgpu::Buffer, u64)> = self
+            .reads
+            .iter()
+            .zip(&self.places)
+            .filter(|(_, place)| place.is_none())
+            .map(|((_, _, staging, len), _)| (staging.as_ref().expect("individual staging buffer"), (*len as u64 * 4).max(4)))
+            .collect();
         mappings.extend(self.joined.iter().map(|(staging, total)| (staging, *total)));
         let maps = mappings.len();
         let mapped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(maps == 0));
@@ -1943,9 +2162,9 @@ impl Launched<'_> {
         let mut out: Vec<Vec<f32>> = vec![Vec::new(); count];
         let theirs: Vec<Vec<f32>> = if own.iter().map(|&i| rec.reads[i].3 * 4).sum::<usize>() >= 8 << 20 && own.len() > 1 {
             use rayon::prelude::*;
-            own.par_iter().map(|&i| copied(&rec.reads[i].2, rec.reads[i].3)).collect()
+            own.par_iter().map(|&i| copied(rec.reads[i].2.as_ref().expect("individual staging buffer"), rec.reads[i].3)).collect()
         } else {
-            own.iter().map(|&i| copied(&rec.reads[i].2, rec.reads[i].3)).collect()
+            own.iter().map(|&i| copied(rec.reads[i].2.as_ref().expect("individual staging buffer"), rec.reads[i].3)).collect()
         };
         for (i, v) in own.into_iter().zip(theirs) {
             out[i] = v;
@@ -1963,7 +2182,10 @@ impl Launched<'_> {
             drop(view);
             staging.unmap();
         }
-        let mut staged: Vec<(u64, wgpu::Buffer)> = std::mem::take(&mut rec.reads).into_iter().map(|(_, _, staging, _)| (staging.size(), staging)).collect();
+        let mut staged: Vec<(u64, wgpu::Buffer)> = std::mem::take(&mut rec.reads)
+            .into_iter()
+            .filter_map(|(_, _, staging, _)| staging.map(|s| (s.size(), s)))
+            .collect();
         staged.extend(std::mem::take(&mut rec.joined).into_iter().map(|(staging, _)| (staging.size(), staging)));
         rec.places.clear();
         rec.gpu().unstage(staged);

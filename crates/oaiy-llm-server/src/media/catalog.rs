@@ -201,8 +201,33 @@ pub(crate) fn image(c: &Config, selected: Option<&str>) -> Result<Config, String
             snapshot.text_encoder = None;
             return Ok(snapshot);
         }
+        "ming-image" => {
+            let base = required_path(root, &j, "base")?;
+            if !base.is_dir() {
+                return Err(format!("Ming-Image base must be a directory: {}", base.display()));
+            }
+            let mut fields = vec![
+                ("architecture".into(), Json::str("ming-image")),
+                ("base".into(), Json::str(base.to_string_lossy())),
+            ];
+            if let Some(tr) = optional_path(root, &j, "transformer")? {
+                fields.push(("transformer".into(), Json::str(tr.to_string_lossy())));
+            }
+            for key in ["steps", "cfg"] {
+                if let Some(v) = j.get(key) {
+                    fields.push((key.into(), v.clone()));
+                }
+            }
+            snapshot.base = base;
+            snapshot.klein = Some(Json::Obj(fields));
+            snapshot.sdxl = None;
+            snapshot.loras = Vec::new();
+            snapshot.adapter = None;
+            snapshot.default_weights = "safetensors".into();
+            return Ok(snapshot);
+        }
         "qwen-image" => { snapshot.sdxl = None; snapshot.klein = None; },
-        _ => return Err("unsupported image architecture; use qwen-image, sdxl, flux2-klein-4b, flux3-klein or moss-image".into()),
+        _ => return Err("unsupported image architecture; use qwen-image, sdxl, flux2-klein-4b, flux3-klein, moss-image or ming-image".into()),
     }
     snapshot.text_encoder = optional_path(root, &j, "text_encoder")?;
     snapshot.base = required_path(root, &j, "base")?;

@@ -10,8 +10,8 @@
 import type { NetGate } from '../gate/netgate';
 import { SandboxHost, globRegex, summarize } from '../sandbox/host';
 import { runInSandbox } from '../sandbox/runner';
-import { VfsError, normalizePath, type Vfs } from '../vfs/vfs';
-import type { FrameReview, ToolCall, ToolResult, ToolSpec, Turn } from './protocol';
+import { VfsError, normalizePath, parentOf, type Vfs } from '../vfs/vfs';
+import type { FrameReview, ToolCall, ToolResult, ToolSpec, Turn, VideoReview } from './protocol';
 import { appFiles, appLabel, checkProject, describeApp, findApps, formatFindings, guideFor, importSoftn, isWebApp, logicSyntax, resolveApp, softnAppOf } from '../softn/softn';
 import { VIEWPORTS, targetLabel, type PageReport, type PreviewAction, type PreviewResult, type PreviewTarget, type ModelView, type Problem, type Shot, type Viewport, type ViewportInfo } from '../preview/preview';
 import { findPages, resolvePage } from '../preview/page';
@@ -19,14 +19,16 @@ import { findModels, isModelPath, resolveModel } from '../preview/model';
 import { checkEvents, describeExample, docsMap, installExample, listExamples, lookupComponents, readTopic, searchKnowledge } from '../softn/knowledge';
 import { executeSqlite, inspectSqliteSchema, listSqliteDatabases, querySqlite, validateAppDatabases } from '../softn/sqlite';
 import { DEFAULT_VIEW_SIZE, MAX_VIEW_SIZE, imageMimeFor, imageSize, viewImage, type ImagePart } from './images';
-import { FRAME_KINDS, MAX_REDOS, MAX_REVIEW_FAILURES, awaitingReview, contentHash, readReviews, reviewOf, storyFolder, writeReviews, type FrameKind } from './review';
+import { DEFAULT_VIDEO_REVIEW_FRAMES, FRAME_KINDS, MAX_REDOS, MAX_REVIEW_FAILURES, MAX_VIDEO_REDOS, awaitingReview, contentHash, readReviews, reviewOf, storyFolder, writeReviews, type FrameKind } from './review';
 import { VOICES_FILE, keepVoice, ownVoice, projectVoiceList, readProjectVoices, savedName, voiceFor, writeProjectVoices, type ProjectVoices } from './voices';
-import { SOUNDTRACK_FORMATS, SPEECH_FORMATS, createVoice, generate3dModel, generateImage, generateMusic, generateSoundEffect, generateSpeech, generateVideo, mediaReady, removeBackground, upscaleImage, type MediaFile, type MediaSettings, type SpeechFormat } from './media';
+import { SOUNDTRACK_FORMATS, SPEECH_FORMATS, createVoice, defaultImageEditModel, defaultMediaModel, generate3dModel, generateImage, generateMusic, generateSoundEffect, generateSpeech, generateVideo, mediaBase, mediaReady, removeBackground, upscaleImage, upscaleVideo, type MediaFile, type MediaKind, type MediaSettings, type SpeechFormat } from './media';
 import { maybeSpillOutput, safeTextSlice } from './spill';
 import { applyPatchToVfs, nearestBlockHint, refuseRunaway, runawayNesting } from './patch';
 import { ASK_USER_SPEC, ASK_USER_TOOL } from './askUser';
 import { EXIT_PLAN_MODE_TOOL } from './planMode';
 import { withToolTimeout } from './repair';
+import { TRANSITION_VALUES, VIDEO_TOOL_SPECS, formatComposeSummary, parseComposeOverlay, parseFlip, parseImageAdjust, parseRectInput, parseTransition, parseZoom, recordProgrammaticRedo, runProgrammaticClipAudit, runVideoTool } from './videoTools';
+import { checkShotCharacterReferences, findProjectReferences, isCharacterReferenceImage, recordGeneratedClip, recordGeneratedImage, remapProjectPaths } from '../media/project';
 
 export { runawayNesting };
 
@@ -43,8 +45,12 @@ const MAX_TIMEOUT_S = 300;
 /** Tools a sub-agent does not get: it does not delegate further, change the plan, or prompt the user interactively. */
 export const MAIN_AGENT_ONLY = new Set(['delegate', 'update_plan', ASK_USER_TOOL, EXIT_PLAN_MODE_TOOL]);
 
-/** The video and sound editing tools: left out for a model with a small context window, to leave it room to work. */
-export const EDIT_TOOLS = new Set(['media_info', 'video_frames', 'video_split', 'media_compose']);
+/** Image editing & media inspection tools (loaded on demand when working with images, audio, or video). */
+export const IMAGE_EDIT_TOOLS = new Set(['edit_image', 'media_info']);
+/** Video & audio timeline editing, inspection, and lip-sync tools (loaded on demand when working with video or audio). */
+export const VIDEO_EDIT_TOOLS = new Set(['video_frames', 'video_split', 'media_compose', 'inspect_video', 'check_lipsync', 'apply_lipsync', 'video_project']);
+/** All in-browser image, video, and sound editing tools: loaded on demand when the task uses media, and omitted on small context windows. */
+export const EDIT_TOOLS = new Set([...IMAGE_EDIT_TOOLS, ...VIDEO_EDIT_TOOLS]);
 /** The smallest window that gets the editing tools, in tokens. */
 export const EDIT_TOOLS_WINDOW = 16_000;
 
@@ -75,8 +81,12 @@ type PlanStatus = Plan['items'][number]['status'];
 export const MAX_PLAN_STEPS = 16;
 
 function readStatus(value: unknown): PlanStatus {
-  const status = String(value ?? 'pending').toLowerCase();
-  return status === 'done' || status === 'completed' || status === 'complete' ? 'done' : status === 'active' || status === 'in_progress' || status === 'doing' ? 'active' : 'pending';
+  const status = String(value ?? 'pending').trim().toLowerCase().replace(/[\s-]+/g, '_');
+  return status === 'done' || status === 'completed' || status === 'complete' || status === 'finished' || status === 'skipped' || status === 'cancelled' || status === 'canceled'
+    ? 'done'
+    : status === 'active' || status === 'in_progress' || status === 'doing' || status === 'running' || status === 'working' || status === 'started' || status === 'current'
+      ? 'active'
+      : 'pending';
 }
 
 /**
@@ -214,53 +224,159 @@ export interface ToolContext {
   spoken?: Map<string, string>;
 }
 
+/** Put the active default model first while preserving the relative order of the rest. */
+function orderDefaultFirst<T extends { id: string }>(models: readonly T[], chosen: string | undefined): T[] {
+  if (!chosen) return [...models];
+  const idx = models.findIndex((m) => m.id === chosen);
+  if (idx <= 0) return [...models];
+  return [models[idx], ...models.slice(0, idx), ...models.slice(idx + 1)];
+}
+
+/** Treat empty or placeholder `"default"` / `"auto"` model strings as omitting `model`, unless literally listed. */
+function resolveRequestedModel(raw: unknown, media: MediaSettings, kind: MediaKind): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'default' || lower === 'auto') {
+    const list =
+      kind === 'image' ? media.imageModels
+      : kind === 'video' ? media.videoModels
+      : kind === 'speech' ? (media.speechModels ?? [])
+      : kind === 'music' ? (media.musicModels ?? [])
+      : kind === 'sound' ? (media.soundModels ?? [])
+      : (media.model3dModels ?? []);
+    if (!list.some((m) => m.id.toLowerCase() === lower)) return undefined;
+  }
+  return trimmed;
+}
+
+/** Gentle reminder appended to a tool result when a non-default model was chosen without a capability requirement. */
+function nonDefaultReminder(kind: string, chosen: string | undefined, requested: string | undefined, used: string, neededCapability = false): string {
+  if (!requested || !chosen || neededCapability || used === chosen || requested === chosen) return '';
+  return ` (Note: the user's configured default ${kind} model is ${chosen}; strongly prefer omitting \`model\` on subsequent calls unless the user explicitly asked for ${used}.)`;
+}
+
+/** Concise one-line summary of the user's currently configured default media models, for guides and `find_tools`. */
+export function mediaDefaultsNote(media: MediaSettings | null | undefined): string {
+  const ready = mediaReady(media);
+  if (!media) return '';
+  const img = ready.image ? defaultMediaModel(media, 'image') : undefined;
+  const imgEdit = ready.image ? defaultImageEditModel(media) : undefined;
+  const pairs: Array<[string, string | undefined]> = [
+    ['image', img],
+    ...(img && imgEdit && imgEdit !== img ? ([['image editing', imgEdit]] as Array<[string, string | undefined]>) : []),
+    ['video', ready.video ? defaultMediaModel(media, 'video') : undefined],
+    ['speech', ready.speech ? defaultMediaModel(media, 'speech') : undefined],
+    ['music', ready.music ? defaultMediaModel(media, 'music') : undefined],
+    ['sound', ready.sound ? defaultMediaModel(media, 'sound') : undefined],
+    ['3D', ready.model3d ? defaultMediaModel(media, 'model3d') : undefined],
+  ];
+  const active = pairs.filter((p): p is [string, string] => Boolean(p[1]));
+  if (!active.length) return '';
+  return `Active default media models (STRONGLY RECOMMENDED — omit \`model\` to use these; only specify another model if the user explicitly asks for it by name or a specific call needs a capability the default lacks): ${active.map(([k, id]) => `${k}: ${id}`).join(', ')}.`;
+}
+
+/** Upfront default-model lead sentence placed right at the start of each media tool description. */
+function leadDefault(chosen: string | undefined, count: number, extra = ''): string {
+  if (!chosen || count <= 1) return '';
+  return ` Strongly recommended default model: ${chosen} — omit \`model\` to use it; only pass another model if the user explicitly asks for it by name${extra}.`;
+}
+
+/** Format default model(s) first, clearly separated from non-default overrides so LLMs don't comparison-shop away from Engines defaults. */
+function formatModelList(lines: string[], otherExtra = '', defaultCount = 1): string {
+  const headCount = Math.min(Math.max(1, defaultCount), lines.length);
+  if (lines.length <= headCount) return `Models: ${lines.join('; ')}.`;
+  return `Models: ${lines.slice(0, headCount).join('; ')}. Other installed models (non-default — do not pick these on your own; only use if the user explicitly asks for one by name${otherExtra}): ${lines.slice(headCount).join('; ')}.`;
+}
+
 /** A model's abilities in a few words, for the tool descriptions. */
 function describeModels(media: MediaSettings, kind: 'image' | 'video' | 'speech' | 'music' | 'sound' | 'model3d'): string {
+  const defaultHint = (chosen: string | undefined, count: number, extra = '') =>
+    count > 1 && chosen ? ` Default model: ${chosen} (strongly recommended) — omit \`model\` to use it unless the user explicitly asks for another model by name${extra}.` : '';
   if (kind === 'model3d') {
-    const chosen = media.model3dModel;
-    const models = media.model3dModels ?? [];
+    const chosen = defaultMediaModel(media, 'model3d');
+    const models = orderDefaultFirst(media.model3dModels ?? [], chosen);
     if (!models.length) return chosen ? ` Model: ${chosen}.` : '';
     const about = (m: (typeof models)[number]) => [
       m.resolutions?.length ? `resolution ${m.resolutions.join(' or ')}` : '',
       m.faces ? `${m.faces} faces by default` : '',
       m.ready === false ? 'not ready on the service yet' : '',
     ].filter(Boolean).join(', ');
-    return ` Models: ${models.map((m) => `${m.id}${m.id === chosen ? ' (default)' : ''}${about(m) ? `: ${about(m)}` : ''}`).join('; ')}.`;
+    const lines = models.map((m) => `${m.id}${m.id === chosen ? ' (default)' : ''}${about(m) ? `: ${about(m)}` : ''}`);
+    return `${defaultHint(chosen, models.length)} ${formatModelList(lines)}`;
   }
   if (kind === 'speech' || kind === 'music' || kind === 'sound') {
-    const chosen = kind === 'speech' ? media.speechModel : kind === 'music' ? media.musicModel : media.soundModel;
-    const models = (kind === 'speech' ? media.speechModels : kind === 'music' ? media.musicModels : media.soundModels) ?? [];
+    const chosen = defaultMediaModel(media, kind);
+    const models = orderDefaultFirst((kind === 'speech' ? media.speechModels : kind === 'music' ? media.musicModels : media.soundModels) ?? [], chosen);
     if (!models.length) return chosen ? ` Model: ${chosen}.` : '';
     const about = (m: (typeof models)[number]) => [
       'maxSeconds' in m && m.maxSeconds ? `up to ${m.maxSeconds} s` : '',
       'engine' in m && m.engine === 'breeze-tts-2' ? 'Breeze TTS 2' : '',
       'license' in m && m.license && m.license !== 'apache-2.0' ? `${m.license} use only` : '',
     ].filter(Boolean).join(', ');
-    return ` Models: ${models.map((m) => `${m.id}${m.id === chosen ? ' (default)' : ''}${about(m) ? `: ${about(m)}` : ''}`).join('; ')}.`;
+    const lines = models.map((m) => `${m.id}${m.id === chosen ? ' (default)' : ''}${about(m) ? `: ${about(m)}` : ''}`);
+    return `${defaultHint(chosen, models.length)} ${formatModelList(lines)}`;
   }
-  const chosen = kind === 'image' ? media.imageModel : media.videoModel;
+  const chosen = defaultMediaModel(media, kind);
+  const chosenEdit = kind === 'image' ? defaultImageEditModel(media) : undefined;
+  const splitEdit = kind === 'image' && !!chosenEdit && chosenEdit !== chosen;
+  const imageModels = kind === 'image'
+    ? (splitEdit
+        ? [
+            ...media.imageModels.filter((m) => m.id === chosen),
+            ...media.imageModels.filter((m) => m.id === chosenEdit),
+            ...media.imageModels.filter((m) => m.id !== chosen && m.id !== chosenEdit),
+          ]
+        : orderDefaultFirst(media.imageModels, chosen))
+    : [];
+  const videoModels = kind === 'video' ? orderDefaultFirst(media.videoModels, chosen) : [];
+  const noEdit = kind === 'image' && !chosenEdit && imageModels.find((m) => m.id === chosen)?.edits === false && imageModels.some((m) => m.edits);
+  const noLipSync = kind === 'video' && videoModels.some((m) => m.lipSync) && !videoModels.find((m) => m.id === chosen)?.lipSync;
+  const extra = noEdit
+    ? ' (or pick an `edits` model strictly on a call that passes `reference_images`)'
+    : noLipSync
+      ? ' (or pick a model with lip-synced speech strictly when using `say`)'
+      : '';
+  const otherExtra = noEdit
+    ? ' or when passing `reference_images`'
+    : noLipSync
+      ? ' or when using `say`'
+      : '';
+  // Give rich architecture taglines only to the active default model(s) so non-default models
+  // don't advertise flashy descriptors that pull the agent away from the user's Engines choice.
   const lines = kind === 'image'
-    ? media.imageModels.map((m) => {
+    ? imageModels.map((m) => {
+      const isDef = m.id === chosen;
+      const isEditDef = splitEdit && m.id === chosenEdit;
       const bits = [
+        isDef && m.architecture === 'ming-image' && 'design & typography, native RGBA, 2K buckets up to 2048x2048 / 2560x1440',
+        isDef && m.architecture === 'minimax-h3-image' && '6-step PDD distilled, photoreal & multi-reference editing up to 2048x2048',
         m.defaultSize && `default size ${m.defaultSize}`,
         m.sizeStep && `sides in steps of ${m.sizeStep}`,
         m.edits ? `edits: up to ${m.maxReferences ?? 1} reference image${(m.maxReferences ?? 1) === 1 ? '' : 's'}` : m.edits === false ? 'no edits' : '',
         m.negativePrompt ? 'takes negative_prompt' : '',
       ].filter(Boolean);
-      return `${m.id}${m.id === chosen ? ' (default)' : ''}${bits.length ? `: ${bits.join(', ')}` : ''}`;
+      const badge = isDef ? ' (default)' : isEditDef ? ' (edit default)' : '';
+      return `${m.id}${badge}${bits.length ? `: ${bits.join(', ')}` : ''}`;
     })
-    : media.videoModels.map((m) => {
+    : videoModels.map((m) => {
+      const isDef = m.id === chosen;
       const bits = [
+        isDef && m.family === 'minimax-h3' && 'native synchronized 32 kHz stereo audio (17k+5 frame grid, omit negative_prompt)',
         m.maxSeconds && `up to ${m.maxSeconds} s`,
         m.fps && `${m.fps} fps`,
         m.maxSide && `longest side up to ${m.maxSide} px`,
-        m.startImage ? 'can animate a start_image' : m.startImage === false ? 'no start image' : '',
+        m.startImage && m.endImage ? 'supports start_image and end_image' : m.startImage ? 'can animate a start_image' : m.startImage === false ? 'no start image' : '',
         m.lipSync ? 'lip-synced speech' : '',
       ].filter(Boolean);
-      return `${m.id}${m.id === chosen ? ' (default)' : ''}${bits.length ? `: ${bits.join(', ')}` : ''}`;
+      return `${m.id}${isDef ? ' (default)' : ''}${bits.length ? `: ${bits.join(', ')}` : ''}`;
     });
   if (!lines.length) return chosen ? ` Model: ${chosen}.` : '';
-  return ` Models: ${lines.join('; ')}.`;
+  const lead = splitEdit && chosen
+    ? ` Default model: ${chosen} (text-to-image); editing default: ${chosenEdit} (used automatically for \`reference_images\`) — omit \`model\` unless the user explicitly asks for another model by name.`
+    : defaultHint(chosen, lines.length, extra);
+  return `${lead} ${formatModelList(lines, otherExtra, splitEdit ? 2 : 1)}`;
 }
 
 /** generate_image and generate_video, described for the service that is set up (none when there is none). `voices` are the project's own saved voices (see voices.ts). */
@@ -269,37 +385,96 @@ export function mediaTools(media: MediaSettings | null | undefined, voices?: Pro
   if (!media || (!ready.image && !ready.video && !ready.speech && !ready.music && !ready.sound && !ready.model3d && !ready.background && !ready.upscale)) return [];
   // The saved voices this project may use, by the names the agent knows.
   if (voices) media = { ...media, voices: projectVoiceList(voices, media.voices ?? []) };
-  const where = media.discovered ? `OAIY at ${media.discovered.origin}` : new URL(media.baseUrl).host;
+  let mediaHost = media.baseUrl;
+  try {
+    mediaHost = new URL(mediaBase(media.baseUrl)).host;
+  } catch {
+    /* keep raw address when unparseable */
+  }
+  const where = media.discovered ? `OAIY at ${media.discovered.origin}` : mediaHost;
   const tools: ToolSpec[] = [];
-  const ids = (list: Array<{ id: string }>) => (list.length ? { enum: list.map((m) => m.id) } : {});
-  const optionalModel = (list: Array<{ id: string }> | undefined, kind: string) =>
+  const ids = (list: Array<{ id: string }>, chosen?: string) => (list.length ? { enum: orderDefaultFirst(list, chosen).map((m) => m.id) } : {});
+  const optionalModel = (list: Array<{ id: string }> | undefined, kind: string, chosen?: string) =>
     (list?.length ?? 0) > 1 || !media!.discovered
-      ? { model: { type: 'string', description: `Optional ${kind} model id (defaults to the configured model)`, ...ids(list ?? []) } }
+      ? {
+          model: {
+            type: 'string',
+            ...(chosen ? { default: chosen } : {}),
+            description: chosen
+              ? `Optional ${kind} model id. STRONGLY RECOMMENDED: Omit to use the user's default (${chosen}). Do not switch models on your own; only pass another model if the user explicitly asks for it by name.`
+              : `Optional ${kind} model id (defaults to the configured model).`,
+            ...ids(list ?? [], chosen),
+          },
+        }
       : {};
   if (ready.image) {
+    const chosenImage = defaultMediaModel(media, 'image');
+    const chosenImageEdit = defaultImageEditModel(media);
+    const chosenImageInfo = media.imageModels.find((m) => m.id === chosenImage);
+    const chosenImageEditInfo = media.imageModels.find((m) => m.id === chosenImageEdit);
+    const splitImageEdit = !!chosenImage && !!chosenImageEdit && chosenImageEdit !== chosenImage;
+    const defaultImageNoEdit = !!chosenImage && !chosenImageEdit && chosenImageInfo?.edits === false && media.imageModels.some((m) => m.edits);
+    // Only expand long T2I architecture essays when that architecture IS the text-to-image default,
+    // so non-default T2I models don't draw the agent away from the user's Engines choice.
+    const defaultIsMing = chosenImageInfo?.architecture === 'ming-image';
+    const defaultIsH3Image = chosenImageInfo?.architecture === 'minimax-h3-image';
+    const editOnlyIsH3Image = splitImageEdit && !defaultIsH3Image && chosenImageEditInfo?.architecture === 'minimax-h3-image';
+    const qwenEditInfo = [chosenImageEditInfo, chosenImageInfo].find((m) => m?.architecture === 'qwen-image' && m.edits);
+    const supportsNegative = !media.imageModels.length || media.imageModels.some((m) => m.negativePrompt !== false);
+    const qwenImageGuide = qwenEditInfo
+      ? ` For Qwen-Image editing (${qwenEditInfo.maxReferences ? `up to ${qwenEditInfo.maxReferences}` : 'multiple'} reference_images): pass the scene background and visible character reference sheet(s) in reference_images, and state pose/expression/camera while keeping each character's face, hair, and outfit identical to their reference image.`
+      : '';
+    const mingGuide = defaultIsMing
+      ? ' For Ming-Image design models: spell out EVERY visible text string verbatim in quotes (nav links, headlines, subheadings, buttons, badges, card titles and body copy — unspecified text slots become garbled placeholder text), use literal UTF-8 symbols (·, —, →, ±, °) rather than \\uXXXX escapes, and end text-bearing prompts with "Render all text exactly as written. Do not invent additional copy." For multi-section UI, web pages, dashboards or posters, specify sections/rows/columns, hex colors, typography and spacing explicitly, or supply a single Figma-style JSON object with `canvas_settings` (`aspect_ratio`, `ambient_lighting`, `image_style`) and back-to-front `layers` (`description`, `coordinates` string `"cx: 0.500, cy: 0.500, w: 1.000, h: 1.000"`, `hierarchy_and_relation`, `color_specs` hex array). For isolated logos, icons, stickers or product cutouts needing transparency, ask directly for a completely transparent background with no backdrop, floor or cast shadow outside the edge (Ming-Image outputs native 4-channel RGBA PNGs without needing remove_background). Use 2K sizes (2048x2048, 2560x1440, 2432x1824, 1664x2496) when crisp small UI text matters; use 1024x1024 (or 1248x832 / 832x1248) for faster drafts, logos or bold single-hero graphics. When editing an image containing text, re-quote the exact visible strings to preserve. Omit negative_prompt for Ming-Image.'
+      : '';
+    const h3ImageGuide = defaultIsH3Image
+      ? ' For MiniMax-H3-Image models (6-step PDD distilled, sizes in multiples of 32 up to 2048x2048): supports up to 16 reference images; refer to each supplied image in the prompt as <Picture 1>, <Picture 2>, etc. in order, and omit negative_prompt.'
+      : editOnlyIsH3Image
+        ? ` When editing with reference_images (${chosenImageEdit}): refer to each supplied image in the prompt as <Picture 1>, <Picture 2>, etc. in order.`
+        : '';
+    const imgLead = splitImageEdit
+      ? ` Strongly recommended default model: ${chosenImage} for text-to-image, and ${chosenImageEdit} for image editing (\`reference_images\`) — omit \`model\` so OAIY routes automatically; only pass another model if the user explicitly asks for it by name.`
+      : leadDefault(
+          chosenImage,
+          media.imageModels.length,
+          defaultImageNoEdit ? ' (or pick an `edits` model strictly on a call that passes `reference_images`)' : '',
+        );
     tools.push({
       name: 'generate_image',
       description:
-        `Create an image from a text prompt with the user's image service (${where}) and save it in the project as a PNG. ` +
-        'Describe the picture concretely: subject, setting, style, lighting, composition. To edit a picture or combine several, give reference_images (project paths) and say what to change, with a model that edits. To make a picture of a person, place or thing from a picture the user attached (in uploads/), a cartoon of them say, give that picture as reference_images and say what to keep (a person\'s face, features, hair, skin tone, build) and what to change (the style, pose, clothes, place). ' +
-        'Keep what recurs the same: make a reference image once for each character (only them, full length, facing the camera, neutral expression, on a blank white background) and each prop (alone on a blank white background), and one for each place with no people in it; then make every picture they appear in new, giving them as reference_images and saying each character\'s pose and expression for that moment. A reference image is never used as a picture of the story itself. Look at each picture with view_image, and make it again when a face, hand or body is broken or a character does not match their reference. ' +
-        'A picture saved in a scripted video\'s folder (beside or below its script.md) is reviewed as soon as it is made: a reviewer compares it with the script, its reference images and the pictures before it, and passes it or sends it back with what to fix. Say what it is with `frame` (and `shot` or `scene`), so it is checked against the right part of the script, and end its prompt with the script\'s Style line, so every picture shares the video\'s art style. An end frame is its shot\'s start frame edited: give the start frame as the first reference image. ' +
-        `It takes seconds to a few minutes. The image is shown to the user in the chat; use view_image to look at it yourself.${describeModels(media, 'image')}`,
+        `Create an image from a text prompt (${where}) and save it as a PNG.${imgLead} ` +
+        'Prompt concretely: one decisive moment, clear framing (CU/medium/wide), readable separated limbs/hands, expressive face fitting the emotion or joke, setting, lighting, colour mood, style, and visible sign text verbatim in quotes. ' +
+        'To edit or combine pictures, pass reference_images and state clearly what stays identical vs changes (editing model). For a picture from a picture the user attached (in uploads/), a cartoon of them say, give that picture as reference_images, keeping face, features, hair, skin tone and build while changing style/pose/clothes/place. ' +
+        'For multi-shot stories, make one reference image for each recurring character (only them, full length, facing the camera, neutral expression, on a blank white background), key prop (alone on white), and empty place; generate frames with them in reference_images, stating pose and expression. A reference image is never used as a picture of the story itself. (Single-shot clips can go straight to the shot frame.) Inspect with view_image and remake broken faces/hands/bodies. ' +
+        'In a scripted video folder (with script.md), each saved picture is auto-reviewed: pass `frame` (`shot`/`scene`) and end with the Style line. An optional end frame (frame: end) edits the start frame (start frame first in reference_images). ' +
+        `Model stays warm across calls; batch independent calls or use n, pass release: true only on the last image.${mingGuide}${h3ImageGuide}${qwenImageGuide}${describeModels(media, 'image')}`,
       parameters: {
         type: 'object',
         required: ['prompt', 'path'],
         properties: {
           prompt: str,
           path: { type: 'string', description: 'Where to save it in the project, e.g. assets/hero.png. Several images get -1, -2, … added.' },
-          model: { type: 'string', ...ids(media.imageModels) },
+          model: {
+            type: 'string',
+            ...(chosenImage ? { default: chosenImage } : {}),
+            description: chosenImage
+              ? splitImageEdit
+                ? `Optional image model id. STRONGLY RECOMMENDED: Omit to use the user's default (${chosenImage}) for text-to-image; calls with reference_images automatically use their editing default (${chosenImageEdit}). Do not switch models on your own; only pass another model if the user explicitly asks for it by name.`
+                : defaultImageNoEdit
+                  ? `Optional image model id. STRONGLY RECOMMENDED: Omit to use the user's default (${chosenImage}) for text-to-image. Do not switch models on your own; only pass another model if the user explicitly asks for it by name, or pick an editing-capable model strictly when giving reference_images.`
+                  : `Optional image model id. STRONGLY RECOMMENDED: Omit to use the user's default (${chosenImage}). Do not switch models on your own; only pass another model if the user explicitly asks for it by name.`
+              : 'Optional image model id (omit to use the configured default).',
+            ...ids(media.imageModels, chosenImage),
+          },
           size: { type: 'string', description: 'WIDTHxHEIGHT, e.g. 1024x1024 or 1344x768' },
           n: { ...int, minimum: 1, maximum: 4, description: 'How many images (default 1)' },
-          negative_prompt: { type: 'string', description: 'What to keep out of the picture (models that take it)' },
+          ...(supportsNegative ? { negative_prompt: { type: 'string', description: 'What to keep out of the picture (models that take it)' } } : {}),
           seed: int,
           reference_images: { type: 'array', items: str, description: 'Project paths of pictures to edit or combine' },
           frame: { type: 'string', enum: [...FRAME_KINDS], description: 'For a scripted video: what this picture is (a shot\'s start or end frame, a scene\'s background, a character\'s reference image (a person or animal, or part of one), or a prop\'s (a non-living object))' },
           shot: { type: 'string', description: 'For a start or end frame: its shot in the script, e.g. 3' },
           scene: { type: 'string', description: 'For a background: its scene in the script, e.g. 2' },
+          release: { type: 'boolean', description: 'Set true only on your final image when done generating/regenerating and you want the server to unload the image model from VRAM immediately. Omit or leave false while making multiple images so the model stays warm in VRAM.' },
         },
       },
     });
@@ -307,47 +482,74 @@ export function mediaTools(media: MediaSettings | null | undefined, voices?: Pro
   // Video models that speak `say` in a saved voice with the picture, lips in sync.
   const lipSync = media.videoModels.some((m) => m.lipSync);
   if (ready.video) {
+    const chosenVideo = defaultMediaModel(media, 'video');
+    const chosenVideoInfo = media.videoModels.find((m) => m.id === chosenVideo);
+    const defaultVideoNoLipSync = lipSync && !!chosenVideo && !chosenVideoInfo?.lipSync;
+    const defaultIsH3Video = chosenVideoInfo?.family === 'minimax-h3';
+    const h3VideoGuide = defaultIsH3Video
+      ? ' MiniMax-H3: native 24 fps video + 32 kHz stereo audio; supports start_image only (I2VA), optional start_image + end_image (FL2VA keyframing), text-only, `audio: false`, and lip sync via `say`/`soundtrack` (auto-wrapped in `<d>...</d>` and auto-extended if speech exceeds `seconds`). Always run ONE `generate_video` call at a time (never batch multiple in parallel). For talking shots: start speaking FIRST in the prompt (never put 3 s of silent actions before speaking, or pass `audio_offset` to delay speech after a reaction beat!). Leave native audio ON (`audio: true`) for frame-synced Foley/SFX (pen clicks, mug clinks, stamps, clock ticks). Omit negative_prompt.'
+      : '';
+    const vidLead = leadDefault(
+      chosenVideo,
+      media.videoModels.length,
+      defaultVideoNoLipSync ? ' (or pick a lip-synced model strictly when using `say`)' : '',
+    );
     tools.push({
       name: 'generate_video',
       description:
-        `Create a short video (MP4) with the user's video service (${where}) and save it in the project: from a text prompt, or animating a start_image, optionally moving to an end_image. ` +
-        'The prompt describes the motion that takes the start frame to the end frame, in order: what each character does first and then, and how (how far and fast they move, gestures, expressions changing, where they look, how they speak), and how the camera moves. Never leave it vague ("they talk", "a scene in a kitchen"). Do not describe the place, the people or the lighting: the start and end frames already show them, and repeating them pulls the picture away from the frames. ' +
-        'Keep every clip to 5 seconds or less (`seconds` at most 5): a scene is several short clips, not one long one. ' +
-        'For a story, make each clip from its shot in the script (see your instructions): the shot\'s Start frame and End frame lines are the prompts for its frames, its Video line is this prompt, and its Dialogue line is what is spoken in it. ' +
-        'Give negative_prompt with what must not appear (e.g. watermark, text, logo, subtitles, extra fingers, extra limbs), for every clip. ' +
+        `Create a short video (MP4) (${where}): from text, a start_image alone, or start_image + optional end_image.${vidLead} ` +
+        'Prompt with 1–2 concrete chronological physical motion beats in order (setup → action → reaction/settle), sized for 2–5 s: actions, speed, prop contact, expressions, gaze, camera (static deadpan hold, push-in, whip pan, shake, tracking), plus desired ambience/SFX (or quiet room tone, no music) to avoid stray native audio — or set `audio: false` for a silent clip. Focus on motion/sound, not repeating what keyframes already show. For comedy, leave beats for pauses, slow blinks, double-takes and reaction holds. ' +
+        'Keep every clip to 5 seconds or less (`seconds` <= 5). For scripted stories, make each clip from its shot in the script (pass `shot`). ' +
+        'Give negative_prompt with what must not appear (watermark, text, logo, subtitles, extra limbs) where supported (omit for MiniMax-H3). ' +
         (media.discovered
-          ? 'A character can talk: give `say` (their words; the service speaks them in `voice`, and the lips follow), or `soundtrack` (a speech or audio file in the project to follow). Then without `seconds` the clip is as long as the speech, up to the model\'s limit of about 5 seconds: keep each line to one short sentence, and make several clips for longer speech. ' +
-            'Only one person may be in the frame while someone speaks: frame the speaker alone in a close-up (head and shoulders filling much of the frame, no other faces) in its start and end frames. With several faces the model moves the wrong mouth. Show the other characters in their own clips, and use shots of several people only without speech (reactions, entrances, wide establishing shots). '
+          ? 'Speech: pass `say` (+ `voice`) or `soundtrack` (+ `transcript`). Without `seconds`, length fits the line (<= 5 s; one short sentence per clip). ' +
+            'Only one person may be in the frame while someone speaks (solo close-up, no other faces, or the wrong mouth moves). '
           : '') +
         (media.discovered && ready.speech && lipSync
-          ? 'Keep each character\'s voice the same and their lips in sync: give every speaking character a saved voice (create_voice, once, before their first line), then for each clip with dialogue give `say` (the line) and `voice` (their saved voice) with a model that has lip-synced speech: the service speaks the line in that voice together with the picture, lips in sync. In the prompt, describe the character speaking to the camera, their mouth moving as they talk (not deadpan, silent or off camera). '
+          ? 'Give each recurring speaker a saved voice (create_voice once), then give `say` (the line) and `voice` (their saved voice) with a model that has lip-synced speech; describe them speaking with lips moving. '
           : media.discovered && ready.speech
-            ? 'Keep each character\'s voice the same in every clip: give every speaking character a saved voice (create_voice, once, before their first line), and for each clip with dialogue first speak the line with generate_speech in that character\'s saved voice, then give that file as `soundtrack` with its words as `transcript`. Do not use `say` with a described or ad-hoc voice for a recurring character: it sounds different each time. '
+            ? 'Give each recurring speaker a saved voice (create_voice once), speak lines with generate_speech in that character\'s saved voice, and pass as `soundtrack` + `transcript`. '
             : '') +
         (ready.image
-          ? 'Every clip has a start frame and an end frame, and gets both: before each clip, make its start frame new with generate_image at the clip\'s size, giving the scene\'s background (the place with no people in it) and the reference images of the characters and props in it as reference_images, and saying each character\'s pose and expression (a clip that continues another without a cut, so its motion flows on, starts on the last frame that clip really ended on, from video_frames with last: true); then make its end frame by editing the start frame: the start frame as the first reference image, and a prompt saying what changes, so the place, the people and the light stay the same. Never give a character\'s reference image itself as a frame. In a scripted video\'s folder each frame is reviewed as it is made, and only frames that passed can be animated; elsewhere, look at both with view_image and check them (the characters match their references, the place matches the background, no broken faces, hands or bodies), and make a frame again if it is off. Then give them as start_image and end_image. Never make a clip from a prompt alone, or with only a start frame: a character\'s look drifts from clip to clip. '
+          ? 'Keyframes (your choice per shot): `start_image` only (no `end_image` needed!) for open motion, dialogue, reactions and gags; `start_image` + optional `end_image` (edited from start frame; use 4–5 s for big pose jumps) for a specific ending pose/reveal; or prompt-only for standalone B-roll. ' +
+            'For recurring characters, build start frames from the scene\'s background (the place with no people in it) and the reference images of the characters and props in it; never give a character\'s blank-white reference image itself as a frame. ' +
+            'Continuous shots: pass `save_last_frame` (or `video_frames` with `last: true` and `save_as`) and use that PNG as the next clip\'s `start_image` (no frame review needed; trim `start: 0.04` in media_compose). Whether a clip is a cut or continues the one before is your choice, clip by clip. '
           : '') +
-        'For a longer video, make several clips and join them with media_compose, which adds music too. Whether a clip is a cut or continues the one before is your choice, clip by clip: continue for one action or camera move longer than a clip, cut for a new framing, place or moment; trim a continuing clip\'s first frame (start: 0.04) when joining. ' +
-        `It takes minutes; the user sees its progress in the chat, and the finished video gets a player there.${describeModels(media, 'video')}`,
+        `Saved clips are auto-split into frames and verified (see review_video). Join clips and audio with media_compose.${h3VideoGuide}${describeModels(media, 'video')}`,
       parameters: {
         type: 'object',
         required: ['prompt', 'path'],
         properties: {
           prompt: str,
-          path: { type: 'string', description: 'Where to save it in the project, e.g. media/intro.mp4' },
-          model: { type: 'string', ...ids(media.videoModels) },
-          seconds: { type: 'number', description: 'Length in seconds, at most 5 (leave it out to follow `say` or `soundtrack`)' },
-          size: { type: 'string', description: 'WIDTHxHEIGHT, e.g. 768x512 or 1024x576 (leave it out with a start_image: the clip takes the frame\'s shape)' },
-          start_image: { type: 'string', description: 'Project path of a picture to use as the first frame (give end_image too)' },
-          end_image: { type: 'string', description: 'Project path of a picture to end on: the clip moves from the start to it (give start_image too)' },
-          negative_prompt: { type: 'string', description: 'What the video should not show, e.g. watermark, text, logo, subtitles, extra limbs' },
+          path: { type: 'string', description: 'Output path, e.g. media/intro.mp4' },
+          model: {
+            type: 'string',
+            ...(chosenVideo ? { default: chosenVideo } : {}),
+            description: chosenVideo
+              ? defaultVideoNoLipSync
+                ? `Optional video model id. STRONGLY RECOMMENDED: Omit to use the user's default (${chosenVideo}). Do not switch models on your own; only pass another if asked by name or when using say.`
+                : `Optional video model id. STRONGLY RECOMMENDED: Omit to use the user's default (${chosenVideo}). Do not switch models on your own; only pass another if asked by name.`
+              : 'Optional video model id.',
+            ...ids(media.videoModels, chosenVideo),
+          },
+          seconds: { type: 'number', description: 'Length in s, <= 5 (OMIT for `say`/`soundtrack` so lines never truncate; 4–5 s for big pose transitions)' },
+          size: { type: 'string', description: 'WIDTHxHEIGHT (omit with start_image to match frame)' },
+          start_image: { type: 'string', description: 'Optional first-frame PNG (`end_image` optional; can be previous clip\'s last frame)' },
+          end_image: { type: 'string', description: 'Optional last-frame PNG for a target ending pose' },
+          audio: { type: 'boolean', description: 'Set false for a silent clip (avoid unwanted native audio; leave on with say/soundtrack or for synced native Foley SFX)' },
+          seed: { ...int, description: 'Optional integer seed (change when retrying a failed take)' },
+          shot: { type: 'string', description: 'Optional script shot number (e.g. "2") for review_video & project.json' },
+          save_last_frame: { type: 'string', description: 'Optional PNG path to save the exact final frame for a continuous next shot' },
+          negative_prompt: { type: 'string', description: 'What to avoid (omit for MiniMax-H3)' },
           ...(media.discovered
             ? {
-                say: { type: 'string', description: 'Words the character speaks, with lip movement to match' },
-                voice: { type: 'string', description: `The voice for \`say\`: ${voiceNames(media)}` },
-                voice_description: { type: 'string', description: 'For `say`: a voice described in words, instead of a saved one' },
-                soundtrack: { type: 'string', description: `Project path of audio for the clip to follow (${SOUNDTRACK_FORMATS.join(', ')}), e.g. from generate_speech` },
-                transcript: { type: 'string', description: 'The words spoken in `soundtrack`, all of them, so the lips follow every line (filled in for a file generate_speech made this session)' },
+                say: { type: 'string', description: 'Words spoken by the character (lip-synced inline TTS; do NOT pre-generate the same line with generate_speech)' },
+                voice: { type: 'string', description: `Voice for \`say\`: ${voiceNames(media)}` },
+                voice_description: { type: 'string', description: 'Voice described in words' },
+                soundtrack: { type: 'string', description: `Existing audio file path to follow (${SOUNDTRACK_FORMATS.join(', ')})` },
+                transcript: { type: 'string', description: 'Exact words spoken in `soundtrack` (improves lip-sync)' },
+                audio_offset: { type: 'number', minimum: 0, maximum: 15, description: 'Leading silence (seconds) before `say`/`soundtrack` begins, when a silent action/reaction comes first' },
+                soundtrack_mode: { type: 'string', enum: ['frozen', 'inpaint', 'guide'], description: 'Audio conditioning mode (default `frozen`; try `inpaint` if lips are subtle)' },
               }
             : {}),
         },
@@ -356,10 +558,11 @@ export function mediaTools(media: MediaSettings | null | undefined, voices?: Pro
   }
   if (ready.speech) {
     const saved = media.voices ?? [];
+    const chosenSpeech = defaultMediaModel(media, 'speech');
     tools.push({
       name: 'generate_speech',
       description:
-        `Speak text aloud with the user's speech service (${where}) and save the audio in the project (mp3, wav, opus, aac or flac, from the path). ` +
+        `Speak text aloud with the user's speech service (${where}) and save the audio in the project (mp3, wav, opus, aac or flac, from the path).${leadDefault(chosenSpeech, media.speechModels?.length ?? 0)} ` +
         'Use a saved voice by name, an OpenAI voice name, or describe a voice in `voice_description` (age, gender, accent, tone, pace). For the same character across many lines, save a voice with create_voice once and use its name. ' +
         (media.discovered && ready.video
           ? media.videoModels.some((m) => m.lipSync)
@@ -373,7 +576,7 @@ export function mediaTools(media: MediaSettings | null | undefined, voices?: Pro
         properties: {
           text: { type: 'string', description: 'What to say' },
           path: { type: 'string', description: 'Where to save it, e.g. audio/line-1.mp3' },
-          ...optionalModel(media.speechModels, 'speech'),
+          ...optionalModel(media.speechModels, 'speech', defaultMediaModel(media, 'speech')),
           voice: { type: 'string', description: 'A saved voice or an OpenAI voice name' },
           voice_description: { type: 'string', description: 'A voice described in words, or how to say the line' },
           language: str,
@@ -401,10 +604,11 @@ export function mediaTools(media: MediaSettings | null | undefined, voices?: Pro
     }
   }
   if (ready.music) {
+    const chosenMusic = defaultMediaModel(media, 'music');
     tools.push({
       name: 'generate_music',
       description:
-        `Make a song or an instrumental with the user's music service (${where}) and save it in the project (wav or mp3, from the path). ` +
+        `Make a song or an instrumental with the user's music service (${where}) and save it in the project (wav or mp3, from the path).${leadDefault(chosenMusic, media.musicModels?.length ?? 0)} ` +
         'Describe the style: genre, instruments, mood, tempo, the singer. Give lyrics with [Verse], [Chorus] and [Bridge] sections, or instrumental: true. ' +
         `It takes minutes; the user sees its progress in the chat.${describeModels(media, 'music')}`,
       parameters: {
@@ -416,17 +620,18 @@ export function mediaTools(media: MediaSettings | null | undefined, voices?: Pro
           instrumental: { type: 'boolean' },
           seconds: { type: 'number', description: 'Length in seconds' },
           path: { type: 'string', description: 'Where to save it, e.g. audio/theme.mp3' },
-          ...optionalModel(media.musicModels, 'music'),
+          ...optionalModel(media.musicModels, 'music', defaultMediaModel(media, 'music')),
           seed: int,
         },
       },
     });
   }
   if (ready.sound) {
+    const chosenSound = defaultMediaModel(media, 'sound');
     tools.push({
       name: 'generate_sound_effect',
       description:
-        `Make a sound effect with the user's sound effects service (${where}) and save it in the project (wav or mp3, from the path): ambience, weather, crowds, creatures, machines, footsteps, impacts, short musical stings. ` +
+        `Make a sound effect with the user's sound effects service (${where}) and save it in the project (wav or mp3, from the path): ambience, weather, crowds, creatures, machines, footsteps, impacts, short musical stings.${leadDefault(chosenSound, media.soundModels?.length ?? 0)} ` +
         'Describe what makes the sound, where, and how it sounds ("heavy rain on a tin roof with distant thunder", "a wooden door creaking open slowly"), not speech or a song. ' +
         `Up to 30 seconds; it takes about half a minute. Lay it under clips or other sound with media_compose.${describeModels(media, 'sound')}`,
       parameters: {
@@ -436,7 +641,7 @@ export function mediaTools(media: MediaSettings | null | undefined, voices?: Pro
           description: { type: 'string', description: 'What makes the sound, where, and how it sounds' },
           seconds: { type: 'number', description: 'Length in seconds, up to 30 (default 10)' },
           path: { type: 'string', description: 'Where to save it, e.g. audio/rain.wav' },
-          ...optionalModel(media.soundModels, 'sound effect'),
+          ...optionalModel(media.soundModels, 'sound effect', defaultMediaModel(media, 'sound')),
           seed: int,
         },
       },
@@ -444,13 +649,14 @@ export function mediaTools(media: MediaSettings | null | undefined, voices?: Pro
   }
   if (ready.model3d) {
     // What the chosen model's service does to the picture first.
-    const model3d = media!.model3dModels?.find((m) => m.id === media!.model3dModel) ?? media!.model3dModels?.[0];
+    const chosenModel3d = defaultMediaModel(media!, 'model3d');
+    const model3d = media!.model3dModels?.find((m) => m.id === chosenModel3d) ?? media!.model3dModels?.[0];
     const cuts = !!model3d?.removesBackground;
     const background = cuts ? 'on any background (the service removes it; a plain one gives the cleanest edges)' : 'on a plain white or grey background (or a transparent one)';
     tools.push({
       name: 'generate_3d_model',
       description:
-        `Make a 3D model (a GLB mesh) of one object from a picture of it, with the user's 3D model service (${where}), and save it in the project, with the object as the service cut it out, on a transparent background, beside it (NAME.cutout.png). ` +
+        `Make a 3D model (a GLB mesh) of one object from a picture of it, with the user's 3D model service (${where}), and save it in the project, with the object as the service cut it out, on a transparent background, beside it (NAME.cutout.png).${leadDefault(chosenModel3d, media.model3dModels?.length ?? 0)} ` +
         `The model is only as good as the picture: ${ready.image ? 'first make a picture for it with generate_image' : 'give it a picture'} of the object alone: the whole object in view and centred, ${background}, in soft even light, from a three-quarter view (its front and one side visible), with no text and no other objects in it. ` +
         `${model3d?.upscales ? 'A small picture is fine: the service enlarges it first. ' : ''}` +
         `${ready.image ? 'Look at that picture with view_image, then make the model from it with generate_3d_model. ' : ''}A picture the user attached (in uploads/) works too when it shows the object that way${cuts ? ', whatever its background' : ''}. ` +
@@ -462,7 +668,7 @@ export function mediaTools(media: MediaSettings | null | undefined, voices?: Pro
         properties: {
           image: { type: 'string', description: 'Project path of the picture of the object alone (png, jpg or webp)' },
           path: { type: 'string', description: 'Where to save the model, e.g. assets/models/lamp.glb (always .glb)' },
-          ...optionalModel(media.model3dModels, '3D'),
+          ...optionalModel(media.model3dModels, '3D', chosenModel3d),
           faces: { ...int, minimum: 1000, maximum: 2_000_000, description: 'Triangles in the mesh (default 200000); fewer for a small or far-off object, e.g. 20000' },
           resolution: { ...int, enum: [1024, 1536], description: '1536 for finer detail, and slower (default 1024)' },
           seed: int,
@@ -506,6 +712,21 @@ export function mediaTools(media: MediaSettings | null | undefined, voices?: Pro
       },
     });
   }
+  if (ready.video && ready.upscale) {
+    tools.push({
+      name: 'upscale_video',
+      description: `Upscale an MP4/WebM/MOV 2× or 4× with Real-ESRGAN (${where}), keeping audio. Best run once on an approved clip or final composed movie for sharper HD output.`,
+      parameters: {
+        type: 'object',
+        required: ['video', 'path'],
+        properties: {
+          video: { type: 'string', description: 'Project path of the video' },
+          path: { type: 'string', description: 'Output MP4 path, e.g. video/final@2x.mp4' },
+          scale: { type: 'integer', enum: [2, 4], description: 'Scale factor (default 2)' },
+        },
+      },
+    });
+  }
   if (ready.image) {
     tools.push({
       name: 'review_frame',
@@ -517,6 +738,27 @@ export function mediaTools(media: MediaSettings | null | undefined, voices?: Pro
         properties: {
           path: str,
           accept: { type: 'boolean', description: `Take it as it is (only after ${MAX_REDOS} tries)` },
+          notes: { type: 'string', description: 'With accept: what is still off' },
+        },
+      },
+    });
+  }
+  if (ready.video) {
+    tools.push({
+      name: 'review_video',
+      description:
+        `Split a video into evenly spaced frames (plus contact sheet) and verify motion, start/end transition, anatomy/extra limbs, faces, and audio metadata. Works on scripted or standalone clips. With accept: true, keeps a clip after ${MAX_VIDEO_REDOS} retries or ${MAX_REVIEW_FAILURES} inconclusive checks.`,
+      parameters: {
+        type: 'object',
+        required: ['path'],
+        properties: {
+          path: str,
+          frames: { ...int, minimum: 3, maximum: 12, description: `Evenly spaced frames (default ${DEFAULT_VIDEO_REVIEW_FRAMES})` },
+          start_image: str,
+          end_image: str,
+          prompt: str,
+          shot: str,
+          accept: { type: 'boolean', description: `Accept after ${MAX_VIDEO_REDOS} retries` },
           notes: { type: 'string', description: 'With accept: what is still off' },
         },
       },
@@ -611,9 +853,9 @@ export const TOOLS: ToolSpec[] = [
       type: 'object',
       properties: {
         goal: { ...str, description: 'What the user asked for, as the outcome to reach, in one sentence' },
-        items: { type: 'array', description: 'The whole checklist, replacing the one before', items: { type: 'object', properties: { text: str, status: { type: 'string', enum: ['pending', 'active', 'done'] } }, required: ['text', 'status'] } },
+        items: { type: 'array', description: 'The whole checklist, replacing the one before', items: { type: 'object', properties: { text: str, status: { type: 'string', description: 'pending, active, or done' } }, required: ['text'] } },
         step: { type: 'integer', minimum: 1, description: 'Instead of items: the number of one step to change (1 is the first)' },
-        status: { type: 'string', enum: ['pending', 'active', 'done'], description: 'With step: its new status' },
+        status: { type: 'string', description: 'With step: its new status (pending, active, or done)' },
         text: { ...str, description: 'With step: its new wording' },
       },
     },
@@ -651,53 +893,81 @@ export const TOOLS: ToolSpec[] = [
   {
     name: 'video_frames',
     description:
-      'Save frames of a video as PNG images: at times (seconds), by frame number (from 0), one every N seconds, or the first and last. ' +
-      'The last frame of a clip (last: true) starts a clip that continues it, so the motion flows on. Look at frames with view_image.',
+      'Extract video frames as PNGs: evenly spaced (`count`), at `times` (s), by `frames` index, every N s (`every`), or `first`/`last`. Use `last: true` + `save_as` to chain continuous shots, or `sheet: true` for a labelled contact sheet.',
     parameters: {
       type: 'object',
       required: ['path'],
       properties: {
         path: str,
-        times: { type: 'array', items: { type: 'number' }, description: 'Seconds into the video' },
-        frames: { type: 'array', items: int, description: 'Frame numbers, from 0' },
-        every: { type: 'number', description: 'One frame every this many seconds' },
+        count: { ...int, minimum: 1, maximum: 60 },
+        times: { type: 'array', items: { type: 'number' } },
+        frames: { type: 'array', items: int },
+        every: { type: 'number' },
         first: { type: 'boolean' },
         last: { type: 'boolean' },
-        output_dir: { type: 'string', description: 'Where to save them (default: a <name>-frames folder beside the video)' },
-        max_size: { ...int, description: 'Longest side in pixels (default: the video\'s size)' },
+        save_as: { type: 'string', description: 'Direct PNG output path for single frame.' },
+        sheet: { type: 'boolean', description: 'Also save contact sheet (<output_dir>/sheet.png).' },
+        output_dir: str,
+        max_size: int,
       },
     },
   },
   {
     name: 'video_split',
-    description: 'Cut a video into parts at times (seconds) or frame numbers; each part is saved as its own file (<name>-part-1.mp4, -part-2, …). Each part is re-encoded, so the cuts are exact to the frame. To keep one stretch only, use media_compose with a clip start and end.',
+    description: 'Cut a video at `at` (seconds) or `frames` into frame-exact `<name>-part-N.mp4` files.',
     parameters: {
       type: 'object',
       required: ['path'],
       properties: {
         path: str,
-        at: { type: 'array', items: { type: 'number' }, description: 'Cut points in seconds' },
-        frames: { type: 'array', items: int, description: 'Cut points as frame numbers: each part starts at one' },
-        output_dir: { type: 'string', description: 'Where to save the parts (default: beside the video)' },
+        at: { type: 'array', items: { type: 'number' } },
+        frames: { type: 'array', items: int },
+        output_dir: str,
       },
     },
   },
   {
     name: 'media_compose',
     description:
-      'Put videos, pictures and sounds together on a timeline and save the result. ' +
-      'clips play one after another (videos, or still pictures shown for `duration` seconds): trim a video with start/end, fade from and to black with fade_in/fade_out, and set its own sound with volume (0 silences it). ' +
-      'audio lays sound over the whole timeline (music, speech, effects): each placed `at` a time, trimmed, looped, louder or quieter (volume: 1 as it is, 0.25 for music under speech), faded, and `duck` (0-1) turns every other sound down to that level while it plays, for a voice over music. ' +
-      'Output .mp4 (or .webm) for a video; with no clips and a .wav or .m4a output it mixes sound only. Clips of another shape fit the first clip\'s frame (or width/height), letterboxed or cropped (fit). ' +
-      'Everything is re-encoded; a mix that would clip is turned down to fit.',
+      'Compose videos, images, audio/SFX, and burnt-in text/image overlays on a timeline (.mp4/.webm, or .wav/.m4a with no clips to mix or extract audio). ' +
+      'clips: sequential videos/stills with `id`, start/end trim, hold_start/hold_end, speed (0.25–4×), reverse, crop, zoom (Ken Burns), rotate, flip, adjust (color grade/vignette), fit, background, fades, transitions, volume/mute. ' +
+      'audio: place by `at` OR lock to `at_clip` + `anchor` (`start|end|motion_peak`) + `offset` + `align_peak: true`, with start/end, speed, reverse, pan (-1..1), muted, loop/until, volume, fades, duck (0–1). ' +
+      'overlays: burnt-in text/subtitles/lower-thirds (`kind: "text"`, animation `none|pop|slide_up|typewriter`) or image/logo/PiP (`kind: "image"`). `preview: true` renders fast 480p 12fps.',
     parameters: {
       type: 'object',
       required: ['output'],
       properties: {
-        output: { type: 'string', description: 'Where to save it: .mp4, .webm, .wav, .m4a' },
+        output: { type: 'string', description: '.mp4, .webm, .wav, or .m4a' },
         clips: {
           type: 'array',
-          items: { type: 'object', required: ['path'], properties: { path: str, start: { type: 'number' }, end: { type: 'number' }, duration: { type: 'number', description: 'Seconds a picture shows (default 3)' }, fade_in: { type: 'number' }, fade_out: { type: 'number' }, volume: { type: 'number' } } },
+          items: {
+            type: 'object',
+            required: ['path'],
+            properties: {
+              id: str,
+              path: str,
+              start: { type: 'number' },
+              end: { type: 'number' },
+              duration: { type: 'number' },
+              hold_start: { type: 'number' },
+              hold_end: { type: 'number' },
+              speed: { type: 'number', minimum: 0.25, maximum: 4 },
+              reverse: { type: 'boolean' },
+              crop: { type: 'object', description: '{x,y,width,height,normalized?}' },
+              zoom: { type: 'object', description: '{start,end,from_x?,from_y?,to_x?,to_y?}' },
+              rotate: { type: 'number' },
+              flip: { type: 'string', enum: ['horizontal', 'vertical', 'both'] },
+              adjust: { type: 'object', description: '{brightness?,contrast?,saturation?,hue?,blur?,grayscale?,sepia?,invert?,opacity?,vignette?}' },
+              fit: { type: 'string', enum: ['contain', 'cover'] },
+              background: str,
+              fade_in: { type: 'number' },
+              fade_out: { type: 'number' },
+              transition: { type: 'string', enum: [...TRANSITION_VALUES] },
+              transition_duration: { type: 'number' },
+              volume: { type: 'number' },
+              mute: { type: 'boolean' },
+            },
+          },
         },
         audio: {
           type: 'array',
@@ -706,30 +976,47 @@ export const TOOLS: ToolSpec[] = [
             required: ['path'],
             properties: {
               path: str,
-              at: { type: 'number', description: 'Where it starts on the timeline, seconds' },
-              start: { type: 'number', description: 'Where to start in the file' },
-              end: { type: 'number', description: 'Where to stop in the file' },
+              at: { type: 'number' },
+              at_clip: str,
+              anchor: { type: 'string', enum: ['start', 'end', 'motion_peak'] },
+              offset: { type: 'number' },
+              peak_window: { type: 'array', items: { type: 'number' } },
+              align_peak: { type: 'boolean' },
+              start: { type: 'number' },
+              end: { type: 'number' },
               volume: { type: 'number' },
+              muted: { type: 'boolean' },
+              speed: { type: 'number', minimum: 0.25, maximum: 4 },
+              reverse: { type: 'boolean' },
+              pan: { type: 'number', minimum: -1, maximum: 1 },
               fade_in: { type: 'number' },
               fade_out: { type: 'number' },
-              loop: { type: 'boolean', description: 'Repeat to the end (or to `until`)' },
+              loop: { type: 'boolean' },
               until: { type: 'number' },
-              duck: { type: 'number', description: 'Others drop to this level (0-1) while this plays' },
+              duck: { type: 'number' },
             },
           },
         },
-        keep_clip_audio: { type: 'boolean', description: 'The clips\' own sound (default true)' },
-        volume: { type: 'number', description: 'The whole mix' },
-        fade_in: { type: 'number', description: 'The whole mix\'s sound, seconds' },
+        overlays: {
+          type: 'array',
+          description: 'Text/image overlays: {kind?:text|image, id?, start?, end?, duration?, at_clip?, anchor?:start|end, offset?, fade_in?, fade_out?, opacity?, text?, position?, size?, color?, stroke_color?, stroke_width?, background?, padding?, radius?, bold?, italic?, align?, animation?:none|pop|slide_up|typewriter, image_path?, path?, x?, y?, width?, height?, rotate?, flip?, layer_anchor?}.',
+          items: { type: 'object' },
+        },
+        preview: { type: 'boolean' },
+        background: str,
+        keep_clip_audio: { type: 'boolean' },
+        volume: { type: 'number' },
+        fade_in: { type: 'number' },
         fade_out: { type: 'number' },
         width: int,
         height: int,
         fps: { type: 'number' },
         fit: { type: 'string', enum: ['contain', 'cover'] },
-        duration: { type: 'number', description: 'Length of a sound-only mix (default: to its last sound)' },
+        duration: { type: 'number' },
       },
     },
   },
+  ...VIDEO_TOOL_SPECS,
   {
     name: 'write_file',
     description: 'Create a file, or replace one you have read in full. Parent folders are created.',
@@ -761,6 +1048,35 @@ export const TOOLS: ToolSpec[] = [
     },
   },
   ASK_USER_SPEC,
+  {
+    name: 'rename_file',
+    description:
+      'Rename or move a file or folder (including binary images/videos/audio and whole folders recursively; creates missing destination parent folders). Automatically updates matching paths inside review metadata, spoken transcript maps, and any video `project.json` timeline files unless `update_references` is false. Refuses to replace an existing destination unless overwrite is true.',
+    parameters: {
+      type: 'object',
+      required: ['from', 'to'],
+      properties: {
+        from: { ...str, description: 'Existing file or folder path to move/rename.' },
+        to: { ...str, description: 'New file or folder path.' },
+        overwrite: { type: 'boolean', description: 'Replace destination if it already exists (default false).' },
+        update_references: { type: 'boolean', description: 'Update matching paths in video project.json files (default true).' },
+      },
+    },
+  },
+  {
+    name: 'copy_file',
+    description:
+      'Copy a file or folder recursively (works on binary videos, images, and audio — ideal for backing up a take like clips/shot2.mp4 -> clips/shot2-take1.mp4 before editing or regenerating). Creates missing parent folders; refuses to replace an existing destination unless overwrite is true.',
+    parameters: {
+      type: 'object',
+      required: ['from', 'to'],
+      properties: {
+        from: { ...str, description: 'Existing file or folder path to copy.' },
+        to: { ...str, description: 'Destination file or folder path.' },
+        overwrite: { type: 'boolean', description: 'Replace destination if it already exists (default false).' },
+      },
+    },
+  },
   {
     name: 'delete_file',
     description: 'Delete a file or folder (folders recursively).',
@@ -1205,6 +1521,107 @@ function invalidateReadSpans(ctx: ToolContext, key: string): void {
   }
 }
 
+/** Clear read-version and read-span caches for `key` and every descendant under `key/`. */
+function invalidateReadTree(ctx: ToolContext, key: string): void {
+  const dirPrefix = `${key}/`;
+  for (const k of [...ctx.reads.keys()]) {
+    if (k === key || k === `${key}#partial` || k.startsWith(dirPrefix)) {
+      ctx.reads.delete(k);
+    }
+  }
+  if (!ctx.readSpans?.size) return;
+  for (const spanKey of [...ctx.readSpans.keys()]) {
+    const fileKey = spanKey.slice(0, spanKey.indexOf('\0'));
+    if (fileKey === key || fileKey.startsWith(dirPrefix)) {
+      ctx.readSpans.delete(spanKey);
+    }
+  }
+}
+
+/** Snapshot current VFS versions for any `ctx.reads` entries under `fromKey` before a rename. */
+function snapshotReadVersions(ctx: ToolContext, fromKey: string, vfs: Vfs): Map<string, number> {
+  const dirPrefix = `${fromKey}/`;
+  const versions = new Map<string, number>();
+  for (const k of ctx.reads.keys()) {
+    const isPartial = k.endsWith('#partial');
+    const raw = isPartial ? k.slice(0, -'#partial'.length) : k;
+    if ((raw === fromKey || raw.startsWith(dirPrefix)) && !versions.has(raw) && vfs.exists(`/${raw}`)) {
+      versions.set(raw, vfs.version(`/${raw}`));
+    }
+  }
+  return versions;
+}
+
+/** Remap prior fresh `ctx.reads` versions from `fromKey` (file or folder subtree) to `toKey` after a rename. */
+function remapReadTree(ctx: ToolContext, fromKey: string, toKey: string, vfs: Vfs, prevVersions?: Map<string, number>): void {
+  const dirPrefix = `${fromKey}/`;
+  const moved: Array<[string, number]> = [];
+  for (const [k, ver] of [...ctx.reads.entries()]) {
+    if (k === fromKey || k === `${fromKey}#partial`) {
+      const isPartial = k.endsWith('#partial');
+      const wasFresh = !prevVersions || prevVersions.get(fromKey) === ver;
+      if (wasFresh) {
+        moved.push([isPartial ? `${toKey}#partial` : toKey, vfs.exists(`/${toKey}`) ? vfs.version(`/${toKey}`) : ver]);
+      }
+      ctx.reads.delete(k);
+    } else if (k.startsWith(dirPrefix)) {
+      const rest = k.slice(dirPrefix.length);
+      const isPartial = rest.endsWith('#partial');
+      const rel = isPartial ? rest.slice(0, -'#partial'.length) : rest;
+      const srcPath = `${fromKey}/${rel}`;
+      const nextPath = `${toKey}/${rel}`;
+      const wasFresh = !prevVersions || prevVersions.get(srcPath) === ver;
+      if (wasFresh) {
+        const nextVer = vfs.exists(`/${nextPath}`) ? vfs.version(`/${nextPath}`) : ver;
+        moved.push([isPartial ? `${nextPath}#partial` : nextPath, nextVer]);
+      }
+      ctx.reads.delete(k);
+    }
+  }
+  invalidateReadTree(ctx, toKey);
+  invalidateReadTree(ctx, fromKey);
+  for (const [k, ver] of moved) ctx.reads.set(k, ver);
+}
+
+/** Remap or delete `/.oaiy/reviews.json` keys (and reference paths) when a file or folder is renamed or deleted. */
+function updateReviewPaths(vfs: Vfs, fromKey: string, toKey: string | null): void {
+  const reviews = readReviews(vfs);
+  const keys = Object.keys(reviews);
+  if (!keys.length) return;
+  const dirPrefix = `${fromKey}/`;
+  const dstPrefix = toKey ? `${toKey}/` : null;
+  const mapPath = (p: string): string | null => {
+    if (p === fromKey) return toKey;
+    if (p.startsWith(dirPrefix)) return toKey ? `${toKey}/${p.slice(dirPrefix.length)}` : null;
+    return p;
+  };
+  let changed = false;
+  const next: typeof reviews = {};
+  for (const [k, entry] of Object.entries(reviews)) {
+    // Drop overwritten destination entries on rename before moving source keys into place.
+    if (toKey && (k === toKey || (dstPrefix && k.startsWith(dstPrefix)))) {
+      changed = true;
+      continue;
+    }
+    const mapped = mapPath(k);
+    if (mapped === null) {
+      changed = true;
+      continue;
+    }
+    if (mapped !== k) changed = true;
+    let refs = entry.references;
+    if (refs?.length) {
+      const nextRefs = refs.map((r) => mapPath(r)).filter((r): r is string => r !== null);
+      if (nextRefs.length !== refs.length || nextRefs.some((r, idx) => r !== refs![idx])) {
+        refs = nextRefs;
+        changed = true;
+      }
+    }
+    next[mapped] = refs === entry.references ? entry : { ...entry, references: refs };
+  }
+  if (changed) writeReviews(vfs, next);
+}
+
 function requireFreshRead(ctx: ToolContext, key: string, what: string): void {
   const seen = ctx.reads.get(key);
   if (seen === undefined) throw new Error(`read /${key} before you ${what} it`);
@@ -1224,6 +1641,8 @@ interface ToolOut {
   check: ToolResult['check'] | null;
   /** Pictures to have reviewed (generate_image in a scripted video's folder). */
   review: FrameReview[];
+  /** Videos to split into frames and verify automatically (generate_video when vision is enabled). */
+  videoReview: VideoReview[];
 }
 
 async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<string> {
@@ -1464,11 +1883,14 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       let oldText = oldString;
       let newText = newString;
       let count = text.split(oldText).length - 1;
-      // A file with Windows line endings: match the model's \n lines against its \r\n.
-      if (count === 0 && text.includes('\r\n') && oldString.includes('\n')) {
+      // A file with Windows line endings: match the model's \n lines against its \r\n and keep inserted newlines CRLF even for single-line old_string matches.
+      const hasCrlf = text.includes('\r\n');
+      if (count === 0 && hasCrlf && oldString.includes('\n')) {
         oldText = oldString.replace(/\r?\n/g, '\r\n');
-        newText = newString.replace(/\r?\n/g, '\r\n');
         count = text.split(oldText).length - 1;
+      }
+      if (count > 0 && hasCrlf && newString.includes('\n')) {
+        newText = newString.replace(/\r?\n/g, '\r\n');
       }
       if (count === 0) {
         const diag = diagnoseEditMismatch(text, oldString);
@@ -1489,17 +1911,129 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       const outcome = applyPatchToVfs(need(input, 'patch'), vfs, ctx.reads);
       for (const file of outcome.files) {
         invalidateReadSpans(ctx, file.path);
-        if (file.moveTo) invalidateReadSpans(ctx, file.moveTo);
+        if (file.moveTo) {
+          invalidateReadSpans(ctx, file.moveTo);
+          updateReviewPaths(vfs, file.path, file.moveTo);
+          remapProjectPaths(vfs, file.path, file.moveTo);
+        } else if (file.kind === 'delete') {
+          updateReviewPaths(vfs, file.path, null);
+        }
       }
       return outcome.summary;
     }
+    case 'rename_file': {
+      const fromKey = normalizePath(need(input, 'from'));
+      const toKey = normalizePath(need(input, 'to'));
+      if (!fromKey) throw new Error('refusing to move the project root /');
+      if (!toKey) throw new Error('refusing to move onto the project root /');
+      if (fromKey === toKey) throw new Error(`from and to are identical (/${fromKey})`);
+      if (toKey.startsWith(`${fromKey}/`)) throw new Error(`cannot move /${fromKey} inside itself (/${toKey})`);
+      const srcInfo = vfs.stat(`/${fromKey}`);
+      if (!srcInfo) throw new VfsError('ENOENT', `no such file or directory, '/${fromKey}'`);
+      const overwrite = input.overwrite === true;
+      if (vfs.exists(`/${toKey}`)) {
+        if (!overwrite) {
+          throw new Error(`destination /${toKey} already exists; pick another path or pass overwrite: true`);
+        }
+        if (fromKey.startsWith(`${toKey}/`)) {
+          throw new Error(`cannot overwrite ancestor folder /${toKey} with /${fromKey}`);
+        }
+        vfs.remove(`/${toKey}`, true);
+      }
+      const dstParent = parentOf(toKey);
+      if (dstParent) {
+        const parentInfo = vfs.stat(`/${dstParent}`);
+        if (parentInfo) {
+          if (parentInfo.type !== 'dir') {
+            throw new Error(`parent path /${dstParent} is a file, not a folder`);
+          }
+        } else {
+          vfs.mkdir(`/${dstParent}`, true);
+        }
+      }
+      const itemCount = srcInfo.type === 'dir' ? vfs.walk(`/${fromKey}`, { includeIgnored: true, limit: Number.MAX_SAFE_INTEGER }).entries.length : 0;
+      const prevVersions = snapshotReadVersions(ctx, fromKey, vfs);
+      vfs.rename(`/${fromKey}`, `/${toKey}`);
+      remapReadTree(ctx, fromKey, toKey, vfs, prevVersions);
+      updateReviewPaths(vfs, fromKey, toKey);
+      if (ctx.spoken?.size) {
+        const prefix = `${fromKey}/`;
+        const updates: Array<[string, string, string]> = [];
+        for (const [k, line] of ctx.spoken.entries()) {
+          if (k === fromKey) updates.push([k, toKey, line]);
+          else if (k.startsWith(prefix)) updates.push([k, `${toKey}/${k.slice(prefix.length)}`, line]);
+        }
+        for (const [oldK, newK, line] of updates) {
+          ctx.spoken.delete(oldK);
+          ctx.spoken.set(newK, line);
+        }
+      }
+      const projSync = input.update_references === false
+        ? { updatedProjects: [], updatedRefs: 0 }
+        : remapProjectPaths(vfs, fromKey, toKey);
+      const syncNote = projSync.updatedRefs > 0
+        ? ` (updated ${projSync.updatedRefs} path reference${projSync.updatedRefs === 1 ? '' : 's'} in ${projSync.updatedProjects.map((p) => `/${p}`).join(', ')})`
+        : '';
+      return srcInfo.type === 'dir'
+        ? `renamed folder /${fromKey} -> /${toKey} (${itemCount} item${itemCount === 1 ? '' : 's'})${syncNote}`
+        : `renamed file /${fromKey} -> /${toKey}${syncNote}`;
+    }
+    case 'copy_file': {
+      const fromKey = normalizePath(need(input, 'from'));
+      const toKey = normalizePath(need(input, 'to'));
+      if (!fromKey) throw new Error('refusing to copy the project root /');
+      if (!toKey) throw new Error('refusing to copy onto the project root /');
+      if (fromKey === toKey) throw new Error(`from and to are identical (/${fromKey})`);
+      if (toKey.startsWith(`${fromKey}/`)) throw new Error(`cannot copy /${fromKey} inside itself (/${toKey})`);
+      const srcInfo = vfs.stat(`/${fromKey}`);
+      if (!srcInfo) throw new VfsError('ENOENT', `no such file or directory, '/${fromKey}'`);
+      if (vfs.exists(`/${toKey}`)) {
+        if (input.overwrite !== true) {
+          throw new Error(`destination /${toKey} already exists; pick another path or pass overwrite: true`);
+        }
+        if (fromKey.startsWith(`${toKey}/`)) {
+          throw new Error(`cannot overwrite ancestor folder /${toKey} with /${fromKey}`);
+        }
+        vfs.remove(`/${toKey}`, true);
+      }
+      const dstParent = parentOf(toKey);
+      if (dstParent) {
+        const parentInfo = vfs.stat(`/${dstParent}`);
+        if (parentInfo) {
+          if (parentInfo.type !== 'dir') throw new Error(`parent path /${dstParent} is a file, not a folder`);
+        } else {
+          vfs.mkdir(`/${dstParent}`, true);
+        }
+      }
+      const itemCount = srcInfo.type === 'dir' ? vfs.walk(`/${fromKey}`, { includeIgnored: true, limit: Number.MAX_SAFE_INTEGER }).entries.length : 0;
+      vfs.copy(`/${fromKey}`, `/${toKey}`);
+      if (ctx.spoken?.size) {
+        const prefix = `${fromKey}/`;
+        for (const [k, line] of [...ctx.spoken.entries()]) {
+          if (k === fromKey) ctx.spoken.set(toKey, line);
+          else if (k.startsWith(prefix)) ctx.spoken.set(`${toKey}/${k.slice(prefix.length)}`, line);
+        }
+      }
+      return srcInfo.type === 'dir'
+        ? `copied folder /${fromKey} -> /${toKey} (${itemCount} item${itemCount === 1 ? '' : 's'})`
+        : `copied file /${fromKey} -> /${toKey}`;
+    }
     case 'delete_file': {
       const key = normalizePath(need(input, 'path'));
+      if (!key) throw new Error('refusing to remove the project root /');
+      const info = vfs.stat(`/${key}`);
+      if (!info) throw new VfsError('ENOENT', `no such file or directory, '/${key}'`);
+      const itemCount = info.type === 'dir' ? vfs.walk(`/${key}`, { includeIgnored: true, limit: Number.MAX_SAFE_INTEGER }).entries.length : 0;
       vfs.remove(`/${key}`, true);
-      ctx.reads.delete(key);
-      ctx.reads.delete(`${key}#partial`);
-      invalidateReadSpans(ctx, key);
-      return `deleted /${key}`;
+      invalidateReadTree(ctx, key);
+      updateReviewPaths(vfs, key, null);
+      const dangling = findProjectReferences(vfs, key);
+      const warn = dangling.length
+        ? ` (Warning: still referenced in ${dangling.map((d) => `/${d.projectPath} [${d.items.join(', ')}]`).join('; ')} — update or remove those entries with video_project.)`
+        : '';
+      return info.type === 'dir'
+        ? `deleted folder /${key} (${itemCount} item${itemCount === 1 ? '' : 's'})${warn}`
+        : `deleted /${key}${warn}`;
     }
     case 'grep': {
       const pattern = need(input, 'pattern');
@@ -1633,7 +2167,8 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       const r = view.region;
       const whole = r.x === 0 && r.y === 0 && r.width === view.width && r.height === view.height;
       const scale = view.shownWidth / r.width;
-      return `/${key}: ${view.width}×${view.height} px. Showing ${whole ? 'the whole image' : `region x=${r.x}, y=${r.y}, ${r.width}×${r.height}`} at ${view.shownWidth}×${view.shownHeight} (scale ${scale >= 1 ? scale.toFixed(2) : `1/${(1 / scale).toFixed(1)}`}).${scale < 0.9 ? ' Zoom into a region to see more detail.' : ''}`;
+      const alphaNote = view.transparentPercent ? ` Transparent pixels: ~${view.transparentPercent}% (shown over a neutral checkerboard).` : '';
+      return `/${key}: ${view.width}×${view.height} px. Showing ${whole ? 'the whole image' : `region x=${r.x}, y=${r.y}, ${r.width}×${r.height}`} at ${view.shownWidth}×${view.shownHeight} (scale ${scale >= 1 ? scale.toFixed(2) : `1/${(1 / scale).toFixed(1)}`}).${alphaNote}${scale < 0.9 ? ' Zoom into a region to see more detail.' : ''}`;
     }
     case 'softn_docs': {
       const target = typeof input.app === 'string' ? resolveApp(vfs, input.app) : null;
@@ -1826,49 +2361,102 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       const media = ctx.media?.();
       if (!media || !mediaReady(media).image) throw new Error('no image service is set up (the user can add one in Settings, under Images, video and audio)');
       const prompt = need(input, 'prompt');
-      let path = normalizePath(need(input, 'path'));
+      const rawPath = normalizePath(need(input, 'path'));
+      if (!rawPath) throw new Error('path must be a file path, e.g. assets/hero.png');
+      let path = rawPath;
       if (!/\.png$/i.test(path)) path = `${path.replace(/\.[a-z0-9]{1,5}$/i, '')}.png`;
+      const n = typeof input.n === 'number' && Number.isFinite(input.n) ? Math.min(4, Math.max(1, Math.floor(input.n))) : 1;
+      const plannedPaths = n === 1 ? [path] : Array.from({ length: n }, (_, i) => path.replace(/\.png$/i, `-${i + 1}.png`));
+      for (const p of plannedPaths) {
+        if (vfs.stat(`/${p}`)?.type === 'dir') throw new Error(`/${p} is a folder; give a file path ending in .png`);
+      }
       const referencePaths = (Array.isArray(input.reference_images) ? input.reference_images : []).map((r) => normalizePath(String(r)));
+      const isEdit = referencePaths.length > 0;
+      const editDefault = defaultImageEditModel(media);
+      const chosenDefault = isEdit ? (editDefault ?? defaultMediaModel(media, 'image')) : defaultMediaModel(media, 'image');
+      const requestedModel = resolveRequestedModel(input.model, media, 'image');
+      const model = requestedModel ?? chosenDefault;
+      const modelInfo = media.imageModels.find((m) => m.id === model);
+      const defaultInfo = media.imageModels.find((m) => m.id === chosenDefault);
+      if (isEdit && modelInfo?.edits === false) {
+        const hint = editDefault && editDefault !== modelInfo.id ? ` — omit \`model\` to use the image editing default (${editDefault})` : '';
+        throw new Error(`${modelInfo.id} does not support reference_images / image editing${hint}`);
+      }
+      if (modelInfo?.maxReferences !== undefined && referencePaths.length > modelInfo.maxReferences) {
+        throw new Error(`${modelInfo.id} accepts at most ${modelInfo.maxReferences} reference image${modelInfo.maxReferences === 1 ? '' : 's'} (got ${referencePaths.length})`);
+      }
       const references = referencePaths.map((r) => projectImage(vfs, r));
-      // A picture for a scripted video is reviewed as it is made, when the model can see pictures.
-      const story = ctx.images === false ? null : storyFolder(vfs, path);
+      // Scripted video folder (independent of vision: reference-image ordering & end-frame checks apply even to text-only LLMs!).
+      const storyDir = storyFolder(vfs, path);
+      // Visual frame review runs only when the model can accept images.
+      const story = ctx.images === false ? null : storyDir;
       const kind = typeof input.frame === 'string' && (FRAME_KINDS as readonly string[]).includes(input.frame) ? (input.frame as FrameKind) : undefined;
       const label = (k: string) => (typeof input[k] === 'number' ? String(input[k]) : typeof input[k] === 'string' && (input[k] as string).trim() ? (input[k] as string).trim() : undefined);
-      if (story !== null) {
-        const reviews = readReviews(vfs);
-        // Making the waiting picture again is its remake; anything else waits for the review.
-        const again = new RegExp(`^${path.replace(/\.png$/i, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(-\\d+)?\\.png$`, 'i');
-        const waiting = awaitingReview(vfs, reviews).filter((p) => !again.test(p));
-        if (waiting.length) throw new Error(`${waiting.map((p) => `/${p}`).join(', ')} ${waiting.length === 1 ? 'is' : 'are'} still waiting for review: run review_frame on ${waiting.length === 1 ? 'it' : 'them'} before making another picture`);
-        // A picture sent back is made again where it is: a fix under another name
-        // would leave the old one in place, the one the script, its review and the clips use.
-        const sentBack = Object.keys(reviews).filter((p) => reviews[p].verdict === 'redo' && !again.test(p) && storyFolder(vfs, p) === story && reviewOf(vfs, reviews, p));
-        if (sentBack.length) {
-          const p = sentBack[0];
-          const r = reviews[p];
-          throw new Error(`/${p} was sent back (${r.notes ?? 'see its review'}): make it again first, at the same path (/${p}), fixing that. A remake under another name leaves the old picture in place.${r.redos >= MAX_REDOS && !r.flagged ? ` It has had ${r.redos} tries: if it is the best of them, take it with review_frame and accept instead.` : ''}`);
+      let refConsistencyNote = '';
+      if (storyDir !== null) {
+        const reviews = vfs.exists('/.oaiy/reviews.json') ? readReviews(vfs) : {};
+        if (story !== null) {
+          // Making the waiting picture again is its remake; anything else waits for the review.
+          const again = new RegExp(`^${path.replace(/\.png$/i, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(-\\d+)?\\.png$`, 'i');
+          const waiting = awaitingReview(vfs, reviews).filter((p) => !again.test(p));
+          if (waiting.length) throw new Error(`${waiting.map((p) => `/${p}`).join(', ')} ${waiting.length === 1 ? 'is' : 'are'} still waiting for review: run review_frame on ${waiting.length === 1 ? 'it' : 'them'} before making another picture`);
+          // A picture sent back is made again where it is: a fix under another name
+          // would leave the old one in place, the one the script, its review and the clips use.
+          const sentBack = Object.keys(reviews).filter((p) => reviews[p].media !== 'video' && reviews[p].verdict === 'redo' && !again.test(p) && storyFolder(vfs, p) === story && reviewOf(vfs, reviews, p));
+          if (sentBack.length) {
+            const p = sentBack[0];
+            const r = reviews[p];
+            throw new Error(`/${p} was sent back (${r.notes ?? 'see its review'}): make it again first, at the same path (/${p}), fixing that. A remake under another name leaves the old picture in place.${r.redos >= MAX_REDOS && !r.flagged ? ` It has had ${r.redos} tries: if it is the best of them, take it with review_frame and accept instead.` : ''}`);
+          }
         }
         const first = referencePaths[0] ? reviews[referencePaths[0]]?.kind : undefined;
         if (kind === 'end' && (!referencePaths.length || first === 'character' || first === 'prop' || first === 'background')) {
           throw new Error("an end frame is its shot's start frame edited: give the start frame as the first reference image (then the characters and props in view), and say in the prompt what has changed");
         }
+        // Enforce character-ref consistency when the active model edits, OR when `model` was omitted
+        // and an editing default is configured (passing `reference_images` will auto-route to it).
+        const editCapableInfo = modelInfo?.edits === true
+          ? modelInfo
+          : (!requestedModel && editDefault ? media.imageModels.find((m) => m.id === editDefault && m.edits === true) : undefined);
+        if (editCapableInfo) {
+          const reviewKinds = Object.fromEntries(Object.entries(reviews).map(([k, v]) => [k, v.kind]));
+          const check = checkShotCharacterReferences(vfs, {
+            storyDir,
+            path,
+            kind,
+            shot: label('shot'),
+            prompt,
+            referencePaths,
+            maxReferences: editCapableInfo.maxReferences,
+            reviewKinds,
+          });
+          if (check.error) throw new Error(check.error);
+          if (check.note) refConsistencyNote = check.note;
+        }
       }
-      const n = typeof input.n === 'number' ? Math.min(4, Math.max(1, Math.floor(input.n))) : 1;
-      const model = typeof input.model === 'string' && input.model.trim() ? input.model.trim() : media.imageModel;
+      const rawSize = typeof input.size === 'string' && input.size.trim()
+        ? input.size.trim().replace(/\s*[×xX]\s*/g, 'x').replace(/\s*px$/i, '')
+        : undefined;
+      const rawNegative = typeof input.negative_prompt === 'string' && input.negative_prompt.trim()
+        ? input.negative_prompt
+        : undefined;
+      const droppedNegative = Boolean(rawNegative && modelInfo?.negativePrompt === false);
       ctx.progress?.(`${references.length ? 'editing' : 'generating'} ${n > 1 ? `${n} images` : 'an image'}${model ? ` with ${model}` : ''}…`);
       const result = await generateImage(media, {
         prompt,
         model,
-        size: typeof input.size === 'string' && input.size.trim() ? input.size.trim() : undefined,
+        size: rawSize,
         n,
-        negativePrompt: typeof input.negative_prompt === 'string' ? input.negative_prompt : undefined,
+        negativePrompt: droppedNegative ? undefined : rawNegative,
         seed: typeof input.seed === 'number' ? input.seed : undefined,
         references,
+        release: input.release === true ? true : undefined,
       }, ctx.signal);
       const paths = result.images.map((_, i) => (result.images.length === 1 ? path : path.replace(/\.png$/i, `-${i + 1}.png`)));
       paths.forEach((p, i) => {
         vfs.writeFile(`/${p}`, result.images[i], { parents: true });
         out.files.push(p);
+        recordGeneratedImage(vfs, { path: p, kind, shot: label('shot'), prompt });
       });
       if (story !== null) {
         const reviews = readReviews(vfs);
@@ -1885,7 +2473,12 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
         writeReviews(vfs, reviews);
       }
       const size = await imageSize(result.images[0], 'image/png').catch(() => null);
-      return `Saved ${paths.map((p) => `/${p}`).join(', ')}: ${size ? `${size.width}×${size.height} px` : result.size ?? 'PNG'}, made with ${result.model}. Shown to the user in the chat; use view_image to look at ${paths.length > 1 ? 'them' : 'it'}.`;
+      const negNote = droppedNegative ? ` (Note: omitted negative_prompt because ${modelInfo!.id} does not support negative prompts.)` : '';
+      const lookNote = ctx.images === false
+        ? 'Shown to the user in the chat (current model is text-only, so skip view_image).'
+        : `Shown to the user in the chat; use view_image to look at ${paths.length > 1 ? 'them' : 'it'}.`;
+      const defaultNote = nonDefaultReminder(isEdit ? 'image editing' : 'image', chosenDefault, requestedModel, result.model, isEdit && defaultInfo?.edits === false);
+      return `Saved ${paths.map((p) => `/${p}`).join(', ')}: ${size ? `${size.width}×${size.height} px` : result.size ?? 'PNG'}, made with ${result.model}. ${lookNote}${refConsistencyNote}${negNote}${defaultNote}`;
     }
     case 'generate_video': {
       const media = ctx.media?.();
@@ -1894,10 +2487,12 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       let path = normalizePath(need(input, 'path'));
       if (!/\.mp4$/i.test(path)) path = `${path.replace(/\.[a-z0-9]{1,5}$/i, '')}.mp4`;
       const text = (k: string) => (typeof input[k] === 'string' && (input[k] as string).trim() ? (input[k] as string).trim() : undefined);
+      const startPath = text('start_image') ?? text('first_frame') ?? text('input_reference') ?? text('image');
+      const endPath = text('end_image') ?? text('last_frame');
       // A frame made for a scripted video is animated only once it has passed its review.
       if (ctx.images !== false) {
         const reviews = readReviews(vfs);
-        for (const frame of [text('start_image'), text('end_image')]) {
+        for (const frame of [startPath, endPath]) {
           const key = frame ? normalizePath(frame) : '';
           const review = key ? reviewOf(vfs, reviews, key) : undefined;
           if (!review || review.verdict === 'pass') continue;
@@ -1906,14 +2501,24 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
             : `/${key} was sent back by its review${review.notes ? ` (${review.notes})` : ''}: make it again, or after ${MAX_REDOS} tries take it with review_frame and accept`);
         }
       }
-      const startImage = text('start_image') ? projectImage(vfs, text('start_image')!) : undefined;
-      const endImage = text('end_image') ? projectImage(vfs, text('end_image')!) : undefined;
+      if (startPath) {
+        const startNorm = normalizePath(startPath);
+        const startRevKind = vfs.exists('/.oaiy/reviews.json') ? readReviews(vfs)[startNorm]?.kind : undefined;
+        if (isCharacterReferenceImage(vfs, startNorm, startRevKind)) {
+          throw new Error(`/${startNorm} is a character reference sheet (blank white background), not a shot frame: generate a shot start frame first (generate_image with frame: "start" and reference_images: [background, "${startNorm}"]) and pass that frame as start_image`);
+        }
+      }
+      const startImage = startPath ? projectImage(vfs, startPath) : undefined;
+      const endImage = endPath ? projectImage(vfs, endPath) : undefined;
       const say = text('say');
       if (say && text('soundtrack')) throw new Error('give `say` or `soundtrack`, not both');
       const soundtrack = text('soundtrack') ? projectFile(vfs, text('soundtrack')!) : undefined;
       // The words in the soundtrack: without them the picture barely moves its lips.
       const transcript = soundtrack ? text('transcript') ?? ctx.spoken?.get(normalizePath(text('soundtrack')!)) : undefined;
-      const model = text('model') ?? media.videoModel;
+      const chosenDefault = defaultMediaModel(media, 'video');
+      const requestedModel = resolveRequestedModel(input.model, media, 'video');
+      const model = requestedModel ?? chosenDefault;
+      const defaultInfo = media.videoModels.find((m) => m.id === chosenDefault);
       // A size whose shape differs from the start frame's would crop the frame
       // (a portrait close-up loses its top and bottom): the frame's shape wins.
       let size = text('size');
@@ -1926,6 +2531,19 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
           size = undefined;
         }
       }
+      const nativeAudio = typeof input.audio === 'boolean' ? input.audio : undefined;
+      if (nativeAudio === false && (say || soundtrack)) throw new Error('the soundtrack / speech is the clip\'s audio; omit `audio: false` when passing `say` or `soundtrack`');
+      const shotLabel = typeof input.shot === 'number' ? String(input.shot) : text('shot');
+      const saveLastRaw = text('save_last_frame');
+      const saveLastPath = saveLastRaw
+        ? (/\.png$/i.test(normalizePath(saveLastRaw)) ? normalizePath(saveLastRaw) : `${normalizePath(saveLastRaw).replace(/\.[a-z0-9]{1,5}$/i, '')}.png`)
+        : undefined;
+      const rawSeed = typeof input.seed === 'number' && Number.isFinite(input.seed) ? Math.round(input.seed) : undefined;
+      const audioOffset = typeof input.audio_offset === 'number' && Number.isFinite(input.audio_offset) && input.audio_offset > 0
+        ? Math.min(15, input.audio_offset)
+        : undefined;
+      const rawMode = text('soundtrack_mode');
+      const soundtrackMode = rawMode === 'frozen' || rawMode === 'inpaint' || rawMode === 'guide' ? rawMode : undefined;
       ctx.progress?.(`starting the video${model ? ` with ${model}` : ''}…`);
       const result = await generateVideo(media, {
         prompt,
@@ -1935,14 +2553,124 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
         startImage,
         endImage,
         negativePrompt: text('negative_prompt'),
+        nativeAudio,
+        seed: rawSeed,
+        audioOffset,
+        soundtrackMode,
         speech: say ? { input: say, voice: voiceFor(vfs, text('voice')), instructions: text('voice_description') } : undefined,
         audio: soundtrack,
         transcript,
       }, (message) => ctx.progress?.(message), ctx.signal);
       vfs.writeFile(`/${path}`, result.bytes, { parents: true });
       out.files.push(path);
-      const facts = [result.seconds && `${result.seconds} s`, result.size, `${(result.bytes.byteLength / 1e6).toFixed(1)} MB`].filter(Boolean).join(', ');
-      return `Saved /${path} (${facts}), made with ${result.model}. The user has a player for it in the chat.${reshaped}`;
+      const normStart = startPath ? normalizePath(startPath) : undefined;
+      const normEnd = endPath ? normalizePath(endPath) : undefined;
+      const normSoundtrack = text('soundtrack') ? normalizePath(text('soundtrack')!) : undefined;
+      const actualSecs = result.seconds ? Number(result.seconds) : undefined;
+      const projRec = recordGeneratedClip(vfs, {
+        clipPath: path,
+        shot: shotLabel,
+        prompt,
+        model: result.model,
+        seed: result.seed,
+        seconds: actualSecs && Number.isFinite(actualSecs) ? actualSecs : undefined,
+        startImage: normStart,
+        endImage: normEnd,
+        audio: nativeAudio,
+        audioOffset,
+        soundtrackMode,
+        say,
+        voice: text('voice'),
+        soundtrack: normSoundtrack,
+      });
+      // Programmatic motion / cutoff / lip-sync check runs automatically (even on text-only LLMs!).
+      let autoAuditNote = '';
+      if (ctx.images === false) {
+        const audit = await runProgrammaticClipAudit(vfs, path, {
+          hasSpeech: Boolean(say || normSoundtrack),
+          audioPath: normSoundtrack,
+        });
+        if (audit?.failedReason) {
+          const { redos, budget } = recordProgrammaticRedo(vfs, path, audit.failedReason, {
+            shot: shotLabel,
+            prompt,
+            say,
+            soundtrack: normSoundtrack,
+            model: result.model,
+          });
+          autoAuditNote = `\n[Auto-check FAILED (try ${redos}/${budget})]: ${audit.failedReason}` +
+            (redos >= budget
+              ? ' (Budget reached: you may accept with review_video accept: true.)'
+              : ' Auto-fix: use `apply_lipsync` for speech sync/cutoff, `video_project` `edit_timeline` (`trim_end`/`crop`/`speed`) for minor tail or framing issues, `edit_scene_frame` for a bad start frame, or `regenerate_scene` for frozen/broken motion.');
+        } else if (audit?.note) {
+          autoAuditNote = `\n[Auto-check]: ${audit.note}`;
+        }
+      }
+      if (ctx.images !== false) {
+        const story = storyFolder(vfs, path);
+        const reviews = readReviews(vfs);
+        const before = reviews[path]?.media === 'video' ? reviews[path] : undefined;
+        const fix = before?.verdict === 'redo' ? before.notes : before?.verdict === 'waiting' ? before.fix : undefined;
+        reviews[path] = {
+          hash: contentHash(result.bytes),
+          verdict: 'waiting',
+          media: 'video',
+          redos: before?.redos ?? 0,
+          shot: shotLabel,
+          prompt,
+          startImage: normStart,
+          endImage: normEnd,
+          say,
+          soundtrack: normSoundtrack,
+          model: result.model,
+          ...(fix ? { fix } : {}),
+        };
+        writeReviews(vfs, reviews);
+        out.videoReview.push({
+          path,
+          shot: shotLabel,
+          prompt,
+          startImage: normStart,
+          endImage: normEnd,
+          say,
+          soundtrack: normSoundtrack,
+          model: result.model,
+          story,
+          ...(fix ? { fix } : {}),
+        });
+      }
+      let lastFrameNote = '';
+      if (saveLastPath) {
+        try {
+          const edit = await import('../media/edit');
+          const extracted = await edit.videoFrames(result.bytes, path, { last: true });
+          const last = extracted.frames.at(-1);
+          if (last) {
+            vfs.writeFile(`/${saveLastPath}`, last.png, { parents: true });
+            // Clear any stale frame review on that path so continuous-shot reuse is never blocked.
+            const reviews = readReviews(vfs);
+            if (reviews[saveLastPath]) {
+              delete reviews[saveLastPath];
+              writeReviews(vfs, reviews);
+            }
+            out.files.push(saveLastPath);
+            lastFrameNote = ` Saved exact last frame (frame ${last.frame}, ${last.time} s) to /${saveLastPath} — ready to pass directly as the next shot's start_image (trim start: 0.04 in media_compose).`;
+          }
+        } catch (err) {
+          lastFrameNote = ` Could not auto-extract last frame to /${saveLastPath} (${(err as Error).message}); use video_frames with last: true if needed.`;
+        }
+      }
+      const facts = [result.seconds && `${result.seconds} s`, result.size, result.seed !== undefined ? `seed ${result.seed}` : '', nativeAudio === false ? 'silent' : '', `${(result.bytes.byteLength / 1e6).toFixed(1)} MB`].filter(Boolean).join(', ');
+      const frameNote = normStart && normEnd
+        ? ` (start: /${normStart}, end: /${normEnd})`
+        : normStart
+          ? ` (start: /${normStart}, no end frame)`
+          : normEnd
+            ? ` (end: /${normEnd})`
+            : ' (prompt only, no start/end image)';
+      const projNote = projRec ? ` Recorded in /${projRec.projectPath} (${projRec.sceneId}, rev ${projRec.revisions}/${projRec.budget}).` : '';
+      const defaultNote = nonDefaultReminder('video', chosenDefault, requestedModel, result.model, Boolean((say || soundtrack) && defaultInfo?.lipSync === false));
+      return `Saved /${path} (${facts}), made with ${result.model}${frameNote}. The user has a player for it in the chat.${projNote}${lastFrameNote}${reshaped}${defaultNote}${autoAuditNote}`;
     }
     case 'generate_speech': {
       const media = ctx.media?.();
@@ -1959,9 +2687,11 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       // This project's voice of that name, as the service saved it.
       const voice = voiceFor(vfs, named);
       ctx.progress?.(`speaking${named ? ` as ${named}` : ''}…`);
+      const chosenDefault = defaultMediaModel(media, 'speech');
+      const requestedModel = resolveRequestedModel(input.model, media, 'speech');
       const result = await generateSpeech(media, {
         input: words,
-        model: typeof input.model === 'string' && input.model.trim() ? input.model.trim() : undefined,
+        model: requestedModel,
         voice,
         instructions: typeof input.voice_description === 'string' && input.voice_description.trim() ? input.voice_description.trim() : undefined,
         language: typeof input.language === 'string' ? input.language : undefined,
@@ -1972,7 +2702,8 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       vfs.writeFile(`/${path}`, result.bytes, { parents: true });
       ctx.spoken?.set(path, words);
       out.files.push(path);
-      return `Saved /${path} (${(result.bytes.byteLength / 1024).toFixed(0)} KB ${format}). The user has a player for it in the chat.`;
+      const defaultNote = nonDefaultReminder('speech', chosenDefault, requestedModel, requestedModel ?? chosenDefault ?? '');
+      return `Saved /${path} (${(result.bytes.byteLength / 1024).toFixed(0)} KB ${format}). The user has a player for it in the chat.${defaultNote}`;
     }
     case 'create_voice': {
       const media = ctx.media?.();
@@ -2031,18 +2762,21 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       const lyrics = typeof input.lyrics === 'string' && input.lyrics.trim() ? input.lyrics : undefined;
       if (!instrumental && !lyrics) throw new Error('give lyrics (in [Verse] / [Chorus] sections), or instrumental: true');
       ctx.progress?.('starting the song…');
+      const chosenDefault = defaultMediaModel(media, 'music');
+      const requestedModel = resolveRequestedModel(input.model, media, 'music');
       const result = await generateMusic(media, {
         prompt: style,
         lyrics,
         instrumental,
         seconds: typeof input.seconds === 'number' ? input.seconds : undefined,
-        model: typeof input.model === 'string' && input.model.trim() ? input.model.trim() : undefined,
+        model: requestedModel,
         seed: typeof input.seed === 'number' ? input.seed : undefined,
         format,
       }, (message) => ctx.progress?.(message), ctx.signal);
       vfs.writeFile(`/${path}`, result.bytes, { parents: true });
       out.files.push(path);
-      return `Saved /${path} (${result.seconds ? `${Math.round(result.seconds)} s, ` : ''}${(result.bytes.byteLength / 1e6).toFixed(1)} MB), made with ${result.model}. The user has a player for it in the chat.`;
+      const defaultNote = nonDefaultReminder('music', chosenDefault, requestedModel, result.model);
+      return `Saved /${path} (${result.seconds ? `${Math.round(result.seconds)} s, ` : ''}${(result.bytes.byteLength / 1e6).toFixed(1)} MB), made with ${result.model}. The user has a player for it in the chat.${defaultNote}`;
     }
     case 'generate_sound_effect': {
       const media = ctx.media?.();
@@ -2056,16 +2790,19 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       }
       const seconds = typeof input.seconds === 'number' ? Math.min(30, Math.max(0.5, input.seconds)) : undefined;
       ctx.progress?.('starting the sound effect…');
+      const chosenDefault = defaultMediaModel(media, 'sound');
+      const requestedModel = resolveRequestedModel(input.model, media, 'sound');
       const result = await generateSoundEffect(media, {
         prompt: description,
         seconds,
-        model: typeof input.model === 'string' && input.model.trim() ? input.model.trim() : undefined,
+        model: requestedModel,
         seed: typeof input.seed === 'number' ? input.seed : undefined,
         format,
       }, (message) => ctx.progress?.(message), ctx.signal);
       vfs.writeFile(`/${path}`, result.bytes, { parents: true });
       out.files.push(path);
-      return `Saved /${path} (${result.seconds ? `${result.seconds.toFixed(1)} s, ` : ''}${(result.bytes.byteLength / 1e6).toFixed(1)} MB), made with ${result.model}. The user has a player for it in the chat.`;
+      const defaultNote = nonDefaultReminder('sound effect', chosenDefault, requestedModel, result.model);
+      return `Saved /${path} (${result.seconds ? `${result.seconds.toFixed(1)} s, ` : ''}${(result.bytes.byteLength / 1e6).toFixed(1)} MB), made with ${result.model}. The user has a player for it in the chat.${defaultNote}`;
     }
     case 'remove_background': case 'upscale_image': {
       const media = ctx.media?.();
@@ -2087,6 +2824,28 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
         ? `Saved /${path} (${size}${mb}): /${imagePath} made ${scale}× larger with ${result.model}. Look at it with view_image.`
         : `Saved /${path} (${size}${mb}): /${imagePath} with its background removed (transparent) by ${result.model}. Look at it with view_image.`;
     }
+    case 'upscale_video': {
+      const media = ctx.media?.();
+      if (!media || !mediaReady(media).video || !mediaReady(media).upscale) {
+        throw new Error('no video upscaling service is set up (add Real-ESRGAN under media.picture.upscaler)');
+      }
+      const videoPath = normalizePath(need(input, 'video'));
+      if (!/\.(mp4|webm|mov|mkv|m4v)$/i.test(videoPath)) throw new Error(`/${videoPath} is not a video (mp4, webm, mov, mkv or m4v)`);
+      if (vfs.stat(`/${videoPath}`)?.type !== 'file') throw new Error(`/${videoPath} does not exist`);
+      let path = normalizePath(need(input, 'path'));
+      if (!/\.mp4$/i.test(path)) path = `${path.replace(/\.[a-z0-9]{1,5}$/i, '')}.mp4`;
+      const scale: 2 | 4 = input.scale === 4 ? 4 : 2;
+      const bytes = vfs.readBytes(`/${videoPath}`);
+      if (bytes.byteLength > 45 * 1024 * 1024) throw new Error(`/${videoPath} is over 45 MB; upscale individual clips first or trim`);
+      const name = videoPath.split('/').pop() ?? 'video.mp4';
+      ctx.progress?.(`upscaling /${videoPath} ${scale}×…`);
+      const result = await upscaleVideo(media, { bytes, name, mime: 'video/mp4' }, scale, (m) => ctx.progress?.(m), ctx.signal);
+      vfs.writeFile(`/${path}`, result.bytes, { parents: true });
+      out.files.push(path);
+      const sz = result.size ? `${result.size}, ` : '';
+      const mb = (result.bytes.byteLength / 1e6).toFixed(1);
+      return `Saved /${path} (${sz}${mb} MB): /${videoPath} upscaled ${scale}× with ${result.model} (audio preserved).`;
+    }
     case 'generate_3d_model': {
       const media = ctx.media?.();
       if (!media || !mediaReady(media).model3d) throw new Error('no 3D model service is set up (the user can add one in Settings, under Images, video and audio)');
@@ -2101,11 +2860,13 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       const asked = Number(input.resolution);
       const resolution = input.resolution === undefined || !Number.isFinite(asked) ? undefined : asked > 1280 ? 1536 : 1024;
       ctx.progress?.('starting the 3D model…');
+      const chosenDefault = defaultMediaModel(media, 'model3d');
+      const requestedModel = resolveRequestedModel(input.model, media, 'model3d');
       const result = await generate3dModel(media, {
         image,
         faces,
         resolution,
-        model: typeof input.model === 'string' && input.model.trim() ? input.model.trim() : undefined,
+        model: requestedModel,
         seed: typeof input.seed === 'number' ? input.seed : undefined,
       }, (message) => ctx.progress?.(message), ctx.signal);
       vfs.writeFile(`/${path}`, result.glb, { parents: true });
@@ -2126,7 +2887,8 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
         result.matte === 'birefnet' ? 'its background removed' : result.matte === 'background' ? 'its plain background cut away' : result.matte === 'alpha' ? "cut out by the picture's own transparency" : '',
         result.upscaled && result.upscaled[0] < result.upscaled[1] ? `enlarged from ${result.upscaled[0]} to ${result.upscaled[1]} px` : '',
       ].filter(Boolean).join(', ');
-      return `Saved /${path} (${facts}), made with ${result.model}${result.cutout ? `, and beside it the object as the service cut it out (a PNG with a transparent background${prepared ? `: ${prepared}` : ''}), /${cutoutPath}` : ''}. Its front faces +Z, Y is up, and it fits a unit cube. Look at it with preview_screenshot (path: ${path}) before using it.`;
+      const defaultNote = nonDefaultReminder('3D', chosenDefault, requestedModel, result.model);
+      return `Saved /${path} (${facts}), made with ${result.model}${result.cutout ? `, and beside it the object as the service cut it out (a PNG with a transparent background${prepared ? `: ${prepared}` : ''}), /${cutoutPath}` : ''}. Its front faces +Z, Y is up, and it fits a unit cube. Look at it with preview_screenshot (path: ${path}) before using it.${defaultNote}`;
     }
     case 'media_info': {
       const path = normalizePath(need(input, 'path'));
@@ -2146,6 +2908,7 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       const nums = (k: string) => (Array.isArray(input[k]) ? (input[k] as unknown[]).map(Number).filter((n) => Number.isFinite(n)) : undefined);
       ctx.progress?.('taking frames out of the video…');
       const result = await edit.videoFrames(projectBytes(vfs, path), path, {
+        count: typeof input.count === 'number' && Number.isFinite(input.count) ? Math.min(60, Math.max(1, Math.round(input.count))) : undefined,
         times: nums('times'),
         frames: nums('frames'),
         every: typeof input.every === 'number' ? input.every : undefined,
@@ -2155,13 +2918,47 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       });
       const stem = path.replace(/\.[a-z0-9]+$/i, '');
       const dir = typeof input.output_dir === 'string' && input.output_dir.trim() ? normalizePath(input.output_dir) : `${stem}-frames`;
-      const saved = result.frames.map((f) => {
-        const file = `${dir}/frame-${String(f.frame).padStart(5, '0')}.png`;
+      const rawSaveAs = typeof input.save_as === 'string' && input.save_as.trim() ? normalizePath(input.save_as.trim()) : undefined;
+      const saveAs = rawSaveAs
+        ? (/\.png$/i.test(rawSaveAs) ? rawSaveAs : `${rawSaveAs.replace(/\.[a-z0-9]{1,5}$/i, '')}.png`)
+        : undefined;
+      const writtenPaths: string[] = [];
+      const saved = result.frames.map((f, idx) => {
+        const file = saveAs && result.frames.length === 1
+          ? saveAs
+          : saveAs
+            ? saveAs.replace(/\.png$/i, `-${idx + 1}.png`)
+            : `${dir}/frame-${String(f.frame).padStart(5, '0')}.png`;
         vfs.writeFile(`/${file}`, f.png, { parents: true });
+        writtenPaths.push(file);
         return `/${file} (frame ${f.frame}, ${f.time} s)`;
       });
-      if (saved.length <= 4) out.files.push(...result.frames.map((f) => `${dir}/frame-${String(f.frame).padStart(5, '0')}.png`));
-      return `/${path}: ${result.count} frames at ${result.fps} fps, ${result.duration} s. Saved ${saved.length} (${result.frames[0]?.width}×${result.frames[0]?.height}):\n${saved.join('\n')}`;
+      // Extracted clip frames are real video pixels, never unreviewed generated images; clear any stale review entry on overwritten paths.
+      if (vfs.exists('/.oaiy/reviews.json')) {
+        const reviews = readReviews(vfs);
+        let cleared = false;
+        for (const p of writtenPaths) {
+          if (reviews[p]) {
+            delete reviews[p];
+            cleared = true;
+          }
+        }
+        if (cleared) writeReviews(vfs, reviews);
+      }
+      let sheetNote = '';
+      if (input.sheet === true && result.frames.length > 0) {
+        try {
+          const sheet = await edit.framesContactSheet(result.frames);
+          const sheetPath = `${dir}/sheet.png`;
+          vfs.writeFile(`/${sheetPath}`, sheet.png, { parents: true });
+          out.files.push(sheetPath);
+          sheetNote = `\nContact sheet: /${sheetPath} (${sheet.width}×${sheet.height})`;
+        } catch (err) {
+          sheetNote = `\n(Contact sheet unavailable: ${(err as Error).message})`;
+        }
+      }
+      if (writtenPaths.length <= 4) out.files.push(...writtenPaths);
+      return `/${path}: ${result.count} frames at ${result.fps} fps, ${result.duration} s. Saved ${saved.length} (${result.frames[0]?.width}×${result.frames[0]?.height}):\n${saved.join('\n')}${sheetNote}`;
     }
     case 'video_split': {
       const path = normalizePath(need(input, 'path'));
@@ -2195,17 +2992,84 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
         const p = normalizePath(String(o.path ?? ''));
         return { bytes: projectBytes(vfs, p), name: p };
       };
-      const clips = items('clips').map((c) => ({ ...file(c), start: num(c, 'start'), end: num(c, 'end'), duration: num(c, 'duration'), fadeIn: num(c, 'fade_in'), fadeOut: num(c, 'fade_out'), volume: num(c, 'volume') }));
-      const audio = items('audio').map((a) => ({ ...file(a), at: num(a, 'at'), start: num(a, 'start'), end: num(a, 'end'), volume: num(a, 'volume'), fadeIn: num(a, 'fade_in'), fadeOut: num(a, 'fade_out'), loop: a.loop === true, until: num(a, 'until'), duck: num(a, 'duck') }));
-      ctx.progress?.('composing…');
+      const clipItems = items('clips');
+      const isPreview = input.preview === true;
+      if (!isPreview && vfs.exists('/.oaiy/reviews.json')) {
+        const reviews = readReviews(vfs);
+        for (const c of clipItems) {
+          const p = normalizePath(String(c.path ?? ''));
+          const rev = p ? reviewOf(vfs, reviews, p) : undefined;
+          if (rev?.media === 'video' && rev.verdict === 'redo') {
+            throw new Error(`/${p} failed video verification${rev.notes ? ` (${rev.notes})` : ''}: fix it with apply_lipsync or regenerate it at /${p}${rev.redos >= MAX_VIDEO_REDOS && !rev.flagged ? `, or take it as it is with review_video and accept: true` : ''}`);
+          }
+        }
+      }
+      const clips = clipItems.map((c) => ({
+        ...file(c),
+        id: typeof c.id === 'string' && c.id.trim() ? c.id.trim() : undefined,
+        start: num(c, 'start'),
+        end: num(c, 'end'),
+        duration: num(c, 'duration'),
+        holdStart: num(c, 'hold_start'),
+        holdEnd: num(c, 'hold_end'),
+        speed: num(c, 'speed'),
+        reverse: c.reverse === true,
+        crop: parseRectInput(c.crop),
+        zoom: parseZoom(c.zoom),
+        rotate: num(c, 'rotate'),
+        flip: parseFlip(c.flip),
+        adjust: parseImageAdjust(c.adjust),
+        fit: c.fit === 'cover' ? ('cover' as const) : c.fit === 'contain' ? ('contain' as const) : undefined,
+        background: typeof c.background === 'string' && c.background.trim() ? c.background.trim() : undefined,
+        fadeIn: num(c, 'fade_in'),
+        fadeOut: num(c, 'fade_out'),
+        transition: parseTransition(c.transition),
+        transitionDuration: num(c, 'transition_duration'),
+        volume: num(c, 'volume'),
+        mute: c.mute === true,
+      }));
+      const parseWin = (v: unknown): [number, number] | undefined => {
+        if (!Array.isArray(v) || v.length < 2) return undefined;
+        const a = Number(v[0]);
+        const b = Number(v[1]);
+        return Number.isFinite(a) && Number.isFinite(b) && b > a ? [Math.max(0, a), b] : undefined;
+      };
+      const audio = items('audio').map((a) => ({
+        ...file(a),
+        at: num(a, 'at'),
+        atClip: typeof a.at_clip === 'number' ? a.at_clip : typeof a.at_clip === 'string' && a.at_clip.trim() ? a.at_clip.trim() : undefined,
+        anchor: a.anchor === 'end' ? ('end' as const) : a.anchor === 'motion_peak' ? ('motion_peak' as const) : a.anchor === 'start' ? ('start' as const) : undefined,
+        offset: num(a, 'offset'),
+        peakWindow: parseWin(a.peak_window),
+        alignPeak: a.align_peak === true,
+        start: num(a, 'start'),
+        end: num(a, 'end'),
+        volume: num(a, 'volume'),
+        muted: a.muted === true || a.mute === true,
+        speed: num(a, 'speed'),
+        reverse: a.reverse === true,
+        pan: num(a, 'pan'),
+        fadeIn: num(a, 'fade_in'),
+        fadeOut: num(a, 'fade_out'),
+        loop: a.loop === true,
+        until: num(a, 'until'),
+        duck: num(a, 'duck'),
+      }));
+      const overlays = items('overlays')
+        .map((o) => parseComposeOverlay(vfs, o))
+        .filter((o): o is NonNullable<typeof o> => o !== null);
+      ctx.progress?.(isPreview ? 'rendering preview…' : 'composing…');
       const result = await edit.compose({
         clips,
         audio,
+        overlays: overlays.length ? overlays : undefined,
         output: format,
+        preview: isPreview,
         width: num(input, 'width'),
         height: num(input, 'height'),
         fps: num(input, 'fps'),
         fit: input.fit === 'cover' ? 'cover' : 'contain',
+        background: typeof input.background === 'string' && input.background.trim() ? input.background.trim() : undefined,
         clipAudio: input.keep_clip_audio !== false,
         volume: num(input, 'volume'),
         fadeIn: num(input, 'fade_in'),
@@ -2214,14 +3078,24 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       }, (m) => ctx.progress?.(m));
       vfs.writeFile(`/${outputPath}`, result.bytes, { parents: true });
       out.files.push(outputPath);
-      const facts = [
-        `${result.duration} s`,
-        result.width && `${result.width}×${result.height} at ${result.fps} fps`,
-        result.videoCodec && `video ${result.videoCodec}`,
-        result.audioCodec ? `sound ${result.audioCodec}, peak ${result.peak}${result.limitedBy ? ` (turned down to ×${result.limitedBy} to keep it from clipping)` : ''}` : 'no sound',
-        `${(result.bytes.byteLength / 1e6).toFixed(1)} MB`,
-      ].filter(Boolean);
-      return `Saved /${outputPath}: ${facts.join(', ')}. The user has a player for it in the chat.`;
+      return formatComposeSummary(outputPath, result, isPreview);
+    }
+    case 'edit_image':
+    case 'inspect_video':
+    case 'check_lipsync':
+    case 'apply_lipsync':
+    case 'video_project': {
+      const text = await runVideoTool(call.name, input, {
+        vfs,
+        media: ctx.media,
+        progress: ctx.progress,
+        signal: ctx.signal,
+        spoken: ctx.spoken,
+        images: ctx.images,
+        outFiles: out.files,
+        outReview: out.review,
+      });
+      return text ?? '';
     }
     case 'present_file': {
       const path = normalizePath(need(input, 'path'));
@@ -2383,7 +3257,7 @@ const DEFAULT_TOOL_TIMEOUT_MS: Record<string, number> = {
 
 export async function runTool(call: ToolCall, ctx: ToolContext): Promise<ToolResult> {
   if (call.parseError) return { id: call.id, name: call.name, content: `Error: the tool call's arguments could not be read: ${call.parseError}`, isError: true };
-  const out: ToolOut = { images: [], files: [], check: null, review: [] };
+  const out: ToolOut = { images: [], files: [], check: null, review: [], videoReview: [] };
   const explicitTimeoutMs =
     typeof call.input.timeout_ms === 'number' && Number.isFinite(call.input.timeout_ms) && call.input.timeout_ms > 0
       ? Math.min(call.input.timeout_ms, MAX_TIMEOUT_S * 1000)
@@ -2405,6 +3279,7 @@ export async function runTool(call: ToolCall, ctx: ToolContext): Promise<ToolRes
     if (out.files.length) result.files = out.files;
     if (out.check) result.check = out.check;
     if (out.review.length) result.review = out.review;
+    if (out.videoReview.length) result.videoReview = out.videoReview;
     return result;
   } catch (error) {
     if (ctx.signal?.aborted) throw error;

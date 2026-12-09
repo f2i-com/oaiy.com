@@ -732,7 +732,7 @@ function pickMedia(v: Record<string, unknown>): Partial<MediaSettings> {
   const out: Record<string, unknown> = {};
   const enabled = flag(v.enabled);
   if (enabled !== undefined) out.enabled = enabled;
-  for (const k of ['imageModel', 'videoModel', 'speechModel', 'musicModel', 'soundModel', 'model3dModel']) {
+  for (const k of ['imageModel', 'imageEditModel', 'videoModel', 'speechModel', 'musicModel', 'soundModel', 'model3dModel']) {
     const value = text(v[k], 200);
     if (value !== undefined) out[k] = value;
   }

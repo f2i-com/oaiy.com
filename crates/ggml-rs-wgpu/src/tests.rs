@@ -255,3 +255,310 @@ fn no_kernel_writes_a_component_of_a_workgroup_vector() {
     }
     assert!(asked >= 8, "only {asked} prompt kernels were asked");
 }
+
+#[test]
+fn fused_stream_apply_rmsnorm_and_q8_chain_kernels_match_reference() {
+    use ggml_rs::chain::DeltaNet;
+    let Some(b) = backend() else { return };
+    let c = b.chain().expect("WebGPU exposes a DeviceChain");
+    let mut rng = Rng(0x4242_1337_ABCD_EF01);
+    let eps = 1e-6f32;
+
+    // 1. `stream_apply_rmsnorm` parity with unfused `stream_apply` + `rmsnorm_streams` (rows=1 & rows=4, plus aliasing fallback).
+    let (streams, d) = (4usize, 256usize);
+    for rows in [1usize, 4] {
+        let x0: Vec<f32> = (0..rows * streams * d).map(|_| rng.unit() * 2.0 - 1.0).collect();
+        let y0: Vec<f32> = (0..rows * d).map(|_| rng.unit() * 2.0 - 1.0).collect();
+        let post0: Vec<f32> = (0..rows * streams).map(|_| rng.unit() * 1.5 - 0.5).collect();
+        let w0: Vec<f32> = (0..streams * d).map(|_| 0.5 + rng.unit()).collect();
+
+        let (xf, xu, y, post, w, out_f, out_u) = (
+            c.vec(x0.len()), c.vec(x0.len()), c.vec(y0.len()), c.vec(post0.len()), c.vec(w0.len()), c.vec(x0.len()), c.vec(x0.len()),
+        );
+        c.upload(&xf, &x0);
+        c.upload(&xu, &x0);
+        c.upload(&y, &y0);
+        c.upload(&post, &post0);
+        c.upload(&w, &w0);
+
+        let mut rec = c.begin();
+        rec.stream_apply_rmsnorm(&xf, &y, &post, &w, &out_f, rows, streams, d, eps);
+        rec.stream_apply(&xu, &y, &post, rows, streams, d);
+        rec.rmsnorm_streams(&xu, &w, &out_u, rows, streams, eps);
+        rec.read(&xf);
+        rec.read(&xu);
+        rec.read(&out_f);
+        rec.read(&out_u);
+        let res = rec.finish();
+        for i in 0..x0.len() {
+            assert!((res[0][i] - res[1][i]).abs() < 1e-5, "rows={rows} x[{i}]: {} vs {}", res[0][i], res[1][i]);
+            assert!((res[2][i] - res[3][i]).abs() < 1e-4, "rows={rows} out[{i}]: {} vs {}", res[2][i], res[3][i]);
+        }
+        // Aliasing fallback (`y == out`) must take the unfused path cleanly without conflicting storage usages.
+        let (xa, yo) = (c.vec(x0.len()), c.vec(x0.len()));
+        c.upload(&xa, &x0);
+        let mut y_pad = vec![0f32; x0.len()];
+        y_pad[..y0.len()].copy_from_slice(&y0);
+        c.upload(&yo, &y_pad);
+        let mut rec_a = c.begin();
+        rec_a.stream_apply_rmsnorm(&xa, &yo, &post, &w, &yo, rows, streams, d, eps);
+        rec_a.read(&yo);
+        let got_a = rec_a.finish().pop().unwrap();
+        for i in 0..x0.len() {
+            assert!((got_a[i] - res[3][i]).abs() < 1e-4, "rows={rows} aliased out[{i}]: {} vs {}", got_a[i], res[3][i]);
+        }
+    }
+
+    // 2. `mul_sigmoid` (+ cached Q8 via `MUL_SIGMOID_Q8_LANES`) followed by Q8_0 matmul matches CPU reference.
+    {
+        let (out_dim, k) = (64usize, 512usize);
+        let w_bytes = random_weights(GgmlType::Q8_0, out_dim, k, &mut rng);
+        let qt = b.to_device_quant(QuantizedTensor::from_bytes_cpu(w_bytes.clone(), vec![out_dim, k], GgmlType::Q8_0));
+        let x0: Vec<f32> = (0..k).map(|_| rng.unit() * 2.0 - 1.0).collect();
+        let g0: Vec<f32> = (0..k).map(|_| rng.unit() * 4.0 - 2.0).collect();
+        let (xv, gv, mid, yv) = (c.vec(k), c.vec(k), c.vec(k), c.vec(out_dim));
+        c.upload(&xv, &x0);
+        c.upload(&gv, &g0);
+        let mut rec = c.begin();
+        rec.keep_groups(true);
+        rec.mul_sigmoid(&xv, &gv, &mid, k);
+        rec.matmul_rows(&qt, &mid, &yv, 1);
+        rec.read(&mid);
+        rec.read(&yv);
+        let got = rec.finish();
+        let want_mid: Vec<f32> = x0.iter().zip(&g0).map(|(&x, &g)| x / (1.0 + (-g).exp())).collect();
+        for i in 0..k {
+            assert!((got[0][i] - want_mid[i]).abs() < 1e-5, "mul_sigmoid[{i}]: {} vs {}", got[0][i], want_mid[i]);
+        }
+        let (want_y, mag_y) = reference(GgmlType::Q8_0, &w_bytes, out_dim, k, &want_mid, 1);
+        for i in 0..out_dim {
+            let err = (got[1][i] - want_y[i]).abs();
+            assert!(err <= 2e-2 * mag_y[i] + 1e-3, "mul_sigmoid->q8 matmul[{i}]: {} vs {} (mag {})", got[1][i], want_y[i], mag_y[i]);
+        }
+    }
+
+    // 3. `delta_net` (`v_dim=128`, `DELTA_NET_NORM_SG_128_Q8`) rows=1 and rows=4 followed by Q8_0 matmul matches CPU reference of `out`.
+    let (v_heads, k_heads, k_dim, v_dim) = (4usize, 2usize, 128usize, 128usize);
+    let width = v_heads * v_dim;
+    let conv_dim = 2 * k_heads * k_dim + width;
+    let out_dim = 64usize;
+    let w_bytes = random_weights(GgmlType::Q8_0, out_dim, width, &mut rng);
+    let qt = b.to_device_quant(QuantizedTensor::from_bytes_cpu(w_bytes.clone(), vec![out_dim, width], GgmlType::Q8_0));
+    for (rows, sigmoid_gate) in [(1usize, true), (4, true), (2, false)] {
+        let conv0: Vec<f32> = (0..rows * conv_dim).map(|_| (rng.unit() * 2.0 - 1.0) * 0.5).collect();
+        let z0: Vec<f32> = (0..rows * width).map(|_| rng.unit() * 2.0 - 1.0).collect();
+        let ba0: Vec<f32> = (0..rows * 2 * v_heads).map(|_| rng.unit() * 2.0 - 1.0).collect();
+        let ssm_a0: Vec<f32> = (0..v_heads).map(|_| -(0.2 + rng.unit())).collect();
+        let dt0: Vec<f32> = (0..v_heads).map(|_| rng.unit() - 0.5).collect();
+        let norm0: Vec<f32> = (0..v_dim).map(|_| 0.5 + rng.unit()).collect();
+        let state0: Vec<f32> = (0..v_heads * k_dim * v_dim).map(|_| (rng.unit() * 2.0 - 1.0) * 0.05).collect();
+
+        let (conv, z, ba, ssm_a, dt, norm, state, out, yv) = (
+            c.vec(conv0.len()), c.vec(z0.len()), c.vec(ba0.len()), c.vec(ssm_a0.len()),
+            c.vec(dt0.len()), c.vec(norm0.len()), c.vec(state0.len()), c.vec(rows * width), c.vec(rows * out_dim),
+        );
+        c.upload(&conv, &conv0);
+        c.upload(&z, &z0);
+        c.upload(&ba, &ba0);
+        c.upload(&ssm_a, &ssm_a0);
+        c.upload(&dt, &dt0);
+        c.upload(&norm, &norm0);
+        c.upload(&state, &state0);
+        let mut rec = c.begin();
+        rec.keep_groups(true);
+        rec.delta_net(&conv, &z, &ba, &ssm_a, &dt, &norm, &state, &out, DeltaNet {
+            rows, v_heads, k_heads, k_dim, v_dim, scale_q: 1.0 / (k_dim as f32).sqrt(), eps, sigmoid_gate,
+        });
+        rec.matmul_rows(&qt, &out, &yv, rows);
+        rec.read(&out);
+        rec.read(&yv);
+        let got = rec.finish();
+        assert!(got[0].iter().all(|v| v.is_finite()), "delta_net non-finite rows={rows} sig={sigmoid_gate}");
+        let (want_y, mag_y) = reference(GgmlType::Q8_0, &w_bytes, out_dim, width, &got[0], rows);
+        for i in 0..rows * out_dim {
+            let err = (got[1][i] - want_y[i]).abs();
+            assert!(err <= 2e-2 * mag_y[i] + 1e-3, "delta_net->q8 rows={rows} sig={sigmoid_gate} [{i}]: {} vs {} (mag {})", got[1][i], want_y[i], mag_y[i]);
+        }
+    }
+}
+
+#[test]
+fn qsa_long_context_kernels_match_reference() {
+    let Some(b) = backend() else { return };
+    let c = b.chain().expect("WebGPU exposes a DeviceChain");
+    let mut rng = Rng(0x715A_9001_CAFE_BEEF);
+    let (ratio, d, rot, eps) = (4usize, 128usize, 64usize, 1e-6f32);
+
+    // 1. Incremental `qsa_pool_norm_rope` (`0..17` then `17..64`) matches unfused `qsa_pool` + `rmsnorm_rows` + `rope_partial_rows`.
+    let blocks = 64usize;
+    let raw0: Vec<f32> = (0..blocks * ratio * d).map(|_| rng.unit() * 2.0 - 1.0).collect();
+    let w0: Vec<f32> = (0..d).map(|_| 0.5 + rng.unit()).collect();
+    let table0: Vec<f32> = (0..blocks)
+        .flat_map(|blk| {
+            let pos = (blk * ratio) as f32;
+            (0..rot / 2).flat_map(move |k| {
+                let (sn, cs) = (pos * 10_000_000.0f32.powf(-2.0 * k as f32 / rot as f32)).sin_cos();
+                [sn, cs]
+            })
+        })
+        .collect();
+    let (raw, w, tbl, out_fused, tmp_pool, out_ref) = (
+        c.vec(raw0.len()), c.vec(d), c.vec(table0.len()), c.vec(blocks * d), c.vec(blocks * d), c.vec(blocks * d),
+    );
+    c.upload(&raw, &raw0);
+    c.upload(&w, &w0);
+    c.upload(&tbl, &table0);
+    let mut rec = c.begin();
+    rec.qsa_pool_norm_rope(&raw, &w, &tbl, &out_fused, 0, 17, ratio, d, rot, eps);
+    rec.qsa_pool_norm_rope(&raw, &w, &tbl, &out_fused, 17, blocks, ratio, d, rot, eps);
+    rec.qsa_pool(&raw, &tmp_pool, blocks, ratio, d);
+    rec.rmsnorm_rows(&tmp_pool, &w, &out_ref, blocks, eps);
+    rec.rope_partial_rows(&out_ref, blocks, 1, d, rot, &tbl);
+    rec.read(&out_fused);
+    rec.read(&out_ref);
+    let res = rec.finish();
+    for i in 0..blocks * d {
+        assert!((res[0][i] - res[1][i]).abs() < 1e-4, "qsa_pool_norm_rope[{i}]: {} vs {}", res[0][i], res[1][i]);
+    }
+
+    // 2. Subgroup-coalesced `qsa_scores` (both rtile=1 and rtile=4) matches CPU reference.
+    let (heads, nb, scale) = (4usize, 300usize, 1.0 / (d as f32).sqrt());
+    let pooled0: Vec<f32> = (0..nb * d).map(|_| rng.unit() * 2.0 - 1.0).collect();
+    let pv = c.vec(pooled0.len());
+    c.upload(&pv, &pooled0);
+    for (rows, first) in [(1usize, 1199usize), (3, 1190), (4, 1180), (11, 1150)] {
+        let q0: Vec<f32> = (0..rows * heads * d).map(|_| rng.unit() * 2.0 - 1.0).collect();
+        let (qv, sv) = (c.vec(q0.len()), c.vec(rows * nb));
+        c.upload(&qv, &q0);
+        let mut r = c.begin();
+        r.qsa_scores(&qv, &pv, &sv, rows, heads, d, nb, first, ratio, scale);
+        r.read(&sv);
+        let got = r.finish().pop().unwrap();
+        for row in 0..rows {
+            let vis = (first + row + 1) / ratio;
+            for j in 0..nb {
+                let g = got[row * nb + j];
+                if j >= vis {
+                    assert!(g.is_infinite() && g.is_sign_negative(), "rows={rows} r={row} j={j} expected -inf got {g}");
+                } else {
+                    let mut sum = 0.0f64;
+                    for h in 0..heads {
+                        let mut dot = 0.0f64;
+                        for k in 0..d {
+                            dot += q0[(row * heads + h) * d + k] as f64 * pooled0[j * d + k] as f64;
+                        }
+                        if dot > 0.0 {
+                            sum += dot;
+                        }
+                    }
+                    let want = (sum * scale as f64) as f32;
+                    assert!((g - want).abs() < 2e-3, "qsa_scores rows={rows} r={row} j={j}: {g} vs {want}");
+                }
+            }
+        }
+    }
+
+    // 3. `QSA_SELECT_RADIX` (`nb > 1024` and `nb > 4096`) matches exact CPU top-k ascending with ties broken by lower index.
+    for (nb_sel, keep, first) in [(1500usize, 512usize, 5999usize), (5000usize, 512usize, 19999usize), (1500usize, 512usize, 400usize)] {
+        let rows = 3usize;
+        let mut sc = vec![0.0f32; rows * nb_sel];
+        for row in 0..rows {
+            for j in 0..nb_sel {
+                sc[row * nb_sel + j] = if j % 17 == 0 {
+                    0.42 // dense exact ties across the boundary
+                } else if j % 29 == 0 {
+                    -(rng.unit() * 5.0)
+                } else if j % 53 == 0 {
+                    f32::NEG_INFINITY
+                } else {
+                    rng.unit() * 4.0 - 1.0
+                };
+            }
+        }
+        let (sv, lv) = (c.vec(sc.len()), c.vec(rows * keep));
+        c.upload(&sv, &sc);
+        let mut r = c.begin();
+        r.qsa_select(&sv, &lv, rows, nb_sel, first, ratio, keep);
+        r.read(&lv);
+        let got_f = r.finish().pop().unwrap();
+        let got: Vec<u32> = got_f.into_iter().map(f32::to_bits).collect();
+        for row in 0..rows {
+            let vis = ((first + row + 1) / ratio).min(nb_sel);
+            let count = vis.min(keep);
+            let key_of = |f: f32| {
+                let u = f.to_bits();
+                if (u >> 31) == 1 { !u } else { u | 0x8000_0000 }
+            };
+            let mut order: Vec<usize> = (0..vis).collect();
+            order.sort_by(|&a, &b| key_of(sc[row * nb_sel + b]).cmp(&key_of(sc[row * nb_sel + a])).then(a.cmp(&b)));
+            order.truncate(count);
+            order.sort_unstable();
+            let want: Vec<u32> = order.into_iter().map(|v| v as u32).collect();
+            assert_eq!(&got[row * keep..row * keep + count], &want[..], "qsa_select nb={nb_sel} first={first} row={row}");
+        }
+    }
+
+    // 4. `qsa_attention` coop path (with compact coop output buffer) matches `qsa_attention_f32`.
+    let (rows, n_h, n_kv, hd, first, keep) = (32usize, 16usize, 2usize, 256usize, 1024usize, 16usize);
+    let kv_len = first + rows;
+    let q_att: Vec<f32> = (0..rows * n_h * hd).map(|_| (rng.unit() * 2.0 - 1.0) * 0.2).collect();
+    let kv_att: Vec<f32> = (0..kv_len * 2 * n_kv * hd).map(|_| (rng.unit() * 2.0 - 1.0) * 0.2).collect();
+    // Pick blocks only in the very first tile (0..15) and very last tile, leaving middle 128-key tiles masked out.
+    let mut list_u32 = vec![0u32; rows * keep];
+    for row in 0..rows {
+        let base = row * keep;
+        for j in 0..8 { list_u32[base + j] = j as u32; }
+        for j in 8..16 { list_u32[base + j] = (224 + j) as u32; }
+    }
+    let list_f32: Vec<f32> = list_u32.into_iter().map(f32::from_bits).collect();
+    let out_len_coop = c.qsa_attention_out_len(rows, n_h, hd, keep, ratio);
+    let out_len_f32 = rows * n_h * hd + rows * n_h * (keep * ratio + ratio).div_ceil(256) * (hd + 2);
+    let (qv, kvv, lv, oc, of) = (c.vec(q_att.len()), c.vec(kv_att.len()), c.vec(list_f32.len()), c.vec(out_len_coop), c.vec(out_len_f32));
+    c.upload(&qv, &q_att);
+    c.upload(&kvv, &kv_att);
+    c.upload(&lv, &list_f32);
+    let att_scale = 1.0 / (hd as f32).sqrt();
+    let mut r1 = c.begin();
+    r1.qsa_attention(&qv, &kvv, &lv, &oc, rows, n_h, n_kv, hd, first, ratio, keep, att_scale);
+    r1.read_range(&oc, 0, rows * n_h * hd);
+    let got_coop = r1.finish().pop().unwrap();
+    let mut r2 = crate::chain::Recorder::new(&b);
+    r2.qsa_attention_f32(&qv, &kvv, &lv, &of, rows, n_h, n_kv, hd, first, ratio, keep, att_scale);
+    use ggml_rs::ChainRecorder;
+    r2.read_range(&of, 0, rows * n_h * hd);
+    let got_f32 = Box::new(r2).finish().pop().unwrap();
+    for i in 0..rows * n_h * hd {
+        assert!((got_coop[i] - got_f32[i]).abs() < 1e-2, "qsa_attention coop skip[{i}]: {} vs {}", got_coop[i], got_f32[i]);
+    }
+}
+
+#[test]
+fn matmul_rows_ranged_q8_handles_large_activations_without_f16_overflow() {
+    let Ok(b) = crate::WgpuBackend::new(None) else { return };
+    use ggml_rs::{Backend, DeviceChain, QuantizedTensor};
+    let (m, n, k) = (64usize, 128usize, 512usize);
+    // All weights +1.0 encoded as Q8_0 (scale f16 = 1.0/127.0, quants = 127) -> dot product per row is ~512 * 10000 = 5.12e6,
+    // which overflows f16 partial-sum accumulators (`coop_tiled`) even after scaling x down to 16,384,
+    // while f32-accumulating `coop_tiled_split` produces the exact finite result.
+    let blocks = n * (k / 32);
+    let mut bytes = Vec::with_capacity(blocks * 34);
+    let d_bits = half::f16::from_f32(1.0 / 127.0).to_le_bytes();
+    for _ in 0..blocks {
+        bytes.extend_from_slice(&d_bits);
+        bytes.extend_from_slice(&[127u8; 32]);
+    }
+    let w = b.to_device_quant(QuantizedTensor::from_bytes_cpu(bytes, vec![n, k], ggml_quants::GgmlType::Q8_0));
+    let x_host = vec![10_000.0f32; m * k];
+    let x = b.vec(x_host.len());
+    let y = b.vec(m * n);
+    DeviceChain::upload(&b, &x, &x_host);
+    let mut rec = b.begin();
+    rec.matmul_rows_ranged(&w, &x, &y, m);
+    rec.read(&y);
+    let got = rec.finish().pop().unwrap();
+    let expected = (k as f32) * 10_000.0;
+    for (i, &v) in got.iter().enumerate() {
+        assert!(v.is_finite(), "non-finite ranged matmul output at {i}: {v}");
+        assert!((v - expected).abs() / expected < 2e-2, "mismatch at {i}: {v} vs {expected}");
+    }
+}

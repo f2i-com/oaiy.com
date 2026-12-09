@@ -933,6 +933,96 @@ fn prepare_moss(c: &Config, settings: &Json, body: &Json) -> Result<Json, String
     Ok(request)
 }
 
+/// Ming-Image (`inclusionAI/Ming-Image-0.2-Design`): self-contained design generation & editing folder,
+/// 12 steps and CFG 1.0 by default, optional reference images (up to 4), native 4-channel RGBA PNG output.
+fn prepare_ming(c: &Config, settings: &Json, body: &Json) -> Result<Json, String> {
+    let value = |key| body.get(key).filter(|v| !matches!(v, Json::Null)).or_else(|| settings.get(key));
+    let integer = |key, default, min, max| -> Result<i64, String> {
+        let n = match value(key) { None => default, Some(v) => v.as_i64().ok_or_else(|| format!("{key} must be an integer"))? };
+        if !(min..=max).contains(&n) { return Err(format!("{key} must be between {min} and {max}")); }
+        Ok(n)
+    };
+    let real = |key, default: f64, min: f64, max: f64| -> Result<f64, String> {
+        match value(key) {
+            None => Ok(default),
+            Some(v) => v.as_f64().filter(|x| x.is_finite() && (min..=max).contains(x)).ok_or_else(|| format!("{key} must be a number from {min} to {max}")),
+        }
+    };
+    let n = integer("n", 1, 1, 1000)?;
+    let valid_prompt = |v: &Json| v.as_str().is_some_and(|s| !s.trim().is_empty() && s.len() <= 65536);
+    match body.get("prompts") {
+        Some(v) => {
+            let a = v.as_array().ok_or("prompts must be an array")?;
+            if (a.len() != 1 && a.len() != n as usize) || a.iter().any(|v| !valid_prompt(v)) {
+                return Err("provide one prompt or n nonempty prompts up to 65536 bytes each".into());
+            }
+        }
+        None => if !body.get("prompt").is_some_and(valid_prompt) {
+            return Err("prompt must be nonempty and at most 65536 bytes".into());
+        },
+    }
+    if body.get("turbo").is_some_and(|v| v.as_bool() != Some(false)) {
+        return Err("Ming-Image does not use Qwen turbo".into());
+    }
+    if body.get("negative_prompt").is_some_and(|v| !matches!(v, Json::Null) && !v.as_str().is_some_and(|s| s.trim().is_empty())) {
+        return Err("Ming-Image does not use negative_prompt".into());
+    }
+    let images = reference_paths(body, true)?;
+    if images.len() > 4 {
+        return Err("Ming-Image takes at most four reference images".into());
+    }
+    let opt_dim = |key| -> Result<Option<i64>, String> {
+        match body.get(key).filter(|v| !matches!(v, Json::Null)) {
+            None => Ok(None),
+            Some(v) => {
+                let d = v.as_i64().ok_or_else(|| format!("{key} must be an integer"))?;
+                if !(256..=4096).contains(&d) { return Err(format!("{key} must be between 256 and 4096")); }
+                Ok(Some(d))
+            }
+        }
+    };
+    let (width, height) = (opt_dim("width")?, opt_dim("height")?);
+    if width.is_some() != height.is_some() {
+        return Err("width and height must be supplied together".into());
+    }
+    let mut fields = vec![
+        ("architecture".into(), Json::str("ming-image")),
+        ("base".into(), settings.get("base").cloned().ok_or("missing Ming-Image base")?),
+        ("n".into(), Json::Int(n)),
+        ("steps".into(), Json::Int(integer("steps", 12, 1, 100)?)),
+        ("cfg".into(), Json::Num(real("cfg", 1.0, 0.0, 20.0)?)),
+        ("seed".into(), Json::Int(integer("seed", 42, 0, i64::MAX - n)?)),
+        ("device".into(), Json::Int(c.image_device as i64)),
+        ("output_dir".into(), Json::str(output_directory(c, body, "images")?.to_string_lossy())),
+    ];
+    if let Some(tr) = settings.get("transformer").filter(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())) {
+        fields.push(("transformer".into(), tr.clone()));
+    }
+    if let (Some(w), Some(h)) = (width, height) {
+        if (w as usize) * (h as usize) > 4_500_000 {
+            return Err(format!("Ming-Image output area must be at most 4500000 pixels (got {w}x{h})"));
+        }
+        let ratio = w as f64 / h as f64;
+        if !(0.25..=4.0).contains(&ratio) {
+            return Err("Ming-Image width/height ratio must be between 1:4 and 4:1".into());
+        }
+        fields.extend([("width".into(), Json::Int(w)), ("height".into(), Json::Int(h))]);
+    }
+    if !images.is_empty() {
+        fields.push(("images".into(), Json::Arr(images)));
+    }
+    if let Some(model) = &c.image_model {
+        fields.push(("model".into(), Json::str(model)));
+    }
+    fields.extend(image_memory(c, body)?);
+    for key in ["prompt", "prompts"] {
+        if let Some(v) = body.get(key) { fields.push((key.into(), v.clone())); }
+    }
+    let request = Json::Obj(fields);
+    if request.to_json().len() > 2 * 1024 * 1024 { return Err("image request exceeds 2 MiB".into()); }
+    Ok(request)
+}
+
 fn prepare(c: &Config, body: &Json) -> Result<Json, String> {
     let selected = match body.get("model") {
         None => None,
@@ -946,6 +1036,9 @@ fn prepare(c: &Config, body: &Json) -> Result<Json, String> {
         }
         if settings.get("architecture").and_then(Json::as_str) == Some("moss-image") {
             return prepare_moss(c, settings, body);
+        }
+        if settings.get("architecture").and_then(Json::as_str) == Some("ming-image") {
+            return prepare_ming(c, settings, body);
         }
         return prepare_klein(c, settings, body);
     }
@@ -1022,8 +1115,8 @@ fn prepare(c: &Config, body: &Json) -> Result<Json, String> {
         return Err("turbo adapter is not configured".into());
     }
     let steps = number("steps", if turbo { 6 } else { 40 }, 2, 100)?;
-    if turbo && !matches!(steps, 4 | 6) {
-        return Err("turbo steps must be 4 or 6".into());
+    if turbo && !matches!(steps, 4 | 5 | 6 | 7 | 9) {
+        return Err("turbo steps must be 4, 5, 6, 7, or 9".into());
     }
     let seed = number("seed", 0, 0, i64::MAX - n)?;
     let out = output_directory(c, body, "images")?;

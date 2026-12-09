@@ -55,17 +55,42 @@ impl Recorder<'_> {
             }
             return;
         }
-        // (and its matrices of floats, as f16)
+        // (and its matrices of floats, as f16 or bf16, split into chunks <= 65535 rows / chunk_limit)
         if let Some(f) = w.as_any().and_then(|a| a.downcast_ref::<crate::quant::linear::HalfLinear>()) {
             let (k, n) = f.kn();
             assert!(rows > 0 && x.len >= rows * k && y.len >= rows * n, "chain: an f16 projection [{n}, {k}] of {rows} rows");
-            match up {
-                Some(u) => {
-                    let t = self.scratch(rows * k);
-                    self.silu_mul(x, u, &t, rows * k);
-                    self.matmul_f16_rows(&f.w, n, k, &t, y, rows);
+            let product = up.map(|u| {
+                let t = self.scratch(rows * k);
+                self.silu_mul(x, u, &t, rows * k);
+                t
+            });
+            let input = product.as_ref().unwrap_or(x);
+            if f.chunks.len() == 1 {
+                let (cw, cn) = &f.chunks[0];
+                if f.bf16 {
+                    self.matmul_bf16_rows_f32(cw, *cn, k, input, y, rows);
+                } else {
+                    self.matmul_f16_rows(cw, *cn, k, input, y, rows);
                 }
-                None => self.matmul_f16_rows(&f.w, n, k, x, y, rows),
+            } else {
+                let max_cn = f.chunks.iter().map(|(_, cn)| *cn).max().unwrap_or(0);
+                let tmp = self.scratch(rows * max_cn);
+                let mut col_off = 0usize;
+                for (cw, cn) in &f.chunks {
+                    let cn = *cn;
+                    let view = DeviceVec { len: rows * cn, inner: tmp.inner.clone() };
+                    if f.bf16 {
+                        self.matmul_bf16_rows_f32(cw, cn, k, input, &view, rows);
+                    } else {
+                        self.matmul_f16_rows(cw, cn, k, input, &view, rows);
+                    }
+                    if rows == 1 {
+                        self.copy(&view, 0, y, col_off, cn);
+                    } else {
+                        self.store_rows(&view, y, rows, cn, 0, n, col_off);
+                    }
+                    col_off += cn;
+                }
             }
             return;
         }

@@ -11,6 +11,8 @@ pub(crate) mod disk;
 pub mod glm;
 // Thinking Machines Lab Inkling-2 & Inkling-2-Mini (GGUF + native safetensors + vision).
 pub(crate) mod inkling2;
+// Baidu Unlimited-SVG (`deepseek_vl_v2` `use_mla=false` + DeepEncoder SAM-ViT-B + CLIP-L-14-224).
+pub(crate) mod unlimited_svg;
 // Qwen's dense hybrids, Qwen3.8-Flash-Next and OrcaSAQ (its cache, the conversations it parks in host RAM, the vision
 // tower an EXL3 checkpoint comes with).
 pub(crate) mod qwen;

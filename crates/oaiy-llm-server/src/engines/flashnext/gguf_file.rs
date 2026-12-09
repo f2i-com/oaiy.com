@@ -3,7 +3,7 @@
 //! Q5_0, IQ4_NL, IQ4_XS, BF16), the hashed n-gram table a second shard of IQ4_NL rows. The tensors are GGML's layout
 //! already (the delta nets' value heads tiled, the indexer's projection in its two parts, `ssm_a` its `-exp(A_log)`),
 //! which is the layout this engine runs: no channel maps, where the EXL3 loader maps a Hugging Face checkpoint's.
-use super::{bad, Attn, Config, Embed, FlashNext, Gdn, HyperMix, Layer, Mixer, Moe, NgramTable, Ple, ROW_DIM};
+use super::{bad, Attn, Config, Embed, FlashNext, FnMtp, Gdn, HyperMix, Layer, Mixer, Moe, NgramTable, Ple};
 use oaiy_engine::safetensors::Dtype;
 use ggml_quants::GgmlType;
 use ggml_rs::{exl3::{Experts, PackedLinear}, Backend, QuantizedTensor, Tensor};
@@ -61,22 +61,78 @@ pub(super) fn integers(g: &GgufFile, key: &str) -> Result<Vec<i64>> {
     })
 }
 
+/// Whether a GGUF tensor belongs to the trunk (anything outside `blk.{i}.*` for `i >= trunk_layers`).
+fn is_trunk_tensor(name: &str, trunk_layers: usize) -> bool {
+    let Some(rest) = name.strip_prefix("blk.") else { return true };
+    let Some((num, _)) = rest.split_once('.') else { return true };
+    num.parse::<usize>().map_or(true, |i| i < trunk_layers)
+}
+
+fn trunk_layer_count(g: &GgufFile) -> Result<(usize, usize)> {
+    let total = number(g, "block_count")?;
+    let nextn = g.get_u64(&format!("{ARCH}.nextn_predict_layers")).unwrap_or(0) as usize;
+    if nextn >= total {
+        return Err(bad(format!("nextn_predict_layers ({nextn}) must be less than block_count ({total})")));
+    }
+    Ok((total - nextn, nextn))
+}
+
+/// Whether the GGUF at `path` carries a native NextN multi-token-prediction block (`blk.{trunk}.nextn.*`).
+pub(crate) fn has_mtp(path: &Path) -> bool {
+    let Ok(g) = GgufFile::open_streaming(path) else { return false };
+    let Ok((trunk, nextn)) = trunk_layer_count(&g) else { return false };
+    nextn >= 1 && g.tensor_by_name(&format!("blk.{trunk}.nextn.eh_proj.weight")).is_some()
+}
+
+/// Optional boolean array in the metadata.
+fn bools(g: &GgufFile, key: &str) -> Option<Vec<bool>> {
+    match g.get(&format!("{ARCH}.{key}")).ok()? {
+        Value::Array(gguf::Array::Bool(v)) => Some(v.clone()),
+        _ => None,
+    }
+}
+
 impl Config {
-    /// The dimensions a GGUF's metadata gives (the same the EXL3 checkpoint's `config.json` does).
+    /// The dimensions a GGUF's metadata gives (the same the checkpoint's `config.json` does).
     pub(super) fn from_gguf(g: &GgufFile) -> Result<Self> {
-        let layers = number(g, "block_count")?;
-        let interval = number(g, "full_attention_interval")?;
+        let (layers, nextn) = trunk_layer_count(g)?;
+        let total = layers + nextn;
         let ple = integers(g, "ple.layers")?;
         if ple.len() != 1 || ple[0] < 0 {
             return Err(bad("exactly one n-gram layer is supported"));
         }
+        let attention: Vec<bool> = if let Some(recr) = bools(g, "attention.recurrent_layers") {
+            if recr.len() < layers {
+                return Err(bad("attention.recurrent_layers is shorter than block_count"));
+            }
+            recr[..layers].iter().map(|&r| !r).collect()
+        } else {
+            let interval = number(g, "full_attention_interval")?;
+            (0..layers).map(|i| (i + 1) % interval == 0).collect()
+        };
         let ratios = integers(g, "attention.compress_ratios")?;
-        let attention: Vec<bool> = (0..layers).map(|i| (i + 1) % interval == 0).collect();
-        let ratio = ratios.iter().copied().find(|&r| r > 0).ok_or_else(|| bad("no attention layer compresses its keys"))? as usize;
-        if ratios.len() != layers || ratios.iter().zip(&attention).any(|(&r, &a)| (r as usize) != if a { ratio } else { 0 }) {
+        if ratios.len() != layers && ratios.len() != total {
+            return Err(bad(format!("attention.compress_ratios has {} entries, expected {layers} or {total}", ratios.len())));
+        }
+        let ratio = ratios[..layers].iter().copied().find(|&r| r > 0).ok_or_else(|| bad("no attention layer compresses its keys"))? as usize;
+        if ratios[..layers].iter().zip(&attention).any(|(&r, &a)| r < 0 || (r as usize) != if a { ratio } else { 0 }) {
             return Err(bad("the indexer's compression is not one ratio at every attention layer"));
         }
         let Value::Array(tokens) = g.get("tokenizer.ggml.tokens").map_err(|e| bad(e.to_string()))? else { return Err(bad("missing vocabulary")) };
+        let is_qwen4 = g.get_str("tokenizer.ggml.pre").is_ok_and(|p| p == "qwen4")
+            || g.get_str("tokenizer.chat_template").is_ok_and(|t| t.contains("Reasoning effort is set to "));
+        let ngram = number(g, "ple.ngram_size")?;
+        let heads_per_ngram = number(g, "ple.heads_per_ngram")?;
+        let ple_row = number(g, "embedding_length_per_layer_input")?;
+        let ple_dim = ngram
+            .checked_sub(1)
+            .and_then(|n| n.checked_mul(heads_per_ngram))
+            .and_then(|h| h.checked_mul(ple_row))
+            .ok_or_else(|| bad("ple_dim overflow"))?;
+        let ple_eos_u64 = g
+            .get_u64(&format!("{ARCH}.ple.eos_token_id"))
+            .map_err(|e| bad(format!("ple.eos_token_id: {e}")))?;
+        let ple_eos = u32::try_from(ple_eos_u64).map_err(|_| bad("invalid ple.eos_token_id"))?;
         let cfg = Self {
             hidden: number(g, "embedding_length")?,
             layers,
@@ -100,16 +156,17 @@ impl Config {
             attention,
             ple_layer: ple[0] as usize,
             // (each n-gram's heads' rows side by side)
-            ple_dim: (number(g, "ple.ngram_size")? - 1) * number(g, "ple.heads_per_ngram")? * number(g, "embedding_length_per_layer_input")?,
+            ple_dim,
             ple_kernel: number(g, "ple.conv_kernel")?,
-            ngram: number(g, "ple.ngram_size")?,
-            heads_per_ngram: number(g, "ple.heads_per_ngram")?,
-            ple_eos: number(g, "ple.eos_token_id")? as u32,
+            ngram,
+            heads_per_ngram,
+            ple_eos,
             context_length: number(g, "context_length")?,
             index_heads: number(g, "attention.indexer.head_count")?,
             index_dim: number(g, "attention.indexer.key_length")?,
             index_budget: number(g, "attention.indexer.top_k")?,
             index_ratio: ratio,
+            is_qwen4,
         };
         if number(g, "ssm.inner_size")? != cfg.nv * cfg.vd || number(g, "attention.value_length")? != cfg.head_dim {
             return Err(bad("unsupported dimensions"));
@@ -149,18 +206,31 @@ impl Source<'_> {
     }
 }
 
-/// The bytes of a GGUF's matrices a device holds beside its experts (every tensor but the routed experts', the
-/// embeddings and the n-gram table, which stay in the file): what a device's experts leave room for.
+/// The bytes of a GGUF's trunk matrices a device holds beside its experts (every tensor but the routed experts',
+/// the embeddings, the n-gram table, and any NextN MTP blocks): what a device's experts leave room for.
 pub(crate) fn dense_bytes(path: &Path) -> Result<u64> {
     let g = GgufFile::open_streaming(path).map_err(|e| bad(e.to_string()))?;
-    Ok(g.tensors().iter().filter(|t| !(t.name.contains("_exps.") || t.name == "token_embd.weight" || t.name == "per_layer_token_embd.weight")).map(|t| t.nbytes()).sum())
+    let (trunk, _) = trunk_layer_count(&g)?;
+    let has_output = g.tensor_by_name("output.weight").is_some();
+    Ok(g.tensors()
+        .iter()
+        .filter(|t| {
+            is_trunk_tensor(&t.name, trunk)
+                && !(t.name.contains("_exps.")
+                    || (has_output && t.name == "token_embd.weight")
+                    || t.name == "per_layer_token_embd.weight"
+                    || t.name == "per_layer_token_embd.scale")
+        })
+        .map(|t| t.nbytes())
+        .sum())
 }
 
-/// The bytes of a GGUF's routed experts (every layer's gate, up and down tensors), and how many layers have them.
+/// The bytes of a GGUF's trunk routed experts (every trunk layer's gate, up and down tensors), and how many layers have them.
 pub(crate) fn experts_layout(path: &Path) -> Result<(u64, usize)> {
     let g = GgufFile::open_streaming(path).map_err(|e| bad(e.to_string()))?;
-    let bytes = g.tensors().iter().filter(|t| t.name.contains("_exps.")).map(|t| t.nbytes()).sum();
-    Ok((bytes, g.tensors().iter().filter(|t| t.name.ends_with(".ffn_gate_exps.weight")).count()))
+    let (trunk, _) = trunk_layer_count(&g)?;
+    let bytes = g.tensors().iter().filter(|t| is_trunk_tensor(&t.name, trunk) && t.name.contains("_exps.")).map(|t| t.nbytes()).sum();
+    Ok((bytes, g.tensors().iter().filter(|t| is_trunk_tensor(&t.name, trunk) && t.name.ends_with(".ffn_gate_exps.weight")).count()))
 }
 
 /// One MoE layer's experts as a GGUF holds them: the routed ones' gate and up (`[experts][ff][hidden]`) and down
@@ -183,18 +253,38 @@ pub type FloatMaker<'a> = &'a (dyn Fn(usize, Vec<f32>, usize, usize) -> std::res
 /// Makes a layer's experts on a device.
 pub type ExpertsMaker<'a> = &'a (dyn Fn(usize, ExpertBlocks) -> Result<Box<dyn Experts>> + Sync);
 
-/// Qwen3.8-Flash-Next from the GGUF at `path` (its first shard), its layers shared over `backends` in order as the
-/// EXL3 loader shares them: every matrix in its file's type, what `quant`, `float` and `experts` make of them on a
-/// device. No multi-token-prediction layer (the GGUFs carry none) and no adapters.
+/// Qwen4 / Qwen3.8-Flash-Next from the GGUF at `path` (its first shard), without loading its NextN MTP block.
 pub(crate) fn load(path: &Path, backends: Vec<Arc<dyn Backend>>, quant: QuantMaker<'_>, float: FloatMaker<'_>, experts: ExpertsMaker<'_>) -> Result<FlashNext> {
+    load_with_mtp(path, backends, quant, float, experts, false)
+}
+
+/// Qwen4 / Qwen3.8-Flash-Next from the GGUF at `path` (its first shard), its layers shared over `backends` in order as the
+/// EXL3 loader shares them: every matrix in its file's type, supporting both merged llama.cpp tensors
+/// (`hc_*_down_inject`, `attn_qkv_gate`, `ssm_beta_alpha`) and separate ones, plus optional embedded NextN MTP (`blk.{layers}.*`).
+pub(crate) fn load_with_mtp(
+    path: &Path,
+    backends: Vec<Arc<dyn Backend>>,
+    quant: QuantMaker<'_>,
+    float: FloatMaker<'_>,
+    experts: ExpertsMaker<'_>,
+    load_mtp: bool,
+) -> Result<FlashNext> {
     let g = GgufFile::open(path).map_err(|e| bad(e.to_string()))?;
     if g.architecture().ok() != Some(ARCH) {
-        return Err(bad("not a Qwen3.8-Flash-Next GGUF"));
+        return Err(bad("not a Qwen4 / Qwen3.8-Flash-Next GGUF"));
     }
+    let (_, nextn) = trunk_layer_count(&g)?;
     let cfg = Config::from_gguf(&g)?;
     let tok = tokenizer::Tokenizer::from_gguf(&g).map_err(|e| bad(format!("its tokenizer: {e}")))?;
     let src = Source { g: &g };
-    let shards = gguf::reader::split_shard_paths(path, g.n_shards()).filter(|_| g.n_shards() > 1).unwrap_or_else(|| vec![path.to_path_buf()]);
+    let shards = if g.n_shards() > 1 {
+        let paths = gguf::reader::split_shard_paths(path, g.n_shards())
+            .filter(|v| v.len() == g.n_shards())
+            .ok_or_else(|| bad(format!("could not resolve all {} GGUF shard paths for {}", g.n_shards(), path.display())))?;
+        paths
+    } else {
+        vec![path.to_path_buf()]
+    };
     let h = cfg.hidden;
     let width = cfg.streams * h;
     let (nk, nv, kd, vd, conv) = (cfg.nk, cfg.nv, cfg.kd, cfg.vd, cfg.conv);
@@ -212,6 +302,57 @@ pub(crate) fn load(path: &Path, backends: Vec<Arc<dyn Backend>>, quant: QuantMak
             float(device, src.values(name, &[n, k])?, n, k).map_err(|e| bad(format!("{name}: {e}")))?
         }))
     };
+    // split a merged `[n_a + n_b, k]` weight along output rows without dequantizing quantized blocks
+    let packed_split_rows = |device: usize, name: &str, k: usize, n_a: usize, n_b: usize| -> Result<(Weight, Weight)> {
+        let dtype = src.dtype(name, &[n_a + n_b, k])?;
+        if dtype.is_quantized() {
+            if k % dtype.block_size() != 0 {
+                return Err(bad(format!("{name}: rows of {k} are not whole {dtype:?} blocks")));
+            }
+            let row_bytes = k / dtype.block_size() * dtype.type_size();
+            let raw = g.tensor_bytes(src.info(name)?).map_err(|e| bad(format!("{name}: {e}")))?;
+            let split = n_a * row_bytes;
+            let wa = quant(device, QuantizedTensor::from_bytes_cpu(raw[..split].to_vec(), vec![n_a, k], dtype)).map_err(|e| bad(format!("{name} [a]: {e}")))?;
+            let wb = quant(device, QuantizedTensor::from_bytes_cpu(raw[split..].to_vec(), vec![n_b, k], dtype)).map_err(|e| bad(format!("{name} [b]: {e}")))?;
+            Ok((Weight::Packed(wa), Weight::Packed(wb)))
+        } else {
+            let mut vals = src.values(name, &[n_a + n_b, k])?;
+            let vb = vals.split_off(n_a * k);
+            let wa = float(device, vals, n_a, k).map_err(|e| bad(format!("{name} [a]: {e}")))?;
+            let wb = float(device, vb, n_b, k).map_err(|e| bad(format!("{name} [b]: {e}")))?;
+            Ok((Weight::Packed(wa), Weight::Packed(wb)))
+        }
+    };
+    // split a merged `[n, k_a + k_b]` weight along input columns (e.g. `nextn.eh_proj` -> `fc_e`, `fc_h`)
+    let packed_split_cols = |device: usize, name: &str, n: usize, k_a: usize, k_b: usize| -> Result<(Weight, Weight)> {
+        let dtype = src.dtype(name, &[n, k_a + k_b])?;
+        if dtype.is_quantized() && k_a % dtype.block_size() == 0 && k_b % dtype.block_size() == 0 {
+            let rba = k_a / dtype.block_size() * dtype.type_size();
+            let rbb = k_b / dtype.block_size() * dtype.type_size();
+            let rb = rba + rbb;
+            let raw = g.tensor_bytes(src.info(name)?).map_err(|e| bad(format!("{name}: {e}")))?;
+            let mut ba = Vec::with_capacity(n * rba);
+            let mut bb = Vec::with_capacity(n * rbb);
+            for row in raw.chunks_exact(rb) {
+                ba.extend_from_slice(&row[..rba]);
+                bb.extend_from_slice(&row[rba..]);
+            }
+            let wa = quant(device, QuantizedTensor::from_bytes_cpu(ba, vec![n, k_a], dtype)).map_err(|e| bad(format!("{name} [e]: {e}")))?;
+            let wb = quant(device, QuantizedTensor::from_bytes_cpu(bb, vec![n, k_b], dtype)).map_err(|e| bad(format!("{name} [h]: {e}")))?;
+            Ok((Weight::Packed(wa), Weight::Packed(wb)))
+        } else {
+            let vals = src.values(name, &[n, k_a + k_b])?;
+            let mut va = Vec::with_capacity(n * k_a);
+            let mut vb = Vec::with_capacity(n * k_b);
+            for row in vals.chunks_exact(k_a + k_b) {
+                va.extend_from_slice(&row[..k_a]);
+                vb.extend_from_slice(&row[k_a..]);
+            }
+            let wa = float(device, va, n, k_a).map_err(|e| bad(format!("{name} [e]: {e}")))?;
+            let wb = float(device, vb, n, k_b).map_err(|e| bad(format!("{name} [h]: {e}")))?;
+            Ok((Weight::Packed(wa), Weight::Packed(wb)))
+        }
+    };
     let tensor = |device: usize, name: &str, shape: &[usize]| -> Result<Tensor> { Ok(backends[device].to_device(Tensor::from_vec(src.values(name, shape)?, shape.to_vec()))) };
     // a matrix of floats a chain multiplies by: each value rounded to f16's nearest, as the EXL3 checkpoint keeps
     // them (a chain holds a matrix as f16 where every value is one: the tensor cores' kernel, and half the bytes a
@@ -221,18 +362,29 @@ pub(crate) fn load(path: &Path, backends: Vec<Arc<dyn Backend>>, quant: QuantMak
         values
     };
     let dense = |device: usize, values: Vec<f32>, rows: usize, cols: usize| Weight::Dense(backends[device].to_device(Tensor::from_vec(halves(values), vec![rows, cols])));
-    // a gated-residual site (`{p}_down`, `_up`, `_norm` and, where it writes back, `_inject`), as the EXL3 loader
-    // lays one out: the write logits ride along the down projection, the up projection ignores them
+    // a gated-residual site: accepts llama.cpp's merged `{p}_down_inject.weight` (`[rank + streams, width]`)
+    // or separate `{p}_down.weight` + `{p}_inject.weight`
     let hyper = |device: usize, p: &str, site: bool| -> Result<HyperMix> {
-        let rank = src.info(&format!("{p}_down.weight"))?.shape.get(1).copied().unwrap_or(0) as usize;
-        if rank == 0 {
-            return Err(bad(format!("{p}_down.weight has zero rank")));
-        }
         let writes = if site { cfg.streams } else { 0 };
-        let mut down = src.values(&format!("{p}_down.weight"), &[rank, width])?;
-        if site {
-            down.extend(src.values(&format!("{p}_inject.weight"), &[cfg.streams, width])?);
-        }
+        let merged_name = format!("{p}_down_inject.weight");
+        let (rank, down) = if site && g.tensor_by_name(&merged_name).is_some() {
+            let total = src.info(&merged_name)?.shape.get(1).copied().unwrap_or(0) as usize;
+            if total <= cfg.streams {
+                return Err(bad(format!("{merged_name} has invalid rows {total}")));
+            }
+            let rank = total - cfg.streams;
+            (rank, src.values(&merged_name, &[total, width])?)
+        } else {
+            let rank = src.info(&format!("{p}_down.weight"))?.shape.get(1).copied().unwrap_or(0) as usize;
+            if rank == 0 {
+                return Err(bad(format!("{p}_down.weight has zero rank")));
+            }
+            let mut down = src.values(&format!("{p}_down.weight"), &[rank, width])?;
+            if site {
+                down.extend(src.values(&format!("{p}_inject.weight"), &[cfg.streams, width])?);
+            }
+            (rank, down)
+        };
         let up = src.values(&format!("{p}_up.weight"), &[width, rank])?;
         let padded = pad_hyper_up(&up, width, rank, writes, p)?;
         Ok(HyperMix {
@@ -242,6 +394,30 @@ pub(crate) fn load(path: &Path, backends: Vec<Arc<dyn Backend>>, quant: QuantMak
             rank,
             site,
             packed: false,
+        })
+    };
+    let load_layer_experts = |device: usize, b: &str| -> Result<Box<dyn Experts>> {
+        let blocks = |name: &str, n: usize, k: usize| -> Result<(GgmlType, Vec<u8>)> {
+            let name = format!("{b}.{name}.weight");
+            let dtype = src.dtype(&name, &[cfg.experts, n, k])?;
+            if !ggml_quants::is_supported(dtype) || k % dtype.block_size() != 0 {
+                return Err(bad(format!("{name}: experts of {dtype:?}, rows of {k}")));
+            }
+            Ok((dtype, g.tensor_bytes(src.info(&name)?).map_err(|e| bad(format!("{name}: {e}")))?.into_owned()))
+        };
+        experts(device, ExpertBlocks {
+            hidden: h,
+            ff: cfg.moe_ff,
+            experts: cfg.experts,
+            gate: blocks("ffn_gate_exps", cfg.moe_ff, h)?,
+            up: blocks("ffn_up_exps", cfg.moe_ff, h)?,
+            down: blocks("ffn_down_exps", h, cfg.moe_ff)?,
+            // (the shared expert dense, as f16: its dequantized values rounded as the float matrices are)
+            shared: [
+                halves(src.values(&format!("{b}.ffn_gate_shexp.weight"), &[cfg.shared_ff, h])?),
+                halves(src.values(&format!("{b}.ffn_up_shexp.weight"), &[cfg.shared_ff, h])?),
+                halves(src.values(&format!("{b}.ffn_down_shexp.weight"), &[h, cfg.shared_ff])?),
+            ],
         })
     };
     let load_layer = |i: usize| -> Result<Layer> {
@@ -265,11 +441,26 @@ pub(crate) fn load(path: &Path, backends: Vec<Arc<dyn Backend>>, quant: QuantMak
                 index_slot: cfg.layers + 1 + cfg.attention[..i].iter().filter(|&&a| a).count(),
             })
         } else {
-            let mut ba = src.values(&format!("{b}.ssm_beta.weight"), &[nv, h])?;
-            ba.extend(src.values(&format!("{b}.ssm_alpha.weight"), &[nv, h])?);
+            let qkv_gate = format!("{b}.attn_qkv_gate.weight");
+            let (qkv_w, z_w) = if g.tensor_by_name(&qkv_gate).is_some() {
+                packed_split_rows(device, &qkv_gate, h, qkv, nv * vd)?
+            } else {
+                (
+                    packed(device, &format!("{b}.attn_qkv.weight"), h, qkv)?,
+                    packed(device, &format!("{b}.attn_gate.weight"), h, nv * vd)?,
+                )
+            };
+            let ba_merged = format!("{b}.ssm_beta_alpha.weight");
+            let ba = if g.tensor_by_name(&ba_merged).is_some() {
+                src.values(&ba_merged, &[2 * nv, h])?
+            } else {
+                let mut ba = src.values(&format!("{b}.ssm_beta.weight"), &[nv, h])?;
+                ba.extend(src.values(&format!("{b}.ssm_alpha.weight"), &[nv, h])?);
+                ba
+            };
             Mixer::Gdn(Gdn {
-                qkv: packed(device, &format!("{b}.attn_qkv.weight"), h, qkv)?,
-                z: packed(device, &format!("{b}.attn_gate.weight"), h, nv * vd)?,
+                qkv: qkv_w,
+                z: z_w,
                 ba: dense(device, ba, 2 * nv, h),
                 a: tensor(device, &format!("{b}.ssm_a"), &[nv])?,
                 dt_bias: tensor(device, &format!("{b}.ssm_dt.bias"), &[nv])?,
@@ -278,29 +469,7 @@ pub(crate) fn load(path: &Path, backends: Vec<Arc<dyn Backend>>, quant: QuantMak
                 out: packed(device, &format!("{b}.ssm_out.weight"), nv * vd, h)?,
             })
         };
-        // the routed experts' three tensors, each every expert's rows one after another
-        let blocks = |name: &str, n: usize, k: usize| -> Result<(GgmlType, Vec<u8>)> {
-            let name = format!("{b}.{name}.weight");
-            let dtype = src.dtype(&name, &[cfg.experts, n, k])?;
-            if !dtype.is_quantized() || k % dtype.block_size() != 0 {
-                return Err(bad(format!("{name}: experts of {dtype:?}, rows of {k}")));
-            }
-            Ok((dtype, g.tensor_bytes(src.info(&name)?).map_err(|e| bad(format!("{name}: {e}")))?.into_owned()))
-        };
-        let made = experts(device, ExpertBlocks {
-            hidden: h,
-            ff: cfg.moe_ff,
-            experts: cfg.experts,
-            gate: blocks("ffn_gate_exps", cfg.moe_ff, h)?,
-            up: blocks("ffn_up_exps", cfg.moe_ff, h)?,
-            down: blocks("ffn_down_exps", h, cfg.moe_ff)?,
-            // (the shared expert dense, as f16: its dequantized values rounded as the float matrices are)
-            shared: [
-                halves(src.values(&format!("{b}.ffn_gate_shexp.weight"), &[cfg.shared_ff, h])?),
-                halves(src.values(&format!("{b}.ffn_up_shexp.weight"), &[cfg.shared_ff, h])?),
-                halves(src.values(&format!("{b}.ffn_down_shexp.weight"), &[h, cfg.shared_ff])?),
-            ],
-        })?;
+        let made = load_layer_experts(device, &b)?;
         // the router, then the shared expert's gate
         let mut router = src.values(&format!("{b}.ffn_gate_inp.weight"), &[cfg.experts, h])?;
         router.extend(src.values(&format!("{b}.ffn_gate_inp_shexp.weight"), &[h])?);
@@ -331,32 +500,39 @@ pub(crate) fn load(path: &Path, backends: Vec<Arc<dyn Backend>>, quant: QuantMak
     })?;
     let layers: Vec<Layer> = loaded.iter_mut().map(|l| l.take().expect("every layer")).collect();
 
-    // the n-gram layer, with the block it runs before; its table the second shard's one tensor
+    // the n-gram layer, with the block it runs before; its table read directly from its shard file on demand
     let pd = layers[cfg.ple_layer].device;
     let b = format!("blk.{}", cfg.ple_layer);
     let heads = (cfg.ngram - 1) * cfg.heads_per_ngram;
+    let row_dim = cfg.ple_row_dim();
     let table = src.info("per_layer_token_embd.weight")?;
-    if table.dtype != GgmlType::IQ4_NL || table.shape.len() != 2 || table.shape[0] as usize != ROW_DIM {
-        return Err(bad(format!("n-gram table: {:?} of shape {:?}, not IQ4_NL rows of {ROW_DIM}", table.dtype, table.shape)));
+    if table.shape.len() != 2 || table.shape[0] as usize != row_dim {
+        return Err(bad(format!("n-gram table: {:?} of shape {:?}, expected rows of {row_dim}", table.dtype, table.shape)));
     }
+    let scale = if g.tensor_by_name("per_layer_token_embd.scale").is_some() {
+        src.values("per_layer_token_embd.scale", &[1])?[0]
+    } else {
+        1.0
+    };
     let (head_offsets, head_sizes) = (integers(&g, "ple.head_offsets")?, integers(&g, "ple.head_vocab_sizes")?);
-    if head_offsets.len() != heads || head_sizes.len() != heads || head_offsets.iter().zip(&head_sizes).any(|(o, s)| *o < 0 || *s <= 0 || (o + s) as u64 > table.shape[1]) {
-        return Err(bad("n-gram table: head parameters do not match the heads"));
+    let multipliers = integers(&g, "ple.layer_multipliers")?;
+    if multipliers.len() < cfg.ngram {
+        return Err(bad("n-gram table: a multiplier is missing"));
     }
     let table_file = &shards[g.shard_of(table)];
     let ple = Ple {
-        table: NgramTable {
-            files: (0..rayon::current_num_threads().max(1)).map(|_| File::open(table_file)).collect::<std::io::Result<_>>()?,
-            start: g.tensor_data_offset(table) as u64,
-            rows: table.shape[1],
-            row_words: 0,
-            bits: 0,
+        table: NgramTable::open_gguf(
+            table_file,
+            g.tensor_data_offset(table) as u64,
+            table.shape[1],
+            row_dim,
+            table.dtype,
+            scale,
+            heads,
             head_offsets,
             head_sizes,
-            multipliers: integers(&g, "ple.layer_multipliers")?,
-            bias: Vec::new(),
-            codebook: Vec::new(),
-        },
+            multipliers,
+        )?,
         key: dense(pd, src.values(&format!("{b}.ple_key.weight"), &[width, cfg.ple_dim])?, width, cfg.ple_dim),
         value: dense(pd, src.values(&format!("{b}.ple_value.weight"), &[h, cfg.ple_dim])?, h, cfg.ple_dim),
         norm_key: tensor(pd, &format!("{b}.ple_norm_key.weight"), &[width])?,
@@ -364,13 +540,42 @@ pub(crate) fn load(path: &Path, backends: Vec<Arc<dyn Backend>>, quant: QuantMak
         norm_conv: tensor(pd, &format!("{b}.ple_norm_conv.weight"), &[width])?,
         conv: tensor(pd, &format!("{b}.ple_conv1d.weight"), &[width, cfg.ple_kernel])?,
     };
-    if ple.table.multipliers.len() < cfg.ngram {
-        return Err(bad("n-gram table: a multiplier is missing"));
-    }
 
     let last = backends.len() - 1;
     let collapse = hyper(last, "output_hc", false)?;
-    let head = packed(last, "output.weight", h, cfg.vocab)?;
+    let head_name = if g.tensor_by_name("output.weight").is_some() { "output.weight" } else { "token_embd.weight" };
+    let head = packed(last, head_name, h, cfg.vocab)?;
+    // Embedded NextN MTP layer (`blk.{cfg.layers}.*`), when requested and present in the GGUF.
+    let mtp = if load_mtp && nextn >= 1 {
+        let mb = format!("blk.{}", cfg.layers);
+        let eh = format!("{mb}.nextn.eh_proj.weight");
+        if g.tensor_by_name(&eh).is_some() {
+            let (fc_e, fc_h) = packed_split_cols(last, &eh, h, h, h)?;
+            let mut router = src.values(&format!("{mb}.ffn_gate_inp.weight"), &[cfg.experts, h])?;
+            router.extend(src.values(&format!("{mb}.ffn_gate_inp_shexp.weight"), &[h])?);
+            Some(FnMtp {
+                enorm: tensor(last, &format!("{mb}.nextn.enorm.weight"), &[h])?,
+                hnorm: tensor(last, &format!("{mb}.nextn.hnorm.weight"), &[width])?,
+                fc_e,
+                fc_h,
+                attn_hc: hyper(last, &format!("{mb}.hc_attn"), true)?,
+                mlp_hc: hyper(last, &format!("{mb}.hc_ffn"), true)?,
+                mixer: hyper(last, &format!("{mb}.nextn.hc_head"), false)?,
+                q: packed(last, &format!("{mb}.attn_q.weight"), h, 2 * cfg.heads * cfg.head_dim)?,
+                k: packed(last, &format!("{mb}.attn_k.weight"), h, cfg.kv_heads * cfg.head_dim)?,
+                v: packed(last, &format!("{mb}.attn_v.weight"), h, cfg.kv_heads * cfg.head_dim)?,
+                o: packed(last, &format!("{mb}.attn_output.weight"), cfg.heads * cfg.head_dim, h)?,
+                q_norm: tensor(last, &format!("{mb}.attn_q_norm.weight"), &[cfg.head_dim])?,
+                k_norm: tensor(last, &format!("{mb}.attn_k_norm.weight"), &[cfg.head_dim])?,
+                router: Tensor::from_vec(halves(router), vec![cfg.experts + 1, h]),
+                experts: load_layer_experts(last, &mb)?,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     // the embeddings: a token's row read from the file as it is needed
     let et = src.info("token_embd.weight")?;
     let dtype = src.dtype("token_embd.weight", &[cfg.vocab, h])?;
@@ -379,7 +584,23 @@ pub(crate) fn load(path: &Path, backends: Vec<Arc<dyn Backend>>, quant: QuantMak
         GgmlType::F32 => Embed::Plain(file, start, Dtype::F32),
         GgmlType::F16 => Embed::Plain(file, start, Dtype::F16),
         GgmlType::BF16 => Embed::Plain(file, start, Dtype::BF16),
-        _ if h % dtype.block_size() == 0 => Embed::Quant(file, start, dtype, h / dtype.block_size() * dtype.type_size()),
+        _ if h % dtype.block_size() == 0 => {
+            let row = h / dtype.block_size() * dtype.type_size();
+            let total = cfg.vocab.checked_mul(row);
+            let pin_ram = total.is_some_and(|n| {
+                n <= (512 << 20)
+                    && ggml_rs_wgpu::host_memory().is_none_or(|(free, _)| free >= n + (4 << 30))
+                    && std::env::var_os("OAIY_NO_EMBED_RAM").is_none()
+            });
+            if pin_ram {
+                let n = total.unwrap();
+                let mut data = vec![0u8; n];
+                super::read_at(&file, &mut data, start)?;
+                Embed::QuantRam(data, dtype, row)
+            } else {
+                Embed::Quant(file, start, dtype, row)
+            }
+        }
         _ => return Err(bad(format!("embeddings of {dtype:?}"))),
     };
     Ok(FlashNext {
@@ -393,7 +614,7 @@ pub(crate) fn load(path: &Path, backends: Vec<Arc<dyn Backend>>, quant: QuantMak
         cudas: Vec::new(),
         decoded: Default::default(),
         chain: Default::default(),
-        mtp: None,
+        mtp,
         config: cfg,
         placed: Default::default(),
         pick: Default::default(),
@@ -591,9 +812,11 @@ mod tests {
         // the n-gram table: a few rows of each hash head, the GGUF's IQ4_NL rows against the checkpoint's trellis rows
         // (theirs with the head's bias added, which the GGUF's rows hold already)
         let heads = (cfg.ngram - 1) * cfg.heads_per_ngram;
-        let theirs = NgramTable::open(&idx, &format!("{p}.layers.{}.ple.ple_embedding.ngram_embedding", cfg.ple_layer), heads)?;
+        let row_dim = cfg.ple_row_dim();
+        let iq4_row = row_dim / 32 * 18;
+        let theirs = NgramTable::open(&idx, &format!("{p}.layers.{}.ple.ple_embedding.ngram_embedding", cfg.ple_layer), heads, row_dim)?;
         let table = src.info("per_layer_token_embd.weight")?;
-        assert_eq!((table.dtype, table.shape[0] as usize, table.shape[1]), (ggml_quants::GgmlType::IQ4_NL, ROW_DIM, theirs.rows), "the table's rows");
+        assert_eq!((table.dtype, table.shape[0] as usize, table.shape[1]), (ggml_quants::GgmlType::IQ4_NL, row_dim, theirs.rows), "the table's rows");
         let bytes = g.tensor_bytes(table).map_err(|e| bad(e.to_string()))?;
         assert_eq!(super::integers(&g, "ple.head_offsets")?, theirs.head_offsets, "the heads' offsets");
         assert_eq!(super::integers(&g, "ple.head_vocab_sizes")?, theirs.head_sizes, "the heads' sizes");
@@ -602,8 +825,8 @@ mod tests {
         for head in 0..heads {
             for at in [0i64, 12_345, theirs.head_sizes[head] / 2, theirs.head_sizes[head] - 1] {
                 let row = (theirs.head_offsets[head] + at) as usize;
-                let (mut got, mut want) = (vec![0f32; ROW_DIM], vec![0f32; ROW_DIM]);
-                ggml_quants::iq4_nl::dequantize(&bytes[row * IQ4_NL_ROW..(row + 1) * IQ4_NL_ROW], &mut got);
+                let (mut got, mut want) = (vec![0f32; row_dim], vec![0f32; row_dim]);
+                ggml_quants::iq4_nl::dequantize(&bytes[row * iq4_row..(row + 1) * iq4_row], &mut got);
                 theirs.row(row as u64, head, &mut want)?;
                 rows_least = rows_least.min(cosine(&got, &want));
             }
@@ -611,7 +834,7 @@ mod tests {
         eprintln!("the n-gram table's rows ({} of them compared): the least cosine {rows_least:.4}", heads * 4);
         least = least.min(rows_least);
         // the GGUF's tokenizer gives the checkpoint's ids (no start token added: the chat template's text is the prompt)
-        let (ours, reference) = (tokenizer::Tokenizer::from_gguf(&g).map_err(|e| bad(e.to_string()))?, tokenizer(exl3, cfg.vocab)?);
+        let (ours, reference) = (tokenizer::Tokenizer::from_gguf(&g).map_err(|e| bad(e.to_string()))?, safetensors_file::load_tokenizer(exl3, cfg.vocab, cfg.is_qwen4)?);
         for text in [
             "<|im_start|>user\nWrite a short story about a cat called Moss who lives on a boat.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
             "fn main() {\n    let v: Vec<u32> = (0..10).map(|i| i * i).collect();\n    println!(\"{v:?}\");\n}\n",

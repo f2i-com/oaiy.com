@@ -139,6 +139,14 @@ impl FlashNext {
         kv.ssm_state[slot] = Some(Tensor::from_vec(history[history.len() - ctx..].to_vec(), vec![ctx]));
         kv.len -= rows - keep;
         u.tokens.truncate(keep);
+        let kept_blocks = kv.len / cfg.index_ratio.max(1);
+        for g in &mut m.kv {
+            if g.owner == kv.id {
+                for v in &mut g.pooled_gpu_valid {
+                    *v = (*v).min(kept_blocks);
+                }
+            }
+        }
         if m.mtp_hid.0 + m.mtp_hid.1 == kv.len + rows - keep {
             m.mtp_hid.1 = m.mtp_hid.1.min(keep);
         }

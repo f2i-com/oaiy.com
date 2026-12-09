@@ -244,6 +244,41 @@ impl Recorder<'_> {
         true
     }
 
+    /// Fused `x * sigmoid(gate)` + Q8_0 quantization for one decode row (`len % 32 == 0`).
+    pub(super) fn mul_sigmoid_q8(&mut self, x: &DeviceVec, gate: &DeviceVec, out: &DeviceVec, len: usize) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static NO_Q8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if len < 512
+            || len > 65536
+            || len % 32 != 0
+            || !self.keeps()
+            || out.len != len
+            || x.len < len
+            || gate.len < len
+            || Arc::ptr_eq(&x.inner, &out.inner)
+            || Arc::ptr_eq(&gate.inner, &out.inner)
+            || !self.gpu().subgroups32()
+            || !self.gpu().int8_rows()
+            || *NO_Q8.get_or_init(|| std::env::var_os("OAIY_NO_Q8").is_some())
+            || !*ON.get_or_init(|| std::env::var("OAIY_NORM_Q8").map_or(true, |v| v != "0"))
+        {
+            return false;
+        }
+        let (qlen, xs_at) = crate::quant::shaders::q8_len(1, len);
+        let ob = buffer(out).clone();
+        let (xq, is_scratch) = self.q8_buf(&ob, 1, len, qlen);
+        let d = self.gpu().dummy().clone();
+        self.dispatch_wide(
+            "chain-mul-sigmoid-q8",
+            crate::quant::shaders::MUL_SIGMOID_Q8_LANES,
+            [buffer(x), buffer(gate), &d, &d, &d, &d, buffer(out), buffer(&xq)],
+            &[len as u32, xs_at as u32],
+            ((len as u32 / 32).div_ceil(32), 1, 1),
+        );
+        self.q8.push((ob, 1, len, xq, is_scratch));
+        true
+    }
+
     /// Multi-stream variant of [`Self::rmsnorm_q8`]: normalizes `n_streams` rows of length `k` and
     /// quantizes all `n_streams` rows into one cached Q8_0 buffer for [`Self::matmul_row_of_q8`].
     #[allow(clippy::too_many_arguments)]
@@ -374,10 +409,73 @@ impl Recorder<'_> {
         }
         assert!(x.len >= m * k && y.len >= m * n, "chain: a tensor-core matmul [{n}, {k}] of {m} rows");
         let x16 = self.x16_tiled(x, m, k);
+        self.matmul_rows_coop_x16(q, n, k, &x16, y, m, eight, false, names, split);
+        true
+    }
+
+    /// Like [`Self::matmul_rows_coop`], but scales `x` by a power of two into `f16` range first and
+    /// unscales `y` afterward so activation outliers above `65,504` cannot overflow to `Inf`/`NaN`.
+    ///
+    /// Always accumulates in `f32` (never `f16` fold windows, which overflow `f16::MAX` when scaled
+    /// inputs reach `16,384`): auto-selects between [`crate::quant::shaders::coop_tiled_f32`]
+    /// (all warps multiplying) and [`crate::quant::shaders::coop_tiled_split`] (decode/multiply split)
+    /// once per `(adapter, dtype)`.
+    pub(crate) fn matmul_rows_coop_scaled(&mut self, w: &QuantizedTensor, x: &DeviceVec, y: &DeviceVec, m: usize) -> bool {
+        let q = w.device_storage().and_then(|s| s.as_any().downcast_ref::<WgpuQuant>()).expect("a weight this adapter holds");
+        let (n, k) = (w.shape()[0], w.shape()[1]);
+        let gpu = self.gpu();
+        if !gpu.coop16()
+            || k % 256 != 0
+            || m.div_ceil(crate::quant::shaders::COOP_TILE as usize) > 65535
+        {
+            return false;
+        }
+        use ggml_quants::GgmlType as T;
+        let f32_name = match q.dtype {
+            T::Q3_K => "chain-coop-f32-Q3_K",
+            T::Q4_K => "chain-coop-f32-Q4_K",
+            T::Q5_K => "chain-coop-f32-Q5_K",
+            T::Q6_K => "chain-coop-f32-Q6_K",
+            T::Q8_0 => "chain-coop-f32-Q8_0",
+            T::Q4_0 => "chain-coop-f32-Q4_0",
+            T::Q5_0 => "chain-coop-f32-Q5_0",
+            T::IQ4_NL => "chain-coop-f32-IQ4_NL",
+            T::IQ4_XS => "chain-coop-f32-IQ4_XS",
+            _ => return false,
+        };
+        assert!(x.len >= m * k && y.len >= m * n, "chain: a scaled tensor-core matmul [{n}, {k}] of {m} rows");
+        let (x16, range) = self.x16_tiled_scaled(x, m, k);
+        self.matmul_rows_coop_x16(q, n, k, &x16, y, m, false, true, (f32_name, ""), None);
+        let (d, drw) = (self.gpu().dummy().clone(), self.gpu().dummy_rw().clone());
+        let len = (m * n) as u32;
+        self.dispatch_wide("chain-unscale-rows", UNSCALE_ROWS, [buffer(&range), &d, &d, &d, &d, &d, buffer(y), &drw], &[len], grid(len.div_ceil(1024)));
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_rows_coop_x16(
+        &mut self,
+        q: &WgpuQuant,
+        n: usize,
+        k: usize,
+        x16: &DeviceVec,
+        y: &DeviceVec,
+        m: usize,
+        eight: bool,
+        f32_acc: bool,
+        names: (&'static str, &'static str),
+        split: Option<u32>,
+    ) {
         let tile = crate::quant::shaders::COOP_TILE;
         let dtype = q.dtype;
         let pipeline = if eight {
             self.gpu().named_pipeline(names.1, || crate::quant::shaders::coop8_tiled(dtype).expect("a K-quant's kernel in 8 x 8 fragments"))
+        } else if f32_acc {
+            if let Some(name) = split_name(dtype).filter(|_| coop_split_f32_for(self.backend, dtype)) {
+                self.gpu().named_pipeline(name, || crate::quant::shaders::coop_tiled_split(dtype).expect("a K-quant's tensor-core kernel, its work apart"))
+            } else {
+                self.gpu().named_pipeline(names.0, || crate::quant::shaders::coop_tiled_f32(dtype).expect("a quant's f32-accumulating tensor-core kernel"))
+            }
         } else if let Some(name) = split_name(dtype).filter(|_| coop_split_for(self.backend, dtype)) {
             self.gpu().named_pipeline(name, || crate::quant::shaders::coop_tiled_split(dtype).expect("a K-quant's tensor-core kernel, its work apart"))
         } else {
@@ -387,10 +485,9 @@ impl Recorder<'_> {
         let (splits, out, parts) = self.coop_parts(tiles, k, m, n, y, split);
         for (chunk, row0, rows) in &q.chunks {
             let words = [k as u32, n as u32, m as u32, *row0, *rows, q.row_bytes as u32, splits, 0];
-            self.dispatch_kept(&pipeline, chunk, buffer(&x16), &out, &words, (rows.div_ceil(tile), (m as u32).div_ceil(tile), splits));
+            self.dispatch_kept(&pipeline, chunk, buffer(x16), &out, &words, (rows.div_ceil(tile), (m as u32).div_ceil(tile), splits));
         }
         self.coop_sum(parts, m, n, y, splits);
-        true
     }
 
     /// The tokens' rows `x` (`m` of `k`) as [`crate::quant::shaders::X_F16_TILED`] gives them (f16, padded to the tile and to
@@ -498,7 +595,7 @@ impl Recorder<'_> {
     #[allow(clippy::too_many_arguments)]
     fn matmul_f16_coop_x16(&mut self, w: &DeviceVec, n: usize, k: usize, x16: &DeviceVec, y: &DeviceVec, m: usize, split: Option<u32>) {
         let tile = crate::quant::shaders::COOP_TILE;
-        let pipeline = if split_f16_on(self.gpu()) {
+        let pipeline = if split_f16_for(self.backend) {
             self.gpu().named_pipeline("chain-coop-split-f16", || crate::quant::shaders::coop_split_f16(0))
         } else {
             self.gpu().named_pipeline("chain-coop-f16", crate::quant::shaders::coop_tiled_f16)
@@ -514,22 +611,20 @@ impl Recorder<'_> {
     /// scaled by the power of two that keeps it within 16,384 (the copy and its scale kept for every matmul that reads
     /// `x` until something writes it: a layer's q, k and v from one norm), [`Self::matmul_f16_coop`]'s kernel, its sums
     /// scaled back. False where the device has no cooperative matrices.
-    pub(crate) fn matmul_f16_scaled(&mut self, w: &DeviceVec, n: usize, k: usize, x: &DeviceVec, y: &DeviceVec, m: usize) -> bool {
-        if !self.gpu().coop16() || k % 4 != 0 || m.div_ceil(crate::quant::shaders::COOP_TILE as usize) > 65535 {
-            return false;
-        }
+    fn x16_tiled_scaled(&mut self, x: &DeviceVec, m: usize, k: usize) -> (DeviceVec, DeviceVec) {
         // (kept with the plain copies, a width of its own: k with the top bit, and its scale beside it with the next)
         let (key, scale_key) = (k | 1 << 31, k | 3 << 30);
         let xb = buffer(x).clone();
         let kept = |rec: &Self, key: usize| rec.x16.iter().find(|(b, rows, width, _)| *b == xb && *rows == m && *width == key).map(|(.., v)| v.clone());
-        let (x16, range) = match (kept(self, key), kept(self, scale_key)) {
+        match (kept(self, key), kept(self, scale_key)) {
             (Some(x16), Some(range)) => (x16, range),
             _ => {
                 let (d, drw) = (self.gpu().dummy().clone(), self.gpu().dummy_rw().clone());
                 let range = self.scratch(4);
                 let len = (m * k) as u32;
+                let groups = len.div_ceil(256 * 16).clamp(1, 2048);
                 self.dispatch_wide("chain-f16-range-clear", F16_RANGE_CLEAR, [&d, &d, &d, &d, &d, &d, buffer(&range), &drw], &[0], (1, 1, 1));
-                self.dispatch_wide("chain-f16-range-max", F16_RANGE_MAX, [buffer(x), &d, &d, &d, &d, &d, buffer(&range), &drw], &[len], grid(len.div_ceil(256)));
+                self.dispatch_wide("chain-f16-range-max", F16_RANGE_MAX, [buffer(x), &d, &d, &d, &d, &d, buffer(&range), &drw], &[len, groups * 256], (groups, 1, 1));
                 self.dispatch_wide("chain-f16-range-set", F16_RANGE_SET, [&d, &d, &d, &d, &d, &d, buffer(&range), &drw], &[0], (1, 1, 1));
                 let tile = crate::quant::shaders::COOP_TILE;
                 let padded = (m as u32).div_ceil(tile) * tile;
@@ -542,11 +637,18 @@ impl Recorder<'_> {
                 self.x16.push((xb, m, scale_key, range.clone()));
                 (x16, range)
             }
-        };
+        }
+    }
+
+    pub(crate) fn matmul_f16_scaled(&mut self, w: &DeviceVec, n: usize, k: usize, x: &DeviceVec, y: &DeviceVec, m: usize) -> bool {
+        if !self.gpu().coop16() || k % 4 != 0 || m.div_ceil(crate::quant::shaders::COOP_TILE as usize) > 65535 {
+            return false;
+        }
+        let (x16, range) = self.x16_tiled_scaled(x, m, k);
         self.matmul_f16_coop_x16(w, n, k, &x16, y, m, None);
         let (d, drw) = (self.gpu().dummy().clone(), self.gpu().dummy_rw().clone());
         let len = (m * n) as u32;
-        self.dispatch_wide("chain-unscale-rows", UNSCALE_ROWS, [buffer(&range), &d, &d, &d, &d, &d, buffer(y), &drw], &[len], grid(len.div_ceil(256)));
+        self.dispatch_wide("chain-unscale-rows", UNSCALE_ROWS, [buffer(&range), &d, &d, &d, &d, &d, buffer(y), &drw], &[len], grid(len.div_ceil(1024)));
         true
     }
 
@@ -588,12 +690,6 @@ impl Recorder<'_> {
         let (n, k) = (w.shape()[0], w.shape()[1]);
         let block = if matches!(q.dtype, ggml_quants::GgmlType::Q4_0 | ggml_quants::GgmlType::Q8_0 | ggml_quants::GgmlType::IQ4_NL) { 32 } else { 256 };
         if !matches!(q.dtype, ggml_quants::GgmlType::Q3_K | ggml_quants::GgmlType::Q4_K | ggml_quants::GgmlType::Q5_K | ggml_quants::GgmlType::Q6_K | ggml_quants::GgmlType::Q4_0 | ggml_quants::GgmlType::Q8_0 | ggml_quants::GgmlType::IQ4_NL) || k % block != 0 {
-            return false;
-        }
-        // (Q8_0 not where a recording's rows are alike: its rows by f32 there, as before. A few rows' int8 kernel for
-        // it too: Music 3's language model steps its guided and unguided rows together, and by f32 its [12288, 4096]
-        // matrices took 9.5 ms each on an NVIDIA A2, a frame 1.4 s)
-        if q.dtype == ggml_quants::GgmlType::Q8_0 && self.alike {
             return false;
         }
         if add && (m != 1 || self.alike || !self.gpu().subgroups32() || !q8_split()) {
@@ -783,9 +879,145 @@ fn split_name(dtype: ggml_quants::GgmlType) -> Option<&'static str> {
 /// Whether f16 weights' tensor-core matmuls and convolutions take [`crate::quant::shaders::coop_split_f16`]'s kernel (its
 /// subgroups' decode a copy): a device whose subgroups are 32 lanes and whose workgroups take 512 threads, unless
 /// `OAIY_COOP_SPLIT=0`.
-pub(crate) fn split_f16_on(gpu: &Gpu) -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    gpu.subgroups32() && gpu.limits.max_compute_invocations_per_workgroup >= 512 && gpu.limits.max_compute_workgroup_size_x >= 512 && !*OFF.get_or_init(|| std::env::var("OAIY_COOP_SPLIT").is_ok_and(|v| v == "0"))
+/// Whether f16 weights' tensor-core matmuls and convolutions take [`crate::quant::shaders::coop_split_f16`]
+/// rather than [`crate::quant::shaders::coop_tiled_f16`]: auto-timed once per adapter (`OAIY_COOP_SPLIT=0/1`
+/// overrides). Older cards (A2) can favor split; high-SM cards (RTX 5090) run >2x faster together.
+pub(crate) fn split_f16_for(backend: &WgpuBackend) -> bool {
+    let gpu = &backend.gpu;
+    if !gpu.subgroups32()
+        || !gpu.coop16()
+        || gpu.limits.max_compute_invocations_per_workgroup < 512
+        || gpu.limits.max_compute_workgroup_size_x < 512
+    {
+        return false;
+    }
+    if let Some(known) = gpu.coop_split.lock().unwrap_or_else(|p| p.into_inner()).get(&ggml_quants::GgmlType::F16) {
+        return *known;
+    }
+    let asked = coop_split_env();
+    let timed = if asked.is_some() || crate::profile::chain_on() { None } else { time_coop_f16(backend) };
+    let split = match (asked, timed) {
+        (Some(asked), _) => asked,
+        (None, Some((together, split))) => together > split * 1.02,
+        (None, None) => false,
+    };
+    gpu.coop_split.lock().unwrap_or_else(|p| p.into_inner()).insert(ggml_quants::GgmlType::F16, split);
+    split
+}
+
+fn coop_split_env() -> Option<bool> {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| match std::env::var("OAIY_COOP_SPLIT").as_deref() {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    })
+}
+
+/// Auto-select between `coop_tiled_f32(dtype)` (all warps multiplying, f32 sums) and `coop_tiled_split(dtype)`
+/// (decode/multiply warps split, f32 sums) once per `(adapter, dtype)` for `matmul_rows_ranged`.
+fn coop_split_f32_for(backend: &WgpuBackend, dtype: ggml_quants::GgmlType) -> bool {
+    let gpu = &backend.gpu;
+    if !gpu.subgroups32()
+        || split_name(dtype).is_none()
+        || gpu.limits.max_compute_invocations_per_workgroup < 512
+        || gpu.limits.max_compute_workgroup_size_x < 512
+    {
+        return false;
+    }
+    if let Some(known) = gpu.coop_split_f32.lock().unwrap_or_else(|p| p.into_inner()).get(&dtype) {
+        return *known;
+    }
+    let asked = coop_split_env();
+    let timed = if asked.is_some() || crate::profile::chain_on() { None } else { time_coop_f32(backend, dtype) };
+    let split = match (asked, timed) {
+        (Some(asked), _) => asked,
+        (None, Some((together, split))) => together > split * 1.02,
+        (None, None) => false,
+    };
+    gpu.coop_split_f32.lock().unwrap_or_else(|p| p.into_inner()).insert(dtype, split);
+    split
+}
+
+fn time_coop_f16(backend: &WgpuBackend) -> Option<(f64, f64)> {
+    let (n, k, m) = (4096usize, 4096usize, 1024usize);
+    if backend.room_known() && !backend.has_room(96 << 20) {
+        return None;
+    }
+    let padded = m.div_ceil(crate::quant::shaders::COOP_TILE as usize) * crate::quant::shaders::COOP_TILE as usize;
+    let w = backend.vec(n * k / 2);
+    let x16 = backend.vec(crate::quant::shaders::x_f16_tiled_words(m, k).max(padded * k / 2));
+    let y = backend.vec(m * n);
+    let gpu = &backend.gpu;
+    let together = gpu.named_pipeline("chain-coop-f16", crate::quant::shaders::coop_tiled_f16);
+    let apart = gpu.named_pipeline("chain-coop-split-f16", || crate::quant::shaders::coop_split_f16(0));
+    let words = [k as u32, n as u32, m as u32, 0, n as u32, 0, 1, 0];
+    let grid = ((n as u32).div_ceil(128), (m as u32).div_ceil(128), 1);
+    let run = |pipeline: &std::sync::Arc<wgpu::ComputePipeline>| -> f64 {
+        let t = std::time::Instant::now();
+        let mut rec = Recorder::new(backend);
+        rec.keep_groups(false);
+        for _ in 0..2 {
+            rec.dispatch_kept(pipeline, buffer(&w), buffer(&x16), buffer(&y), &words, grid);
+        }
+        rec.read_range(&y, 0, 1);
+        Box::new(rec).finish();
+        t.elapsed().as_secs_f64() / 2.0
+    };
+    run(&together);
+    run(&apart);
+    let (mut a, mut b) = (f64::MAX, f64::MAX);
+    for _ in 0..3 {
+        a = a.min(run(&together));
+        b = b.min(run(&apart));
+    }
+    Some((a, b))
+}
+
+fn time_coop_f32(backend: &WgpuBackend, dtype: ggml_quants::GgmlType) -> Option<(f64, f64)> {
+    use ggml_quants::GgmlType as T;
+    if backend.room_known() && !backend.has_room(96 << 20) {
+        return None;
+    }
+    let (n, k, m) = (4096usize, 4096usize, 1024usize);
+    let (block, bytes, name) = match dtype {
+        T::Q3_K => (256, 110, "chain-coop-f32-Q3_K"),
+        T::Q4_K => (256, 144, "chain-coop-f32-Q4_K"),
+        T::Q5_K => (256, 176, "chain-coop-f32-Q5_K"),
+        T::Q6_K => (256, 210, "chain-coop-f32-Q6_K"),
+        T::Q8_0 => (32, 34, "chain-coop-f32-Q8_0"),
+        _ => return None,
+    };
+    let raw: Vec<u8> = (0..n * (k / block) * bytes).map(|i| (i as u32).wrapping_mul(2_654_435_761).wrapping_shr(13) as u8).collect();
+    let w = backend.upload_on_card(QuantizedTensor::from_bytes_cpu(raw, vec![n, k], dtype));
+    let q = w.device_storage()?.as_any().downcast_ref::<WgpuQuant>()?;
+    let padded = m.div_ceil(crate::quant::shaders::COOP_TILE as usize) * crate::quant::shaders::COOP_TILE as usize;
+    let (x16, y) = (backend.vec(crate::quant::shaders::x_f16_tiled_words(m, k).max(padded * k / 2)), backend.vec(m * n));
+    let gpu = &backend.gpu;
+    let together = gpu.named_pipeline(name, || crate::quant::shaders::coop_tiled_f32(dtype).expect("f32 coop kernel"));
+    let apart = gpu.named_pipeline(split_name(dtype)?, || crate::quant::shaders::coop_tiled_split(dtype).expect("split coop kernel"));
+    let run = |pipeline: &std::sync::Arc<wgpu::ComputePipeline>| -> f64 {
+        let t = std::time::Instant::now();
+        let mut rec = Recorder::new(backend);
+        rec.keep_groups(false);
+        for _ in 0..2 {
+            for (chunk, row0, rows) in &q.chunks {
+                let words = [k as u32, n as u32, m as u32, *row0, *rows, q.row_bytes as u32, 1, 0];
+                rec.dispatch_kept(pipeline, chunk, buffer(&x16), buffer(&y), &words, (rows.div_ceil(128), (m as u32).div_ceil(128), 1));
+            }
+        }
+        rec.read_range(&y, 0, 1);
+        Box::new(rec).finish();
+        t.elapsed().as_secs_f64() / 2.0
+    };
+    run(&together);
+    run(&apart);
+    let (mut a, mut b) = (f64::MAX, f64::MAX);
+    for _ in 0..3 {
+        a = a.min(run(&together));
+        b = b.min(run(&apart));
+    }
+    Some((a, b))
 }
 
 pub(crate) fn coop_split_for(backend: &WgpuBackend, dtype: ggml_quants::GgmlType) -> bool {

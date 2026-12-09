@@ -264,6 +264,44 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 }
 "#;
 
+/// Fused `x[r, s] += post[r, s] * y[r]` and per-stream RMSNorm `out[r, s] = rmsnorm(x[r, s], eps) * w[s]`
+/// for rows a multiple of 4 wide on 32-lane subgroup GPUs (`p[0]`: `d`, `eps.to_bits()`, `streams`, `rows * streams`).
+pub(in crate::chain) const STREAM_APPLY_RMSNORM_SG: &str = r#"
+@group(0) @binding(0) var<storage, read> y4: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> post: array<f32>;
+@group(0) @binding(2) var<storage, read> w4: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read_write> x4: array<vec4<f32>>;
+@group(0) @binding(7) var<storage, read_write> out: array<vec4<f32>>;
+@group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
+var<workgroup> wpart: array<f32, 8>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32, @builtin(subgroup_invocation_id) lane: u32, @builtin(subgroup_id) sgi: u32) {
+    let n4 = p[0].x / 4u;
+    let streams = p[0].z;
+    let row = wg.x + wg.y * 65535u;
+    if (row >= p[0].w) { return; }
+    let r = row / streams;
+    let st = row % streams;
+    let scale = post[row];
+    let at = row * n4;
+    let yat = r * n4;
+    let wat = st * n4;
+    var s = vec4<f32>(0.0);
+    for (var i = li; i < n4; i += 256u) {
+        let v = x4[at + i] + scale * y4[yat + i];
+        x4[at + i] = v;
+        s += v * v;
+    }
+    let ws = subgroupAdd(s.x + s.y + s.z + s.w);
+    if (lane == 0u) { wpart[sgi] = ws; }
+    workgroupBarrier();
+    let total = ((wpart[0] + wpart[1]) + (wpart[2] + wpart[3])) + ((wpart[4] + wpart[5]) + (wpart[6] + wpart[7]));
+    let inv = 1.0 / sqrt(total / f32(p[0].x) + bitcast<f32>(p[0].y));
+    for (var i = li; i < n4; i += 256u) { out[at + i] = x4[at + i] * inv * w4[wat + i]; }
+}
+"#;
+
 /// `x += y`, then each row of `x` RMS-normed into `out` with `w` (`[n]`, one for every row), rows a multiple of 4
 /// long: a residual's add and the next norm in one dispatch. `p[0]`: n, the bits of eps.
 pub(in crate::chain) const ADD_RMSNORM_ROWS4: &str = r#"
@@ -746,6 +784,191 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
         let erf = sign(g) * (1.0 - poly * exp(-z * z));
         y[i] = 0.5 * g * (1.0 + erf);
+    }
+}
+"#;
+
+pub(in crate::chain) const QUICK_GELU: &str = r#"
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x + id.y * 16776960u;
+    if (i < p[0].x) {
+        let g = x[i];
+        y[i] = g / (1.0 + exp(-1.702 * g));
+    }
+}
+"#;
+
+/// Pass 1 of SAM 2D decomposed relative-position attention: computes unscaled dot products
+/// `bias_h[(local_bh * hw + q) * h + ky] = dot(Q[b, q, head], rel_h[qy + (h - 1) - ky])` and
+/// `bias_w[(local_bh * hw + q) * w + kx] = dot(Q[b, q, head], rel_w[qx + (w - 1) - kx])`.
+/// `head_dim` is 64 (`SAM ViT-B/L/H`). `p[0]`: (h, w, heads, bh_start), `p[1]`: (chunk_bh, 0, 0, 0).
+pub(in crate::chain) const SAM_REL_BIAS_64: &str = r#"
+@group(0) @binding(0) var<storage, read> qkv: array<f32>;
+@group(0) @binding(1) var<storage, read> rel_h: array<f32>;
+@group(0) @binding(2) var<storage, read> rel_w: array<f32>;
+@group(0) @binding(6) var<storage, read_write> bias_h: array<f32>;
+@group(0) @binding(7) var<storage, read_write> bias_w: array<f32>;
+@group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let h = p[0].x;
+    let w = p[0].y;
+    let heads = p[0].z;
+    let bh_start = p[0].w;
+    let chunk_bh = p[1].x;
+    let hw = h * w;
+    let stride = h + w;
+    let total = chunk_bh * hw * stride;
+    let idx = id.x + id.y * (65535u * 64u);
+    if (idx >= total) { return; }
+    let local_bh = idx / (hw * stride);
+    let rem = idx - local_bh * (hw * stride);
+    let q_idx = rem / stride;
+    let axis = rem - q_idx * stride;
+    let bh = bh_start + local_bh;
+    let b = bh / heads;
+    let head = bh - b * heads;
+    let q_base = ((b * hw + q_idx) * 3u * heads + head) * 64u;
+    var acc = 0.0;
+    if (axis < h) {
+        let qy = q_idx / w;
+        let r_base = (qy + h - 1u - axis) * 64u;
+        for (var d = 0u; d < 64u; d++) {
+            acc += qkv[q_base + d] * rel_h[r_base + d];
+        }
+        bias_h[(local_bh * hw + q_idx) * h + axis] = acc;
+    } else {
+        let kx = axis - h;
+        let qx = q_idx % w;
+        let r_base = (qx + w - 1u - kx) * 64u;
+        for (var d = 0u; d < 64u; d++) {
+            acc += qkv[q_base + d] * rel_w[r_base + d];
+        }
+        bias_w[(local_bh * hw + q_idx) * w + kx] = acc;
+    }
+}
+"#;
+
+/// Pass 2 of SAM 2D decomposed relative-position attention (`head_dim = 64`): online softmax over
+/// tiles of 32 keys with 8 KB shared memory (`kv_tile` reused for K then V).
+/// `p[0]`: (h, w, heads, bh_start), `p[1]`: (bitcast<u32>(scale), 0, 0, 0).
+pub(in crate::chain) const SAM_REL_ATTN_64: &str = r#"
+@group(0) @binding(0) var<storage, read> qkv: array<f32>;
+@group(0) @binding(1) var<storage, read> bias_h: array<f32>;
+@group(0) @binding(2) var<storage, read> bias_w: array<f32>;
+@group(0) @binding(6) var<storage, read_write> out: array<f32>;
+@group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
+
+var<workgroup> kv_tile: array<vec4<f32>, 512>;
+
+@compute @workgroup_size(32)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) tid: u32) {
+    let h = p[0].x;
+    let w = p[0].y;
+    let heads = p[0].z;
+    let bh_start = p[0].w;
+    let scale = bitcast<f32>(p[1].x);
+    let hw = h * w;
+    let local_bh = wg.y;
+    let bh = bh_start + local_bh;
+    let b = bh / heads;
+    let head = bh - b * heads;
+    let q_idx = wg.x * 32u + tid;
+    let valid_q = q_idx < hw;
+
+    var q_reg: array<vec4<f32>, 16>;
+    var acc: array<vec4<f32>, 16>;
+    for (var c = 0u; c < 16u; c++) {
+        acc[c] = vec4<f32>(0.0);
+        q_reg[c] = vec4<f32>(0.0);
+    }
+    if (valid_q) {
+        let qb = ((b * hw + q_idx) * 3u * heads + head) * 64u;
+        for (var c = 0u; c < 16u; c++) {
+            let d = qb + c * 4u;
+            q_reg[c] = vec4<f32>(qkv[d], qkv[d + 1u], qkv[d + 2u], qkv[d + 3u]);
+        }
+    }
+
+    let bh_off = (local_bh * hw + q_idx) * h;
+    let bw_off = (local_bh * hw + q_idx) * w;
+    var m = bitcast<f32>(0xff800000u);
+    var l = 0.0;
+    var scores: array<f32, 32>;
+
+    for (var k_base = 0u; k_base < hw; k_base += 32u) {
+        let k_load = k_base + tid;
+        if (k_load < hw) {
+            let kb = (((b * hw + k_load) * 3u + 1u) * heads + head) * 64u;
+            for (var c = 0u; c < 16u; c++) {
+                let d = kb + c * 4u;
+                kv_tile[tid * 16u + c] = vec4<f32>(qkv[d], qkv[d + 1u], qkv[d + 2u], qkv[d + 3u]);
+            }
+        }
+        workgroupBarrier();
+        let tile_n = min(32u, hw - k_base);
+        if (valid_q) {
+            var m_tile = bitcast<f32>(0xff800000u);
+            for (var t = 0u; t < tile_n; t++) {
+                var s = 0.0;
+                let tb = t * 16u;
+                for (var c = 0u; c < 16u; c++) {
+                    s += dot(q_reg[c], kv_tile[tb + c]);
+                }
+                let ki = k_base + t;
+                let ky = ki / w;
+                let kx = ki - ky * w;
+                s = s * scale + bias_h[bh_off + ky] + bias_w[bw_off + kx];
+                scores[t] = s;
+                m_tile = max(m_tile, s);
+            }
+            let m_new = max(m, m_tile);
+            let alpha = select(0.0, exp(m - m_new), l > 0.0);
+            l *= alpha;
+            for (var c = 0u; c < 16u; c++) {
+                acc[c] *= alpha;
+            }
+            for (var t = 0u; t < tile_n; t++) {
+                let pr = exp(scores[t] - m_new);
+                scores[t] = pr;
+                l += pr;
+            }
+            m = m_new;
+        }
+        workgroupBarrier();
+        if (k_load < hw) {
+            let vb = (((b * hw + k_load) * 3u + 2u) * heads + head) * 64u;
+            for (var c = 0u; c < 16u; c++) {
+                let d = vb + c * 4u;
+                kv_tile[tid * 16u + c] = vec4<f32>(qkv[d], qkv[d + 1u], qkv[d + 2u], qkv[d + 3u]);
+            }
+        }
+        workgroupBarrier();
+        if (valid_q) {
+            for (var t = 0u; t < tile_n; t++) {
+                let pr = scores[t];
+                let tb = t * 16u;
+                for (var c = 0u; c < 16u; c++) {
+                    acc[c] += pr * kv_tile[tb + c];
+                }
+            }
+        }
+        workgroupBarrier();
+    }
+
+    if (valid_q) {
+        let inv = select(0.0, 1.0 / l, l > 0.0);
+        let ob = ((b * hw + q_idx) * heads + head) * 64u;
+        for (var c = 0u; c < 16u; c++) {
+            let v = acc[c] * inv;
+            let d = ob + c * 4u;
+            out[d] = v.x;
+            out[d + 1u] = v.y;
+            out[d + 2u] = v.z;
+            out[d + 3u] = v.w;
+        }
     }
 }
 "#;

@@ -523,8 +523,9 @@ impl Recorder<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn qsa_attention_f32_by(&mut self, q: &DeviceVec, kv: &DeviceVec, list: &DeviceVec, out: &DeviceVec, rows: usize, n_h: usize, n_kv: usize, head_dim: usize, first: usize, ratio: usize, keep: usize, scale: f32, group: bool) {
         let runs = (keep * ratio + ratio).div_ceil(256);
+        let need_out = rows * n_h * head_dim + rows * n_h * runs * (head_dim + 2);
         assert!(
-            head_dim % 4 == 0 && head_dim <= 512 && q.len >= rows * n_h * head_dim && kv.len >= (first + rows) * 2 * n_kv * head_dim && list.len >= rows * keep && out.len >= self.backend.qsa_attention_out_len(rows, n_h, head_dim, keep, ratio),
+            head_dim % 4 == 0 && head_dim <= 512 && q.len >= rows * n_h * head_dim && kv.len >= (first + rows) * 2 * n_kv * head_dim && list.len >= rows * keep && out.len >= need_out,
             "chain: QSA's attention's buffers"
         );
         let dd = self.gpu().dummy().clone();
@@ -536,9 +537,9 @@ impl Recorder<'_> {
             Some(g) => {
                 const NAMES: [&str; 9] = ["", "", "chain-qsa-attention-group-2", "chain-qsa-attention-group-3", "chain-qsa-attention-group-4", "chain-qsa-attention-group-5", "chain-qsa-attention-group-6", "chain-qsa-attention-group-7", "chain-qsa-attention-group-8"];
                 let source = self.gpu().named_source(NAMES[g], || qsa_attention_part_group(g));
-                self.dispatch_wide(NAMES[g], source, [buffer(kv), buffer(q), buffer(list), &dd, &dd, &dd, buffer(out), &drw], &words, ((n_h / g) as u32, runs as u32, rows as u32));
+                self.dispatch_wide_uncached(NAMES[g], source, [buffer(kv), buffer(q), buffer(list), &dd, &dd, &dd, buffer(out), &drw], &words, ((n_h / g) as u32, runs as u32, rows as u32));
             }
-            None => self.dispatch_wide("chain-qsa-attention-part", QSA_ATTENTION_PART, [buffer(kv), buffer(q), buffer(list), &dd, &dd, &dd, buffer(out), &drw], &words, (n_h as u32, runs as u32, rows as u32)),
+            None => self.dispatch_wide_uncached("chain-qsa-attention-part", QSA_ATTENTION_PART, [buffer(kv), buffer(q), buffer(list), &dd, &dd, &dd, buffer(out), &drw], &words, (n_h as u32, runs as u32, rows as u32)),
         }
         // the runs joined as a prompt's are (an empty run's sum 0 adds nothing)
         let params = self.uniform(&[n_h as u32, n_kv as u32, head_dim as u32, first as u32, 0, runs as u32, scale.to_bits(), rows as u32]);

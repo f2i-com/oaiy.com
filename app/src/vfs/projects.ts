@@ -291,6 +291,7 @@ export class OpenProject {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private flushing: Promise<void> = Promise.resolve();
   private metaQueue: Promise<void> = Promise.resolve();
+  private chatQueue: Promise<void> = Promise.resolve();
   private unsubscribe: (() => void) | null = null;
   private closed = false;
   /** Errors writing behind, for the UI. */
@@ -479,9 +480,13 @@ export class OpenProject {
     return (await readJson<Turn[]>(this.dir, 'chat.json')) ?? [];
   }
 
-  /** The conversation, kept with the project (an incognito one's is deleted with it). */
-  async saveChat(turns: Turn[]): Promise<void> {
-    await writeBytes(this.dir, 'chat.json', JSON.stringify(turns));
+  /** The conversation, kept with the project (an incognito one's is deleted with it). Serialized so overlapping saves never reorder or race writes. */
+  saveChat(turns: Turn[]): Promise<void> {
+    const payload = JSON.stringify(turns);
+    const run = () => writeBytes(this.dir, 'chat.json', payload);
+    const next = this.chatQueue.then(run, run);
+    this.chatQueue = next.catch(() => {});
+    return next;
   }
 
   /** Missed calls to ring back, and the last few settled (the front desk's). */
@@ -597,6 +602,7 @@ export class OpenProject {
     this.unsubscribe = null;
     await this.flush();
     await this.metaQueue;
+    await this.chatQueue;
     this.closed = true;
     if (this.timer) {
       clearTimeout(this.timer);

@@ -302,13 +302,18 @@ export class Vfs {
     if (!node) throw new VfsError('ENOENT', `no such file or directory, '/${a}'`);
     // (the whole project is not copied into a folder of itself: `/` would be "into itself" of everything)
     if (a === '') throw new VfsError('EINVAL', "cannot copy '/': copy the folders or files in it");
+    if (b === '') throw new VfsError('EINVAL', "cannot copy or move onto the project root '/'");
     if (b === a || b.startsWith(`${a}/`)) throw new VfsError('EINVAL', `cannot copy '/${a}' into itself`);
     if (node.kind === 'file') {
       this.writeFile(`/${b}`, node.data.slice(), { parents: false });
       return;
     }
+    const walked = this.walk(`/${a}`, { includeIgnored: true, limit: Number.MAX_SAFE_INTEGER });
+    if (walked.truncated) {
+      throw new VfsError('EFBIG', `directory '/${a}' has too many entries to copy safely`);
+    }
     this.mkdir(`/${b}`, true);
-    for (const entry of this.walk(`/${a}`, { includeIgnored: true }).entries) {
+    for (const entry of walked.entries) {
       const target = `/${b}${entry.path.slice(a.length)}`;
       if (entry.type === 'dir') this.mkdir(target, true);
       else this.writeFile(target, this.readBytes(`/${entry.path}`).slice());

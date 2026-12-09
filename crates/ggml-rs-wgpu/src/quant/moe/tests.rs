@@ -613,6 +613,89 @@ fn the_gpus_k_quant_experts_are_the_hosts() {
     }
 }
 
+/// `IQ4_XS` (Qwen4-35B-A3B GGUF's 24 trunk layers), `F16`, and `BF16` (native safetensors Qwen4-MoE) routed
+/// experts on the GPU match the host reference in both f32 and cooperative-matrix tensor-core paths, routed on
+/// the host and on the GPU, across decode (`1`), verify (`3`), and prefill (`40`, `70`) row counts.
+#[test]
+fn the_gpus_iq4_xs_f16_and_bf16_experts_are_the_hosts() {
+    let Ok(b) = WgpuBackend::new(Some(1 << 30)) else { return };
+    let (hidden, ff, count, top_k) = (512usize, 256usize, 12usize, 3usize);
+    let random_iq4_xs = |next: &mut dyn FnMut() -> f32, mats: usize, rows: usize, cols: usize| -> Vec<u8> {
+        let blocks = mats * rows * cols / 256;
+        let mut bytes = Vec::with_capacity(blocks * GgmlType::IQ4_XS.type_size());
+        for _ in 0..blocks {
+            // d (f16, 2B) + scales_h (u16, 2B) + scales_l (4B) + qs (128B) = 136B
+            let d = (0.002 + 0.001 * next()) * if next() > 0.7 { -1.0 } else { 1.0 };
+            bytes.extend(half::f16::from_f32(d).to_bits().to_le_bytes());
+            bytes.extend((0..134).map(|_| ((next() + 1.0) * 127.99) as u8));
+        }
+        bytes
+    };
+    let random_half = |next: &mut dyn FnMut() -> f32, t: GgmlType, mats: usize, rows: usize, cols: usize| -> Vec<u8> {
+        let n = mats * rows * cols;
+        let mut bytes = Vec::with_capacity(n * 2);
+        for _ in 0..n {
+            let v = 0.03 * next();
+            let bits = if t == GgmlType::F16 { half::f16::from_f32(v).to_bits() } else { half::bf16::from_f32(v).to_bits() };
+            bytes.extend(bits.to_le_bytes());
+        }
+        bytes
+    };
+    let make = |seed: u64, gu: GgmlType, down: GgmlType| -> QuantExpertsData {
+        let mut next = rng(seed);
+        let fill = |next: &mut dyn FnMut() -> f32, t: GgmlType, r: usize, c: usize| match t {
+            GgmlType::IQ4_XS => random_iq4_xs(next, count, r, c),
+            GgmlType::F16 | GgmlType::BF16 => random_half(next, t, count, r, c),
+            other => random_k(&mut || next(), other, count, r, c),
+        };
+        let gate = fill(&mut next, gu, ff, hidden);
+        let up = fill(&mut next, gu, ff, hidden);
+        let dn = fill(&mut next, down, hidden, ff);
+        let mut dense = |n: usize| -> Vec<f32> { (0..n).map(|_| half::f16::from_f32(0.03 * next()).to_f32()).collect() };
+        let shared = [dense(ff * hidden), dense(ff * hidden), dense(hidden * ff)];
+        QuantExpertsData { hidden, ff, experts: count, gate: (gu, gate), up: (gu, up), down: (down, dn), shared: Some(shared), routing: Routing::Softmax }
+    };
+    for (idx, (gu, down)) in [
+        (GgmlType::IQ4_XS, GgmlType::Q4_K),
+        (GgmlType::IQ4_XS, GgmlType::IQ4_XS),
+        (GgmlType::F16, GgmlType::F16),
+        (GgmlType::BF16, GgmlType::BF16),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let data = make(201 + idx as u64, gu, down);
+        let host = quant_experts_cpu(copy(&data)).unwrap();
+        let mut f32s = QuantMoe::try_new(&b, copy(&data), 0).ok().expect("experts on the GPU");
+        f32s.coop = false;
+        let cores = QuantMoe::try_new(&b, data, 0).ok().expect("experts on the GPU");
+        for rows in [1usize, 3, 40, 70] {
+            let (x, logits) = inputs(301 + rows as u64, rows, hidden, count);
+            let want = host.forward(&Tensor::from_vec(x.clone(), vec![rows, hidden]), &Tensor::from_vec(logits.clone(), vec![rows, count + 1]), top_k).to_host().data().to_vec();
+            for (what, moe) in [("f32", &f32s), ("the tensor cores", &cores)] {
+                if !moe.coop && what != "f32" {
+                    continue;
+                }
+                let (hosted, routed, into) = gpu_sums(&b, moe, &x, &logits, rows, hidden, count, top_k);
+                let e = worst(&hosted, &want);
+                let mut line = format!("{gu:?} gate/up, {down:?} down, {rows} rows, {what}: host-routed {e:.2e}");
+                let shared = rows > 8 && coop_on(&b.gpu);
+                let bound = |c: bool| if c || shared { 8e-3 } else { 5e-5 };
+                assert!(e < bound(moe.coop && rows > 1), "{line}");
+                if let Some(routed) = routed {
+                    let e = worst(&routed, &want);
+                    line += &format!(", gpu-routed {e:.2e}");
+                    assert!(e < bound(moe.coop && rows > FEW_MAX), "{line}");
+                    let (after, expect) = into.unwrap();
+                    let e = worst(&after, &expect);
+                    assert!(e < 1e-4, "{line}, into streams {e:.2e}");
+                }
+                eprintln!("{line}");
+            }
+        }
+    }
+}
+
 /// LFM2's experts (`Routing::Sigmoid`, no shared expert; Q4_K gate and up, Q6_K down, as LFM2.5-24B-A2B's Q4_K_M
 /// GGUF keeps them) on the GPU are the host's, routed on the host and on the GPU; and the host's routing is
 /// transformers' `Lfm2MoeTopKRouter`: the top k by sigmoid plus bias, weighted by the sigmoids alone over their sum.
@@ -923,4 +1006,202 @@ fn measure_q2_0_experts() {
             }
         }
     }
+}
+
+/// DeepSeek-V2 / Unlimited-SVG unnormalized softmax routing (`Routing::SoftmaxUnnorm`, `norm_topk_prob = false`,
+/// no shared slot inside `QuantMoe`) in BF16 matches CPU reference on both f32 and tensor-core paths,
+/// and host-cached LRU mode (`slots = Some(5)`) matches full-resident outputs for IQ4_XS and BF16.
+#[test]
+fn softmax_unnorm_and_cached_iq4_xs_bf16_experts_match_host() {
+    let Ok(b) = WgpuBackend::new(Some(1 << 30)) else { return };
+    let (hidden, ff, count, top_k) = (256usize, 256usize, 10usize, 3usize);
+    let mut next = rng(777);
+    let make_bf16 = |next: &mut dyn FnMut() -> f32, n: usize| -> Vec<u8> {
+        (0..n).flat_map(|_| half::bf16::from_f32(0.04 * next()).to_bits().to_le_bytes()).collect()
+    };
+    let data = QuantExpertsData {
+        hidden,
+        ff,
+        experts: count,
+        gate: (GgmlType::BF16, make_bf16(&mut next, count * ff * hidden)),
+        up: (GgmlType::BF16, make_bf16(&mut next, count * ff * hidden)),
+        down: (GgmlType::BF16, make_bf16(&mut next, count * hidden * ff)),
+        shared: None,
+        routing: Routing::SoftmaxUnnorm { scale: 1.5 },
+    };
+    let host = quant_experts_cpu(copy(&data)).unwrap();
+    let mut f32s = QuantMoe::try_new(&b, copy(&data), 0).ok().expect("BF16 SoftmaxUnnorm GPU");
+    f32s.coop = false;
+    let cores = QuantMoe::try_new(&b, copy(&data), 0).ok().expect("BF16 SoftmaxUnnorm coop");
+    for rows in [1usize, 3, 24] {
+        let (x, logits) = inputs(880 + rows as u64, rows, hidden, count);
+        let want = host
+            .forward(
+                &Tensor::from_vec(x.clone(), vec![rows, hidden]),
+                &Tensor::from_vec(logits.clone(), vec![rows, count + 1]),
+                top_k,
+            )
+            .to_host()
+            .data()
+            .to_vec();
+        for (what, moe) in [("f32", &f32s), ("coop", &cores)] {
+            if what == "coop" && !moe.coop {
+                continue;
+            }
+            let (hosted, routed, _) = gpu_sums(&b, moe, &x, &logits, rows, hidden, count, top_k);
+            let bound = if moe.coop && rows > 1 { 8e-3 } else { 5e-5 };
+            assert!(worst(&hosted, &want) < bound, "SoftmaxUnnorm {what} rows={rows} hosted={:.2e}", worst(&hosted, &want));
+            if let Some(routed) = routed {
+                assert!(worst(&routed, &want) < bound, "SoftmaxUnnorm {what} rows={rows} routed={:.2e}", worst(&routed, &want));
+            }
+        }
+    }
+    // Host-cached LRU (`slots = 5 < count = 10`) for BF16 and IQ4_XS when host weights are supported.
+    if b.host_weights() {
+        let cached_bf16 = b.quant_experts_cached(copy(&data), 5).unwrap();
+        let (x, logits) = inputs(911, 3, hidden, count);
+        let want = host
+            .forward(
+                &Tensor::from_vec(x.clone(), vec![3, hidden]),
+                &Tensor::from_vec(logits.clone(), vec![3, count + 1]),
+                top_k,
+            )
+            .to_host()
+            .data()
+            .to_vec();
+        let got = cached_bf16
+            .forward(
+                &Tensor::from_vec(x.clone(), vec![3, hidden]),
+                &Tensor::from_vec(logits.clone(), vec![3, count + 1]),
+                top_k,
+            )
+            .to_host()
+            .data()
+            .to_vec();
+        assert!(worst(&got, &want) < 1e-2, "cached BF16 worst={:.2e}", worst(&got, &want));
+
+        let make_iq4 = |next: &mut dyn FnMut() -> f32, n: usize| -> Vec<u8> {
+            let blocks = n / 256;
+            let mut out = Vec::with_capacity(blocks * GgmlType::IQ4_XS.type_size());
+            for _ in 0..blocks {
+                out.extend(half::f16::from_f32(0.002 + 0.001 * next()).to_bits().to_le_bytes());
+                out.extend((0..134).map(|_| ((next() + 1.0) * 127.99) as u8));
+            }
+            out
+        };
+        let iq_data = QuantExpertsData {
+            hidden,
+            ff,
+            experts: count,
+            gate: (GgmlType::IQ4_XS, make_iq4(&mut next, count * ff * hidden)),
+            up: (GgmlType::IQ4_XS, make_iq4(&mut next, count * ff * hidden)),
+            down: (GgmlType::IQ4_XS, make_iq4(&mut next, count * hidden * ff)),
+            shared: None,
+            routing: Routing::Softmax,
+        };
+        let iq_host = quant_experts_cpu(copy(&iq_data)).unwrap();
+        let mut iq_whole_f32 = QuantMoe::try_new(&b, copy(&iq_data), 0).ok().unwrap();
+        iq_whole_f32.coop = false;
+        let iq_whole_coop = QuantMoe::try_new(&b, copy(&iq_data), 0).ok().unwrap();
+        let mut iq_cached_f32 = QuantMoe::make(&b, copy(&iq_data), 0, Some(5)).ok().unwrap();
+        iq_cached_f32.coop = false;
+        let iq_cached = b.quant_experts_cached(iq_data, 5).unwrap();
+        let xt = Tensor::from_vec(x.clone(), vec![3, hidden]);
+        let lt = Tensor::from_vec(logits.clone(), vec![3, count + 1]);
+        let want_iq = iq_host.forward(&xt, &lt, top_k).to_host().data().to_vec();
+        let wf = iq_whole_f32.forward(&xt, &lt, top_k).to_host().data().to_vec();
+        let wc = iq_whole_coop.forward(&xt, &lt, top_k).to_host().data().to_vec();
+        let cf = iq_cached_f32.forward(&xt, &lt, top_k).to_host().data().to_vec();
+        let got_iq = iq_cached.forward(&xt, &lt, top_k).to_host().data().to_vec();
+        assert_eq!(cf, wf, "cached IQ4_XS f32 must match whole GPU f32 bit-for-bit");
+        assert_eq!(got_iq, wc, "cached IQ4_XS coop must match whole GPU coop bit-for-bit");
+        assert!(worst(&wf, &want_iq) < 5e-5, "whole IQ4_XS f32 (shared: None, Softmax) worst={:.2e}", worst(&wf, &want_iq));
+        assert!(worst(&got_iq, &want_iq) < 2e-2, "cached IQ4_XS coop worst={:.2e}", worst(&got_iq, &want_iq));
+        // Also verify GPU-routed Softmax with `shared: None` ignores the unused shared logit.
+        let (_, routed_iq, _) = gpu_sums(&b, &iq_whole_f32, &x, &logits, 3, hidden, count, top_k);
+        if let Some(routed_iq) = routed_iq {
+            assert!(worst(&routed_iq, &want_iq) < 5e-5, "routed IQ4_XS f32 (shared: None, Softmax) worst={:.2e}", worst(&routed_iq, &want_iq));
+        }
+    }
+}
+
+#[test]
+fn route_softmax_step_fused_matches_host_including_ties_and_nans() {
+    let Ok(b) = WgpuBackend::new(Some(1 << 30)) else { return };
+    let (hidden, ff, count, top_k) = (256usize, 128usize, 12usize, 3usize);
+    let data = experts(701, hidden, ff, count, false);
+    let host = quant_experts_cpu(copy(&data)).unwrap();
+    let mut moe = QuantMoe::try_new(&b, data, 0).ok().expect("room for experts");
+    moe.coop = false;
+
+    let (x, mut normal) = inputs(702, 1, hidden, count);
+    let mut tied = vec![0.5f32; count + 1];
+    tied[2] = 2.0;
+    tied[5] = 2.0;
+    tied[9] = 2.0;
+    tied[11] = 2.0;
+    tied[count] = -0.75; // shared expert gate logit
+    let mut with_nan = normal.clone();
+    with_nan[0] = f32::NAN;
+    with_nan[4] = f32::NAN;
+    with_nan[count] = 1.25;
+
+    for (label, logits) in [("normal", &normal), ("tied", &tied), ("with_nan", &with_nan)] {
+        let want = host
+            .forward(&Tensor::from_vec(x.clone(), vec![1, hidden]), &Tensor::from_vec(logits.clone(), vec![1, count + 1]), top_k)
+            .to_host()
+            .data()
+            .to_vec();
+        let (_, routed, into) = gpu_sums(&b, &moe, &x, logits, 1, hidden, count, top_k);
+        let routed = routed.expect("rows=1 Softmax routes on GPU via fused step kernel");
+        assert!(want.iter().all(|v| v.is_finite()) && routed.iter().all(|v| v.is_finite()), "{label}: non-finite MoE output");
+        assert!(worst(&routed, &want) < 5e-5, "{label}: routed worst={:.2e}", worst(&routed, &want));
+        let (after, expect) = into.unwrap();
+        assert!(worst(&after, &expect) < 1e-4, "{label}: into worst={:.2e}", worst(&after, &expect));
+    }
+    // Also exercise full 256-expert top-8 routing directly against `ggml_rs::exl3::route` (tie-break: lower index wins).
+    use ggml_rs::{Backend, ChainRecorder};
+    let (big_n, big_k) = (256usize, 8usize);
+    let mut next = rng(709);
+    normal = (0..=big_n).map(|_| 3.0 * next()).collect();
+    normal[10] = 5.0;
+    normal[20] = 5.0;
+    normal[3] = f32::NAN;
+    normal[255] = f32::NAN;
+    let c = b.chain().unwrap();
+    let st = crate::exl3::Step {
+        top_k: big_k,
+        jobs_gu: c.vec(4 * big_k),
+        jobs_d: c.vec(1),
+        w: c.vec(big_k + 1),
+        xh_gu: c.vec(1),
+        part_gu: c.vec(1),
+        out_gu: c.vec(1),
+        xh_d: c.vec(1),
+        part_d: c.vec(1),
+        out_d: c.vec(1),
+        sg: c.vec(1),
+        su: c.vec(1),
+        sd: c.vec(1),
+        order_gu: c.vec(1),
+        order_d: c.vec(1),
+    };
+    let lg_dev = c.vec(big_n + 1);
+    c.upload(&lg_dev, &normal);
+    let lg_buf = lg_dev.inner.downcast_ref::<wgpu::Buffer>().unwrap();
+    let mut rec = crate::chain::Recorder::new(&b);
+    crate::exl3::record_route_softmax_step_fused(&mut rec, lg_buf, &st, big_n, big_k);
+    rec.read(&st.jobs_gu);
+    rec.read(&st.w);
+    let reads = Box::new(rec).finish();
+    let jobs_u32: Vec<u32> = reads[0].iter().map(|f| f.to_bits()).collect();
+    let weights = &reads[1];
+    let want_routes = route(&normal, big_k);
+    for (j, &(we, ww)) in want_routes[..big_k].iter().enumerate() {
+        let got_e = (jobs_u32[4 * j] >> 1) as usize;
+        assert_eq!(got_e, we, "rank {j} expert mismatch");
+        assert!((weights[j] - ww).abs() < 1e-5, "rank {j} weight {} vs {}", weights[j], ww);
+    }
+    let want_shared = want_routes[big_k].1;
+    assert!((weights[big_k] - want_shared).abs() < 1e-5, "shared weight {} vs {}", weights[big_k], want_shared);
 }

@@ -6,6 +6,7 @@ import {
   checkLogicSyntax,
   checkProject,
   buildSoftn,
+  describeApp,
   guideFor,
   importSoftn,
   isWebApp,
@@ -14,6 +15,7 @@ import {
   moduleSyntaxAsScript,
   normalizedManifest,
   pageLogicSources,
+  readApplicationRuntime,
   resolveApp,
   softnAppOf,
   starterFolderProblem,
@@ -207,5 +209,100 @@ describe('a new app', () => {
     expect(checkProject(vfs, 'tasks')).toEqual([]);
     expect(await checkLogicSyntax(vfs, 'tasks', run)).toEqual([]);
     expect((normalizedManifest(vfs, 'tasks').files as Record<string, string[]>).logic).toEqual(['main.js']);
+  });
+});
+
+describe('ZIPP runtime extension bundles (applicationRuntime)', () => {
+  it('recognizes, validates, describes, and round-trips standalone extension apps', () => {
+    const vfs = write({
+      'arcade/manifest.json': JSON.stringify({
+        engine: 2,
+        name: 'Vector Clock',
+        version: '1.0.0',
+        applicationRuntime: {
+          id: 'zipp-flash',
+          adapterApiVersion: 1,
+          entry: 'app/clock.swf',
+          format: 'swf',
+          display: { width: 600, height: 450 },
+        },
+      }),
+      'arcade/app/clock.swf': 'FWS\x09mock-swf',
+    });
+    expect(isSoftnApp(vfs, 'arcade')).toBe(true);
+    expect(isWebApp(vfs, 'arcade')).toBe(true);
+    expect(findApps(vfs)).toEqual(['arcade']);
+    expect(describeApp(vfs, 'arcade')).toContain('runtime zipp-flash');
+    expect(normalizedManifest(vfs, 'arcade').main).toBe('app/clock.swf');
+    const findings = checkProject(vfs, 'arcade');
+    expect(findings.filter((f) => f.level === 'error')).toEqual([]);
+    expect(findings.some((f) => f.level === 'warning' && f.message.includes('LicenseRef-ZIPP-Runtime-Proprietary'))).toBe(true);
+
+    const { root } = importSoftn(vfs, buildSoftn(vfs, 'arcade'), 'Vector-Clock.softn');
+    expect(isWebApp(vfs, root)).toBe(true);
+    expect(vfs.exists(`/${root}/app/clock.swf`)).toBe(true);
+  });
+
+  it('rejects disallowed adapterUrl fields, non-allowlisted runtimes, traversal entries, and flags experimental zipp-ios', () => {
+    const bad = readApplicationRuntime({
+      applicationRuntime: {
+        id: 'zipp-unknown',
+        adapterApiVersion: 2,
+        entry: '../escape.exe',
+        adapterUrl: 'https://evil.example/adapter.js',
+        format: 'native-x86',
+      },
+    });
+    expect(bad.runtime).toBeNull();
+    expect(bad.errors.some((e) => e.includes('disallowed field "adapterUrl"'))).toBe(true);
+    expect(bad.errors.some((e) => e.includes('not an allowlisted runtime'))).toBe(true);
+    expect(bad.errors.some((e) => e.includes('adapterApiVersion must be 1'))).toBe(true);
+    expect(bad.errors.some((e) => e.includes('safe relative path'))).toBe(true);
+    expect(bad.errors.some((e) => e.includes('format "native-x86" is not supported'))).toBe(true);
+
+    const ios = readApplicationRuntime(
+      {
+        applicationRuntime: {
+          id: 'zipp-ios',
+          adapterApiVersion: 1,
+          entry: 'app/demo.ipa',
+          format: 'ipa',
+        },
+      },
+      new Set(['app/demo.ipa']),
+    );
+    expect(ios.errors).toEqual([]);
+    expect(ios.runtime?.experimental).toBe(true);
+    expect(ios.warnings.some((w) => w.includes('EXPERIMENTAL'))).toBe(true);
+  });
+
+  it('supports frontendRoot resolution and validates databases[].migrations', () => {
+    const vfs = write({
+      'portal/manifest.json': JSON.stringify({
+        engine: 2,
+        name: 'Portal',
+        version: '1.0.0',
+        frontendRoot: 'public',
+        main: 'index.html',
+        databases: [
+          {
+            name: 'app',
+            engine: 'sqlite',
+            file: 'app.db',
+            schemaVersion: 1,
+            migrations: [
+              { version: 1, file: 'db/001.sql' },
+              { version: 2, file: 'db/missing.sql' },
+            ],
+          },
+        ],
+      }),
+      'portal/public/index.html': '<h1>Portal</h1>',
+      'portal/db/001.sql': 'CREATE TABLE t (id INTEGER PRIMARY KEY);',
+    });
+    const findings = checkProject(vfs, 'portal');
+    expect(findings.some((f) => f.message.includes('Entry page'))).toBe(false);
+    expect(findings.some((f) => f.level === 'error' && f.message.includes('db/missing.sql'))).toBe(true);
+    expect(findings.some((f) => f.level === 'error' && f.message.includes('schemaVersion'))).toBe(true);
   });
 });

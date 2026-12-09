@@ -8,6 +8,7 @@
  * calls cleanly while synthesizing deterministic results for skipped calls.
  */
 import type { ToolCall, ToolResult } from './protocol';
+import { normalizePath } from '../vfs/vfs';
 
 /** Read-only tools safe to overlap concurrently within the same assistant step. */
 export const PARALLEL_SAFE_TOOLS = new Set([
@@ -19,6 +20,8 @@ export const PARALLEL_SAFE_TOOLS = new Set([
   'glob',
   'view_image',
   'media_info',
+  'inspect_video',
+  'check_lipsync',
   'softn_docs',
   'softn_components',
   'softn_examples',
@@ -41,13 +44,124 @@ export function isParallelSafeCall(call: Pick<ToolCall, 'name' | 'input'>): bool
   if (call.name === 'softn_examples' && typeof call.input?.install_to === 'string') {
     return false;
   }
+  if (call.name === 'inspect_video' && call.input?.sheet === true) {
+    return false;
+  }
   return true;
+}
+
+function normImagePath(raw: unknown): string | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  let p: string;
+  try {
+    p = normalizePath(raw.trim().replace(/\\/g, '/'));
+  } catch {
+    return null;
+  }
+  if (!p) return null;
+  if (!/\.png$/i.test(p)) p = `${p.replace(/\.[a-z0-9]{1,5}$/i, '')}.png`;
+  return p.toLowerCase();
+}
+
+function imageOutputPaths(call: Pick<ToolCall, 'input'>): string[] | null {
+  const base = normImagePath(call.input?.path);
+  if (!base) return null;
+  const n = typeof call.input?.n === 'number' && Number.isFinite(call.input.n)
+    ? Math.min(4, Math.max(1, Math.floor(call.input.n)))
+    : 1;
+  if (n === 1) return [base];
+  const out: string[] = [];
+  for (let i = 1; i <= n; i++) out.push(base.replace(/\.png$/i, `-${i}.png`));
+  return out;
+}
+
+/**
+ * Mark contiguous independent `generate_image` calls `parallel: true` so the media server receives
+ * the whole batch in its queue at once and keeps the image model warm in VRAM across every image
+ * (even on a shared GPU with `pause_llm`, avoiding unload/reload between images).
+ *
+ * Calls stay sequential when they collide on output paths, when one references another's output
+ * via `reference_images`, when `isEligible(spec)` returns false (e.g. Plan Mode, hooks, or a
+ * scripted-video story folder with sequential review gates), or right after a call with `release: true`.
+ */
+export function markParallelImageBatches(
+  specs: BatchCallSpec[],
+  isEligible: (spec: BatchCallSpec) => boolean,
+): void {
+  let i = 0;
+  while (i < specs.length) {
+    if (specs[i]!.call.name !== 'generate_image' || !isEligible(specs[i]!)) {
+      i++;
+      continue;
+    }
+    const outputs = new Set<string>();
+    const group: number[] = [];
+    const firstFrameKind = typeof specs[i]!.call.input?.frame === 'string' ? specs[i]!.call.input.frame : '';
+    const firstIsRef = firstFrameKind === 'character' || firstFrameKind === 'prop' || firstFrameKind === 'background';
+    let j = i;
+    while (j < specs.length) {
+      const spec = specs[j]!;
+      if (spec.call.name !== 'generate_image' || !isEligible(spec)) break;
+      // Never batch character/prop/background reference sheets in parallel with shot start/end frames.
+      const fk = typeof spec.call.input?.frame === 'string' ? spec.call.input.frame : '';
+      const isShot = fk === 'start' || fk === 'end';
+      const isRef = fk === 'character' || fk === 'prop' || fk === 'background';
+      if ((firstIsRef && isShot) || (!firstIsRef && firstFrameKind && isRef)) break;
+      const paths = imageOutputPaths(spec.call);
+      if (!paths) break;
+      const rawRefs = Array.isArray(spec.call.input?.reference_images)
+        ? (spec.call.input.reference_images as unknown[])
+        : [];
+      const refs: string[] = [];
+      let invalidRef = false;
+      for (const entry of rawRefs) {
+        if (typeof entry === 'string' && entry.trim()) {
+          const norm = normImagePath(entry);
+          if (norm === null) {
+            invalidRef = true;
+            break;
+          }
+          refs.push(norm);
+        }
+      }
+      if (invalidRef) break;
+      const collides = paths.some((p) => outputs.has(p)) || refs.some((r) => outputs.has(r));
+      if (collides) break;
+      // Also guard against an earlier call referencing this later call's output.
+      let backRef = false;
+      for (const prevIdx of group) {
+        const prevRefs = Array.isArray(specs[prevIdx]!.call.input?.reference_images)
+          ? (specs[prevIdx]!.call.input.reference_images as unknown[]).map(normImagePath)
+          : [];
+        if (paths.some((p) => prevRefs.includes(p))) {
+          backRef = true;
+          break;
+        }
+      }
+      if (backRef) break;
+      for (const p of paths) outputs.add(p);
+      group.push(j);
+      j++;
+      // `release: true` ends the warm batch so subsequent images don't race the unload.
+      if (spec.call.input?.release === true) break;
+    }
+    if (group.length >= 2) {
+      const groupId = `image-${i}`;
+      for (const idx of group) {
+        specs[idx]!.parallel = true;
+        specs[idx]!.group = groupId;
+      }
+    }
+    i = Math.max(j, i + 1);
+  }
 }
 
 export interface BatchCallSpec {
   index: number;
   call: ToolCall;
   parallel: boolean;
+  /** Optional pool key so distinct parallel cohorts (e.g. image generation vs read-only inspection) do not overlap. */
+  group?: string;
 }
 
 export interface ExecuteBatchOptions<TOutcome> {
@@ -96,9 +210,9 @@ export async function executeToolBatch<TOutcome>(
       continue;
     }
 
-    // Gather maximal contiguous parallel-safe group.
+    // Gather maximal contiguous parallel-safe group sharing the same pool key.
     let end = cursor + 1;
-    while (end < specs.length && specs[end]!.parallel) end++;
+    while (end < specs.length && specs[end]!.parallel && specs[end]!.group === first.group) end++;
     const group = specs.slice(cursor, end);
 
     const settled: Array<{ hasValue: boolean; value?: TOutcome }> = group.map(() => ({ hasValue: false }));

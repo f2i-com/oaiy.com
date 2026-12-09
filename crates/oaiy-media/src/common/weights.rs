@@ -183,7 +183,7 @@ impl Weights {
         match self {
             Self::Safe(s) => {
                 let info = s.info(&key).map_err(candle_core::Error::wrap)?;
-                let quantized = key.strip_suffix(".weight").is_some_and(|p| s.get(&format!("{p}.comfy_quant")).is_some());
+                let quantized = crate::common::comfy_quant::has_config(s, &key);
                 if info.dtype != Dtype::BF16 || quantized {
                     return Ok(None);
                 }
@@ -210,7 +210,7 @@ impl Weights {
         let Ok(key) = self.resolve(name) else { return false };
         match self {
             Self::Safe(s) => {
-                let quantized = key.strip_suffix(".weight").is_some_and(|p| s.get(&format!("{p}.comfy_quant")).is_some());
+                let quantized = crate::common::comfy_quant::has_config(s, &key);
                 s.info(&key).is_ok_and(|info| info.dtype == Dtype::BF16) && !quantized
             }
             Self::Gguf { .. } => false,
@@ -221,7 +221,7 @@ impl Weights {
         let Ok(key) = self.resolve(name) else { return Ok(None) };
         let Self::Safe(s) = self else { return Ok(None) };
         let info = s.info(&key).map_err(candle_core::Error::wrap)?;
-        let quantized = key.strip_suffix(".weight").is_some_and(|p| s.get(&format!("{p}.comfy_quant")).is_some());
+        let quantized = crate::common::comfy_quant::has_config(s, &key);
         if info.dtype != Dtype::F16 || quantized {
             return Ok(None);
         }
@@ -234,6 +234,16 @@ impl Weights {
         let Ok(key) = self.resolve(name) else { return Ok(None) };
         match self {
             Self::Safe(s) => crate::common::comfy_quant::w4a8(s, &key),
+            Self::Gguf { .. } => Ok(None),
+        }
+    }
+
+    /// `name` as ComfyUI's `int8_tensorwise` keeps it ([`crate::common::comfy_quant::Int8Tensorwise`]: streaming
+    /// multi-core decode straight to `Q8_0` or `F16` without full-matrix F32 intermediates), None for anything else.
+    pub fn int8_tensorwise(&self, name: &str) -> Result<Option<crate::common::comfy_quant::Int8Tensorwise>> {
+        let Ok(key) = self.resolve(name) else { return Ok(None) };
+        match self {
+            Self::Safe(s) => crate::common::comfy_quant::int8_tensorwise(s, &key),
             Self::Gguf { .. } => Ok(None),
         }
     }

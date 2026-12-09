@@ -58,6 +58,8 @@ pub enum TokenizerModel {
 pub(crate) enum PreTokenizer {
     Llama3,
     Qwen3,
+    /// Qwen4 uses Qwen3.5's regex without NFC normalization (matches tiktoken / `normalizer: null`).
+    Qwen4,
     Gpt4o,
 }
 
@@ -156,6 +158,49 @@ impl Tokenizer {
         let (control,control_ids)=control_tokens(tokens.len(),special_tokens.iter().filter(|t|chat_marker(&t.0)).map(|t|(t.0.as_str(),t.1)));
         Ok(Self{pre:PreTokenizer::Qwen3,ignore_merges:false,model:TokenizerModel::Gpt2,tokens,token_to_id,scores:None,add_space_prefix:false,space_first_only:false,spm_by_merge_rank:false,token_types:None,
             merges_rank,bos:None,eos:Some(eos),unk:None,pad:None,special_tokens,control,control_ids})
+    }
+
+    /// Construct a Qwen4 byte-level BPE tokenizer from HF `tokenizer.json` parts
+    /// (Qwen3.5 regex, no NFC normalizer, and `ignore_merges` as shipped in Qwen4's tiktoken vocab).
+    pub fn from_qwen4_bpe_parts(
+        tokens: Vec<String>,
+        merges: Vec<(String, String)>,
+        special_ids: Vec<u32>,
+        eos: u32,
+        pad: Option<u32>,
+        ignore_merges: bool,
+    ) -> Result<Self> {
+        if eos as usize >= tokens.len()
+            || pad.is_some_and(|p| p as usize >= tokens.len())
+            || special_ids.iter().any(|&i| i as usize >= tokens.len())
+        {
+            return Err(TokenizerError::MissingMetadata("valid special token IDs"));
+        }
+        let mut tok = Self::from_qwen3_bpe_parts(tokens, merges, special_ids, eos)?;
+        tok.pre = PreTokenizer::Qwen4;
+        tok.ignore_merges = ignore_merges;
+        tok.pad = pad;
+        let qwen4_delims: Vec<u32> = tok
+            .special_tokens
+            .iter()
+            .filter(|(s, _)| matches!(s.as_str(), "<think>" | "</think>" | "<tool_call>" | "</tool_call>"))
+            .map(|(_, id)| *id)
+            .collect();
+        tok.mark_control_ids(&qwen4_delims);
+        Ok(tok)
+    }
+
+    /// Mark additional token IDs (e.g. Hugging Face `added_tokens` flagged `"special": true`)
+    /// as control tokens so [`Self::literal`] breaks user-supplied spellings of them.
+    pub fn mark_control_ids(&mut self, ids: &[u32]) {
+        for &id in ids {
+            if let Some(s) = self.tokens.get(id as usize) {
+                if !s.is_empty() && !self.control_ids[id as usize] {
+                    self.control.insert(s);
+                    self.control_ids[id as usize] = true;
+                }
+            }
+        }
     }
 
     /// Construct a GPT-4o / Inkling-2 (`o200k_base`) byte-level BPE tokenizer from HF `tokenizer.json` parts.
@@ -290,12 +335,14 @@ impl Tokenizer {
                 .map(|(s, id)| (s.as_str(), *id)),
         );
 
-        // Select pretokenizer from `tokenizer.ggml.pre`: Qwen uses NFC + single digits,
-        // Inkling-2 / GPT-4o use `o200k_base` with `ignore_merges`, others default to Llama-3.
+        // Select pretokenizer from `tokenizer.ggml.pre`: Qwen2/3.5 use NFC + single digits,
+        // Qwen4 uses the same regex without NFC + `ignore_merges`, Inkling-2 / GPT-4o use
+        // `o200k_base` with `ignore_merges`, others default to Llama-3.
         let pre_name = gguf.get_str("tokenizer.ggml.pre").ok();
         let pre = if model == TokenizerModel::Gpt2 {
             match pre_name {
                 Some("qwen2" | "qwen35") => PreTokenizer::Qwen3,
+                Some("qwen4") => PreTokenizer::Qwen4,
                 Some("inkling2" | "gpt-4o" | "gpt4o") => PreTokenizer::Gpt4o,
                 _ => PreTokenizer::Llama3,
             }
@@ -303,7 +350,7 @@ impl Tokenizer {
             PreTokenizer::Llama3
         };
         let ignore_merges = model == TokenizerModel::Gpt2
-            && matches!(pre_name, Some("lfm2" | "inkling2" | "gpt-4o" | "gpt4o"));
+            && matches!(pre_name, Some("lfm2" | "qwen4" | "inkling2" | "gpt-4o" | "gpt4o"));
         Ok(Self {
             pre,
             ignore_merges,
@@ -523,5 +570,44 @@ mod incremental_decode_tests {
         assert_eq!(inc, "Hello 🚀\u{FFFD} world");
         Tokenizer::flush_incremental(&mut pending, &mut inc);
         assert_eq!(inc, tok.decode(&ids));
+    }
+
+    #[test]
+    fn qwen4_bpe_preserves_nfd_applies_ignore_merges_and_splits_digits() {
+        // Decomposed "e\u{0301}" (bytes: 0x65, 0xCC, 0x81) vs precomposed "é" (0xC3, 0xA9).
+        let mut tokens: Vec<String> = (0u8..=255).map(|b| byte_encoder::bytes_to_visible(&[b])).collect();
+        let precomposed = tokens.len() as u32;
+        tokens.push(byte_encoder::bytes_to_visible("é".as_bytes()));
+        let whole_word = tokens.len() as u32;
+        tokens.push(byte_encoder::bytes_to_visible(b"hello"));
+        let im_end = tokens.len() as u32;
+        tokens.push("<|im_end|>".to_string());
+        let endoftext = tokens.len() as u32;
+        tokens.push("<|endoftext|>".to_string());
+
+        let q4 = Tokenizer::from_qwen4_bpe_parts(
+            tokens.clone(),
+            vec![],
+            vec![im_end, endoftext],
+            im_end,
+            Some(endoftext),
+            true,
+        )
+        .unwrap();
+        assert_eq!(q4.eos(), Some(im_end));
+        assert_eq!(q4.pad(), Some(endoftext));
+        // Qwen4 has normalizer=null: decomposed e + combining acute is NOT folded into precomposed é.
+        let nfd_ids = q4.encode("e\u{0301}", false).unwrap();
+        assert_eq!(nfd_ids, vec![0x65, 0xCC, 0x81]);
+        assert!(!nfd_ids.contains(&precomposed));
+        // ignore_merges=true hits whole pretoken directly even with empty merges.
+        assert_eq!(q4.encode("hello", false).unwrap(), vec![whole_word]);
+        // Digits split individually and special tokens match literally.
+        assert_eq!(q4.encode("42<|im_end|>", false).unwrap(), vec![b'4' as u32, b'2' as u32, im_end]);
+
+        // Contrast with Qwen3 (NFC normalizer + no ignore_merges).
+        let q3 = Tokenizer::from_qwen3_bpe_parts(tokens, vec![], vec![im_end, endoftext], im_end).unwrap();
+        assert_eq!(q3.encode("e\u{0301}", false).unwrap(), vec![0xC3, 0xA9]);
+        assert_eq!(q3.encode("hello", false).unwrap(), b"hello".iter().map(|&b| b as u32).collect::<Vec<_>>());
     }
 }

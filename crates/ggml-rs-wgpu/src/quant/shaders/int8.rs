@@ -330,6 +330,56 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 }
 "#;
 
+/// Fused `x * sigmoid(gate)` + Q8_0 quantization for one decode row (`len % 32 == 0`).
+pub const MUL_SIGMOID_Q8_LANES: &str = r#"
+@group(0) @binding(0) var<storage, read> x4: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> g4: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read_write> y4: array<vec4<f32>>;
+@group(0) @binding(7) var<storage, read_write> q: array<u32>;
+@group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let ff = p[0].x;
+    let xs_at = p[0].y;
+    let blocks = ff / 32u;
+    let b = wg.x * 32u + li / 8u;
+    let part = li % 8u;
+    let at4 = min(b, blocks - 1u) * 8u + part;
+    let xv = x4[at4];
+    let gv = g4[at4];
+    let v = vec4<f32>(
+        xv.x / (1.0 + exp(-gv.x)),
+        xv.y / (1.0 + exp(-gv.y)),
+        xv.z / (1.0 + exp(-gv.z)),
+        xv.w / (1.0 + exp(-gv.w)),
+    );
+    var amax = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+    amax = max(amax, subgroupShuffleXor(amax, 1u));
+    amax = max(amax, subgroupShuffleXor(amax, 2u));
+    amax = max(amax, subgroupShuffleXor(amax, 4u));
+    let d = amax / 127.0;
+    let id = select(0.0, 1.0 / d, d > 0.0);
+    let qv = clamp(vec4<i32>(round(v * id)), vec4<i32>(-127), vec4<i32>(127));
+    let qb = bitcast<vec4<u32>>(qv) & vec4<u32>(0xffu);
+    var hs = qv.x + qv.y + qv.z + qv.w;
+    hs += subgroupShuffleXor(hs, 1u);
+    hs += subgroupShuffleXor(hs, 2u);
+    let other = subgroupShuffleXor(hs, 4u);
+    if (b < blocks) {
+        y4[at4] = v;
+        q[b * 8u + part] = qb.x | (qb.y << 8u) | (qb.z << 16u) | (qb.w << 24u);
+        if (part == 0u) {
+            let at = (xs_at + b) * 4u;
+            q[at] = bitcast<u32>(d);
+            q[at + 1u] = bitcast<u32>(d * f32(hs));
+            q[at + 2u] = bitcast<u32>(d * f32(other));
+            q[at + 3u] = 0u;
+        }
+    }
+}
+"#;
+
 /// Fused `gelu_approx(fused[..ff]) * fused[ff..]` + Q8_0 quantization for one decode row (`ff % 32 == 0`).
 pub const GELU_MUL_SPLIT_Q8_LANES: &str = r#"
 @group(0) @binding(0) var<storage, read> x4: array<vec4<f32>>;

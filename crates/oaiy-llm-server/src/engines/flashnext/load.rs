@@ -283,14 +283,18 @@ pub(crate) fn dense_exl3_bytes(path: &Path) -> Result<u64> {
 /// hold between them for the experts to be held at all, else they are read as records ([`load_portable_tiered`]).
 pub(crate) fn routed_expert_bytes(path: &Path) -> Result<u64> {
     let idx = StIndex::open(path)?;
-    Ok(idx.names().filter(|n| n.starts_with("model.language_model.") && n.contains(".experts.")).filter_map(|n| idx.get(n).map(|i| i.nbytes)).sum())
+    Ok(idx
+        .names()
+        .filter(|n| (n.starts_with("model.language_model.") || n.starts_with("model.layers.")) && n.contains(".experts."))
+        .filter_map(|n| idx.get(n).map(|i| i.nbytes))
+        .sum())
 }
 
 /// Whether a tensor is one of the matrices `dense_exl3_bytes` keeps GPU budget for. Not the experts, and not the n-gram
 /// table: its rows are trellis-quantized too, but it is read from the disk as needed and never placed on the GPU, and
 /// counted (32.6 GB) it left the experts none of a 27 GiB budget.
 pub(super) fn reserved(name: &str) -> bool {
-    (name.ends_with(".trellis") && name.starts_with("model.language_model.") || name == "lm_head.trellis")
+    (name.ends_with(".trellis") && (name.starts_with("model.language_model.") || name.starts_with("model.layers.")) || name == "lm_head.trellis")
         && !name.contains(".experts.")
         && !name.contains(".shared_expert.")
         && !name.contains(".ngram_embedding.")
@@ -342,10 +346,10 @@ pub(crate) fn load_portable_tiered(path: &Path, backends: Vec<Arc<dyn Backend>>,
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build(path: &Path, backends: Vec<Arc<dyn Backend>>, cudas: Vec<Arc<Card>>, lora: &[Adapter], packed: Packer<'_>, make_experts: ExpertMaker<'_>, tiered: Option<TieredMaker<'_>>, mtp: bool) -> Result<FlashNext> {
     if !detect(path) {
-        return Err(bad("not a Qwen3.8-Flash-Next EXL3 checkpoint"));
+        return Err(bad("not a Qwen4 / Qwen3.8-Flash-Next EXL3 checkpoint"));
     }
     let cfg = Config::read(path)?;
-    let tok = tokenizer(path, cfg.vocab)?;
+    let tok = safetensors_file::load_tokenizer(path, cfg.vocab, cfg.is_qwen4)?;
     let idx = StIndex::open(path)?;
     // (the shards, open once for every layer's expert records)
     let shards: Vec<Arc<File>> = match tiered {
@@ -355,7 +359,7 @@ pub(super) fn build(path: &Path, backends: Vec<Arc<dyn Backend>>, cudas: Vec<Arc
     // (the records' reads timed together, every layer's: whether the drive is quick enough to read ahead from)
     let reads_timed: Arc<[std::sync::atomic::AtomicU64; 3]> = Arc::new(Default::default());
     let on = |d: usize| Loader { idx: &idx, backend: backends[d].clone(), card: cudas.get(d).cloned(), lora, packed: packed(d) };
-    let p = "model.language_model";
+    let p = if idx.get("model.language_model.embed_tokens.weight").is_some() { "model.language_model" } else { "model" };
     let h = cfg.hidden;
 
     let embed = idx.info(&format!("{p}.embed_tokens.weight"))?.clone();
@@ -481,11 +485,13 @@ pub(super) fn build(path: &Path, backends: Vec<Arc<dyn Backend>>, cudas: Vec<Arc
     let pp = format!("{p}.layers.{}.ple", cfg.ple_layer);
     let width = cfg.streams * h;
     let heads = (cfg.ngram - 1) * cfg.heads_per_ngram;
-    if heads * ROW_DIM != cfg.ple_dim {
-        return Err(bad("n-gram heads do not make up the embedding width"));
+    let row_dim = cfg.ple_row_dim();
+    let table = NgramTable::open(&idx, &format!("{pp}.ple_embedding.ngram_embedding"), heads, row_dim)?;
+    if table.multipliers.len() < cfg.ngram {
+        return Err(bad("n-gram table: a multiplier is missing"));
     }
     let ple = Ple {
-        table: NgramTable::open(&idx, &format!("{pp}.ple_embedding.ngram_embedding"), heads)?,
+        table,
         key: l.dense(&format!("{pp}.key_proj.weight"), width, cfg.ple_dim)?,
         value: l.dense(&format!("{pp}.value_proj.weight"), h, cfg.ple_dim)?,
         norm_key: l.tensor(&format!("{pp}.norm_key.weight"), &[width], true, None)?,

@@ -10,11 +10,15 @@
  *     and preserving any spill-path retrieval footer in the tail.
  *   - Strictly preserves assistant tool-call / tool-result pairing (never drops a tool result).
  */
-import type { ToolResult, Turn } from './protocol';
+import type { ToolCall, ToolResult, Turn } from './protocol';
 import { codePointLength } from './spill';
+import { normalizePath } from '../vfs/vfs';
 
 export const PRUNE_MARKER = '\n\n[... older tool output pruned to save context ...]\n\n';
 const PRESERVE_GUIDE_LINE = /^\[(?:OAIY|bot\.computer)\] The (?:app|web|video|media|document) guide (?:is now in your instructions|follows)[^\n]*/gm;
+const READ_DEDUP_STUB = /^\[\/[^\n]* is unchanged since you read it earlier in this conversation\./;
+const READ_PAST_EOF_STUB = /^\[\/[^\n]* has \d+ lines?, so there is nothing from line \d+ on\./;
+const MIN_SUPERSEDED_CHARS = 240;
 
 export interface PruneConfig {
   /** Minimum code-point length before a tool result is pruned (default 8,192). */
@@ -25,6 +29,8 @@ export interface PruneConfig {
   tailChars?: number;
   /** Number of most-recent turns protected from pruning (default 6). */
   protectRecentTurns?: number;
+  /** Collapse older duplicate `read_file` / `list_files` outputs superseded by a later read, overwrite, rename, or delete (default true). */
+  dedupeSuperseded?: boolean;
 }
 
 export const PRUNE_DEFAULTS: Required<PruneConfig> = {
@@ -32,7 +38,67 @@ export const PRUNE_DEFAULTS: Required<PruneConfig> = {
   headChars: 4_096,
   tailChars: 1_024,
   protectRecentTurns: 6,
+  dedupeSuperseded: true,
 };
+
+function normRelPath(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  try {
+    return normalizePath(raw.replace(/\\/g, '/'));
+  } catch {
+    return '';
+  }
+}
+
+function isNonSupersedingReadResult(content: string): boolean {
+  return (
+    content.startsWith('[superseded:') ||
+    READ_DEDUP_STUB.test(content) ||
+    READ_PAST_EOF_STUB.test(content)
+  );
+}
+
+function readSignature(call: ToolCall): { kind: 'read' | 'list'; path: string; sig: string } | null {
+  if (call.name === 'read_file') {
+    const path = normRelPath(call.input.path);
+    if (!path) return null;
+    const hasCharMode = typeof call.input.char_start === 'number' || typeof call.input.char_count === 'number';
+    if (hasCharMode) {
+      const charStart = typeof call.input.char_start === 'number' && Number.isFinite(call.input.char_start)
+        ? Math.max(0, Math.floor(call.input.char_start))
+        : 0;
+      const charCount = typeof call.input.char_count === 'number' && Number.isFinite(call.input.char_count)
+        ? Math.max(1, Math.floor(call.input.char_count))
+        : 'default';
+      return { kind: 'read', path, sig: `read-char:${path}:${charStart}:${charCount}` };
+    }
+    const offset = typeof call.input.offset === 'number' && Number.isFinite(call.input.offset)
+      ? Math.max(1, Math.floor(call.input.offset))
+      : 1;
+    const limit = typeof call.input.limit === 'number' && Number.isFinite(call.input.limit)
+      ? Math.max(1, Math.floor(call.input.limit))
+      : 'default';
+    return { kind: 'read', path, sig: `read-line:${path}:${offset}:${limit}` };
+  }
+  if (call.name === 'list_files') {
+    const path = normRelPath(call.input.path ?? '');
+    const depth = typeof call.input.depth === 'number' && Number.isFinite(call.input.depth)
+      ? Math.floor(call.input.depth)
+      : 'default';
+    const ignored = call.input.include_ignored === true ? '1' : '0';
+    return { kind: 'list', path, sig: `list:${path}:${depth}:${ignored}` };
+  }
+  return null;
+}
+
+function preserveGuidesOf(text: string): string {
+  const preserved = [...text.matchAll(PRESERVE_GUIDE_LINE)].map((m) => m[0]);
+  return preserved.length ? `\n${preserved.join('\n')}` : '';
+}
+
+function pathMatches(filePath: string, mutated: string): boolean {
+  return filePath === mutated || filePath.startsWith(`${mutated}/`);
+}
 
 export interface PruneTurnResult {
   turns: Turn[];
@@ -80,7 +146,77 @@ export function pruneOldToolResults(
   config: PruneConfig = {},
 ): PruneTurnResult {
   const protect = config.protectRecentTurns ?? PRUNE_DEFAULTS.protectRecentTurns;
+  const dedupe = config.dedupeSuperseded ?? PRUNE_DEFAULTS.dedupeSuperseded;
   const cutoff = Math.max(viewStartIndex, turns.length - protect);
+
+  // Match each tool result to its preceding assistant ToolCall (keyed by turn+slot so reused call IDs never collide)
+  // and find later reads/listings/mutations that supersede older tool results.
+  const superseded = new Map<string, string>();
+  if (dedupe && cutoff > viewStartIndex) {
+    const callsById = new Map<string, ToolCall>();
+    const resolvedCall = new Map<string, ToolCall>();
+    const lastSeenSig = new Map<string, number>();
+    const mutatedAt: Array<{ idx: number; path: string; reason: 'overwritten' | 'deleted' | 'renamed' }> = [];
+    for (let idx = viewStartIndex; idx < turns.length; idx++) {
+      const t = turns[idx]!;
+      if (t.role === 'assistant') {
+        for (const c of t.calls) callsById.set(c.id, c);
+        continue;
+      }
+      if (t.role !== 'tool') continue;
+      for (let ri = 0; ri < t.results.length; ri++) {
+        const r = t.results[ri]!;
+        if (r.isError) continue;
+        const call = callsById.get(r.id);
+        if (!call) continue;
+        const slotKey = `${idx}:${ri}`;
+        resolvedCall.set(slotKey, call);
+        const rs = readSignature(call);
+        if (rs) {
+          if (rs.kind !== 'read' || !isNonSupersedingReadResult(r.content)) {
+            lastSeenSig.set(rs.sig, idx);
+          }
+        } else if (call.name === 'write_file') {
+          const p = normRelPath(call.input.path);
+          if (p) mutatedAt.push({ idx, path: p, reason: 'overwritten' });
+        } else if (call.name === 'delete_file') {
+          const p = normRelPath(call.input.path);
+          if (p) mutatedAt.push({ idx, path: p, reason: 'deleted' });
+        } else if (call.name === 'rename_file') {
+          const from = normRelPath(call.input.from);
+          if (from) mutatedAt.push({ idx, path: from, reason: 'renamed' });
+          const to = normRelPath(call.input.to);
+          if (to) mutatedAt.push({ idx, path: to, reason: 'overwritten' });
+        }
+      }
+    }
+    for (let idx = viewStartIndex; idx < cutoff; idx++) {
+      const t = turns[idx]!;
+      if (t.role !== 'tool') continue;
+      for (let ri = 0; ri < t.results.length; ri++) {
+        const r = t.results[ri]!;
+        if (r.isError || r.content.length < MIN_SUPERSEDED_CHARS) continue;
+        const slotKey = `${idx}:${ri}`;
+        const call = resolvedCall.get(slotKey);
+        if (!call) continue;
+        const rs = readSignature(call);
+        if (!rs) continue;
+        const latest = lastSeenSig.get(rs.sig);
+        if (latest !== undefined && latest > idx) {
+          const label = rs.kind === 'read' ? `read of /${rs.path}` : `listing of /${rs.path}`;
+          const verb = rs.kind === 'read' ? 're-read' : 'listed again';
+          superseded.set(slotKey, `[superseded: older ${label} (${verb} later in this conversation)]${preserveGuidesOf(r.content)}`);
+          continue;
+        }
+        if (rs.kind === 'read') {
+          const mut = mutatedAt.find((m) => m.idx > idx && pathMatches(rs.path, m.path));
+          if (mut) {
+            superseded.set(slotKey, `[superseded: older read of /${rs.path} (${mut.reason} later in this conversation)]${preserveGuidesOf(r.content)}`);
+          }
+        }
+      }
+    }
+  }
 
   let prunedResults = 0;
   let charsRemoved = 0;
@@ -89,7 +225,14 @@ export function pruneOldToolResults(
   const out = turns.map((turn, idx): Turn => {
     if (idx < viewStartIndex || idx >= cutoff || turn.role !== 'tool') return turn;
     let turnChanged = false;
-    const nextResults = turn.results.map((res): ToolResult => {
+    const nextResults = turn.results.map((res, ri): ToolResult => {
+      const stub = superseded.get(`${idx}:${ri}`);
+      if (stub !== undefined && stub.length < res.content.length) {
+        turnChanged = true;
+        prunedResults++;
+        charsRemoved += res.content.length - stub.length;
+        return { ...res, content: stub };
+      }
       const pruned = pruneToolText(res.content, config);
       if (pruned === null) return res;
       turnChanged = true;

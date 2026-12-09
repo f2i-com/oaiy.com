@@ -13,6 +13,79 @@ pub(in crate::chain) fn qsa_scores4(heads: usize) -> String {
         .replace("TOTAL", &total)
 }
 
+/// Subgroup-coalesced QSA block scores: 32 lanes collaborate per block `j` (`8` blocks per 256-thread workgroup),
+/// issuing 100% coalesced `vec4<f32>` loads across `pooled[j * d4 + lane]` and tiling `rtile` query rows (1 or 4)
+/// so prefill reads each pooled key once across `rtile` queries.
+pub(in crate::chain) fn qsa_scores4_sg(heads: usize, rtile: usize) -> String {
+    let mut body = String::new();
+    for rt in 0..rtile {
+        body.push_str(&format!("    let r{rt} = rbase + {rt}u;\n"));
+        body.push_str(&format!("    let vis{rt} = r{rt} < rows && j < (first + r{rt} + 1u) / ratio;\n"));
+        for h in 0..heads {
+            body.push_str(&format!("    var d{rt}_{h} = 0.0;\n"));
+        }
+    }
+    let any_vis = (0..rtile).map(|rt| format!("vis{rt}")).collect::<Vec<_>>().join(" || ");
+    body.push_str(&format!("    if ({any_vis}) {{\n"));
+    body.push_str("        for (var i = lane; i < d4; i += 32u) {\n");
+    body.push_str("            let v = pooled[j * d4 + i];\n");
+    for rt in 0..rtile {
+        for h in 0..heads {
+            body.push_str(&format!("            d{rt}_{h} += dot(qs[({rt}u * {heads}u + {h}u) * d4 + i], v);\n"));
+        }
+    }
+    body.push_str("        }\n");
+    body.push_str("    }\n");
+    for rt in 0..rtile {
+        for h in 0..heads {
+            body.push_str(&format!("    let s{rt}_{h} = subgroupAdd(d{rt}_{h});\n"));
+        }
+        let sum_expr = (0..heads).map(|h| format!("max(s{rt}_{h}, 0.0)")).collect::<Vec<_>>().join(" + ");
+        body.push_str(&format!(
+            "    if (lane == 0u && r{rt} < rows) {{ scores[r{rt} * nb + j] = select(neg_inf, ({sum_expr}) * scale, vis{rt}); }}\n"
+        ));
+    }
+    let qs_cap = rtile * heads * 64;
+    QSA_SCORES4_SG
+        .replace("HEADS", &heads.to_string())
+        .replace("RTILE", &rtile.to_string())
+        .replace("QSCAP", &qs_cap.to_string())
+        .replace("BODY\n", &body)
+}
+
+pub(in crate::chain) const QSA_SCORES4_SG: &str = r#"
+@group(0) @binding(0) var<storage, read> q: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> pooled: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read_write> scores: array<f32>;
+@group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
+
+var<workgroup> qs: array<vec4<f32>, QSCAP>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let rows = p[0].x;
+    let d4 = p[0].z / 4u;
+    let nb = p[0].w;
+    let first = p[1].x;
+    let ratio = p[1].y;
+    let scale = bitcast<f32>(p[1].z);
+    let rbase = wg.y * RTILEu;
+    let hd4 = HEADSu * d4;
+    let rcount = min(RTILEu, rows - rbase);
+    let total_q = rcount * hd4;
+    for (var i = li; i < total_q; i += 256u) {
+        qs[i] = q[rbase * hd4 + i];
+    }
+    workgroupBarrier();
+    let sg = li / 32u;
+    let lane = li % 32u;
+    let j = wg.x * 8u + sg;
+    if (j >= nb) { return; }
+    let neg_inf = bitcast<f32>(0xff800000u);
+BODY
+}
+"#;
+
 pub(in crate::chain) const QSA_SCORES4: &str = r#"
 @group(0) @binding(0) var<storage, read> q: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read> pooled: array<vec4<f32>>;
@@ -102,6 +175,63 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) i
     var acc = 0.0;
     for (var c = 0u; c < ratio; c++) { acc += raw[(b * ratio + c) * d + i] / f32(ratio); }
     pooled[b * d + i] = acc;
+}
+"#;
+
+/// Fused incremental QSA block key pooling + RMSNorm (`w`) + partial NeoX RoPE (`table`) for blocks
+/// `[from_block, from_block + count)`. Matches `qsa_pool` -> `rmsnorm_rows` -> `rope_partial_rows`.
+/// `p[0]`: from_block, count, ratio, d (<= 256); `p[1]`: rot (even, <= d), eps_bits.
+pub(in crate::chain) const QSA_POOL_NORM_ROPE: &str = r#"
+@group(0) @binding(0) var<storage, read> raw: array<f32>;
+@group(0) @binding(1) var<storage, read> w: array<f32>;
+@group(0) @binding(2) var<storage, read> table: array<f32>;
+@group(0) @binding(6) var<storage, read_write> out: array<f32>;
+@group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
+
+var<workgroup> tmp: array<f32, 256>;
+var<workgroup> ss: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) i: u32) {
+    let from_b = p[0].x;
+    let count = p[0].y;
+    let ratio = p[0].z;
+    let d = p[0].w;
+    let rot = p[1].x;
+    let eps = bitcast<f32>(p[1].y);
+    let idx = wg.x + wg.y * 65535u;
+    if (idx >= count) { return; }
+    let b = from_b + idx;
+    var acc = 0.0;
+    if (i < d) {
+        for (var c = 0u; c < ratio; c++) {
+            acc += raw[(b * ratio + c) * d + i] / f32(ratio);
+        }
+    }
+    ss[i] = acc * acc;
+    workgroupBarrier();
+    for (var s = 128u; s > 0u; s >>= 1u) {
+        if (i < s) { ss[i] += ss[i + s]; }
+        workgroupBarrier();
+    }
+    let inv = inverseSqrt(ss[0] / f32(d) + eps);
+    if (i < d) {
+        tmp[i] = acc * inv * w[i];
+    }
+    workgroupBarrier();
+    let half = rot / 2u;
+    let base = b * d;
+    if (i < half) {
+        let tr = b * rot + 2u * i;
+        let sn = table[tr];
+        let cs = table[tr + 1u];
+        let a = tmp[i];
+        let bv = tmp[i + half];
+        out[base + i] = a * cs - bv * sn;
+        out[base + i + half] = a * sn + bv * cs;
+    } else if (i >= rot && i < d) {
+        out[base + i] = tmp[i];
+    }
 }
 "#;
 
@@ -400,6 +530,127 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
         if (kept[i] == 1u) {
             list[r * keep + slot] = i;
             slot += 1u;
+        }
+    }
+}
+"#;
+
+/// 4-pass 256-bin radix histogram top-`keep` selection using `enable subgroups` parallel prefix sums.
+/// Replaces both the 78-barrier bitonic sort (`QSA_SELECT`, 1025..=4096 blocks) and the 32-pass bitwise
+/// scan (`QSA_SELECT_WIDE`, >4096 blocks) with exact bit-for-bit identical ascending output (ties broken
+/// by lowest block index). `p[0]`: rows, nb, first, ratio; `p[1]`: keep.
+pub(in crate::chain) const QSA_SELECT_RADIX: &str = r#"
+@group(0) @binding(0) var<storage, read> scores: array<f32>;
+@group(0) @binding(6) var<storage, read_write> list: array<u32>;
+@group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
+
+var<workgroup> hist: array<atomic<u32>, 256>;
+var<workgroup> warp_a: array<u32, 8>;
+var<workgroup> warp_e: array<u32, 8>;
+var<workgroup> st: array<u32, 4>;
+
+fn sort_key(f: f32) -> u32 {
+    let u = bitcast<u32>(f);
+    return select(u | 0x80000000u, ~u, (u >> 31u) == 1u);
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t: u32) {
+    let nb = p[0].y;
+    let first = p[0].z;
+    let ratio = p[0].w;
+    let keep = p[1].x;
+    let r = wg.x;
+    let visible = min((first + r + 1u) / ratio, nb);
+    let per = (visible + 255u) / 256u;
+    let lo = min(t * per, visible);
+    let hi = min(lo + per, visible);
+    if (visible <= keep) {
+        for (var i = lo; i < hi; i++) { list[r * keep + i] = i; }
+        return;
+    }
+    let sg = t / 32u;
+    let lane = t % 32u;
+    let row_base = r * nb;
+    if (t == 0u) {
+        st[0] = 0u;
+        st[1] = keep;
+    }
+    workgroupBarrier();
+    for (var pass_idx = 0u; pass_idx < 4u; pass_idx++) {
+        let shift = 24u - pass_idx * 8u;
+        let mask_hi = select(0xffffffffu << (shift + 8u), 0u, pass_idx == 0u);
+        let pref = st[0];
+        let rem = st[1];
+        atomicStore(&hist[t], 0u);
+        workgroupBarrier();
+        for (var i = t; i < visible; i += 256u) {
+            let key = sort_key(scores[row_base + i]);
+            if ((key & mask_hi) == pref) {
+                atomicAdd(&hist[(key >> shift) & 0xffu], 1u);
+            }
+        }
+        workgroupBarrier();
+        let c = atomicLoad(&hist[255u - t]);
+        let inc = subgroupInclusiveAdd(c);
+        if (lane == 31u) { warp_a[sg] = inc; }
+        workgroupBarrier();
+        if (sg == 0u) {
+            let wv = select(0u, warp_a[lane], lane < 8u);
+            let wp = subgroupExclusiveAdd(wv);
+            if (lane < 8u) { warp_a[lane] = wp; }
+        }
+        workgroupBarrier();
+        let total_inc = inc + warp_a[sg];
+        let total_exc = total_inc - c;
+        if (total_exc < rem && total_inc >= rem) {
+            let bucket = 255u - t;
+            st[0] = pref | (bucket << shift);
+            st[1] = rem - total_exc;
+        }
+        workgroupBarrier();
+    }
+    let least = st[0];
+    var above = 0u;
+    var equal = 0u;
+    for (var i = lo; i < hi; i++) {
+        let key = sort_key(scores[row_base + i]);
+        if (key > least) { above += 1u; } else if (key == least) { equal += 1u; }
+    }
+    let exc_a = subgroupExclusiveAdd(above);
+    let exc_e = subgroupExclusiveAdd(equal);
+    if (lane == 31u) {
+        warp_a[sg] = exc_a + above;
+        warp_e[sg] = exc_e + equal;
+    }
+    workgroupBarrier();
+    if (sg == 0u) {
+        let wa = select(0u, warp_a[lane], lane < 8u);
+        let we = select(0u, warp_e[lane], lane < 8u);
+        let pa = subgroupExclusiveAdd(wa);
+        let pe = subgroupExclusiveAdd(we);
+        if (lane == 7u) { st[2] = keep - (pa + wa); }
+        if (lane < 8u) {
+            warp_a[lane] = pa;
+            warp_e[lane] = pe;
+        }
+    }
+    workgroupBarrier();
+    let wanted_equals = st[2];
+    var before = exc_e + warp_e[sg];
+    var slot = (exc_a + warp_a[sg]) + min(before, wanted_equals);
+    let out_base = r * keep;
+    for (var i = lo; i < hi; i++) {
+        let key = sort_key(scores[row_base + i]);
+        if (key > least) {
+            list[out_base + slot] = i;
+            slot += 1u;
+        } else if (key == least) {
+            if (before < wanted_equals) {
+                list[out_base + slot] = i;
+                slot += 1u;
+            }
+            before += 1u;
         }
     }
 }

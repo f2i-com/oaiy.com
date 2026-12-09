@@ -93,15 +93,47 @@ describe('tool rules', () => {
     expect(JSON.stringify(fake.bodies[0])).not.toContain('create_voice');
   });
 
-  it('a small context window gets the core tools without the video editing ones', async () => {
+  it('loads media and video editing tools on demand, and omits them on small context windows', async () => {
     const names = (body: Record<string, unknown>) => (body.tools as Array<{ function: { name: string } }>).map((t) => t.function.name);
+    // Small context window (< 16k): stays lean even when the request is about video.
     const small = fakeProvider('openai', [{ text: 'hi' }]);
-    await setup({ ...LOCAL, contextTokens: 12_000 }).agent.run('hello', () => {});
+    await setup({ ...LOCAL, contextTokens: 12_000 }).agent.run('trim this video clip', () => {});
     expect(names(small.bodies[0])).toContain('read_file');
     expect(names(small.bodies[0])).not.toContain('media_compose');
-    const large = fakeProvider('openai', [{ text: 'hi' }]);
+    expect(names(small.bodies[0])).not.toContain('video_project');
+    expect(names(small.bodies[0])).not.toContain('edit_image');
+
+    // Larger window on a plain coding task: stays lean without unused media/video editing schemas.
+    const plain = fakeProvider('openai', [{ text: 'hi' }]);
     await setup({ ...LOCAL, contextTokens: 32_000 }).agent.run('hello', () => {});
-    expect(names(large.bodies[0])).toEqual(expect.arrayContaining(['media_info', 'video_frames', 'video_split', 'media_compose']));
+    expect(names(plain.bodies[0])).not.toContain('media_compose');
+    expect(names(plain.bodies[0])).not.toContain('video_project');
+    expect(names(plain.bodies[0])).not.toContain('edit_image');
+
+    // Image-only workspace loads image editing tools without pulling in heavy video timeline schemas.
+    const imgFake = fakeProvider('openai', [{ text: 'hi' }]);
+    const imgSetup = setup({ ...LOCAL, contextTokens: 16_000 });
+    imgSetup.vfs.writeFile('/logo.png', new Uint8Array([137, 80, 78, 71]));
+    await imgSetup.agent.run('hello', () => {});
+    expect(names(imgFake.bodies[0])).toEqual(expect.arrayContaining(['edit_image', 'media_info']));
+    expect(names(imgFake.bodies[0])).not.toContain('video_project');
+    expect(names(imgFake.bodies[0])).not.toContain('apply_lipsync');
+
+    // A video request (or a workspace with a video clip) unlocks the full video editing toolkit — even on a 16k window.
+    const videoReq = fakeProvider('openai', [{ text: 'hi' }]);
+    await setup({ ...LOCAL, contextTokens: 16_000 }).agent.run('trim this video clip and add subtitles', () => {});
+    expect(names(videoReq.bodies[0])).toEqual(
+      expect.arrayContaining(['media_info', 'video_frames', 'video_split', 'media_compose', 'edit_image', 'inspect_video', 'check_lipsync', 'apply_lipsync', 'video_project']),
+    );
+
+    // Calling guide(topic: "video") mid-conversation unlocks the editing tools from the next step on.
+    const guided = fakeProvider('openai', [
+      { calls: [{ name: 'guide', input: { topic: 'video' } }] },
+      { text: 'ok' },
+    ]);
+    await setup({ ...LOCAL, contextTokens: 32_000 }).agent.run('hello', () => {});
+    expect(names(guided.bodies[0])).not.toContain('video_project');
+    expect(names(guided.bodies[1])).toEqual(expect.arrayContaining(['media_info', 'video_frames', 'video_split', 'media_compose', 'video_project', 'edit_image']));
   });
 
   it('keeps the system prompt short: the guides and the app tools come when the work needs them', async () => {
@@ -184,7 +216,7 @@ describe('tool rules', () => {
       ]);
       const events: AgentEvent[] = [];
       await make(vfs).run('hello', (e) => events.push(e));
-      expect(names(fake.bodies[0]).sort()).toEqual(['append_file', 'edit_file', 'find_tools', 'grep', 'guide', 'list_files', 'read_file', 'update_plan', 'use_tool', 'write_file']);
+      expect(names(fake.bodies[0]).sort()).toEqual(['append_file', 'delete_file', 'edit_file', 'find_tools', 'grep', 'guide', 'list_files', 'read_file', 'rename_file', 'update_plan', 'use_tool', 'write_file']);
       for (const body of fake.bodies.slice(1)) {
         expect(names(body)).toEqual(names(fake.bodies[0]));
         expect(system(body)).toBe(system(fake.bodies[0]));
@@ -328,8 +360,10 @@ describe('tool rules', () => {
     await agent.run('make a short film', (e) => events.push(e));
     expect(events.find((e) => e.type === 'error')).toBeUndefined();
     const system = JSON.stringify(fake.bodies[0].messages);
-    expect(system).toContain('Every video is made from a plan (update_plan first) and a script, however short or vague the request');
-    expect(system).toContain('The script is written first in video/NAME/script.md');
+    expect(system).toContain('Plan and script videos first');
+    expect(system).toContain('video/NAME/script.md');
+    expect(system).toContain('End frame (optional');
+    expect(system).toContain('review_video');
     expect(system).not.toContain('Review each frame');
   });
 
@@ -343,7 +377,7 @@ describe('tool rules', () => {
     // Every video is planned and scripted; a vague request becomes a short scene of several shots.
     expect(system).toContain('Every video the user asks for is made from a plan and a script, however short or vague the request');
     expect(system).toContain('told in 3 to 6 shots of varied framing');
-    expect(system).toContain('Only when the user asks for exactly one clip is it a single shot.');
+    expect(system).toContain('Only when the user asks for exactly one clip is it a single shot');
     // Each shot is a cut or continuous (the motion flowing on from the clip before), the agent's choice.
     expect(system).toContain('Joins: cut (a new framing, place or moment), or continuous from shot 2');
     // One art style for the whole video, carried by every picture's prompt and checked by the reviewer.
@@ -364,18 +398,20 @@ describe('tool rules', () => {
     // Reference images with neutral faces on blank white; the frames give the expressions, and props are made first.
     expect(system).toContain('facing the camera with a neutral expression, on a blank white background');
     expect(system).toContain('never left neutral');
-    expect(system).toContain("a. Each character's reference image (frame: character; neutral expression, blank white background) and saved voice, and each prop's reference image");
+    expect(system).toContain("a. Each character's reference image (frame: character; neutral expression, blank white background) and saved voice, and each key prop's reference image");
     // Each scene's empty background; every picture reviewed as it is made, and made again when sent back.
     expect(system).toContain('a Background line: the empty place');
     expect(system).toContain("b. Each scene's background (frame: background, scene: its number)");
     expect(system).toMatch(/Every picture saved in the video's folder is reviewed as soon as it is made, before anything else.*A picture sent back is made again at the same path/);
-    // The start frame made new from the background and references; the end frame an edit of the start frame.
+    // The start frame made new from the background and references; the optional end frame an edit of the start frame.
     expect(system).toMatch(/c\. Then shot by shot, in order\. Its start frame \(frame: start, shot: its number\).*made new with generate_image from the scene's background.*Never use a character's or prop's reference image itself as a frame\./);
-    expect(system).toContain('Then its end frame (frame: end, shot: its number), from its End frame line, made by editing the start frame: give the start frame as the first reference image');
-    expect(system).toContain("d. Then that shot's clip, from its two passed frames and its Video and Dialogue lines, before the next shot.");
-    // Every shot ends on its own end frame, and its Video line tells the motion between the two.
-    expect(system).toContain('Every shot has one, and it differs from the start frame.');
-    expect(system).toContain('Video: the motion from the start frame to the end frame, in order');
+    expect(system).toContain('make its optional end frame (frame: end, shot: its number) by editing the start frame: give the start frame as the first reference image');
+    expect(system).toContain('save_last_frame');
+    expect(system).toContain('review_video');
+    // End frames are optional, and Video describes chronological motion forward (or to the end frame when used).
+    expect(system).toContain('End frame: optional');
+    expect(system).toContain('Video: the motion from the start frame forward (or to the end frame when one is used), in order');
+    expect(system).toContain('Comedy & storytelling craft:');
   });
 
   it('write_file needs a full read before it replaces an existing file', async () => {
@@ -1078,6 +1114,7 @@ describe('tool rules', () => {
     expect(thrice.bodies).toHaveLength(3);
     expect(contractNote(said)).toBe('[OAIY] Your last reply called edit_file without path, so nothing in it ran. Call it again with every parameter it needs (path, old_string, new_string), each as its tool describes it.');
     expect(contractNote('tool_contract_error: tool read_file: $.offset: expected "integer"; required arguments: ["path"]; no tool from this batch was executed')).toContain('called read_file with offset: expected "integer", so nothing in it ran');
+    expect(contractNote('tool_contract_error: tool video_project: $.action: value outside enum (allowed: "init", "status"); required arguments: ["action"]; no tool from this batch was executed')).toContain('value outside enum (allowed: "init", "status")');
     expect(contractNote('tool_contract_error: unexpected suffix after tool call; no tool from this batch was executed')).toBe("[OAIY] Your last reply's tool call could not be run, so nothing in it ran (unexpected suffix after tool call). Write the call again as its tool describes it.");
   });
 
@@ -1280,6 +1317,24 @@ describe('the plan, step by step until it is done', () => {
     expect(planChanges(next, readPlan({ items: [{ text: 'b', status: 'done' }, { text: 'a', status: 'done' }] }, next)).done).toEqual([0]);
     // A new plan, or one for another goal: its steps done from the start were not finished by it.
     expect(planChanges(null, readPlan({ items: [{ text: 'x', status: 'done' }] })).done).toEqual([]);
+    // update_plan omits strict enum constraints so local models writing "in_progress"/"completed" normalize cleanly.
+    const planSpec = TOOLS.find((t) => t.name === 'update_plan')!;
+    const planProps = planSpec.parameters.properties as Record<string, any>;
+    expect(planProps.status.enum).toBeUndefined();
+    expect(planProps.items.items.properties.status.enum).toBeUndefined();
+    expect(planProps.items.items.required).toEqual(['text']);
+    expect(
+      readPlan({
+        goal: 'g',
+        items: [
+          { text: 'a', status: 'completed' },
+          { text: 'b', status: 'in_progress' },
+          { text: 'c', status: 'in-progress' },
+          { text: 'd', status: 'skipped' },
+          { text: 'e' },
+        ],
+      }).items.map((i) => i.status),
+    ).toEqual(['done', 'active', 'active', 'done', 'pending']);
     expect(planChanges(plan, readPlan({ goal: 'other', items: [{ text: 'a', status: 'done' }] })).done).toEqual([]);
   });
 

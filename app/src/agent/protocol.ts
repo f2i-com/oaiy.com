@@ -42,6 +42,8 @@ export interface ToolResult {
   check?: { root: string; ok: boolean; text: string };
   /** Pictures generate_image made for a scripted video, for the agent to have reviewed; not sent to the model. */
   review?: FrameReview[];
+  /** Clips generate_video made, for the agent to split into frames and verify automatically; not sent to the model. */
+  videoReview?: VideoReview[];
   /** The tool started calls (SessionTool.startsCalls, asked of what it answered itself, before any flow's note); not sent to the model. */
   startedCalls?: boolean;
   /** VFS path where full verbatim tool output was spilled when it exceeded the inline budget; not sent to the model. */
@@ -58,6 +60,26 @@ export interface FrameReview {
   references: string[];
   /** The story's folder (where script.md is; '' for the project root). */
   story: string;
+  /** What the try before it was sent back for, to check it is fixed. */
+  fix?: string;
+  /** The user flagged it as wrong: what they said, or true when they said nothing. */
+  flagged?: string | true;
+}
+
+/** A video clip to split into sampled frames and verify against its inputs/script. */
+export interface VideoReview {
+  path: string;
+  shot?: string;
+  prompt?: string;
+  startImage?: string;
+  endImage?: string;
+  say?: string;
+  soundtrack?: string;
+  model?: string;
+  /** Desired number of evenly spaced sampled frames (default 6, range 3..12). */
+  frameCount?: number;
+  /** The story's folder (where script.md is; '' when at project root or standalone). */
+  story: string | null;
   /** What the try before it was sent back for, to check it is fixed. */
   fix?: string;
   /** The user flagged it as wrong: what they said, or true when they said nothing. */
@@ -218,7 +240,7 @@ function openAIImage(image: ImagePart): unknown {
   return { type: 'image_url', image_url: { url: `data:${image.mediaType};base64,${image.data}` } };
 }
 
-function openAIMessages(system: string, turns: Turn[], includeReasoning = false): unknown[] {
+function openAIMessages(system: string, turns: Turn[], includeReasoning: boolean | 'when-present' = false): unknown[] {
   const out: unknown[] = [{ role: 'system', content: system }];
   let lastUserIdx = -1;
   if (includeReasoning) {
@@ -246,9 +268,12 @@ function openAIMessages(system: string, turns: Turn[], includeReasoning = false)
       const message: Record<string, unknown> = { role: 'assistant', content: turn.text || (turn.calls.length ? null : '') };
       if (turn.calls.length) {
         message.tool_calls = turn.calls.map((c) => ({ id: c.id, type: 'function', function: { name: c.name, arguments: JSON.stringify(c.input) } }));
-        // DeepSeek Reasoner requires `reasoning_content` on assistant tool-call turns within the active user turn.
-        if (includeReasoning && i > lastUserIdx) {
+        // DeepSeek Reasoner requires `reasoning_content` (even empty) on active-turn tool-call turns;
+        // OAIY's engine replays non-empty active-turn reasoning (e.g. Qwen4 interleaved thinking + warm KV cache).
+        if (includeReasoning === true && i > lastUserIdx) {
           message.reasoning_content = turn.thinking ?? '';
+        } else if (includeReasoning === 'when-present' && i > lastUserIdx && turn.thinking) {
+          message.reasoning_content = turn.thinking;
         }
       }
       out.push(message);
@@ -379,6 +404,27 @@ export function thinksAs(provider: ThinkingProvider): ThinksAs {
   return provider.serverKind === 'ollama' ? 'effort' : provider.serverKind === 'lmstudio' ? 'lmstudio' : 'template';
 }
 
+/** True when `provider` is backed by OAIY's own engine (direct local or routed OAIY Network worker). */
+export function isOaiyLike(provider: ThinkingProvider): boolean {
+  return thinksAs(provider) === 'oaiy';
+}
+
+/** True when `provider` is backed by a local/self-hosted engine, even when routed through a `type: 'custom'` gateway. */
+export function isLocalLike(provider: ThinkingProvider): boolean {
+  if (provider.type === 'local') return true;
+  const kind = thinksAs(provider);
+  return kind === 'oaiy' || kind === 'effort' || kind === 'lmstudio' || kind === 'template';
+}
+
+/** Whether OpenAI-format requests for `provider` replay active-turn `reasoning_content` on tool calls. */
+export function replaysReasoning(provider: Pick<ProviderConfig, 'type' | 'serverKind' | 'baseUrl' | 'modelId'> & { thinksAs?: ThinksAs }): boolean | 'when-present' {
+  if (provider.type === 'anthropic') return false;
+  const url = provider.baseUrl ?? '';
+  const model = provider.modelId ?? '';
+  if (/deepseek/i.test(url) || /deepseek[-_]?(?:r1|reasoner)/i.test(model)) return true;
+  return isOaiyLike(provider) ? 'when-present' : false;
+}
+
 /**
  * What a Chat Completions request says of the model's thinking. OAIY's engine: `reasoning_effort` (`low` as
  * LOW_EFFORT) and, where it may think, `thinking.budget_tokens` (with `type: enabled` where it is asked to think;
@@ -421,7 +467,7 @@ export function proseFields(provider: ThinkingProvider, options: Pick<RequestOpt
  * compacted. Nothing to an API: OpenAI's reasoning models refuse a temperature.
  */
 export function variedFields(provider: ThinkingProvider, options: Pick<RequestOptions, 'varied'>): Record<string, unknown> {
-  if (!options.varied || (thinksAs(provider) !== 'oaiy' && provider.type !== 'local')) return {};
+  if (!options.varied || !isLocalLike(provider)) return {};
   return { temperature: 1, seed: Math.floor(Math.random() * 2 ** 31) };
 }
 
@@ -475,7 +521,11 @@ export async function sendTurn(
     const outcome = await postStreamed(provider, url, body, options, (event) => stream.accept(event));
     return decodeAnthropic(outcome.streamed ? stream.result() : outcome.data, outcome.streamed ? stream.parseErrors : undefined);
   }
-  const includeReasoning = /deepseek/i.test(url) || /deepseek[-_]?(?:r1|reasoner)/i.test(model);
+  const includeReasoning = /deepseek/i.test(url) || /deepseek[-_]?(?:r1|reasoner)/i.test(model)
+    ? true
+    : isOaiyLike(provider)
+      ? 'when-present'
+      : false;
   const body: Record<string, unknown> = {
     // Following OAIY's Engines: no model named, so the engine uses the one chosen there (naming the last one seen would load it back).
     ...(followsEngine ? {} : { model }),

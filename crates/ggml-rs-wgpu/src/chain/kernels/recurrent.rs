@@ -704,3 +704,68 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) i
     out[o] = core * inv * nm[i] * gate;
 }
 "#;
+
+/// Fused [`DELTA_NET_NORM_SG_128`] + Q8_0 quantization of `out` into `q` (binding 7) for decode and
+/// few-row checks (`DK = 128` = 4 subgroups of 32 lanes, each subgroup quantizing one exact 32-element
+/// Q8_0 block with zero extra barriers). `p[0]`: `nv`, `xs_at`, `eps.to_bits()`, `sigmoid_gate`.
+pub(in crate::chain) const DELTA_NET_NORM_SG_128_Q8: &str = r#"
+@group(0) @binding(1) var<storage, read> zz: array<f32>;
+@group(0) @binding(5) var<storage, read> nm: array<f32>;
+@group(0) @binding(6) var<storage, read_write> out: array<f32>;
+@group(0) @binding(7) var<storage, read_write> q: array<u32>;
+@group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
+
+const DK: u32 = 128u;
+var<workgroup> wpart: array<f32, 4>;
+
+@compute @workgroup_size(128)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) i: u32, @builtin(subgroup_invocation_id) lane: u32, @builtin(subgroup_id) sgi: u32) {
+    let nv = p[0].x;
+    let xs_at = p[0].y;
+    let eps = bitcast<f32>(p[0].z);
+    let sig = p[0].w;
+    let head = wg.y * nv + wg.x;
+    let o = head * DK + i;
+    let core = out[o];
+    let ws = subgroupAdd(core * core);
+    if (lane == 0u) { wpart[sgi] = ws; }
+    workgroupBarrier();
+    let total = (wpart[0] + wpart[1]) + (wpart[2] + wpart[3]);
+    let inv = 1.0 / sqrt(total / f32(DK) + eps);
+    let zv = zz[o];
+    var gate = zv / (1.0 + exp(-zv));
+    if (sig != 0u) { gate = 1.0 / (1.0 + exp(-zv)); }
+    let v = core * inv * nm[i] * gate;
+    out[o] = v;
+    var amax = abs(v);
+    amax = max(amax, subgroupShuffleXor(amax, 1u));
+    amax = max(amax, subgroupShuffleXor(amax, 2u));
+    amax = max(amax, subgroupShuffleXor(amax, 4u));
+    amax = max(amax, subgroupShuffleXor(amax, 8u));
+    amax = max(amax, subgroupShuffleXor(amax, 16u));
+    let d = amax / 127.0;
+    let id = select(0.0, 1.0 / d, d > 0.0);
+    let qv = clamp(i32(round(v * id)), -127, 127);
+    let qb = bitcast<u32>(qv) & 0xffu;
+    let q1 = subgroupShuffleXor(qb, 1u);
+    let q2 = subgroupShuffleXor(qb, 2u);
+    let q3 = subgroupShuffleXor(q1, 2u);
+    let b = head * 4u + sgi;
+    if ((lane & 3u) == 0u) {
+        q[b * 8u + (lane >> 2u)] = qb | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+    }
+    var hs = qv;
+    hs += subgroupShuffleXor(hs, 1u);
+    hs += subgroupShuffleXor(hs, 2u);
+    hs += subgroupShuffleXor(hs, 4u);
+    hs += subgroupShuffleXor(hs, 8u);
+    let other = subgroupShuffleXor(hs, 16u);
+    if (lane == 0u) {
+        let at = (xs_at + b) * 4u;
+        q[at] = bitcast<u32>(d);
+        q[at + 1u] = bitcast<u32>(d * f32(hs));
+        q[at + 2u] = bitcast<u32>(d * f32(other));
+        q[at + 3u] = 0u;
+    }
+}
+"#;

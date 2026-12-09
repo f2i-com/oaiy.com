@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NetGate } from '../../src/gate/netgate';
-import { EMPTY_MEDIA, createVoice, discoverOaiy, generate3dModel, generateImage, generateMusic, generateSoundEffect, generateSpeech, generateVideo, mediaAbilities, mediaBase, mediaReady, mergeDiscovered, readDiscovery, speechModelFor } from '../../src/agent/media';
-import { mediaTools, runTool, type ToolContext } from '../../src/agent/tools';
+import { EMPTY_MEDIA, createVoice, defaultImageEditModel, discoverOaiy, generate3dModel, generateImage, generateMusic, generateSoundEffect, generateSpeech, generateVideo, mediaAbilities, mediaBase, mediaReady, mergeDiscovered, readDiscovery, speechModelFor } from '../../src/agent/media';
+import { mediaDefaultsNote, mediaTools, runTool, type ToolContext } from '../../src/agent/tools';
 import { Vfs } from '../../src/vfs/vfs';
 
 // oaiy-studio's discovery document, as it answers /v1/discovery (trimmed).
@@ -61,7 +61,7 @@ describe('OAIY discovery', () => {
       models: ['qwen3.8-27b', 'qwen3.5-9b'],
       default: 'qwen3.8-27b',
       contextTokens: 32768,
-      details: [{ id: 'qwen3.8-27b', default: true, loaded: false, egpu: false }, { id: 'qwen3.5-9b', default: false, loaded: false, egpu: false }],
+      details: [{ id: 'qwen3.8-27b', default: true, loaded: false, egpu: false, vision: false }, { id: 'qwen3.5-9b', default: false, loaded: false, egpu: false }],
       // an OAIY from before the eGPU was said: none
       egpu: { available: false, enabled: false, engine: undefined, state: undefined, model: undefined },
     });
@@ -95,13 +95,36 @@ describe('OAIY discovery', () => {
     expect(readDiscovery({ ...DOC, egpu: { available: false } }, 'http://127.0.0.1:8080').llm.egpu).toMatchObject({ available: false, enabled: false });
   });
 
-  it('keeps the key and a chosen model that still exists when found again', () => {
+  it('follows engine defaults unless pinned, and drops a pin once the model disappears', () => {
     const found = readDiscovery(DOC, 'http://127.0.0.1:8080').media;
-    const merged = mergeDiscovered({ ...found, apiKey: 'k', imageModel: 'sdxl-base', videoModel: 'gone', model3dModel: 'gone too' }, found);
-    expect(merged.apiKey).toBe('k');
-    expect(merged.model3dModel).toBe('pixal3d');
-    expect(merged.imageModel).toBe('sdxl-base');
-    expect(merged.videoModel).toBe('ltx-2.3');
+    // Unpinned (including legacy settings without pinnedModels): adopts the engine's new default even when the old model still exists.
+    const followed = mergeDiscovered({ ...found, apiKey: 'k', imageModel: 'sdxl-base', videoModel: 'gone', model3dModel: 'gone too' }, found);
+    expect(followed.apiKey).toBe('k');
+    expect(followed.imageModel).toBe('qwen-image-turbo-q4');
+    expect(followed.videoModel).toBe('ltx-2.3');
+    expect(followed.model3dModel).toBe('pixal3d');
+    expect(followed.pinnedModels).toBeUndefined();
+
+    // Explicitly pinned in Agent Settings: kept while still listed, cleared if removed.
+    const pinned = mergeDiscovered(
+      { ...found, apiKey: 'k', imageModel: 'sdxl-base', videoModel: 'gone', pinnedModels: { image: true, video: true } },
+      found,
+    );
+    expect(pinned.imageModel).toBe('sdxl-base');
+    expect(pinned.videoModel).toBe('ltx-2.3');
+    expect(pinned.pinnedModels).toEqual({ image: true });
+
+    // Changing the engine's default updates unpinned kinds immediately while preserving pinned ones.
+    const switchedDoc = {
+      ...DOC,
+      defaults: { ...DOC.defaults, image: 'sdxl-base' },
+      models: {
+        ...DOC.models,
+        image: DOC.models.image.map((m) => ({ ...m, default: m.id === 'sdxl-base' })),
+      },
+    };
+    const switched = readDiscovery(switchedDoc, 'http://127.0.0.1:8080').media;
+    expect(mergeDiscovered(followed, switched).imageModel).toBe('sdxl-base');
   });
 
   it('says why when OAIY will not answer this page, needs a key, or is not there', async () => {
@@ -332,6 +355,24 @@ describe('media requests', () => {
     // Without the service's tools, the agent is told where they come from.
     const none = await runTool({ id: '3', name: 'upscale_image', input: { image: 'art/knight.jpg', path: 'x.png' } }, { ...ctx, media: () => ({ ...found, upscaleModels: [] }) });
     expect(none.isError && none.content).toContain('Real-ESRGAN');
+
+    // upscale_video posts to /v1/videos/upscale, polls /v1/videos/{id}, downloads /content.
+    vfs.writeFile('/clips/clip.mp4', new Uint8Array([0, 0, 0, 24]), { parents: true });
+    const vsent: Array<{ url: string; method: string; body?: Record<string, unknown> }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: unknown, init?: RequestInit) => {
+      const u = String(url);
+      const method = init?.method ?? 'GET';
+      vsent.push({ url: u, method, body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined });
+      if (u.endsWith('/v1/videos/upscale') && method === 'POST') return json({ id: 'up1', status: 'queued', progress: 0 });
+      if (u.endsWith('/v1/videos/up1') && method === 'GET') return json({ id: 'up1', status: 'completed', progress: 100, model: 'real-esrgan-x4plus', size: '1664x960', seconds: '2.3' });
+      if (u.endsWith('/v1/videos/up1/content')) return new Response(new Uint8Array([9, 8, 7, 6]), { status: 200 });
+      throw new Error(`unexpected fetch ${method} ${u}`);
+    }));
+    const vup = await runTool({ id: '4', name: 'upscale_video', input: { video: 'clips/clip.mp4', path: 'clips/clip@2x' } }, ctx);
+    expect(vup.isError).toBe(false);
+    expect(vsent[0]).toEqual({ url: 'http://127.0.0.1:8080/v1/videos/upscale', method: 'POST', body: { video: { data: 'AAAAGA==', format: 'mp4' }, scale: 2 } });
+    expect(vup.content).toContain('Saved /clips/clip@2x.mp4 (1664x960,');
+    expect(Array.from(vfs.readBytes('/clips/clip@2x.mp4'))).toEqual([9, 8, 7, 6]);
   });
 
   it('reports a failed job with the service\'s reason', async () => {
@@ -344,7 +385,7 @@ describe('media tools', () => {
   it('are offered only when a service is set up, with the models described', () => {
     expect(mediaTools(EMPTY_MEDIA)).toEqual([]);
     const tools = mediaTools(readDiscovery(DOC, 'http://127.0.0.1:8080').media);
-    expect(tools.map((t) => t.name)).toEqual(['generate_image', 'generate_video', 'generate_speech', 'create_voice', 'generate_music', 'generate_sound_effect', 'generate_3d_model', 'remove_background', 'upscale_image', 'review_frame']);
+    expect(tools.map((t) => t.name)).toEqual(['generate_image', 'generate_video', 'generate_speech', 'create_voice', 'generate_music', 'generate_sound_effect', 'generate_3d_model', 'remove_background', 'upscale_image', 'upscale_video', 'review_frame', 'review_video']);
     expect(tools[8].description).toContain('Pictures up to 4 megapixels.');
     expect(tools[5].description).toContain('moss-soundeffect (default): up to 30 s');
     // A 3D model is made from a picture of the object alone, made first.
@@ -361,22 +402,24 @@ describe('media tools', () => {
     expect(Object.keys((tools[6].parameters as { properties: Record<string, unknown> }).properties)).toEqual(['image', 'path', 'faces', 'resolution', 'seed']);
     expect(tools[2].description).toContain('Voices: Narrator, alloy, onyx. Saved: Narrator (A deep, calm male narrator).');
     expect(tools[4].description).toContain('minimax-music3 (default): up to 360 s');
-    expect(Object.keys((tools[1].parameters as { properties: Record<string, unknown> }).properties)).toEqual(expect.arrayContaining(['end_image', 'say', 'voice', 'soundtrack']));
-    expect(tools[1].description).toMatch(/start frame and an end frame, and gets both.*generate_image .*reference_images.*start_image and end_image/);
+    expect(Object.keys((tools[1].parameters as { properties: Record<string, unknown> }).properties)).toEqual(expect.arrayContaining(['end_image', 'audio', 'shot', 'save_last_frame', 'say', 'voice', 'soundtrack']));
+    expect(tools[1].description).toContain('`start_image` only (no `end_image` needed!)');
+    expect(tools[1].description).toContain('`start_image` + optional `end_image`');
     expect(tools[1].description).toContain('Only one person may be in the frame while someone speaks');
     expect(tools[1].description).toContain('Keep every clip to 5 seconds or less');
-    expect(tools[1].description).toContain('The prompt describes the motion that takes the start frame to the end frame, in order');
+    expect(tools[1].description).toContain('chronological physical motion beats in order');
     expect(tools[1].description).toContain('make each clip from its shot in the script');
     expect(tools[1].description).toContain('Give negative_prompt with what must not appear');
     expect(Object.keys((tools[1].parameters as { properties: Record<string, unknown> }).properties)).toContain('negative_prompt');
-    expect(tools[0].description).toContain('each character (only them, full length, facing the camera, neutral expression, on a blank white background)');
+    expect(tools[0].description).toContain('each recurring character (only them, full length, facing the camera, neutral expression, on a blank white background)');
     expect(tools[0].description).toContain('A reference image is never used as a picture of the story itself.');
     expect(tools[0].description).toContain('from a picture the user attached (in uploads/), a cartoon of them say, give that picture as reference_images');
-    expect(tools[1].description).toContain("giving the scene's background (the place with no people in it) and the reference images of the characters and props in it");
-    expect(tools[1].description).toContain("Never give a character's reference image itself as a frame.");
-    // A clip that continues another starts on its end frame; its real last frame only when it ended elsewhere.
-    // Cut or continuous is the agent's choice; a continuous clip starts on the last frame the one before really ended on.
-    expect(tools[1].description).toContain('starts on the last frame that clip really ended on, from video_frames with last: true');
+    expect(tools[1].description).toContain("from the scene's background (the place with no people in it) and the reference images of the characters and props in it");
+    expect(tools[1].description).toContain("never give a character's blank-white reference image itself as a frame.");
+    // Continuous shots reuse the exact last frame via save_last_frame or video_frames (last: true).
+    expect(tools[1].description).toContain('`video_frames` with `last: true` and `save_as`');
+    expect(tools[1].description).toContain('save_last_frame');
+    expect(tools[1].description).toContain('review_video');
     expect(tools[1].description).toContain('Whether a clip is a cut or continues the one before is your choice, clip by clip');
     expect(tools[1].description).toMatch(/saved voice \(create_voice.*generate_speech in that character's saved voice.*`soundtrack`/);
     expect(tools[2].description).toContain('give the file to generate_video as `soundtrack`');
@@ -390,5 +433,296 @@ describe('media tools', () => {
     expect(tools[0].description).toContain('qwen-image-turbo-q4 (default): default size 1024x1024, sides in steps of 32, edits: up to 3 reference images');
     expect(tools[0].description).toContain('sdxl-base: default size 1024x1024, sides in steps of 64, no edits, takes negative_prompt');
     expect(tools[1].description).toContain('ltx-2.3 (default): up to 5 s, 24 fps, longest side up to 1024 px, can animate a start_image');
+    expect(tools[0].description).not.toContain('For Ming-Image design models:');
+  });
+
+  it('adds Ming-Image prompting, RGBA, and 2K size guidance only when a ming-image model is available', () => {
+    const mingDoc = {
+      ...DOC,
+      defaults: { ...DOC.defaults, image: 'ming-image-0.2-design' },
+      models: {
+        ...DOC.models,
+        image: [
+          {
+            id: 'ming-image-0.2-design',
+            default: true,
+            architecture: 'ming-image',
+            edits: true,
+            max_references: 4,
+            size_step: 16,
+            default_size: '1024x1024',
+            negative_prompt: false,
+          },
+        ],
+      },
+    };
+    const tools = mediaTools(readDiscovery(mingDoc, 'http://127.0.0.1:8080').media);
+    const imgDesc = tools.find((t) => t.name === 'generate_image')!.description;
+    expect(imgDesc).toContain('For Ming-Image design models:');
+    expect(imgDesc).toContain('Render all text exactly as written. Do not invent additional copy.');
+    expect(imgDesc).toContain('canvas_settings');
+    expect(imgDesc).toContain('native 4-channel RGBA PNGs');
+    expect(imgDesc).toContain('2048x2048, 2560x1440');
+    expect(imgDesc).toContain('Omit negative_prompt for Ming-Image.');
+    expect(imgDesc).toContain('ming-image-0.2-design (default): design & typography, native RGBA, 2K buckets up to 2048x2048 / 2560x1440, default size 1024x1024, sides in steps of 16, edits: up to 4 reference images');
+  });
+
+  it('orders the active default model first in enum and description and tells the agent to omit model by default', () => {
+    const customDoc = {
+      ...DOC,
+      defaults: { ...DOC.defaults, image: 'moss-image-8step', video: 'minimax-h3-turbo-4step' },
+      models: {
+        ...DOC.models,
+        image: [
+          { id: 'qwen-image', default: false, architecture: 'qwen-image', edits: true, max_references: 3, size_step: 32, default_size: '1024x1024', negative_prompt: false },
+          { id: 'ming-image-0.2-design', default: false, architecture: 'ming-image', edits: true, max_references: 4, size_step: 16, default_size: '1024x1024', negative_prompt: false },
+          { id: 'moss-image-8step', default: true, architecture: 'moss-image', edits: false, max_references: 0, size_step: 16, default_size: '1024x1024', negative_prompt: false },
+        ],
+        video: [
+          { id: 'ltx-2.5', default: false, family: 'ltx-2.5', fps: 24, max_seconds: 5, max_side: 1024, start_image: true, lip_sync: false },
+          { id: 'minimax-h3-turbo-4step', default: true, family: 'minimax-h3', fps: 24, max_seconds: 15.79, max_side: 1920, start_image: true, lip_sync: false },
+        ],
+      },
+    };
+    const tools = mediaTools(readDiscovery(customDoc, 'http://127.0.0.1:8080').media);
+    const img = tools.find((t) => t.name === 'generate_image')!;
+    const imgModelProp = (img.parameters as { properties: { model: { enum: string[]; description: string } } }).properties.model;
+    expect(imgModelProp.enum).toEqual(['moss-image-8step', 'qwen-image', 'ming-image-0.2-design']);
+    expect(imgModelProp.description).toContain('moss-image-8step');
+    expect(imgModelProp.description).toContain('Omit to use the user\'s default');
+    expect(imgModelProp.description).toContain('reference_images');
+    expect(img.description).toContain('Default model: moss-image-8step');
+    expect(img.description).toContain('Models: moss-image-8step (default)');
+
+    const vid = tools.find((t) => t.name === 'generate_video')!;
+    const vidModelProp = (vid.parameters as { properties: { model: { enum: string[]; description: string } } }).properties.model;
+    expect(vidModelProp.enum).toEqual(['minimax-h3-turbo-4step', 'ltx-2.5']);
+    expect(vidModelProp.description).toContain('minimax-h3-turbo-4step');
+    expect(vid.description).toContain('Default model: minimax-h3-turbo-4step');
+    expect(vid.description).toContain('Models: minimax-h3-turbo-4step (default)');
+  });
+
+  it('advertises end_image on MiniMax-H3 and forwards first_frame/last_frame aliases with explicit frame notes', async () => {
+    const h3Doc = {
+      ...DOC,
+      defaults: { ...DOC.defaults, video: 'minimax-h3-turbo-4step' },
+      models: {
+        ...DOC.models,
+        video: [
+          { id: 'minimax-h3-turbo-4step', default: true, family: 'minimax-h3', fps: 24, max_seconds: 15.79, max_side: 1920, start_image: true, end_image: true, lip_sync: false },
+        ],
+      },
+    };
+    const media = readDiscovery(h3Doc, 'http://127.0.0.1:8080').media;
+    expect(media.videoModels[0]?.endImage).toBe(true);
+    const vid = mediaTools(media).find((t) => t.name === 'generate_video')!;
+    expect(vid.description).toContain('supports start_image and end_image');
+    expect(vid.description).toContain('FL2VA keyframing');
+
+    const vfs = new Vfs();
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    vfs.writeFile('/frames/a.png', png, { parents: true });
+    vfs.writeFile('/frames/b.png', png, { parents: true });
+    let postedBody: Record<string, unknown> | undefined;
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const s = String(url);
+      if (s.endsWith('/v1/videos') && init?.method === 'POST') {
+        postedBody = JSON.parse(String(init.body));
+        return new Response(JSON.stringify({ id: 'video_1', status: 'completed', model: 'minimax-h3-turbo-4step', seconds: '2.3', size: '832x480' }), { status: 200 });
+      }
+      if (s.endsWith('/v1/videos/video_1/content')) {
+        return new Response(new Uint8Array([0, 0, 0, 0x18]), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    }));
+    const ctx: ToolContext = { vfs, media: () => media, net: new NetGate() } as unknown as ToolContext;
+    const res = await runTool({
+      id: 'vid_alias_1',
+      name: 'generate_video',
+      input: {
+        prompt: 'Fox walks across the snow onto the log.',
+        path: 'clips/shot1.mp4',
+        first_frame: 'frames/a.png',
+        last_frame: 'frames/b.png',
+      },
+    }, ctx);
+    expect(res.isError).toBe(false);
+    expect(postedBody?.input_reference).toMatchObject({ image_url: expect.stringMatching(/^data:image\/png;base64,/) });
+    expect(postedBody?.end_image).toMatchObject({ image_url: expect.stringMatching(/^data:image\/png;base64,/) });
+    expect(res.content).toContain('(start: /frames/a.png, end: /frames/b.png)');
+
+    // Optional audio: false forwards silent flag, omits end_image cleanly, and refuses audio: false alongside say.
+    const silent = await runTool({
+      id: 'vid_silent_1',
+      name: 'generate_video',
+      input: {
+        prompt: 'Deadpan stare with a slow blink.',
+        path: 'clips/shot2.mp4',
+        start_image: 'frames/a.png',
+        audio: false,
+      },
+    }, ctx);
+    expect(silent.isError).toBe(false);
+    expect(postedBody?.audio).toBe(false);
+    expect(postedBody?.end_image).toBeUndefined();
+    expect(silent.content).toContain('silent');
+    expect(silent.content).toContain('(start: /frames/a.png, no end frame)');
+
+    const badSilent = await runTool({
+      id: 'vid_silent_bad',
+      name: 'generate_video',
+      input: { prompt: 'Talks.', path: 'clips/shot3.mp4', say: 'Hello', audio: false },
+    }, ctx);
+    expect(badSilent.isError).toBe(true);
+    expect(badSilent.content).toContain('audio: false');
+  });
+
+  it('strongly recommends default models, suppresses non-default prompt essays, normalizes placeholder model names, and gently notes unnecessary overrides', async () => {
+    const customDoc = {
+      ...DOC,
+      defaults: { ...DOC.defaults, image: 'moss-image-8step', video: 'ltx-2.5' },
+      models: {
+        ...DOC.models,
+        image: [
+          { id: 'ming-image-0.2-design', default: false, architecture: 'ming-image', edits: true, max_references: 4, size_step: 16, default_size: '1024x1024', negative_prompt: false },
+          { id: 'minimax-h3-image', default: false, architecture: 'minimax-h3-image', edits: true, max_references: 16, size_step: 32, default_size: '1024x1024', negative_prompt: false },
+          { id: 'moss-image-8step', default: true, architecture: 'moss-image', edits: false, max_references: 0, size_step: 16, default_size: '1024x1024', negative_prompt: false },
+        ],
+        video: [
+          { id: 'minimax-h3', default: false, family: 'minimax-h3', fps: 24, max_seconds: 15.79, max_side: 1920, start_image: true, end_image: true, lip_sync: true },
+          { id: 'ltx-2.5', default: true, family: 'ltx-2.5', fps: 24, max_seconds: 5, max_side: 1024, start_image: true, end_image: true, lip_sync: true },
+        ],
+      },
+    };
+    const media = readDiscovery(customDoc, 'http://127.0.0.1:8080').media;
+    const tools = mediaTools(media);
+    const img = tools.find((t) => t.name === 'generate_image')!;
+    const imgModelProp = (img.parameters as { properties: { model: { default?: string; enum: string[] } } }).properties.model;
+    expect(imgModelProp.default).toBe('moss-image-8step');
+    expect(img.description).toContain('Strongly recommended default model: moss-image-8step');
+    expect(img.description).not.toContain('For Ming-Image design models:');
+    expect(img.description).not.toContain('For MiniMax-H3-Image models');
+    expect(img.description).not.toContain('design & typography, native RGBA');
+    expect(img.description).toContain('Other installed models (non-default');
+
+    const vid = tools.find((t) => t.name === 'generate_video')!;
+    const vidModelProp = (vid.parameters as { properties: { model: { default?: string; enum: string[] } } }).properties.model;
+    expect(vidModelProp.default).toBe('ltx-2.5');
+    expect(vid.description).toContain('Strongly recommended default model: ltx-2.5');
+    expect(vid.description).not.toContain('For MiniMax-H3 video models:');
+    expect(vid.description).not.toContain('native synchronized 32 kHz stereo audio');
+
+    const summary = mediaDefaultsNote(media);
+    expect(summary).toContain('image: moss-image-8step');
+    expect(summary).toContain('video: ltx-2.5');
+
+    const vfs = new Vfs();
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    vfs.writeFile('/ref.png', png, { parents: true });
+    const postedModels: Array<unknown> = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url: string | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      postedModels.push(body.model);
+      return new Response(JSON.stringify({ data: [{ b64_json: 'iVBORw0KGgo=' }], model: body.model }), { status: 200 });
+    }));
+    const ctx: ToolContext = { vfs, media: () => media, net: new NetGate() } as unknown as ToolContext;
+
+    // Placeholder "default" / "auto" resolves to configured default with no warning note.
+    const rDef = await runTool({ id: 'i1', name: 'generate_image', input: { prompt: 'fox', path: 'a.png', model: 'default' } }, ctx);
+    expect(rDef.isError).toBe(false);
+    expect(postedModels[0]).toBe('moss-image-8step');
+    expect(rDef.content).not.toContain('configured default');
+
+    // Explicit non-default without reference_images includes gentle reminder.
+    const rOther = await runTool({ id: 'i2', name: 'generate_image', input: { prompt: 'fox', path: 'b.png', model: 'ming-image-0.2-design' } }, ctx);
+    expect(rOther.isError).toBe(false);
+    expect(postedModels[1]).toBe('ming-image-0.2-design');
+    expect(rOther.content).toContain("user's configured default image model is moss-image-8step");
+
+    // Non-default chosen for reference_images editing (when default lacks edits) does not nag.
+    const rEdit = await runTool({ id: 'i3', name: 'generate_image', input: { prompt: 'recolor', path: 'c.png', model: 'ming-image-0.2-design', reference_images: ['ref.png'] } }, ctx);
+    expect(rEdit.isError).toBe(false);
+    expect(rEdit.content).not.toContain('configured default');
+  });
+
+  it('supports separate text-to-image and image editing defaults with automatic routing and scripted ref checks', async () => {
+    const splitDoc = {
+      ...DOC,
+      defaults: { ...DOC.defaults, image: 'moss-image-8step', image_edit: 'qwen-image-2.1' },
+      models: {
+        ...DOC.models,
+        image: [
+          { id: 'moss-image-8step', default: true, edit_default: false, architecture: 'moss-image', edits: false, max_references: 0, size_step: 16, default_size: '1024x1024', negative_prompt: false },
+          { id: 'qwen-image-2.1', default: false, edit_default: true, architecture: 'qwen-image', edits: true, max_references: 3, size_step: 32, default_size: '1024x1024', negative_prompt: false },
+          { id: 'flux-3-klein', default: false, edit_default: false, architecture: 'flux3-klein', edits: true, max_references: 10, size_step: 16, default_size: '1024x1024', negative_prompt: false },
+        ],
+      },
+    };
+    const found = readDiscovery(splitDoc, 'http://127.0.0.1:8080').media;
+    expect(found.imageModel).toBe('moss-image-8step');
+    expect(found.imageEditModel).toBe('qwen-image-2.1');
+    expect(defaultImageEditModel(found)).toBe('qwen-image-2.1');
+
+    // mergeDiscovered keeps pinned editable imageEditModel, follows engine otherwise, and rejects T2I-only pins.
+    const pinnedEdit = mergeDiscovered({ ...found, imageEditModel: 'flux-3-klein', pinnedModels: { imageEdit: true } }, found);
+    expect(pinnedEdit.imageEditModel).toBe('flux-3-klein');
+    expect(pinnedEdit.pinnedModels?.imageEdit).toBe(true);
+    const badPin = mergeDiscovered({ ...found, imageEditModel: 'moss-image-8step', pinnedModels: { imageEdit: true } }, found);
+    expect(badPin.imageEditModel).toBe('qwen-image-2.1');
+    expect(badPin.pinnedModels?.imageEdit).toBeUndefined();
+
+    // Tool description & defaults note advertise both defaults and include Qwen-Image editing guidance.
+    expect(mediaDefaultsNote(found)).toContain('image: moss-image-8step, image editing: qwen-image-2.1');
+    const imgTool = mediaTools(found).find((t) => t.name === 'generate_image')!;
+    expect(imgTool.description).toContain('moss-image-8step for text-to-image, and qwen-image-2.1 for image editing');
+    expect(imgTool.description).toContain('For Qwen-Image editing (up to 3 reference_images)');
+    expect(imgTool.description).toContain('moss-image-8step (default)');
+    expect(imgTool.description).toContain('qwen-image-2.1 (edit default)');
+
+    const vfs = new Vfs();
+    vfs.writeFile('/video/s/script.md', [
+      '# Sketch',
+      '## Characters',
+      'Sue: sharp blazer, messy bun.',
+      '## Scene 1',
+      '### Shot 1 (scene 1, 4s)',
+      'Start frame: Sue waves.',
+      '### Shot 2 (scene 1, 4s)',
+      'Start frame: Sue frowns.',
+    ].join('\n'), { parents: true });
+    const posted: Array<{ model: string; hasRefs: boolean }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url: string | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      posted.push({ model: body.model, hasRefs: Array.isArray(body.images) && body.images.length > 0 });
+      return new Response(JSON.stringify({ data: [{ b64_json: 'iVBORw0KGgo=' }], model: body.model }), { status: 200 });
+    }));
+    const ctx: ToolContext = { vfs, images: false, media: () => found, net: new NetGate() } as unknown as ToolContext;
+
+    // 1. Character reference (no reference_images, omitted model) -> uses T2I default (moss-image-8step).
+    const rChar = await runTool({ id: 's1', name: 'generate_image', input: { path: 'video/s/refs/sue-ref.png', frame: 'character', prompt: 'Sue full body on white background' } }, ctx);
+    expect(rChar.isError).toBe(false);
+    expect(posted[0]).toEqual({ model: 'moss-image-8step', hasRefs: false });
+
+    // 2. Shot start frame omitting reference_images is STILL blocked because an editing default is configured!
+    const rMissing = await runTool({ id: 's2', name: 'generate_image', input: { path: 'video/s/frames/shot1-start.png', frame: 'start', shot: '1', prompt: 'Sue waves in office' } }, ctx);
+    expect(rMissing.isError).toBe(true);
+    expect(rMissing.content).toContain('/video/s/refs/sue-ref.png');
+
+    // 3. Passing reference_images with omitted model auto-routes to image editing default (qwen-image-2.1).
+    const rShot = await runTool({ id: 's3', name: 'generate_image', input: { path: 'video/s/frames/shot1-start.png', frame: 'start', shot: '1', prompt: 'Sue waves in office', reference_images: ['video/s/refs/sue-ref.png'] } }, ctx);
+    expect(rShot.isError).toBe(false);
+    expect(posted[1]).toEqual({ model: 'qwen-image-2.1', hasRefs: true });
+    expect(rShot.content).not.toContain('configured default');
+
+    // 4. Explicitly passing the T2I-only model with reference_images fails with a hint to omit `model`.
+    const rBad = await runTool({ id: 's4', name: 'generate_image', input: { path: 'video/s/frames/bad.png', model: 'moss-image-8step', prompt: 'edit', reference_images: ['video/s/refs/sue-ref.png'] } }, ctx);
+    expect(rBad.isError).toBe(true);
+    expect(rBad.content).toContain('qwen-image-2.1');
+
+    // 5. Explicit non-default editing model mentions the image editing default in its gentle note.
+    const rAlt = await runTool({ id: 's5', name: 'generate_image', input: { path: 'video/s/frames/alt.png', model: 'flux-3-klein', prompt: 'edit', reference_images: ['video/s/refs/sue-ref.png'] } }, ctx);
+    expect(rAlt.isError).toBe(false);
+    expect(posted[2]).toEqual({ model: 'flux-3-klein', hasRefs: true });
+    expect(rAlt.content).toContain("user's configured default image editing model is qwen-image-2.1");
   });
 });

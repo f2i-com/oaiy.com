@@ -714,6 +714,28 @@ impl Gpu {
         self.named_pipeline_in(name, layout, source)
     }
 
+    /// Look up or compile a wide compute pipeline by `name`, caching its layout kind (`0` = rw2,
+    /// `1` = ro7, `2` = rw3) so warm dispatches skip WGSL substring inspection.
+    pub(crate) fn wide_pipeline_auto(&self, name: &'static str, body: &str) -> (Arc<wgpu::ComputePipeline>, u8) {
+        if let Some((p, kind)) = self.wide_pipelines.lock().unwrap_or_else(|p| p.into_inner()).get(name) {
+            return (Arc::clone(p), *kind);
+        }
+        let kind = if body.contains("@binding(5) var<storage, read_write>") {
+            2u8
+        } else if !body.contains("@binding(7)") {
+            1u8
+        } else {
+            0u8
+        };
+        let pipeline = match kind {
+            2 => self.named_pipeline_wide_rw3(name, || body.to_string()),
+            1 => self.named_pipeline_wide_ro7(name, || body.to_string()),
+            _ => self.named_pipeline_wide(name, || body.to_string()),
+        };
+        self.wide_pipelines.lock().unwrap_or_else(|p| p.into_inner()).insert(name, (Arc::clone(&pipeline), kind));
+        (pipeline, kind)
+    }
+
     pub(crate) fn named_pipeline_in(&self, name: &'static str, layout: &wgpu::PipelineLayout, source: impl FnOnce() -> String) -> Arc<wgpu::ComputePipeline> {
         let mut cache = self.named.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(p) = cache.get(name) {

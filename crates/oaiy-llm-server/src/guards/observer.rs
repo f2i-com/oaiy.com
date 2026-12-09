@@ -392,7 +392,11 @@ fn check_schema(value: &Json, schema: &Json, path: &str, depth: usize) -> std::r
         if !valid { return Err(format!("{path}: expected {}",types.to_json())); }
     }
     if let Some(values) = schema.get("enum").and_then(Json::as_array) {
-        if !values.contains(value) { return Err(format!("{path}: value outside enum")); }
+        if !values.contains(value) {
+            let allowed = values.iter().take(16).map(Json::to_json).collect::<Vec<_>>().join(", ");
+            let suffix = if values.len() > 16 { ", ..." } else { "" };
+            return Err(format!("{path}: value outside enum (allowed: {allowed}{suffix})"));
+        }
     }
     if let Some(constant) = schema.get("const") {
         if value != constant { return Err(format!("{path}: wrong constant")); }
@@ -636,5 +640,13 @@ mod tests {
         let d = o.review("User asks to list files. Available tool list_files requires {path: string}. No other tools exist.", "Tool call: list_files {\"path\":123}", &c).unwrap();
         eprintln!("invalid review seconds: {:.3}; {:?}",start.elapsed().as_secs_f64(),d);
         assert!(d.retry);
+    }
+    #[test]
+    fn enum_violation_reports_allowed_values() {
+        let schema = Json::parse(br#"{"type":"string","enum":["pending","active","done"]}"#).unwrap();
+        let err = check_schema(&Json::str("in_progress"), &schema, "$.items[1].status", 0).unwrap_err();
+        assert!(err.contains("$.items[1].status: value outside enum"), "{err}");
+        assert!(err.contains(r#"(allowed: "pending", "active", "done")"#), "{err}");
+        assert!(check_schema(&Json::str("active"), &schema, "$.items[1].status", 0).is_ok());
     }
 }

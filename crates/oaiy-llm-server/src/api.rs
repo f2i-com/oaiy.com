@@ -59,6 +59,8 @@ pub struct Config {
     pub glm_vision: Option<GlmVision>,
     /// Inkling-2 / Inkling-2-Mini's pictures, where its built-in or mmproj vision tower is loaded.
     pub inkling_vision: Option<InklingVision>,
+    /// Baidu Unlimited-SVG's DeepEncoder input side length (default `2048` -> 1,057 tokens per image).
+    pub unlimited_svg_vision: Option<usize>,
     /// The token a picture stands as in a prompt; none on a model with no picture token. (No number can mean none:
     /// every id is some model's token, and id 0 is `!` in a byte-level vocabulary, so a text-only model that said 0
     /// refused any prompt with a `!` in it.)
@@ -527,10 +529,10 @@ impl Server {
     fn mode_of(body: &Json, thinking: bool, effort: u32) -> Result<(Mode, u32), ApiError> {
         let default = (if thinking { Mode::Thinking } else { Mode::Chat }, effort);
         if let Some(e) = body.get("reasoning_effort").filter(|v| !matches!(v, Json::Null)) {
-            if matches!(e.as_str(), Some("none" | "minimal")) {
+            if matches!(e.as_str(), Some("none" | "minimal" | "off")) {
                 return Ok((Mode::Chat, effort));
             }
-            let effort = chat::parse_effort(e).ok_or_else(|| bad("reasoning_effort must be none, low, medium, high, max or 1-100"))?;
+            let effort = chat::parse_effort(e).ok_or_else(|| bad("reasoning_effort must be none, off, low, medium, high, xhigh, max or 1-100"))?;
             return Ok((Mode::Thinking, effort));
         }
         match body.get("thinking").and_then(|t| t.get("type")).and_then(Json::as_str) {
@@ -597,6 +599,7 @@ impl Server {
             || a.cfg.gemma_vision.is_some()
             || a.cfg.glm_vision.is_some()
             || a.cfg.inkling_vision.is_some()
+            || a.cfg.unlimited_svg_vision.is_some()
         {
             let _turn = vision::decoding_turn().ok_or_else(|| ApiError {
                 status: 503,
@@ -617,6 +620,9 @@ impl Server {
             }
             if let Some(iv) = &a.cfg.inkling_vision {
                 return inkling_images(records, prompt, image, iv, self.local_images, a.cfg.max_seq).map_err(image_refusal);
+            }
+            if let Some(side) = a.cfg.unlimited_svg_vision {
+                return crate::engines::unlimited_svg::prepare_images(records, prompt, image, side, self.local_images, a.cfg.max_seq).map_err(image_refusal);
             }
         }
         let Some(vc) = &a.cfg.vision else { return Err(no_vision()) };
@@ -889,13 +895,13 @@ impl Server {
         // Observer approval is for the full proposed batch; never cut it short.
         let yield_files = matches!(body.get("oaiy_file_write_yield"), Some(Json::Bool(true)))
             && body.get("oaiy_observer_review").and_then(Json::as_str).unwrap_or("off") == "off";
-        // Before loading a model: validate the observer request policy.
+        // Before loading a model: validate stateless request fields so malformed calls do not trigger unload/load.
+        let stops = Self::stops(&body)?;
+        let msgs = Self::messages(&body)?;
         // Which model, loading it if it is not the live one.
         let a = self.active(&body)?;
         let (sampling, max_tokens) = self.sampling(&a, &body)?;
-        let stops = Self::stops(&body)?;
         let (mode, effort) = self.mode(&a, &body)?;
-        let msgs = Self::messages(&body)?;
         // Each model's own template.
         let encoded = a
             .flavour
@@ -1728,7 +1734,9 @@ mod tests {
         let on: &[u8] = br#"{"reasoning_effort":25,"thinking":{"type":"enabled","budget_tokens":2048}}"#;
         assert_eq!(mode(on, false), (Mode::Thinking, 25));
         assert_eq!(mode(br#"{"reasoning_effort":"none"}"#, true), (Mode::Chat, 75));
+        assert_eq!(mode(br#"{"reasoning_effort":"off"}"#, true), (Mode::Chat, 75));
         assert_eq!(mode(br#"{"reasoning_effort":"low"}"#, false), (Mode::Thinking, 50));
+        assert_eq!(mode(br#"{"reasoning_effort":"xhigh"}"#, false), (Mode::Thinking, 100));
         assert_eq!(mode(br#"{"thinking":{"type":"disabled","budget_tokens":2048}}"#, true), (Mode::Chat, 75));
         assert!(Server::mode_of(&Json::parse(br#"{"reasoning_effort":"lots"}"#).unwrap(), true, 75).is_err());
     }

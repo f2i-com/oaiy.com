@@ -400,21 +400,97 @@ pub(crate) fn residency(body: &Json, section: &Json, model: &Json) -> Result<Vec
     Ok(out)
 }
 
+/// Whether an image model architecture supports editing / reference images.
+pub(crate) fn image_arch_supports_edits(arch: &str) -> bool {
+    matches!(arch, "qwen-image" | "flux3-klein" | "ming-image" | "minimax-h3-image")
+}
+
+/// The image model used automatically when a request passes reference images
+/// without specifying `model`: `default_edit_model` when enabled and editable,
+/// else `default_model` when enabled and editable, else the first enabled
+/// editable image model.
+pub(crate) fn effective_image_edit_default(section: Option<&Json>) -> String {
+    let Some(section) = section else { return String::new() };
+    let Some(models) = section.get("models") else { return String::new() };
+    let editable = |(_, m): &(&str, &Json)| {
+        bool_or(m, "enabled", true) && image_arch_supports_edits(str_or(m, "architecture", "qwen-image"))
+    };
+    for key in ["default_edit_model", "default_model"] {
+        let d = str_or(section, key, "");
+        if !d.is_empty() && models.members().any(|pair| pair.0 == d && editable(&pair)) {
+            return d.to_string();
+        }
+    }
+    models.members().find(editable).map(|(k, _)| k.to_string()).unwrap_or_default()
+}
+
+fn has_reference_images(body: &Json) -> bool {
+    for key in ["images", "image"] {
+        match body.get(key) {
+            None | Some(Json::Null) => {}
+            Some(Json::Arr(items)) => {
+                if items.iter().any(|v| !matches!(v, Json::Null) && !v.as_str().is_some_and(|s| s.trim().is_empty())) {
+                    return true;
+                }
+            }
+            Some(Json::Str(s)) => {
+                if !s.trim().is_empty() {
+                    return true;
+                }
+            }
+            Some(_) => return true,
+        }
+    }
+    false
+}
+
+fn pick_image_model<'a>(section: &'a Json, body: &Json, editing: bool) -> Result<(String, &'a Json), String> {
+    if !editing {
+        return pick_model(section, body, "image");
+    }
+    let models = section.get("models").filter(|m| m.as_object().is_some_and(|o| !o.is_empty()))
+        .ok_or_else(|| "no image model is configured; add one under Models".to_string())?;
+    let asked = body.get("model").and_then(Json::as_str).filter(|s| !s.is_empty());
+    let use_edit_default = match asked {
+        None => true,
+        Some(n) => models.members().all(|(k, _)| k != n) && (n.starts_with("dall-e") || n.starts_with("gpt-image")),
+    };
+    if use_edit_default {
+        let edit_name = effective_image_edit_default(Some(section));
+        if !edit_name.is_empty() {
+            if let Some((k, m)) = models.members().find(|(k, _)| *k == edit_name) {
+                return Ok((k.to_string(), m));
+            }
+        }
+    }
+    pick_model(section, body, "image")
+}
+
 pub(crate) fn pick_model<'a>(section: &'a Json, body: &Json, kind: &str) -> Result<(String, &'a Json), String> {
     let models = section.get("models").filter(|m| m.as_object().is_some_and(|o| !o.is_empty()))
         .ok_or_else(|| format!("no {kind} model is configured; add one under Models"))?;
-    let asked = body.get("model").and_then(Json::as_str).filter(|s| !s.is_empty());
-    let name = asked.or_else(|| section.get("default_model").and_then(Json::as_str).filter(|s| !s.is_empty()));
-    let found = match name {
-        Some(n) => models.members().find(|(k, _)| *k == n),
-        None => models.members().next(),
+    let is_enabled = |(_, m): &(&str, &Json)| bool_or(m, "enabled", true);
+    let default_name = section.get("default_model").and_then(Json::as_str).filter(|s| !s.is_empty());
+    let default_enabled = || {
+        default_name
+            .and_then(|d| models.members().find(|(k, m)| *k == d && bool_or(m, "enabled", true)))
+            .or_else(|| models.members().find(is_enabled))
     };
-    // An OpenAI client names OpenAI's models ("dall-e-3", "sora-2"): use the default.
-    let found = found.or_else(|| {
-        asked.filter(|a| a.starts_with("dall-e") || a.starts_with("gpt-image") || a.starts_with("sora") || a.starts_with("tts-") || a.ends_with("-tts"))
-            .and_then(|_| section.get("default_model").and_then(Json::as_str).and_then(|d| models.members().find(|(k, _)| *k == d)).or_else(|| models.members().next()))
-    });
-    let (name, model) = found.ok_or_else(|| format!("unknown {kind} model {:?}", name.unwrap_or("")))?;
+    let asked = body.get("model").and_then(Json::as_str).filter(|s| !s.is_empty());
+    let found = match asked {
+        Some(n) => models.members().find(|(k, _)| *k == n).or_else(|| {
+            // An OpenAI client names OpenAI's models ("dall-e-3", "sora-2"): use the enabled default.
+            (n.starts_with("dall-e") || n.starts_with("gpt-image") || n.starts_with("sora") || n.starts_with("tts-") || n.ends_with("-tts"))
+                .then(default_enabled)
+                .flatten()
+        }),
+        None => default_enabled().or_else(|| default_name.and_then(|d| models.members().find(|(k, _)| *k == d))),
+    };
+    let (name, model) = match found {
+        Some(pair) => pair,
+        None if asked.is_none() => return Err(format!("no {kind} model is enabled; enable one under Models")),
+        None => return Err(format!("unknown {kind} model {:?}", asked.unwrap_or(""))),
+    };
     if !bool_or(model, "enabled", true) {
         return Err(format!("{kind} model {name} is disabled"));
     }
@@ -441,11 +517,17 @@ fn size(body: &Json, model: &Json, default: (i64, i64)) -> Result<(i64, i64), St
     Ok((w, h))
 }
 
+/// Whether the request explicitly sets the size (else a start frame drives aspect ratio).
+fn body_size_given(body: &Json) -> bool {
+    let set = |j: &Json, k: &str| j.get(k).is_some_and(|v| !matches!(v, Json::Null));
+    let asked = body.get("size").and_then(Json::as_str).is_some_and(|s| !s.trim().is_empty() && s.trim() != "auto");
+    asked || set(body, "width") || set(body, "height")
+}
+
 /// Whether the request or the model sets the size (else a start frame may).
 fn size_given(body: &Json, model: &Json) -> bool {
     let set = |j: &Json, k: &str| j.get(k).is_some_and(|v| !matches!(v, Json::Null));
-    let asked = body.get("size").and_then(Json::as_str).is_some_and(|s| !s.trim().is_empty() && s.trim() != "auto");
-    asked || set(body, "width") || set(body, "height") || set(model, "width") || set(model, "height")
+    body_size_given(body) || set(model, "width") || set(model, "height")
 }
 
 /// A size with the picture's aspect and about `area` pixels.
@@ -558,16 +640,19 @@ pub fn image_request(cfg: &Json, root: &Path, output_root: &Path, body: &Json, a
     if !bool_or(section, "enabled", true) {
         return Err("image generation is disabled".into());
     }
-    let (name, model) = pick_model(section, body, "image")?;
+    let editing = has_reference_images(body);
+    let (name, model) = pick_image_model(section, body, editing)?;
     let prompt = prompt(body)?;
     let n = match body.get("n") {
         None | Some(Json::Null) => 1,
         Some(v) => v.as_i64().filter(|n| (1..=16).contains(n)).ok_or("n must be between 1 and 16")?,
     };
     let arch = str_or(model, "architecture", "qwen-image");
-    let step = if arch == "sdxl" { 64 } else if matches!(arch, "flux2-klein-4b" | "flux3-klein" | "moss-image") { 16 } else { 32 };
+    let step = if arch == "sdxl" { 64 } else if matches!(arch, "flux2-klein-4b" | "flux3-klein" | "moss-image" | "ming-image") { 16 } else { 32 };
     let flux3 = arch == "flux3-klein";
     let moss = arch == "moss-image";
+    let ming = arch == "ming-image";
+    let h3_image = arch == "minimax-h3-image";
     if arch == "flux2-klein-4b" {
         if body.get("turbo").is_some_and(|v|v.as_bool()!=Some(false)) { return Err("Klein does not use Qwen turbo".into()); }
         for key in ["image", "images", "input_image", "input_reference", "adapter"] {
@@ -579,29 +664,33 @@ pub fn image_request(cfg: &Json, root: &Path, output_root: &Path, body: &Json, a
             return Err("native Klein does not support negative prompt conditioning".into());
         }
     }
-    let refs = references(body, output_root, allow_local, if flux3 { 10 } else { 3 })?;
+    let refs = references(body, output_root, allow_local, if h3_image { 16 } else if flux3 { 10 } else if ming { 4 } else { 3 })?;
     if !refs.is_empty() && arch == "sdxl" {
-        return Err(format!("{name} is an SDXL model, which cannot edit images; pick a Qwen Image model"));
+        return Err(format!("{name} is an SDXL model, which cannot edit images; pick a Qwen Image, FLUX 3, Ming-Image or MiniMax-H3-Image model"));
     }
     if !refs.is_empty() && moss {
-        return Err(format!("{name} is a MOSS-Image model, which makes pictures from text alone; pick a Qwen Image or FLUX 3 model to edit"));
+        return Err(format!("{name} is a MOSS-Image model, which makes pictures from text alone; pick a Qwen Image, FLUX 3, Ming-Image or MiniMax-H3-Image model to edit"));
     }
     // Editing with `size: auto` keeps the first reference's shape at about a megapixel.
     let auto = matches!(body.get("size").and_then(Json::as_str), None | Some("auto" | ""));
+    let no_dims = body.get("width").is_none_or(|v| matches!(v, Json::Null))
+        && body.get("height").is_none_or(|v| matches!(v, Json::Null));
     let first = refs.first().and_then(|p| std::fs::read(p).ok()).and_then(|b| crate::api::multipart::image_info(&b));
-    let (w, h) = match (auto && body.get("width").is_none(), first) {
+    let match_reference = (flux3 || ming) && !refs.is_empty() && auto && no_dims;
+    let (w, h) = match (auto && no_dims, first) {
         (true, Some((_, iw, ih))) => crate::api::multipart::size_like(iw, ih, step),
         _ => size(body, model, (1024, 1024))?,
     };
-    if !(256..=2048).contains(&w) || !(256..=2048).contains(&h) {
-        return Err("width and height must be between 256 and 2048".into());
+    let max_side = if ming { 4096 } else { 2048 };
+    if !match_reference && (!(256..=max_side).contains(&w) || !(256..=max_side).contains(&h)) {
+        return Err(format!("width and height must be between 256 and {max_side}"));
     }
-    // OpenAI's fixed sizes (1536x1024, 1792x1024) round to the model's grid.
+    // OpenAI's fixed sizes (1536x1024, 1792x1024) round to the model's grid before ratio validation.
     let (w, h) = ((w / step).max(1) * step, (h / step).max(1) * step);
+    if ming && !match_reference && ((w as usize) * (h as usize) > 4_500_000 || !(0.25..=4.0).contains(&(w as f64 / h as f64))) {
+        return Err("Ming-Image output area must be at most 4500000 pixels with aspect ratio between 1:4 and 4:1".into());
+    }
     let out = output_dir(output_root, "image");
-    // (FLUX 3's edit at `size: auto` takes BFL's own size: the first reference's, prepared under its pixels, cut back
-    // to its shape)
-    let match_reference = flux3 && !refs.is_empty() && auto && body.get("width").is_none();
     let mut f: Vec<(String, Json)> = vec![
         ("prompt".into(), Json::str(&prompt)),
         ("n".into(), Json::Int(n)),
@@ -673,7 +762,7 @@ pub fn image_request(cfg: &Json, root: &Path, output_root: &Path, body: &Json, a
             if !(1..=100).contains(&n) { return Err("steps must be between 1 and 100".into()); }
             f.push(("steps".into(), Json::Int(n)));
         }
-        if let Some(v) = body.get("cfg").or_else(|| model.get("cfg")).filter(|v| !matches!(v, Json::Null)) {
+        if let Some(v) = body.get("cfg").filter(|v| !matches!(v, Json::Null)).or_else(|| model.get("cfg").filter(|v| !matches!(v, Json::Null))) {
             let cfg_scale = v.as_f64().filter(|c| c.is_finite() && (1.0..=10.0).contains(c)).ok_or("cfg must be a number from 1 to 10")?;
             f.push(("cfg".into(), Json::Num(cfg_scale)));
         }
@@ -709,7 +798,7 @@ pub fn image_request(cfg: &Json, root: &Path, output_root: &Path, body: &Json, a
             // request's where they set them)
             f.push(("steps".into(), Json::Int(steps(50, 1, 100)?)));
             let number = |key: &str, default: f64, lo: f64, hi: f64| -> Result<f64, String> {
-                match body.get(key).or_else(|| model.get(key)).filter(|v| !matches!(v, Json::Null)) {
+                match body.get(key).filter(|v| !matches!(v, Json::Null)).or_else(|| model.get(key).filter(|v| !matches!(v, Json::Null))) {
                     None => Ok(default),
                     Some(v) => v.as_f64().filter(|c| c.is_finite() && (lo..=hi).contains(c)).ok_or_else(|| format!("{key} must be a number from {lo} to {hi}")),
                 }
@@ -718,9 +807,80 @@ pub fn image_request(cfg: &Json, root: &Path, output_root: &Path, body: &Json, a
             f.push(("shift".into(), Json::Num(number("shift", 5., 0.1, 20.)?)));
             let negative = body.get("negative_prompt").and_then(Json::as_str).unwrap_or(str_or(model, "negative_prompt", ""));
             f.push(("negative_prompt".into(), Json::str(negative)));
-            if let Some(layers) = body.get("uncond_skip_layers").or_else(|| model.get("uncond_skip_layers")).filter(|v| !matches!(v, Json::Null)) {
+            if let Some(layers) = body.get("uncond_skip_layers").filter(|v| !matches!(v, Json::Null)).or_else(|| model.get("uncond_skip_layers").filter(|v| !matches!(v, Json::Null))) {
                 f.push(("uncond_skip_layers".into(), layers.clone()));
             }
+        }
+    } else if ming {
+        f.push(("architecture".into(), Json::str(arch)));
+        f.push(("base".into(), Json::str(path_field(root, model, "base").ok_or("Ming-Image model needs its base folder")?)));
+        if let Some(tr) = path_field(root, model, "transformer") {
+            f.push(("transformer".into(), Json::str(tr)));
+        }
+        if body.get("turbo").is_some_and(|v| v.as_bool() != Some(false)) {
+            return Err("Ming-Image does not use Qwen turbo".into());
+        }
+        if body.get("negative_prompt").is_some_and(|v| !matches!(v, Json::Null) && !v.as_str().is_some_and(|s| s.trim().is_empty())) {
+            return Err("Ming-Image does not use negative_prompt".into());
+        }
+        if model_loras(root, model, body)?.is_some_and(|l| l.as_array().is_some_and(|a| !a.is_empty())) {
+            return Err("Ming-Image does not support LoRAs".into());
+        }
+        if body.get("steps").is_some_and(|v| !matches!(v, Json::Null) && v.as_i64().is_none()) {
+            return Err("steps must be an integer".into());
+        }
+        f.push(("steps".into(), Json::Int(steps(12, 1, 100)?)));
+        let cfg_scale = match body.get("cfg").filter(|v| !matches!(v, Json::Null)).or_else(|| model.get("cfg").filter(|v| !matches!(v, Json::Null))) {
+            None => 1.0,
+            Some(v) => v.as_f64().filter(|c| c.is_finite() && (0.0..=20.0).contains(c)).ok_or("cfg must be a number from 0 to 20")?,
+        };
+        f.push(("cfg".into(), Json::Num(cfg_scale)));
+        if !refs.is_empty() {
+            f.push(("images".into(), Json::Arr(refs.iter().map(Json::str).collect())));
+        }
+    } else if h3_image {
+        f.push(("architecture".into(), Json::str(arch)));
+        let base = path_field(root, model, "base");
+        if let Some(b) = &base {
+            f.push(("base".into(), Json::str(b)));
+        }
+        for key in ["transformer", "text_encoder", "vae"] {
+            match path_field(root, model, key) {
+                Some(p) => f.push((key.into(), Json::str(p))),
+                None if base.is_some() => {}
+                None => return Err(format!("MiniMax-H3-Image model needs {key} (or base folder)")),
+            }
+        }
+        for key in ["tokenizer", "connector", "pdd_heads"] {
+            if let Some(p) = path_field(root, model, key) {
+                f.push((key.into(), Json::str(p)));
+            }
+        }
+        if let Some(p) = path_field(root, model, "mmproj").or_else(|| path_field(root, model, "vision")) {
+            f.push(("mmproj".into(), Json::str(p)));
+        }
+        if body.get("turbo").is_some_and(|v| v.as_bool() != Some(false)) {
+            return Err("MiniMax-H3-Image does not use Qwen turbo".into());
+        }
+        if body.get("negative_prompt").is_some_and(|v| !matches!(v, Json::Null) && !v.as_str().is_some_and(|s| s.trim().is_empty())) {
+            return Err("MiniMax-H3-Image does not use negative_prompt".into());
+        }
+        if let Some(loras) = model_loras(root, model, body)? {
+            if loras.as_array().is_some_and(|a| !a.is_empty()) {
+                f.push(("loras".into(), loras));
+            }
+        }
+        if body.get("steps").is_some_and(|v| !matches!(v, Json::Null) && v.as_i64().is_none()) {
+            return Err("steps must be an integer".into());
+        }
+        f.push(("steps".into(), Json::Int(steps(6, 1, 50)?)));
+        let cfg_scale = match body.get("cfg").filter(|v| !matches!(v, Json::Null)).or_else(|| model.get("cfg").filter(|v| !matches!(v, Json::Null))) {
+            None => 1.0,
+            Some(v) => v.as_f64().filter(|c| c.is_finite() && (0.0..=20.0).contains(c)).ok_or("cfg must be a number from 0 to 20")?,
+        };
+        f.push(("cfg".into(), Json::Num(cfg_scale)));
+        if !refs.is_empty() {
+            f.push(("images".into(), Json::Arr(refs.iter().map(Json::str).collect())));
         }
     } else {
         f.push(("base".into(), Json::str(path_field(root, model, "base").ok_or("Qwen Image model needs its base folder")?)));
@@ -740,8 +900,8 @@ pub fn image_request(cfg: &Json, root: &Path, output_root: &Path, body: &Json, a
         let adapter = path_field(root, model, "adapter").filter(|_| turbo && !distilled);
         let default_steps = if distilled { 8 } else if adapter.is_some() { 6 } else { 40 };
         let steps = steps(default_steps, 2, 100)?;
-        if adapter.is_some() && !matches!(steps, 4 | 6) {
-            return Err("turbo (adapter) models take 4 or 6 steps".into());
+        if adapter.is_some() && !matches!(steps, 4 | 5 | 6 | 7 | 9) {
+            return Err("turbo (adapter) models take 4, 5, 6, 7, or 9 steps".into());
         }
         if distilled && steps != 8 {
             return Err(format!("{name} is Qwen Image Turbo, distilled to 8 steps: it takes no other number"));
@@ -754,18 +914,8 @@ pub fn image_request(cfg: &Json, root: &Path, output_root: &Path, body: &Json, a
             f.push(("cfg".into(), Json::Num(cfg_scale)));
         }
         f.push(("adapter".into(), adapter.map_or(Json::Null, Json::str)));
-        // More LoRAs, each with its strength, applied with the turbo adapter (or without it).
-        if let Some(list) = model.get("loras").and_then(Json::as_array).filter(|l| !l.is_empty()) {
-            let mut loras = Vec::new();
-            for l in list {
-                let (path, strength) = match l {
-                    Json::Str(p) => (Some(p.as_str()), None),
-                    _ => (l.get("path").and_then(Json::as_str), l.get("strength")),
-                };
-                let Some(path) = path.map(str::trim).filter(|p| !p.is_empty()) else { continue };
-                let strength = strength.and_then(Json::as_f64).unwrap_or(1.);
-                loras.push(Json::obj([("path", Json::str(config::resolve(root, path).to_string_lossy())), ("strength", Json::Num(strength))]));
-            }
+        // More LoRAs, each with its strength, applied with the turbo adapter (or without it); omitted when `use_loras: false`.
+        if let Some(Json::Arr(loras)) = model_loras(root, model, body)? {
             if !loras.is_empty() {
                 f.push(("loras".into(), Json::Arr(loras)));
             }
@@ -901,6 +1051,113 @@ fn reference_audio(value: &Json, output_root: &Path, allow_local: bool) -> Resul
     Ok(Some(p.to_string_lossy().into_owned()))
 }
 
+/// Save or resolve an input video for `/v1/videos/upscale`: a `data:` URL, `{"data","format"}`,
+/// `{"video_url"}`, or an absolute local path when `allow_local`.
+fn reference_video(value: &Json, output_root: &Path, allow_local: bool) -> Result<Option<String>, String> {
+    const FORMATS: [&str; 5] = ["mp4", "webm", "mov", "mkv", "m4v"];
+    let save = |bytes: Vec<u8>, ext: &str| -> Result<Option<String>, String> {
+        if bytes.len() > 45 << 20 {
+            return Err("uploaded videos are limited to 45 MiB (pass video_id or a local path for larger files)".into());
+        }
+        let dir = output_root.join("inputs");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(format!("{}.{ext}", random_id("video_")));
+        std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+        Ok(Some(path.to_string_lossy().into_owned()))
+    };
+    let text = match value {
+        Json::Null => return Ok(None),
+        Json::Str(s) => s.clone(),
+        other => {
+            if let Some(data) = other.get("data").and_then(Json::as_str) {
+                let format = other.get("format").and_then(Json::as_str).unwrap_or("mp4").to_lowercase();
+                if !FORMATS.contains(&format.as_str()) {
+                    return Err(format!("video format must be one of {}", FORMATS.join(", ")));
+                }
+                return save(base64_decode(data)?, &format);
+            }
+            match other.get("video_url").or_else(|| other.get("url")) {
+                Some(Json::Str(s)) => s.clone(),
+                Some(inner) => inner.get("url").and_then(Json::as_str).ok_or("video needs data or url")?.to_string(),
+                None => return Err("video needs data (base64) or url".into()),
+            }
+        }
+    };
+    if let Some(rest) = text.strip_prefix("data:") {
+        let (head, data) = rest.split_once(',').ok_or("bad data URL")?;
+        let ext = FORMATS.iter().find(|f| head.contains(*f)).copied().unwrap_or("mp4");
+        return save(base64_decode(data)?, ext);
+    }
+    if text.starts_with("http://") || text.starts_with("https://") {
+        return Err("remote video URLs are not fetched; send a data: URL or video_id".into());
+    }
+    if !allow_local {
+        return Err("local video paths are only accepted from this machine; send a data: URL or video_id".into());
+    }
+    let p = PathBuf::from(text.strip_prefix("file://").unwrap_or(&text));
+    let meta = std::fs::metadata(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    if !p.is_absolute() || !meta.is_file() || meta.len() > 2 << 30 {
+        return Err("local videos must be absolute paths to files of at most 2 GiB".into());
+    }
+    Ok(Some(p.to_string_lossy().into_owned()))
+}
+
+/// Worker request for Real-ESRGAN video upscaling (`POST /v1/videos/upscale`).
+/// Takes either `video` (data URL, `{data, format}`, or local path when `allow_local`) or `video_id`
+/// referencing a completed video job's MP4, plus `scale` (2 or 4, default 2) and optional `crf` (0..=51, default 16).
+pub fn video_upscale_request(
+    cfg: &Json,
+    root: &Path,
+    output_root: &Path,
+    body: &Json,
+    allow_local: bool,
+    job_file: Option<PathBuf>,
+) -> Result<(Json, String, String, f64), String> {
+    let media = cfg.get("media").ok_or("no media section")?;
+    let pic = media.get("picture").ok_or("no picture tools section")?;
+    if !bool_or(pic, "enabled", true) {
+        return Err("picture upscaling is disabled".into());
+    }
+    let weights = str_or(pic, "upscaler", "").trim().to_string();
+    if weights.is_empty() {
+        return Err("video upscaling needs Real-ESRGAN: add RealESRGAN_x4plus.pth under media.picture.upscaler".into());
+    }
+    let video_path = if let Some(p) = job_file {
+        if !p.is_file() {
+            return Err("the referenced video job's file is gone".into());
+        }
+        p.to_string_lossy().into_owned()
+    } else if let Some(v) = body.get("video").or_else(|| body.get("input_video")) {
+        reference_video(v, output_root, allow_local)?.ok_or("video or video_id is required")?
+    } else {
+        return Err("video or video_id is required".into());
+    };
+    let scale = match body.get("scale") {
+        None | Some(Json::Null) => 2,
+        Some(v) => v.as_i64().filter(|s| *s == 2 || *s == 4).ok_or("scale must be 2 or 4")?,
+    };
+    let crf = match body.get("crf") {
+        None | Some(Json::Null) => 16,
+        Some(v) => v.as_i64().filter(|c| (0..=51).contains(c)).ok_or("crf must be an integer between 0 and 51")?,
+    };
+    let ffmpeg = media
+        .get("video")
+        .map(|v| str_or(v, "ffmpeg", "ffmpeg"))
+        .unwrap_or("ffmpeg");
+    let req = Json::obj([
+        ("kind", Json::str("video_upscale")),
+        ("video", Json::str(&video_path)),
+        ("model", Json::str(config::resolve(root, &weights).to_string_lossy())),
+        ("output_dir", Json::str(output_dir(output_root, "video").to_string_lossy())),
+        ("ffmpeg", Json::str(config::program(root, ffmpeg).to_string_lossy())),
+        ("scale", Json::Int(scale)),
+        ("crf", Json::Int(crf)),
+        ("device", Json::Int(int_or(media, "device", 0))),
+        ("prompt", Json::str(format!("upscale {scale}× (Real-ESRGAN)"))),
+    ]);
+    Ok((req, "real-esrgan-x4plus".into(), format!("x{scale}"), 0.0))
+}
+
 /// The worker request for a video job. `seconds` (OpenAI) or `frames` sets the
 /// length; LTX takes 8k+1 frames, at most 121. With a soundtrack to follow
 /// (`input_audio`, or `speech` to make first) and no length, the clip is as
@@ -927,9 +1184,247 @@ pub fn video_request(cfg: &Json, root: &Path, output_root: &Path, body: &Json, a
     let (name, model) = pick_model(section, body, "video")?;
     let family = str_or(model, "family", &name).to_string();
     if !VIDEO_FAMILIES.contains(&family.as_str()) {
-        return Err(format!("video model {name} has no LTX family"));
+        return Err(format!("video model {name} has unsupported family {family}"));
     }
     let prompt = prompt(body)?;
+    if family == "minimax-h3" {
+        if let Some(req_fps) = body.get("fps").filter(|v| !matches!(v, Json::Null)) {
+            if req_fps.as_i64() != Some(24) {
+                return Err("MiniMax-H3 runs at a fixed 24 fps".into());
+            }
+        }
+        let fps = 24i64;
+        let has_input_audio = body.get("input_audio").is_some_and(|v| !matches!(v, Json::Null));
+        let has_speech = body.get("speech").is_some_and(|v| !matches!(v, Json::Null));
+        let follows_audio = has_input_audio || has_speech;
+        if has_input_audio && has_speech {
+            return Err("send input_audio or speech, not both".into());
+        }
+        match body.get("lip_sync").and_then(Json::as_str).unwrap_or("auto") {
+            "auto" | "off" => {}
+            "voice" => return Err("MiniMax-H3 follows supplied input_audio or speech directly and does not use LTX ID-LoRA voice cloning".into()),
+            _ => return Err("lip_sync must be auto, voice or off".into()),
+        }
+        let soundtrack_mode = match body.get("soundtrack_mode").and_then(Json::as_str) {
+            None => None,
+            Some(m @ ("frozen" | "inpaint" | "guide")) => Some(m),
+            Some(_) => return Err("soundtrack_mode must be frozen, inpaint, or guide".into()),
+        };
+        let audio_offset = match body.get("audio_offset").filter(|v| !matches!(v, Json::Null)) {
+            None => None,
+            Some(v) => {
+                let s = v
+                    .as_f64()
+                    .or_else(|| v.as_str().and_then(|t| t.trim().parse().ok()))
+                    .filter(|c| c.is_finite() && (0.0..=15.0).contains(c))
+                    .ok_or("audio_offset must be a number between 0 and 15 seconds")?;
+                (s > 0.0).then_some(s)
+            }
+        };
+        match body.get("pipeline").and_then(Json::as_str).unwrap_or("auto") {
+            "auto" | "fast" => {}
+            "two_stage" => return Err("MiniMax-H3 renders in a single pass and does not use two_stage".into()),
+            _ => return Err("pipeline must be auto, fast or two_stage".into()),
+        }
+        let align_h3 = |n: i64| -> i64 {
+            if n <= 5 { 5 } else { (((n - 5) + 16) / 17 * 17 + 5).min(379) }
+        };
+        let explicit_length = body.get("frames").is_some_and(|v| !matches!(v, Json::Null))
+            || body.get("seconds").is_some_and(|v| !matches!(v, Json::Null));
+        let raw_frames = match (body.get("frames").filter(|v| !matches!(v, Json::Null)), body.get("seconds").filter(|v| !matches!(v, Json::Null))) {
+            (Some(v), _) => {
+                let n = v.as_i64().filter(|n| (1..=379).contains(n)).ok_or("frames must be an integer between 1 and 379")?;
+                n
+            }
+            (None, Some(s)) => {
+                let secs = s.as_f64().or_else(|| s.as_str().and_then(|t| t.trim().parse().ok())).filter(|v| v.is_finite()).ok_or("seconds must be a number")?;
+                if !(0.0..=60.0).contains(&secs) || secs <= 0.0 {
+                    return Err("seconds must be greater than 0 and at most 60".into());
+                }
+                (secs * fps as f64).round() as i64
+            }
+            (None, None) => int_or(model, "frames", 124),
+        };
+        let frames = align_h3(raw_frames.clamp(1, 379));
+        let first_field = |keys: &[&str]| keys.iter().find_map(|k| body.get(k).filter(|v| !matches!(v, Json::Null)));
+        let start_image = match first_field(&["input_reference", "image", "start_image", "first_frame"]) {
+            Some(v) => reference_image(v, output_root, allow_local)?,
+            None => None,
+        };
+        let end_image = match first_field(&["end_image", "last_frame"]) {
+            Some(v) => reference_image(v, output_root, allow_local)?,
+            None => None,
+        };
+        let ref_images = if body.get("images").is_some_and(|v| !matches!(v, Json::Null)) {
+            let arr = body.get("images").and_then(Json::as_array).ok_or("images must be an array")?;
+            if arr.len() > 16 {
+                return Err("MiniMax-H3 takes at most 16 reference images".into());
+            }
+            let mut out_refs = Vec::with_capacity(arr.len());
+            for item in arr {
+                if let Some(p) = reference_image(item, output_root, allow_local)? {
+                    out_refs.push(p);
+                }
+            }
+            out_refs
+        } else {
+            Vec::new()
+        };
+        if !ref_images.is_empty() && (start_image.is_some() || end_image.is_some()) {
+            return Err("MiniMax-H3 reference images and start/end keyframes cannot be combined".into());
+        }
+        // Model width/height sets the target pixel budget while preserving a start/end image's aspect
+        // ratio unless the request itself overrides `size`/`width`/`height`.
+        let (def_w, def_h) = (int_or(model, "width", 832).max(128), int_or(model, "height", 480).max(128));
+        let (w, h) = match (start_image.as_ref().or(end_image.as_ref()), body_size_given(body)) {
+            (Some(p), false) => image_dims(Path::new(p)).map_or((def_w, def_h), |(iw, ih)| shaped(iw, ih, def_w * def_h)),
+            _ => size(body, model, (def_w, def_h))?,
+        };
+        if w <= 0 || h <= 0 {
+            return Err("size must be positive".into());
+        }
+        let (mut w, mut h) = fit(w, h, 1920, 128, 32);
+        let max_area = 1920.0 * 1088.0;
+        if (w as f64) * (h as f64) > max_area {
+            let scale = (max_area / ((w as f64) * (h as f64))).sqrt();
+            w = (((w as f64 * scale) / 32.0).floor() as i64 * 32).max(128);
+            h = (((h as f64 * scale) / 32.0).floor() as i64 * 32).max(128);
+        }
+        let mut f: Vec<(String, Json)> = vec![
+            ("kind".into(), Json::str("video")),
+            ("model".into(), Json::str("minimax-h3")),
+            ("family".into(), Json::str("minimax-h3")),
+            ("prompt".into(), Json::str(&prompt)),
+            ("width".into(), Json::Int(w)),
+            ("height".into(), Json::Int(h)),
+            ("fps".into(), Json::Int(fps)),
+            ("seed".into(), Json::Int(seed(body)?)),
+            ("device".into(), Json::Int(int_or(media, "device", 0))),
+            ("output_dir".into(), Json::str(output_dir(output_root, "video").to_string_lossy())),
+            ("ffmpeg".into(), Json::str(config::program(root, str_or(section, "ffmpeg", "ffmpeg")).to_string_lossy())),
+        ];
+        let base = path_field(root, model, "base");
+        if let Some(b) = &base {
+            f.push(("base".into(), Json::str(b)));
+        }
+        for key in ["transformer", "text_encoder", "vae"] {
+            match path_field(root, model, key) {
+                Some(p) => f.push((key.into(), Json::str(p))),
+                None if base.is_some() => {}
+                None => return Err(format!("video model {name} needs {key} (or base folder)")),
+            }
+        }
+        for key in ["tokenizer", "connector"] {
+            if let Some(p) = path_field(root, model, key) {
+                f.push((key.into(), Json::str(p)));
+            }
+        }
+        if let Some(p) = path_field(root, model, "mmproj").or_else(|| path_field(root, model, "vision")) {
+            f.push(("mmproj".into(), Json::str(p)));
+        }
+        let steps_n = match body.get("steps").filter(|v| !matches!(v, Json::Null)).or_else(|| model.get("steps").filter(|v| !matches!(v, Json::Null))) {
+            None => 8,
+            Some(v) => v.as_i64().filter(|n| (1..=50).contains(n)).ok_or("steps must be an integer between 1 and 50")?,
+        };
+        f.push(("steps".into(), Json::Int(steps_n)));
+        let cfg_scale = match body.get("cfg").filter(|v| !matches!(v, Json::Null)).or_else(|| model.get("cfg").filter(|v| !matches!(v, Json::Null))) {
+            None => 1.0,
+            Some(v) => v.as_f64().filter(|c| c.is_finite() && (0.0..=20.0).contains(c)).ok_or("cfg must be a number from 0 to 20")?,
+        };
+        f.push(("cfg".into(), Json::Num(cfg_scale)));
+        let shift_num = |key: &str, default: f64| -> Result<f64, String> {
+            match body.get(key).filter(|v| !matches!(v, Json::Null)).or_else(|| model.get(key).filter(|v| !matches!(v, Json::Null))) {
+                None => Ok(default),
+                Some(v) => v.as_f64().filter(|c| c.is_finite() && (0.1..=50.0).contains(c)).ok_or_else(|| format!("{key} must be a number from 0.1 to 50")),
+            }
+        };
+        f.push(("video_shift".into(), Json::Num(shift_num("video_shift", 12.0)?)));
+        f.push(("audio_shift".into(), Json::Num(shift_num("audio_shift", 3.0)?)));
+        let audio_vae = path_field(root, model, "audio_vae");
+        let base_has_audio = base.as_ref().is_some_and(|b| Path::new(b).join("audio_vae").exists());
+        let audio_off = match body.get("audio") {
+            None | Some(Json::Null) => false,
+            Some(Json::Bool(false)) => {
+                f.push(("audio".into(), Json::Bool(false)));
+                true
+            }
+            Some(Json::Bool(true)) if audio_vae.is_some() || base_has_audio => {
+                f.push(("audio".into(), Json::Bool(true)));
+                false
+            }
+            Some(Json::Bool(true)) => return Err(format!("video model {name} has no audio VAE, so it cannot make sound")),
+            Some(_) => return Err("audio must be true or false".into()),
+        };
+        if follows_audio {
+            if audio_vae.is_none() && !base_has_audio {
+                return Err(format!("video model {name} has no audio VAE, so it cannot follow a soundtrack"));
+            }
+            if audio_off {
+                return Err("the soundtrack is the clip's audio; leave audio on".into());
+            }
+        }
+        if !audio_off {
+            if let Some(p) = audio_vae {
+                f.push(("audio_vae".into(), Json::str(p)));
+            }
+        }
+        if let Some(m) = soundtrack_mode {
+            f.push(("soundtrack_mode".into(), Json::str(m)));
+        }
+        if let Some(off) = audio_offset {
+            f.push(("audio_offset".into(), Json::Num(off)));
+        }
+        if let Some(t) = body.get("transcript").and_then(Json::as_str).map(str::trim).filter(|t| !t.is_empty()) {
+            if t.len() > 4000 {
+                return Err("transcript is limited to 4000 bytes".into());
+            }
+            f.push(("transcript".into(), Json::str(t)));
+        }
+        let mut seconds = frames as f64 / fps as f64;
+        if !follows_audio || explicit_length {
+            f.push(("frames".into(), Json::Int(frames)));
+        }
+        if let Some(v) = body.get("input_audio") {
+            if let Some(p) = reference_audio(v, output_root, allow_local)? {
+                f.push(("audio_file".into(), Json::str(p)));
+            }
+        }
+        if let Some(s) = body.get("speech").filter(|v| !matches!(v, Json::Null)) {
+            let mut sb = s.clone();
+            if sb.get("input").is_none() {
+                if let Some(t) = s.get("text").cloned() {
+                    crate::util::set(&mut sb, "input", t);
+                }
+            }
+            let (request, _, _, speech_frames) = crate::media::speech::speech_request(cfg, root, &day_dir(output_root, "speech"), &sb)
+                .map_err(|e| format!("speech: {e}"))?;
+            f.push(("speech".into(), request));
+            if !explicit_length {
+                let raw = ((speech_frames as f64 / 12.5) * fps as f64).ceil().max(5.0) as i64;
+                seconds = align_h3(raw.clamp(5, 379)) as f64 / fps as f64;
+            }
+        }
+        if let Some(p) = start_image {
+            f.push(("image".into(), Json::str(p)));
+        }
+        if let Some(p) = end_image {
+            f.push(("end_image".into(), Json::str(p)));
+        }
+        if !ref_images.is_empty() {
+            f.push(("images".into(), Json::Arr(ref_images.iter().map(Json::str).collect())));
+        }
+        if let Some(loras) = model_loras(root, model, body)? {
+            if loras.as_array().is_some_and(|a| !a.is_empty()) {
+                f.push(("loras".into(), loras));
+            }
+        }
+        let mut memory = residency(body, section, model)?;
+        if !memory.iter().any(|(k, _)| k == "vram_gb") {
+            memory.push(("vram_gb".into(), Json::Int(192)));
+        }
+        f.extend(memory);
+        return Ok((Json::Obj(f), name, format!("{w}x{h}"), seconds));
+    }
     let fps = body.get("fps").and_then(Json::as_i64).unwrap_or(int_or(section, "fps", 24));
     if !(1..=60).contains(&fps) {
         return Err("fps must be between 1 and 60".into());
@@ -952,11 +1447,16 @@ pub fn video_request(cfg: &Json, root: &Path, output_root: &Path, body: &Json, a
     // The start frame, read first: with no size asked for, the clip takes its
     // shape (at the default's pixel count), so a portrait or square frame is
     // not cropped to landscape.
-    let start_image = match body.get("input_reference").or_else(|| body.get("image")) {
+    let first_field = |keys: &[&str]| keys.iter().find_map(|k| body.get(k).filter(|v| !matches!(v, Json::Null)));
+    let start_image = match first_field(&["input_reference", "image", "start_image", "first_frame"]) {
         Some(v) => reference_image(v, output_root, allow_local)?,
         None => None,
     };
-    let (w, h) = match (&start_image, size_given(body, model)) {
+    let end_image = match first_field(&["end_image", "last_frame"]) {
+        Some(v) => reference_image(v, output_root, allow_local)?,
+        None => None,
+    };
+    let (w, h) = match (start_image.as_ref().or(end_image.as_ref()), size_given(body, model)) {
         (Some(p), false) => image_dims(Path::new(p)).map_or((768, 512), |(iw, ih)| shaped(iw, ih, 768 * 512)),
         _ => size(body, model, (768, 512))?,
     };
@@ -1148,10 +1648,8 @@ pub fn video_request(cfg: &Json, root: &Path, output_root: &Path, body: &Json, a
     if let Some(nag @ Json::Obj(_)) = body.get("nag").or_else(|| model.get("nag")) {
         f.push(("nag".into(), nag.clone()));
     }
-    if let Some(v) = body.get("end_image") {
-        if let Some(p) = reference_image(v, output_root, allow_local)? {
-            f.push(("end_image".into(), Json::str(p)));
-        }
+    if let Some(p) = end_image {
+        f.push(("end_image".into(), Json::str(p)));
     }
     if body.get("prompt_cache").and_then(Json::as_bool).unwrap_or(true) {
         // Incognito jobs build under `.incognito/`: no prompt cache for them.
@@ -1249,7 +1747,7 @@ fn takes_card(kind: Kind, lent: bool, llm_loaded: bool) -> bool {
 /// Whether a job on the card is the kept worker's (`oaiy-media --serve`, which takes Qwen Image and MOSS-Image pictures):
 /// the others are a worker's of their own, as on this computer.
 fn kept_on_card(kind: Kind, request: &Json) -> bool {
-    kind == Kind::Image && request.get("architecture").is_none_or(|a| matches!(a.as_str(), Some("qwen-image" | "moss-image" | "flux3-klein")))
+    kind == Kind::Image && request.get("architecture").is_none_or(|a| matches!(a.as_str(), Some("qwen-image" | "moss-image" | "flux3-klein" | "ming-image" | "minimax-h3-image")))
 }
 
 /// Where a worker making pictures on a Mac's eGPU runs their text encoders: on the card, every one
@@ -1334,12 +1832,38 @@ fn progress_of(kind: Kind, n: usize, e: &Json) -> Option<(f64, String)> {
     let i = |k: &str| e.get(k).and_then(Json::as_i64).unwrap_or(0) as f64;
     let n = n.max(1) as f64;
     let p = match (kind, stage.as_str()) {
-        (Kind::Image, "loading_transformer") if i("blocks") > 0.0 => 5.0 + 10.0 * i("block") / i("blocks"),
+        (Kind::Image, "encoding_text") if i("layers") > 0.0 => {
+            let frac = (i("layer") / i("layers")).clamp(0.0, 1.0);
+            match e.get("component").and_then(Json::as_str) {
+                Some("mllm") => 1.0 + 3.0 * frac,
+                Some("connector") => 4.0 + 1.0 * frac,
+                _ => 2.0 + 3.0 * frac,
+            }
+        }
+        (Kind::Image, "encoding_text") => 1.0,
+        (Kind::Image, "encoding_prompt") if i("total") > 0.0 => 1.0 + 7.0 * (i("step") / i("total")).clamp(0.0, 1.0),
+        (Kind::Image, "encoding_reference") => 5.0,
+        (Kind::Image, "encoding_references") => 8.0 + if i("total") > 0.0 { 3.0 * (i("step") / i("total")).clamp(0.0, 1.0) } else { 0.0 },
+        (Kind::Image, "loading_transformer") if i("blocks") > 0.0 => 5.0 + 9.0 * i("block") / i("blocks"),
+        (Kind::Image, "loading_transformer") if i("total") > 0.0 => 11.0 + 7.0 * (i("step") / i("total")).clamp(0.0, 1.0),
+        (Kind::Image, "denoising") if i("total") > 0.0 => 18.0 + 72.0 * (i("step") / i("total")).clamp(0.0, 1.0),
+        (Kind::Image, "loading_vae") if i("total") > 0.0 => 90.0 + 2.0 * (i("step") / i("total")).clamp(0.0, 1.0),
+        (Kind::Image, "loading_vae") => 14.5,
         (Kind::Image, "sampling") if i("steps") > 0.0 => 15.0 + 80.0 * ((i("image") - 1.0) + i("step") / i("steps")) / n,
         (Kind::Image, "image_saved") => 15.0 + 80.0 * i("image") / n,
+        (Kind::Image, "decoding") if i("total") > 0.0 => 92.0 + 7.0 * (i("step") / i("total")).clamp(0.0, 1.0),
         (Kind::Image, "decoding") => 15.0 + 80.0 * i("image") / n - 1.0,
         (Kind::Image, "loading_unet" | "encoding_prompt") => 5.0 + 80.0 * (i("image") - 1.0).max(0.0) / n,
         (Kind::Image, _) => 3.0,
+        // MiniMax-H3 joint video + stereo audio stages (`step`/`total`).
+        (Kind::Video, "encoding_references") => 1.0 + if i("total") > 0.0 { 4.0 * (i("step") / i("total")).clamp(0.0, 1.0) } else { 0.0 },
+        (Kind::Video, "encoding_prompt") if i("total") > 0.0 => 5.0 + 10.0 * (i("step") / i("total")).clamp(0.0, 1.0),
+        (Kind::Video, "loading_transformer") if i("total") > 0.0 => 15.0 + 8.0 * (i("step") / i("total")).clamp(0.0, 1.0),
+        (Kind::Video, "denoising") if i("total") > 0.0 => 23.0 + 57.0 * (i("step") / i("total")).clamp(0.0, 1.0),
+        (Kind::Video, "loading_vae") if i("total") > 0.0 => 80.0 + 2.0 * (i("step") / i("total")).clamp(0.0, 1.0),
+        (Kind::Video, "decoding") if i("total") > 0.0 => 82.0 + 10.0 * (i("step") / i("total")).clamp(0.0, 1.0),
+        (Kind::Video, "decoding_audio") if i("total") > 0.0 => 92.0 + 4.0 * (i("step") / i("total")).clamp(0.0, 1.0),
+        (Kind::Video, "encoding_video") if i("total") > 0.0 => 96.0 + 3.0 * (i("step") / i("total")).clamp(0.0, 1.0),
         // Speech to follow comes first, then its reading.
         (Kind::Video, "speaking") if i("total") > 0.0 => 1.0 + 3.0 * (1.0 - (-3.0 * i("current") / i("total")).exp()),
         (Kind::Video, "decoding_speech" | "reading_soundtrack") => 4.0,
@@ -1351,6 +1875,7 @@ fn progress_of(kind: Kind, n: usize, e: &Json) -> Option<(f64, String)> {
         (Kind::Video, "upsampling_latent" | "loading_refine_model") => 85.0,
         (Kind::Video, "refining_video") if i("total") > 0.0 => 85.0 + 2.0 * i("current") / i("total"),
         (Kind::Video, "decoding_video") => 87.0,
+        (Kind::Video, "upscaling") if i("total") > 0.0 => 5.0 + 90.0 * (i("current") / i("total")).clamp(0.0, 1.0),
         (Kind::Video, "encoding_mp4") => 95.0,
         (Kind::Video, _) => 2.0,
         // `n` holds the expected frame count; the curve never quite reaches it.
@@ -1515,6 +2040,12 @@ impl Media {
     /// Queue a prepared job; returns its id.
     #[allow(clippy::too_many_arguments)]
     pub fn submit(&self, kind: Kind, request: Json, model: String, size: String, n: usize, seconds: f64, keep: usize, scratch: Option<PathBuf>) -> Job {
+        self.submit_with_release(kind, request, model, size, n, seconds, keep, scratch, false)
+    }
+
+    /// Queue a prepared job with its initial `release` flag set atomically before waking the runner.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_with_release(&self, kind: Kind, request: Json, model: String, size: String, n: usize, seconds: f64, keep: usize, scratch: Option<PathBuf>, release: bool) -> Job {
         let prompt = str_or(&request, "prompt", "").to_string();
         // (once media has stopped, a job that comes, from a request answered as the studio stopped, is cancelled as it
         // comes: no runner is left to run it, and its caller would wait for it to its end)
@@ -1554,7 +2085,7 @@ impl Media {
             started: None,
             stages: Vec::new(),
             device: None,
-            release: false,
+            release,
         };
         let mut jobs = self.lock();
         // Forget the oldest finished jobs beyond `keep` (their files stay on disk).
@@ -1927,6 +2458,13 @@ impl Media {
                             // The picture as it was cut out.
                             Kind::Model3d => result.get("input").and_then(Json::as_str).map(PathBuf::from),
                         };
+                        if j.kind == Kind::Video {
+                            if let (Some(w), Some(h)) = (result.get("width").and_then(Json::as_i64), result.get("height").and_then(Json::as_i64)) {
+                                if w > 0 && h > 0 {
+                                    j.size = format!("{w}x{h}");
+                                }
+                            }
+                        }
                         j.result = result;
                     }
                     Err(e) => {
@@ -2053,7 +2591,9 @@ impl Media {
         if paused_llm {
             self.log.push(format!("stopping the LLM to free GPU {device} for a media job"));
             studio.llm.stop();
-            studio.llm.set_paused(true);
+            if cfg.get("media").is_none_or(|m| bool_or(m, "resume_llm", true)) {
+                studio.llm.set_paused(true);
+            }
         }
         self.update(&job.id, |j| j.device = Some(format!("gpu{device}")));
         let result = if job.cancel.load(Ordering::Relaxed) {
@@ -2086,10 +2626,18 @@ impl Media {
     }
 
     /// Whether the picture worker kept on this computer's GPU waits for another picture: it has waited less than
-    /// `keep`, and no language model that shares the GPU runs, starts or waits for media to end.
+    /// `keep`, and no language model that actually uses this GPU is running or paused waiting to come back.
+    /// (Unloaded multi-GPU models configured elsewhere in `llm.models` do not evict a warm worker on a free GPU;
+    /// when a chat asks for one of them, the gateway calls [`Self::let_go_local`] before switching.)
     fn lingers_here(&self, studio: &crate::Studio, keep: Duration) -> bool {
-        let idle = !self.releasing.load(Ordering::Relaxed) && self.serving.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|s| s.local && s.idle_since.elapsed() < keep);
-        idle && (!pauses_llm(&studio.config()) || !(studio.llm.is_running() || studio.llm.paused()))
+        let idle = !self.releasing.load(Ordering::Relaxed)
+            && self.serving.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|s| s.local && s.idle_since.elapsed() < keep);
+        if !idle {
+            return false;
+        }
+        let cfg = studio.config();
+        let llm_needs_gpu = needs_media_gpu(&cfg, studio.llm.resident().as_deref());
+        !(studio.llm.paused() || (studio.llm.is_running() && llm_needs_gpu))
     }
 
     /// The picture worker kept on this computer's GPU let go, where it is waiting for a picture (one making a picture
@@ -2098,13 +2646,14 @@ impl Media {
         // (a pinned model's worker stays: the language model starts beside it. The pins are read before the kept worker
         // is locked: `pins::tend` locks the pins and then the jobs, and the runner the jobs and then the kept worker)
         let pinned: Vec<String> = self.pins.lock().unwrap_or_else(|p| p.into_inner()).keys().cloned().collect();
-        let waiting = match self.serving.try_lock() {
-            Ok(slot) => slot.as_ref().is_some_and(|s| s.local && !s.busy && !s.models.iter().any(|(_, m)| pinned.contains(m))),
-            Err(_) => false,
+        let taken = {
+            let mut slot = self.serving.lock().unwrap_or_else(|p| p.into_inner());
+            let should_drop = slot.as_ref().is_some_and(|s| s.local && !s.busy && !s.models.iter().any(|(_, m)| pinned.contains(m)));
+            if should_drop { slot.take() } else { None }
         };
-        if waiting {
+        if let Some(s) = taken {
             self.log.push("letting the kept image worker go: the language model is starting");
-            self.end_serving(false, "the language model is starting");
+            self.end_worker(s, false, "the language model is starting");
         }
     }
 
@@ -2214,6 +2763,9 @@ impl Media {
             *slot = Some(Serving { child, stdin, said: Some(said), busy: false, key, local: card.is_none(), idle_since: std::time::Instant::now(), models: Vec::new(), device });
         }
         let s = slot.as_mut().expect("a kept worker");
+        // Snapshot resident models so a rejected BadRequest (where `oaiy-media --serve` keeps its loaded weights)
+        // restores the true worker state instead of dropping tracking or inventing an unloaded model.
+        let prev_models = s.models.clone();
         // (what the worker keeps once this job has loaded its model: see `kept_beside`)
         let family = str_or(&job.request, "architecture", "qwen-image").to_string();
         if !s.models.iter().any(|(f, m)| *f == family && *m == job.model) {
@@ -2311,12 +2863,16 @@ impl Media {
                     self.end_worker(s, true, "it ended or failed");
                 }
             } else if let Some(s) = slot.as_mut().filter(|_| mine) {
-                // (none is said to be kept any more: the worker lets go of every model it kept when a job fails, `oaiy-media
-                // --serve`, a failed job may have left one half made. Only this job's was forgotten here before, and only
-                // where it was loading it: the others were shown loaded when they were not, a pin of one counted as loaded
-                // and never loaded again, and a job refused for a pin the worker no longer held)
-                for (_, model) in std::mem::take(&mut s.models) {
-                    crate::resources::event("unload", &model, &s.device, "its worker let it go: a picture failed");
+                if result.get("kept").and_then(Json::as_bool) == Some(true) {
+                    s.models = prev_models;
+                } else {
+                    // (none is said to be kept any more: the worker lets go of every model it kept when a job fails, `oaiy-media
+                    // --serve`, a failed job may have left one half made. Only this job's was forgotten here before, and only
+                    // where it was loading it: the others were shown loaded when they were not, a pin of one counted as loaded
+                    // and never loaded again, and a job refused for a pin the worker no longer held)
+                    for (_, model) in std::mem::take(&mut s.models) {
+                        crate::resources::event("unload", &model, &s.device, "its worker let it go: a picture failed");
+                    }
                 }
             }
             return Err(e.to_string());

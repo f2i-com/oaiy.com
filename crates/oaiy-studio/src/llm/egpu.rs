@@ -327,7 +327,7 @@ pub fn request_body(llm: &Json, name: &str, body: &[u8]) -> Option<Vec<u8>> {
 /// not to: the launcher is told with the request (`X-OAIY-Thinking`), and tells the model's chat format.
 pub fn thinks(llm: &Json, body: &Json) -> bool {
     if let Some(effort) = body.get("reasoning_effort").filter(|v| !matches!(v, Json::Null)) {
-        return !matches!(effort.as_str(), Some("none" | "minimal"));
+        return !matches!(effort.as_str(), Some("none" | "minimal" | "off"));
     }
     match body.get("thinking").and_then(|t| t.get("type")).and_then(Json::as_str) {
         Some("enabled") => true,

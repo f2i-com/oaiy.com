@@ -21,7 +21,7 @@
 //! a graph per card. Without CUDA (`load_portable`) every EXL3 matrix, the experts' too, is whatever the caller makes
 //! of it (on any GPU through WebGPU, else decoded on the CPU: `ggml_rs_wgpu::exl3`), on one backend, uncaptured.
 use crate::engines::lora::{adapted, stacked, Adapter, Base, Part, VHeads};
-use crate::engines::orcasaq::{inverse, tokenizer, value_map};
+use crate::engines::orcasaq::{inverse, value_map};
 use oaiy_engine::safetensors::{Dtype, StIndex};
 use ggml_rs::{exl3::{Exl3Data, Experts, PackedLinear}, Backend, Tensor};
 use ggml_rs::tensor::round_f16;
@@ -59,10 +59,11 @@ use oaiy_engine::{json::Json, Error, Result};
 use std::{fs::File, path::Path, sync::Arc};
 
 fn bad(s: impl Into<String>) -> Error {
-    Error::Format(format!("Qwen3.8-Flash-Next: {}", s.into()))
+    Error::Format(format!("Qwen4 / Flash-Next: {}", s.into()))
 }
 
 pub(crate) mod gguf_file;
+pub(crate) mod safetensors_file;
 mod chain;
 mod chain_part;
 mod chain_state;
@@ -74,11 +75,36 @@ mod runs;
 pub(crate) use {chain_state::*, load::*, offload::*, runs::*};
 use ngram::*;
 
-/// A Qwen3.8-Flash-Next checkpoint: `qwen4_exp`, EXL3.
+/// Whether a Hugging Face `config.json` describes a Qwen4 / Qwen3.8-Flash-Next hybrid MoE model.
+pub(crate) fn is_qwen4_model_type(c: &Json) -> bool {
+    matches!(
+        c.get("model_type").and_then(Json::as_str),
+        Some("qwen4_exp" | "qwen4_exp_text" | "qwen4_moe" | "qwen4_moe_text")
+    )
+}
+
+/// Whether `config.json` uses the Qwen4 chat encoding (`qwen4_moe` rather than `qwen4_exp`).
+pub(crate) fn is_qwen4_chat(c: &Json) -> bool {
+    matches!(c.get("model_type").and_then(Json::as_str), Some("qwen4_moe" | "qwen4_moe_text"))
+        || matches!(
+            c.get("text_config").and_then(|t| t.get("model_type")).and_then(Json::as_str),
+            Some("qwen4_moe_text")
+        )
+}
+
+/// A Qwen3.8-Flash-Next or Qwen4-MoE EXL3 checkpoint (`qwen4_exp` / `qwen4_moe`, EXL3).
 pub fn detect(path: &Path) -> bool {
     std::fs::read(path.join("config.json")).ok().and_then(|b| Json::parse(&b).ok()).is_some_and(|c| {
-        c.get("model_type").and_then(Json::as_str) == Some("qwen4_exp")
+        is_qwen4_model_type(&c)
             && c.get("quantization_config").and_then(|q| q.get("quant_method")).and_then(Json::as_str) == Some("exl3")
+    })
+}
+
+/// A base (BF16/F16/F32) or FP8 (`quant_method == "fp8"`) Qwen4-MoE / Qwen3.8-Flash-Next safetensors checkpoint.
+pub fn detect_safetensors(path: &Path) -> bool {
+    std::fs::read(path.join("config.json")).ok().and_then(|b| Json::parse(&b).ok()).is_some_and(|c| {
+        let qm = c.get("quantization_config").and_then(|q| q.get("quant_method")).and_then(Json::as_str);
+        is_qwen4_model_type(&c) && matches!(qm, None | Some("fp8"))
     })
 }
 
@@ -125,29 +151,78 @@ pub struct Config {
     pub index_dim: usize,
     pub index_budget: usize,
     pub index_ratio: usize,
+    /// True for Qwen4 checkpoints (`qwen4_moe` or `qwen4` pretokenizer/template); false for Qwen3.8-Flash-Next.
+    pub is_qwen4: bool,
+}
+
+fn eos_id(c: &Json, root: &Json) -> Result<u32> {
+    let pick = |v: &Json| -> Option<u32> {
+        if let Some(n) = v.as_f64().filter(|x| x.is_finite() && *x >= 0.0 && x.fract() == 0.0 && *x <= u32::MAX as f64) {
+            return Some(n as u32);
+        }
+        // Matches llama.cpp's qwen4exp converter: when eos_token_id is a list (e.g. [im_end, endoftext]),
+        // the primary EOS that resets PLE n-gram hashing is the last entry.
+        v.as_array()
+            .and_then(|a| a.last())
+            .and_then(Json::as_f64)
+            .filter(|x| x.is_finite() && *x >= 0.0 && x.fract() == 0.0 && *x <= u32::MAX as f64)
+            .map(|x| x as u32)
+    };
+    c.get("eos_token_id")
+        .and_then(pick)
+        .or_else(|| root.get("eos_token_id").and_then(pick))
+        .ok_or_else(|| bad("missing eos_token_id"))
 }
 
 impl Config {
+    /// Width of one n-gram table row (`ple_dim / ((ngram - 1) * heads_per_ngram)`).
+    pub fn ple_row_dim(&self) -> usize {
+        self.ple_dim / ((self.ngram - 1) * self.heads_per_ngram)
+    }
+
     pub(crate) fn read(path: &Path) -> Result<Self> {
         let raw = Json::parse(&std::fs::read(path.join("config.json"))?)?;
         let c = raw.get("text_config").unwrap_or(&raw);
-        let rope = c.get("rope_parameters").ok_or_else(|| bad("missing rope parameters"))?;
+        let rope = c
+            .get("rope_parameters")
+            .or_else(|| c.get("rope_scaling"))
+            .unwrap_or(c);
         let head_dim = number(c, "head_dim")?;
+        let partial = rope
+            .get("partial_rotary_factor")
+            .or_else(|| c.get("partial_rotary_factor"))
+            .and_then(Json::as_f64)
+            .unwrap_or(0.25);
+        if !partial.is_finite() || partial <= 0.0 || partial > 1.0 {
+            return Err(bad("invalid partial_rotary_factor"));
+        }
+        let rope_theta = rope
+            .get("rope_theta")
+            .or_else(|| c.get("rope_theta"))
+            .and_then(Json::as_f64)
+            .unwrap_or(1e7);
+        if !rope_theta.is_finite() || rope_theta <= 0.0 {
+            return Err(bad("invalid rope_theta"));
+        }
         let types = c.get("layer_types").and_then(Json::as_array).ok_or_else(|| bad("missing layer types"))?;
         let attention: Vec<bool> = types.iter().map(|t| t.as_str() == Some("full_attention")).collect();
         let ple = c.get("ple_layer_ids").and_then(Json::as_array).ok_or_else(|| bad("missing ple_layer_ids"))?;
         if ple.len() != 1 {
             return Err(bad("exactly one n-gram layer is supported"));
         }
-        let ple_layer = ple[0].as_f64().filter(|v| *v >= 1.0).ok_or_else(|| bad("invalid ple_layer_ids"))? as usize - 1;
+        let ple_layer = ple[0]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v >= 1.0 && v.fract() == 0.0 && *v <= 1e9)
+            .ok_or_else(|| bad("invalid ple_layer_ids"))? as usize
+            - 1;
         let cfg = Self {
             hidden: number(c, "hidden_size")?,
             layers: number(c, "num_hidden_layers")?,
             heads: number(c, "num_attention_heads")?,
             kv_heads: number(c, "num_key_value_heads")?,
             head_dim,
-            rope_dim: (head_dim as f64 * rope.get("partial_rotary_factor").and_then(Json::as_f64).unwrap_or(0.25)) as usize,
-            rope_theta: rope.get("rope_theta").and_then(Json::as_f64).unwrap_or(1e7) as f32,
+            rope_dim: (head_dim as f64 * partial).round() as usize,
+            rope_theta: rope_theta as f32,
             eps: c.get("rms_norm_eps").and_then(Json::as_f64).unwrap_or(1e-6) as f32,
             vocab: number(c, "vocab_size")?,
             nk: number(c, "linear_num_key_heads")?,
@@ -166,12 +241,13 @@ impl Config {
             ple_kernel: number(c, "ple_conv_kernel_size")?,
             ngram: number(c, "ngram_size")?,
             heads_per_ngram: number(c, "heads_per_ngram")?,
-            ple_eos: number(c, "eos_token_id")? as u32,
+            ple_eos: eos_id(c, &raw)?,
             context_length: number(c, "max_position_embeddings")?,
             index_heads: number(c, "indexer_n_heads")?,
             index_dim: number(c, "indexer_head_dim")?,
             index_budget: number(c, "indexer_budget")?,
             index_ratio: number(c, "indexer_compress_ratio")?,
+            is_qwen4: is_qwen4_chat(&raw),
         };
         cfg.checked()
     }
@@ -179,9 +255,12 @@ impl Config {
     /// The dimensions, where this implementation runs them.
     fn checked(self) -> Result<Self> {
         let cfg = self;
+        let ple_heads = cfg.ngram.saturating_sub(1).saturating_mul(cfg.heads_per_ngram);
         if cfg.attention.len() != cfg.layers || cfg.ple_layer >= cfg.layers || cfg.heads % cfg.kv_heads != 0
-            || cfg.nv % cfg.nk != 0 || cfg.kd != cfg.vd || cfg.streams != 4 || cfg.ngram < 2 || cfg.rope_dim > cfg.head_dim
-            || cfg.rope_dim > cfg.index_dim || cfg.index_budget % cfg.index_ratio != 0 {
+            || cfg.nv % cfg.nk != 0 || cfg.kd != cfg.vd || cfg.streams != 4 || cfg.ngram < 2
+            || ple_heads == 0 || cfg.ple_dim == 0 || cfg.ple_dim % ple_heads != 0
+            || cfg.rope_dim == 0 || cfg.rope_dim % 2 != 0 || cfg.rope_dim > cfg.head_dim || cfg.rope_dim > cfg.index_dim || cfg.index_ratio == 0
+            || cfg.index_budget % cfg.index_ratio != 0 {
             return Err(bad("unsupported dimensions"));
         }
         Ok(cfg)
@@ -278,12 +357,14 @@ struct Layer {
     moe: Moe,
 }
 
-/// The token embeddings, a token's row read from the file as it is needed.
+/// The token embeddings, pinned in RAM when compact or read a row at a time from disk.
 enum Embed {
     /// A checkpoint's own floats: the file, the table's first byte and its type.
     Plain(File, u64, Dtype),
     /// A GGUF's quantized rows: the file, the table's first byte, its type and a row's bytes.
     Quant(File, u64, ggml_quants::GgmlType, usize),
+    /// A GGUF's quantized rows kept in host RAM (`token_embd.weight` is ~286 MB for Qwen4-35B-A3B).
+    QuantRam(Vec<u8>, ggml_quants::GgmlType, usize),
 }
 
 /// The n-gram layer. Small, once per forward: it runs on the host, but its projections.
@@ -403,6 +484,25 @@ impl FlashNext {
         }
         let (file, start, dtype) = match &self.embed {
             Embed::Plain(file, start, dtype) => (file, start, dtype),
+            Embed::QuantRam(data, dtype, row) => {
+                let mut out = vec![0f32; tokens.len() * h];
+                let r = *row;
+                if tokens.len() >= 64 {
+                    use rayon::prelude::*;
+                    out.par_chunks_exact_mut(h)
+                        .zip(tokens.par_iter())
+                        .try_for_each(|(o, &t)| {
+                            let off = t as usize * r;
+                            ggml_quants::dequantize(*dtype, &data[off..off + r], o).map_err(|e| bad(e.to_string()))
+                        })?;
+                } else {
+                    for (&t, o) in tokens.iter().zip(out.chunks_exact_mut(h)) {
+                        let off = t as usize * r;
+                        ggml_quants::dequantize(*dtype, &data[off..off + r], o).map_err(|e| bad(e.to_string()))?;
+                    }
+                }
+                return Ok(Tensor::from_vec(out, vec![tokens.len(), h]));
+            }
             Embed::Quant(file, start, dtype, row) => {
                 let mut out = vec![0f32; tokens.len() * h];
                 let mut buf = vec![0u8; *row];
@@ -709,8 +809,9 @@ impl FlashNext {
             if in_segment >= shift as i64 && p >= shift { history[p - shift] } else { eos }
         };
         let seq = n - ctx;
+        let row_dim = t.row_dim;
         // Each position's rows, in head order: they fill `emb` row after row.
-        let mut rows = Vec::with_capacity(seq * cfg.ple_dim / ROW_DIM);
+        let mut rows = Vec::with_capacity(seq * cfg.ple_dim / row_dim);
         for r in 0..seq {
             let p = ctx + r;
             for ngram in 2..=cfg.ngram {
@@ -728,7 +829,7 @@ impl FlashNext {
         // (from disk) waits alongside the others instead of after them.
         use rayon::prelude::*;
         let mut emb = vec![0f32; seq * cfg.ple_dim];
-        emb.par_chunks_mut(ROW_DIM).zip(rows.par_iter()).try_for_each(|(out, &(row, head))| t.row(row, head, out))?;
+        emb.par_chunks_mut(row_dim).zip(rows.par_iter()).try_for_each(|(out, &(row, head))| t.row(row, head, out))?;
         Ok(emb)
     }
 
@@ -877,37 +978,39 @@ mod row_tests {
     #[test]
     fn a_trellis_row_decodes_as_its_states_read_a_bit_at_a_time() {
         let codebook = mul1_codebook();
-        let bias: Vec<f32> = (0..ROW_DIM).map(|i| i as f32 * 0.01 - 0.5).collect();
-        let mut seed = 12345u32;
-        for k in 1..=8usize {
-            let words = 1 + ROW_DIM * k / 16;
-            let bytes: Vec<u8> = (0..2 * words)
-                .map(|i| {
-                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                    // a sane f16 scale in the first word
-                    match i {
-                        0 => 0x00,
-                        1 => 0x3c,
-                        _ => (seed >> 24) as u8,
-                    }
-                })
-                .collect();
-            let w: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-            let scale = oaiy_engine::formats::f16_to_f32(w[0]);
-            let bit = |i: usize| (w[1 + i / 16] >> (i % 16)) & 1;
-            let want: Vec<f32> = (0..ROW_DIM)
-                .map(|i| {
-                    let mut state = 0usize;
-                    for m in 0..16 {
-                        let src = ((i + ROW_DIM * 16 - m / k) % ROW_DIM) * k + m % k;
-                        state |= (bit(src) as usize) << m;
-                    }
-                    codebook[state] * scale + bias[i]
-                })
-                .collect();
-            let mut got = vec![0f32; ROW_DIM];
-            decode_row(&bytes, k, &codebook, &bias, &mut got);
-            assert_eq!(got, want, "codes of {k} bits");
+        for row_dim in [128usize, 160usize] {
+            let bias: Vec<f32> = (0..row_dim).map(|i| i as f32 * 0.01 - 0.5).collect();
+            let mut seed = 12345u32;
+            for k in 1..=8usize {
+                let words = 1 + row_dim * k / 16;
+                let bytes: Vec<u8> = (0..2 * words)
+                    .map(|i| {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        // a sane f16 scale in the first word
+                        match i {
+                            0 => 0x00,
+                            1 => 0x3c,
+                            _ => (seed >> 24) as u8,
+                        }
+                    })
+                    .collect();
+                let w: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                let scale = oaiy_engine::formats::f16_to_f32(w[0]);
+                let bit = |i: usize| (w[1 + i / 16] >> (i % 16)) & 1;
+                let want: Vec<f32> = (0..row_dim)
+                    .map(|i| {
+                        let mut state = 0usize;
+                        for m in 0..16 {
+                            let src = ((i + row_dim * 16 - m / k) % row_dim) * k + m % k;
+                            state |= (bit(src) as usize) << m;
+                        }
+                        codebook[state] * scale + bias[i]
+                    })
+                    .collect();
+                let mut got = vec![0f32; row_dim];
+                decode_row(&bytes, row_dim, k, &codebook, &bias, &mut got);
+                assert_eq!(got, want, "row_dim={row_dim}, codes of {k} bits");
+            }
         }
     }
 }

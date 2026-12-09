@@ -5,13 +5,18 @@
  * public/softn/. Optional: without it, OAIY still writes, checks and
  * exports SoftN apps, and only the live preview is unavailable.
  *
- *   node scripts/fetch-softn.mjs            install the pinned release
- *   node scripts/fetch-softn.mjs --ensure   install unless it is already there
+ *   node scripts/fetch-softn.mjs               install the pinned release + signed ZIPP runtime extensions
+ *   node scripts/fetch-softn.mjs --ensure      install unless it is already there
+ *   node scripts/fetch-softn.mjs --core-only   install Apache-2.0 core SoftN runtime only (no proprietary extensions)
  *
  * The release zip must match its published SHA-256, pinned here. Its
  * hosted-runtime/ folder is installed whole: from v0.0.25 it carries no ONNX
  * or speech payloads (a SoftN app's local AI runs GGUF models on ZIPP).
- * SOFTN_RELEASE_DIR=<dir> reads the zip from a folder instead of GitHub. From
+ * Unless --core-only (or SOFTN_CORE_ONLY=1) is set, the 6 Ed25519-signed ZIPP
+ * runtime extensions pinned in scripts/softn-extensions.lock.json are verified
+ * and embedded into public/softn/assets/container-runtime/<digest>/extensions/.
+ * SOFTN_RELEASE_DIR=<dir> reads the zip from a folder instead of GitHub.
+ * SOFTN_EXTENSIONS_DIR=<dir> reads extension packs from a local cache folder. From
  * GitHub, the zip is asked of its API's asset address first and the plain
  * download address second (release-download.mjs); a GITHUB_TOKEN or GH_TOKEN
  * goes to the API alone.
@@ -22,12 +27,16 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { bridgeCurrent, installBridge } from './softn-bridge/install.mjs';
 import { downloadReleaseFile } from './release-download.mjs';
+import { DEFAULT_LOCK_PATH, embedSoftnExtensions, extensionsCurrent, removeEmbeddedExtensions } from './fetch-softn-extensions.mjs';
 import { unzipSync } from 'fflate';
 
-const RELEASE = 'v0.0.57';
+const RELEASE = 'v0.0.58';
 const ZIP = `softn-formlogic-runtime-${RELEASE}.zip`;
-const ZIP_SHA256 = process.env.SOFTN_ZIP_SHA256 || '74c1dca6f56b52b6bf37596ffd022415e5031c6eb40c8cef1a12b2251e48391b';
+const ZIP_SHA256 = process.env.SOFTN_ZIP_SHA256 || '962ce5aede005444089cad7e464dd3b4ca8181fd9a7a87a64bdb83a22e85052d';
 const PREFIX = 'hosted-runtime/';
+const CORE_ONLY = process.argv.includes('--core-only') || process.env.SOFTN_CORE_ONLY === '1';
+const LOCK_PATH = process.env.SOFTN_EXTENSIONS_LOCK || DEFAULT_LOCK_PATH;
+const OFFLINE_EXTENSIONS = process.argv.includes('--offline-extensions') || process.env.SOFTN_EXTENSIONS_OFFLINE === '1';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const out = join(root, 'public', 'softn');
@@ -102,12 +111,12 @@ function extractRuntime(zip, stage) {
   return { files: digests.size, bytes };
 }
 
-// Keep the last working preview until all files, the bridge and the stamp are ready.
-function replaceRuntime(prepare) {
+// Keep the last working preview until all files, the bridge, extensions and the stamp are ready.
+async function replaceRuntime(prepare) {
   const stage = mkdtempSync(join(root, '.softn-install-'));
   const previous = `${stage}.previous`;
   try {
-    const result = prepare(stage);
+    const result = await prepare(stage);
     if (!installBridge(stage, RELEASE) || !bridgeCurrent(stage)) throw new Error('the hosted runtime index could not load the preview bridge');
     mkdirSync(dirname(out), { recursive: true });
     const hadPrevious = existsSync(out);
@@ -125,9 +134,39 @@ function replaceRuntime(prepare) {
   }
 }
 
+async function maybeEmbedExtensions(stage) {
+  if (CORE_ONLY) {
+    removeEmbeddedExtensions(stage);
+    return null;
+  }
+  const cacheDirs = process.env.SOFTN_EXTENSIONS_DIR ? [process.env.SOFTN_EXTENSIONS_DIR] : [];
+  return embedSoftnExtensions(stage, {
+    lockPath: LOCK_PATH,
+    cacheDirs,
+    offlineOnly: OFFLINE_EXTENSIONS,
+  });
+}
+
 async function main() {
   if (process.argv.includes('--ensure') && installed()) {
-    if (!bridgeCurrent(out)) replaceRuntime(stage => cpSync(out, stage, { recursive: true }));
+    const needsBridge = !bridgeCurrent(out);
+    const needsExtensions = !extensionsCurrent(out, { lockPath: LOCK_PATH, coreOnly: CORE_ONLY });
+    if (needsBridge || needsExtensions) {
+      await replaceRuntime(async stage => {
+        cpSync(out, stage, { recursive: true });
+        if (needsExtensions) {
+          const ext = await maybeEmbedExtensions(stage);
+          try {
+            const source = JSON.parse(readFileSync(join(stage, 'SOURCE.json'), 'utf8'));
+            if (ext) source.extensions = ext;
+            else delete source.extensions;
+            writeFileSync(join(stage, 'SOURCE.json'), JSON.stringify(source, null, 2));
+          } catch {
+            /* keep existing stamp */
+          }
+        }
+      });
+    }
     console.log(`SoftN runtime ${RELEASE} is installed in public/softn/`);
     return;
   }
@@ -140,12 +179,17 @@ async function main() {
     zip = await downloadReleaseFile({ repository: 'f2i-com/softn.com', tag: RELEASE, name: ZIP });
   }
   if (sha256(zip) !== ZIP_SHA256) throw new Error(`${ZIP} does not match its pinned SHA-256`);
-  const inventory = replaceRuntime(stage => {
-    const inventory = extractRuntime(zip, stage);
-    writeFileSync(join(stage, 'SOURCE.json'), JSON.stringify({ release: RELEASE, zip: ZIP, zip_sha256: ZIP_SHA256, ...inventory }, null, 2));
-    return inventory;
+  const inventory = await replaceRuntime(async stage => {
+    const base = extractRuntime(zip, stage);
+    const ext = await maybeEmbedExtensions(stage);
+    const record = { release: RELEASE, zip: ZIP, zip_sha256: ZIP_SHA256, ...base, ...(ext ? { extensions: ext } : {}) };
+    writeFileSync(join(stage, 'SOURCE.json'), JSON.stringify(record, null, 2));
+    return { ...base, extensions: ext };
   });
-  console.log(`installed the SoftN runtime ${RELEASE} into public/softn/ (${inventory.files} files, ${(inventory.bytes / 1e6).toFixed(1)} MB)`);
+  const extNote = inventory.extensions
+    ? ` + ${inventory.extensions.count} signed ZIPP runtime extensions (${(inventory.extensions.bytes / 1e6).toFixed(1)} MB)`
+    : '';
+  console.log(`installed the SoftN runtime ${RELEASE} into public/softn/ (${inventory.files} files, ${(inventory.bytes / 1e6).toFixed(1)} MB${extNote})`);
 }
 
 main().catch((error) => {

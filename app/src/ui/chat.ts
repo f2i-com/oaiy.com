@@ -2202,7 +2202,11 @@ export class ChatPane {
     if (result.files?.length) {
       // Pictures the agent made can be flagged; files it only shows (uploads, extracted frames) cannot.
       const shown = h('div.msg.presented', ...result.files.map((path) => this.fileView(path, undefined, undefined, result.name === 'generate_image')));
-      this.anchorOf(card).after(shown);
+      let after = this.anchorOf(card);
+      while (after.nextElementSibling?.classList.contains('presented')) {
+        after = after.nextElementSibling as HTMLElement;
+      }
+      after.after(shown);
     }
     this.scroll();
   }
@@ -2298,8 +2302,10 @@ export class ChatPane {
         break;
       }
       case 'tool_result':
-        this.setStatus('thinking…');
         this.toolResult(e.result);
+        if (![...this.cards.values()].some((c) => c.classList.contains('pending'))) {
+          this.setStatus('thinking…');
+        }
         break;
       case 'status':
         this.setStatus(e.message);
@@ -2716,7 +2722,23 @@ export class ChatPane {
       else if (turn.text) this.assistantText(turn.text);
       this.current = null;
       this.quiet = null;
-      for (const call of turn.calls) {
+      for (const rawCall of turn.calls) {
+        let call = rawCall;
+        if (rawCall.name === 'use_tool' && typeof rawCall.input.name === 'string' && rawCall.input.name.trim()) {
+          const innerArgs = rawCall.input.arguments;
+          let input: Record<string, unknown> = {};
+          if (innerArgs && typeof innerArgs === 'object' && !Array.isArray(innerArgs)) {
+            input = innerArgs as Record<string, unknown>;
+          } else if (typeof innerArgs === 'string' && innerArgs.trim()) {
+            try {
+              const parsed: unknown = JSON.parse(innerArgs);
+              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) input = parsed as Record<string, unknown>;
+            } catch {
+              /* malformed saved args */
+            }
+          }
+          call = { ...rawCall, name: rawCall.input.name.trim(), input };
+        }
         this.toolCard(call);
         if (call.name === 'update_plan') {
           try {

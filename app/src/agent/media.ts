@@ -10,6 +10,8 @@ import { incognitoHeaderFor } from '../privacy';
 export interface ImageModelInfo {
   id: string;
   default?: boolean;
+  /** Default image model used automatically for editing / reference_images. */
+  editDefault?: boolean;
   architecture?: string;
   /** Takes reference images (edits, several pictures combined). */
   edits?: boolean;
@@ -31,6 +33,8 @@ export interface VideoModelInfo {
   maxSide?: number;
   /** Animates a start image. */
   startImage?: boolean;
+  /** Guides the last frame to an end image. */
+  endImage?: boolean;
   /** Speaks `say` in a saved voice with the picture, lips in sync (OAIY with ID-LoRA). */
   lipSync?: boolean;
 }
@@ -114,13 +118,19 @@ export interface HandedVoice {
 /** A voice to speak in: a name the service knows, or a voice sent with the request. */
 export type VoiceChoice = string | Record<string, unknown>;
 
+export type MediaKind = 'image' | 'video' | 'speech' | 'music' | 'sound' | 'model3d';
+export type MediaPinKind = MediaKind | 'imageEdit';
+
 export interface MediaSettings {
   /** The API base (`http://127.0.0.1:8080/v1`). Empty: there is no media service. */
   baseUrl: string;
   apiKey: string;
   /** The agent may use it. */
   enabled: boolean;
+  /** Default image model for text-to-image generation. */
   imageModel?: string;
+  /** Default image model used automatically when editing or combining reference_images. */
+  imageEditModel?: string;
   videoModel?: string;
   imageModels: ImageModelInfo[];
   videoModels: VideoModelInfo[];
@@ -128,6 +138,12 @@ export interface MediaSettings {
   musicModel?: string;
   soundModel?: string;
   model3dModel?: string;
+  /**
+   * Media kinds whose model the user explicitly overrode in Agent Settings.
+   * When absent/false for a kind, OAIY discovery updates its `*Model` field to
+   * follow the default chosen in Engines (mirroring `ProviderConfig.followEngine`).
+   */
+  pinnedModels?: Partial<Record<MediaPinKind, boolean>>;
   speechModels?: SpeechModelInfo[];
   musicModels?: MusicModelInfo[];
   soundModels?: SoundModelInfo[];
@@ -153,7 +169,7 @@ export const OAIY_ORIGIN = 'http://127.0.0.1:8080';
 export function mediaReady(media: MediaSettings | null | undefined): { image: boolean; video: boolean; speech: boolean; music: boolean; sound: boolean; model3d: boolean; background: boolean; upscale: boolean } {
   const on = !!media && media.enabled && !!media.baseUrl.trim();
   return {
-    image: on && !!(media!.imageModel || media!.imageModels.length),
+    image: on && !!(media!.imageModel || media!.imageEditModel || media!.imageModels.length),
     video: on && !!(media!.videoModel || media!.videoModels.length),
     speech: on && !!(media!.speechModel || media!.speechModels?.length),
     music: on && !!(media!.musicModel || media!.musicModels?.length),
@@ -214,7 +230,12 @@ export function bytesToBase64(bytes: Uint8Array): string {
 }
 
 function base64ToBytes(text: string): Uint8Array {
-  const binary = atob(text.replace(/^data:[^,]*,/, '').replace(/\s+/g, ''));
+  let binary: string;
+  try {
+    binary = atob(text.replace(/^data:[^,]*,/, '').replace(/\s+/g, ''));
+  } catch {
+    throw new MediaError('The media service returned invalid base64 data.');
+  }
   const out = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
   return out;
@@ -254,7 +275,13 @@ async function request(url: string, init: RequestInit & { apiKey: string; what: 
     resp = await fetch(url, { ...rest, headers: { ...authHeaders(apiKey), ...incognitoHeaderFor(url), ...(rest.headers as Record<string, string> | undefined) }, signal });
   } catch (error) {
     if (signal?.aborted) throw error;
-    throw new MediaError(`${what}: could not reach ${new URL(url).origin}. Is the service running, and does it allow requests from this page (CORS)?`);
+    let target = url;
+    try {
+      target = new URL(url).origin;
+    } catch {
+      /* malformed URL string */
+    }
+    throw new MediaError(`${what}: could not reach ${target}. Is the service running, and does it allow requests from this page (CORS)?`);
   }
   if (resp.ok) return resp;
   const detail = await detailOf(resp);
@@ -276,8 +303,8 @@ export type Discovery =
     }
   | { state: 'needs-key' | 'forbidden' | 'absent'; origin: string; message: string };
 
-/** A language model the engine has: chosen in Engines (`default`), the one loaded, set to run on the eGPU. */
-export type LlmModel = { id: string; default: boolean; loaded: boolean; egpu: boolean };
+/** A language model the engine has: chosen in Engines (`default`), the one loaded, set to run on the eGPU, and whether vision is configured. */
+export type LlmModel = { id: string; default: boolean; loaded: boolean; egpu: boolean; vision?: boolean };
 
 /** A Mac's eGPU (a card in a Thunderbolt enclosure), where OAIY offers it: switched on, which engine runs there, the
  * model it holds or is loading (`state`: stopped, starting, ready, failed), and whether it is making a picture (`lent`:
@@ -306,6 +333,7 @@ export function readDiscovery(doc: Json, origin: string): Extract<Discovery, { s
   const imageModels: ImageModelInfo[] = list(models.image).filter((m) => str(m.id)).map((m) => ({
     id: String(m.id),
     default: bool(m.default),
+    editDefault: bool(m.edit_default),
     architecture: str(m.architecture),
     edits: bool(m.edits),
     maxReferences: num(m.max_references),
@@ -322,6 +350,7 @@ export function readDiscovery(doc: Json, origin: string): Extract<Discovery, { s
     maxSeconds: num(m.max_seconds),
     maxSide: num(m.max_side),
     startImage: bool(m.start_image),
+    endImage: bool(m.end_image),
     lipSync: bool(m.lip_sync),
   }));
   const speechModels: SpeechModelInfo[] = list(models.speech).filter((m) => str(m.id)).map((m) => ({
@@ -370,7 +399,10 @@ export function readDiscovery(doc: Json, origin: string): Extract<Discovery, { s
   const llmModels = list(models.llm).map((m) => str(m.id)).filter((id): id is string => !!id);
   const llmDetails: LlmModel[] = list(models.llm)
     .filter((m) => !!str(m.id))
-    .map((m) => ({ id: str(m.id) as string, default: bool(m.default) ?? false, loaded: bool(m.loaded) ?? false, egpu: bool(m.egpu) ?? false }));
+    .map((m) => {
+      const vision = bool(m.vision);
+      return { id: str(m.id) as string, default: bool(m.default) ?? false, loaded: bool(m.loaded) ?? false, egpu: bool(m.egpu) ?? false, ...(vision !== undefined ? { vision } : {}) };
+    });
   const egpuDoc = isRecord(doc.egpu) ? doc.egpu : {};
   const egpu: Egpu = {
     available: bool(egpuDoc.available) ?? false,
@@ -384,6 +416,11 @@ export function readDiscovery(doc: Json, origin: string): Extract<Discovery, { s
   const llm = isRecord(doc.llm) ? doc.llm : {};
   const service = str(doc.service) ?? 'OAIY';
   const version = str(doc.version) ?? '';
+  const imageModel = str(defaults.image) ?? imageModels.find((m) => m.default)?.id ?? imageModels[0]?.id;
+  const imageEditModel =
+    str(defaults.image_edit)
+    ?? imageModels.find((m) => m.editDefault && m.edits !== false)?.id
+    ?? (imageModels.find((m) => m.id === imageModel)?.edits !== false ? imageModel : imageModels.find((m) => m.edits)?.id);
   return {
     state: 'found',
     origin,
@@ -403,7 +440,8 @@ export function readDiscovery(doc: Json, origin: string): Extract<Discovery, { s
       upscaleModels: pictureTools(models.upscale),
       voices,
       openaiVoices,
-      imageModel: str(defaults.image) ?? imageModels.find((m) => m.default)?.id ?? imageModels[0]?.id,
+      imageModel,
+      ...(imageEditModel ? { imageEditModel } : {}),
       videoModel: str(defaults.video) ?? videoModels.find((m) => m.default)?.id ?? videoModels[0]?.id,
       speechModel: str(defaults.speech) ?? speechModels.find((m) => m.default)?.id ?? speechModels[0]?.id,
       musicModel: str(defaults.music) ?? musicModels.find((m) => m.default)?.id ?? musicModels[0]?.id,
@@ -467,15 +505,76 @@ export async function discoverOaiy(address = OAIY_ORIGIN, apiKey = '', signal?: 
   return { state: 'absent', origin, message: `${origin} has no discovery document: it is not OAIY, or an older version.` };
 }
 
-/** Found settings over the current ones: the key stays, chosen models stay while they still exist. */
+/** The active model for `kind`: configured `*Model`, else the discovered default, else the first listed. */
+export function defaultMediaModel(media: MediaSettings, kind: MediaKind): string | undefined {
+  const field = `${kind}Model` as const;
+  const explicit = media[field]?.trim();
+  if (explicit) return explicit;
+  const models =
+    kind === 'image' ? media.imageModels
+    : kind === 'video' ? media.videoModels
+    : kind === 'speech' ? (media.speechModels ?? [])
+    : kind === 'music' ? (media.musicModels ?? [])
+    : kind === 'sound' ? (media.soundModels ?? [])
+    : (media.model3dModels ?? []);
+  return models.find((m) => m.default)?.id ?? models[0]?.id;
+}
+
+/**
+ * The active model for image editing (`reference_images`): configured `imageEditModel`
+ * (unless known to be text-to-image only), else the discovered `editDefault`, else the
+ * default image model when it supports editing, else the first listed editable model.
+ */
+export function defaultImageEditModel(media: MediaSettings): string | undefined {
+  const canEdit = (id: string | undefined): id is string => {
+    if (!id) return false;
+    const info = media.imageModels.find((m) => m.id === id);
+    return info ? info.edits !== false : true;
+  };
+  const explicit = media.imageEditModel?.trim();
+  if (explicit && canEdit(explicit)) return explicit;
+  const discoveredEdit = media.imageModels.find((m) => m.editDefault && m.edits !== false)?.id;
+  if (discoveredEdit) return discoveredEdit;
+  const primary = defaultMediaModel(media, 'image');
+  if (primary && canEdit(primary)) return primary;
+  return media.imageModels.find((m) => m.edits)?.id;
+}
+
+/**
+ * Found settings over the current ones: the key stays, and each media kind
+ * follows the engine's default (`found`) unless explicitly pinned in Settings
+ * (`current.pinnedModels[kind]`) and still listed by the engine.
+ */
 export function mergeDiscovered(current: MediaSettings, found: MediaSettings): MediaSettings {
-  const keepImage = current.imageModel && found.imageModels.some((m) => m.id === current.imageModel) ? current.imageModel : found.imageModel;
-  const keepVideo = current.videoModel && found.videoModels.some((m) => m.id === current.videoModel) ? current.videoModel : found.videoModel;
-  const keepSpeech = current.speechModel && found.speechModels?.some((m) => m.id === current.speechModel) ? current.speechModel : found.speechModel;
-  const keepMusic = current.musicModel && found.musicModels?.some((m) => m.id === current.musicModel) ? current.musicModel : found.musicModel;
-  const keepSound = current.soundModel && found.soundModels?.some((m) => m.id === current.soundModel) ? current.soundModel : found.soundModel;
-  const keepModel3d = current.model3dModel && found.model3dModels?.some((m) => m.id === current.model3dModel) ? current.model3dModel : found.model3dModel;
-  return { ...found, apiKey: current.apiKey, enabled: current.baseUrl ? current.enabled : true, imageModel: keepImage, videoModel: keepVideo, speechModel: keepSpeech, musicModel: keepMusic, soundModel: keepSound, model3dModel: keepModel3d };
+  const pinned: Partial<Record<MediaPinKind, boolean>> = {};
+  const pick = (kind: MediaPinKind, cur: string | undefined, models: ReadonlyArray<{ id: string }> | undefined, engineDefault: string | undefined): string | undefined => {
+    if (current.pinnedModels?.[kind] && cur && models?.some((m) => m.id === cur)) {
+      pinned[kind] = true;
+      return cur;
+    }
+    return engineDefault;
+  };
+  const imageModel = pick('image', current.imageModel, found.imageModels, found.imageModel);
+  const editableModels = found.imageModels.filter((m) => m.edits !== false);
+  const imageEditModel = pick('imageEdit', current.imageEditModel, editableModels, found.imageEditModel);
+  const videoModel = pick('video', current.videoModel, found.videoModels, found.videoModel);
+  const speechModel = pick('speech', current.speechModel, found.speechModels, found.speechModel);
+  const musicModel = pick('music', current.musicModel, found.musicModels, found.musicModel);
+  const soundModel = pick('sound', current.soundModel, found.soundModels, found.soundModel);
+  const model3dModel = pick('model3d', current.model3dModel, found.model3dModels, found.model3dModel);
+  return {
+    ...found,
+    apiKey: current.apiKey,
+    enabled: current.baseUrl ? current.enabled : true,
+    imageModel,
+    ...(imageEditModel ? { imageEditModel } : {}),
+    videoModel,
+    speechModel,
+    musicModel,
+    soundModel,
+    model3dModel,
+    ...(Object.keys(pinned).length ? { pinnedModels: pinned } : {}),
+  };
 }
 
 /** The image, video, speech, music, sound effects and 3D models a server lists: typed (OAIY), else guessed from their names. */
@@ -564,7 +663,7 @@ function madeByBreeze(voice: VoiceChoice | undefined): boolean {
 
 /** The speech model for a request: the chosen one, unless the voice was made by Breeze TTS 2 and the chosen model is not Breeze. */
 export function speechModelFor(media: MediaSettings, voice?: VoiceChoice): string | undefined {
-  const chosen = media.speechModel;
+  const chosen = defaultMediaModel(media, 'speech');
   if (!madeByBreeze(voice)) return chosen;
   const models = media.speechModels ?? [];
   if (models.find((m) => m.id === chosen)?.engine === 'breeze-tts-2') return chosen;
@@ -593,7 +692,8 @@ export async function generateSpeech(media: MediaSettings, req: SpeechRequest, s
 export async function createVoice(media: MediaSettings, req: { name: string; description: string; sampleText?: string; language?: string; seed?: number; keep?: boolean }, signal?: AbortSignal): Promise<VoiceInfo & { handed?: HandedVoice }> {
   const body: Json = { name: req.name, description: req.description };
   // Designed by the chosen speech model, which then speaks it best.
-  if (media.speechModel) body.model = media.speechModel;
+  const chosenSpeech = defaultMediaModel(media, 'speech');
+  if (chosenSpeech) body.model = chosenSpeech;
   if (req.sampleText) body.sample_text = req.sampleText;
   if (req.language) body.language = req.language;
   if (req.seed !== undefined) body.seed = req.seed;
@@ -631,7 +731,7 @@ export interface MusicRequest {
 /** Start a song job, follow it, and download the song. */
 export async function generateMusic(media: MediaSettings, req: MusicRequest, onProgress: (message: string) => void, signal?: AbortSignal): Promise<{ bytes: Uint8Array; seconds?: number; model: string }> {
   const ep = endpointsOf(media);
-  const model = req.model || media.musicModel;
+  const model = req.model || defaultMediaModel(media, 'music');
   const body: Json = { prompt: req.prompt, model };
   if (req.instrumental) body.instrumental = true;
   if (req.lyrics && !req.instrumental) body.lyrics = req.lyrics;
@@ -661,7 +761,7 @@ export interface SoundEffectRequest {
 /** Start a sound effect job, follow it, and download the sound. */
 export async function generateSoundEffect(media: MediaSettings, req: SoundEffectRequest, onProgress: (message: string) => void, signal?: AbortSignal): Promise<{ bytes: Uint8Array; seconds?: number; model: string }> {
   const ep = endpointsOf(media);
-  const model = req.model || media.soundModel;
+  const model = req.model || defaultMediaModel(media, 'sound');
   const body: Json = { prompt: req.prompt, model };
   if (req.seconds !== undefined) body.seconds = req.seconds;
   if (req.seed !== undefined) body.seed = req.seed;
@@ -709,7 +809,7 @@ export interface Model3dResult {
 /** Start a 3D model job from a picture, follow it, and download the GLB and the cut-out picture. */
 export async function generate3dModel(media: MediaSettings, req: Model3dRequest, onProgress: (message: string) => void, signal?: AbortSignal): Promise<Model3dResult> {
   const ep = endpointsOf(media);
-  const model = req.model || media.model3dModel;
+  const model = req.model || defaultMediaModel(media, 'model3d');
   const body: Json = { image: dataUrl(req.image), model };
   if (req.resolution !== undefined) body.resolution = req.resolution;
   if (req.faces !== undefined) body.faces = req.faces;
@@ -745,6 +845,8 @@ export interface ImageRequest {
   seed?: number;
   /** Pictures to edit or combine. */
   references?: MediaFile[];
+  /** Ask OAIY Studio to unload the warm image worker immediately after this job completes. */
+  release?: boolean;
 }
 
 export interface ImageResult {
@@ -765,8 +867,8 @@ function apiKeyFor(media: MediaSettings, targetUrl: string): string {
 
 export async function generateImage(media: MediaSettings, req: ImageRequest, signal?: AbortSignal): Promise<ImageResult> {
   const ep = endpointsOf(media);
-  const model = req.model || media.imageModel;
   const refs = req.references ?? [];
+  const model = req.model || (refs.length ? defaultImageEditModel(media) : undefined) || defaultMediaModel(media, 'image');
   let resp: Response;
   if (refs.length && !media.discovered) {
     // OpenAI's edits take the pictures as files.
@@ -783,11 +885,19 @@ export async function generateImage(media: MediaSettings, req: ImageRequest, sig
     if (!/^gpt-image/i.test(model ?? '')) body.response_format = 'b64_json';
     if (req.negativePrompt) body.negative_prompt = req.negativePrompt;
     if (req.seed !== undefined) body.seed = req.seed;
+    if (req.release === true && !/^gpt-image/i.test(model ?? '') && (media.discovered || !/openai\.com/i.test(ep.images))) {
+      body.release = true;
+    }
     // OAIY edits through generations: the pictures as data URLs.
     if (refs.length) body.images = refs.map((r) => ({ image_url: dataUrl(r) }));
     resp = await request(ep.images, { method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' }, apiKey: media.apiKey, what: refs.length ? 'Editing the image' : 'Generating the image' }, signal);
   }
-  const json = (await resp.json()) as Json;
+  let json: Json;
+  try {
+    json = (await resp.json()) as Json;
+  } catch {
+    throw new MediaError('The image service returned invalid JSON.');
+  }
   const images: Uint8Array[] = [];
   for (const item of list(json.data)) {
     const b64 = str(item.b64_json);
@@ -816,7 +926,12 @@ export interface PictureResult {
 async function pictureTool(media: MediaSettings, url: string | undefined, body: Json, what: string, signal?: AbortSignal): Promise<PictureResult> {
   if (!url) throw new MediaError(`${what}: the service has no such tool.`);
   const resp = await request(url, { method: 'POST', body: JSON.stringify({ ...body, response_format: 'b64_json' }), headers: { 'Content-Type': 'application/json' }, apiKey: media.apiKey, what }, signal);
-  const json = (await resp.json()) as Json;
+  let json: Json;
+  try {
+    json = (await resp.json()) as Json;
+  } catch {
+    throw new MediaError('The image service returned invalid JSON.');
+  }
   const item = list(json.data)[0];
   let bytes: Uint8Array | undefined;
   if (str(item?.b64_json)) bytes = base64ToBytes(String(item!.b64_json));
@@ -857,6 +972,14 @@ export interface VideoRequest {
   transcript?: string;
   /** What the video should not show (watermarks, text, extra limbs...). */
   negativePrompt?: string;
+  /** Whether the model generates a native audio track (omit for default; `false` produces a silent clip). */
+  nativeAudio?: boolean;
+  /** Optional integer seed for reproducible generation / deliberate variation on retry. */
+  seed?: number;
+  /** Optional leading silence (seconds, 0–15) before `speech`/`audio` begins, for an opening reaction beat. */
+  audioOffset?: number;
+  /** Audio conditioning strategy (`frozen` default, `inpaint`, or `guide` on MiniMax-H3). */
+  soundtrackMode?: 'frozen' | 'inpaint' | 'guide';
 }
 
 /** The audio formats a video soundtrack may come in. */
@@ -868,6 +991,7 @@ export interface VideoResult {
   model: string;
   seconds?: string;
   size?: string;
+  seed?: number;
 }
 
 /** How long a video job may take before the tool gives up on it. */
@@ -892,10 +1016,10 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 /** Start a video job, follow it (progress as it goes) and download the MP4. Stopping cancels the job. */
 export async function generateVideo(media: MediaSettings, req: VideoRequest, onProgress: (message: string) => void, signal?: AbortSignal): Promise<VideoResult> {
   const ep = endpointsOf(media);
-  const model = req.model || media.videoModel;
+  const model = req.model || defaultMediaModel(media, 'video');
   if (req.speech && req.audio) throw new MediaError('Give the video speech to say or an audio file to follow, not both.');
   let created: Response;
-  if (req.startImage && !media.discovered && !req.endImage && !req.speech && !req.audio) {
+  if (req.startImage && !media.discovered && !req.endImage && !req.speech && !req.audio && req.nativeAudio === undefined && req.seed === undefined && req.audioOffset === undefined && !req.soundtrackMode) {
     const form = new FormData();
     form.set('prompt', req.prompt);
     if (model) form.set('model', model);
@@ -909,6 +1033,10 @@ export async function generateVideo(media: MediaSettings, req: VideoRequest, onP
     if (req.startImage) body.input_reference = { image_url: dataUrl(req.startImage) };
     if (req.endImage) body.end_image = { image_url: dataUrl(req.endImage) };
     if (req.negativePrompt) body.negative_prompt = req.negativePrompt;
+    if (req.nativeAudio !== undefined) body.audio = req.nativeAudio;
+    if (req.seed !== undefined && Number.isFinite(req.seed)) body.seed = Math.round(req.seed);
+    if (req.audioOffset !== undefined && Number.isFinite(req.audioOffset) && req.audioOffset > 0) body.audio_offset = req.audioOffset;
+    if (req.soundtrackMode) body.soundtrack_mode = req.soundtrackMode;
     if (req.speech) body.speech = Object.fromEntries(Object.entries({ model: speechModelFor(media, req.speech.voice), ...req.speech }).filter(([, v]) => v !== undefined && v !== ''));
     if (req.audio) {
       const format = req.audio.name.split('.').pop()!.toLowerCase();
@@ -923,5 +1051,39 @@ export async function generateVideo(media: MediaSettings, req: VideoRequest, onP
     fetch(`${ep.videos}/${encodeURIComponent(jobId)}`, { method: 'DELETE', headers: authHeaders(media.apiKey) }));
   onProgress('downloading the video…');
   const content = await request(`${ep.videos}/${encodeURIComponent(id)}/content`, { apiKey: media.apiKey, what: 'Downloading the video' }, signal);
-  return { bytes: new Uint8Array(await content.arrayBuffer()), id, model: str(job.model) ?? model ?? 'default', seconds: str(job.seconds) ?? (num(job.seconds) !== undefined ? String(job.seconds) : undefined), size: str(job.size) };
+  return { bytes: new Uint8Array(await content.arrayBuffer()), id, model: str(job.model) ?? model ?? 'default', seconds: str(job.seconds) ?? (num(job.seconds) !== undefined ? String(job.seconds) : undefined), size: str(job.size), seed: num(job.seed) ?? req.seed };
+}
+
+const VIDEO_UPSCALE_FORMATS = ['mp4', 'webm', 'mov', 'mkv', 'm4v'];
+
+/** Upscale a video 2× or 4× with Real-ESRGAN (audio preserved), returning the upscaled MP4. */
+export async function upscaleVideo(
+  media: MediaSettings,
+  video: MediaFile,
+  scale: 2 | 4,
+  onProgress: (message: string) => void,
+  signal?: AbortSignal,
+): Promise<VideoResult> {
+  const ep = endpointsOf(media);
+  const format = (video.name.split('.').pop() ?? 'mp4').toLowerCase();
+  if (!VIDEO_UPSCALE_FORMATS.includes(format)) {
+    throw new MediaError(`Video upscaling takes ${VIDEO_UPSCALE_FORMATS.join(', ')}; ${video.name} is not.`);
+  }
+  const body: Json = { video: { data: bytesToBase64(video.bytes), format }, scale };
+  const created = await request(
+    `${ep.videos}/upscale`,
+    { method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' }, apiKey: media.apiKey, what: 'Starting video upscale' },
+    signal,
+  );
+  const { id, job } = await followJob(media, ep.videos, (await created.json()) as Json, 'video upscale', onProgress, signal, (jobId) =>
+    fetch(`${ep.videos}/${encodeURIComponent(jobId)}/cancel`, { method: 'POST', headers: authHeaders(media.apiKey) }));
+  onProgress('downloading the upscaled video…');
+  const content = await request(`${ep.videos}/${encodeURIComponent(id)}/content`, { apiKey: media.apiKey, what: 'Downloading upscaled video' }, signal);
+  return {
+    bytes: new Uint8Array(await content.arrayBuffer()),
+    id,
+    model: str(job.model) ?? 'real-esrgan-x4plus',
+    seconds: str(job.seconds) ?? (num(job.seconds) !== undefined ? String(job.seconds) : undefined),
+    size: str(job.size),
+  };
 }
