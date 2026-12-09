@@ -292,6 +292,9 @@ impl Weights {
         }
         match self {
             Self::Safe(s) => {
+                if let Some(out) = crate::common::comfy_quant::read_rows(s, &key, ids)? {
+                    return Ok(out);
+                }
                 let info = s.info(&key).map_err(candle_core::Error::wrap)?.clone();
                 let size = info.dtype.size();
                 let row_bytes = k

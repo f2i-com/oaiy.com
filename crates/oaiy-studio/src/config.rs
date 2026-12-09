@@ -21,7 +21,7 @@ pub const TARGETS: [&str; 16] = ["chat", "completions", "models", "images", "edi
 pub const SPECS: [&str; 2] = ["openai", "oaiy"];
 pub const MEMORY: [&str; 4] = ["auto", "gpu", "ram", "ssd"];
 pub const VIDEO_FAMILIES: [&str; 3] = ["ltx-2.3", "ltx-2.5", "minimax-h3"];
-pub const IMAGE_ARCHITECTURES: [&str; 7] = ["qwen-image", "sdxl", "flux2-klein-4b", "flux3-klein", "moss-image", "ming-image", "minimax-h3-image"];
+pub const IMAGE_ARCHITECTURES: [&str; 8] = ["qwen-image", "sdxl", "flux2-klein-4b", "flux3-klein", "moss-image", "ming-image", "minimax-h3-image", "ideogram-4.6"];
 /// How media jobs share GPUs with the LLM: `auto` pauses the LLM only when the
 /// media device is one of its devices; `pause_llm` always; `coexist` never.
 pub const LLM_POLICIES: [&str; 3] = ["auto", "pause_llm", "coexist"];
@@ -871,6 +871,7 @@ pub fn validate(v: &Json) -> Result<(), String> {
             "moss-image" => &["transformer", "text_encoder", "vae"],
             "ming-image" => &["base"],
             "minimax-h3-image" => if !str_or(m, "base", "").trim().is_empty() { &["base"] } else { &["transformer", "text_encoder", "vae"] },
+            "ideogram-4.6" => &["transformer", "text_encoder", "vae"],
             _ => &["base"],
         };
         for key in required {
@@ -955,6 +956,22 @@ pub fn validate(v: &Json) -> Result<(), String> {
             }
             if m.get("cfg").is_some_and(|v| !matches!(v, Json::Null) && !v.as_f64().is_some_and(|c| c.is_finite() && (0.0..=20.0).contains(&c))) {
                 return Err(format!("image model {name}: cfg must be a number from 0 to 20"));
+            }
+        }
+        if arch == "ideogram-4.6" {
+            for key in ["transformer", "text_encoder", "vae", "tokenizer"] {
+                if m.get(key).is_some_and(|v| !matches!(v, Json::Null) && v.as_str().is_none()) {
+                    return Err(format!("image model {name}: {key} must be a file or folder path"));
+                }
+            }
+            if m.get("steps").is_some_and(|v| !matches!(v, Json::Null) && !v.as_i64().is_some_and(|n| (1..=100).contains(&n))) {
+                return Err(format!("image model {name}: steps must be an integer from 1 to 100"));
+            }
+            if m.get("cfg").is_some_and(|v| !matches!(v, Json::Null) && !v.as_f64().is_some_and(|c| c.is_finite() && (1.0..=15.0).contains(&c))) {
+                return Err(format!("image model {name}: cfg must be a number from 1 to 15"));
+            }
+            if m.get("snapback").is_some_and(|v| !matches!(v, Json::Null) && v.as_bool().is_none()) {
+                return Err(format!("image model {name}: snapback must be true or false"));
             }
         }
         memory(m, &format!("image model {name}"))?;

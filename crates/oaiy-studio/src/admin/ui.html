@@ -2186,6 +2186,7 @@ function missingOf(section, m) {
   if (section === "image" && m.architecture === "moss-image") return ["transformer", "text_encoder", "vae"].filter(empty);
   if (section === "image" && m.architecture === "ming-image") return ["base"].filter(empty);
   if (section === "image" && m.architecture === "minimax-h3-image") return !empty("base") ? [] : ["transformer", "text_encoder", "vae"].filter(empty);
+  if (section === "image" && m.architecture === "ideogram-4.6") return ["transformer", "text_encoder", "vae"].filter(empty);
   if (section === "image") return (m.architecture || "qwen-image") === "sdxl" ? ["checkpoint", "tokenizer"].filter(empty)
     : [...(empty("base") ? ["base"] : []), ...(empty("transformer") && empty("safetensors_transformer") ? ["transformer"] : [])];
   if (m.family === "minimax-h3") return !empty("base") ? [] : ["transformer", "text_encoder", "vae"].filter(empty);
@@ -2256,8 +2257,13 @@ function renderModels() {
   const img = Object.entries(cfg.media.image.models);
   renderImageDefaultsBar(img);
   $("#m-image").innerHTML = img.length ? img.map(([name, m]) => {
-    const sdxl = m.architecture === "sdxl", klein = m.architecture === "flux2-klein-4b", flux3 = m.architecture === "flux3-klein", moss = m.architecture === "moss-image", ming = m.architecture === "ming-image", h3 = m.architecture === "minimax-h3-image", miss = missingOf("image", m);
-    const fields = h3
+    const sdxl = m.architecture === "sdxl", klein = m.architecture === "flux2-klein-4b", flux3 = m.architecture === "flux3-klein", moss = m.architecture === "moss-image", ming = m.architecture === "ming-image", h3 = m.architecture === "minimax-h3-image", ideogram46 = m.architecture === "ideogram-4.6", miss = missingOf("image", m);
+    const fields = ideogram46
+      ? field("Ideogram 4.6 transformer (.gguf, .safetensors or folder)", "image", name, "transformer", m.transformer, {missing: miss.includes("transformer")})
+        + field("Qwen3-VL-8B text encoder (.gguf, .safetensors or folder)", "image", name, "text_encoder", m.text_encoder, {dir: true, missing: miss.includes("text_encoder")})
+        + field("FLUX.2 VAE (flux2-vae.safetensors / ae.safetensors / vae/)", "image", name, "vae", m.vae, {missing: miss.includes("vae")})
+        + field("Qwen3-VL tokenizer.json (optional if beside text encoder or embedded)", "image", name, "tokenizer", m.tokenizer)
+      : h3
       ? field("MiniMax-H3-Image transformer (.gguf, .safetensors or folder)", "image", name, "transformer", m.transformer, {missing: miss.includes("transformer")})
         + field("Qwen3-VL-32B text encoder (.gguf, .safetensors or folder)", "image", name, "text_encoder", m.text_encoder, {missing: miss.includes("text_encoder")})
         + field("MiniMax-H3-Image VAE (incompatible with video VAE)", "image", name, "vae", m.vae, {missing: miss.includes("vae")})
@@ -2293,7 +2299,7 @@ function renderModels() {
         + field("Text encoder override (optional)", "image", name, "text_encoder", m.text_encoder)
         + field("Vision projector (.gguf, optional)", "image", name, "vision", m.vision)
         + loraList("image", name, m.loras);
-    return mediaItem("image", name, m, h3 ? "MiniMax-H3-Image" : ming ? "Ming-Image" : moss ? ((m.distill || "").trim() ? `MOSS-Image, ${m.steps || 8} passes` : "MOSS-Image") : flux3 ? "FLUX 3 Image Klein" : klein ? "FLUX.2 Klein 4B" : sdxl ? "SDXL" : "Qwen Image", miss, fields);
+    return mediaItem("image", name, m, ideogram46 ? "Ideogram 4.6" : h3 ? "MiniMax-H3-Image" : ming ? "Ming-Image" : moss ? ((m.distill || "").trim() ? `MOSS-Image, ${m.steps || 8} passes` : "MOSS-Image") : flux3 ? "FLUX 3 Image Klein" : klein ? "FLUX.2 Klein 4B" : sdxl ? "SDXL" : "Qwen Image", miss, fields);
   }).join("") : '<div class="empty">No image model yet. Get one under Get models, or add a checkpoint, a .gguf or .safetensors file, or a diffusers folder above: Check says what it is.</div>';
 
   const sp = Object.entries(cfg.media.speech?.models || {});
@@ -2515,7 +2521,7 @@ function familyName(f) {
   return /^ltx-?\d/i.test(s) ? "LTX " + s.replace(/^ltx-?/i, "") : s;
 }
 // What each image model family takes (`media::image_request`): reference images for editing, and negative prompts.
-const IMAGE_FAMILIES = {"qwen-image": {refs: 3, negative: false}, "flux3-klein": {refs: 10, negative: false}, "flux2-klein-4b": {refs: 0, negative: false}, sdxl: {refs: 0, negative: true}, "moss-image": {refs: 0, negative: true}, "ming-image": {refs: 4, negative: false}, "minimax-h3-image": {refs: 16, negative: false}};
+const IMAGE_FAMILIES = {"qwen-image": {refs: 3, negative: false}, "flux3-klein": {refs: 10, negative: false}, "flux2-klein-4b": {refs: 0, negative: false}, sdxl: {refs: 0, negative: true}, "moss-image": {refs: 0, negative: true}, "ming-image": {refs: 4, negative: false}, "minimax-h3-image": {refs: 16, negative: false}, "ideogram-4.6": {refs: 16, negative: false}};
 function imageCanEdit(m) {
   const f = IMAGE_FAMILIES[m?.architecture || "qwen-image"] || {refs: 3, negative: false};
   return f.refs > 0;
@@ -2567,7 +2573,7 @@ function renderImageDefaultsBar(imgEntries) {
     : `<option value="">No editing-capable image model installed</option>`;
   bar.innerHTML =
     `<label class="f"><span>Default for text to image</span><select id="img-default-sel">${curT2i ? "" : '<option value="">Auto (first enabled)</option>'}${t2iOpts}</select><small class="help">Used when generating an image from a prompt alone.</small></label>`
-    + `<label class="f"><span>Default for image editing</span><select id="img-edit-default-sel" ${editEntries.length ? "" : "disabled"}>${editOpts}</select><small class="help">${editEntries.length ? `Used automatically when editing or combining reference images${!curEdit && effEdit ? ` (currently ${esc(effEdit)})` : ""}.` : "Add a Qwen Image, FLUX 3, Ming-Image or MiniMax-H3-Image model to edit images."}</small></label>`;
+    + `<label class="f"><span>Default for image editing</span><select id="img-edit-default-sel" ${editEntries.length ? "" : "disabled"}>${editOpts}</select><small class="help">${editEntries.length ? `Used automatically when editing or combining reference images${!curEdit && effEdit ? ` (currently ${esc(effEdit)})` : ""}.` : "Add a Qwen Image, FLUX 3, Ming-Image, MiniMax-H3-Image or Ideogram 4.6 model to edit images."}</small></label>`;
   $("#img-default-sel").onchange = e => saveImageDefault("default_model", e.target.value);
   $("#img-edit-default-sel").onchange = e => saveImageDefault("default_edit_model", e.target.value);
 }

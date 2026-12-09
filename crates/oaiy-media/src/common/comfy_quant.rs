@@ -349,6 +349,91 @@ pub fn int8_tensorwise(s: &StIndex, name: &str) -> Result<Option<Int8Tensorwise>
     Ok(Some(Int8Tensorwise { codes, scale, rows, cols, rotation }))
 }
 
+/// Read and dequantize only the selected `ids` rows of a Comfy Kitchen quantized matrix (such as
+/// an INT8/W4A8 `embed_tokens.weight` table), seeking only those rows from disk. Returns `None`
+/// when `name` has no `int8_tensorwise` / `asym_w4a8_int8` quantization config.
+pub fn read_rows(s: &StIndex, name: &str, ids: &[u32]) -> Result<Option<Vec<f32>>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Some(prefix) = name.strip_suffix(".weight") else { return Ok(None) };
+    let Some(config) = layer_config(s, prefix)? else { return Ok(None) };
+    let format = config.get("format").and_then(Json::as_str).unwrap_or("");
+    if !matches!(format, "int8_tensorwise" | "asym_w4a8_int8") {
+        return Ok(None);
+    }
+    let info = s.info(name).map_err(candle_core::Error::wrap)?;
+    if info.dtype != Dtype::I8 || info.shape.len() != 2 {
+        candle_core::bail!("{name}: ConvRot expects a matrix of I8 storage");
+    }
+    let (rows, packed_cols) = (info.shape[0], info.shape[1]);
+    if let Some(&bad) = ids.iter().find(|&&i| i as usize >= rows) {
+        candle_core::bail!("{name}: row {bad} of {rows}");
+    }
+    let mut file = std::fs::File::open(s.shard_path(info.shard))?;
+    let mut raw_row = vec![0u8; packed_cols];
+    match format {
+        "int8_tensorwise" => {
+            let cols = packed_cols;
+            let scale = s
+                .read_f32(&format!("{prefix}.weight_scale"))
+                .map_err(candle_core::Error::wrap)?;
+            if (scale.len() != 1 && scale.len() != rows) || scale.iter().any(|v| !v.is_finite()) {
+                candle_core::bail!("{name}: expected finite scalar or per-row INT8 scale");
+            }
+            let rotation = convrot(&config, name, cols)?;
+            let mut out = vec![0.0f32; ids.len() * cols];
+            for (dst, &id) in out.chunks_exact_mut(cols).zip(ids) {
+                let off = info
+                    .start
+                    .checked_add((id as u64) * (cols as u64))
+                    .ok_or_else(|| candle_core::Error::Msg(format!("{name}: row offset overflow")))?;
+                file.seek(SeekFrom::Start(off))?;
+                file.read_exact(&mut raw_row)?;
+                let sc = scale[if scale.len() == 1 { 0 } else { id as usize }];
+                for (d, &b) in dst.iter_mut().zip(&raw_row) {
+                    *d = b as i8 as f32 * sc;
+                }
+                if rotation != 0 {
+                    dst.chunks_exact_mut(rotation).for_each(rotate);
+                }
+            }
+            Ok(Some(out))
+        }
+        "asym_w4a8_int8" => {
+            let W4a8Scales { rel, channel, book } =
+                w4a8_scales(s, name, prefix, &config, rows, packed_cols)?;
+            let cols = packed_cols * 2;
+            let rotation = convrot(&config, name, cols)?;
+            let mut out = vec![0.0f32; ids.len() * cols];
+            for (dst, &id) in out.chunks_exact_mut(cols).zip(ids) {
+                let row_id = id as usize;
+                let off = info
+                    .start
+                    .checked_add((row_id as u64) * (packed_cols as u64))
+                    .ok_or_else(|| candle_core::Error::Msg(format!("{name}: row offset overflow")))?;
+                file.seek(SeekFrom::Start(off))?;
+                file.read_exact(&mut raw_row)?;
+                let ch = channel[row_id];
+                for (g, group) in dst.chunks_exact_mut(16).enumerate() {
+                    let sc = oaiy_engine::formats::fp8_e4m3_to_f32(rel[row_id * (cols / 16) + g]);
+                    let packed = &raw_row[g * 8..(g + 1) * 8];
+                    for (pair, &b) in group.chunks_exact_mut(2).zip(packed) {
+                        pair[0] = (book[(b & 15) as usize] * sc).round_ties_even().clamp(-127.0, 127.0) * ch;
+                        pair[1] = (book[(b >> 4) as usize] * sc).round_ties_even().clamp(-127.0, 127.0) * ch;
+                    }
+                }
+                if rotation != 0 {
+                    for group in dst.chunks_exact_mut(rotation) {
+                        group.iter_mut().for_each(|v| *v = half::bf16::from_f32(*v).to_f32());
+                        rotate(group);
+                    }
+                }
+            }
+            Ok(Some(out))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// The ConvRot group size of a Comfy `int8_tensorwise` weight, when its note
 /// says it was rotated (the stored rows are then Hadamard-rotated in groups).
 /// None for weights without a note, or not rotated, and for Comfy's fp8 ones

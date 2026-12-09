@@ -9,6 +9,7 @@ pub mod common;
 
 // Pictures.
 pub mod flux3;
+pub mod ideogram46;
 pub mod klein;
 pub mod ming_image;
 pub mod minimax_h3;

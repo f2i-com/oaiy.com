@@ -152,7 +152,8 @@ fn companion_nearby(section: &str, arch: &str, family: &str, missing: &str, pick
         ("image", "base") => &|d| d.format == "diffusers" && field_of(d, "base").is_some(),
         ("image", "tokenizer") if arch == "flux2-klein-4b" => &|d| d.kind() == "klein_tokenizer",
         ("image", "text_encoder") if arch == "flux2-klein-4b" => &|d| d.kind() == "klein_text_encoder",
-        ("image", "vae") if arch == "flux2-klein-4b" || arch == "flux3-klein" => &|d| d.kind() == "flux2_vae",
+        ("image", "vae") if matches!(arch, "flux2-klein-4b" | "flux3-klein" | "ideogram-4.6") => &|d| d.kind() == "flux2_vae",
+        ("image", "text_encoder") if arch == "ideogram-4.6" => &|d| d.kind() == "text_encoder",
         ("image", "vae") if arch == "moss-image" => &|d| matches!(d.kind(), "moss_vae" | "flux2_vae"),
         ("image", "text_encoder") if arch == "moss-image" => &|d| d.kind() == "moss_text_encoder",
         ("image", "tokenizer") if arch == "moss-image" => &|d| d.kind() == "moss_tokenizer",
@@ -509,7 +510,7 @@ fn attach(cfg: &mut Json, d: &Detected, target: Option<(&str, &str)>, picked: &P
         }
         "klein_text_encoder" => ("image", "text_encoder", Box::new(|m| str_or(m, "architecture", "") == "flux2-klein-4b")),
         "klein_tokenizer" => ("image", "tokenizer", Box::new(|m| str_or(m, "architecture", "") == "flux2-klein-4b")),
-        "flux2_vae" => ("image", "vae", Box::new(|m| matches!(str_or(m, "architecture", ""), "flux2-klein-4b" | "flux3-klein" | "moss-image"))),
+        "flux2_vae" => ("image", "vae", Box::new(|m| matches!(str_or(m, "architecture", ""), "flux2-klein-4b" | "flux3-klein" | "moss-image" | "ideogram-4.6"))),
         "moss_vae" => ("image", "vae", Box::new(|m| str_or(m, "architecture", "") == "moss-image")),
         "moss_text_encoder" => ("image", "text_encoder", Box::new(|m| str_or(m, "architecture", "") == "moss-image")),
         "moss_tokenizer" => ("image", "tokenizer", Box::new(|m| str_or(m, "architecture", "") == "moss-image")),
@@ -558,7 +559,7 @@ fn attach(cfg: &mut Json, d: &Detected, target: Option<(&str, &str)>, picked: &P
             return Ok(Added { section, name, missing, enabled });
         }
         "image_base" => ("image", "base", Box::new(|m| str_or(m, "architecture", "qwen-image") == "qwen-image")),
-        "text_encoder" => ("image", "text_encoder", Box::new(|m| str_or(m, "architecture", "qwen-image") == "qwen-image")),
+        "text_encoder" => ("image", "text_encoder", Box::new(|m| matches!(str_or(m, "architecture", "qwen-image"), "qwen-image" | "ideogram-4.6"))),
         "clip_tokenizer" => ("image", "tokenizer", Box::new(|m| str_or(m, "architecture", "") == "sdxl")),
         "tokenizer" => ("video", "tokenizer", Box::new(|m| !matches!(str_or(m, "family", ""), "ltx-2.5" | "minimax-h3"))),
         "vae" => ("video", "vae", Box::new(|m| str_or(m, "family", "") != "minimax-h3")),
@@ -682,6 +683,8 @@ pub fn missing_fields(section: &str, m: &Json) -> Vec<String> {
             if empty("base") {
                 out.push("base".into());
             }
+        } else if str_or(m, "architecture", "qwen-image") == "ideogram-4.6" {
+            out.extend(["transformer", "text_encoder", "vae"].into_iter().filter(|k| empty(k)).map(String::from));
         } else if str_or(m, "architecture", "qwen-image") == "minimax-h3-image" {
             if empty("base") {
                 out.extend(["transformer", "text_encoder", "vae"].into_iter().filter(|k| empty(k)).map(String::from));

@@ -34,6 +34,7 @@ fn run() -> candle_core::Result<()> {
         println!("MOSS-Image: architecture=moss-image, transformer (OpenMOSS's MOSS-Image-SFT or -Base transformer: its folder, a safetensors file, or a GGUF), text_encoder (Qwen3.5-9B: Hugging Face's folder, MOSS-Image's text_encoder, or a GGUF), tokenizer (Qwen3.5's tokenizer.json; else beside the text encoder, or a GGUF's own), vae (Flux2's, or MOSS-Image's small decoder), prompt (text, tags or a JSON layout), negative_prompt, output_dir, width and height (1024x1024; multiples of 16, at most 2048x2048 in area). 50 steps, cfg 3, shift 5, uncond_skip_layers [22]. WebGPU only.");
         println!("Ming-Image: architecture=ming-image, base (self-contained folder such as inclusionAI/Ming-Image-0.2-Design with config.json, mllm/, connector/, mlp/, transformer/, vae/, scheduler/), optional transformer (quantized .gguf or .safetensors override), prompt or prompts, output_dir, optional images (up to 4 references for image editing), optional width and height (default 1024x1024; supports up to 2048x2048 / 2560x1440 / 2432x1824 buckets), steps (default 12), cfg (default 1.0), seed. Native 4-channel RGBA PNG output; WebGPU only.");
         println!("MiniMax-H3-Image: architecture=minimax-h3-image, transformer (GGUF any quant Q2_K..Q8_0/UD-* or safetensors/diffusers folder), text_encoder (Qwen3-VL-32B GGUF/safetensors, or 4B/8B with connector), vae (dedicated minimax_h3_image_vae, incompatible with video VAE), optional tokenizer/mmproj/pdd_heads, prompt or prompts, optional images (up to 16 refs), output_dir, width/height (default 1024x1024, multiples of 32), steps (default 6, PDD distilled), cfg (default 1.0), seed. WebGPU only.");
+        println!("Ideogram 4.6: architecture=ideogram-4.6, transformer (GGUF or ComfyUI/Diffusers safetensors/folder), text_encoder (Qwen3-VL-8B GGUF/safetensors/folder), vae (Flux.2 32-ch VAE), optional tokenizer, prompt or prompts, optional images (up to 16 references for editing), optional snapback (bool), output_dir, width/height (default 1024x1024 or reference size, multiples of 16, up to 4096x4096 area), steps (default 12), cfg (default 1.0), seed. WebGPU only.");
         println!("MiniMax-H3 Video: kind=video, model=minimax-h3, transformer (FL2VA or Ref2VA GGUF/safetensors), text_encoder (Qwen3-VL-32B), vae (minimax_h3_video_vae), optional audio_vae (minimax_h3_audio_vae for native 32 kHz stereo audio), optional tokenizer/mmproj/connector, prompt, optional image/end_image (FL2VA) or images (Ref2VA), output_dir, width/height (multiples of 32), frames (17k+5 grid, min 5), fps=24, steps (default 8), video_shift (12.0), audio_shift (3.0), seed. WebGPU only.");
         println!("Face age: kind=face-age, detector (YuNet's face_detection_yunet_2023mar.onnx), model (MiVOLO v2's model.safetensors), images (1 to 16 pictures, base64), optional score_threshold (0.8). Answers each picture's face count and, for one face, its age; on the CPU, and nothing of a picture is kept.");
         return Ok(());
@@ -57,9 +58,16 @@ fn run() -> candle_core::Result<()> {
     }
     let j = Json::parse(&bytes).map_err(candle_core::Error::wrap)?;
     if let Some(a) = j.get("architecture") {
-        if !a.as_str().is_some_and(|s| ["qwen-image", "sdxl", "flux2-klein-4b", "flux3-klein", "moss-image", "ming-image", "minimax-h3-image"].contains(&s)) {
-            candle_core::bail!("unsupported architecture; use qwen-image, sdxl, flux2-klein-4b, flux3-klein, moss-image, ming-image or minimax-h3-image");
+        if !a.as_str().is_some_and(|s| ["qwen-image", "sdxl", "flux2-klein-4b", "flux3-klein", "moss-image", "ming-image", "minimax-h3-image", "ideogram-4.6"].contains(&s)) {
+            candle_core::bail!("unsupported architecture; use qwen-image, sdxl, flux2-klein-4b, flux3-klein, moss-image, ming-image, minimax-h3-image or ideogram-4.6");
         }
+    }
+    if j.get("architecture").and_then(Json::as_str) == Some("ideogram-4.6") {
+        let r = oaiy_media::ideogram46::Request::parse(&j).map_err(candle_core::Error::Msg)?;
+        configure_cache(&r.output)?;
+        let result = oaiy_media::ideogram46::generate(&r, |event| eprintln!("{}", event.to_json()))?;
+        writeln!(std::io::stdout(), "{}", result.to_json())?;
+        return Ok(());
     }
     if j.get("architecture").and_then(Json::as_str) == Some("minimax-h3-image") {
         let r = oaiy_media::minimax_h3::ImageRequest::parse(&j).map_err(candle_core::Error::Msg)?;
@@ -209,6 +217,8 @@ fn serve() -> candle_core::Result<()> {
     let mut ming = oaiy_media::ming_image::Kept::default();
     #[cfg(feature = "webgpu")]
     let mut h3 = oaiy_media::minimax_h3::Kept::default();
+    #[cfg(feature = "webgpu")]
+    let mut ideogram46 = oaiy_media::ideogram46::Kept::default();
     for line in std::io::stdin().lock().lines() {
         let line = line?;
         if line.trim().is_empty() {
@@ -221,12 +231,24 @@ fn serve() -> candle_core::Result<()> {
         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> std::result::Result<Json, JobErr> {
             let j = Json::parse(line.as_bytes()).map_err(|e| JobErr::BadRequest(e.to_string()))?;
             #[cfg(feature = "webgpu")]
+            if j.get("architecture").and_then(Json::as_str) == Some("ideogram-4.6") && j.get("kind").is_none() {
+                let r = oaiy_media::ideogram46::Request::parse(&j).map_err(JobErr::BadRequest)?;
+                kept = oaiy_media::qwen_image::pipeline::Kept::default();
+                moss = oaiy_media::moss_image::Kept::default();
+                flux3 = oaiy_media::flux3::Kept::default();
+                ming = oaiy_media::ming_image::Kept::default();
+                h3 = oaiy_media::minimax_h3::Kept::default();
+                return oaiy_media::ideogram46::generate_kept(&r, &mut ideogram46, |event| eprintln!("{}", event.to_json()))
+                    .map_err(|e| JobErr::Runtime(e.to_string()));
+            }
+            #[cfg(feature = "webgpu")]
             if j.get("architecture").and_then(Json::as_str) == Some("minimax-h3-image") && j.get("kind").is_none() {
                 let r = oaiy_media::minimax_h3::ImageRequest::parse(&j).map_err(JobErr::BadRequest)?;
                 kept = oaiy_media::qwen_image::pipeline::Kept::default();
                 moss = oaiy_media::moss_image::Kept::default();
                 flux3 = oaiy_media::flux3::Kept::default();
                 ming = oaiy_media::ming_image::Kept::default();
+                ideogram46 = oaiy_media::ideogram46::Kept::default();
                 return oaiy_media::minimax_h3::generate_image_kept(&r, &mut h3, |event| eprintln!("{}", event.to_json()))
                     .map_err(|e| JobErr::Runtime(e.to_string()));
             }
@@ -237,6 +259,7 @@ fn serve() -> candle_core::Result<()> {
                 moss = oaiy_media::moss_image::Kept::default();
                 flux3 = oaiy_media::flux3::Kept::default();
                 h3 = oaiy_media::minimax_h3::Kept::default();
+                ideogram46 = oaiy_media::ideogram46::Kept::default();
                 return oaiy_media::ming_image::generate_kept(&r, &mut ming, |event| eprintln!("{}", event.to_json()))
                     .map_err(|e| JobErr::Runtime(e.to_string()));
             }
@@ -246,6 +269,7 @@ fn serve() -> candle_core::Result<()> {
                 kept = oaiy_media::qwen_image::pipeline::Kept::default();
                 ming = oaiy_media::ming_image::Kept::default();
                 h3 = oaiy_media::minimax_h3::Kept::default();
+                ideogram46 = oaiy_media::ideogram46::Kept::default();
                 return oaiy_media::moss_image::generate_kept(&r, &mut moss, |event| eprintln!("{}", event.to_json()))
                     .map_err(|e| JobErr::Runtime(e.to_string()));
             }
@@ -255,11 +279,12 @@ fn serve() -> candle_core::Result<()> {
                 kept = oaiy_media::qwen_image::pipeline::Kept::default();
                 ming = oaiy_media::ming_image::Kept::default();
                 h3 = oaiy_media::minimax_h3::Kept::default();
+                ideogram46 = oaiy_media::ideogram46::Kept::default();
                 return oaiy_media::flux3::generate_kept(&r, &mut flux3, |event| eprintln!("{}", event.to_json()))
                     .map_err(|e| JobErr::Runtime(e.to_string()));
             }
             if j.get("architecture").is_some_and(|a| a.as_str() != Some("qwen-image")) || j.get("kind").is_some() {
-                return Err(JobErr::BadRequest("a worker that serves takes Qwen Image, MOSS-Image, FLUX 3 Image Klein, Ming-Image and MiniMax-H3-Image jobs".into()));
+                return Err(JobErr::BadRequest("a worker that serves takes Qwen Image, MOSS-Image, FLUX 3 Image Klein, Ming-Image, MiniMax-H3-Image and Ideogram 4.6 jobs".into()));
             }
             let r = oaiy_media::qwen_image::pipeline::Request::parse(&j).map_err(JobErr::BadRequest)?;
             #[cfg(feature = "webgpu")]
@@ -268,6 +293,7 @@ fn serve() -> candle_core::Result<()> {
                 flux3 = oaiy_media::flux3::Kept::default();
                 ming = oaiy_media::ming_image::Kept::default();
                 h3 = oaiy_media::minimax_h3::Kept::default();
+                ideogram46 = oaiy_media::ideogram46::Kept::default();
             }
             configure_cache(&r.output).map_err(|e| JobErr::Runtime(e.to_string()))?;
             oaiy_media::qwen_image::pipeline::generate_kept(&r, Some(&mut kept), |event| eprintln!("{}", event.to_json()))
@@ -285,6 +311,7 @@ fn serve() -> candle_core::Result<()> {
                     flux3 = oaiy_media::flux3::Kept::default();
                     ming = oaiy_media::ming_image::Kept::default();
                     h3 = oaiy_media::minimax_h3::Kept::default();
+                    ideogram46 = oaiy_media::ideogram46::Kept::default();
                 }
                 Json::obj([("error", Json::str(msg))])
             }
@@ -296,6 +323,7 @@ fn serve() -> candle_core::Result<()> {
                     flux3 = oaiy_media::flux3::Kept::default();
                     ming = oaiy_media::ming_image::Kept::default();
                     h3 = oaiy_media::minimax_h3::Kept::default();
+                    ideogram46 = oaiy_media::ideogram46::Kept::default();
                 }
                 let msg = if let Some(s) = payload.downcast_ref::<&str>() {
                     (*s).to_string()

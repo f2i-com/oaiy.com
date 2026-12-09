@@ -405,11 +405,23 @@ fn gguf_file(path: &Path) -> Result<Detected, String> {
     if arch == "qwen_image" || g.tensors.iter().any(|t| t.starts_with("transformer_blocks.0.attn.add_k_proj")) {
         return Err(format!("{}: the first Qwen-Image's transformer ({label}), which OAIY does not make pictures with: it makes them with Qwen Image 2.1's", path.display()));
     }
+    let has_t = |needle: &str| g.tensors.iter().any(|t| t == needle || t.ends_with(&format!(".{needle}")));
+    let has_t_prefix = |prefix: &str| g.tensors.iter().any(|t| t.starts_with(prefix));
+    // Ideogram 4.6 dev GGUF (`leejet/Ideogram-4.6-dev-GGUF`, etc.): identified by its 4.6
+    // reference projection + reference indicator + 13-layer LLM conditioning norm.
+    if has_t("ref_latent_proj.weight") && has_t("reference_latent_indicator.weight") && has_t("llm_cond_norm.weight") {
+        let mut d = detected(
+            Role::Image { architecture: "ideogram-4.6" },
+            "gguf",
+            format!("Ideogram 4.6 dev transformer, quantized GGUF; 12-step CFG-free pictures & up to 16-reference editing ({label})"),
+            vec![("architecture", Json::str("ideogram-4.6")), ("transformer", path_json(path)), ("steps", Json::Int(12)), ("cfg", Json::Num(1.0))],
+        );
+        d.missing.extend(["text_encoder", "vae"].into_iter().map(String::from));
+        return Ok(d);
+    }
     // MiniMax-H3 / MiniMax-H3-Image GGUFs: Unsloth writes `general.architecture = "hyvid"` on image
     // checkpoints and empty KV metadata on video checkpoints and truncated 50-layer Qwen3-VL-32B encoders,
     // so classify strictly by tensor names rather than `general.architecture`.
-    let has_t = |needle: &str| g.tensors.iter().any(|t| t == needle || t.ends_with(&format!(".{needle}")));
-    let has_t_prefix = |prefix: &str| g.tensors.iter().any(|t| t.starts_with(prefix));
     if has_t("video_patch_proj.weight") && has_t("rope.inv_freq") {
         let is_video = has_t("audio_patch_proj.weight");
         if is_video {
@@ -652,6 +664,17 @@ fn classify_header(h: &Header, path: &Path, format: &'static str) -> Result<Dete
     }
     // (a shard of a folder of them stands for its folder)
     let folder_of_shards = || if label.contains("-of-") { path.parent().map_or(p.clone(), path_json) } else { p.clone() };
+    // Ideogram 4.6 dev transformer (ComfyUI fused BF16/INT8/W4A8 safetensors or Diffusers split shards).
+    if has(h, "ref_latent_proj.weight") && has(h, "reference_latent_indicator.weight") && has(h, "llm_cond_norm.weight") {
+        let mut d = detected(
+            Role::Image { architecture: "ideogram-4.6" },
+            format,
+            format!("Ideogram 4.6 dev transformer; 12-step CFG-free pictures & up to 16-reference editing ({label})"),
+            vec![("architecture", Json::str("ideogram-4.6")), ("transformer", folder_of_shards()), ("steps", Json::Int(12)), ("cfg", Json::Num(1.0))],
+        );
+        d.missing.extend(["text_encoder", "vae"].into_iter().map(String::from));
+        return Ok(d);
+    }
     // MiniMax-H3 / MiniMax-H3-Image safetensors (single file or sharded folder) and dedicated VAEs / PDD heads.
     if (has(h, "video_patch_proj.weight") && (has(h, "rope.inv_freq") || has(h, "token_refiner.blocks.")))
         || (has(h, "blocks.0.adaln_proj.") && has(h, "adaln_t_table"))
@@ -1068,6 +1091,39 @@ fn directory(dir: &Path) -> Result<Detected, String> {
             attach_h3_siblings(&dir.join("model_index.json"), true, &mut d);
             return Ok(d);
         }
+        // Ideogram 4.6 dev diffusers folder (`Ideogram46Pipeline`): transformer, Qwen3-VL-8B text_encoder, Flux.2 vae, tokenizer.
+        if class == "Ideogram46Pipeline" {
+            let transformer = dir.join("transformer");
+            if !(transformer.is_dir() && has_ext(&transformer, "safetensors")) {
+                return Err(format!("{label}: an Ideogram 4.6 folder needs its transformer/ weights"));
+            }
+            let mut d = detected(
+                Role::Image { architecture: "ideogram-4.6" },
+                "diffusers",
+                format!("Ideogram 4.6 dev pipeline folder; 12-step CFG-free pictures & up to 16-reference editing ({label})"),
+                vec![("architecture", Json::str("ideogram-4.6")), ("transformer", path_json(&transformer)), ("steps", Json::Int(12)), ("cfg", Json::Num(1.0))],
+            );
+            let vae_file = dir.join("vae").join("diffusion_pytorch_model.safetensors");
+            let vae_dir = dir.join("vae");
+            let tok = dir.join("tokenizer").join("tokenizer.json");
+            let te = dir.join("text_encoder");
+            if vae_file.is_file() {
+                d.fields.push(("vae".into(), path_json(&vae_file)));
+            } else if vae_dir.is_dir() && has_ext(&vae_dir, "safetensors") {
+                d.fields.push(("vae".into(), path_json(&vae_dir)));
+            } else {
+                d.missing.push("vae".into());
+            }
+            if te.is_dir() && has_ext(&te, "safetensors") {
+                d.fields.push(("text_encoder".into(), path_json(&te)));
+            } else {
+                d.missing.push("text_encoder".into());
+            }
+            if tok.is_file() {
+                d.fields.push(("tokenizer".into(), path_json(&tok)));
+            }
+            return Ok(d);
+        }
         // MOSS-Image (OpenMOSS's MOSS-Image-SFT or -Base): its transformer, VAE and tokenizer, and its text encoder
         // (Qwen3.5-9B) where the folder holds it
         if class == "MOSSImagePipeline" {
@@ -1117,6 +1173,17 @@ fn directory(dir: &Path) -> Result<Detected, String> {
         }
     }
     if let Some(config) = read("config.json") {
+        let class_name = str_or(&config, "_class_name", "");
+        if class_name == "Ideogram46Transformer2DModel" && has_ext(dir, "safetensors") {
+            let mut d = detected(
+                Role::Image { architecture: "ideogram-4.6" },
+                "diffusers",
+                format!("Ideogram 4.6 dev transformer folder; 12-step CFG-free pictures & up to 16-reference editing ({label})"),
+                vec![("architecture", Json::str("ideogram-4.6")), ("transformer", path_json(dir)), ("steps", Json::Int(12)), ("cfg", Json::Num(1.0))],
+            );
+            d.missing.extend(["text_encoder", "vae"].into_iter().map(String::from));
+            return Ok(d);
+        }
         let quant = config.get("quantization_config").map(|q| str_or(q, "quant_method", "")).unwrap_or("");
         let arch = config.get("architectures").and_then(|a| a.at(0)).and_then(Json::as_str).unwrap_or("").to_string();
         let model_type = str_or(&config, "model_type", "");
@@ -1994,5 +2061,46 @@ mod tests {
         assert_eq!(r_vid.role, Role::Video { family: "minimax-h3" });
         assert!(r_vid.missing.is_empty(), "expected auto-paired TE & video VAE, missing: {:?}", r_vid.missing);
         assert!(r_vid.fields.iter().any(|(k, _)| k == "audio_vae"));
+    }
+
+    #[test]
+    fn detects_ideogram_4_6_gguf_safetensors_and_diffusers_folder() {
+        let d = tmp("ideogram46");
+        // 1. GGUF checkpoint (leejet/Ideogram-4.6-dev-GGUF style)
+        let gpath = d.0.join("ideogram_4.6-Q4_K_M.gguf");
+        gguf(&gpath, &[("general.architecture", "ideogram4")], &[
+            "layers.0.attention.qkv.weight",
+            "llm_cond_norm.weight",
+            "ref_latent_proj.weight",
+            "reference_latent_indicator.weight",
+        ]);
+        let rg = detect(&gpath).unwrap();
+        assert_eq!(rg.role, Role::Image { architecture: "ideogram-4.6" });
+        assert_eq!(rg.missing, ["text_encoder", "vae"]);
+
+        // 2. Single-file ComfyUI safetensors (BF16/INT8/W4A8)
+        let spath = d.0.join("ideogram46_dev_int8_convrot.safetensors");
+        safetensors(&spath, r#"{"llm_cond_norm.weight":{"dtype":"BF16","shape":[53248],"data_offsets":[0,2]},"ref_latent_proj.weight":{"dtype":"BF16","shape":[4608,512],"data_offsets":[2,4]},"reference_latent_indicator.weight":{"dtype":"BF16","shape":[2,4608],"data_offsets":[4,6]}}"#);
+        let rs = detect(&spath).unwrap();
+        assert_eq!(rs.role, Role::Image { architecture: "ideogram-4.6" });
+        assert_eq!(rs.missing, ["text_encoder", "vae"]);
+
+        // 3. Diffusers pipeline folder (`Ideogram46Pipeline`)
+        let pipe = d.0.join("Ideogram-4.6-dev");
+        for sub in ["transformer", "text_encoder", "vae", "tokenizer"] {
+            std::fs::create_dir_all(pipe.join(sub)).unwrap();
+        }
+        std::fs::write(pipe.join("model_index.json"), r#"{"_class_name":"Ideogram46Pipeline"}"#).unwrap();
+        std::fs::write(pipe.join("transformer/config.json"), r#"{"_class_name":"Ideogram46Transformer2DModel"}"#).unwrap();
+        safetensors(&pipe.join("transformer/diffusion_pytorch_model-00001-of-00008.safetensors"), r#"{"layers.0.attention.to_q.weight":{"dtype":"BF16","shape":[4608,4608],"data_offsets":[0,2]}}"#);
+        safetensors(&pipe.join("text_encoder/model-00001-of-00004.safetensors"), r#"{"model.language_model.embed_tokens.weight":{"dtype":"BF16","shape":[151936,4096],"data_offsets":[0,2]}}"#);
+        safetensors(&pipe.join("vae/diffusion_pytorch_model.safetensors"), r#"{"bn.running_mean":{"dtype":"F32","shape":[128],"data_offsets":[0,4]}}"#);
+        std::fs::write(pipe.join("tokenizer/tokenizer.json"), "{}").unwrap();
+        let rp = detect(&pipe).unwrap();
+        assert_eq!(rp.role, Role::Image { architecture: "ideogram-4.6" });
+        assert!(rp.missing.is_empty(), "missing: {:?}", rp.missing);
+        assert!(rp.fields.iter().any(|(k, _)| k == "tokenizer"));
+        let rt = detect(&pipe.join("transformer")).unwrap();
+        assert_eq!(rt.role, Role::Image { architecture: "ideogram-4.6" });
     }
 }

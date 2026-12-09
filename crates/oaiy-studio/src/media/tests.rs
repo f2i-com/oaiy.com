@@ -1402,3 +1402,42 @@ fn image_request_routes_edits_to_default_edit_model_and_validates_config() {
 
     let _ = std::fs::remove_dir_all(&out);
 }
+
+#[test]
+fn ideogram_4_6_builds_t2i_and_edit_requests_and_validates() {
+    let px = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let mut cfg = crate::config::default_json();
+    let img = crate::models::registry::obj_mut(&mut cfg, &["media", "image"]).unwrap();
+    crate::util::set(img, "models", body(r#"{
+        "ideogram":{"architecture":"ideogram-4.6","transformer":"ideogram_4.6-Q4_K_M.gguf","text_encoder":"qwen3vl_8b.safetensors","vae":"flux2-vae.safetensors","tokenizer":"tokenizer.json"}
+    }"#));
+    crate::util::set(img, "default_model", Json::str("ideogram"));
+    crate::util::set(img, "default_edit_model", Json::str("ideogram"));
+    crate::config::validate(&cfg).expect("ideogram-4.6 config validates");
+
+    let root = Path::new("/install");
+    let out = std::env::temp_dir().join(format!("oaiy-ideogram46-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&out);
+
+    let (t2i, name, ..) = image_request(&cfg, root, &out, &body(r#"{"prompt":"a neon sign reading HELLO","size":"1024x1024"}"#), false).unwrap();
+    assert_eq!(name, "ideogram");
+    assert_eq!(t2i.get("architecture").and_then(Json::as_str), Some("ideogram-4.6"));
+    assert_eq!(t2i.get("steps").and_then(Json::as_i64), Some(12));
+    assert_eq!(t2i.get("cfg").and_then(Json::as_f64), Some(1.0));
+    assert_eq!(t2i.get("width").and_then(Json::as_i64), Some(1024));
+    assert_eq!(t2i.get("height").and_then(Json::as_i64), Some(1024));
+
+    let edit_body = Json::obj([
+        ("prompt", Json::str("change the sign text to WORLD")),
+        ("images", Json::Arr(vec![Json::str(px)])),
+        ("snapback", Json::Bool(true)),
+    ]);
+    let (ed, ed_name, ..) = image_request(&cfg, root, &out, &edit_body, false).unwrap();
+    assert_eq!(ed_name, "ideogram");
+    assert_eq!(ed.get("snapback").and_then(Json::as_bool), Some(true));
+    assert_eq!(ed.get("images").and_then(Json::as_array).map(|a| a.len()), Some(1));
+    assert!(ed.get("width").is_none(), "auto edit matches reference size");
+    assert!(kept_on_card(Kind::Image, &t2i));
+
+    let _ = std::fs::remove_dir_all(&out);
+}

@@ -75,7 +75,7 @@ pub fn family(cfg: &Json, model: &str) -> Option<String> {
 /// serves (on WebGPU), the one model of its family, and one the worker keeps beside each other pin.
 pub fn check(cfg: &Json, model: &str) -> Result<(), String> {
     let fam = family(cfg, model).ok_or_else(|| format!("{model} is not one of this computer's picture models"))?;
-    if !matches!(fam.as_str(), "qwen-image" | "moss-image" | "flux3-klein" | "ming-image" | "minimax-h3-image") {
+    if !matches!(fam.as_str(), "qwen-image" | "moss-image" | "flux3-klein" | "ming-image" | "minimax-h3-image" | "ideogram-4.6") {
         return Err(format!("{model} cannot be pinned: its pictures are made by a worker started for each one"));
     }
     let backend = cfg.get("media").and_then(|m| m.get("image")).and_then(|i| i.get("models")).and_then(|m| m.get(model)).map(|m| str_or(m, "backend", "webgpu").to_string());

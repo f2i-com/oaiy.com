@@ -402,7 +402,7 @@ pub(crate) fn residency(body: &Json, section: &Json, model: &Json) -> Result<Vec
 
 /// Whether an image model architecture supports editing / reference images.
 pub(crate) fn image_arch_supports_edits(arch: &str) -> bool {
-    matches!(arch, "qwen-image" | "flux3-klein" | "ming-image" | "minimax-h3-image")
+    matches!(arch, "qwen-image" | "flux3-klein" | "ming-image" | "minimax-h3-image" | "ideogram-4.6")
 }
 
 /// The image model used automatically when a request passes reference images
@@ -648,11 +648,12 @@ pub fn image_request(cfg: &Json, root: &Path, output_root: &Path, body: &Json, a
         Some(v) => v.as_i64().filter(|n| (1..=16).contains(n)).ok_or("n must be between 1 and 16")?,
     };
     let arch = str_or(model, "architecture", "qwen-image");
-    let step = if arch == "sdxl" { 64 } else if matches!(arch, "flux2-klein-4b" | "flux3-klein" | "moss-image" | "ming-image") { 16 } else { 32 };
+    let step = if arch == "sdxl" { 64 } else if matches!(arch, "flux2-klein-4b" | "flux3-klein" | "moss-image" | "ming-image" | "ideogram-4.6") { 16 } else { 32 };
     let flux3 = arch == "flux3-klein";
     let moss = arch == "moss-image";
     let ming = arch == "ming-image";
     let h3_image = arch == "minimax-h3-image";
+    let ideogram46 = arch == "ideogram-4.6";
     if arch == "flux2-klein-4b" {
         if body.get("turbo").is_some_and(|v|v.as_bool()!=Some(false)) { return Err("Klein does not use Qwen turbo".into()); }
         for key in ["image", "images", "input_image", "input_reference", "adapter"] {
@@ -664,24 +665,24 @@ pub fn image_request(cfg: &Json, root: &Path, output_root: &Path, body: &Json, a
             return Err("native Klein does not support negative prompt conditioning".into());
         }
     }
-    let refs = references(body, output_root, allow_local, if h3_image { 16 } else if flux3 { 10 } else if ming { 4 } else { 3 })?;
+    let refs = references(body, output_root, allow_local, if h3_image || ideogram46 { 16 } else if flux3 { 10 } else if ming { 4 } else { 3 })?;
     if !refs.is_empty() && arch == "sdxl" {
-        return Err(format!("{name} is an SDXL model, which cannot edit images; pick a Qwen Image, FLUX 3, Ming-Image or MiniMax-H3-Image model"));
+        return Err(format!("{name} is an SDXL model, which cannot edit images; pick a Qwen Image, FLUX 3, Ming-Image, MiniMax-H3-Image or Ideogram 4.6 model"));
     }
     if !refs.is_empty() && moss {
-        return Err(format!("{name} is a MOSS-Image model, which makes pictures from text alone; pick a Qwen Image, FLUX 3, Ming-Image or MiniMax-H3-Image model to edit"));
+        return Err(format!("{name} is a MOSS-Image model, which makes pictures from text alone; pick a Qwen Image, FLUX 3, Ming-Image, MiniMax-H3-Image or Ideogram 4.6 model to edit"));
     }
     // Editing with `size: auto` keeps the first reference's shape at about a megapixel.
     let auto = matches!(body.get("size").and_then(Json::as_str), None | Some("auto" | ""));
     let no_dims = body.get("width").is_none_or(|v| matches!(v, Json::Null))
         && body.get("height").is_none_or(|v| matches!(v, Json::Null));
     let first = refs.first().and_then(|p| std::fs::read(p).ok()).and_then(|b| crate::api::multipart::image_info(&b));
-    let match_reference = (flux3 || ming) && !refs.is_empty() && auto && no_dims;
+    let match_reference = (flux3 || ming || ideogram46) && !refs.is_empty() && auto && no_dims;
     let (w, h) = match (auto && no_dims, first) {
         (true, Some((_, iw, ih))) => crate::api::multipart::size_like(iw, ih, step),
         _ => size(body, model, (1024, 1024))?,
     };
-    let max_side = if ming { 4096 } else { 2048 };
+    let max_side = if ming || ideogram46 { 4096 } else { 2048 };
     if !match_reference && (!(256..=max_side).contains(&w) || !(256..=max_side).contains(&h)) {
         return Err(format!("width and height must be between 256 and {max_side}"));
     }
@@ -689,6 +690,9 @@ pub fn image_request(cfg: &Json, root: &Path, output_root: &Path, body: &Json, a
     let (w, h) = ((w / step).max(1) * step, (h / step).max(1) * step);
     if ming && !match_reference && ((w as usize) * (h as usize) > 4_500_000 || !(0.25..=4.0).contains(&(w as f64 / h as f64))) {
         return Err("Ming-Image output area must be at most 4500000 pixels with aspect ratio between 1:4 and 4:1".into());
+    }
+    if ideogram46 && !match_reference && ((w as usize) * (h as usize) > 4096 * 4096 || (w.max(h) as f64) > 6.0 * (w.min(h) as f64)) {
+        return Err("Ideogram 4.6 output area must be at most 4096x4096 pixels with aspect ratio at most 6:1".into());
     }
     let out = output_dir(output_root, "image");
     let mut f: Vec<(String, Json)> = vec![
@@ -879,6 +883,44 @@ pub fn image_request(cfg: &Json, root: &Path, output_root: &Path, body: &Json, a
             Some(v) => v.as_f64().filter(|c| c.is_finite() && (0.0..=20.0).contains(c)).ok_or("cfg must be a number from 0 to 20")?,
         };
         f.push(("cfg".into(), Json::Num(cfg_scale)));
+        if !refs.is_empty() {
+            f.push(("images".into(), Json::Arr(refs.iter().map(Json::str).collect())));
+        }
+    } else if ideogram46 {
+        f.push(("architecture".into(), Json::str(arch)));
+        for key in ["transformer", "text_encoder", "vae"] {
+            f.push((key.into(), Json::str(path_field(root, model, key).ok_or_else(|| format!("Ideogram 4.6 model needs {key}"))?)));
+        }
+        if let Some(p) = path_field(root, model, "tokenizer") {
+            f.push(("tokenizer".into(), Json::str(p)));
+        }
+        if body.get("turbo").is_some_and(|v| v.as_bool() != Some(false)) {
+            return Err("Ideogram 4.6 does not use Qwen turbo".into());
+        }
+        if body.get("steps").is_some_and(|v| !matches!(v, Json::Null) && v.as_i64().is_none()) {
+            return Err("steps must be an integer".into());
+        }
+        f.push(("steps".into(), Json::Int(steps(12, 1, 100)?)));
+        let cfg_scale = match body.get("cfg").filter(|v| !matches!(v, Json::Null)).or_else(|| model.get("cfg").filter(|v| !matches!(v, Json::Null))) {
+            None => 1.0,
+            Some(v) => v.as_f64().filter(|c| c.is_finite() && (1.0..=15.0).contains(c)).ok_or("cfg must be a number from 1 to 15")?,
+        };
+        f.push(("cfg".into(), Json::Num(cfg_scale)));
+        if let Some(neg) = body.get("negative_prompt").and_then(Json::as_str).or_else(|| model.get("negative_prompt").and_then(Json::as_str)) {
+            if !neg.trim().is_empty() {
+                f.push(("negative_prompt".into(), Json::str(neg)));
+            }
+        }
+        for key in ["mu", "std", "alpha"] {
+            if let Some(v) = body.get(key).filter(|v| !matches!(v, Json::Null)).or_else(|| model.get(key).filter(|v| !matches!(v, Json::Null))) {
+                if let Some(n) = v.as_f64().filter(|n| n.is_finite()) {
+                    f.push((key.into(), Json::Num(n)));
+                }
+            }
+        }
+        if let Some(sb) = body.get("snapback").and_then(Json::as_bool).or_else(|| model.get("snapback").and_then(Json::as_bool)) {
+            f.push(("snapback".into(), Json::Bool(sb)));
+        }
         if !refs.is_empty() {
             f.push(("images".into(), Json::Arr(refs.iter().map(Json::str).collect())));
         }
@@ -1747,7 +1789,7 @@ fn takes_card(kind: Kind, lent: bool, llm_loaded: bool) -> bool {
 /// Whether a job on the card is the kept worker's (`oaiy-media --serve`, which takes Qwen Image and MOSS-Image pictures):
 /// the others are a worker's of their own, as on this computer.
 fn kept_on_card(kind: Kind, request: &Json) -> bool {
-    kind == Kind::Image && request.get("architecture").is_none_or(|a| matches!(a.as_str(), Some("qwen-image" | "moss-image" | "flux3-klein" | "ming-image" | "minimax-h3-image")))
+    kind == Kind::Image && request.get("architecture").is_none_or(|a| matches!(a.as_str(), Some("qwen-image" | "moss-image" | "flux3-klein" | "ming-image" | "minimax-h3-image" | "ideogram-4.6")))
 }
 
 /// Where a worker making pictures on a Mac's eGPU runs their text encoders: on the card, every one

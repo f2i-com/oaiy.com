@@ -352,6 +352,7 @@ function describeModels(media: MediaSettings, kind: 'image' | 'video' | 'speech'
       const bits = [
         isDef && m.architecture === 'ming-image' && 'design & typography, native RGBA, 2K buckets up to 2048x2048 / 2560x1440',
         isDef && m.architecture === 'minimax-h3-image' && '6-step PDD distilled, photoreal & multi-reference editing up to 2048x2048',
+        isDef && m.architecture === 'ideogram-4.6' && '12-step CFG-free, crisp typography & multi-reference editing up to 4096x4096',
         m.defaultSize && `default size ${m.defaultSize}`,
         m.sizeStep && `sides in steps of ${m.sizeStep}`,
         m.edits ? `edits: up to ${m.maxReferences ?? 1} reference image${(m.maxReferences ?? 1) === 1 ? '' : 's'}` : m.edits === false ? 'no edits' : '',
@@ -418,7 +419,9 @@ export function mediaTools(media: MediaSettings | null | undefined, voices?: Pro
     // so non-default T2I models don't draw the agent away from the user's Engines choice.
     const defaultIsMing = chosenImageInfo?.architecture === 'ming-image';
     const defaultIsH3Image = chosenImageInfo?.architecture === 'minimax-h3-image';
+    const defaultIsIdeogram46 = chosenImageInfo?.architecture === 'ideogram-4.6';
     const editOnlyIsH3Image = splitImageEdit && !defaultIsH3Image && chosenImageEditInfo?.architecture === 'minimax-h3-image';
+    const editOnlyIsIdeogram46 = splitImageEdit && !defaultIsIdeogram46 && chosenImageEditInfo?.architecture === 'ideogram-4.6';
     const qwenEditInfo = [chosenImageEditInfo, chosenImageInfo].find((m) => m?.architecture === 'qwen-image' && m.edits);
     const supportsNegative = !media.imageModels.length || media.imageModels.some((m) => m.negativePrompt !== false);
     const qwenImageGuide = qwenEditInfo
@@ -431,6 +434,11 @@ export function mediaTools(media: MediaSettings | null | undefined, voices?: Pro
       ? ' For MiniMax-H3-Image models (6-step PDD distilled, sizes in multiples of 32 up to 2048x2048): supports up to 16 reference images; refer to each supplied image in the prompt as <Picture 1>, <Picture 2>, etc. in order, and omit negative_prompt.'
       : editOnlyIsH3Image
         ? ` When editing with reference_images (${chosenImageEdit}): refer to each supplied image in the prompt as <Picture 1>, <Picture 2>, etc. in order.`
+        : '';
+    const ideogram46Guide = defaultIsIdeogram46
+      ? ' For Ideogram 4.6 models (12-step CFG-free, sizes in multiples of 16 up to 4096x4096): quote all visible text verbatim for crisp typography, pass up to 16 reference_images for editing/composition, and omit negative_prompt.'
+      : editOnlyIsIdeogram46
+        ? ` When editing with reference_images (${chosenImageEdit}): supports up to 16 reference images and crisp verbatim quoted text; omit negative_prompt.`
         : '';
     const imgLead = splitImageEdit
       ? ` Strongly recommended default model: ${chosenImage} for text-to-image, and ${chosenImageEdit} for image editing (\`reference_images\`) — omit \`model\` so OAIY routes automatically; only pass another model if the user explicitly asks for it by name.`
@@ -447,7 +455,7 @@ export function mediaTools(media: MediaSettings | null | undefined, voices?: Pro
         'To edit or combine pictures, pass reference_images and state clearly what stays identical vs changes (editing model). For a picture from a picture the user attached (in uploads/), a cartoon of them say, give that picture as reference_images, keeping face, features, hair, skin tone and build while changing style/pose/clothes/place. ' +
         'For multi-shot stories, make one reference image for each recurring character (only them, full length, facing the camera, neutral expression, on a blank white background), key prop (alone on white), and empty place; generate frames with them in reference_images, stating pose and expression. A reference image is never used as a picture of the story itself. (Single-shot clips can go straight to the shot frame.) Inspect with view_image and remake broken faces/hands/bodies. ' +
         'In a scripted video folder (with script.md), each saved picture is auto-reviewed: pass `frame` (`shot`/`scene`) and end with the Style line. An optional end frame (frame: end) edits the start frame (start frame first in reference_images). ' +
-        `Model stays warm across calls; batch independent calls or use n, pass release: true only on the last image.${mingGuide}${h3ImageGuide}${qwenImageGuide}${describeModels(media, 'image')}`,
+        `Model stays warm across calls; batch independent calls or use n, pass release: true only on the last image.${mingGuide}${h3ImageGuide}${ideogram46Guide}${qwenImageGuide}${describeModels(media, 'image')}`,
       parameters: {
         type: 'object',
         required: ['prompt', 'path'],
