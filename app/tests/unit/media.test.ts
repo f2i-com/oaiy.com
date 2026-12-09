@@ -702,6 +702,10 @@ describe('media tools', () => {
     const rChar = await runTool({ id: 's1', name: 'generate_image', input: { path: 'video/s/refs/sue-ref.png', frame: 'character', prompt: 'Sue full body on white background' } }, ctx);
     expect(rChar.isError).toBe(false);
     expect(posted[0]).toEqual({ model: 'moss-image-8step', hasRefs: false });
+    // Concept storyboard created up front based on Sue's reference image -> auto-routes to image editing default (qwen-image-2.1).
+    const rSb = await runTool({ id: 's1b', name: 'generate_image', input: { path: 'video/s/storyboard/shot1-concept.png', frame: 'storyboard', shot: '1', prompt: 'Concept: Sue waves', reference_images: ['video/s/refs/sue-ref.png'] } }, ctx);
+    expect(rSb.isError).toBe(false);
+    expect(posted[1]).toEqual({ model: 'qwen-image-2.1', hasRefs: true });
 
     // 2. Shot start frame omitting reference_images is STILL blocked because an editing default is configured!
     const rMissing = await runTool({ id: 's2', name: 'generate_image', input: { path: 'video/s/frames/shot1-start.png', frame: 'start', shot: '1', prompt: 'Sue waves in office' } }, ctx);
@@ -711,7 +715,7 @@ describe('media tools', () => {
     // 3. Passing reference_images with omitted model auto-routes to image editing default (qwen-image-2.1).
     const rShot = await runTool({ id: 's3', name: 'generate_image', input: { path: 'video/s/frames/shot1-start.png', frame: 'start', shot: '1', prompt: 'Sue waves in office', reference_images: ['video/s/refs/sue-ref.png'] } }, ctx);
     expect(rShot.isError).toBe(false);
-    expect(posted[1]).toEqual({ model: 'qwen-image-2.1', hasRefs: true });
+    expect(posted[2]).toEqual({ model: 'qwen-image-2.1', hasRefs: true });
     expect(rShot.content).not.toContain('configured default');
 
     // 4. Explicitly passing the T2I-only model with reference_images fails with a hint to omit `model`.
@@ -722,7 +726,7 @@ describe('media tools', () => {
     // 5. Explicit non-default editing model mentions the image editing default in its gentle note.
     const rAlt = await runTool({ id: 's5', name: 'generate_image', input: { path: 'video/s/frames/alt.png', model: 'flux-3-klein', prompt: 'edit', reference_images: ['video/s/refs/sue-ref.png'] } }, ctx);
     expect(rAlt.isError).toBe(false);
-    expect(posted[2]).toEqual({ model: 'flux-3-klein', hasRefs: true });
+    expect(posted[3]).toEqual({ model: 'flux-3-klein', hasRefs: true });
     expect(rAlt.content).toContain("user's configured default image editing model is qwen-image-2.1");
   });
 });

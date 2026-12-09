@@ -282,13 +282,19 @@ pub fn inject_dialogue_prompt(
         None => format!("<d>{escaped}</d>"),
     };
     let start = speech_start_secs.unwrap_or(0.0).max(0.0);
+    let low = trimmed_prompt.to_ascii_lowercase();
+    let no_sub_suffix = if low.contains("subtitle") || low.contains("caption") {
+        ""
+    } else {
+        " Clean full-bleed frame with no subtitles, no captions, and no on-screen text."
+    };
     if start < 0.8 {
         format!(
-            "On-camera talking shot: from the very first moment, the speaker faces clearly toward camera and articulates with visible moving lips and jaw in tight sync with their voice saying {tag}. {trimmed_prompt}"
+            "On-camera talking shot: in close-up from the very first moment, the single speaker faces clearly toward camera and articulates with visible moving lips and jaw in tight sync with their voice saying {tag}. {trimmed_prompt}{no_sub_suffix}"
         )
     } else {
         format!(
-            "{trimmed_prompt} After a brief silent opening beat, starting at {start:.1} s the speaker faces clearly toward camera and articulates with visible moving lips and jaw in tight sync with their voice saying {tag}."
+            "{trimmed_prompt} After a brief silent opening beat, starting at {start:.1} s the single speaker in close-up faces clearly toward camera and articulates with visible moving lips and jaw in tight sync with their voice saying {tag}.{no_sub_suffix}"
         )
     }
 }
@@ -1464,11 +1470,16 @@ mod tests {
         let immediate = inject_dialogue_prompt("Woman at desk.", "Start Monday.", Some(0.1), Some("English"));
         assert!(immediate.starts_with("On-camera talking shot:"));
         assert!(immediate.contains("<d>[English] Start Monday.</d>"));
+        assert!(immediate.contains("no subtitles, no captions, and no on-screen text"));
 
         let delayed = inject_dialogue_prompt("Woman writes first.", "Once a week.", Some(1.6), None);
         assert!(delayed.starts_with("Woman writes first."));
         assert!(delayed.contains("starting at 1.6 s"));
         assert!(delayed.contains("<d>Once a week.</d>"));
+        assert!(delayed.contains("no subtitles, no captions, and no on-screen text"));
+
+        let already_clean = inject_dialogue_prompt("Close-up, no subtitles.", "Hello.", Some(0.0), None);
+        assert!(!already_clean.contains("Clean full-bleed frame"));
 
         let already = inject_dialogue_prompt("She says <d>Hi</d>.", "Hi", Some(0.0), None);
         assert_eq!(already, "She says <d>Hi</d>.");

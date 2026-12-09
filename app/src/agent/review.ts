@@ -19,7 +19,7 @@ export const MAX_REVIEW_FAILURES = 2;
 /** Default number of evenly spaced frames split out when verifying a video clip. */
 export const DEFAULT_VIDEO_REVIEW_FRAMES = 6;
 
-export const FRAME_KINDS = ['start', 'end', 'background', 'character', 'prop'] as const;
+export const FRAME_KINDS = ['start', 'end', 'background', 'character', 'prop', 'storyboard'] as const;
 export type FrameKind = (typeof FRAME_KINDS)[number];
 
 export interface Review {
@@ -106,12 +106,12 @@ export function contentHash(bytes: Uint8Array): string {
   return `${(h >>> 0).toString(16).padStart(8, '0')}-${bytes.length}`;
 }
 
-/** The folder of the scripted video a picture belongs to: the nearest with a script.md. */
+/** The folder of the scripted video a picture belongs to: the nearest with a script.md or project.json. */
 export function storyFolder(vfs: Vfs, path: string): string | null {
   const parts = path.replace(/^\/+/, '').split('/').slice(0, -1);
   for (let n = parts.length; n >= 0; n--) {
     const dir = parts.slice(0, n).join('/');
-    if (vfs.exists(dir ? `/${dir}/script.md` : '/script.md')) return dir;
+    if (vfs.exists(dir ? `/${dir}/script.md` : '/script.md') || vfs.exists(dir ? `/${dir}/project.json` : '/project.json')) return dir;
   }
   return null;
 }
@@ -173,9 +173,9 @@ export function videoChecklist(opts: { hasStart: boolean; hasEnd: boolean; hasSp
       : opts.hasStart
         ? '2. Start-frame continuity: frame #1 must match the start_image, and the character/setting/lighting/clothes must stay consistent as the action develops forward (no drifting into a different person or room).'
         : '2. Visual consistency: the character, outfit, props, lighting and setting must stay consistent across all frames from start to finish.',
-    '3. Anatomy & faces across EVERY frame: check each person or animal in EVERY sampled frame — count heads, arms, hands, legs (4 legs for quadrupeds, never 5-6 mid-stride!), and check faces/eyes/mouths for warping, melting, duplicates, severed props, or stray text/watermarks.',
+    '3. Anatomy, faces & unwanted text across EVERY frame: check each person or animal in EVERY sampled frame — count heads, arms, hands, legs (4 legs for quadrupeds, never 5-6 mid-stride!), and check faces/eyes/mouths for warping, melting, duplicates, severed props, or ANY unwanted burnt-in subtitles, captions, bottom text bars, stray text, or watermarks (unwanted subtitles/captions MUST fail review unless explicitly requested!).',
     opts.hasSpeech
-      ? '4. Action, expression & lip-sync: the described action/reaction beats occur with expressive faces, and the single speaker stays clearly framed with natural mouth movement across the spoken beat.'
+      ? '4. Talking close-up, expression & lip-sync: the clip MUST be a solo close-up of ONLY the single speaker\'s face (no wide two-shots or second faces that confuse who is talking!), with expressive face and natural mouth movement across the spoken beat.'
       : '4. Action & comedy/expression beats: the described action, camera movement, and facial reaction beats actually land in order (not flat/wooden when an expressive reaction or gag was asked for).',
     '5. Audio note: frames show visuals only (you cannot hear the audio track). Check the reported audio stream metadata (present vs silent) matches the clip goal; if a silent shot has an unwanted audio track, mention that `audio: false` (or muting in media_compose) can avoid stray generated noise.',
   ];
@@ -229,19 +229,22 @@ function checkKind(kind: FrameKind | undefined): string {
     'and nothing is wrong in it. Inspect it part by part, zoomed in, hunting for mistakes: a picture can look right at a glance and still be wrong.',
     '1. Bodies: for each person, count their heads, arms, hands, legs and feet, and follow each limb to where it joins the body: every one belongs to that person, joins at the right place and bends the right way; none is extra, missing, doubled, floating, or growing from someone or something else. Count the fingers on each visible hand (five), and look at the eyes, teeth and ears.',
     "2. Faces: each is whole and even, and is the character's own face from their reference, not a stranger's or a blend of two people.",
-    '3. Consistency: every character\'s hair, clothes (colours, patterns, layers), accessories and build are as in their reference, and every prop as in its reference.',
+    '3. Consistency: every character\'s hair, clothes (colours, patterns, layers), accessories and build — and any object/fixture character (e.g. a talking fridge, robot, appliance) — match their reference, and every prop matches its reference.',
     '4. Out of place: nothing is duplicated, cut in half, melted into something else, floating, the wrong size for what is around it, or lit from another direction; there is no stray text, sign, logo or watermark; nothing is there that the script does not put there.',
+    '5. Continuity & quality: compare with any attached earlier frames and background — the room layout, fixed furniture/appliances, lighting, time of day, character outfits/scale, and story beat must make logical visual sense from the previous shot, with crisp composition and no glaring distortion.',
   ].join('\n');
   switch (kind) {
     case 'character':
-      return `It shows only this character, full length, facing the camera with a neutral expression, on a blank white background; they look as the script describes them (face, age, build, hair, clothes); when it was made from a picture of a real person (one of its reference images, the user's picture), it is recognisably that person, restyled but not replaced: the same face shape and features, hair, skin tone and build, anything distinctive kept; ${unbroken}`;
+      return `It shows only this character (person, animal, or sentient/character object such as a talking fridge or robot), full length/whole object, facing the camera with a neutral expression, on a blank white background; they look as the script describes them (face/design, age, build, hair/colour, clothes/features); when it was made from a picture of a real person (one of its reference images, the user's picture), it is recognisably that person, restyled but not replaced: the same face shape and features, hair, skin tone and build, anything distinctive kept; ${unbroken}`;
     case 'prop':
       return `It shows only the prop, alone on a blank white background, as the script describes it (shape, size, colour, material, markings); a prop is a non-living object: a picture of a body part (a hand, a face), a person or an animal is not a prop, and is sent back; ${unbroken}`;
     case 'background':
-      return `It is the scene's place as its Background line says (the setting, its light and time of day, the props that stay in it), with no people in it; a place seen in an earlier scene looks the same as its background there; ${unbroken}`;
+      return `It is the scene's place as its Background line says (the setting, its light and time of day, the fixtures that stay in it), with no people in it; a place seen in an earlier scene looks the same as its background there; if any character or key prop is a room fixture (e.g. a talking fridge in a kitchen), the background MUST either match that character/prop's passed reference image or leave its space clearly empty — never invent a different conflicting version of that fixture; ${unbroken}`;
+    case 'storyboard':
+      return `It is a rough concept storyboard image mapping a shot's planned camera angle, framing, and motion stage (start or end pose) in the script's Style (a blocking guide only, never animated directly); check that the camera framing, characters/objects, and story beat match the script cleanly, and for any shot with Dialogue verify it is framed as a solo close-up of ONLY the speaking character's face.`;
     case 'end':
-      return `It is the shot's start frame edited: the same place, people, clothes, props and light, with only what the shot's motion changes different, and it shows what the End frame line says (where everyone is now, their poses and expressions, the framing); every character still matches their reference (face, hair, build, clothes); it fits the story at this point; ${unbroken}`;
+      return `It is the shot's start frame edited into its target ending state: the same place, people, clothes, props and light, with only what the shot's motion changes different, matching both the End frame line and any attached end-stage storyboard concept (where everyone is now, their poses and expressions, the framing); every character still matches their reference (face, hair, build, clothes); call out any stray clutter/artifacts or stray text/subtitles to remove with edit_image before animating; it fits the story at this point; ${unbroken}`;
     default:
-      return `Every character in it matches their reference image (face, hair, build, clothes) and every prop its reference; the place matches the scene's background; it shows what the shot's Start frame line says (who is in view and where, their poses, their expressions as the moment calls for, the framing; only the speaker in view in a shot with dialogue); it fits the story at this point; ${unbroken}`;
+      return `Every character in it matches their reference image (face/design, hair, build, clothes) and every prop its reference; the place matches the scene's background and the previous clip's last frame / earlier shots; if a storyboard concept is attached, the composition matches its planned framing; it shows what the shot's Start frame line says (who is in view and where, their poses, their expressions as the moment calls for, the framing; for ANY shot with Dialogue it MUST be a solo close-up of ONLY the speaker's face facing camera with mouth clearly visible — never a wide shot and never a second person in frame!); specifically flag any unwanted extra objects, duplicate fixtures/props, stray text/subtitles, or clutter that should be removed with edit_image before animating; it makes visual and story sense after the previous shot; ${unbroken}`;
   }
 }

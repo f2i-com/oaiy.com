@@ -1,8 +1,10 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import {
   analyzeAudioSamples,
+  analyzeCharacterSheetPixels,
   analyzeLumaSequence,
   compensatedRoiMotion,
+  detectBestMouthRoi,
   findAudioTransientPeak,
   scoreLipSync,
 } from '../../src/media/analyze';
@@ -24,10 +26,12 @@ import {
 } from '../../src/media/imageEdit';
 import {
   checkShotCharacterReferences,
+  checkShotDialogue,
   createVideoProject,
   exportProjectSubtitles,
   findSceneIndex,
   formatSubtitleTimestamp,
+  parseDialogueLine,
   parseScriptCharacters,
   parseScriptMarkdown,
   readVideoProject,
@@ -35,7 +39,7 @@ import {
 } from '../../src/media/project';
 import { Vfs } from '../../src/vfs/vfs';
 import { NetGate } from '../../src/gate/netgate';
-import { EMPTY_MEDIA } from '../../src/agent/media';
+import { EMPTY_MEDIA, applyNoSubtitleDefaults } from '../../src/agent/media';
 import { runTool, type ToolContext } from '../../src/agent/tools';
 import { isToolBlockedInPlanMode } from '../../src/agent/planMode';
 import { isParallelSafeCall, markParallelImageBatches, type BatchCallSpec } from '../../src/agent/toolBatch';
@@ -171,6 +175,67 @@ describe('analyze.ts pure video/audio inspection', () => {
     const trunc = scoreLipSync(syncedMouth, lowGlobal, speech, hop, { videoDuration: 5.17, expectedAudioDuration: 6.7, truncatedEnd: true });
     expect(trunc.verdict).toBe('truncated');
     expect(trunc.pass).toBe(false);
+  });
+
+  it('auto-detects off-center cartoon mouths, handles flat-shaded 2s cadence & expressive silent beats, and ignores low-freq ambience tail', () => {
+    const w = 120, h = 80;
+    const steps = 30;
+    const hop = 0.1;
+    // Speech active 0.3–2.0 s, silence 2.0–3.0 s
+    const speechEnv = Array.from({ length: steps }, (_, i) => (i >= 3 && i < 20 ? 0.14 : 0.002));
+    // Cartoon character positioned in UPPER-LEFT (well outside DEFAULT_MOUTH_ROI!) with flat solid fill
+    // and a small crisp mouth that opens/closes on 2s cadence during speech, completely still in center.
+    const frames: Uint8Array[] = [];
+    for (let f = 0; f <= steps; f++) {
+      const buf = makeFrame(w, h, 220); // flat white cartoon fridge / wall
+      const speaking = f >= 3 && f < 20;
+      const mouthOpen = speaking && Math.floor(f / 2) % 2 === 1;
+      paintRect(buf, w, h, 18, 18, 12, mouthOpen ? 7 : 2, mouthOpen ? 20 : 120);
+      frames.push(buf);
+    }
+
+    // 1. Auto-ROI finds the upper-left cartoon mouth instead of staring at the empty center!
+    const roi = detectBestMouthRoi(frames, w, h, speechEnv);
+    expect(roi.x).toBeLessThan(0.25);
+    expect(roi.y).toBeLessThan(0.32);
+
+    // 2. Sub-cell effectiveMad prevents flat-fill area dilution, and 2s cadence passes as good!
+    const mouthMotion: number[] = [];
+    const globalMotion: number[] = [];
+    for (let i = 0; i < steps; i++) {
+      const r = compensatedRoiMotion(frames[i]!, frames[i + 1]!, w, h, roi, 3);
+      mouthMotion.push(r.effectiveMad);
+      globalMotion.push(r.globalMad);
+    }
+    const cartoonRep = scoreLipSync(mouthMotion, globalMotion, speechEnv, hop, {
+      roi,
+      videoDuration: 3.0,
+      expectedAudioDuration: 2.0,
+      truncatedEnd: false,
+    });
+    expect(cartoonRep.verdict).toBe('good');
+    expect(cartoonRep.pass).toBe(true);
+    expect(cartoonRep.score).toBeGreaterThanOrEqual(65);
+
+    // 3. Expressive animated cartoon character gesturing during speech + doing a physical beat in silence still passes!
+    const expressiveMouth = Array.from({ length: steps }, (_, i) => (i >= 3 && i < 20 ? (i % 2 === 0 ? 3.2 : 0.6) : 3.0));
+    const expressiveGlobal = Array.from({ length: steps }, () => 4.2);
+    const exprRep = scoreLipSync(expressiveMouth, expressiveGlobal, speechEnv, hop, { videoDuration: 3.0, truncatedEnd: false });
+    expect(exprRep.pass).toBe(true);
+    expect(exprRep.verdict).not.toBe('voice_over');
+    expect(exprRep.verdict).not.toBe('delayed');
+
+    // 4. Low-frequency room hum / rumble at the end of a clip after speech ends does NOT false-trigger truncatedEnd.
+    const sr = 16_000;
+    const withHum = new Float32Array(sr * 2);
+    for (let i = sr * 0.2; i < sr * 1.1; i++) {
+      withHum[i] = 0.25 * Math.sin((2 * Math.PI * 620 * i) / sr);
+    }
+    // 55 Hz low-frequency rumble continuing to the very end
+    for (let i = Math.round(sr * 1.4); i < withHum.length; i++) {
+      withHum[i] += 0.04 * Math.sin((2 * Math.PI * 55 * i) / sr);
+    }
+    expect(analyzeAudioSamples(withHum, sr, 0.05).truncatedEnd).toBe(false);
   });
 });
 
@@ -384,7 +449,47 @@ describe('scripted video character-reference-first & reference_images enforcemen
     expect(missingRef.content).toContain('/video/sketch/refs/sue-ref.png');
     expect(missingRef.content).toContain('["video/sketch/frames/scene1-bg.png","video/sketch/refs/sue-ref.png"]');
 
-    // 5. Passing both scene1-bg.png and sue-ref.png -> SUCCEEDS!
+    // 4b. On a fresh multi-shot script, trying to make shot2-start.png BEFORE creating any concept storyboard -> BLOCKED!
+    const noSb = await runTool({
+      id: 'g4b',
+      name: 'generate_image',
+      input: {
+        path: 'video/sketch/frames/shot2-start.png',
+        frame: 'start',
+        shot: '2',
+        prompt: 'Close-up of Sue frowning',
+        reference_images: ['video/sketch/frames/scene1-bg.png', 'video/sketch/refs/sue-ref.png'],
+      },
+    }, ctx);
+    expect(noSb.isError).toBe(true);
+    expect(noSb.content).toContain('Create concept storyboard image(s) FIRST');
+
+    // Storyboard concept omitting existing scene background & character ref -> BLOCKED with exact suggestion!
+    const sbMissing = await runTool({
+      id: 'g4c0',
+      name: 'generate_image',
+      input: { path: 'video/sketch/storyboard/shot2-concept.png', frame: 'storyboard', shot: '2', prompt: 'Concept framing: close-up of Sue frowning' },
+    }, ctx);
+    expect(sbMissing.isError).toBe(true);
+    expect(sbMissing.content).toContain('/video/sketch/frames/scene1-bg.png');
+    expect(sbMissing.content).toContain('/video/sketch/refs/sue-ref.png');
+
+    // Create concept storyboard for shot 2 based on scene background + Sue's ref -> auto-links storyboardImage into project.json!
+    const sb2 = await runTool({
+      id: 'g4c',
+      name: 'generate_image',
+      input: {
+        path: 'video/sketch/storyboard/shot2-concept.png',
+        frame: 'storyboard',
+        shot: '2',
+        prompt: 'Concept framing: close-up of Sue frowning',
+        reference_images: ['video/sketch/frames/scene1-bg.png', 'video/sketch/refs/sue-ref.png'],
+      },
+    }, ctx);
+    expect(sb2.isError).toBe(false);
+    expect(readVideoProject(vfs, 'video/sketch')!.scenes.find((s) => s.id === 'shot2')?.storyboardImage).toBe('video/sketch/storyboard/shot2-concept.png');
+
+    // 5. Passing scene1-bg.png, storyboard concept, and sue-ref.png -> SUCCEEDS!
     const okShot = await runTool({
       id: 'g5',
       name: 'generate_image',
@@ -393,7 +498,7 @@ describe('scripted video character-reference-first & reference_images enforcemen
         frame: 'start',
         shot: '2',
         prompt: 'Close-up of Sue frowning',
-        reference_images: ['video/sketch/frames/scene1-bg.png', 'video/sketch/refs/sue-ref.png'],
+        reference_images: ['video/sketch/frames/scene1-bg.png', 'video/sketch/storyboard/shot2-concept.png', 'video/sketch/refs/sue-ref.png'],
       },
     }, ctx);
     expect(okShot.isError).toBe(false);
@@ -421,9 +526,10 @@ describe('scripted video character-reference-first & reference_images enforcemen
       maxReferences: 3,
     })).toEqual({});
 
-    // Crowded 4 characters with maxReferences=3: passes when 3 character refs fill all 3 slots!
+    // Crowded 4 characters with maxReferences=3: passes when storyboard exists and 3 character refs fill all 3 slots!
     vfs.writeFile('/video/crowd/script.md', '# Crowd\n## Characters\nAnn: a.\nBen: b.\nCam: c.\nDan: d.\n## Scene 1\n### Shot 1 (scene 1, 4s)\nStart frame: Ann, Ben, Cam, Dan.\n### Shot 2 (scene 1, 4s)\nStart frame: Ann.\n', { parents: true });
     for (const n of ['ann', 'ben', 'cam', 'dan']) vfs.writeFile(`/video/crowd/refs/${n}-ref.png`, new Uint8Array([1]), { parents: true });
+    vfs.writeFile('/video/crowd/storyboard/shot1-concept.png', new Uint8Array([1]), { parents: true });
     expect(checkShotCharacterReferences(vfs, {
       storyDir: 'video/crowd',
       path: 'video/crowd/shot1-start.png',
@@ -863,5 +969,637 @@ describe('file rename/copy sync, edit_image, and extended video_project controls
     expect(r.review![0]!.path).toBe('video/s/frames/shot1-start.png');
     expect(r.review![0]!.fix).toBe('wrong tie color');
     expect(JSON.parse(rvVfs.readText('/.oaiy/reviews.json'))['video/s/frames/shot1-start.png'].verdict).toBe('waiting');
+  });
+
+  it('guards fixture-characters in backgrounds (e.g. talking fridge), supports recreate in edit_scene_frame, and provides rich on-demand find_tools recipes', async () => {
+    // 1. Talking fridge character in a kitchen: background must either include chilly-ref or leave spot empty.
+    const fVfs = new Vfs();
+    fVfs.writeFile(
+      '/video/fridge/script.md',
+      [
+        '# Midnight Snack',
+        '## Style',
+        'Pixar 3D animated film, warm kitchen lighting',
+        '## Characters',
+        '- **Chilly** (talking fridge): retro mint-green 1950s refrigerator with expressive cartoon eyes',
+        '- **Maya**: 20s woman in blue pajamas',
+        '## Scene 1: Kitchen at midnight',
+        'Background: Cozy kitchen with counters, cabinets, and a refrigerator in the corner.',
+        '### Shot 1 (scene 1, 4 s)',
+        'Start frame: Maya stands facing Chilly in the kitchen.',
+        '### Shot 2 (scene 1, 4 s)',
+        'Start frame: Close-up of Chilly grumbling.',
+      ].join('\n'),
+      { parents: true },
+    );
+
+    // Before chilly-ref.png exists: background mentioning "refrigerator" is blocked and told to make character ref first!
+    const beforeRef = checkShotCharacterReferences(fVfs, {
+      storyDir: 'video/fridge',
+      path: 'video/fridge/frames/scene1-bg.png',
+      kind: 'background',
+      scene: '1',
+      prompt: 'Empty cozy kitchen with wooden cabinets, sink, and a stainless refrigerator in the corner.',
+      referencePaths: [],
+      maxReferences: 4,
+    });
+    expect(beforeRef.error).toContain('Chilly');
+    expect(beforeRef.error).toContain('refs/chilly-ref.png');
+
+    // Once chilly-ref.png exists: omitting it from reference_images when prompt depicts a refrigerator is blocked with exact suggestion!
+    const fakePng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    fVfs.writeFile('/video/fridge/refs/chilly-ref.png', fakePng, { parents: true });
+    const missingBgRef = checkShotCharacterReferences(fVfs, {
+      storyDir: 'video/fridge',
+      path: 'video/fridge/frames/scene1-bg.png',
+      kind: 'background',
+      scene: '1',
+      prompt: 'Cozy kitchen with wooden cabinets, sink, and a refrigerator against the back wall.',
+      referencePaths: [],
+      maxReferences: 4,
+      reviewKinds: { 'video/fridge/refs/chilly-ref.png': 'character' },
+    });
+    expect(missingBgRef.error).toContain('Chilly');
+    expect(missingBgRef.error).toContain('video/fridge/refs/chilly-ref.png');
+
+    // Passing chilly-ref.png in reference_images succeeds!
+    const withBgRef = checkShotCharacterReferences(fVfs, {
+      storyDir: 'video/fridge',
+      path: 'video/fridge/frames/scene1-bg.png',
+      kind: 'background',
+      scene: '1',
+      prompt: 'Cozy kitchen with wooden cabinets, sink, and the refrigerator from the reference against the back wall.',
+      referencePaths: ['video/fridge/refs/chilly-ref.png'],
+      maxReferences: 4,
+      reviewKinds: { 'video/fridge/refs/chilly-ref.png': 'character' },
+    });
+    expect(withBgRef.error).toBeUndefined();
+
+    // Explicitly leaving an empty spot ("no refrigerator") ALSO succeeds!
+    const emptySpot = checkShotCharacterReferences(fVfs, {
+      storyDir: 'video/fridge',
+      path: 'video/fridge/frames/scene1-bg.png',
+      kind: 'background',
+      scene: '1',
+      prompt: 'Cozy kitchen with wooden cabinets, sink, and an empty corner with no refrigerator.',
+      referencePaths: [],
+      maxReferences: 4,
+      reviewKinds: { 'video/fridge/refs/chilly-ref.png': 'character' },
+    });
+    expect(emptySpot.error).toBeUndefined();
+
+    // 2. video_project edit_scene_frame with recreate: true + regenerate: true recreates image fresh from refs (not old broken frame) and queues videoReview!
+    const pVfs = new Vfs();
+    pVfs.writeFile('/video/f/refs/chilly-ref.png', fakePng, { parents: true });
+    pVfs.writeFile('/video/f/frames/scene1-bg.png', fakePng, { parents: true });
+    pVfs.writeFile('/video/f/frames/shot1-start.png', fakePng, { parents: true });
+    pVfs.writeFile('/video/f/clips/shot1.mp4', new Uint8Array([0, 0, 0, 24]), { parents: true });
+    pVfs.writeFile(
+      '/video/f/project.json',
+      JSON.stringify(
+        createVideoProject({
+          dir: 'video/f',
+          title: 'Fridge',
+          scenes: [
+            {
+              id: 'shot1',
+              shot: '1',
+              clipPath: 'video/f/clips/shot1.mp4',
+              startImage: 'video/f/frames/shot1-start.png',
+              prompt: 'Chilly shakes his door open',
+              dialogue: { text: 'Close the door!', voice: 'Chilly' },
+              status: 'generated',
+              revisions: 1,
+            },
+          ],
+        }),
+      ),
+      { parents: true },
+    );
+    const seenBodies: Array<{ url: string; body: Record<string, unknown> }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const parsed = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+        seenBodies.push({ url: String(url), body: parsed });
+        if (String(url).includes('/videos/job-rc/content')) return new Response(new Uint8Array([0, 0, 0, 32]), { status: 200 });
+        if (String(url).includes('/videos/job-rc')) return new Response(JSON.stringify({ id: 'job-rc', status: 'completed', seconds: '4.0', model: 'minimax-h3' }), { status: 200 });
+        if (String(url).includes('/videos')) return new Response(JSON.stringify({ id: 'job-rc', status: 'queued' }), { status: 200 });
+        return new Response(JSON.stringify({ data: [{ b64_json: 'iVBORw0KGgo=' }], model: 'qwen-image-2.1' }), { status: 200 });
+      }),
+    );
+    const ctx = { vfs: pVfs, reads: new Map(), images: true, media: () => SPLIT_MEDIA, net: new NetGate() } as unknown as ToolContext;
+    const recreated = await runTool(
+      {
+        id: 'rc1',
+        name: 'video_project',
+        input: {
+          action: 'edit_scene_frame',
+          project: 'video/f',
+          scene_id: 'shot1',
+          recreate: true,
+          prompt: 'Wide angle of Chilly the mint fridge in the kitchen, Pixar 3D',
+          reference_images: ['video/f/frames/scene1-bg.png', 'video/f/refs/chilly-ref.png'],
+          regenerate: true,
+        },
+      },
+      ctx,
+    );
+    expect(recreated.isError).toBe(false);
+    expect(recreated.content).toContain('recreated');
+    expect(recreated.videoReview).toHaveLength(1);
+    expect(recreated.videoReview![0]!.path).toBe('video/f/clips/shot1.mp4');
+    // Image request used the 2 supplied refs only (NOT the old broken shot1-start.png as a 3rd ref).
+    const imgReq = seenBodies.find((c) => c.url.includes('/images/'))!;
+    expect(Array.isArray(imgReq.body.images)).toBe(true);
+    expect((imgReq.body.images as unknown[]).length).toBe(2);
+
+    // 3. find_tools returns categorized catalog on empty query and rich per-action recipes on lookup, while keeping video guide lean.
+    let catalogOut = '';
+    let projRecipeOut = '';
+    let reviewLookupOut = '';
+    fakeProvider('openai', [
+      {
+        calls: [
+          { name: 'find_tools', input: { query: '' } },
+          { name: 'find_tools', input: { query: 'video_project' } },
+          { name: 'find_tools', input: { query: 'check image consistency' } },
+        ],
+      },
+      (body) => {
+        const toolMsgs = (body.messages as Array<{ role: string; content: string }>).filter((m) => m.role === 'tool');
+        catalogOut = toolMsgs[0]?.content ?? '';
+        projRecipeOut = toolMsgs[1]?.content ?? '';
+        reviewLookupOut = toolMsgs[2]?.content ?? '';
+        return { text: 'done' };
+      },
+    ]);
+    await new Agent({
+      vfs: new Vfs(),
+      gate: new NetGate(),
+      provider: () => ({ ...LOCAL, contextTokens: 65_536 }),
+      projectSummary: () => '',
+      media: () => SPLIT_MEDIA,
+      discoverTools: () => true,
+    }).run('hello', () => {});
+    expect(catalogOut).toContain('Images:');
+    expect(catalogOut).toContain('Video & Timeline:');
+    expect(catalogOut).toContain('Review & Inspect:');
+    expect(projRecipeOut).toContain('Action recipes');
+    expect(projRecipeOut).toContain('recreate:true');
+    expect(projRecipeOut).toContain('regenerate_scene');
+    expect(reviewLookupOut).toContain('review_frame:');
+    expect(reviewLookupOut).toContain('compare_with');
+
+    // 4. Storyboard concept workflow: storyboard concepts require character ref + background, cannot be animated directly,
+    //    and final shot start frames get soft tips pointing to previous clip's last frame + shot storyboard concept.
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ data: [{ b64_json: 'iVBORw0KGgo=' }], model: 'qwen-image-2.1' }), { status: 200 })));
+    const sbVfs = new Vfs();
+    sbVfs.writeFile(
+      '/video/sb/script.md',
+      [
+        '# Kitchen Gag',
+        '## Style',
+        '2D cartoon, crisp ink outlines',
+        '## Characters',
+        '- **Sam**: cheerful chef in white hat',
+        '## Scene 1: Kitchen',
+        'Background: Cozy cartoon kitchen, no people.',
+        '### Shot 1 (scene 1, 4 s)',
+        'Start frame: Sam enters the kitchen.',
+        '### Shot 2 (scene 1, 4 s)',
+        'Start frame: Close-up of Sam smiling.',
+      ].join('\n'),
+      { parents: true },
+    );
+    const sbCtx = { vfs: sbVfs, reads: new Map(), images: true, media: () => SPLIT_MEDIA, net: new NetGate() } as unknown as ToolContext;
+    // Making a storyboard concept BEFORE Sam's character ref exists -> BLOCKED!
+    const sbBeforeChar = await runTool(
+      { id: 'sb0', name: 'generate_image', input: { path: 'video/sb/storyboard/shot2-concept.png', frame: 'storyboard', shot: '2', prompt: 'Rough storyboard blocking: close-up angle of Sam smiling, 2D cartoon' } },
+      sbCtx,
+    );
+    expect(sbBeforeChar.isError).toBe(true);
+    expect(sbBeforeChar.content).toContain('Generate character reference image(s) FIRST');
+
+    // Once Sam's ref exists, storyboard concept passes Sam's ref and skips heavy blocking review.
+    sbVfs.writeFile('/video/sb/refs/sam-ref.png', fakePng, { parents: true });
+    const sbConcept = await runTool(
+      { id: 'sb1', name: 'generate_image', input: { path: 'video/sb/storyboard/shot2-concept.png', frame: 'storyboard', shot: '2', prompt: 'Rough storyboard blocking: close-up angle of Sam smiling, 2D cartoon', reference_images: ['video/sb/refs/sam-ref.png'] } },
+      sbCtx,
+    );
+    expect(sbConcept.isError).toBe(false);
+    expect(sbConcept.review).toBeUndefined();
+    expect(sbConcept.content).toContain('Storyboard concept saved');
+
+    // Animating a storyboard concept directly is blocked!
+    const badVid = await runTool(
+      { id: 'sb2', name: 'generate_video', input: { path: 'video/sb/clips/shot2.mp4', start_image: 'video/sb/storyboard/shot2-concept.png', prompt: 'Sam smiles' } },
+      sbCtx,
+    );
+    expect(badVid.isError).toBe(true);
+    expect(badVid.content).toContain('storyboard concept');
+
+    // Once shot1-last.png exists, checkShotCharacterReferences tips both shot1-last.png and shot2-concept.png!
+    sbVfs.writeFile('/video/sb/frames/shot1-last.png', fakePng, { parents: true });
+    const tipCheck = checkShotCharacterReferences(sbVfs, {
+      storyDir: 'video/sb',
+      path: 'video/sb/frames/shot2-start.png',
+      kind: 'start',
+      shot: '2',
+      prompt: 'Close-up of Sam smiling in the kitchen',
+      referencePaths: ['video/sb/refs/sam-ref.png'],
+      maxReferences: 4,
+      reviewKinds: {
+        'video/sb/refs/sam-ref.png': 'character',
+        'video/sb/storyboard/shot2-concept.png': 'storyboard',
+      },
+    });
+    expect(tipCheck.error).toBeUndefined();
+    expect(tipCheck.note).toContain('shot1-last.png');
+    expect(tipCheck.note).toContain('shot2-concept.png');
+  });
+
+  it('enforces scripted dialogue on generate_video, parses bulleted/varied Dialogue & End frame formats, supports end-stage storyboards, and batches storyboards cleanly', async () => {
+    // 1. Bulleted & varied markdown script formats parse Dialogue, voice, speaker, and End frame cleanly.
+    const variedScript = [
+      '# Kitchen Confrontation',
+      '## Style',
+      'Style: 2D cartoon, crisp ink outlines',
+      '## Characters',
+      '- **Chilly** (talking fridge): mint green retro fridge. Voice: Chilly',
+      '- **Maya**: sleepy woman in pajamas. Voice: Maya',
+      '## Scene 1: Kitchen',
+      '### Shot 1 (scene 1, 4 s)',
+      '- **Joins**: cut',
+      '- **Start frame**: Wide shot of Maya reaching for Chilly.',
+      '- **End frame**: Chilly swings his door shut dramatically.',
+      '- **Video**: Maya reaches out and Chilly slams his door shut.',
+      '- **Dialogue**: none',
+      '### Shot 2 (scene 1, 4 s)',
+      '- **Joins**: cut',
+      '- **Start frame**: Close-up of Chilly scowling.',
+      '- **End frame**: none',
+      '- **Video**: Chilly speaks immediately with wide animated mouth.',
+      '- **Dialogue**: **Chilly** (voice: Chilly): "Step away from the lasagna!"',
+      '- **Sound**: audio: false',
+    ].join('\n');
+    const parsed = parseScriptMarkdown(variedScript, 'video/kitchen');
+    expect(parsed.scenes).toHaveLength(2);
+    expect(parsed.scenes[0]!.endImage).toBe('video/kitchen/frames/shot1-end.png');
+    expect(parsed.scenes[0]!.dialogue).toBeUndefined();
+    expect(parsed.scenes[1]!.endImage).toBeUndefined();
+    expect(parsed.scenes[1]!.dialogue).toEqual({ speaker: 'Chilly', voice: 'Chilly', text: 'Step away from the lasagna!' });
+    // Dialogue shot never defaults audio to false even when Sound line said audio: false.
+    expect(parsed.scenes[1]!.audio).toBe(true);
+    expect(parseDialogueLine('Maya (whispering): Hold on!')).toEqual({ speaker: 'Maya', voice: 'Maya', text: 'Hold on!' });
+    expect(parseDialogueLine('"Who turned off the light?" — Maya (voice: Maya)')).toEqual({ speaker: 'Maya', voice: 'Maya', text: 'Who turned off the light?' });
+    expect(parseDialogueLine('none (silent beat)')).toBeUndefined();
+
+    // 2. Programmatic dialogue guard on generate_video: blocks omitting say/soundtrack on a scripted dialogue shot,
+    //    auto-fills a saved project voice when `say` omits `voice`, and blocks raw storyboard concepts as end_image!
+    const vfs = new Vfs();
+    const fakePng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    vfs.writeFile('/video/kitchen/script.md', variedScript, { parents: true });
+    vfs.writeFile('/video/kitchen/refs/chilly-ref.png', fakePng, { parents: true });
+    vfs.writeFile('/video/kitchen/storyboard/shot1-concept.png', fakePng, { parents: true });
+    vfs.writeFile('/video/kitchen/storyboard/shot1-end-concept.png', fakePng, { parents: true });
+    vfs.writeFile('/video/kitchen/storyboard/shot2-concept.png', fakePng, { parents: true });
+    vfs.writeFile('/video/kitchen/frames/shot1-start.png', fakePng, { parents: true });
+    vfs.writeFile('/video/kitchen/frames/shot2-start.png', fakePng, { parents: true });
+    vfs.writeFile('/.oaiy/voices.json', JSON.stringify({ key: 'abc123', voices: { Chilly: 'Chilly-abc123' }, local: {} }), { parents: true });
+
+    // End-frame helper tips end-stage storyboard concept when omitted.
+    const endTip = checkShotCharacterReferences(vfs, {
+      storyDir: 'video/kitchen',
+      path: 'video/kitchen/frames/shot1-end.png',
+      kind: 'end',
+      shot: '1',
+      prompt: 'Chilly slams his door shut',
+      referencePaths: ['video/kitchen/frames/shot1-start.png'],
+      maxReferences: 4,
+      reviewKinds: { 'video/kitchen/storyboard/shot1-end-concept.png': 'storyboard' },
+    });
+    expect(endTip.error).toBeUndefined();
+    expect(endTip.note).toContain('shot1-end-concept.png');
+
+    // Pure checkShotDialogue check without saved voice vs with saved voice.
+    const noVoiceDlg = checkShotDialogue(vfs, {
+      storyDir: 'video/kitchen',
+      path: 'video/kitchen/clips/shot2.mp4',
+      shot: '2',
+      savedVoices: [],
+    });
+    expect(noVoiceDlg.error).toContain('create_voice');
+    expect(noVoiceDlg.error).toContain('Step away from the lasagna!');
+
+    const vidBodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const u = String(url);
+      if (u.endsWith('/v1/videos') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+        vidBodies.push(body);
+        return new Response(JSON.stringify({ id: 'vj1', status: 'completed', model: 'minimax-h3', seconds: '4.1', size: '960x544' }), { status: 200 });
+      }
+      return new Response(new Uint8Array([0, 0, 0, 24]), { status: 200 });
+    }));
+    const ctx: ToolContext = { vfs, reads: new Map(), images: false, media: () => SPLIT_MEDIA, net: new NetGate() } as unknown as ToolContext;
+
+    // 2a. Raw storyboard end concept passed as end_image -> BLOCKED!
+    const badEnd = await runTool({
+      id: 'd0',
+      name: 'generate_video',
+      input: { path: 'video/kitchen/clips/shot1.mp4', shot: '1', start_image: 'video/kitchen/frames/shot1-start.png', end_image: 'video/kitchen/storyboard/shot1-end-concept.png', prompt: 'Door slams' },
+    }, ctx);
+    expect(badEnd.isError).toBe(true);
+    expect(badEnd.content).toContain('storyboard concept');
+
+    // 2b. Scripted dialogue shot called WITHOUT say/soundtrack -> BLOCKED before wasting a video render!
+    const noDlg = await runTool({
+      id: 'd1',
+      name: 'generate_video',
+      input: { path: 'video/kitchen/clips/shot2.mp4', shot: '2', start_image: 'video/kitchen/frames/shot2-start.png', prompt: 'Chilly yells at Maya' },
+    }, ctx);
+    expect(noDlg.isError).toBe(true);
+    expect(noDlg.content).toContain('NO spoken dialogue');
+    expect(noDlg.content).toContain('Step away from the lasagna!');
+    expect(noDlg.content).toContain('voice: "Chilly"');
+    expect(vidBodies).toHaveLength(0);
+
+    // 2c. Calling generate_video WITH say (even if voice omitted) auto-resolves saved project voice "Chilly-abc123"!
+    const withDlg = await runTool({
+      id: 'd2',
+      name: 'generate_video',
+      input: { path: 'video/kitchen/clips/shot2.mp4', shot: '2', start_image: 'video/kitchen/frames/shot2-start.png', prompt: 'Chilly speaks immediately', say: 'Step away from the lasagna!' },
+    }, ctx);
+    expect(withDlg.isError).toBe(false);
+    expect(withDlg.content).toContain('dialogue (Chilly)');
+    expect(vidBodies).toHaveLength(1);
+    expect((vidBodies[0]!.speech as Record<string, unknown>)).toMatchObject({ input: 'Step away from the lasagna!', voice: 'Chilly-abc123' });
+
+    // 2d. Silent shot (Shot 1 has Dialogue: none) still succeeds without say/soundtrack!
+    const silentOk = await runTool({
+      id: 'd3',
+      name: 'generate_video',
+      input: { path: 'video/kitchen/clips/shot1.mp4', shot: '1', start_image: 'video/kitchen/frames/shot1-start.png', prompt: 'Maya reaches out' },
+    }, ctx);
+    expect(silentOk.isError).toBe(false);
+    expect(vidBodies).toHaveLength(2);
+
+    // 3. Parallel batching keeps storyboard concepts grouped together and separate from refs and shot frames.
+    const sbBatch: BatchCallSpec[] = [
+      { index: 0, call: { id: '1', name: 'generate_image', input: { path: 'storyboard/shot1-concept.png', frame: 'storyboard', prompt: 's1' } }, parallel: false },
+      { index: 1, call: { id: '2', name: 'generate_image', input: { path: 'storyboard/shot2-concept.png', frame: 'storyboard', prompt: 's2' } }, parallel: false },
+      { index: 2, call: { id: '3', name: 'generate_image', input: { path: 'frames/shot1-start.png', frame: 'start', prompt: 'f1' } }, parallel: false },
+    ];
+    markParallelImageBatches(sbBatch, () => true);
+    expect(sbBatch[0]!.parallel).toBe(true);
+    expect(sbBatch[1]!.parallel).toBe(true);
+    expect(sbBatch[2]!.parallel).toBe(false);
+  });
+
+  it('auto-suppresses unwanted subtitles on both MiniMax-H3 and CFG video models and enforces solo close-up framing on talking shots', async () => {
+    // 1. Subtitle suppression defaults on MiniMax-H3 (positive clause, no negative_prompt) vs LTX-2.5 (merged negative_prompt).
+    const h3Info = { id: 'sulphur-3-turbo-8step', family: 'minimax-h3', lipSync: true };
+    const ltxInfo = { id: 'ltx-2.5', family: 'ltx-2.5', lipSync: true };
+
+    const h3Clean = applyNoSubtitleDefaults({ prompt: 'Close-up of Sue speaking eagerly', negativePrompt: 'blurry', modelInfo: h3Info, hasSpeech: true });
+    expect(h3Clean.prompt).toContain('no subtitles, no captions, no on-screen text');
+    expect(h3Clean.negativePrompt).toBeUndefined();
+
+    // Already negated prompt does not double-append.
+    const h3NoDup = applyNoSubtitleDefaults({ prompt: 'Close-up of Sue speaking, no subtitles.', modelInfo: h3Info, hasSpeech: true });
+    expect(h3NoDup.prompt).toBe('Close-up of Sue speaking, no subtitles.');
+
+    // Explicit user request for visible subtitles is preserved.
+    const wantsSub = applyNoSubtitleDefaults({ prompt: 'Close-up of Sue speaking with English subtitles at the bottom', modelInfo: h3Info, hasSpeech: true });
+    expect(wantsSub.prompt).not.toContain('no subtitles');
+
+    // CFG/NAG model merges default anti-subtitle terms with caller negative_prompt without duplicating.
+    const ltxClean = applyNoSubtitleDefaults({ prompt: 'Close-up of Sue speaking', negativePrompt: 'extra limbs, watermark', modelInfo: ltxInfo, hasSpeech: true });
+    expect(ltxClean.negativePrompt).toContain('extra limbs');
+    expect(ltxClean.negativePrompt).toContain('subtitles');
+    expect(ltxClean.negativePrompt).toContain('captions');
+    expect(ltxClean.negativePrompt).toContain('on-screen text');
+    expect(ltxClean.negativePrompt!.match(/watermark/gi)).toHaveLength(1);
+    expect(ltxClean.prompt).toContain('no subtitles');
+
+    // 2. Solo close-up framing enforcement on talking shots (storyboard, start frame, and generate_video).
+    const vfs = new Vfs();
+    const fakePng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    vfs.writeFile(
+      '/video/chat/script.md',
+      [
+        '# Office Talk',
+        '## Style',
+        'Style: 3D Pixar animation, warm lighting',
+        '## Characters',
+        '- **Sue**: sharp blazer, glasses. Voice: Sue',
+        '- **Dave**: messy hair, red tie. Voice: Dave',
+        '## Scene 1: Office',
+        'Background: Modern office with desk, no people.',
+        '### Shot 1 (scene 1, 4 s)',
+        'Start frame: Wide shot of Sue and Dave sitting across the desk.',
+        'Video: Dave waves his resume eagerly.',
+        'Dialogue: none',
+        '### Shot 2 (scene 1, 4 s)',
+        'Start frame: Close-up of Sue staring at Dave across the desk.',
+        'Video: Sue speaks dryly right away.',
+        'Dialogue: Sue (voice: Sue): "Fourteen thousand people?"',
+      ].join('\n'),
+      { parents: true },
+    );
+    vfs.writeFile('/video/chat/refs/sue-ref.png', fakePng, { parents: true });
+    vfs.writeFile('/video/chat/refs/dave-ref.png', fakePng, { parents: true });
+    vfs.writeFile('/video/chat/frames/scene1-bg.png', fakePng, { parents: true });
+    vfs.writeFile('/.oaiy/voices.json', JSON.stringify({ key: 'def456', voices: { Sue: 'Sue-def456' }, local: {} }), { parents: true });
+
+    const twoModelMedia = {
+      ...SPLIT_MEDIA,
+      videoModel: 'sulphur-3-turbo-8step',
+      videoModels: [
+        { id: 'sulphur-3-turbo-8step', default: true, family: 'minimax-h3', lipSync: true, startImage: true, endImage: true },
+        { id: 'ltx-2.5', default: false, family: 'ltx-2.5', lipSync: true, startImage: true, endImage: true },
+      ],
+    };
+    const postedVideos: Array<Record<string, unknown>> = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const u = String(url);
+      if (u.includes('/images/')) {
+        return new Response(JSON.stringify({ data: [{ b64_json: 'iVBORw0KGgo=' }], model: 'qwen-image-2.1' }), { status: 200 });
+      }
+      if (u.endsWith('/v1/videos') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+        postedVideos.push(body);
+        return new Response(JSON.stringify({ id: 'vsub', status: 'completed', model: body.model, seconds: '3.8', size: '960x544' }), { status: 200 });
+      }
+      return new Response(new Uint8Array([0, 0, 0, 24]), { status: 200 });
+    }));
+    const ctx: ToolContext = { vfs, reads: new Map(), images: false, media: () => twoModelMedia, net: new NetGate() } as unknown as ToolContext;
+
+    // 2a. Talking shot storyboard with wide two-shot framing -> BLOCKED!
+    const badSb = await runTool({
+      id: 'cu1',
+      name: 'generate_image',
+      input: { path: 'video/chat/storyboard/shot2-concept.png', frame: 'storyboard', shot: '2', prompt: 'Wide shot of Sue and Dave across the desk' },
+    }, ctx);
+    expect(badSb.isError).toBe(true);
+    expect(badSb.content).toContain('solo close-up of ONLY Sue');
+
+    // Valid close-up storyboard for talking shot passing background + ONLY Sue's ref -> SUCCEEDS!
+    const okSb = await runTool({
+      id: 'cu2',
+      name: 'generate_image',
+      input: {
+        path: 'video/chat/storyboard/shot2-concept.png',
+        frame: 'storyboard',
+        shot: '2',
+        prompt: 'Close-up of Sue facing camera with raised eyebrow',
+        reference_images: ['video/chat/frames/scene1-bg.png', 'video/chat/refs/sue-ref.png'],
+      },
+    }, ctx);
+    expect(okSb.isError).toBe(false);
+
+    // 2b. Talking shot start frame without close-up framing -> BLOCKED!
+    const noCu = await runTool({
+      id: 'cu3',
+      name: 'generate_image',
+      input: { path: 'video/chat/frames/shot2-start.png', frame: 'start', shot: '2', prompt: 'Sue sitting behind her office desk', reference_images: ['video/chat/frames/scene1-bg.png', 'video/chat/refs/sue-ref.png'] },
+    }, ctx);
+    expect(noCu.isError).toBe(true);
+    expect(noCu.content).toContain('solo close-up of Sue');
+
+    // 2c. Talking shot start frame passing non-speaking character's ref (dave-ref.png) -> BLOCKED!
+    const twoRef = await runTool({
+      id: 'cu4',
+      name: 'generate_image',
+      input: { path: 'video/chat/frames/shot2-start.png', frame: 'start', shot: '2', prompt: 'Close-up of Sue looking annoyed', reference_images: ['video/chat/refs/sue-ref.png', 'video/chat/refs/dave-ref.png'] },
+    }, ctx);
+    expect(twoRef.isError).toBe(true);
+    expect(twoRef.content).toContain('dave-ref.png');
+
+    // 2d. Talking shot start frame with ONLY Sue's ref & close-up framing (even though script.md Start frame mentioned Dave!) -> SUCCEEDS!
+    const okCu = await runTool({
+      id: 'cu5',
+      name: 'generate_image',
+      input: {
+        path: 'video/chat/frames/shot2-start.png',
+        frame: 'start',
+        shot: '2',
+        prompt: 'Close-up of Sue\'s face facing camera with a dry stare toward off-screen Dave',
+        reference_images: ['video/chat/storyboard/shot2-concept.png', 'video/chat/refs/sue-ref.png'],
+      },
+    }, ctx);
+    expect(okCu.isError).toBe(false);
+
+    // 2e. Talking video clip with wide framing -> BLOCKED!
+    const wideVid = await runTool({
+      id: 'cu6',
+      name: 'generate_video',
+      input: { path: 'video/chat/clips/shot2.mp4', shot: '2', start_image: 'video/chat/frames/shot2-start.png', prompt: 'Wide shot of Sue speaking', say: 'Fourteen thousand people?', voice: 'Sue' },
+    }, ctx);
+    expect(wideVid.isError).toBe(true);
+    expect(wideVid.content).toContain('solo close-up');
+
+    // 2f. Valid talking video on MiniMax-H3 automatically injects no-subtitle clause and omits negative_prompt;
+    //     on LTX-2.5 automatically adds anti-subtitle negative_prompt!
+    const h3Vid = await runTool({
+      id: 'cu7',
+      name: 'generate_video',
+      input: { path: 'video/chat/clips/shot2.mp4', shot: '2', start_image: 'video/chat/frames/shot2-start.png', prompt: 'Close-up of Sue speaking immediately with subtle head tilt', say: 'Fourteen thousand people?', voice: 'Sue' },
+    }, ctx);
+    expect(h3Vid.isError).toBe(false);
+    expect(String(postedVideos[0]!.prompt)).toContain('no subtitles, no captions, no on-screen text');
+    expect(postedVideos[0]!.negative_prompt).toBeUndefined();
+
+    const ltxVid = await runTool({
+      id: 'cu8',
+      name: 'generate_video',
+      input: { path: 'video/chat/clips/shot2-ltx.mp4', model: 'ltx-2.5', shot: '2', start_image: 'video/chat/frames/shot2-start.png', prompt: 'Close-up of Sue speaking immediately', say: 'Fourteen thousand people?', voice: 'Sue' },
+    }, ctx);
+    expect(ltxVid.isError).toBe(false);
+    expect(String(postedVideos[1]!.negative_prompt)).toContain('subtitles');
+    expect(String(postedVideos[1]!.negative_prompt)).toContain('captions');
+  });
+
+  it('programmatically inspects character reference sheets (white backdrop, subject, margins) and enforces recreate before proceeding', async () => {
+    const makeRgba = (w: number, h: number, bg: [number, number, number]) => {
+      const buf = new Uint8ClampedArray(w * h * 4);
+      for (let i = 0; i < w * h; i++) {
+        buf[i * 4] = bg[0];
+        buf[i * 4 + 1] = bg[1];
+        buf[i * 4 + 2] = bg[2];
+        buf[i * 4 + 3] = 255;
+      }
+      return buf;
+    };
+    const fillBox = (buf: Uint8ClampedArray, w: number, x0: number, y0: number, x1: number, y1: number, col: [number, number, number]) => {
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          const o = (y * w + x) * 4;
+          buf[o] = col[0];
+          buf[o + 1] = col[1];
+          buf[o + 2] = col[2];
+          buf[o + 3] = 255;
+        }
+      }
+    };
+
+    // 1. Clean centered character on pure white background -> PASS!
+    const clean = makeRgba(64, 64, [255, 255, 255]);
+    fillBox(clean, 64, 20, 10, 44, 54, [40, 80, 160]);
+    const cleanRep = analyzeCharacterSheetPixels(clean, 64, 64);
+    expect(cleanRep.pass).toBe(true);
+    expect(cleanRep.borderCleanRatio).toBe(1);
+    expect(cleanRep.subjectCoverage).toBeGreaterThan(0.2);
+
+    // 2. Cluttered dark/colored room background -> FAIL!
+    const cluttered = makeRgba(64, 64, [70, 55, 45]);
+    fillBox(cluttered, 64, 20, 10, 44, 54, [200, 50, 40]);
+    const clutRep = analyzeCharacterSheetPixels(cluttered, 64, 64);
+    expect(clutRep.pass).toBe(false);
+    expect(clutRep.issues.some((s) => s.includes('not plain white'))).toBe(true);
+
+    // 3. Blank white image with no character -> FAIL!
+    const blank = makeRgba(64, 64, [255, 255, 255]);
+    const blankRep = analyzeCharacterSheetPixels(blank, 64, 64);
+    expect(blankRep.pass).toBe(false);
+    expect(blankRep.issues.some((s) => s.includes('blank'))).toBe(true);
+
+    // 4. Character head severely clipped at top frame edge -> FAIL!
+    const clipped = makeRgba(64, 64, [255, 255, 255]);
+    fillBox(clipped, 64, 18, 0, 46, 52, [40, 80, 160]);
+    const clipRep = analyzeCharacterSheetPixels(clipped, 64, 64);
+    expect(clipRep.pass).toBe(false);
+    expect(clipRep.issues.some((s) => s.includes('clipped against the top'))).toBe(true);
+
+    // 5. On text-only models, a character ref marked `redo` blocks creating other images until recreated at the same path!
+    const vfs = new Vfs();
+    const fakePng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2]);
+    vfs.writeFile('/video/c/script.md', '# Cast\n## Characters\n- **Bob**: blue hat\n## Scene 1\n### Shot 1 (scene 1, 4s)\nStart frame: Bob waves.\n### Shot 2 (scene 1, 4s)\nStart frame: Bob nods.\n', { parents: true });
+    vfs.writeFile('/video/c/refs/bob-ref.png', fakePng, { parents: true });
+    // Compute exact hash by writing via generate_image first or matching existing hash via review helper:
+    const { contentHash } = await import('../../src/agent/review');
+    vfs.writeFile('/.oaiy/reviews.json', JSON.stringify({
+      'video/c/refs/bob-ref.png': { hash: contentHash(fakePng), verdict: 'redo', redos: 1, kind: 'character', notes: 'background is not plain white' },
+    }), { parents: true });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ data: [{ b64_json: 'iVBORw0KGgo=' }], model: 'dirty-moss-v2-8step' }), { status: 200 })));
+    const ctx: ToolContext = { vfs, reads: new Map(), images: false, media: () => SPLIT_MEDIA, net: new NetGate() } as unknown as ToolContext;
+
+    const blockedOther = await runTool({
+      id: 'cr1',
+      name: 'generate_image',
+      input: { path: 'video/c/frames/scene1-bg.png', frame: 'background', scene: '1', prompt: 'Empty room, no people' },
+    }, ctx);
+    expect(blockedOther.isError).toBe(true);
+    expect(blockedOther.content).toContain('/video/c/refs/bob-ref.png failed its character reference review');
+
+    // Recreating Bob at the SAME path is allowed and clears the redo gate!
+    const recreatedBob = await runTool({
+      id: 'cr2',
+      name: 'generate_image',
+      input: { path: 'video/c/refs/bob-ref.png', frame: 'character', prompt: 'Bob full body on pure solid white #FFFFFF background' },
+    }, ctx);
+    expect(recreatedBob.isError).toBe(false);
+    expect(recreatedBob.content).toContain('recreate /video/c/refs/bob-ref.png');
   });
 });

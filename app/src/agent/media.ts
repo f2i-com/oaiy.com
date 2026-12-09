@@ -1013,6 +1013,74 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+/** Default negative prompt terms that suppress unwanted subtitles/captions/watermarks on CFG/NAG video models. */
+export const DEFAULT_VIDEO_NEGATIVE_PROMPT = 'subtitles, captions, on-screen text, watermark, logo';
+
+const NO_SUBTITLE_POSITIVE_CLAUSE = 'Clean full-bleed video with no subtitles, no captions, no on-screen text, no watermark.';
+
+/**
+ * Automatically suppress unwanted burnt-in subtitles/captions/watermarks on generated video clips
+ * unless the prompt explicitly asks for visible subtitles or captions:
+ * - On MiniMax-H3 (CFG-free distilled, ignores `negative_prompt`), appends an explicit no-subtitle clause to `prompt`
+ *   and omits `negativePrompt`.
+ * - On CFG / NAG video models (e.g. LTX-2.5), defaults/merges `DEFAULT_VIDEO_NEGATIVE_PROMPT` into `negativePrompt`
+ *   (and appends the clean positive clause on talking/dialogue clips as belt-and-suspenders).
+ */
+export function applyNoSubtitleDefaults(opts: {
+  prompt: string;
+  negativePrompt?: string;
+  modelInfo?: VideoModelInfo;
+  hasSpeech?: boolean;
+}): { prompt: string; negativePrompt?: string } {
+  const prompt = opts.prompt.trim();
+  const rawNeg = opts.negativePrompt?.trim() || undefined;
+  // Detect whether the caller explicitly *wants* visible subtitles/captions (ignoring negated forms like "no subtitles").
+  const subRe = /\b(?:subtitles?|captions?|closed\s+captions?|burnt[- ]?in\s+text|on[- ]?screen\s+captions?)\b/gi;
+  let wantsSubtitles = false;
+  let m: RegExpExecArray | null;
+  while ((m = subRe.exec(prompt)) !== null) {
+    const before = prompt.slice(Math.max(0, m.index - 28), m.index);
+    const negated = /\b(?:no|not|without|never|zero|free\s+of|remove|omit|avoid|suppress)\s+(?:any\s+|visible\s+|burnt[- ]?in\s+)?$/i.test(before);
+    if (!negated) {
+      wantsSubtitles = true;
+      break;
+    }
+  }
+  if (wantsSubtitles) {
+    return {
+      prompt,
+      negativePrompt: opts.modelInfo?.family === 'minimax-h3' ? undefined : rawNeg,
+    };
+  }
+
+  const alreadySuppressesInPrompt = /\b(?:no|without|zero|never)\s+(?:any\s+)?(?:subtitles?|captions?|on[- ]?screen\s+text)\b/i.test(prompt);
+  const isH3 = opts.modelInfo?.family === 'minimax-h3';
+  if (isH3) {
+    return {
+      prompt: alreadySuppressesInPrompt ? prompt : `${prompt}${/[.!?]$/.test(prompt) ? '' : '.'} ${NO_SUBTITLE_POSITIVE_CLAUSE}`,
+      negativePrompt: undefined,
+    };
+  }
+
+  // CFG / NAG models (LTX-2.5, etc.): merge default anti-subtitle terms into `negativePrompt`.
+  const existing = rawNeg
+    ? rawNeg.split(',').map((s) => s.trim()).filter(Boolean)
+    : [];
+  const existingLow = new Set(existing.map((s) => s.toLowerCase()));
+  for (const term of DEFAULT_VIDEO_NEGATIVE_PROMPT.split(',').map((s) => s.trim())) {
+    if (!existingLow.has(term.toLowerCase())) {
+      existing.push(term);
+      existingLow.add(term.toLowerCase());
+    }
+  }
+  const mergedNeg = existing.join(', ');
+  const nextPrompt =
+    opts.hasSpeech && !alreadySuppressesInPrompt
+      ? `${prompt}${/[.!?]$/.test(prompt) ? '' : '.'} ${NO_SUBTITLE_POSITIVE_CLAUSE}`
+      : prompt;
+  return { prompt: nextPrompt, negativePrompt: mergedNeg };
+}
+
 /** Start a video job, follow it (progress as it goes) and download the MP4. Stopping cancels the job. */
 export async function generateVideo(media: MediaSettings, req: VideoRequest, onProgress: (message: string) => void, signal?: AbortSignal): Promise<VideoResult> {
   const ep = endpointsOf(media);

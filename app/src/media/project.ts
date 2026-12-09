@@ -122,6 +122,9 @@ export interface ProjectScene {
   joins?: 'cut' | 'continuous';
   /** Video clip or still image path (relative to VFS root, no leading slash). */
   clipPath?: string;
+  /** Upfront storyboard concept image(s) mapping this shot's opening/ending stage (never animated directly). */
+  storyboardImage?: string;
+  endStoryboardImage?: string;
   startImage?: string;
   endImage?: string;
   prompt?: string;
@@ -360,7 +363,7 @@ const META_LABELS = new Set([
 
 const OFFSCREEN_ROLES = /\b(off[- ]?screen|narrator|voice[- ]?over|announcer)\b/i;
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp)$/i;
-const SKIP_REF_FILE_RE = /(?:^|\/)(?:shot[-_]?\d|scene[-_]?\d+[-_]?(?:bg|background|shot)|bg[-_\d.]|background|title[-_]?card|end[-_]?card|credits|sheet\.png$|frame-\d+\.png$|release\.png$)/i;
+const SKIP_REF_FILE_RE = /(?:^|\/)(?:storyboard\/|shot[-_]?\d|scene[-_]?\d+[-_]?(?:bg|background|shot)|bg[-_\d.]|background|title[-_]?card|end[-_]?card|credits|sheet\.png$|frame-\d+\.png$|release\.png$|.*[-_](?:concept|storyboard|last)\.(?:png|jpe?g|webp)$)/i;
 const SHOT_FRAME_FILE_RE = /(?:^|\/)(?:shot|scene[-_]?\d+[-_]?shot|scene)[-_]?\w+(?:[-_](?:start|frame|key|opening))?\.png$/i;
 const TITLE_STOP = new Set(['mr', 'mrs', 'ms', 'miss', 'dr', 'prof', 'sir', 'lady', 'the', 'a', 'an', 'old', 'young', 'little', 'big', 'captain', 'officer', 'agent', 'detective', 'doctor', 'professor']);
 
@@ -378,6 +381,74 @@ function nameTokens(name: string): string[] {
 
 function escapeRe(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const FIXTURE_GROUPS: readonly (readonly string[])[] = [
+  ['fridge', 'refrigerator', 'icebox'],
+  ['tv', 'television'],
+  ['sofa', 'couch'],
+  ['oven', 'stove', 'range'],
+  ['microwave'],
+  ['toaster'],
+  ['vending machine'],
+  ['coffee maker', 'coffee machine', 'espresso machine'],
+  ['washing machine', 'washer'],
+  ['dryer'],
+  ['dishwasher'],
+  ['lamp', 'floor lamp', 'desk lamp'],
+  ['mirror'],
+  ['clock', 'grandfather clock'],
+  ['bookshelf', 'bookcase'],
+  ['armchair', 'recliner'],
+  ['robot'],
+  ['computer', 'monitor'],
+  ['arcade machine', 'arcade cabinet', 'jukebox'],
+  ['mailbox'],
+  ['bathtub', 'toilet'],
+  ['car', 'sedan', 'truck', 'van', 'automobile'],
+  ['potted plant', 'houseplant'],
+  ['aquarium', 'fish tank'],
+];
+
+/** True when `haystack` mentions `term` without an immediate negation ("no fridge", "without the fridge", "empty space for the fridge"). */
+function textMentionsUnnegated(haystack: string, term: string): boolean {
+  const re = new RegExp(`\\b${escapeRe(term)}\\b`, 'gi');
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(haystack)) !== null) {
+    const before = haystack.slice(Math.max(0, m.index - 44), m.index);
+    const negated = /\b(?:no|not|without|sans|minus|omitting|excluding|empty\s+(?:spot|space|corner|alcove|gap|wall|area)\s+(?:for|where)(?:\s+the)?|space\s+for|spot\s+for|where\s+the)\s+(?:a|an|the|any|visible)?\s*$/i.test(before);
+    if (!negated) return true;
+  }
+  return false;
+}
+
+/**
+ * Terms that identify a character as a room/set fixture (e.g. a character named "Fridge", or "Chilly (talking fridge)").
+ * Human characters like "Gary: fifties, red chef jacket" return only their name tokens (never ordinary furniture).
+ */
+function characterFixtureTerms(char: ProjectCharacter): { nameTerms: string[]; fixtureTerms: string[] } {
+  const nameTerms = nameTokens(char.name);
+  const fixtureSet = new Set<string>();
+  const nameLow = char.name.toLowerCase();
+  const look = (char.look ?? '').toLowerCase();
+  const parenthetical = /^\(([^)]+)\)/.exec(look)?.[1] ?? '';
+  // Identity phrases in `look` that indicate the character *is* the object itself (not merely standing near one).
+  const identityChunk = [nameLow, parenthetical, look.split(/[.;\n]/)[0] ?? ''].join(' | ');
+  for (const group of FIXTURE_GROUPS) {
+    const inNameOrParen = group.some((t) => new RegExp(`\\b${escapeRe(t)}\\b`, 'i').test(`${nameLow} ${parenthetical}`));
+    const isObjectLook =
+      !inNameOrParen &&
+      group.some((t) =>
+        new RegExp(
+          `(?:^|\\|\\s*|\\b(?:is\\s+a|is\\s+an|sentient|talking|living|anthropomorphic|animated|speaking|cartoon|retro|vintage|smart|haunted|magical|grumpy|cheerful|friendly)\\b[^.,;|]{0,28})\\b${escapeRe(t)}\\b`,
+          'i',
+        ).test(identityChunk),
+      );
+    if (inNameOrParen || isObjectLook) {
+      for (const alias of group) fixtureSet.add(alias);
+    }
+  }
+  return { nameTerms, fixtureTerms: [...fixtureSet] };
 }
 
 function textMentionsCharacter(haystack: string, name: string): boolean {
@@ -425,7 +496,11 @@ export function parseScriptCharacters(charBlock: string): ProjectCharacter[] {
       const m = /^###\s+([^\n]+)/.exec(part.trim());
       if (!m) continue;
       if (OFFSCREEN_ROLES.test(m[1]!) && !/\*\*Look\*\*/i.test(part)) continue;
-      const look = /\*\*Look\*\*:\s*([^\n]+)/i.exec(part)?.[1]?.trim();
+      const paren = /\(([^)]+)\)\s*$/.exec(m[1]!.replace(/[*_`]/g, '').trim())?.[1]?.trim();
+      const rawLook = /\*\*Look\*\*:\s*([^\n]+)/i.exec(part)?.[1]?.trim();
+      const look = paren && rawLook && !rawLook.toLowerCase().includes(paren.toLowerCase())
+        ? `(${paren}) ${rawLook}`
+        : (rawLook ?? (paren ? `(${paren})` : undefined));
       const voice = /\*\*Voice name\*\*:\s*([^\n]+)/i.exec(part)?.[1]?.trim();
       const voiceDescription = /\*\*Voice\*\*:\s*([^\n]+)/i.exec(part)?.[1]?.trim();
       add(m[1]!, look, voice, voiceDescription);
@@ -448,9 +523,95 @@ export function parseScriptCharacters(charBlock: string): ProjectCharacter[] {
       continue;
     }
     const voice = /\bvoice(?:\s+name)?:\s*([^.;,\n]+)/i.exec(rest ?? '')?.[1]?.trim();
-    add(rawName!, rest?.trim() || undefined, voice);
+    const trimmedRest = rest?.trim() || '';
+    const trimmedParen = paren?.trim() || '';
+    const look = trimmedParen
+      ? (trimmedRest ? `(${trimmedParen}) ${trimmedRest}` : `(${trimmedParen})`)
+      : (trimmedRest || undefined);
+    add(rawName!, look, voice);
   }
   return characters;
+}
+
+/** Parse a `Dialogue:` value from `script.md` into structured speaker, voice and spoken text (or `undefined` for `none`/silent). */
+export function parseDialogueLine(raw: string | undefined, characters?: readonly ProjectCharacter[]): ProjectDialogue | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw.trim().replace(/^[\s\-–—]+$/, '').trim();
+  if (!cleaned) return undefined;
+  if (/^(?:\*\*)?(?:none|n\/a|silent|no\s+dialogue|no\s+speech|off)(?:\*\*)?(?:\b|$|\s*\()/i.test(cleaned)) {
+    return undefined;
+  }
+  const resolveVoice = (speaker: string | undefined, explicitVoice: string | undefined): string | undefined => {
+    const cleanExplicit = explicitVoice?.replace(/[*_`"'()]/g, '').trim();
+    if (cleanExplicit) return cleanExplicit;
+    if (!speaker) return undefined;
+    const match = characters?.find((c) => c.name.toLowerCase() === speaker.toLowerCase() || nameTokens(c.name).includes(speaker.toLowerCase()));
+    return match?.voice?.trim() || match?.name || speaker;
+  };
+  const stripMd = (s: string) => s.replace(/[*_`]/g, '').trim();
+
+  // Pattern 1: `[**]SPEAKER[**] [(voice: X | notes)] [says][:|-|—] "spoken line"` (or curly quotes)
+  const quoted = /^(?:\*{1,2}|_{1,2})?([A-Za-z0-9 .'_/-]+?)(?:\*{1,2}|_{1,2})?(?:\s*\(([^)]+)\))?(?:\s+says)?\s*(?:[:—–-]|\s+says)\s*["“](.+?)["”]\s*(?:\(([^)]+)\))?/i.exec(cleaned);
+  if (quoted) {
+    const speaker = stripMd(quoted[1]!);
+    const paren = `${quoted[2] ?? ''} ${quoted[4] ?? ''}`;
+    const explicitVoice = /\bvoice(?:\s+name)?\s*[:=]\s*([^;,)]+)/i.exec(paren)?.[1];
+    const text = quoted[3]!.trim();
+    if (text && !/^none$/i.test(text)) {
+      return {
+        speaker: speaker || undefined,
+        voice: resolveVoice(speaker || undefined, explicitVoice),
+        text,
+      };
+    }
+  }
+
+  // Pattern 2: `"spoken line" — SPEAKER (voice: X)` or `"spoken line" (SPEAKER, voice: X)` or bare `"spoken line"`
+  const quoteFirst = /^["“](.+?)["”]\s*(?:[-—–]\s*([A-Za-z0-9 .'_/*-]+?)(?:\s*\(([^)]+)\))?|\(([^)]+)\))?\s*$/i.exec(cleaned);
+  if (quoteFirst) {
+    const text = quoteFirst[1]!.trim();
+    const afterDash = quoteFirst[2] ? stripMd(quoteFirst[2]) : undefined;
+    const paren = quoteFirst[3] ?? quoteFirst[4] ?? '';
+    const explicitVoice = /\bvoice(?:\s+name)?\s*[:=]\s*([^;,)]+)/i.exec(paren)?.[1];
+    const speakerFromParen = !afterDash && paren
+      ? stripMd(paren.replace(/\bvoice(?:\s+name)?\s*[:=]\s*[^;,)]+/i, '').replace(/^[,;\s]+|[,;\s]+$/g, '')) || undefined
+      : undefined;
+    const speaker = afterDash || speakerFromParen;
+    if (text && !/^none$/i.test(text)) {
+      return {
+        ...(speaker ? { speaker } : {}),
+        ...(speaker || explicitVoice ? { voice: resolveVoice(speaker, explicitVoice) } : {}),
+        text,
+      };
+    }
+  }
+
+  // Pattern 3: Unquoted `SPEAKER (voice: X): Spoken words without quotes`
+  const unquoted = /^(?:\*{1,2}|_{1,2})?([A-Za-z0-9 .'_/-]{1,36}?)(?:\*{1,2}|_{1,2})?(?:\s*\(([^)]+)\))?(?:\s+says)?\s*:\s*(.+)$/i.exec(cleaned);
+  if (unquoted) {
+    const speaker = stripMd(unquoted[1]!);
+    const paren = unquoted[2] ?? '';
+    const explicitVoice = /\bvoice(?:\s+name)?\s*[:=]\s*([^;,)]+)/i.exec(paren)?.[1];
+    const text = unquoted[3]!.trim().replace(/^["“]|["”]$/g, '').trim();
+    if (text && !/^(?:none|n\/a|silent)\b/i.test(text)) {
+      return {
+        speaker: speaker || undefined,
+        voice: resolveVoice(speaker || undefined, explicitVoice),
+        text,
+      };
+    }
+  }
+
+  // Fallback: any quoted line inside the field
+  const anyQuote = /["“](.+?)["”]/.exec(cleaned);
+  if (anyQuote && anyQuote[1]!.trim()) {
+    const explicitVoice = /\bvoice(?:\s+name)?\s*[:=]\s*([^;,)]+)/i.exec(cleaned)?.[1];
+    return {
+      ...(explicitVoice ? { voice: explicitVoice.trim() } : {}),
+      text: anyQuote[1]!.trim(),
+    };
+  }
+  return undefined;
 }
 
 /** Parse OAIY's standard `script.md` headings (`## Premise`, `## Style`, `## Characters`, `### Shot N`) into structured scenes. */
@@ -485,21 +646,16 @@ export function parseScriptMarkdown(
     let end = i + 1;
     while (end < lines.length && !/^#{2,3}\s+/.test(lines[end]!)) end++;
     const body = lines.slice(i + 1, end).join('\n');
-    const field = (label: string) => new RegExp(`^\\s*(?:\\*\\*)?${label}(?:\\*\\*)?:\\s*(.+)$`, 'im').exec(body)?.[1]?.trim();
+    const field = (label: string) =>
+      new RegExp(`^\\s*(?:[-*•]\\s+)?(?:\\*{1,2}|_{1,2})?${label}(?:\\*{1,2}|_{1,2})?:\\s*(?:\\*{1,2}|_{1,2})?\\s*(.+)$`, 'im')
+        .exec(body)?.[1]?.trim();
     const joinsRaw = field('Joins') ?? '';
     const joins: 'cut' | 'continuous' = /continuous/i.test(joinsRaw) ? 'continuous' : 'cut';
+    const endFrameRaw = field('End frame');
+    const hasEndFrame = Boolean(endFrameRaw && !/^(?:none|n\/a|optional|skip)\b/i.test(endFrameRaw.replace(/[*_`]/g, '').trim()));
     const videoPrompt = field('Video');
     const dlgRaw = field('Dialogue');
-    let dialogue: ProjectDialogue | undefined;
-    if (dlgRaw && !/^none\b/i.test(dlgRaw)) {
-      const dm = /^([A-Za-z0-9 _-]+?)(?:\s*\(voice:\s*([^)]+)\))?(?:\s+says)?:\s*["“](.+?)["”]/i.exec(dlgRaw);
-      if (dm) {
-        dialogue = { speaker: dm[1]!.trim(), voice: dm[2]?.trim() || dm[1]!.trim(), text: dm[3]!.trim() };
-      } else {
-        const qm = /["“](.+?)["”]/.exec(dlgRaw);
-        if (qm) dialogue = { text: qm[1]!.trim() };
-      }
-    }
+    const dialogue = parseDialogueLine(dlgRaw, characters);
     const soundNotes = field('Sound');
     const prefix = dir ? `${dir}/` : '';
     scenes.push({
@@ -510,9 +666,10 @@ export function parseScriptMarkdown(
       joins,
       clipPath: `${prefix}clips/shot${shot}.mp4`,
       startImage: `${prefix}frames/shot${shot}-start.png`,
+      ...(hasEndFrame ? { endImage: `${prefix}frames/shot${shot}-end.png` } : {}),
       prompt: videoPrompt,
       seconds: secStr ? Number(secStr) : 5,
-      audio: /audio:\s*false/i.test(soundNotes ?? '') ? false : true,
+      audio: dialogue ? true : (/audio:\s*false/i.test(soundNotes ?? '') ? false : true),
       dialogue,
       soundNotes,
       trimStart: joins === 'continuous' ? 0.04 : undefined,
@@ -588,6 +745,17 @@ export function recordGeneratedImage(
       match.referenceImage = norm;
       changed = true;
     }
+  } else if (info.kind === 'storyboard' || isStoryboardConceptImage(norm, info.kind)) {
+    const key = info.shot ?? (/(?:shot|s)[-_]?(\w+)/i.exec(norm)?.[1]);
+    if (key) {
+      const idx = findSceneIndex(project, key);
+      if (idx >= 0) {
+        const isEndConcept = /[-_]end(?:[-_]|$)/i.test(norm.replace(IMAGE_EXT_RE, ''));
+        if (isEndConcept) project.scenes[idx]!.endStoryboardImage = norm;
+        else project.scenes[idx]!.storyboardImage = norm;
+        changed = true;
+      }
+    }
   } else if (info.kind === 'start' || info.kind === 'end') {
     const key = info.shot ?? (/shot[-_]?(\w+)/i.exec(norm)?.[1]);
     if (key) {
@@ -628,7 +796,7 @@ function findCharacterRef(
   return anyMatch ?? null;
 }
 
-/** Find an existing scene background image inside `storyDir` (optional hint when suggesting `reference_images`). */
+/** Find an existing scene background image inside `storyDir` matching `sceneNum` (never mismatches a numbered other scene). */
 function findSceneBackground(
   storyImages: readonly string[],
   reviewKinds: Readonly<Record<string, string | undefined>>,
@@ -641,8 +809,51 @@ function findSceneBackground(
   if (sceneNum !== undefined) {
     const exact = bgs.find((p) => new RegExp(`scene[-_]?0*${sceneNum}\\b`, 'i').test(p));
     if (exact) return exact;
+    // Only fall back to an unnumbered background (never attach scene1-bg.png to Scene 2!).
+    const unnumbered = bgs.find((p) => !/scene[-_]?\d+\b/i.test(p));
+    return unnumbered ?? null;
   }
   return bgs[0]!;
+}
+
+/** True when `imagePath` is a rough storyboard concept guide (must render final start frame before animating). */
+export function isStoryboardConceptImage(
+  imagePath: string,
+  reviewKind?: string,
+): boolean {
+  if (reviewKind === 'storyboard') return true;
+  const norm = cleanPath(imagePath);
+  return /(?:^|\/)storyboard\//i.test(norm) || /[-_](?:concept|storyboard)\.(?:png|jpe?g|webp)$/i.test(norm);
+}
+
+/** Find a saved storyboard concept image for `shotKey` inside `storyImages` (`stage`: `'start'` default or `'end'`). */
+export function findShotStoryboardConcept(
+  storyImages: readonly string[],
+  reviewKinds: Readonly<Record<string, string | undefined>>,
+  shotKey?: string,
+  stage: 'start' | 'end' = 'start',
+): string | null {
+  if (!shotKey) return null;
+  const numRe = new RegExp(`(?:shot|s)[-_]?0*${escapeRe(shotKey)}(?:[^\\d]|$)`, 'i');
+  const matches = storyImages.filter((p) => isStoryboardConceptImage(p, reviewKinds[p]) && numRe.test(p));
+  if (!matches.length) return null;
+  const isEndFile = (p: string) => /[-_]end(?:[-_]|$)/i.test(p.replace(IMAGE_EXT_RE, ''));
+  if (stage === 'end') {
+    return matches.find(isEndFile) ?? null;
+  }
+  return matches.find((p) => !isEndFile(p)) ?? matches[0]!;
+}
+
+/** Find the saved last frame from the previous clip (shot N-1) inside `storyImages`. */
+export function findPreviousClipLastFrame(
+  storyImages: readonly string[],
+  shotKey?: string,
+): string | null {
+  if (!shotKey || !/^\d+$/.test(shotKey)) return null;
+  const prevNum = Number(shotKey) - 1;
+  if (prevNum < 1) return null;
+  const prevRe = new RegExp(`(?:shot|s)[-_]?0*${prevNum}[-_]last\\.(?:png|jpe?g|webp)$`, 'i');
+  return storyImages.find((p) => prevRe.test(p)) ?? null;
 }
 
 /** True when `imagePath` is a saved blank-white character reference sheet (never animate directly as a shot start_image). */
@@ -660,9 +871,98 @@ export function isCharacterReferenceImage(
   return proj.characters.some((c) => c.referenceImage && cleanPath(c.referenceImage).toLowerCase() === norm.toLowerCase());
 }
 
+const NON_CLOSEUP_FRAMING_RE = /\b(?:wide\s+shot|wide[- ]angle|establishing(?:\s+shot)?|long\s+shot|full[- ]body|full[- ]length|head[- ]to[- ]toe|two[- ]shot|group\s+shot|over[- ]the[- ]shoulder|from\s+behind|back\s+view|wide\s+framing|distant\s+shot)\b/i;
+const CLOSEUP_CUE_RE = /\b(?:close[- ]?up|cu\b|mcu\b|extreme\s+close|tight\s+(?:shot|frame|framing|angle|view|portrait|crop)|head[- ]and[- ]shoulders|shoulders[- ]up|chest[- ]up|bust\s+shot|portrait|front\s+view\s+of\s+[^.,;]{0,28}(?:face|head|mouth|eyes|door|front)|face\s+(?:close|centered|filling|clearly|visible|facing|towards?|in\s+frame)|zoomed\s+in|macro)\b/i;
+
+/** Match a dialogue line's speaker/voice to a defined character in `chars`. */
+function findTalkingSpeaker(
+  dialogue: ProjectDialogue,
+  chars: readonly ProjectCharacter[],
+): ProjectCharacter | undefined {
+  const candidates = [dialogue.speaker, dialogue.voice].filter((s): s is string => Boolean(s?.trim()));
+  for (const cand of candidates) {
+    const low = cand.trim().toLowerCase();
+    const exact = chars.find((c) => c.name.toLowerCase() === low || c.id.toLowerCase() === slug(cand));
+    if (exact) return exact;
+    const tokMatch = chars.find((c) => nameTokens(c.name).includes(low));
+    if (tokMatch) return tokMatch;
+  }
+  return undefined;
+}
+
+/** True when `haystack` mentions `name` visibly in frame (not negated and not marked off-screen/off-camera). */
+function textMentionsOnScreenCharacter(haystack: string, name: string): boolean {
+  for (const tok of nameTokens(name)) {
+    const re = new RegExp(`\\b${escapeRe(tok)}\\b`, 'gi');
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(haystack)) !== null) {
+      const before = haystack.slice(Math.max(0, m.index - 44), m.index);
+      const after = haystack.slice(m.index + m[0].length, Math.min(haystack.length, m.index + m[0].length + 34));
+      const negated = /\b(?:no|not|without|sans|minus|omitting|excluding|absent|off[- ]?(?:screen|camera)|out\s+of\s+frame)\s+(?:a|an|the|any|visible)?\s*$/i.test(before);
+      const offScreenAfter = /^\s*(?:\([^)]*off[- ]?(?:screen|camera)[^)]*\)|(?:is\s+)?off[- ]?(?:screen|camera)|out\s+of\s+frame|not\s+(?:in\s+frame|visible|shown))\b/i.test(after);
+      if (!negated && !offScreenAfter) return true;
+    }
+  }
+  return false;
+}
+
 /**
- * Enforce character-reference-first order and `reference_images` consistency when generating
- * a shot start frame inside a multi-shot scripted video folder on an editing-capable image model.
+ * Enforce solo close-up face framing for every talking/dialogue shot so there is never confusion
+ * about which character is speaking (and the video model animates the exact speaker's mouth).
+ */
+export function checkTalkingShotFraming(opts: {
+  shotKey?: string;
+  dialogue: ProjectDialogue;
+  speaker?: ProjectCharacter;
+  allChars: readonly { char: ProjectCharacter; ref: string | null }[];
+  prompt: string;
+  referencePaths: readonly string[];
+  kind: 'storyboard' | 'start' | 'end' | 'video';
+  isEndConcept?: boolean;
+}): string | undefined {
+  const label = opts.shotKey ? `Shot ${opts.shotKey}` : 'This dialogue shot';
+  const speakerName = opts.speaker?.name ?? opts.dialogue.speaker ?? opts.dialogue.voice ?? 'the speaker';
+  const givenSet = new Set(opts.referencePaths.map((p) => cleanPath(p).toLowerCase()));
+
+  // 1. Block non-speaking characters in reference_images or visibly in frame on talking shots!
+  if (opts.speaker && opts.allChars.length > 1) {
+    const others = opts.allChars.filter((r) => r.char.id !== opts.speaker!.id);
+    const badRefs = others.filter((r) => r.ref && givenSet.has(r.ref.toLowerCase()));
+    const badMentions = others.filter((r) => textMentionsOnScreenCharacter(opts.prompt, r.char.name));
+    const offending = [...new Map([...badRefs, ...badMentions].map((r) => [r.char.id, r])).values()];
+    if (offending.length) {
+      const otherNames = offending.map((r) => r.char.name).join(', ');
+      const refHint = badRefs.length ? ` Remove ${badRefs.map((r) => `/${r.ref}`).join(', ')} from reference_images and keep only ${speakerName}'s reference.` : '';
+      return (
+        `${label} is a talking shot spoken by ${speakerName} (${JSON.stringify(opts.dialogue.text)}), ` +
+        `so it MUST be a solo close-up of ONLY ${speakerName}'s face with NO other characters (${otherNames}) visible in frame — otherwise the video model can move the wrong character's lips!${refHint} ` +
+        `Describe a close-up of ONLY ${speakerName}'s face facing camera (cut back to wide/reaction shots between spoken lines).`
+      );
+    }
+  }
+
+  // 2. Reject wide/two-shot/full-body/over-the-shoulder/back-view framing on talking shots!
+  const nonCu = NON_CLOSEUP_FRAMING_RE.exec(opts.prompt);
+  if (nonCu) {
+    return (
+      `${label} is a talking shot spoken by ${speakerName} (${JSON.stringify(opts.dialogue.text)}), ` +
+      `so do NOT use "${nonCu[0]}" framing — every talking shot MUST be a solo close-up of ${speakerName}'s face (head-and-shoulders / close-up facing camera with mouth clearly visible, no other characters in view) so there is zero confusion about who is talking.`
+    );
+  }
+
+  // 3. Require an explicit close-up / face framing cue on talking shot start frames & start storyboard concepts.
+  if ((opts.kind === 'start' || (opts.kind === 'storyboard' && !opts.isEndConcept)) && !CLOSEUP_CUE_RE.test(opts.prompt)) {
+    return (
+      `${label} is a talking shot spoken by ${speakerName} (${JSON.stringify(opts.dialogue.text)}), ` +
+      `so its prompt MUST specify a solo close-up of ${speakerName}'s face (e.g. "Close-up of ${speakerName}'s face facing camera, head-and-shoulders, mouth clearly visible, alone in frame") so there is zero confusion about which character is speaking.`
+    );
+  }
+  return undefined;
+}
+
+/**
+ * Enforce character-reference-first order, talking-shot solo close-up framing, and `reference_images` consistency
+ * when generating scripted video frames on an editing-capable image model.
  * Works identically for both vision and text-only LLMs.
  */
 export function checkShotCharacterReferences(
@@ -672,6 +972,7 @@ export function checkShotCharacterReferences(
     path: string;
     kind?: string;
     shot?: string;
+    scene?: string;
     prompt: string;
     referencePaths: readonly string[];
     maxReferences?: number;
@@ -679,15 +980,26 @@ export function checkShotCharacterReferences(
   },
 ): { error?: string; note?: string } {
   const normPath = cleanPath(opts.path);
-  const isExplicitRef = opts.kind === 'character' || opts.kind === 'prop' || opts.kind === 'background' || opts.kind === 'end';
+  const isBackground =
+    opts.kind === 'background' ||
+    (opts.kind === undefined && /(?:^|\/)(?:scene[-_]?\d+[-_]?)?(?:bg|background)(?:[-_.\d]|$)/i.test(normPath));
+  const isStoryboard = opts.kind === 'storyboard' || isStoryboardConceptImage(normPath, opts.kind);
+  const isExplicitRef = opts.kind === 'character' || opts.kind === 'prop';
   if (isExplicitRef) return {};
+  const isShotEnd =
+    !isBackground &&
+    !isStoryboard &&
+    (opts.kind === 'end' || (opts.kind === undefined && /[-_]end\.(?:png|jpe?g|webp)$/i.test(normPath)));
   const isShotStart =
-    opts.kind === 'start' ||
-    (opts.kind === undefined &&
-      SHOT_FRAME_FILE_RE.test(normPath) &&
-      !/(?:^|\/)(?:refs|characters|props)\//i.test(normPath) &&
-      !/(?:[-_]end\.png$|title[-_]?card|end[-_]?card|bg\.png$|background)/i.test(normPath));
-  if (!isShotStart) return {};
+    !isBackground &&
+    !isStoryboard &&
+    !isShotEnd &&
+    (opts.kind === 'start' ||
+      (opts.kind === undefined &&
+        SHOT_FRAME_FILE_RE.test(normPath) &&
+        !/(?:^|\/)(?:refs|characters|props)\//i.test(normPath) &&
+        !/(?:[-_]end\.png$|title[-_]?card|end[-_]?card|bg\.png$|background)/i.test(normPath)));
+  if (!isShotStart && !isShotEnd && !isBackground && !isStoryboard) return {};
 
   const prefix = opts.storyDir ? `${cleanPath(opts.storyDir)}/` : '';
   const scriptPath = `${prefix}script.md`;
@@ -704,7 +1016,6 @@ export function checkShotCharacterReferences(
     seenIds.add(id);
     chars.push(c);
   }
-  if (!chars.length) return {};
 
   // List existing images inside the story folder.
   const reviewKinds = opts.reviewKinds ?? {};
@@ -715,14 +1026,219 @@ export function checkShotCharacterReferences(
     .filter((e) => e.type === 'file' && IMAGE_EXT_RE.test(e.path) && cleanPath(e.path).toLowerCase() !== normPath.toLowerCase())
     .map((e) => cleanPath(e.path));
 
+  const resolved = chars.map((c) => ({ char: c, ref: findCharacterRef(vfs, c, storyImages, reviewKinds) }));
+  const givenSet = new Set(opts.referencePaths.map((p) => cleanPath(p).toLowerCase()));
+  const maxRefs = opts.maxReferences !== undefined && opts.maxReferences > 0 ? opts.maxReferences : Number.POSITIVE_INFINITY;
+
+  // Background check: if a character (or key prop with a ref) is a room fixture depicted in the background
+  // (e.g. a talking fridge in a kitchen), require passing its reference image OR omitting it so the background
+  // never invents a different conflicting version of that character/fixture.
+  if (isBackground) {
+    const bgHaystack = opts.prompt;
+    const hitChars = resolved
+      .map((r) => {
+        const { nameTerms, fixtureTerms } = characterFixtureTerms(r.char);
+        const matchedTerm =
+          nameTerms.find((t) => textMentionsUnnegated(bgHaystack, t)) ??
+          fixtureTerms.find((t) => textMentionsUnnegated(bgHaystack, t));
+        return matchedTerm ? { ...r, matchedTerm } : null;
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+
+    if (hitChars.length) {
+      const missingCreation = hitChars.filter((h) => !h.ref);
+      if (missingCreation.length) {
+        const examples = missingCreation
+          .map((h) => `${h.char.name} -> path: "${prefix}refs/${slug(h.char.name)}-ref.png", frame: "character"`)
+          .join('; ');
+        return {
+          error:
+            `Background /${normPath} depicts character fixture(s) ${missingCreation.map((h) => `${h.char.name} ("${h.matchedTerm}")`).join(', ')} whose reference sheet does not exist yet. ` +
+            `Generate the character reference FIRST (${examples}), then either pass it in reference_images when generating this background (so the background includes the exact same ${missingCreation[0]!.char.name}) OR leave an empty spot for it in the background prompt (e.g. "empty space, no ${missingCreation[0]!.matchedTerm}").`,
+        };
+      }
+      const missingRefs = hitChars.filter((h) => h.ref && !givenSet.has(h.ref.toLowerCase()));
+      if (missingRefs.length && opts.referencePaths.length < maxRefs) {
+        const suggested = [
+          ...opts.referencePaths.map(cleanPath),
+          ...missingRefs.map((h) => h.ref!).filter((r) => !givenSet.has(r.toLowerCase())),
+        ].slice(0, Number.isFinite(maxRefs) ? maxRefs : undefined);
+        return {
+          error:
+            `Background /${normPath} includes character fixture(s) ${missingRefs.map((h) => `${h.char.name} ("${h.matchedTerm}")`).join(', ')} without passing their reference image(s) (${missingRefs.map((h) => `/${h.ref}`).join(', ')}) in reference_images — otherwise the background will invent a different version. ` +
+            `Re-run with reference_images: ${JSON.stringify(suggested)} so the exact same character is built into the background, OR remove "${missingRefs[0]!.matchedTerm}" from the background prompt (leaving an empty spot) so there is no conflicting duplicate.`,
+        };
+      }
+    }
+
+    // Also guard existing prop references explicitly placed in the background.
+    const propRefs = (proj?.props ?? [])
+      .map((p) => {
+        const ref = p.referenceImage && vfs.exists(`/${cleanPath(p.referenceImage)}`)
+          ? cleanPath(p.referenceImage)
+          : storyImages.find((img) => reviewKinds[img] === 'prop' && fileMatchesCharacter(img, p.name)) ?? null;
+        return ref ? { prop: p, ref } : null;
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+    const missingProps = propRefs.filter(
+      (pr) => !givenSet.has(pr.ref.toLowerCase()) && nameTokens(pr.prop.name).some((t) => textMentionsUnnegated(bgHaystack, t)),
+    );
+    if (missingProps.length && opts.referencePaths.length < maxRefs) {
+      const suggested = [
+        ...opts.referencePaths.map(cleanPath),
+        ...missingProps.map((p) => p.ref),
+      ].slice(0, Number.isFinite(maxRefs) ? maxRefs : undefined);
+      return {
+        error:
+          `Background /${normPath} includes key prop(s) ${missingProps.map((p) => p.prop.name).join(', ')} without passing their reference image(s) (${missingProps.map((p) => `/${p.ref}`).join(', ')}) in reference_images. ` +
+          `Re-run with reference_images: ${JSON.stringify(suggested)}, or omit them from the background prompt so there is no conflicting duplicate.`,
+      };
+    }
+    return {};
+  }
+
+  if (isStoryboard) {
+    const shotKey = opts.shot ?? /(?:shot|s)[-_]?(\w+)/i.exec(normPath)?.[1];
+    const isEndConcept = /[-_]end(?:[-_]|$)/i.test(normPath.replace(IMAGE_EXT_RE, ''));
+    const shotDlg = shotKey ? findShotDialogue(vfs, { storyDir: opts.storyDir, path: normPath, shot: shotKey }).dialogue : undefined;
+    const talkingSpeaker = shotDlg?.text ? findTalkingSpeaker(shotDlg, chars) : undefined;
+
+    let sbExcerpt = '';
+    let sbSceneNum: number | undefined;
+    if (shotKey && scriptMd) {
+      const lines = scriptMd.split(/\r?\n/);
+      const re = new RegExp(`^#{2,4}\\s+Shot\\s+${escapeRe(shotKey)}\\b`, 'i');
+      const st = lines.findIndex((l) => re.test(l));
+      if (st >= 0) {
+        sbSceneNum = /scene\s+(\d+)/i.exec(lines[st]!)?.[1] ? Number(/scene\s+(\d+)/i.exec(lines[st]!)![1]) : undefined;
+        let en = st + 1;
+        while (en < lines.length && !/^#{2,4}\s+/.test(lines[en]!)) en++;
+        const block = lines.slice(st + 1, en);
+        const startLine = block.find((l) => /^\s*(?:[-*•]\s+)?(?:\*{1,2})?Start frame(?:\*{1,2})?:/i.test(l)) ?? '';
+        const endLine = isEndConcept ? (block.find((l) => /^\s*(?:[-*•]\s+)?(?:\*{1,2})?End frame(?:\*{1,2})?:/i.test(l)) ?? '') : '';
+        const dlgLine = block.find((l) => /^\s*(?:[-*•]\s+)?(?:\*{1,2})?Dialogue(?:\*{1,2})?:/i.test(l)) ?? '';
+        sbExcerpt = `${startLine}\n${endLine}\n${dlgLine}`;
+      }
+    }
+
+    // 1. Enforce solo close-up framing on talking shot storyboard concepts too!
+    if (shotDlg?.text) {
+      const framingErr = checkTalkingShotFraming({
+        shotKey,
+        dialogue: shotDlg,
+        speaker: talkingSpeaker,
+        allChars: resolved,
+        prompt: opts.prompt,
+        referencePaths: opts.referencePaths,
+        kind: 'storyboard',
+        isEndConcept,
+      });
+      if (framingErr) return { error: framingErr };
+    }
+
+    // 2. Storyboard concepts MUST be based on existing character reference image(s) and scene background!
+    const sbHaystack = `${opts.prompt}\n${sbExcerpt}`;
+    const sbMentioned = talkingSpeaker
+      ? resolved.filter((r) => r.char.id === talkingSpeaker.id)
+      : chars.length
+        ? resolved.filter((r) => textMentionsCharacter(sbHaystack, r.char.name))
+        : [];
+    const missingSbCharCreate = sbMentioned.filter((r) => !r.ref);
+    if (missingSbCharCreate.length) {
+      const examples = missingSbCharCreate
+        .map((r) => `${r.char.name} -> path: "${prefix}refs/${slug(r.char.name)}-ref.png", frame: "character"`)
+        .join('; ');
+      return {
+        error:
+          `Generate character reference image(s) FIRST before making storyboard concept /${normPath}. ` +
+          `Missing reference sheet(s) for: ${missingSbCharCreate.map((r) => r.char.name).join(', ')}. ` +
+          `Create each character reference (${examples}), review/recreate until happy, then make storyboard concepts passing the scene background and character reference(s) in reference_images.`,
+      };
+    }
+
+    const sbBg = findSceneBackground(storyImages, reviewKinds, sbSceneNum);
+    const sbStartConcept = isEndConcept ? findShotStoryboardConcept(storyImages, reviewKinds, shotKey, 'start') : null;
+    const missingSbCharRefs = sbMentioned.filter((r) => r.ref && !givenSet.has(r.ref.toLowerCase()));
+    const allKnownCharRefs = new Set(resolved.map((r) => r.ref?.toLowerCase()).filter((x): x is string => Boolean(x)));
+    const usedCharSlots = opts.referencePaths.filter((p) => allKnownCharRefs.has(cleanPath(p).toLowerCase())).length;
+    const hasBgOrStart = Boolean(
+      (sbBg && givenSet.has(sbBg.toLowerCase())) ||
+      (sbStartConcept && givenSet.has(sbStartConcept.toLowerCase())),
+    );
+    const needBg = Boolean(
+      sbBg &&
+      !givenSet.has(sbBg.toLowerCase()) &&
+      !isEndConcept &&
+      sbMentioned.length + 1 <= maxRefs &&
+      opts.referencePaths.length < maxRefs,
+    );
+    const needStartConcept = Boolean(
+      isEndConcept &&
+      sbStartConcept &&
+      !givenSet.has(sbStartConcept.toLowerCase()) &&
+      sbMentioned.length + 1 <= maxRefs &&
+      opts.referencePaths.length < maxRefs,
+    );
+    const crowdedChars =
+      opts.referencePaths.length >= maxRefs &&
+      usedCharSlots >= (hasBgOrStart && maxRefs > 1 ? Math.min(sbMentioned.length, maxRefs - 1) : Math.min(sbMentioned.length, maxRefs));
+
+    if ((missingSbCharRefs.length && !crowdedChars) || needBg || needStartConcept) {
+      const suggested: string[] = [];
+      if (sbStartConcept && sbMentioned.length + 1 <= maxRefs) suggested.push(sbStartConcept);
+      if (sbBg && !suggested.includes(sbBg) && sbMentioned.length + suggested.length + 1 <= maxRefs) suggested.push(sbBg);
+      for (const r of sbMentioned) {
+        if (r.ref && suggested.length < maxRefs && !suggested.includes(r.ref)) suggested.push(r.ref);
+      }
+      for (const p of opts.referencePaths) {
+        const c = cleanPath(p);
+        if (suggested.length < maxRefs && !suggested.some((s) => s.toLowerCase() === c.toLowerCase())) suggested.push(c);
+      }
+      const missingParts: string[] = [];
+      if (needStartConcept && sbStartConcept) missingParts.push(`/${sbStartConcept} (start concept)`);
+      if (needBg && sbBg) missingParts.push(`/${sbBg} (scene background)`);
+      for (const r of missingSbCharRefs) if (r.ref) missingParts.push(`/${r.ref} (${r.char.name})`);
+      return {
+        error:
+          `Storyboard concept /${normPath} must be based on your existing scene background and visible character reference(s) (missing: ${missingParts.join(', ')}). ` +
+          `Re-run with reference_images: ${JSON.stringify(suggested)} so the concept storyboard matches your actual characters and setting from the start.`,
+      };
+    }
+    return {};
+  }
+
+  if (isShotEnd) {
+    const shotKey = opts.shot ?? /shot[-_]?(\w+)/i.exec(normPath)?.[1];
+    const shotDlg = shotKey ? findShotDialogue(vfs, { storyDir: opts.storyDir, path: normPath, shot: shotKey }).dialogue : undefined;
+    if (shotDlg?.text) {
+      const speaker = findTalkingSpeaker(shotDlg, chars);
+      const framingErr = checkTalkingShotFraming({
+        shotKey,
+        dialogue: shotDlg,
+        speaker,
+        allChars: resolved,
+        prompt: opts.prompt,
+        referencePaths: opts.referencePaths,
+        kind: 'end',
+      });
+      if (framingErr) return { error: framingErr };
+    }
+    const endConcept = findShotStoryboardConcept(storyImages, reviewKinds, shotKey, 'end');
+    if (endConcept && !givenSet.has(endConcept.toLowerCase()) && opts.referencePaths.length < maxRefs) {
+      return { note: ` (Tip: /${endConcept} (end-stage storyboard concept) is available to pass in reference_images alongside the start frame.)` };
+    }
+    return {};
+  }
+
   // Skip enforcement on single-shot scripts (unless character references already exist!).
   const shotCount = Math.max(parsed?.scenes.length ?? 0, proj?.scenes.length ?? 0);
-  const resolved = chars.map((c) => ({ char: c, ref: findCharacterRef(vfs, c, storyImages, reviewKinds) }));
   const anyExistingRef = resolved.some((r) => r.ref !== null);
   if (shotCount < 2 && !anyExistingRef) return {};
 
   // Match which characters appear in this shot (from prompt + optional script.md shot block).
   const shotKey = opts.shot ?? /shot[-_]?(\w+)/i.exec(normPath)?.[1];
+  const shotDlg = shotKey ? findShotDialogue(vfs, { storyDir: opts.storyDir, path: normPath, shot: shotKey }).dialogue : undefined;
+  const talkingSpeaker = shotDlg?.text ? findTalkingSpeaker(shotDlg, chars) : undefined;
   let shotExcerpt = '';
   let sceneNum: number | undefined;
   if (shotKey && scriptMd) {
@@ -735,14 +1251,33 @@ export function checkShotCharacterReferences(
       while (en < lines.length && !/^#{2,4}\s+/.test(lines[en]!)) en++;
       // Check Start frame + Dialogue lines (avoid matching off-screen characters mentioned only in "Joins" or later motion notes).
       const block = lines.slice(st + 1, en);
-      const startLine = block.find((l) => /^\s*(?:\*\*)?Start frame(?:\*\*)?:/i.test(l)) ?? '';
-      const dlgLine = block.find((l) => /^\s*(?:\*\*)?Dialogue(?:\*\*)?:/i.test(l)) ?? '';
+      const startLine = block.find((l) => /^\s*(?:[-*•]\s+)?(?:\*{1,2})?Start frame(?:\*{1,2})?:/i.test(l)) ?? '';
+      const dlgLine = block.find((l) => /^\s*(?:[-*•]\s+)?(?:\*{1,2})?Dialogue(?:\*{1,2})?:/i.test(l)) ?? '';
       shotExcerpt = `${startLine}\n${dlgLine}`;
     }
   }
   const haystack = `${opts.prompt}\n${shotExcerpt}`;
-  const mentioned = resolved.filter((r) => textMentionsCharacter(haystack, r.char.name));
-  if (!mentioned.length) return {};
+  // On a talking shot, ONLY the speaking character belongs in frame (never require a non-speaking character's ref!).
+  const mentioned = talkingSpeaker
+    ? resolved.filter((r) => r.char.id === talkingSpeaker.id)
+    : chars.length
+      ? resolved.filter((r) => textMentionsCharacter(haystack, r.char.name))
+      : [];
+
+  // Rule 0 (Talking shots): Every talking shot MUST be a solo close-up of ONLY the speaker's face (after char-ref check if speaker ref is missing).
+  const missingSpeakerCreation = talkingSpeaker ? mentioned.filter((r) => !r.ref) : [];
+  if (shotDlg?.text && !missingSpeakerCreation.length) {
+    const framingErr = checkTalkingShotFraming({
+      shotKey,
+      dialogue: shotDlg,
+      speaker: talkingSpeaker,
+      allChars: resolved,
+      prompt: opts.prompt,
+      referencePaths: opts.referencePaths,
+      kind: 'start',
+    });
+    if (framingErr) return { error: framingErr };
+  }
 
   // Rule 1: Every mentioned character must have a generated reference image FIRST before shot frames!
   const missingCreation = mentioned.filter((r) => !r.ref);
@@ -758,22 +1293,34 @@ export function checkShotCharacterReferences(
     };
   }
 
-  // Rule 2: Pass every visible character's existing reference image in `reference_images` (respecting `maxReferences`).
-  const givenSet = new Set(opts.referencePaths.map((p) => cleanPath(p).toLowerCase()));
+  // Rule 2: Pass every visible character's existing reference image (plus scene background when available & room allows) in `reference_images`.
   const missingRefs = mentioned.filter((r) => r.ref && !givenSet.has(r.ref.toLowerCase()));
-  const maxRefs = opts.maxReferences !== undefined && opts.maxReferences > 0 ? opts.maxReferences : Number.POSITIVE_INFINITY;
-  if (missingRefs.length) {
+  const bg = findSceneBackground(storyImages, reviewKinds, sceneNum);
+  const concept = findShotStoryboardConcept(storyImages, reviewKinds, shotKey, 'start');
+  const prevLast = findPreviousClipLastFrame(storyImages, shotKey);
+  const hasRoomContext = Boolean(
+    (bg && givenSet.has(bg.toLowerCase())) ||
+    (prevLast && givenSet.has(prevLast.toLowerCase())) ||
+    (concept && givenSet.has(concept.toLowerCase())),
+  );
+  const needBgOnStart = Boolean(
+    bg &&
+    !hasRoomContext &&
+    mentioned.length + 1 <= maxRefs &&
+    opts.referencePaths.length < maxRefs,
+  );
+  if (missingRefs.length || needBgOnStart) {
     // Allow when the caller already filled every slot allowed by `maxReferences` with valid character/bg refs.
     const allKnownCharRefs = new Set(resolved.map((r) => r.ref?.toLowerCase()).filter((x): x is string => Boolean(x)));
     const usedCharRefSlots = opts.referencePaths.filter((p) => allKnownCharRefs.has(cleanPath(p).toLowerCase())).length;
-    const bg = findSceneBackground(storyImages, reviewKinds, sceneNum);
     const hasBg = bg ? givenSet.has(bg.toLowerCase()) : false;
     const neededCharSlots = Math.min(mentioned.length, maxRefs);
     const crowdedOutByMaxRefs = opts.referencePaths.length >= maxRefs && usedCharRefSlots >= (hasBg && maxRefs > 1 ? Math.min(mentioned.length, maxRefs - 1) : neededCharSlots);
     if (!crowdedOutByMaxRefs) {
       const suggested: string[] = [];
-      // Put background first if it leaves room for all mentioned characters; otherwise prioritize characters!
+      // Put background / storyboard concept first if they leave room for all mentioned characters; otherwise prioritize characters!
       if (bg && mentioned.length + 1 <= maxRefs) suggested.push(bg);
+      if (concept && !suggested.includes(concept) && mentioned.length + suggested.length + 1 <= maxRefs) suggested.push(concept);
       for (const r of mentioned) {
         if (r.ref && suggested.length < maxRefs && !suggested.includes(r.ref)) suggested.push(r.ref);
       }
@@ -781,19 +1328,164 @@ export function checkShotCharacterReferences(
         const c = cleanPath(p);
         if (suggested.length < maxRefs && !suggested.some((s) => s.toLowerCase() === c.toLowerCase())) suggested.push(c);
       }
+      if (missingRefs.length) {
+        return {
+          error:
+            `Shot frame /${normPath} shows ${missingRefs.map((r) => r.char.name).join(', ')} without passing their character reference image(s) in reference_images ` +
+            `(missing: ${missingRefs.map((r) => `/${r.ref}`).join(', ')}). ` +
+            `Re-run with reference_images: ${JSON.stringify(suggested)} so character faces, hair, and outfits stay consistent across every shot.`,
+        };
+      }
       return {
         error:
-          `Shot frame /${normPath} shows ${missingRefs.map((r) => r.char.name).join(', ')} without passing their character reference image(s) in reference_images ` +
-          `(missing: ${missingRefs.map((r) => `/${r.ref}`).join(', ')}). ` +
-          `Re-run with reference_images: ${JSON.stringify(suggested)} so character faces, hair, and outfits stay consistent across every shot.`,
+          `Shot frame /${normPath} omits the scene background /${bg}${concept ? ` and storyboard concept /${concept}` : ''} from reference_images. ` +
+          `Re-run with reference_images: ${JSON.stringify(suggested)} so the setting, lighting, and characters stay consistent.`,
       };
     }
   }
 
-  // Soft hint if scene background exists and there is still a free reference slot.
-  const bg = findSceneBackground(storyImages, reviewKinds, sceneNum);
-  if (bg && !givenSet.has(bg.toLowerCase()) && opts.referencePaths.length < maxRefs) {
-    return { note: ` (Tip: /${bg} is also available to pass in reference_images for consistent room lighting/layout.)` };
+  // Rule 3: On a fresh multi-shot video (no clips or final shot frames exist yet), create concept storyboard
+  // image(s) FIRST (`frame: "storyboard"`) to map out the motions, camera angles, and stages up front!
+  const hasAnyStoryboard = storyImages.some((p) => isStoryboardConceptImage(p, reviewKinds[p]));
+  const hasExistingShotFrame = storyImages.some(
+    (p) =>
+      reviewKinds[p] === 'start' ||
+      reviewKinds[p] === 'end' ||
+      (!isStoryboardConceptImage(p, reviewKinds[p]) && SHOT_FRAME_FILE_RE.test(p)),
+  );
+  const hasExistingClip = walked.some((e) => e.type === 'file' && /\.(mp4|webm|mov)$/i.test(e.path));
+  if (shotCount >= 2 && !hasAnyStoryboard && !hasExistingShotFrame && !hasExistingClip) {
+    const scriptScenes = parsed?.scenes.length ? parsed.scenes : (proj?.scenes ?? []);
+    const examples: string[] = [];
+    for (const sc of scriptScenes.slice(0, 4)) {
+      const sk = sc.shot ?? sc.id.replace(/^shot/i, '');
+      if (sc.joins !== 'continuous') {
+        examples.push(`"${prefix}storyboard/shot${sk}-concept.png" (shot: "${sk}")`);
+      }
+      if (sc.endImage) {
+        examples.push(`"${prefix}storyboard/shot${sk}-end-concept.png" (shot: "${sk}", end pose)`);
+      }
+    }
+    const listText = examples.length ? examples.join(', ') : `"${prefix}storyboard/shot1-concept.png" (shot: "1"), "${prefix}storyboard/shot2-concept.png" (shot: "2")`;
+    return {
+      error:
+        `Create concept storyboard image(s) FIRST before rendering final shot frame /${normPath}. ` +
+        `Map out all shots, camera angles, motions, and stages up front using frame: "storyboard" (e.g. ${listText}; include "-end-concept.png" for shots needing a guided start→end pose/reveal). ` +
+        `Storyboard concepts are quick blocking guides (never animated directly); once created, generate each shot's final start frame (and optional end frame) from its storyboard concept + previous clip last frame + background + character refs.`,
+    };
+  }
+
+  if (!mentioned.length && !hasAnyStoryboard) return {};
+
+  // Soft hint if scene background, previous clip's last frame, or shot storyboard concept exist with free reference slots.
+  const extras: string[] = [];
+  if (bg && !givenSet.has(bg.toLowerCase())) extras.push(`/${bg} (background)`);
+  if (prevLast && !givenSet.has(prevLast.toLowerCase())) extras.push(`/${prevLast} (previous clip last frame)`);
+  if (concept && !givenSet.has(concept.toLowerCase())) extras.push(`/${concept} (storyboard concept)`);
+  if (extras.length && opts.referencePaths.length < maxRefs) {
+    return { note: ` (Tip: ${extras.join(', ')} ${extras.length === 1 ? 'is' : 'are'} available to pass in reference_images for continuity and framing.)` };
+  }
+  return {};
+}
+
+/** Look up scripted dialogue for a shot from `project.json` and/or `script.md`. */
+export function findShotDialogue(
+  vfs: Vfs,
+  opts: { storyDir: string; path: string; shot?: string },
+): { shotKey?: string; dialogue?: ProjectDialogue } {
+  const normPath = cleanPath(opts.path);
+  const shotKey = opts.shot?.trim() || /(?:^|\/)(?:scene[-_]?\d+[-_]?)?shot[-_]?(\w+)/i.exec(normPath)?.[1];
+  const proj = readVideoProject(vfs, opts.storyDir);
+  if (proj) {
+    const idxByPath = findSceneIndex(proj, normPath);
+    const idxByShot = idxByPath < 0 && shotKey ? findSceneIndex(proj, shotKey) : idxByPath;
+    const sc = idxByShot >= 0 ? proj.scenes[idxByShot] : undefined;
+    if (sc?.dialogue?.text?.trim()) {
+      return { shotKey: sc.shot ?? shotKey ?? sc.id, dialogue: sc.dialogue };
+    }
+  }
+  const prefix = opts.storyDir ? `${cleanPath(opts.storyDir)}/` : '';
+  const scriptPath = `${prefix}script.md`;
+  if (shotKey && vfs.exists(`/${scriptPath}`)) {
+    const parsed = parseScriptMarkdown(vfs.readText(`/${scriptPath}`), opts.storyDir);
+    const matched = parsed.scenes.find(
+      (s) => s.shot?.toLowerCase() === shotKey.toLowerCase() || s.id.toLowerCase() === `shot${shotKey.toLowerCase()}`,
+    );
+    if (matched?.dialogue?.text?.trim()) {
+      return { shotKey: matched.shot ?? shotKey, dialogue: matched.dialogue };
+    }
+  }
+  return { shotKey };
+}
+
+/**
+ * Programmatic guard for `generate_video` in scripted video folders:
+ * - Blocks generating a clip WITHOUT `say` or `soundtrack` when the shot has scripted `Dialogue:` in `script.md` / `project.json`
+ *   (so the agent never silently produces dialogue-less videos!).
+ * - When `say` IS provided without `voice`/`voice_description`, auto-resolves the character's saved project voice when available.
+ */
+export function checkShotDialogue(
+  vfs: Vfs,
+  opts: {
+    storyDir: string;
+    path: string;
+    shot?: string;
+    prompt?: string;
+    say?: string;
+    soundtrack?: string;
+    voice?: string;
+    voiceDescription?: string;
+    nativeAudio?: boolean;
+    savedVoices?: readonly string[];
+  },
+): { error?: string; resolvedVoice?: string } {
+  const { shotKey, dialogue } = findShotDialogue(vfs, {
+    storyDir: opts.storyDir,
+    path: opts.path,
+    shot: opts.shot,
+  });
+  const hasSpoken = Boolean(opts.say || opts.soundtrack || dialogue?.text?.trim());
+  if (hasSpoken && opts.prompt) {
+    const nonCu = NON_CLOSEUP_FRAMING_RE.exec(opts.prompt);
+    if (nonCu) {
+      const label = shotKey ? `Shot ${shotKey}` : `/${cleanPath(opts.path)}`;
+      const who = dialogue?.speaker || dialogue?.voice || 'the speaker';
+      return {
+        error:
+          `${label} is a talking clip, so do NOT use "${nonCu[0]}" framing — every talking scene MUST be a solo close-up of ONLY ${who}'s face facing camera so there is zero confusion about who is speaking.`,
+      };
+    }
+  }
+  if (!dialogue?.text?.trim()) return {};
+
+  const savedList = opts.savedVoices ?? [];
+  const findSaved = (candidate?: string): string | undefined => {
+    if (!candidate) return undefined;
+    const low = candidate.trim().toLowerCase();
+    return savedList.find((v) => v.toLowerCase() === low);
+  };
+  const wantedVoice = dialogue.voice?.trim() || dialogue.speaker?.trim();
+  const matchedSaved = findSaved(wantedVoice) ?? findSaved(dialogue.speaker);
+
+  // Case 1: Caller omitted BOTH `say` and `soundtrack` on a shot that has scripted dialogue!
+  if (!opts.say && !opts.soundtrack) {
+    const label = shotKey ? `Shot ${shotKey}` : `/${cleanPath(opts.path)}`;
+    const who = dialogue.speaker || wantedVoice || 'the speaker';
+    const voiceHint = matchedSaved
+      ? `Re-run generate_video with say: ${JSON.stringify(dialogue.text)}, voice: ${JSON.stringify(matchedSaved)}, OMIT \`seconds\` (and omit \`audio: false\`), and describe ${who} speaking first (or pass \`audio_offset\`).`
+      : wantedVoice
+        ? `Create ${who}'s voice first with create_voice (name: ${JSON.stringify(wantedVoice)}, description: "..."), then re-run generate_video with say: ${JSON.stringify(dialogue.text)}, voice: ${JSON.stringify(wantedVoice)}, and OMIT \`seconds\` (or pass a pre-generated \`soundtrack\` + \`transcript\`).`
+        : `Re-run generate_video with say: ${JSON.stringify(dialogue.text)} plus \`voice\` (or \`voice_description\`), and OMIT \`seconds\` (or pass \`soundtrack\` + \`transcript\`).`;
+    return {
+      error:
+        `${label} has scripted dialogue (${who}: ${JSON.stringify(dialogue.text)}), but generate_video was called without \`say\` or \`soundtrack\` — that would render a clip with NO spoken dialogue! ` +
+        voiceHint,
+    };
+  }
+
+  // Case 2: Caller passed `say` without `voice` or `voice_description`, and the speaker already has a saved project voice -> auto-use it!
+  if (opts.say && !opts.voice && !opts.voiceDescription && matchedSaved) {
+    return { resolvedVoice: matchedSaved };
   }
   return {};
 }
@@ -1233,6 +1925,8 @@ export function remapProjectPaths(vfs: Vfs, fromKey: string, toKey: string): { u
     for (const p of proj.props) p.referenceImage = apply(p.referenceImage);
     for (const s of proj.scenes) {
       s.clipPath = apply(s.clipPath);
+      s.storyboardImage = apply(s.storyboardImage);
+      s.endStoryboardImage = apply(s.endStoryboardImage);
       s.startImage = apply(s.startImage);
       s.endImage = apply(s.endImage);
       if (s.dialogue) s.dialogue.audioPath = apply(s.dialogue.audioPath);
@@ -1269,6 +1963,8 @@ export function findProjectReferences(vfs: Vfs, targetKey: string): Array<{ proj
     for (const p of proj.props) if (matches(p.referenceImage)) items.push(`prop:${p.name}`);
     for (const s of proj.scenes) {
       if (matches(s.clipPath)) items.push(`scene:${s.id}(clip)`);
+      if (matches(s.storyboardImage)) items.push(`scene:${s.id}(storyboard)`);
+      if (matches(s.endStoryboardImage)) items.push(`scene:${s.id}(endStoryboard)`);
       if (matches(s.startImage)) items.push(`scene:${s.id}(startImage)`);
       if (matches(s.endImage)) items.push(`scene:${s.id}(endImage)`);
       if (matches(s.dialogue?.audioPath)) items.push(`scene:${s.id}(dialogue)`);
@@ -1321,6 +2017,9 @@ export function formatProjectSummary(project: VideoProject, projectPath: string)
     const flags = [
       s.status,
       `rev ${s.revisions}/${project.revisionBudget}`,
+      s.storyboardImage ? `concept:/${s.storyboardImage}` : '',
+      s.endStoryboardImage ? `endConcept:/${s.endStoryboardImage}` : '',
+      s.endImage ? `end:/${s.endImage}` : '',
       s.seed !== undefined ? `seed ${s.seed}` : '',
       s.trimStart || s.trimEnd ? `trim ${s.trimStart ?? 0}–${s.trimEnd ?? 'end'}s` : '',
       s.speed && s.speed !== 1 ? `${s.speed}×` : '',

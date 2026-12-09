@@ -553,13 +553,16 @@ export function analyzeAudioSamples(
     ? [speechSegments[0]!.start, speechSegments[speechSegments.length - 1]!.end]
     : null;
 
-  // Tail cutoff check: last 120 ms still strongly energetic relative to average active speech.
-  const tailSamples = Math.min(mono.length, Math.max(1, Math.round(sr * 0.12)));
-  let tailSq = 0;
-  for (let i = mono.length - tailSamples; i < mono.length; i++) tailSq += mono[i]! * mono[i]!;
-  const tailRms = Math.sqrt(tailSq / tailSamples);
+  // Tail cutoff check: last ~120 ms of the SPEECH-BAND envelope (not raw ambience/SFX bass) still strongly energetic.
+  const tailHops = Math.min(nHops, Math.max(1, Math.round(0.12 / Math.max(0.01, hopSecs))));
+  let tailSum = 0;
+  for (let h = nHops - tailHops; h < nHops; h++) tailSum += speechEnvelope[h]!;
+  const tailRms = tailSum / tailHops;
   const meanActive = activeCount > 0 ? activeSum / activeCount : 0;
-  const truncatedEnd = totalSpeechSecs >= 0.4 && tailRms >= Math.max(0.025, meanActive * 0.48);
+  const truncatedEnd =
+    totalSpeechSecs >= 0.4 &&
+    tailRms >= Math.max(0.025, meanActive * 0.48) &&
+    tailRms > noiseFloor * 2.5;
 
   return {
     duration: round(duration),
@@ -589,7 +592,7 @@ export function compensatedRoiMotion(
   height: number,
   roi: NormalizedRect = DEFAULT_MOUTH_ROI,
   searchRadius = 4,
-): { localMad: number; globalMad: number; shiftX: number; shiftY: number } {
+): { localMad: number; effectiveMad: number; peakCellMad: number; globalMad: number; shiftX: number; shiftY: number } {
   const r = clampRect(roi);
   const rx0 = Math.max(0, Math.floor(r.x * width));
   const ry0 = Math.max(0, Math.floor(r.y * height));
@@ -641,22 +644,175 @@ export function compensatedRoiMotion(
   }
 
   // Residual non-rigid MAD inside the mouth ROI after removing `(bestDx, bestDy)`.
+  // Also track a 4×4 sub-grid so small crisp cartoon mouths on flat solid fills aren't diluted away.
+  const grid = 4;
+  const cellSum = new Float64Array(grid * grid);
+  const cellCnt = new Uint32Array(grid * grid);
+  const roiW = Math.max(1, rx1 - rx0);
+  const roiH = Math.max(1, ry1 - ry0);
   let lSum = 0;
   let lCnt = 0;
   for (let y = ry0; y < ry1; y++) {
     const ny = y + bestDy;
     if (ny < 0 || ny >= height) continue;
+    const gy = Math.min(grid - 1, Math.floor(((y - ry0) * grid) / roiH));
     const rA = y * width;
     const rB = ny * width;
     for (let x = rx0; x < rx1; x++) {
       const nx = x + bestDx;
       if (nx < 0 || nx >= width) continue;
-      lSum += Math.abs(curr[rB + nx]! - prev[rA + x]!);
+      const d = Math.abs(curr[rB + nx]! - prev[rA + x]!);
+      lSum += d;
       lCnt++;
+      const gx = Math.min(grid - 1, Math.floor(((x - rx0) * grid) / roiW));
+      const idx = gy * grid + gx;
+      cellSum[idx]! += d;
+      cellCnt[idx]! += 1;
     }
   }
   const localMad = lCnt > 0 ? lSum / lCnt : 0;
-  return { localMad, globalMad, shiftX: bestDx, shiftY: bestDy };
+  let top1 = 0;
+  let top2 = 0;
+  for (let c = 0; c < grid * grid; c++) {
+    if (cellCnt[c]! < 2) continue;
+    const avg = cellSum[c]! / cellCnt[c]!;
+    if (avg >= top1) {
+      top2 = top1;
+      top1 = avg;
+    } else if (avg > top2) {
+      top2 = avg;
+    }
+  }
+  const peakCellMad = top2 > 0 ? (top1 + top2) * 0.5 : top1;
+  // Cartoon-safe effective mouth activity: prevents small crisp mouths on flat-colored faces from diluting below threshold
+  // while staying near 0 when every sub-cell is still (true voice-over).
+  const effectiveMad = Math.max(localMad, peakCellMad * 0.45);
+  return { localMad, effectiveMad, peakCellMad, globalMad, shiftX: bestDx, shiftY: bestDy };
+}
+
+/**
+ * Automatically locate the most speech-correlated speaking ROI across the frame when no explicit `roi` is given.
+ * Finds off-center, upper-third, or stylized/cartoon character mouths (e.g. a talking fridge or wide-framed character)
+ * while falling back to `DEFAULT_MOUTH_ROI` when the whole clip is static or evenly lit.
+ */
+export function detectBestMouthRoi(
+  frames: readonly Uint8Array[],
+  width: number,
+  height: number,
+  speechEnvelope: readonly number[],
+): NormalizedRect {
+  const steps = Math.min(frames.length - 1, speechEnvelope.length);
+  if (steps < 3 || width < 16 || height < 16) return DEFAULT_MOUTH_ROI;
+
+  const sortedA = speechEnvelope.slice(0, steps).sort((u, v) => u - v);
+  const floor = Math.min(0.016, sortedA[Math.floor(sortedA.length * 0.05)] ?? 0);
+  const speechThresh = Math.min(0.04, Math.max(0.012, floor * 2.5));
+  const isSpeech: boolean[] = Array.from({ length: steps }, (_, i) => speechEnvelope[i]! >= speechThresh);
+  const speechCount = isSpeech.filter(Boolean).length;
+  if (speechCount < 2) return DEFAULT_MOUTH_ROI;
+  const silCount = steps - speechCount;
+
+  // Coarse 5×4 overlapping face/mouth tiles plus DEFAULT_MOUTH_ROI.
+  const candidates: NormalizedRect[] = [DEFAULT_MOUTH_ROI];
+  const tileW = 0.26;
+  const tileH = 0.24;
+  for (const y of [0.1, 0.26, 0.42, 0.58]) {
+    for (const x of [0.08, 0.23, 0.37, 0.51, 0.66]) {
+      candidates.push({ x, y, width: tileW, height: tileH });
+    }
+  }
+
+  // Precompute fast 12×8 block MADs per frame step so scoring all 21 candidates is O(W*H*steps) once.
+  const gxN = 12;
+  const gyN = 8;
+  const cellMad: Float32Array[] = Array.from({ length: steps }, () => new Float32Array(gxN * gyN));
+  const stepGlobal = new Float32Array(steps);
+  for (let i = 0; i < steps; i++) {
+    const prev = frames[i]!;
+    const curr = frames[i + 1]!;
+    const sums = new Float64Array(gxN * gyN);
+    const cnts = new Uint32Array(gxN * gyN);
+    let gSum = 0;
+    for (let y = 0; y < height; y++) {
+      const gy = Math.min(gyN - 1, Math.floor((y * gyN) / height));
+      const row = y * width;
+      for (let x = 0; x < width; x++) {
+        const d = Math.abs(curr[row + x]! - prev[row + x]!);
+        gSum += d;
+        const gx = Math.min(gxN - 1, Math.floor((x * gxN) / width));
+        const idx = gy * gxN + gx;
+        sums[idx]! += d;
+        cnts[idx]! += 1;
+      }
+    }
+    stepGlobal[i] = gSum / (width * height || 1);
+    const dst = cellMad[i]!;
+    for (let k = 0; k < gxN * gyN; k++) dst[k] = cnts[k]! > 0 ? sums[k]! / cnts[k]! : 0;
+  }
+
+  const envSlice = speechEnvelope.slice(0, steps);
+  let bestRect = DEFAULT_MOUTH_ROI;
+  let bestScore = -1;
+  let defaultScore = -1;
+
+  for (let ci = 0; ci < candidates.length; ci++) {
+    const c = clampRect(candidates[ci]!);
+    const cx0 = Math.max(0, Math.floor(c.x * gxN));
+    const cy0 = Math.max(0, Math.floor(c.y * gyN));
+    const cx1 = Math.min(gxN, Math.max(cx0 + 1, Math.ceil((c.x + c.width) * gxN)));
+    const cy1 = Math.min(gyN, Math.max(cy0 + 1, Math.ceil((c.y + c.height) * gyN)));
+
+    const series: number[] = new Array(steps);
+    let speechSum = 0;
+    let silSum = 0;
+    for (let i = 0; i < steps; i++) {
+      const cm = cellMad[i]!;
+      let peak1 = 0;
+      let peak2 = 0;
+      let sum = 0;
+      let cnt = 0;
+      for (let gy = cy0; gy < cy1; gy++) {
+        for (let gx = cx0; gx < cx1; gx++) {
+          const v = cm[gy * gxN + gx]!;
+          sum += v;
+          cnt++;
+          if (v >= peak1) {
+            peak2 = peak1;
+            peak1 = v;
+          } else if (v > peak2) {
+            peak2 = v;
+          }
+        }
+      }
+      const mean = cnt > 0 ? sum / cnt : 0;
+      const peak = peak2 > 0 ? (peak1 + peak2) * 0.5 : peak1;
+      // Emphasize localized motion above the global frame floor.
+      const excess = Math.max(0, Math.max(mean, peak * 0.6) - stepGlobal[i]! * 0.35);
+      series[i] = excess;
+      if (isSpeech[i]) speechSum += excess;
+      else silSum += excess;
+    }
+
+    const speechAvg = speechSum / speechCount;
+    const silAvg = silCount > 0 ? silSum / silCount : 0;
+    const corr = Math.max(0, pearson(envSlice, series, 0));
+    const contrast = silCount >= 2 ? Math.min(3, speechAvg / Math.max(0.25, silAvg)) : 1.0;
+    // Slight preference for central/default region only on near-ties.
+    const centerBonus = ci === 0 ? 1.1 : 1.0;
+    const score = speechAvg * (0.6 + 0.5 * contrast + 0.9 * corr) * centerBonus;
+
+    if (ci === 0) defaultScore = score;
+    if (score > bestScore && speechAvg >= 0.9) {
+      bestScore = score;
+      bestRect = c;
+    }
+  }
+
+  // Only leave DEFAULT_MOUTH_ROI when another tile is meaningfully stronger (> 25% better).
+  if (bestRect !== DEFAULT_MOUTH_ROI && defaultScore > 0 && bestScore < defaultScore * 1.25) {
+    return DEFAULT_MOUTH_ROI;
+  }
+  return bestRect;
 }
 
 function pearson(a: readonly number[], b: readonly number[], lag: number): number {
@@ -738,21 +894,38 @@ export function scoreLipSync(
   let speechCount = 0, silCount = 0;
   let mSpeech = 0, mSil = 0, gSpeech = 0;
   let movingSpeechCount = 0;
-  const MOUTH_ACTIVE_MAD = 1.25;
+  const MOUTH_ACTIVE_MAD = 1.15;
+
+  const pureArr: number[] = new Array(n);
+  for (let i = 0; i < n; i++) {
+    // Only discount extreme full-frame whip-pans where global motion overwhelms local mouth activity;
+    // rigid head/camera shift is already removed by compensatedRoiMotion, and cartoon characters often gesture while talking.
+    const gExcess = gArr[i]! > mArr[i]! * 2.5 && gArr[i]! > 6.0 ? (gArr[i]! - mArr[i]!) * 0.25 : 0;
+    pureArr[i] = Math.max(0, mArr[i]! - gExcess);
+  }
+
+  // Smooth over a tiny ±1 step (~0.1–0.2 s) syllabic window so 2D cartoon animation on 2s/3s
+  // (held vowel frames between crisp mouth transitions) isn't diluted to half energy vs continuous motion,
+  // while leaving truly closed voice-overs (0.2 everywhere) and delayed openings unchanged.
+  const syllabicArr: number[] = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const prevM = i > 0 ? pureArr[i - 1]! : 0;
+    const nextM = i + 1 < n ? pureArr[i + 1]! : 0;
+    syllabicArr[i] = Math.max(pureArr[i]!, prevM * 0.85, nextM * 0.85);
+  }
 
   for (let i = 0; i < n; i++) {
-    // Discount frames dominated by full-frame zoom/camera swing where background moves faster than mouth.
-    const pureMouth = Math.max(0, mArr[i]! - Math.max(0, gArr[i]! - mArr[i]!) * 0.5);
+    const sm = syllabicArr[i]!;
     if (aArr[i]! >= speechThresh) {
       if (firstS < 0) firstS = i;
       lastS = i;
       speechCount++;
-      mSpeech += pureMouth;
+      mSpeech += sm;
       gSpeech += gArr[i]!;
-      if (pureMouth >= MOUTH_ACTIVE_MAD) movingSpeechCount++;
+      if (sm >= MOUTH_ACTIVE_MAD) movingSpeechCount++;
     } else {
       silCount++;
-      mSil += pureMouth;
+      mSil += sm;
     }
   }
 
@@ -792,11 +965,11 @@ export function scoreLipSync(
 
   // Cross-correlation lag (+ lag => mouth moves AFTER audio).
   const maxLag = Math.min(Math.floor(n / 2), Math.max(1, Math.round(2.5 / hopSecs)));
-  const corrAtZero = pearson(aArr, mArr, 0);
+  const corrAtZero = pearson(aArr, syllabicArr, 0);
   let bestLag = 0;
   let bestCorr = corrAtZero;
   for (let lag = -maxLag; lag <= maxLag; lag++) {
-    const c = pearson(aArr, mArr, lag);
+    const c = pearson(aArr, syllabicArr, lag);
     if (c > bestCorr) {
       bestCorr = c;
       bestLag = lag;
@@ -810,15 +983,17 @@ export function scoreLipSync(
   let verdict: LipSyncVerdict;
   let recommendation: string | undefined;
 
-  if (mouthDuringSpeech < 1.15 && activeMouthRatio < 0.3) {
-    verdict = 'voice_over';
-    recommendation = 'Mouth stayed almost shut during speech (reads like voice-over). Put speaking FIRST in the prompt with `<d>exact line</d>`, use a solo close-up with mouth clearly visible, or call `apply_lipsync`.';
-  } else if (
+  const clearlyDelayed =
     Math.abs(lagSeconds) >= 0.7 &&
     silCount >= 3 &&
-    ((bestCorr >= corrAtZero + 0.18 && bestCorr >= 0.25 && mouthDuringSilence >= mouthDuringSpeech * 0.9) ||
-      mouthDuringSilence >= mouthDuringSpeech * 1.45)
-  ) {
+    mouthDuringSilence >= mouthDuringSpeech * 1.35 &&
+    ((bestCorr >= corrAtZero + 0.22 && bestCorr >= 0.45) ||
+      (mouthDuringSilence >= mouthDuringSpeech * 1.45 && (activeMouthRatio < 0.65 || mouthDuringSpeech < 1.8)));
+
+  if (mouthDuringSpeech < 1.0 && activeMouthRatio < 0.28) {
+    verdict = 'voice_over';
+    recommendation = 'Mouth stayed almost shut during speech (reads like voice-over). Put speaking FIRST in the prompt with `<d>exact line</d>`, use a solo close-up with mouth clearly visible, or call `apply_lipsync`.';
+  } else if (clearlyDelayed) {
     verdict = 'delayed';
     recommendation = lagSeconds > 0
       ? `Mouth opened ~${round(lagSeconds, 1)} s AFTER speech started. Either move speaking to frame 0 in the prompt, or pass \`audio_offset: ${round(Math.min(lagSeconds, 3.0), 1)}\` with \`apply_lipsync\` / \`generate_video\`.`
@@ -826,7 +1001,7 @@ export function scoreLipSync(
   } else if (truncatedEnd) {
     verdict = 'truncated';
     recommendation = 'Dialogue appears cut off at the end of the clip. Omit `seconds` when using `say`/`soundtrack` (or shorten the line to <= 12 words) and regenerate.';
-  } else if (activeMouthRatio < 0.45 || mouthDuringSpeech < 1.8) {
+  } else if (activeMouthRatio < 0.42 || mouthDuringSpeech < 1.55) {
     verdict = 'weak';
     recommendation = 'Mouth movement is subtle/intermittent during speech. Try `apply_lipsync` with a stronger on-camera talking prompt (or `soundtrack_mode: "inpaint"` / a new seed).';
   } else {
@@ -843,7 +1018,7 @@ export function scoreLipSync(
   const energyPts = Math.min(1, mouthDuringSpeech / 3.5) * 25;
   const contrastPts = silCount >= 3 ? Math.min(1, Math.max(0, (speechSilenceRatio - 0.5) / 1.5)) * 15 : 10;
   const syncPts = Math.max(0, Math.min(1, (corrAtZero + 0.2) / 0.8)) * 20;
-  const lagPenalty = Math.abs(lagSeconds) >= 0.7 && (bestCorr > corrAtZero + 0.15 || (silCount >= 3 && mouthDuringSilence >= mouthDuringSpeech * 1.45)) ? 20 : 0;
+  const lagPenalty = clearlyDelayed ? 20 : 0;
   const truncPenalty = truncatedEnd ? 18 : 0;
   const score = Math.max(0, Math.min(100, Math.round(coveragePts + energyPts + contrastPts + syncPts - lagPenalty - truncPenalty)));
   if (verdict === 'good' && score < 50) {
@@ -1071,15 +1246,17 @@ export async function checkLipSync(
   }
   const hopSecs = 1 / Math.max(1, dec.effectiveSampleFps);
   const env = analyzeAudioSamples(aud.mono, aud.sampleRate, hopSecs);
+  // Auto-locate the speaking mouth region when caller did not pin an explicit ROI (handles off-center & cartoon characters).
+  const activeRoi = opts.roi ? roi : detectBestMouthRoi(dec.frames, dec.width, dec.height, env.speechEnvelope);
   const mouthMotion: number[] = [];
   const globalMotion: number[] = [];
   for (let i = 0; i + 1 < dec.frames.length; i++) {
-    const r = compensatedRoiMotion(dec.frames[i]!, dec.frames[i + 1]!, dec.width, dec.height, roi, 4);
-    mouthMotion.push(r.localMad);
+    const r = compensatedRoiMotion(dec.frames[i]!, dec.frames[i + 1]!, dec.width, dec.height, activeRoi, 4);
+    mouthMotion.push(r.effectiveMad);
     globalMotion.push(r.globalMad);
   }
   return scoreLipSync(mouthMotion, globalMotion, env.speechEnvelope, hopSecs, {
-    roi,
+    roi: activeRoi,
     expectedAudioDuration: env.duration,
     videoDuration: dec.duration,
     truncatedEnd: env.truncatedEnd,
@@ -1139,4 +1316,193 @@ export function formatInspectReport(r: VideoInspectReport): string {
   if (r.issues.length) lines.push(`Warnings: ${r.issues.join('; ')}`);
   if (r.sheetPath) lines.push(`Contact sheet: /${r.sheetPath}`);
   return lines.join('\n');
+}
+
+export interface CharacterSheetReport {
+  pass: boolean;
+  /** Fraction (0..1) of outer border pixels that are clean bright white or transparent. */
+  borderCleanRatio: number;
+  /** Standard deviation of outer border brightness (low = uniform plain backdrop; high = cluttered scene). */
+  borderStd: number;
+  /** Fraction (0..1) of frame pixels occupied by the non-background subject. */
+  subjectCoverage: number;
+  /** Normalized subject bounding box `[x0, y0, x1, y1]` in 0..1 (null if blank). */
+  bbox: [number, number, number, number] | null;
+  issues: string[];
+  summary: string;
+}
+
+/**
+ * Pure pixel-level inspection of a character or prop reference sheet (`RGBA` buffer `w×h`).
+ * Verifies clean blank white/transparent backdrop, clear centered subject, and absence of harsh edge clipping
+ * so even text-only LLMs get an automatic quality review & remake gate on character references!
+ */
+export function analyzeCharacterSheetPixels(
+  rgba: Uint8ClampedArray | Uint8Array,
+  width: number,
+  height: number,
+): CharacterSheetReport {
+  if (width < 8 || height < 8 || rgba.length < width * height * 4) {
+    return {
+      pass: false,
+      borderCleanRatio: 0,
+      borderStd: 0,
+      subjectCoverage: 0,
+      bbox: null,
+      issues: ['image could not be decoded or is too small'],
+      summary: 'Character sheet check failed: invalid or empty image.',
+    };
+  }
+  const marginX = Math.max(2, Math.round(width * 0.05));
+  const marginY = Math.max(2, Math.round(height * 0.05));
+
+  let borderCnt = 0;
+  let borderClean = 0;
+  let borderLumaSum = 0;
+  let borderLumaSq = 0;
+  let borderR = 0;
+  let borderG = 0;
+  let borderB = 0;
+  let borderOpaque = 0;
+
+  for (let y = 0; y < height; y++) {
+    const onYBorder = y < marginY || y >= height - marginY;
+    for (let x = 0; x < width; x++) {
+      if (!onYBorder && x >= marginX && x < width - marginX) continue;
+      const off = (y * width + x) * 4;
+      const r = rgba[off]!;
+      const g = rgba[off + 1]!;
+      const b = rgba[off + 2]!;
+      const a = rgba[off + 3]!;
+      borderCnt++;
+      if (a < 24) {
+        borderClean++;
+        borderLumaSum += 255;
+        borderLumaSq += 255 * 255;
+        continue;
+      }
+      const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+      const maxC = Math.max(r, g, b);
+      const minC = Math.min(r, g, b);
+      const sat = maxC - minC;
+      // Clean white / very light neutral studio paper backdrop
+      if (luma >= 218 && sat <= 32) borderClean++;
+      borderLumaSum += luma;
+      borderLumaSq += luma * luma;
+      borderR += r;
+      borderG += g;
+      borderB += b;
+      borderOpaque++;
+    }
+  }
+
+  const borderCleanRatio = borderCnt > 0 ? borderClean / borderCnt : 0;
+  const meanBorderLuma = borderCnt > 0 ? borderLumaSum / borderCnt : 0;
+  const borderVar = borderCnt > 0 ? Math.max(0, borderLumaSq / borderCnt - meanBorderLuma * meanBorderLuma) : 0;
+  const borderStd = Math.sqrt(borderVar);
+  const bgR = borderOpaque > 0 ? borderR / borderOpaque : 255;
+  const bgG = borderOpaque > 0 ? borderG / borderOpaque : 255;
+  const bgB = borderOpaque > 0 ? borderB / borderOpaque : 255;
+
+  // Locate subject pixels that clearly stand out from the white/border backdrop.
+  let fgCount = 0;
+  let minX = width;
+  let minY = height;
+  let maxX = -1;
+  let maxY = -1;
+  let topTouch = 0;
+  let leftTouch = 0;
+  let rightTouch = 0;
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const off = (y * width + x) * 4;
+      const r = rgba[off]!;
+      const g = rgba[off + 1]!;
+      const b = rgba[off + 2]!;
+      const a = rgba[off + 3]!;
+      if (a < 24) continue;
+      // Compare against pure white AND the measured border backdrop so tinted studio backgrounds don't hide the subject.
+      const diffWhite = Math.abs(255 - r) + Math.abs(255 - g) + Math.abs(255 - b);
+      const diffBg = Math.abs(bgR - r) + Math.abs(bgG - g) + Math.abs(bgB - b);
+      const isSubject = borderCleanRatio >= 0.65 ? diffWhite > 68 : diffBg > 72;
+      if (!isSubject) continue;
+      fgCount++;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+      if (y === 0) topTouch++;
+      if (x === 0) leftTouch++;
+      if (x === width - 1) rightTouch++;
+    }
+  }
+
+  const totalPx = width * height;
+  const subjectCoverage = fgCount / totalPx;
+  const bbox: [number, number, number, number] | null =
+    maxX >= minX && maxY >= minY
+      ? [round(minX / width, 3), round(minY / height, 3), round((maxX + 1) / width, 3), round((maxY + 1) / height, 3)]
+      : null;
+
+  const issues: string[] = [];
+  if (borderCleanRatio < 0.62 || (borderCleanRatio < 0.78 && borderStd > 38)) {
+    issues.push(
+      `background is not plain white (${Math.round(borderCleanRatio * 100)}% clean white border, variation ${round(borderStd, 1)}) — character/prop references must be alone on a solid blank white background with no room scenery`,
+    );
+  }
+  if (subjectCoverage < 0.025) {
+    issues.push('character/subject appears blank or barely visible in frame');
+  } else if (subjectCoverage > 0.88 && borderCleanRatio < 0.75) {
+    issues.push('image fills the entire frame like a full scene instead of an isolated reference on blank white');
+  }
+  if (bbox && borderCleanRatio >= 0.62) {
+    const topClip = topTouch / width > 0.22;
+    const bothSidesClip = leftTouch / height > 0.25 && rightTouch / height > 0.25;
+    if (topClip) issues.push('top of the character/head is clipped against the top frame edge (ask for full body/whole object with generous white margin)');
+    if (bothSidesClip) issues.push('character is clipped on both left and right edges (zoom out so the entire figure fits with white margins)');
+  }
+
+  const pass = issues.length === 0;
+  const summary = pass
+    ? `Character sheet check PASSED (clean white background ${Math.round(borderCleanRatio * 100)}%, subject ${Math.round(subjectCoverage * 100)}% of frame, clean margins).`
+    : `Character sheet check NEEDS REMAKE: ${issues.join('; ')}.`;
+
+  return {
+    pass,
+    borderCleanRatio: round(borderCleanRatio, 3),
+    borderStd: round(borderStd, 1),
+    subjectCoverage: round(subjectCoverage, 3),
+    bbox,
+    issues,
+    summary,
+  };
+}
+
+/** Decode a PNG/JPEG/WebP character or prop reference in-browser and run `analyzeCharacterSheetPixels`. */
+export async function inspectCharacterSheet(
+  imageBytes: Uint8Array,
+  mime = 'image/png',
+): Promise<CharacterSheetReport | null> {
+  if (typeof OffscreenCanvas === 'undefined' || typeof createImageBitmap === 'undefined') return null;
+  try {
+    const blob = new Blob([imageBytes as BlobPart], { type: mime });
+    const bmp = await createImageBitmap(blob);
+    try {
+      const maxSide = 160;
+      const scale = Math.min(1, maxSide / Math.max(bmp.width, bmp.height));
+      const w = Math.max(16, Math.round(bmp.width * scale));
+      const h = Math.max(16, Math.round(bmp.height * scale));
+      const canvas = new OffscreenCanvas(w, h);
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.drawImage(bmp, 0, 0, w, h);
+      const data = ctx.getImageData(0, 0, w, h).data;
+      return analyzeCharacterSheetPixels(data, w, h);
+    } finally {
+      bmp.close();
+    }
+  } catch {
+    return null;
+  }
 }

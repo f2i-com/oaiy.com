@@ -96,17 +96,28 @@ export function markParallelImageBatches(
     }
     const outputs = new Set<string>();
     const group: number[] = [];
-    const firstFrameKind = typeof specs[i]!.call.input?.frame === 'string' ? specs[i]!.call.input.frame : '';
-    const firstIsRef = firstFrameKind === 'character' || firstFrameKind === 'prop' || firstFrameKind === 'background';
+    const rawFirstFk = specs[i]!.call.input?.frame;
+    const firstFrameKind = typeof rawFirstFk === 'string' ? rawFirstFk : '';
+    const phaseOf = (fk: string): 'ref' | 'storyboard' | 'shot' | '' =>
+      fk === 'character' || fk === 'prop' || fk === 'background'
+        ? 'ref'
+        : fk === 'storyboard'
+          ? 'storyboard'
+          : fk === 'start' || fk === 'end'
+            ? 'shot'
+            : '';
+    const firstPhase = phaseOf(firstFrameKind);
     let j = i;
     while (j < specs.length) {
       const spec = specs[j]!;
       if (spec.call.name !== 'generate_image' || !isEligible(spec)) break;
-      // Never batch character/prop/background reference sheets in parallel with shot start/end frames.
-      const fk = typeof spec.call.input?.frame === 'string' ? spec.call.input.frame : '';
-      const isShot = fk === 'start' || fk === 'end';
-      const isRef = fk === 'character' || fk === 'prop' || fk === 'background';
-      if ((firstIsRef && isShot) || (!firstIsRef && firstFrameKind && isRef)) break;
+      // Never mix distinct storyboard/reference/shot phases in one parallel batch (refs & concepts must finish before shot frames).
+      const rawFk = spec.call.input?.frame;
+      const fk = typeof rawFk === 'string' ? rawFk : '';
+      const phase = phaseOf(fk);
+      if (firstPhase && phase && phase !== firstPhase) break;
+      if ((firstPhase === 'ref' || firstPhase === 'storyboard') && !phase) break;
+      if (!firstPhase && (phase === 'ref' || phase === 'storyboard')) break;
       const paths = imageOutputPaths(spec.call);
       if (!paths) break;
       const rawRefs = Array.isArray(spec.call.input?.reference_images)

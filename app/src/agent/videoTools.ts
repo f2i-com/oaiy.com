@@ -4,18 +4,20 @@
  * `check_lipsync`, `apply_lipsync`, `video_project`).
  */
 import { normalizePath, type Vfs } from '../vfs/vfs';
-import type { FrameReview, ToolSpec } from './protocol';
-import { defaultImageEditModel, defaultMediaModel, generateImage, generateVideo, mediaReady, type MediaFile, type MediaSettings } from './media';
+import type { FrameReview, ToolSpec, VideoReview } from './protocol';
+import { applyNoSubtitleDefaults, defaultImageEditModel, defaultMediaModel, generateImage, generateVideo, mediaReady, type MediaFile, type MediaSettings } from './media';
 import { voiceFor } from './voices';
-import { contentHash, MAX_VIDEO_REDOS, readReviews, reviewOf, storyFolder, writeReviews } from './review';
+import { contentHash, MAX_VIDEO_REDOS, readReviews, reviewOf, storyFolder, writeReviews, type FrameKind } from './review';
 import {
   MAX_REVISION_BUDGET,
   buildAutoCaptionOverlays,
+  checkShotCharacterReferences,
   clampBudget,
   createVideoProject,
   duplicateSceneEntry,
   exportProjectSubtitles,
   findSceneIndex,
+  findShotDialogue,
   formatProjectSummary,
   moveSceneEntry,
   popProjectUndo,
@@ -406,11 +408,13 @@ async function executeImageEdit(
   ctx: VideoToolRunnerCtx,
   overrideSource?: { bytes: Uint8Array; mime: string; name: string; pathLabel: string },
   defaultOutPath?: string,
+  reviewOpts?: { skipAutoReview?: boolean; kind?: FrameKind; shot?: string; recreate?: boolean },
 ): Promise<{ outPath: string; bytes: Uint8Array; summary: string; modelUsed?: string }> {
   const rawSrc = optStr(input, 'path');
   const prompt = optStr(input, 'prompt');
+  const recreate = reviewOpts?.recreate === true;
   const createGiven = input.create && typeof input.create === 'object' && !Array.isArray(input.create);
-  if (!overrideSource && !rawSrc && !createGiven) {
+  if (!recreate && !overrideSource && !rawSrc && !createGiven) {
     throw new Error('edit_image requires `path` (source image) or `create: { width, height }`');
   }
   const rawOut = optStr(input, 'output') ?? defaultOutPath ?? rawSrc;
@@ -420,7 +424,10 @@ async function executeImageEdit(
   const outExt = outPath.split('.').pop()?.toLowerCase() ?? 'png';
 
   const { ops, hasOps } = parsePixelEditOps(vfs, input, outExt);
-  if (!prompt && !hasOps) {
+  if (recreate && !prompt) {
+    throw new Error('recreate: true requires `prompt` describing the fresh frame to generate');
+  }
+  if (!recreate && !prompt && !hasOps) {
     // Allow format conversion when output extension differs from source extension.
     const srcExt = rawSrc ? normalizePath(rawSrc).split('.').pop()?.toLowerCase() : '';
     if (!rawSrc || srcExt === outExt) {
@@ -428,40 +435,72 @@ async function executeImageEdit(
     }
   }
 
-  let working: { bytes: Uint8Array; mime: string; name: string } | null = overrideSource
-    ? { bytes: overrideSource.bytes, mime: overrideSource.mime, name: overrideSource.name }
-    : rawSrc
-      ? asMediaFile(vfs, rawSrc, 'image')
-      : null;
+  let working: { bytes: Uint8Array; mime: string; name: string } | null = recreate
+    ? null
+    : overrideSource
+      ? { bytes: overrideSource.bytes, mime: overrideSource.mime, name: overrideSource.name }
+      : rawSrc
+        ? asMediaFile(vfs, rawSrc, 'image')
+        : null;
   const steps: string[] = [];
   let modelUsed: string | undefined;
+  let usedRefPaths: string[] = [];
 
   if (prompt) {
     const media = ctx.media?.();
     if (!media || !mediaReady(media).image) {
       throw new Error('AI image editing requires an image service configured in Settings');
     }
-    if (!working) {
+    if (!recreate && !working) {
       throw new Error('AI image editing (`prompt`) requires a source image `path`');
-    }
-    const editDefault = defaultImageEditModel(media);
-    const rawModel = optStr(input, 'model');
-    const requestedModel = rawModel && !/^(default|auto)$/i.test(rawModel) ? rawModel : undefined;
-    const model = requestedModel ?? editDefault ?? defaultMediaModel(media, 'image');
-    const modelInfo = media.imageModels.find((m) => m.id === model);
-    if (modelInfo?.edits === false) {
-      const hint = editDefault && editDefault !== modelInfo.id ? ` — omit \`model\` to use your image editing default (${editDefault})` : '';
-      throw new Error(`${modelInfo.id} does not support image editing${hint}`);
     }
     const extraRefPaths = (Array.isArray(input.reference_images) ? input.reference_images : [])
       .map((r) => normalizePath(String(r)))
-      .filter((p) => p && (!rawSrc || p.toLowerCase() !== normalizePath(rawSrc).toLowerCase()));
-    const refs: MediaFile[] = [working, ...extraRefPaths.map((p) => asMediaFile(vfs, p, 'image'))];
+      .filter((p) => p && (recreate || !rawSrc || p.toLowerCase() !== normalizePath(rawSrc).toLowerCase()));
+    const isEdit = !recreate || extraRefPaths.length > 0;
+    const editDefault = defaultImageEditModel(media);
+    const rawModel = optStr(input, 'model');
+    const requestedModel = rawModel && !/^(default|auto)$/i.test(rawModel) ? rawModel : undefined;
+    const model = requestedModel ?? (isEdit ? (editDefault ?? defaultMediaModel(media, 'image')) : defaultMediaModel(media, 'image'));
+    const modelInfo = media.imageModels.find((m) => m.id === model);
+    if (isEdit && modelInfo?.edits === false) {
+      const hint = editDefault && editDefault !== modelInfo.id ? ` — omit \`model\` to use your image editing default (${editDefault})` : '';
+      throw new Error(`${modelInfo.id} does not support image editing${hint}`);
+    }
+    if (recreate) {
+      const storyDir = storyFolder(vfs, outPath);
+      const editCapableInfo = modelInfo?.edits === true
+        ? modelInfo
+        : (!requestedModel && editDefault ? media.imageModels.find((m) => m.id === editDefault && m.edits === true) : undefined);
+      if (storyDir !== null && editCapableInfo) {
+        const existingRevs = vfs.exists('/.oaiy/reviews.json') ? readReviews(vfs) : {};
+        const reviewKinds = Object.fromEntries(Object.entries(existingRevs).map(([k, v]) => [k, v.kind]));
+        const check = checkShotCharacterReferences(vfs, {
+          storyDir,
+          path: outPath,
+          kind: reviewOpts?.kind,
+          shot: reviewOpts?.shot,
+          prompt,
+          referencePaths: extraRefPaths,
+          maxReferences: editCapableInfo.maxReferences,
+          reviewKinds,
+        });
+        if (check.error) throw new Error(check.error);
+      }
+    }
+    const refs: MediaFile[] = recreate
+      ? extraRefPaths.map((p) => asMediaFile(vfs, p, 'image'))
+      : [working!, ...extraRefPaths.map((p) => asMediaFile(vfs, p, 'image'))];
+    usedRefPaths = recreate ? extraRefPaths : [...(rawSrc ? [normalizePath(rawSrc)] : []), ...extraRefPaths];
     if (modelInfo?.maxReferences !== undefined && refs.length > modelInfo.maxReferences) {
       throw new Error(`${modelInfo.id} accepts at most ${modelInfo.maxReferences} reference image${modelInfo.maxReferences === 1 ? '' : 's'} (got ${refs.length})`);
     }
     const rawSize = optStr(input, 'size')?.replace(/\s*[×xX]\s*/g, 'x').replace(/\s*px$/i, '');
-    ctx.progress?.(`editing ${overrideSource?.pathLabel ?? `/${normalizePath(rawSrc!)}`} with ${model ?? 'default edit model'}…`);
+    ctx.progress?.(
+      recreate
+        ? `recreating /${outPath} with ${model ?? 'default model'}…`
+        : `editing ${overrideSource?.pathLabel ?? `/${normalizePath(rawSrc!)}`} with ${model ?? 'default edit model'}…`,
+    );
     const res = await generateImage(media, {
       prompt,
       model,
@@ -472,10 +511,14 @@ async function executeImageEdit(
       release: input.release === true ? true : undefined,
     }, ctx.signal);
     const outBytes = res.images[0];
-    if (!outBytes?.length) throw new Error('image edit model returned no image');
+    if (!outBytes?.length) throw new Error('image model returned no image');
     working = { bytes: outBytes, mime: 'image/png', name: outPath.split('/').pop() ?? 'edited.png' };
     modelUsed = res.model;
-    steps.push(`AI edit (${res.model}${extraRefPaths.length ? ` + ${extraRefPaths.length} ref${extraRefPaths.length === 1 ? '' : 's'}` : ''})`);
+    steps.push(
+      recreate
+        ? `recreated (${res.model}${extraRefPaths.length ? ` + ${extraRefPaths.length} ref${extraRefPaths.length === 1 ? '' : 's'}` : ''})`
+        : `AI edit (${res.model}${extraRefPaths.length ? ` + ${extraRefPaths.length} ref${extraRefPaths.length === 1 ? '' : 's'}` : ''})`,
+    );
   }
 
   let width: number | undefined;
@@ -500,29 +543,44 @@ async function executeImageEdit(
   vfs.writeFile(`/${outPath}`, working.bytes, { parents: true });
   ctx.outFiles.push(outPath);
 
-  // Refresh review entry hash (and queue auto-review when editing a tracked scripted-video frame in place).
-  if (vfs.exists('/.oaiy/reviews.json')) {
-    const reviews = readReviews(vfs);
-    const existing = reviews[outPath];
-    if (existing && existing.media !== 'video') {
-      const fix = existing.verdict === 'redo' ? existing.notes : existing.verdict === 'waiting' ? existing.fix : undefined;
-      reviews[outPath] = { ...existing, hash: contentHash(working.bytes), verdict: 'waiting', ...(fix ? { fix } : {}) };
+  // Refresh review entry hash (and queue auto-review for scripted-video frames, unless pure title card or skipped for immediate clip regen).
+  const story = storyFolder(vfs, outPath);
+  const isCardCanvas = Boolean(createGiven && !rawSrc && !overrideSource && !recreate);
+  if (story !== null && !isCardCanvas) {
+    const reviews = vfs.exists('/.oaiy/reviews.json') ? readReviews(vfs) : {};
+    const existing = reviews[outPath]?.media !== 'video' ? reviews[outPath] : undefined;
+    if (existing || reviewOpts?.kind || prompt) {
+      const fix = existing?.verdict === 'redo' ? existing.notes : existing?.verdict === 'waiting' ? existing.fix : undefined;
+      const kind = reviewOpts?.kind ?? existing?.kind;
+      const shot = reviewOpts?.shot ?? existing?.shot;
+      const scene = existing?.scene;
+      const references = usedRefPaths.length ? usedRefPaths : (existing?.references ?? []);
+      const verdict = reviewOpts?.skipAutoReview ? 'pass' : 'waiting';
+      reviews[outPath] = {
+        ...(existing ?? { redos: 0 }),
+        hash: contentHash(working.bytes),
+        verdict,
+        kind,
+        shot,
+        scene,
+        references,
+        ...(fix ? { fix } : {}),
+      };
       writeReviews(vfs, reviews);
-      const story = ctx.images === false ? null : storyFolder(vfs, outPath);
-      if (story !== null && ctx.outReview) {
+      if (!reviewOpts?.skipAutoReview && ctx.images !== false && ctx.outReview) {
         ctx.outReview.push({
           path: outPath,
-          kind: existing.kind,
-          shot: existing.shot,
-          scene: existing.scene,
-          references: existing.references ?? [],
+          kind,
+          shot,
+          scene,
+          references,
           story,
           ...(fix ? { fix } : {}),
         });
       }
     }
   }
-  recordGeneratedImage(vfs, { path: outPath, prompt });
+  recordGeneratedImage(vfs, { path: outPath, kind: reviewOpts?.kind, shot: reviewOpts?.shot, prompt });
 
   const dims = width && height ? `${width}×${height} px, ` : '';
   const summary = `Saved /${outPath} (${dims}${(working.bytes.byteLength / 1024).toFixed(0)} KB; ${steps.join(' → ')}). Shown to the user in the chat.`;
@@ -541,7 +599,7 @@ export const VIDEO_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'edit_image',
     description:
-      'Edit an existing image or create a title/end card canvas. Supports (1) AI semantic editing via `prompt` (omit `model` to use the image editing default; optional extra `reference_images`), and (2) instant in-browser pixel edits (`create` blank/gradient canvas, `crop`, `rotate`, `flip`, `resize`, `pad`/aspect, `adjust` brightness/contrast/saturation/hue/blur/grayscale/sepia/invert/opacity/vignette, `layers` cutouts/logos/PiP, `texts` wrapped titles/captions/lower-thirds, `round_corners`, `.png`/`.jpg`/`.webp`). Combine both in one call (AI first, then pixel edits). `output` defaults to `path`.',
+      'Edit an existing image or build a title/end card: AI semantic edit via `prompt` (omit `model` for edit default; optional `reference_images`) and/or instant Canvas pixel edits (`create`, `crop`, `rotate`, `flip`, `resize`, `pad`, `adjust`, `layers`, `texts`, `round_corners`). `output` defaults to `path`.',
     parameters: {
       type: 'object',
       properties: {
@@ -569,7 +627,7 @@ export const VIDEO_TOOL_SPECS: ToolSpec[] = [
         },
         texts: {
           type: 'array',
-          description: 'Text overlays: {text, position?:top|center|bottom|lower_third|top_left|top_right|bottom_left|bottom_right, x?, y?, size?, font?, bold?, italic?, color?, stroke_color?, stroke_width?, background?, padding?, radius?, align?:left|center|right, max_width?, shadow?, opacity?}.',
+          description: 'Text overlays: {text, position?:top|center|bottom|lower_third|..., x?, y?, size?, font?, bold?, color?, stroke_color?, background?, padding?, align?, shadow?}.',
           items: { type: 'object', required: ['text'], properties: { text: str } },
         },
         quality: { ...numSchema, minimum: 0.1, maximum: 1 },
@@ -579,7 +637,7 @@ export const VIDEO_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'inspect_video',
     description:
-      'Analyze a video programmatically (works on text-only models): duration, size, fps, scene cut boundaries, visual motion/action peaks (timestamps for syncing SFX), frozen holds, warp spikes, audio speech/silence spans, end audio cutoff, and optional contact sheet PNG (`sheet: true`).',
+      'Analyze a video programmatically (works on text-only models): duration, scene cuts, motion/action peaks (timestamps for SFX), freezes, warp spikes, audio speech spans/cutoff, and optional contact sheet (`sheet: true`).',
     parameters: {
       type: 'object',
       required: ['path'],
@@ -594,7 +652,7 @@ export const VIDEO_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'check_lipsync',
     description:
-      'Measure mouth/lower-face movement alignment against dialogue audio (embedded or `audio`; works on text-only models). Returns verdict (`good|weak|delayed|voice_over|truncated|no_speech`), 0–100 score, lag seconds (+ = mouth late), active-mouth ratio, and fix hint.',
+      'Measure mouth movement vs dialogue audio (`good|weak|delayed|voice_over|truncated|no_speech`, 0–100 score, lag seconds, fix hint). Works on text-only models.',
     parameters: {
       type: 'object',
       required: ['path'],
@@ -609,7 +667,7 @@ export const VIDEO_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'apply_lipsync',
     description:
-      'Re-sync lip movements on a talking clip using its existing dialogue audio (or `audio`) without re-recording speech: keeps exact audio, auto-sizes duration, injects `<d>...</d>` prompt, regenerates clip, runs `check_lipsync`, updates `project.json`.',
+      'Re-sync lip movements on a talking clip keeping its exact dialogue audio (embedded or `audio`), auto-sizing duration, regenerating the clip, and updating `project.json`.',
     parameters: {
       type: 'object',
       required: ['path'],
@@ -632,8 +690,7 @@ export const VIDEO_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'video_project',
     description:
-      'Manage persistent `project.json` video timeline (scene IDs, refs, prompts, seeds, dialogue, clip-anchored SFX/music, text/caption/image overlays, revision budget, rolling `undo`; `rename_file` auto-syncs paths). ' +
-      'Actions: `init` (imports `script.md`), `status`, `update_meta`, `replace_scene`, `edit_scene_frame` (AI `prompt` and/or pixel ops on start/end or clip frame; `regenerate: true` keeps dialogue), `regenerate_scene` (respects `revision_budget`), `edit_timeline` (ops `update|reorder|move|swap|duplicate|rename|split|insert|remove|enable|disable|batch`; trim/hold/speed/reverse/crop/zoom Ken Burns/rotate/flip/adjust/mute/fades/transitions), `edit_audio` (ops `upsert|remove|clear`; muted/speed/reverse/pan/new_id/peak-synced SFX), `edit_overlay` (ops `upsert|remove|clear|auto_captions`; text/subtitles/lower-thirds/image/logo/PiP), `export_subtitles` (.srt/.vtt), `undo`, `render_preview` (480p 12fps), `render`.',
+      'Manage a persistent `project.json` video timeline with full surgical control at any stage and rolling `undo`: `init`/`status`/`update_meta`, `edit_scene_frame` (edit or `recreate: true` a scene image + optional `regenerate: true`), `regenerate_scene`, `replace_scene`, `edit_timeline` (trim/speed/reverse/crop/zoom/adjust/transitions/reorder/split/insert/remove), `edit_audio` (peak-synced SFX/music), `edit_overlay` (text/image overlays; add captions ONLY if user explicitly requests subtitles), `export_subtitles`, `undo`, `render_preview`, `render`.',
     parameters: {
       type: 'object',
       required: ['action', 'project'],
@@ -675,9 +732,10 @@ export const VIDEO_TOOL_SPECS: ToolSpec[] = [
         start_image: str,
         end_image: str,
         reference_images: { type: 'array', items: str },
+        recreate: { type: 'boolean', description: 'For edit_scene_frame: generate a fresh frame from prompt + reference_images instead of editing the existing frame.' },
         from_clip: { type: 'boolean', description: 'Extract frame from clip at `at`s.' },
         target: { type: 'string', enum: ['start', 'end'] },
-        regenerate: { type: 'boolean', description: 'Regenerate scene clip after frame edit.' },
+        regenerate: { type: 'boolean', description: 'Regenerate scene clip after frame edit/recreate.' },
         video_prompt: str,
         prompt: str,
         model: str,
@@ -777,6 +835,63 @@ export const VIDEO_TOOL_SPECS: ToolSpec[] = [
   },
 ];
 
+/**
+ * Rich, action-grouped usage recipes returned ONLY on demand by `find_tools`
+ * (zero upfront token cost in the system prompt or listed tool definitions).
+ */
+export const VIDEO_TOOL_RECIPES: Record<string, string> = {
+  video_project: [
+    'Action recipes (always pass `project` = folder or project.json):',
+    '- `init`: `{action:"init", project:"video/NAME"}` (auto-imports `script.md`). `status` inspects current scenes/audio/overlays. `undo` reverts last timeline change.',
+    '- `edit_scene_frame`: edit OR recreate a scene image at any stage, optionally re-animating it right away:',
+    '  • Edit existing frame: `{action:"edit_scene_frame", project, scene_id:"shot2", prompt:"...", reference_images?:[...], regenerate?:true}` (also accepts `crop`/`adjust`/`texts` pixel ops, `target:"start"|"end"`, `from_clip:true`, `video_prompt`).',
+    '  • Recreate fresh frame from scratch: `{action:"edit_scene_frame", project, scene_id:"shot2", recreate:true, prompt:"...", reference_images:[".../scene1-bg.png",".../char-ref.png"], regenerate?:true}`.',
+    '- `regenerate_scene`: `{action:"regenerate_scene", project, scene_id:"shot2", prompt?:"...", start_image?, end_image?, seed?, say?, voice?, audio_offset?, force?}` (keeps dialogue & updates `project.json`).',
+    '- `replace_scene`: swap `clip_path`/`start_image`/`end_image`/`prompt`/`say`/`voice` on a scene without regenerating.',
+    '- `edit_timeline`: `{action:"edit_timeline", project, op:"update|reorder|move|swap|duplicate|rename|split|insert|remove|enable|disable|batch", scene_id?, trim_start?, trim_end?, hold_start?, hold_end?, speed?, reverse?, crop?, zoom?, rotate?, flip?, adjust?, transition?, transition_duration?, mute?, volume?}`.',
+    '- `edit_audio`: `{action:"edit_audio", project, track_id, track_path, kind:"sfx|music|ambience|dialogue", at_clip?:"shot7", anchor?:"motion_peak"|"start"|"end", align_peak?:true, offset?, volume?, pan?, speed?, reverse?, loop?, duck?, muted?, op?:"remove"|"clear"}`.',
+    '- `edit_overlay`: `{action:"edit_overlay", project, op:"upsert|auto_captions|remove|clear", overlay_id?, text?, image_path?, at_clip?, position?, animation?}` (ONLY add subtitles/`auto_captions` when the user explicitly requests subtitles or captions!). `export_subtitles`: `{action:"export_subtitles", project, format:"srt"|"vtt", from_dialogue?:true}`.',
+    '- `render_preview` (fast 480p 12fps check) / `render` (full resolution final MP4).',
+  ].join('\n'),
+  edit_image: [
+    'Common recipes (`output` defaults to overwriting `path`; omit `model` to use the image editing default):',
+    '- Clean up / remove unwanted objects before animating: `{path:"frames/shot2-start.png", prompt:"Remove the stray extra mug and background clutter on the right, keep the characters and kitchen identical"}`.',
+    '- Semantic AI fix: `{path:"frames/shot2-start.png", prompt:"Fix the coffee mug to blue ceramic, keep everything else identical", reference_images?:["refs/char-ref.png"]}`.',
+    '- Instant pixel edit: `{path:"...", crop:{x,y,width,height,normalized:true}, resize:{width:1024,height:576,fit:"cover"}, adjust:{brightness:1.05,contrast:1.1}, flip:"horizontal"}`.',
+    '- Crisp title/end card: `{create:{width:1024,height:576,background:"#101828"}, output:"frames/title.png", texts:[{text:"TITLE", position:"center", size:72, bold:true, color:"#fff"}]}`.',
+  ].join('\n'),
+  generate_image: [
+    'Video-project build order & consistency recipes (omit `model` to auto-route T2I vs editing defaults):',
+    '- (a) Character refs (person, animal, OR sentient object like a talking fridge): `{path:".../refs/name-ref.png", frame:"character", prompt:"Full length/whole character with generous white margin, neutral expression, pure solid white #FFFFFF background, no scenery. <Style>"}`. Every character ref is reviewed right after creation — recreate at the same path with `generate_image` (clearer prompt/new seed) or refine with `edit_image` if anything is off!',
+    '- (b) Scene backgrounds: `{path:".../frames/scene1-bg.png", frame:"background", scene:"1", prompt:"Empty room... <Style>"}`. For a fixture-character (e.g. a talking fridge in a kitchen), EITHER pass its ref in `reference_images` so the exact same item is built in, OR leave its spot empty ("empty corner, no fridge") so the background never invents a different one.',
+    '- (c) Concept storyboard FIRST (map out all motions, angles & stages up front — ALWAYS pass `reference_images` with scene background + visible character refs so concepts match your actual characters & room; NOT animated directly!): `{path:".../storyboard/shot1-concept.png", frame:"storyboard", shot:"1", reference_images:[".../frames/scene1-bg.png",".../refs/char-ref.png"], prompt:"Storyboard stage 1: framing & action... <Style>"}` (for talking shots use solo close-up + ONLY speaker ref + background; when a shot needs a guided start→end transition/reveal, also make `{path:".../storyboard/shot1-end-concept.png", frame:"storyboard", shot:"1", reference_images:[".../storyboard/shot1-concept.png",".../frames/scene1-bg.png",".../refs/char-ref.png"], prompt:"Storyboard stage 1 END pose... <Style>"}`).',
+    '- (d) Final shot start frame (made right before animating Shot N!): `{path:".../frames/shot2-start.png", frame:"start", shot:"2", reference_images:[".../storyboard/shot2-concept.png",".../frames/shot1-last.png",".../frames/scene1-bg.png",".../refs/char-ref.png"], prompt:"... <Style>"}` (for a brand-new scene omit `shot1-last.png`; for a continuous shot skip making a new start frame and reuse `frames/shot1-last.png` straight as `start_image`). Auto-reviewed; clean up any stray clutter with `edit_image` BEFORE animating!',
+    '- (e) Optional final end frame (ONLY when a shot needs a guided start→end pose/reveal — skip for open reactions/dialogue): `{path:".../frames/shot2-end.png", frame:"end", shot:"2", reference_images:[".../frames/shot2-start.png",".../storyboard/shot2-end-concept.png",".../refs/char-ref.png"], prompt:"Same scene/characters/lighting; only what moved/changed... <Style>"}`.',
+  ].join('\n'),
+  generate_video: [
+    'Animation recipes (generate ONE clip at a time, never parallel — do shot N frame(s) → review/cleanup → shot N clip before shot N+1!):',
+    '- Standard shot (start-only OR start→end): `{path:".../clips/shot1.mp4", shot:"1", start_image:".../frames/shot1-start.png", end_image?:".../frames/shot1-end.png", prompt:"1-2 concrete motion beats + camera + ambience/SFX"}` (pass `end_image` ONLY when the shot needs a guided start→end target pose/reveal; auto-captures `frames/shot1-last.png` so Shot 2 can continue seamlessly from that last frame OR cut to a new scene!).',
+    '- Dialogue shot (REQUIRED for EVERY shot with Dialogue in script.md!): MUST be a solo close-up of ONLY the speaking character\'s face (no other characters in frame!), ALWAYS pass `say` + `voice` (from `create_voice`) — OR pre-generated `soundtrack` + `transcript` (never both) — OMIT `seconds` and OMIT `audio: false` so dialogue is baked in with synced lips! Put speaking FIRST in `prompt` (or pass `audio_offset` in seconds after a silent beat). OAIY automatically suppresses unwanted burnt-in subtitles/captions.',
+    '- Full control after generation: edit/clean up or recreate any scene\'s image (`edit_image` / `video_project` `edit_scene_frame` with `prompt` or `recreate:true`) and re-animate just that shot (`regenerate:true` or `regenerate_scene`), fix lips (`apply_lipsync`), or trim/crop/speed (`edit_timeline`).',
+  ].join('\n'),
+  review_frame: [
+    'Review & consistency recipes:',
+    '- Scripted video images are auto-reviewed on creation against their references, script, AND earlier passed shot frames.',
+    '- Call manually anytime to check quality or compare against specific earlier frames: `{path:".../frames/shot3-start.png", compare_with:[".../frames/shot2-start.png",".../frames/scene1-bg.png"]}`.',
+    '- After `review_frame`, you can always recreate (`generate_image` at same path) or surgically fix (`edit_image`), or accept after 3 tries with `{path:"...", accept:true, notes:"..."}`.',
+  ].join('\n'),
+  review_video:
+    'Splits a video into evenly spaced frames + contact sheet to verify motion, start/end continuity, anatomy, and audio metadata. If anything is off, fix surgically: `apply_lipsync` for speech sync, `video_project` `edit_scene_frame` (`prompt` or `recreate:true`, `regenerate:true`) for a flawed frame, `edit_timeline` for trim/crop/speed, or `regenerate_scene` for broken motion.',
+  apply_lipsync:
+    'Repairs lip-sync on a talking clip while keeping its exact dialogue audio track (no re-recording): `{path:".../clips/shot2.mp4", transcript:"Exact spoken words", start_image?:".../frames/shot2-start.png", audio_offset?:0, project?:"video/NAME", scene_id?:"shot2"}`.',
+  inspect_video:
+    'Programmatic check (works on text-only models too): `{path:".../clips/shot1.mp4", sheet?:true}` returns duration, cuts, motion peaks (timestamps for SFX `at_clip`+`motion_peak`), freezes, warp spikes, and audio cutoff.',
+  check_lipsync:
+    'Programmatic lip-sync check (works on text-only models too): `{path:".../clips/shot2.mp4", audio?:"..."}` returns verdict (`good|weak|delayed|voice_over|truncated|no_speech`), score 0–100, and lag in seconds.',
+  media_compose:
+    'Direct timeline joiner/mixer when not using `video_project`: joins `clips` (with `start`/`end`/`speed`/`reverse`/`crop`/`zoom`/`adjust`/`transition`) + `audio` (with `at_clip`/`anchor:"motion_peak"`/`align_peak:true`/`pan`/`duck`) + `overlays` (text/image), or extracts `.wav`/`.m4a` audio.',
+};
+
 export interface VideoToolRunnerCtx {
   vfs: Vfs;
   media?: () => MediaSettings | null;
@@ -786,6 +901,7 @@ export interface VideoToolRunnerCtx {
   images?: boolean;
   outFiles: string[];
   outReview?: FrameReview[];
+  outVideoReview?: VideoReview[];
 }
 
 /** Format the timeline and SFX placement lines produced by `edit.compose`. */
@@ -852,7 +968,14 @@ export async function runProgrammaticClipAudit(
     if (inspect.visual.frozenRatio >= 0.85 && inspect.duration >= 1.5) {
       failReasons.push(`clip is almost completely frozen (${Math.round(inspect.visual.frozenRatio * 100)}% static frames)`);
     }
-    if (lipsync && !lipsync.pass && (lipsync.verdict === 'voice_over' || lipsync.verdict === 'delayed' || lipsync.verdict === 'truncated')) {
+    const hardLipsyncFail = Boolean(
+      lipsync &&
+      !lipsync.pass &&
+      ((lipsync.verdict === 'voice_over' && lipsync.mouthDuringSpeech < 0.9 && lipsync.activeMouthRatio < 0.25) ||
+        lipsync.verdict === 'truncated' ||
+        (lipsync.verdict === 'delayed' && Math.abs(lipsync.lagSeconds) >= 0.9 && lipsync.score < 42)),
+    );
+    if (lipsync && hardLipsyncFail) {
       failReasons.push(lipsync.summary + (lipsync.recommendation ? ` Fix: ${lipsync.recommendation}` : ''));
     } else if (!lipsync && opts.hasSpeech && inspect.audio?.analysis.truncatedEnd) {
       failReasons.push('dialogue audio appears cut off mid-sentence at the end of the clip');
@@ -1336,12 +1459,15 @@ export async function runVideoTool(
       const soundtrackMode = parseSoundtrackMode(input.soundtrack_mode);
       const seed = optNum(input, 'seed');
       const model = optStr(input, 'model') ?? defaultMediaModel(media, 'video');
+      const modelInfo = media.videoModels.find((m) => m.id === model);
 
-      const prompt = transcript && !basePrompt.includes('<d>')
+      const rawPrompt = transcript && !basePrompt.includes('<d>')
         ? (audioOffset && audioOffset >= 0.8
             ? `${basePrompt.trim()} After a brief reaction beat, at ${audioOffset.toFixed(1)} s the speaker looks clearly toward camera and moves their lips in tight sync saying <d>${transcript.replace(/"/g, "'")}</d>.`
-            : `Speaking directly on camera from the very first moment, lips and jaw articulating clearly in sync with every syllable: <d>${transcript.replace(/"/g, "'")}</d>. ${basePrompt.trim()}`)
-        : `Speaking directly on camera with clearly visible moving lips and natural facial expression synced tightly to every syllable of the voice. ${basePrompt.trim()}`;
+            : `Speaking directly on camera in close-up from the very first moment, lips and jaw articulating clearly in sync with every syllable: <d>${transcript.replace(/"/g, "'")}</d>. ${basePrompt.trim()}`)
+        : `Speaking directly on camera in close-up with clearly visible moving lips and natural facial expression synced tightly to every syllable of the voice. ${basePrompt.trim()}`;
+      const cleanSync = applyNoSubtitleDefaults({ prompt: rawPrompt, modelInfo, hasSpeech: true });
+      const prompt = cleanSync.prompt;
 
       ctx.progress?.(`re-syncing lips on /${outPath}…`);
       // Omit `seconds` so MiniMax-H3 auto-sizes the clip to fit the full dialogue audio without cutoff.
@@ -1351,6 +1477,7 @@ export async function runVideoTool(
         startImage,
         audio: soundtrack,
         transcript,
+        negativePrompt: cleanSync.negativePrompt,
         audioOffset,
         soundtrackMode,
         seed,
@@ -1390,6 +1517,37 @@ export async function runVideoTool(
         recordSceneCheck(vfs, outPath, { status: 'pass', notes: audit.lipsync.summary });
       } else if (audit?.failedReason) {
         recordProgrammaticRedo(vfs, outPath, audit.failedReason, { prompt, model: res.model });
+      }
+      if (ctx.images !== false && ctx.outVideoReview) {
+        const story = storyFolder(vfs, outPath);
+        const reviews = readReviews(vfs);
+        const before = reviews[outPath]?.media === 'video' ? reviews[outPath] : undefined;
+        const fix = before?.verdict === 'redo' ? before.notes : before?.verdict === 'waiting' ? before.fix : undefined;
+        reviews[outPath] = {
+          hash: contentHash(res.bytes),
+          verdict: 'waiting',
+          media: 'video',
+          redos: before?.redos ?? 0,
+          shot: scene?.shot,
+          prompt,
+          startImage: startRaw ? normalizePath(startRaw) : scene?.startImage,
+          say: transcript,
+          soundtrack: audioRaw ? normalizePath(audioRaw) : scene?.dialogue?.audioPath,
+          model: res.model,
+          ...(fix ? { fix } : {}),
+        };
+        writeReviews(vfs, reviews);
+        ctx.outVideoReview.push({
+          path: outPath,
+          shot: scene?.shot,
+          prompt,
+          startImage: startRaw ? normalizePath(startRaw) : scene?.startImage,
+          say: transcript,
+          soundtrack: audioRaw ? normalizePath(audioRaw) : scene?.dialogue?.audioPath,
+          model: res.model,
+          story,
+          ...(fix ? { fix } : {}),
+        });
       }
 
       return [
@@ -1495,12 +1653,13 @@ export async function runVideoTool(
         if (idx < 0) throw new Error(`scene "${String(key)}" not found in /${projectPath}`);
         const sc = proj.scenes[idx]!;
         const target = input.target === 'end' ? 'end' : 'start';
+        const recreate = input.recreate === true;
         const frameField = target === 'end' ? sc.endImage : sc.startImage;
         let overrideSource: { bytes: Uint8Array; mime: string; name: string; pathLabel: string } | undefined;
         let sourcePath: string | undefined = frameField && vfs.exists(`/${normalizePath(frameField)}`) ? normalizePath(frameField) : undefined;
-        if (input.from_clip === true || !sourcePath) {
+        if (!recreate && (input.from_clip === true || !sourcePath)) {
           if (!sc.clipPath || !vfs.exists(`/${normalizePath(sc.clipPath)}`)) {
-            throw new Error(`scene "${sc.id}" has neither an existing ${target}_image nor a clip file to extract a frame from`);
+            throw new Error(`scene "${sc.id}" has neither an existing ${target}_image nor a clip file to extract a frame from (pass recreate: true with prompt to generate a fresh frame)`);
           }
           const clipNorm = normalizePath(sc.clipPath);
           const edit = await import('../media/edit');
@@ -1523,16 +1682,22 @@ export async function runVideoTool(
         const defaultOut = sourcePath ?? `${dir ? `${dir}/` : ''}frames/${sc.id}-${target}.png`;
         const editInput: Record<string, unknown> = {
           ...input,
-          ...(sourcePath ? { path: sourcePath } : {}),
+          ...(!recreate && sourcePath ? { path: sourcePath } : {}),
         };
-        const edited = await executeImageEdit(vfs, editInput, ctx, overrideSource, defaultOut);
+        const willRegen = input.regenerate === true && sc.kind !== 'image';
+        const edited = await executeImageEdit(vfs, editInput, ctx, overrideSource, defaultOut, {
+          skipAutoReview: willRegen,
+          kind: target,
+          shot: sc.shot,
+          recreate,
+        });
         pushProjectUndo(vfs, projectPath, `edit_scene_frame:${sc.id}`, proj);
         if (target === 'end') sc.endImage = edited.outPath;
         else sc.startImage = edited.outPath;
         if (sc.kind === 'image' && target === 'start') sc.clipPath = edited.outPath;
         writeVideoProject(vfs, projectPath, proj);
 
-        if (input.regenerate === true && sc.kind !== 'image') {
+        if (willRegen) {
           const regenMsg = await runVideoTool('video_project', {
             action: 'regenerate_scene',
             project: projectPath,
@@ -1548,7 +1713,7 @@ export async function runVideoTool(
           }, ctx);
           return `${edited.summary}\nUpdated scene "${sc.id}" ${target}_image -> /${edited.outPath}.\n${regenMsg ?? ''}`;
         }
-        return `${edited.summary}\nUpdated scene "${sc.id}" ${target}_image -> /${edited.outPath}. Re-run with action "regenerate_scene" (or pass regenerate: true) to animate the edited frame.`;
+        return `${edited.summary}\nUpdated scene "${sc.id}" ${target}_image -> /${edited.outPath}. Re-run with action "regenerate_scene" (or pass regenerate: true) to animate the updated frame.`;
       }
 
       if (action === 'replace_scene') {
@@ -1610,10 +1775,16 @@ export async function runVideoTool(
         const endPath = optStr(input, 'end_image') ?? sc.endImage;
         const startImage = startPath && vfs.exists(`/${normalizePath(startPath)}`) ? asMediaFile(vfs, startPath, 'image') : undefined;
         const endImage = endPath && vfs.exists(`/${normalizePath(endPath)}`) ? asMediaFile(vfs, endPath, 'image') : undefined;
+        const storyDir = storyFolder(vfs, outPath);
+        const fallbackDlg =
+          !sc.dialogue?.text && storyDir !== null
+            ? findShotDialogue(vfs, { storyDir, path: outPath, shot: sc.shot }).dialogue
+            : undefined;
+        const storedDlg = sc.dialogue?.text ? sc.dialogue : fallbackDlg;
         const dlgAudioPath = optStr(input, 'dialogue_audio') ?? sc.dialogue?.audioPath;
-        const sayText = optStr(input, 'say') ?? (!dlgAudioPath ? sc.dialogue?.text : undefined);
-        const transcript = optStr(input, 'say') ?? sc.dialogue?.text;
-        const voiceName = optStr(input, 'voice') ?? sc.dialogue?.voice;
+        const sayText = optStr(input, 'say') ?? (!dlgAudioPath ? storedDlg?.text : undefined);
+        const transcript = optStr(input, 'say') ?? storedDlg?.text;
+        const voiceName = optStr(input, 'voice') ?? storedDlg?.voice ?? storedDlg?.speaker;
         const useAudioFile = dlgAudioPath && vfs.exists(`/${normalizePath(dlgAudioPath)}`) ? asMediaFile(vfs, dlgAudioPath, 'audio') : undefined;
         const nativeAudio = typeof input.audio === 'boolean' ? input.audio : (sayText || useAudioFile ? undefined : sc.audio);
         const audioOffset = optNum(input, 'audio_offset') ?? sc.audioOffset;
@@ -1624,16 +1795,24 @@ export async function runVideoTool(
             ? sc.seed + 1
             : undefined;
         const model = optStr(input, 'model') ?? sc.model ?? defaultMediaModel(media, 'video');
+        const modelInfo = media.videoModels.find((m) => m.id === model);
         // Never clamp spoken dialogue with a stale `seconds` value unless explicitly requested.
         const seconds = optNum(input, 'seconds') ?? (sayText || useAudioFile ? undefined : sc.seconds);
+        const cleanRegen = applyNoSubtitleDefaults({
+          prompt,
+          negativePrompt: optStr(input, 'negative_prompt'),
+          modelInfo,
+          hasSpeech: Boolean(sayText || useAudioFile),
+        });
 
         ctx.progress?.(`regenerating scene ${sc.id} (attempt ${sc.revisions + 1}/${budget})…`);
         const res = await generateVideo(media, {
-          prompt,
+          prompt: cleanRegen.prompt,
           model,
           seconds,
           startImage,
           endImage,
+          negativePrompt: cleanRegen.negativePrompt,
           nativeAudio,
           seed,
           audioOffset,
@@ -1673,10 +1852,43 @@ export async function runVideoTool(
         if (audit?.failedReason) {
           recordProgrammaticRedo(vfs, outPath, audit.failedReason, { shot: sc.shot, prompt, say: transcript, model: res.model });
         }
+        if (ctx.images !== false && ctx.outVideoReview) {
+          const story = storyFolder(vfs, outPath);
+          const reviews = readReviews(vfs);
+          const before = reviews[outPath]?.media === 'video' ? reviews[outPath] : undefined;
+          const fix = before?.verdict === 'redo' ? before.notes : before?.verdict === 'waiting' ? before.fix : undefined;
+          reviews[outPath] = {
+            hash: contentHash(res.bytes),
+            verdict: 'waiting',
+            media: 'video',
+            redos: before?.redos ?? 0,
+            shot: sc.shot,
+            prompt,
+            startImage: sc.startImage,
+            endImage: sc.endImage,
+            say: sayText,
+            soundtrack: dlgAudioPath ? normalizePath(dlgAudioPath) : undefined,
+            model: res.model,
+            ...(fix ? { fix } : {}),
+          };
+          writeReviews(vfs, reviews);
+          ctx.outVideoReview.push({
+            path: outPath,
+            shot: sc.shot,
+            prompt,
+            startImage: sc.startImage,
+            endImage: sc.endImage,
+            say: sayText,
+            soundtrack: dlgAudioPath ? normalizePath(dlgAudioPath) : undefined,
+            model: res.model,
+            story,
+            ...(fix ? { fix } : {}),
+          });
+        }
         return [
           `Regenerated scene "${sc.id}" -> /${outPath} (revision ${sc.revisions}/${budget}, ${res.seconds ?? '?'} s, ${res.size ?? 'MP4'}, model ${res.model}${res.seed !== undefined ? `, seed ${res.seed}` : ''}).`,
           audit?.note ?? '',
-          'Other scenes in project.json are untouched — call video_project with action "render_preview" or "render" to re-assemble.',
+          'Other scenes in project.json are untouched — edit/recreate the scene image anytime with `edit_scene_frame`, tweak timing with `edit_timeline`, or run `render_preview` / `render`.',
         ].filter(Boolean).join('\n');
       }
 

@@ -690,4 +690,164 @@ describe('video verification (review_video) and continuous last-frame reuse', ()
     expect(readReviews(vfs)['clips/silent.mp4']?.verdict).toBe('waiting');
     expect(chatCalls).toBe(5);
   });
+
+  it('attaches earlier passed shot frames for continuity review, reminds of edit/recreate, and allows proactive review_frame with compare_with', async () => {
+    const vfs = film();
+    const shot1Bytes = new Uint8Array([137, 80, 78, 71, 11, 22, 33]);
+    vfs.writeFile('/video/film/shot1-start.png', shot1Bytes, { parents: true });
+    writeReviews(vfs, {
+      'video/film/shot1-start.png': {
+        hash: contentHash(shot1Bytes),
+        verdict: 'pass',
+        redos: 0,
+        kind: 'start',
+        shot: '1',
+        scene: '1',
+        references: ['video/film/scene1-background.png', 'video/film/gary.png'],
+      },
+    });
+    const shot2 = {
+      path: 'video/film/shot2-start.png',
+      frame: 'start',
+      shot: '2',
+      prompt: 'Close-up of the pot on the stove',
+      reference_images: ['video/film/scene1-background.png'],
+    };
+    fakeServices([
+      { calls: [{ name: 'generate_image', input: shot2 }] },
+      // Reviewer for Shot 2 automatically receives Shot 1's passed frame for continuity!
+      (body) => {
+        const text = JSON.stringify(body.messages);
+        expect(text).toContain('1. the picture, /video/film/shot2-start.png');
+        expect(text).toContain('2. reference /video/film/scene1-background.png');
+        expect(text).toContain('3. earlier frame /video/film/shot1-start.png (check continuity with this)');
+        const task = (body.messages as Array<{ role: string; content: unknown }>).find((m) => m.role === 'user' && Array.isArray(m.content)) as { content: Array<{ type: string }> };
+        expect(task.content.filter((c) => c.type === 'image_url')).toHaveLength(3);
+        return { calls: [{ name: 'give_verdict', input: { verdict: 'pass', people: [], out_of_place: 'nothing', notes: 'Matches kitchen lighting and stove from shot 1.' } }] };
+      },
+      // Passed message reminds the agent it can still refine (edit_image) or recreate (generate_image).
+      (body) => {
+        const t = lastToolText(body);
+        expect(t).toContain('passed. Matches kitchen lighting and stove from shot 1.');
+        expect(t).toContain('edit_image');
+        expect(t).toContain('generate_image');
+        // Agent can also proactively call review_frame on ANY existing image with explicit compare_with.
+        return { calls: [{ name: 'review_frame', input: { path: 'video/film/gary.png', compare_with: ['video/film/shot1-start.png'] } }] };
+      },
+      (body) => {
+        const text = JSON.stringify(body.messages);
+        expect(text).toContain('1. the picture, /video/film/gary.png');
+        expect(text).toContain('earlier frame /video/film/shot1-start.png (check continuity with this)');
+        return { calls: [{ name: 'give_verdict', input: { verdict: 'pass', people: [{ who: 'Gary', heads: 1, arms: 2, hands: 2, legs: 2, matches: 'yes' }], out_of_place: 'nothing', notes: 'Consistent with shot 1.' } }] };
+      },
+      { text: 'checked' },
+    ]);
+    const agent = new Agent({ vfs, gate: new NetGate(), provider: () => ({ ...LOCAL, contextTokens: 32_000 }), projectSummary: () => '', media: () => MEDIA, guides: ['video'] });
+    await agent.run('make shot 2 and double-check gary', () => {});
+    expect(readReviews(vfs)['video/film/shot2-start.png']?.verdict).toBe('pass');
+    expect(readReviews(vfs)['video/film/gary.png']?.verdict).toBe('pass');
+  });
+
+  it('auto-attaches previous clip last frame + storyboard concept in review and auto-captures clip last frame on generate_video', async () => {
+    const vfs = film();
+    const lastBytes = new Uint8Array([137, 80, 78, 71, 44, 55, 66]);
+    const conceptBytes = new Uint8Array([137, 80, 78, 71, 77, 88, 99]);
+    vfs.writeFile('/video/film/frames/shot1-last.png', lastBytes, { parents: true });
+    vfs.writeFile('/video/film/storyboard/shot2-concept.png', conceptBytes, { parents: true });
+    writeReviews(vfs, {
+      'video/film/storyboard/shot2-concept.png': {
+        hash: contentHash(conceptBytes),
+        verdict: 'pass',
+        redos: 0,
+        kind: 'storyboard',
+        shot: '2',
+        scene: '1',
+        references: [],
+      },
+    });
+    fakeProvider('openai', [
+      { calls: [{ name: 'generate_image', input: { path: 'video/film/frames/shot2-start.png', frame: 'start', shot: '2', prompt: 'Close-up of the pot', reference_images: ['video/film/scene1-background.png'] } }] },
+      (body) => {
+        const text = JSON.stringify(body.messages);
+        expect(text).toContain('previous clip last frame /video/film/frames/shot1-last.png (check continuity with this)');
+        expect(text).toContain('storyboard concept /video/film/storyboard/shot2-concept.png (check planned framing/composition)');
+        return { calls: [{ name: 'give_verdict', input: { verdict: 'pass', people: [], out_of_place: 'nothing', notes: 'Matches concept and previous clip.' } }] };
+      },
+      (body) => {
+        expect(lastToolText(body)).toContain('Ready to animate — or use edit_image first to remove any stray objects/clutter');
+        return { calls: [{ name: 'generate_video', input: { path: 'video/film/clips/shot2.mp4', shot: '2', start_image: 'video/film/frames/shot2-start.png', prompt: 'Steam rises from the simmering pot' } }] };
+      },
+      // Video reviewer passes clip 2; auto-captured shot2-last.png should now exist!
+      () => ({ calls: [{ name: 'give_video_verdict', input: { verdict: 'pass', motion: 'good', transition: 'good', artifacts: 'none', notes: 'Clean steam motion.' } }] }),
+      (body) => {
+        expect(lastToolText(body)).toContain('Captured clip last frame at /video/film/frames/shot2-last.png');
+        return { text: 'done' };
+      },
+    ]);
+    const llm = globalThis.fetch;
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      const s = String(url);
+      if (s.includes('/images')) {
+        const bytes = new Uint8Array([137, 80, 78, 71, 9, 10, 11]);
+        return new Response(JSON.stringify({ data: [{ b64_json: btoa(String.fromCharCode(...bytes)) }] }), { headers: { 'Content-Type': 'application/json' } });
+      }
+      if (s.endsWith('/v1/videos') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ id: 'v-auto', status: 'completed', model: 'minimax-h3', seconds: '2.3', size: '832x480' }), { headers: { 'Content-Type': 'application/json' } });
+      }
+      if (s.endsWith('/content')) return new Response(new Uint8Array([0, 0, 0, 24, 9, 9]));
+      return llm(url, init);
+    });
+    const agent = new Agent({ vfs, gate: new NetGate(), provider: () => ({ ...LOCAL, contextTokens: 32_000 }), projectSummary: () => '', media: () => MEDIA, guides: ['video'] });
+    await agent.run('finish shot 2', () => {});
+    expect(vfs.exists('/video/film/frames/shot2-last.png')).toBe(true);
+  });
+
+  it('attaches end-stage storyboard concept when reviewing frame: "end"', async () => {
+    const vfs = film();
+    const startBytes = new Uint8Array([137, 80, 78, 71, 10, 20, 30]);
+    const endConceptBytes = new Uint8Array([137, 80, 78, 71, 40, 50, 60]);
+    vfs.writeFile('/video/film/frames/shot1-start.png', startBytes, { parents: true });
+    vfs.writeFile('/video/film/storyboard/shot1-end-concept.png', endConceptBytes, { parents: true });
+    writeReviews(vfs, {
+      'video/film/frames/shot1-start.png': { hash: contentHash(startBytes), verdict: 'pass', redos: 0, kind: 'start', shot: '1', scene: '1', references: [] },
+      'video/film/storyboard/shot1-end-concept.png': { hash: contentHash(endConceptBytes), verdict: 'pass', redos: 0, kind: 'storyboard', shot: '1', scene: '1', references: [] },
+    });
+    fakeServices([
+      { calls: [{ name: 'generate_image', input: { path: 'video/film/frames/shot1-end.png', frame: 'end', shot: '1', prompt: 'Gary tastes soup and eyes widen', reference_images: ['video/film/frames/shot1-start.png', 'video/film/gary.png'] } }] },
+      (body) => {
+        const text = JSON.stringify(body.messages);
+        expect(text).toContain('end-stage storyboard concept /video/film/storyboard/shot1-end-concept.png');
+        return { calls: [{ name: 'give_verdict', input: { verdict: 'pass', people: [{ who: 'Gary', heads: 1, arms: 2, hands: 2, legs: 2, matches: 'yes' }], out_of_place: 'nothing', notes: 'Matches start frame and end-stage storyboard concept.' } }] };
+      },
+      { text: 'done' },
+    ]);
+    const agent = new Agent({ vfs, gate: new NetGate(), provider: () => ({ ...LOCAL, contextTokens: 32_000 }), projectSummary: () => '', media: () => MEDIA, guides: ['video'] });
+    await agent.run('make end frame for shot 1', () => {});
+    expect(readReviews(vfs)['video/film/frames/shot1-end.png']?.verdict).toBe('pass');
+  });
+
+  it('reviews character reference images against earlier cast references and allows recreate/edit', async () => {
+    const vfs = film();
+    const garyBytes = vfs.readBytes('/video/film/gary.png');
+    writeReviews(vfs, {
+      'video/film/gary.png': { hash: contentHash(garyBytes), verdict: 'pass', redos: 0, kind: 'character', references: [] },
+    });
+    fakeServices([
+      { calls: [{ name: 'generate_image', input: { path: 'video/film/refs/mina-ref.png', frame: 'character', prompt: 'Mina full body on white background' } }] },
+      (body) => {
+        const text = JSON.stringify(body.messages);
+        expect(text).toContain('1. the picture, /video/film/refs/mina-ref.png');
+        expect(text).toContain('earlier character reference /video/film/gary.png (check continuity with this)');
+        return { calls: [{ name: 'give_verdict', input: { verdict: 'pass', people: [{ who: 'Mina', heads: 1, arms: 2, hands: 2, legs: 2, matches: 'no reference' }], out_of_place: 'nothing', notes: 'Matches anime style and proportions of Gary.' } }] };
+      },
+      (body) => {
+        const t = lastToolText(body);
+        expect(t).toContain('Character reference ready — or recreate it at /video/film/refs/mina-ref.png with generate_image');
+        return { text: 'done' };
+      },
+    ]);
+    const agent = new Agent({ vfs, gate: new NetGate(), provider: () => ({ ...LOCAL, contextTokens: 32_000 }), projectSummary: () => '', media: () => MEDIA, guides: ['video'] });
+    await agent.run('make mina character ref', () => {});
+    expect(readReviews(vfs)['video/film/refs/mina-ref.png']?.verdict).toBe('pass');
+  });
 });

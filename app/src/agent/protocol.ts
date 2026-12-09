@@ -53,7 +53,7 @@ export interface ToolResult {
 /** A picture made for a scripted video, and what it is checked against. */
 export interface FrameReview {
   path: string;
-  kind?: 'start' | 'end' | 'background' | 'character' | 'prop';
+  kind?: 'start' | 'end' | 'background' | 'character' | 'prop' | 'storyboard';
   shot?: string;
   scene?: string;
   /** The reference images it was made from. */
@@ -64,6 +64,8 @@ export interface FrameReview {
   fix?: string;
   /** The user flagged it as wrong: what they said, or true when they said nothing. */
   flagged?: string | true;
+  /** Extra project images (e.g. previous scene frames or references) to compare against for continuity. */
+  compareWith?: string[];
 }
 
 /** A video clip to split into sampled frames and verify against its inputs/script. */
@@ -84,6 +86,8 @@ export interface VideoReview {
   fix?: string;
   /** The user flagged it as wrong: what they said, or true when they said nothing. */
   flagged?: string | true;
+  /** Extra project images (e.g. previous scene frames or references) to compare against for continuity. */
+  compareWith?: string[];
 }
 
 /** A file attached to a user message, as saved in the project; for the chat only. */

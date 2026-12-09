@@ -17,8 +17,8 @@ import { isLocalLike, parseToolArgs, replaysReasoning, sendTurn, type Attachment
 import { EDIT_TOOLS, EDIT_TOOLS_WINDOW, IMAGE_EDIT_TOOLS, MAIN_AGENT_ONLY, SENT_CODE_FILE, TOOLS, VIDEO_EDIT_TOOLS, checkApp, mediaDefaultsNote, mediaTools, planChanges, readPlan, readTasks, runTool, settlePlan, type Plan, type PreviewHost, type ReadSpanRecord, type ToolContext } from './tools';
 import { readProjectVoices } from './voices';
 import { DEFAULT_VIDEO_REVIEW_FRAMES, MAX_REDOS, MAX_REVIEW_FAILURES, MAX_VIDEO_REDOS, checklist, contentHash, countProblems, type PersonCount, type VideoCheck, readReviews, reviewOf, scriptExcerpt, storyFolder, videoChecklist, videoVerdictProblems, writeReviews } from './review';
-import { findProjectFiles, readVideoProject, recordSceneCheck } from '../media/project';
-import { runProgrammaticClipAudit } from './videoTools';
+import { findProjectFiles, isStoryboardConceptImage, readVideoProject, recordSceneCheck } from '../media/project';
+import { VIDEO_TOOL_RECIPES, runProgrammaticClipAudit } from './videoTools';
 import type { MediaSettings } from './media';
 import { queueFor } from './queue';
 import type { ToolSpec } from './protocol';
@@ -153,9 +153,9 @@ const VERDICT_TOOL: ToolSpec = {
 };
 const REVIEWER_ROLE = `
 
-You are a reviewer: the main agent made a picture for a scripted video and goes on only once you have judged it. You look and read; you do not make or change anything. Your job is to find what is wrong before a viewer does, so look for mistakes, not for reasons to pass: image models often give a person an extra arm, hand or leg, merge two people, blend faces, change clothes, or put things where they cannot be, and a picture can look right at a glance and still have them.
-How to look: the picture and its reference images are attached to your task, small, for a quick once-over. Go over the picture person by person: count their heads, arms, hands and legs one by one, following every limb to where it joins the body, and compare each person and prop with their reference. Where something is unclear (a hand, a crowded part, a face), zoom in with view_image's x, y, width and height; look at the script (read_file), the scene's background or earlier frames only when you need them. Be quick: judge from what you see, in few steps.
-Be strict about what a viewer would notice: a picture not in the script's art style (its Style line: a photographic background in a cartoon, a drawn face in a realistic film); a wrong count of limbs, fingers or faces; a character who does not match their reference (face, hair, build, clothes); a missing or extra person or prop; something duplicated, merged, floating or the wrong size; the wrong place or light; a pose or expression that does not fit the moment or the story; more than the speaker in view in a shot with dialogue; an end frame that is not its start frame moved on; stray text. Let small things pass (a fold of cloth, a detail far in the background). When in doubt about a body or a face, send it back. Then call give_verdict once, and reply with one line.`;
+You are a reviewer: the main agent made a picture for a scripted video and goes on only once you have judged it. You look and read; you do not make or change anything. Your job is to find what is wrong before a viewer does, so look for mistakes, not for reasons to pass: image models often give a person an extra arm, hand or leg, merge two people, blend faces, change clothes, alter a room/fixture character (like turning a talking fridge into a different fridge), or break continuity from the previous shot — and a picture can look right at a glance and still have them.
+How to look: the picture, its reference images, and any attached earlier frames for continuity are included with your task, small, for a quick once-over. Go over the picture person by person (count heads, arms, hands and legs one by one, following every limb to where it joins the body) and compare every person, prop, fixture-character, and room layout against their references and any attached earlier frames so the sequence makes visual and story sense. Where something is unclear (a hand, a crowded part, a face), zoom in with view_image's x, y, width and height; look at the script (read_file) or other frames only when you need them. Be quick: judge from what you see, in few steps.
+Be strict about what a viewer would notice: a picture not in the script's art style (its Style line: a photographic background in a cartoon, a drawn face in a realistic film); a wrong count of limbs, fingers or faces; a character (human, animal, or object-character) who does not match their reference; a background that invents a conflicting version of a fixture-character or key prop instead of matching its ref or leaving its spot empty; broken continuity with earlier frames (changed room layout, lighting, outfits, or scale that makes no sense); a missing or extra person or prop; something duplicated, merged, floating or the wrong size; a pose or expression that does not fit the moment or the story; a shot with dialogue that is NOT a solo close-up of ONLY the speaker's face (more than the speaker in view, wide framing, or obscured mouth); an end frame that is not its start frame moved on; stray text, unwanted subtitles/captions, or glaring image distortion. Let small things pass (a fold of cloth, a detail far in the background). When in doubt about a body, face, or major continuity break, send it back. Then call give_verdict once, and reply with one line.`;
 const VIDEO_VERDICT_TOOL: ToolSpec = {
   name: 'give_video_verdict',
   description:
@@ -169,7 +169,7 @@ const VIDEO_VERDICT_TOOL: ToolSpec = {
       verdict: { type: 'string', enum: ['pass', 'redo'] },
       motion: { type: 'string', enum: ['good', 'frozen', 'jumpy', 'wrong'], description: 'Overall motion quality across the chronological frames' },
       transition: { type: 'string', enum: ['good', 'missed_start', 'missed_end', 'abrupt', 'no_target'], description: 'How well frame #1 matches start_image and the final frame reaches end_image (`no_target` when neither was given)' },
-      artifacts: { type: 'string', description: 'Visible frame-by-frame issues (extra/missing limbs or legs, warped face, flickering clothes, disappearing prop, stray text/watermark); "none" when clean' },
+      artifacts: { type: 'string', description: 'Visible frame-by-frame issues (extra/missing limbs or legs, warped face, flickering clothes, disappearing prop, unwanted burnt-in subtitles/captions, stray text/watermark); "none" when clean' },
       notes: { type: 'string', description: 'What you observed across the timeline, and (for redo) exactly what to change when regenerating' },
     },
   },
@@ -177,9 +177,9 @@ const VIDEO_VERDICT_TOOL: ToolSpec = {
 const VIDEO_REVIEWER_ROLE = `
 
 You are a video reviewer: the main agent generated a video clip and split it into evenly spaced chronological frames (#1 opening → middle frames → last frame, plus a labelled contact sheet when available). You look and read; you do not make or change anything.
-Your job is to catch broken videos before the viewer sees them: frozen or static clips where nothing moves, clips that ignore start_image or fail to animate smoothly to end_image (teleporting, morphing wildly, or jumping on the last frame), extra limbs or extra animal legs appearing mid-motion, melted/distorted faces, swapped/drifting characters or outfits, disappearing props, or stray text/watermarks.
+Your job is to catch broken videos before the viewer sees them: frozen or static clips where nothing moves, clips that ignore start_image or fail to animate smoothly to end_image (teleporting, morphing wildly, or jumping on the last frame), extra limbs or extra animal legs appearing mid-motion, melted/distorted faces, swapped/drifting characters or outfits, disappearing props, unwanted burnt-in subtitles/captions or bottom text bars, or stray text/watermarks.
 How to look: the contact sheet and/or individual frames (plus start_image and optional end_image when provided) are attached to your task in order. Inspect any suspicious frame closer with view_image (and zoom with x, y, width, height on hands, faces, or limbs when unsure). Keep in mind you cannot hear the audio track from PNG frames — check the reported audio stream metadata instead.
-Be strict on real viewer-noticeable defects (frozen video, wrong action, failed start→end transition, extra limbs/legs, distorted faces, wrong character/style). Ignore minor natural motion blur during fast movement or tiny background texture jitter. Call give_video_verdict once, then reply with one line.`;
+Be strict on real viewer-noticeable defects (frozen video, wrong action, failed start→end transition, extra limbs/legs, distorted faces, wrong character/style, unwanted burnt-in subtitles/captions, or a talking shot that shows multiple people instead of a solo close-up of the speaker). Ignore minor natural motion blur during fast movement or tiny background texture jitter. Call give_video_verdict once, then reply with one line.`;
 const KEEP_RECENT_TURNS = 8;
 /** How much of a step's thinking the saved conversation keeps (for the chat; the model never reads it again). */
 const MAX_KEPT_THINKING = 20_000;
@@ -271,8 +271,8 @@ const KEEP_IMAGE_TURNS = 3;
 const KEEP_IMAGE_TURNS_FOUND = 8;
 
 /** How to make media: only when the media service's tools are there. */
-const MEDIA_MAKE_GUIDE = `- generate_image, edit_image (AI semantic edits via the editing default + instant Canvas crop/resize/pad/rotate/flip/adjust/layers/texts/title cards), generate_video, generate_speech, create_voice, generate_music and generate_sound_effect make and edit media; video_project persists a JSON timeline for surgical scene/frame/audio/overlay edits with undo, media_compose mixes clips/audio/overlays, inspect_video/check_lipsync/review_video verify motion & mouth sync, apply_lipsync repairs dialogue clips, remove_background makes cutouts, upscale_image/upscale_video enlarge 2×/4×, rename_file moves/renames files (auto-updating project.json paths), copy_file backs up binary takes. STRONGLY RECOMMENDED: omit \`model\` to use the user's defaults (OAIY auto-routes text-to-image vs editing defaults when \`reference_images\` or \`edit_image\` is used).
-  Prompt images concretely (framing, separated limbs, expressive face, lighting, ONE unambiguous style — never contradictory hybrids like "cartoon-realistic" that split wide shots and close-ups into different mediums!) and check with view_image. For any multi-shot video/story: ALWAYS generate each recurring character's reference image FIRST (\`frame: "character"\`, full length, neutral, blank white background) and empty scene backgrounds (\`frame: "background"\`), then pass the background + EVERY visible character's reference image in \`reference_images\` when generating each shot frame for visual consistency! Call \`generate_video\` ONE clip at a time (never batch multiple video jobs at once). Prompt videos (<= 5 s) with 1–2 chronological physical motion beats starting from what the start frame actually shows + camera + explicit ambience/SFX (leave native audio ON for frame-synced Foley like pen clicks, stamps, mug clinks; set \`audio: false\` only when silent). \`end_image\` is optional. Reuse a clip's last frame (\`save_last_frame\` / \`video_frames\` \`last: true\`) for continuous shots. For dialogue: save each speaker's voice once with \`create_voice\`, frame them solo in close-up, pass \`say\` + \`voice\` directly (do NOT also pre-generate the same line with \`generate_speech\`, or if you did, pass that file as \`soundtrack\` + \`transcript\`), OMIT \`seconds\` so lines never cut off mid-sentence, and put SPEAKING FIRST in the prompt (if a silent reaction comes before the line, pass \`audio_offset\` in seconds so lips match the actual audio!).
+const MEDIA_MAKE_GUIDE = `- generate_image, edit_image (AI edits + instant Canvas crop/resize/adjust/layers/title cards), generate_video, generate_speech, create_voice, generate_music, generate_sound_effect, video_project, media_compose, inspect_video, check_lipsync, apply_lipsync, review_frame, review_video, remove_background, upscale_image/upscale_video, rename_file and copy_file handle media creation and editing. Omit \`model\` to use the user's defaults (OAIY auto-routes T2I vs editing defaults when \`reference_images\` or \`edit_image\` is used).
+  Prompt images concretely (framing, separated limbs, expressive face, lighting, ONE unambiguous style — never contradictory hybrids like "cartoon-realistic") and check with view_image/review_frame. For any multi-shot story: make EVERY character's reference image FIRST (\`frame: "character"\`, blank white background — including sentient/object characters like a talking fridge or robot), then scene backgrounds (\`frame: "background"\` — if a character or key prop is a room fixture, pass its ref in \`reference_images\` or leave its spot empty so the background never invents a different one), then shot frames passing background + every visible character ref in \`reference_images\`. Generate videos ONE clip at a time (<= 5 s, 1–2 motion beats + camera + sound; for dialogue pass \`say\` + \`voice\` OR \`soundtrack\` + \`transcript\`, OMIT \`seconds\`, speak FIRST or pass \`audio_offset\`).
 `;
 /** How to make a 3D model: only when the 3D model tool is there. */
 const MODEL3D_GUIDE = `- generate_3d_model makes a 3D model (a GLB mesh) of one object from a picture of it: a 3D asset for a game, a scene or a product page. Make the picture first with generate_image: the object alone, the whole of it in view and centred, on a plain background (the service may remove any background, as generate_3d_model says), in soft even light, from a three-quarter view (its front and one side visible), with no text and no other objects; look at it with view_image and make it again if it is off. Then make the model from it with generate_3d_model, and look at it before using it: preview_screenshot with the model's path shows it from four sides in one image (yaw and pitch show it from any other angle); make it again, from a better picture, if it is off. To use it, put it in a SoftN app's assets/ folder and show it with a Scene3D (the app guide has the syntax), or render it in an interactive web page using the bundled offline Three.js with GLTFLoader/GLTFExporter (the web guide has the syntax).
@@ -283,9 +283,9 @@ const VIDEO_SCRIPT_GUIDE = `- Every video the user asks for is made from a plan 
   The script has these parts, under these headings (a reviewer finds each picture's and clip's part of the script by them):
   ## Premise: what the video is about, in a few sentences: who wants what, what stands in their way (or the comedic twist), and how it ends. Every scene moves this story on; nothing happens at random.
   ## Style: the look of the whole video, from what the user asked for (a cartoon, anime, a realistic film, a painting…; realistic when they did not say): pick ONE consistent medium (never contradictory mixes like "cartoon-realistic", which turn wide shots into 2D drawings and close-ups into live-action!), with line/shading, colour palette and lighting, ending in one Style line. Every picture's prompt ends with that Style line, word for word: references, backgrounds, and every frame.
-  ## Characters: every person or animal in the story (anything alive is a character, never a prop), and any part of one seen on its own (a hand reaching in, a paw) belongs to its character: described in their look and shown in their frames, never made as a prop. For each, their look (face, age, build, hair, clothes: the same in every frame), their voice (for create_voice), and what they want. For recurring characters seen across multiple cut shots, their reference image shows only them, full length, facing the camera with a neutral expression, on a blank white background with nothing else in it: the frames give them their place and their expressions. It is a reference, never a frame. A character from a picture the user gave says so (From: uploads/NAME.jpg), and their look describes that person as the picture shows them; their reference image is then made from it (the user's picture as reference_images): the same person, recognisably, in the video's Style.
+  ## Characters: every person, animal, or sentient/speaking object in the story (anything that acts or speaks — including a talking fridge, robot, or living prop — is a character, never a plain prop), and any part of one seen on its own (a hand reaching in, a paw) belongs to its character: described in their look and shown in their frames, never made as a prop. For each, their look (face/design, age, build, hair/colour, clothes: the same in every frame), their voice (for create_voice), and what they want. For recurring characters seen across multiple cut shots, their reference image shows only them, full length/whole object, facing the camera with a neutral expression, on a blank white background with nothing else in it: the frames give them their place and their expressions. It is a reference, never a frame. A character from a picture the user gave says so (From: uploads/NAME.jpg), and their look describes that person as the picture shows them; their reference image is then made from it (the user's picture as reference_images): the same person, recognisably, in the video's Style.
   ## Props: every non-living object (a thing, a vehicle, a piece of furniture; never a body part, a person or an animal) that is featured across more than one shot or matters to the story, with its look (shape, size, colour, material, markings), so it never changes. Each key recurring prop gets a reference image of its own, alone on a blank white background (skip separate reference sheets for minor background clutter). A prop or a place from a picture the user gave is made from that picture the same way (From: uploads/NAME.jpg).
-  ## Scene 2: a title (one heading per scene, numbered from 1): where and when it is, what happens and why it matters to the story, in a line or two, and a Background line: the empty place as a prompt for generate_image (the setting, its light and time of day, the props that stay in it), with no people in it. Then its shots, each at most 5 seconds and numbered on through the whole script, written out like this:
+  ## Scene 2: a title (one heading per scene, numbered from 1): where and when it is, what happens and why it matters to the story, in a line or two, and a Background line: the empty place as a prompt for generate_image (the setting, its light and time of day, the fixtures that stay in it), with no people in it. Important for fixture-characters (e.g. a talking fridge in a kitchen): either include that character's reference image in \`reference_images\` when generating the background so the exact same character is built into the room, OR leave its spot clearly empty in the Background line (e.g. "empty corner where the fridge will stand, no refrigerator") so the background never invents a different one! Then its shots, each at most 5 seconds and numbered on through the whole script, written out like this:
      ### Shot 3 (scene 2, 4 s)
      Joins: cut (a new framing, place or moment), or continuous from shot 2 (the motion flows on, unbroken, from where shot 2 ends).
      Start frame: the picture it opens on, as a prompt for generate_image (the place, who is in it and where, their pose, each face's expression as the moment calls for it — never left neutral unless deadpan fits the beat — the props in view, the framing and the light); or "the last frame of shot 2" for a continuous shot; or "none (text-to-video)" for pure B-roll.
@@ -295,17 +295,24 @@ const VIDEO_SCRIPT_GUIDE = `- Every video the user asks for is made from a plan 
      Sound: effects, music, or \`audio: false\` (silent clip for custom layering in media_compose), or none.
   Cut or continuous is your choice, shot by shot. Make a shot continuous when one unbroken action, reaction build-up, or camera move runs longer than one clip (a walk, a slow double-take turning into panic, a multi-beat gag, a second sentence of dialogue in the same angle): its Start frame line is "the last frame of shot N", captured straight from the end of clip N via \`save_last_frame\` or \`video_frames\` (\`last: true\`), and its Video line carries the motion right on from there. Cut when the framing, place, speaker or comic beat snaps (e.g. wide setup → close-up reaction). A scene may mix both.
   Write the script with append_file, one part per call (premise, characters and props, then each scene with its shots). Plan enough real shots for the requested runtime up front (e.g. ~60 s needs ~11–12 shots × 5 s, not 8 shots padded with 6 s title cards and dead freeze frames!). Then read it all back and revise it with edit_file until: the story holds together; every scene has Background and every shot all six lines; Start frame poses match where Video motion begins (never ask someone to "grab" a prop they already hold, and avoid extreme full-body desk-vaults in wide shots); each Dialogue is one short punchy sentence (<= 12 words) spoken by one person alone in close-up, starting immediately (or with explicit \`audio_offset\` after a reaction beat); the Style line is consistent and ends every picture prompt. Initialize \`video/NAME/project.json\` with \`video_project\` (\`action: "init"\`, auto-importing \`script.md\`) so every scene, seed, prompt, dialogue line, and audio track persists for surgical follow-up edits.
-  Only then make it, in this order. Every picture saved in the video's folder is reviewed as soon as it is made, before anything else: a reviewer looks at it, its reference images, the pictures before it and the script, and passes it or sends it back saying what is wrong. Give generate_image \`frame\` (and \`shot\` for a start or end frame, \`scene\` for a background) so the review checks it against the right part of the script. A picture sent back is made again at the same path, fixing what the review said; after 3 tries the best may be taken with review_frame and accept. No new picture is made while one waits for its review, and a frame is animated only once it has passed.
+  Only then make it, in this order. Every picture saved in the video's folder is reviewed as soon as it is made, before anything else: a reviewer looks at it, its reference images, earlier passed shot frames for continuity, and the script, and passes it or sends it back saying what is wrong. Give generate_image \`frame\` (and \`shot\` for a start or end frame, \`scene\` for a background) so the review checks it against the right part of the script. Even if a picture passes, you can refine it with \`edit_image\`, recreate it at the same path with \`generate_image\`, or call \`review_frame\` (with optional \`compare_with\` earlier frames) for a better take. A picture sent back is made again at the same path (or fixed in place with \`edit_image\`), fixing what the review said; after 3 tries the best may be taken with review_frame and accept. No new picture is made while one waits for its review, and a frame is animated only once it has passed.
   Every generate_image prompt below ends with the script's Style line.
-  a. Each character's reference image (frame: character; neutral expression, blank white background) and saved voice, and each key prop's reference image (frame: prop; blank white background).
-  b. Each scene's background (frame: background, scene: its number), from its Background line, with no people in it. A place seen in an earlier scene looks the same: give that scene's background as a reference image.
-  c. Then shot by shot, in order. Its start frame (frame: start, shot: its number), from its Start frame line, made new with generate_image from the scene's background and the reference images of the characters and props in view as reference_images (as many as the image model takes: the background and the characters first). Never use a character's or prop's reference image itself as a frame. A continuous shot instead starts on the last frame the clip it continues really ended on, so the motion flows on: once that clip passes verification, take its exact last frame with \`save_last_frame\` or \`video_frames\` (\`last: true\`, optionally \`save_as\`) and use it straight as this shot's \`start_image\` (it needs no frame review). When this shot has an End frame line (not "none"), make its optional end frame (frame: end, shot: its number) by editing the start frame: give the start frame as the first reference image (then the characters and props in view), and say in the prompt only what changes; everything else stays as it is.
-  d. Then each shot's clip ONE AT A TIME (never parallel). Pass \`shot\`, \`start_image\`, optional \`end_image\`, optional \`save_last_frame\`, and its Video and Dialogue lines (for dialogue use \`say\` + \`voice\` OR pre-generated \`soundtrack\` + \`transcript\` — never both — and OMIT \`seconds\` so speech never cuts off; put speaking FIRST in the prompt or pass \`audio_offset\`). Every clip is auto-checked for motion, action peaks, freezes, audio cutoff, and lip-sync (\`inspect_video\` / \`check_lipsync\` / \`review_video\`). Choose the fastest surgical auto-fix for any problem: (i) lip-sync off (\`voice_over\` / \`delayed\` / \`truncated\`) → \`apply_lipsync\` (keeps exact audio track); (ii) minor end/start distortion, wide framing, dead pause, pacing, or colour mood → instant \`video_project\` \`edit_timeline\` (\`trim_end\` / \`trim_start\`, \`crop\`, \`zoom\` Ken Burns, \`speed\`, \`reverse\`, \`adjust\`) with zero GPU wait; (iii) one wrong prop/outfit/expression inside a frame → \`edit_image\` (or \`video_project\` \`edit_scene_frame\` with \`regenerate: true\`); (iv) broken motion or frozen clip → back up a decent take with \`copy_file\` if unsure, then \`video_project\` \`regenerate_scene\` (new seed / clearer prompt), staying within \`revision_budget\` (default 3; after retries accept the best take with \`review_video\` \`accept: true\`).
-  e. When every shot passes, polish and assemble via \`project.json\`: save ambience, music or SFX tracks (\`video_project\` \`edit_audio\`, anchoring every SFX with \`at_clip\` + \`anchor: "motion_peak"\` + \`align_peak: true\`, with optional \`pan\`/\`speed\`/\`muted\`/\`duck\`), add intentional transitions (\`cut\`, \`crossfade\`, \`fade_black\`, \`fade_white\`, \`wipe_*\`, \`slide_*\`, \`zoom_in\`), comedic pacing effects (crash-\`zoom\`, slow-mo \`speed: 0.5\`, \`reverse: true\`, B&W flashback \`adjust\`), optional brief crisp title/end cards (\`edit_image\` \`create\` + \`texts\`, 1.5–2 s — never long padding!), and burnt-in captions (\`edit_overlay\` \`auto_captions\` + optional \`export_subtitles\` \`.srt\`/\`.vtt\`) when helpful or requested. Render \`render_preview\`, inspect it with \`inspect_video\` (and \`view_image\` on \`sheet: true\` if vision-enabled) to catch glitches/cutoffs/pacing issues, tweak only what needs fixing (\`undo\` reverts any bad timeline edit), then run full \`render\` (or \`media_compose\`); trim the first frame of each continuous clip (start: 0.04) so the shared frame never shows twice. Organize/rename files anytime with \`rename_file\` (it auto-updates every path inside \`project.json\`). For follow-up edits ("make Sue more sarcastic", "change shot 3 to a close-up"), inspect \`project.json\` (\`status\`) and update ONLY the affected scene/track/overlay and re-render!
+  a. Each character's reference image (frame: character; neutral expression, blank white background) and saved voice, and each key prop's reference image (frame: prop; blank white background) — including sentient/object characters like a talking fridge or robot (call \`create_voice\` for every speaking character). Every character reference goes through a review step right after creation (visual review + sheet check): if anything looks off (wrong appearance, cluttered non-white background, clipped edges, or inconsistent art style across the cast), recreate it at the same path with \`generate_image\` (clearer prompt / new seed) or refine it with \`edit_image\` before proceeding!
+  b. Each scene's background (frame: background, scene: its number), from its Background line, with no people in it. If a character or key prop is a fixture of the room (e.g. a fridge-character in a kitchen), pass its reference image in \`reference_images\` so the exact same item is built into the background, OR leave its spot clearly empty so the background never invents a conflicting version. A place seen in an earlier scene looks the same: pass that earlier background as a reference image. Then create the **Concept storyboard FIRST** (\`frame: "storyboard"\`, \`shot: "N"\`) BEFORE rendering final shot frames or video clips: make concept images across every planned shot/stage (\`storyboard/shot1-concept.png\`, \`storyboard/shot2-concept.png\`, … plus \`storyboard/shotN-end-concept.png\` for any shot with a guided start→end pose/reveal) **passing \`reference_images\` with the scene background and visible character reference image(s)** (talking shots: solo close-up with ONLY that speaker's ref + background; end concepts: \`storyboard/shotN-concept.png\` + background + visible character refs) so the concept storyboard matches your actual characters and setting from the start (fast, skips heavy review, NEVER animated directly).
+  c. Then shot by shot, in order. Its start frame (frame: start, shot: its number), from its Start frame line, made new with generate_image from the scene's background — plus (right before animating Shot N!) this shot's storyboard concept (\`storyboard/shotN-concept.png\`), the previous clip's auto-captured last frame (\`frames/shot{N-1}-last.png\`, when continuing the same scene; omit when cutting to a brand-new scene), and the reference images of the characters and props in view as reference_images (as many as the image model takes: storyboard concept, previous frame/background and the characters first). Never use a character's or prop's reference image itself as a frame. Never animate a raw storyboard concept directly either. Review each new start frame and use \`edit_image\` to remove any unwanted extra objects, duplicate fixtures, or clutter (or recreate it with \`generate_image\`) BEFORE animating. A continuous shot instead starts on the last frame the clip it continues really ended on, so the motion flows on: once that clip passes verification, take its exact last frame with \`save_last_frame\` (or the auto-captured \`frames/shot{N-1}-last.png\` / \`video_frames\` with \`last: true\`) and use it straight as this shot's \`start_image\` (it needs no frame review). When this shot has an End frame line (not "none" — ONLY when the shot needs a guided start→end pose, reveal or transformation; skip for open reactions/dialogue), make its optional end frame (frame: end, shot: its number) by editing the start frame: give the start frame as the first reference image (plus \`storyboard/shotN-end-concept.png\` if made, and the characters and props in view), and say in the prompt only what changes; everything else stays as it is. Clean up any stray clutter on the end frame with \`edit_image\` before animating.
+  d. Then each shot's clip ONE AT A TIME (never parallel). Pass \`shot\`, \`start_image\`, optional \`end_image\` (when made for start→end interpolation), optional \`save_last_frame\`, and its Video line. **DIALOGUE RULE (REQUIRED)**: for EVERY shot with a \`Dialogue:\` line (not \`none\`), ALWAYS pass \`say\` + \`voice\` (from \`create_voice\`) — OR pre-generated \`soundtrack\` + \`transcript\` (never both) — and OMIT \`seconds\` and \`audio: false\` so speech is baked in with synced lips! Put speaking FIRST in \`prompt\` (or pass \`audio_offset\`). Each clip auto-captures \`frames/shotN-last.png\` so Shot N+1 can either continue straight from that last frame, reference it for a same-scene cut, or cut to a brand-new scene entirely! Every clip is auto-checked for motion, action peaks, freezes, audio cutoff, and lip-sync (\`inspect_video\` / \`check_lipsync\` / \`review_video\`). You retain FULL control at any stage — even during or after video generation you can edit or recreate any scene's image (\`edit_image\` or \`video_project\` \`edit_scene_frame\` with \`prompt\` or \`recreate: true\`) and re-animate just that shot (\`regenerate: true\` / \`regenerate_scene\`). Choose the fastest surgical auto-fix for any problem: (i) lip-sync off (\`voice_over\` / \`delayed\` / \`truncated\`) → \`apply_lipsync\` (keeps exact audio track); (ii) minor end/start distortion, wide framing, dead pause, pacing, or colour mood → instant \`video_project\` \`edit_timeline\` (\`trim_end\` / \`trim_start\`, \`crop\`, \`zoom\` Ken Burns, \`speed\`, \`reverse\`, \`adjust\`) with zero GPU wait; (iii) flawed frame or wrong detail → \`edit_image\` or \`video_project\` \`edit_scene_frame\` (\`prompt\` or \`recreate: true\`, optional \`regenerate: true\`); (iv) broken motion or frozen clip → back up a decent take with \`copy_file\` if unsure, then \`video_project\` \`regenerate_scene\` (new seed / clearer prompt), staying within \`revision_budget\` (default 3; after retries accept the best take with \`review_video\` \`accept: true\`).
+  e. When every shot passes, polish and assemble via \`project.json\`: save ambience, music or SFX tracks (\`video_project\` \`edit_audio\`, anchoring every SFX with \`at_clip\` + \`anchor: "motion_peak"\` + \`align_peak: true\`, with optional \`pan\`/\`speed\`/\`muted\`/\`duck\`), add intentional transitions (\`cut\`, \`crossfade\`, \`fade_black\`, \`fade_white\`, \`wipe_*\`, \`slide_*\`, \`zoom_in\`), comedic pacing effects (crash-\`zoom\`, slow-mo \`speed: 0.5\`, \`reverse: true\`, B&W flashback \`adjust\`), and optional brief crisp title/end cards (\`edit_image\` \`create\` + \`texts\`, 1.5–2 s — never long padding!). **NO SUBTITLES BY DEFAULT**: NEVER add burnt-in subtitles or captions (\`edit_overlay\` \`auto_captions\` / \`export_subtitles\`) unless the user explicitly asks for subtitles or captions — keep generated video clean and free of on-screen text! Render \`render_preview\`, inspect it with \`inspect_video\` (and \`view_image\` on \`sheet: true\` if vision-enabled) to catch glitches/cutoffs/pacing issues, tweak only what needs fixing (\`undo\` reverts any bad timeline edit), then run full \`render\` (or \`media_compose\`); trim the first frame of each continuous clip (start: 0.04) so the shared frame never shows twice. Organize/rename files anytime with \`rename_file\` (it auto-updates every path inside \`project.json\`). For follow-up edits ("make Sue more sarcastic", "change shot 3 to a close-up"), inspect \`project.json\` (\`status\`) and update ONLY the affected scene/track/overlay and re-render!
   When something has to change as you make it (or a better joke emerges), change the script to match.
 `;
-/** The same in brief, for a window too small for the whole of it. */
-const VIDEO_SCRIPT_BRIEF = `- Plan and script videos first (update_plan + video/NAME/script.md + \`video_project\` \`init\` for \`project.json\` edits). Plan shot count for exact runtime (~5 s/shot). Headings: ## Premise, ## Style (ONE consistent style — never "cartoon-realistic" — repeated on every image), ## Characters, ## Props, ## Scene N, ### Shot N (scene N, X s): Joins, Start frame, End frame (optional), Video, Dialogue (<= 12 words, solo close-up), Sound. STRICT build order: (a) make EVERY character's reference image FIRST (\`frame:"character"\`, full length, neutral, blank white background) + \`create_voice\` + key prop refs; (b) empty scene backgrounds (\`frame:"background"\`); (c) ONLY THEN shot start frames (\`frame:"start"\`), ALWAYS passing the scene background + EVERY visible character's reference image in \`reference_images\` for consistency (never animate a character ref sheet directly; optional \`frame:"end"\` edits the start frame first in \`reference_images\`); (d) \`generate_video\` ONE clip at a time (for dialogue use \`say\`+\`voice\`, OMIT \`seconds\`, put speaking FIRST or pass \`audio_offset\`). Verify & auto-fix (\`inspect_video\`, \`check_lipsync\`, \`review_video\`): lips→\`apply_lipsync\`; tail warp/framing/pacing→instant \`edit_timeline\` (\`trim_end\`/\`crop\`/\`zoom\`/\`speed\`/\`adjust\`); small frame flaw→\`edit_image\`/\`edit_scene_frame\`; bad motion→\`regenerate_scene\` (backup good takes via \`copy_file\`). Polish via \`video_project\` (transitions, \`edit_image\` title cards, \`edit_overlay\`/\`auto_captions\`, SFX \`at_clip\`+\`motion_peak\`+\`align_peak:true\`, \`undo\` if needed), \`render_preview\`→check→\`render\`.
+/** Concise, self-contained video workflow for local models (`discoverTools`) and tight windows (call `find_tools` for full tool parameters & recipes). */
+const VIDEO_SCRIPT_BRIEF = `- Plan and script videos first (\`update_plan\` + \`video/NAME/script.md\` + \`video_project\` \`init\`). Plan ~5 s/shot for the target runtime; omit \`model\` to use defaults.
+  Headings: \`## Premise\`, \`## Style\` (ONE consistent style repeated on every image), \`## Characters\` (people, animals, AND object/fixture characters like a talking fridge), \`## Props\`, \`## Scene N\` (Background), \`### Shot N (scene N, X s)\`: Joins (\`cut\` or \`continuous from shot N-1\`), Start frame, End frame (optional target pose/reveal, else \`none\`), Video, Dialogue (<=12 words; **talking shots MUST be a solo close-up of ONLY the speaker's face**), Sound.
+  STRICT build order (every character ref, background, and final scene frame is reviewed — fix with \`edit_image\` or recreate at the same path with \`generate_image\` anytime!):
+  (a) Refs, review & voices FIRST: make EVERY character ref (\`frame:"character"\`, full body/object, neutral, pure white bg) — each is reviewed right after creation; recreate (\`generate_image\`) or refine (\`edit_image\`) if anything looks off! Also \`create_voice\` per speaker, key prop refs, and scene backgrounds (\`frame:"background"\`, \`scene:"N"\`; pass fixture-character refs in \`reference_images\` OR leave their spot empty).
+  (b) Concept storyboard FIRST (\`frame:"storyboard"\`, \`shot:"N"\`): map all shots/stages up front (\`storyboard/shotN-concept.png\`, optional \`shotN-end-concept.png\`) **passing \`reference_images\` with scene bg + visible character ref(s)** (talking: ONLY speaker ref + bg; end concept: start concept + bg + refs). Fast guides — NEVER animate raw storyboards!
+  (c) Shot-by-shot (Shot 1 → N): (1) Start frame: \`continuous\` reuses \`frames/shot{N-1}-last.png\` (trim \`start:0.04\`); \`cut\` generates \`frame:"start"\` passing \`storyboard/shotN-concept.png\` + prev \`shot{N-1}-last.png\` (omit on new scene) + bg + visible character ref(s) (talking: solo close-up, ONLY speaker ref). Clean clutter with \`edit_image\` before animating. (2) Optional \`frame:"end"\` (only for guided pose/reveal): edit \`shotN-start.png\` (first in \`reference_images\`) + optional \`shotN-end-concept.png\` + refs. (3) Animate ONE AT A TIME via \`generate_video\` (\`start_image\` + optional \`end_image\`; auto-captures \`frames/shotN-last.png\`; checked via \`review_video\`/\`inspect_video\`/\`check_lipsync\`). **DIALOGUE REQUIRED**: on every \`Dialogue:\` shot pass \`say\`+\`voice\` (or \`soundtrack\`+\`transcript\`), omit \`seconds\`/\`audio:false\`, speak FIRST or pass \`audio_offset\`.
+  (d) Assemble via \`video_project\` (SFX \`at_clip\`+\`motion_peak\`+\`align_peak:true\`, **NO subtitles/captions unless asked**, \`render_preview\` → check → \`render\`; \`rename_file\` updates \`project.json\`; \`undo\` reverts).
+  Auto-fix cheat-sheet: bad frame → \`edit_image\`/\`edit_scene_frame\` (\`prompt\`/\`recreate:true\`, optional \`regenerate:true\`); lip-sync → \`apply_lipsync\`; tail/framing/pacing → \`edit_timeline\` (\`trim_end\`/\`crop\`/\`zoom\`/\`speed\`/\`adjust\`); bad motion → \`copy_file\` backup then \`regenerate_scene\`. Call \`find_tools\` for full tool recipes.
 `;
 /** How to edit media: only when the editing tools are there. */
 /** For the main agent of a video of several scenes: each scene made by a sub-agent, so its own conversation stays short (and each step quick). */
@@ -354,7 +361,7 @@ const HEARD_BY_REVIEWER = '[The user sent this while you reviewed the picture (t
 /** The tools that make a picture, a clip or a sound: before the first after a video's script is written, the script is checked against the request. */
 const MAKE_TOOLS = new Set(['generate_image', 'generate_video', 'generate_speech', 'generate_music', 'generate_sound_effect', 'generate_3d_model', 'create_voice']);
 
-const MEDIA_EDIT_GUIDE = `- Image, video & timeline editing toolkit (in-browser): \`edit_image\` (semantic AI edits via default edit model AND instant Canvas title cards, crop, resize, pad/aspect, rotate, flip, color grade/blur/vignette, layer compositing, wrapped text, png/jpg/webp export), \`video_project\` (persistent \`project.json\` timeline with rolling \`undo\`: \`init\`, \`status\`, \`update_meta\`, \`replace_scene\`, \`edit_scene_frame\` [edit a scene's frame + optional \`regenerate: true\` keeping dialogue!], \`regenerate_scene\`, \`edit_timeline\` [\`update|reorder|move|swap|duplicate|rename|split|insert|remove|enable|disable|batch\`; trim, hold, \`speed\`, \`reverse\`, \`crop\`, \`zoom\` Ken Burns, \`rotate\`, \`flip\`, \`adjust\`, \`mute\`, transitions \`cut|crossfade|fade_black|fade_white|wipe_left|wipe_right|slide_left|slide_right|zoom_in\`], \`edit_audio\` [\`muted\`, \`speed\`, \`reverse\`, \`pan\`, \`new_id\`, peak-synced SFX], \`edit_overlay\` [text/subtitles/lower-thirds + \`auto_captions\` + image/logo/PiP], \`export_subtitles\` [.srt/.vtt], \`render_preview\`, \`render\`), \`inspect_video\`, \`check_lipsync\`, \`apply_lipsync\`, \`media_info\`, \`video_frames\`, \`video_split\`, \`media_compose\` (direct timeline mix with effects/overlays, or video-to-.wav/.m4a audio extraction), \`rename_file\` (auto-syncs all paths inside \`project.json\`), \`copy_file\` (backup takes), and \`review_video\`. Continuous shots: save clip N's last frame as clip N+1's \`start_image\` and trim \`start: 0.04\`.
+const MEDIA_EDIT_GUIDE = `- Image, video & timeline editing toolkit (in-browser): \`edit_image\` (semantic AI edits via default edit model AND instant Canvas title cards, crop, resize, pad/aspect, rotate, flip, color grade/blur/vignette, layer compositing, wrapped text, png/jpg/webp export), \`video_project\` (persistent \`project.json\` timeline with rolling \`undo\`: \`init\`, \`status\`, \`update_meta\`, \`replace_scene\`, \`edit_scene_frame\` [edit a scene's frame + optional \`regenerate: true\` keeping dialogue!], \`regenerate_scene\`, \`edit_timeline\` [\`update|reorder|move|swap|duplicate|rename|split|insert|remove|enable|disable|batch\`; trim, hold, \`speed\`, \`reverse\`, \`crop\`, \`zoom\` Ken Burns, \`rotate\`, \`flip\`, \`adjust\`, \`mute\`, transitions \`cut|crossfade|fade_black|fade_white|wipe_left|wipe_right|slide_left|slide_right|zoom_in\`], \`edit_audio\` [\`muted\`, \`speed\`, \`reverse\`, \`pan\`, \`new_id\`, peak-synced SFX], \`edit_overlay\` [text/lower-thirds/image/logo/PiP; \`auto_captions\` ONLY when user asks for subtitles], \`export_subtitles\` [.srt/.vtt], \`render_preview\`, \`render\`), \`inspect_video\`, \`check_lipsync\`, \`apply_lipsync\`, \`media_info\`, \`video_frames\`, \`video_split\`, \`media_compose\` (direct timeline mix with effects/overlays, or video-to-.wav/.m4a audio extraction), \`rename_file\` (auto-syncs all paths inside \`project.json\`), \`copy_file\` (backup takes), and \`review_video\`. Continuous shots: save clip N's last frame as clip N+1's \`start_image\` and trim \`start: 0.04\`.
   Auto-fix cheat-sheet (use automatically whenever a review or check flags an issue — pick the fastest surgical fix first!): small object/color/text/expression flaw in a frame → \`edit_image\` or \`edit_scene_frame\`; bad lip-sync/delay/audio cutoff → \`apply_lipsync\`; warped tail/head frame, framing too wide, dead hold, speed or mood → instant \`video_project\` \`edit_timeline\` (\`trim_end\`, \`crop\`, \`zoom\`, \`speed\`, \`reverse\`, \`adjust\`); broken motion or frozen clip → \`copy_file\` backup then \`regenerate_scene\`; accidental timeline change → \`video_project\` \`undo\`.
 `;
 
@@ -553,7 +560,7 @@ function withoutWords(schema: unknown): unknown {
 const FIND_TOOLS: ToolSpec = {
   name: 'find_tools',
   description:
-    'Find tools for what your listed ones do not do (pictures, video, sound, apps and web pages, screenshots, code, the web, OAIY\'s settings, the phone) in a few words, or a tool\'s whole description by its name: each with its parameters. Run one with use_tool. With no words, all their names.',
+    'Look up tools beyond your listed ones by task (e.g. "edit video", "review image", "lipsync", "audio") or exact tool name: returns full parameters and usage recipes. Run one with use_tool. Empty query lists all tools by category.',
   parameters: { type: 'object', properties: { query: { type: 'string' } } },
 };
 
@@ -1698,29 +1705,55 @@ export class Agent {
 
   /**
    * find_tools: the tools this agent may use but are not listed, whose names and descriptions hold the query's words
-   * (a name's the most), each with what it does and its parameters; with no words, all their names.
+   * (a name's the most), each with what it does, its parameters, and on-demand usage recipes; with no words, grouped by category.
    */
   private findTools(call: ToolCall): ToolResult {
     const listed = new Set(this.listed.map((t) => t.name));
     const usable = this.usable;
     const others = usable.filter((t) => !listed.has(t.name));
-    const names = others.map((t) => `${t.name} (${firstSentence(t.description)})`).join('; ');
+    const formatCatalog = (list: ToolSpec[]) => {
+      const groups: Array<[string, (n: string) => boolean]> = [
+        ['Images', (n) => /^(generate_image|edit_image|view_image|remove_background|upscale_image|generate_3d_model)$/.test(n)],
+        ['Video & Timeline', (n) => /^(generate_video|video_project|media_compose|upscale_video|video_frames|video_split|apply_lipsync)$/.test(n)],
+        ['Review & Inspect', (n) => /^(review_frame|review_video|inspect_video|check_lipsync|media_info)$/.test(n)],
+        ['Audio & Voice', (n) => /^(create_voice|generate_speech|generate_music|generate_sound_effect)$/.test(n)],
+        ['Apps & Web', (n) => /^(softn_|sqlite_|page_|preview_)/.test(n)],
+      ];
+      const used = new Set<string>();
+      const lines: string[] = [];
+      for (const [label, match] of groups) {
+        const items = list.filter((t) => match(t.name));
+        if (!items.length) continue;
+        for (const t of items) used.add(t.name);
+        lines.push(`${label}: ${items.map((t) => `${t.name} (${firstSentence(t.description)})`).join('; ')}`);
+      }
+      const rest = list.filter((t) => !used.has(t.name));
+      if (rest.length) lines.push(`Other: ${rest.map((t) => `${t.name} (${firstSentence(t.description)})`).join('; ')}`);
+      return lines.join('\n');
+    };
+    const recipeOf = (name: string) => (VIDEO_TOOL_RECIPES[name] ? `\n${VIDEO_TOOL_RECIPES[name]}` : '');
     const query = typeof call.input.query === 'string' ? call.input.query.trim().toLowerCase() : '';
     const words = query.split(/[^a-z0-9]+/).filter((w) => w.length > 1 && !QUERY_STOP.has(w));
     const said = (content: string): ToolResult => ({ id: call.id, name: call.name, content, isError: false });
-    if (!words.length) return said(`Your other tools: ${names}.\n\nfind_tools with what you need to do gives a tool's parameters; run it with use_tool.`);
-    // (a tool asked for by its name, a listed one's too: its whole description)
+    if (!words.length) {
+      return said(`Your other tools:\n${formatCatalog(others)}\n\nCall find_tools with a task or exact tool name for full parameters & usage recipes; run a tool with use_tool.`);
+    }
+    // (a tool asked for by its name, a listed one's too: its whole description + recipes)
     const defaultsBanner = (specs: ToolSpec[]) => {
       if (!specs.some((t) => MAKE_TOOLS.has(t.name) || t.name === 'edit_image')) return '';
       const note = mediaDefaultsNote(this.options.media?.());
       return note ? `${note}\n\n` : '';
     };
     const named = usable.find((t) => t.name === query.replace(/\s+/g, '_'));
-    if (named) return said(`${defaultsBanner([named])}${named.name}: ${named.description}\nParameters: ${JSON.stringify(named.parameters)}${listed.has(named.name) ? '' : '\n\nRun it with use_tool: {"name": "…", "arguments": {…}}.'}`);
+    if (named) {
+      return said(
+        `${defaultsBanner([named])}${named.name}: ${named.description}\nParameters: ${JSON.stringify(named.parameters)}${recipeOf(named.name)}${listed.has(named.name) ? '' : '\n\nRun it with use_tool: {"name": "…", "arguments": {…}}.'}`,
+      );
+    }
     const expanded = new Set(words);
     const SYNONYMS: Array<[RegExp, string[]]> = [
       [/^(subtitles?|captions?|srt|vtt)$/, ['overlay', 'auto_captions', 'export_subtitles', 'video_project', 'media_compose']],
-      [/^(watermark|logo|sticker|pip|badge|banner|lower|title)$/, ['edit_image', 'overlay', 'layers', 'texts']],
+      [/^(watermark|logo|sticker|pip|badge|banner|lower|title|card)$/, ['edit_image', 'overlay', 'layers', 'texts']],
       [/^(slowmo|slomo|slow|fast|speed|rewind|backwards?|reverse)$/, ['speed', 'reverse', 'video_project', 'media_compose']],
       [/^(flashback|monochrome|bw|noir|filter|grade|grading|color|colour|bright\w*|dark\w*|blur|sepia|vignette)$/, ['adjust', 'edit_image', 'video_project', 'media_compose']],
       [/^(closeup|punch|zoom|pan|ken|reframe|crop|resize|letterbox|pillarbox|aspect|rotate|flip)$/, ['crop', 'zoom', 'edit_image', 'video_project']],
@@ -1730,6 +1763,11 @@ export class Agent {
       [/^(transition|fade|wipe|slide|crossfade|cut)$/, ['transition', 'video_project', 'media_compose']],
       [/^(cutout|transparent|matte)$/, ['remove_background', 'edit_image']],
       [/^(extract|strip)$/, ['media_compose', 'video_frames']],
+      [/^(review|check|verify|consistency|continuity|compare|inspect|quality)$/, ['review_frame', 'review_video', 'view_image', 'inspect_video', 'check_lipsync']],
+      [/^(recreate|remake|retake|frame|scene|background|character|fixture|storyboard|concept|blocking|previous)$/, ['generate_image', 'edit_image', 'video_project', 'review_frame']],
+      [/^(remove|erase|clean|cleanup|clutter|artifact|object)$/, ['edit_image', 'remove_background', 'video_project']],
+      [/^(clip|animate|movie|timeline|assemble|compose|render|preview)$/, ['generate_video', 'video_project', 'media_compose']],
+      [/^(voice|speech|speak|tts|dialogue|sfx|sound|music|audio|ambience)$/, ['create_voice', 'generate_speech', 'generate_sound_effect', 'generate_music', 'video_project']],
       [/^(fix|repair|replace|redo|regenerate|swap|reorder|trim|split|rename)$/, ['video_project', 'edit_image', 'apply_lipsync']],
     ];
     for (const w of words) {
@@ -1748,10 +1786,12 @@ export class Agent {
       .filter((x) => x.score > 0)
       .sort((a, b) => b.score - a.score);
     const scored = allScored.slice(0, 6);
-    if (!scored.length) return said(`No tool matches "${query}". Your other tools: ${names}.`);
-    const found = scored.map(({ t }) => `${t.name}: ${t.description}\nParameters: ${JSON.stringify(t.parameters)}`).join('\n\n');
+    if (!scored.length) return said(`No tool matches "${query}".\n\nYour other tools:\n${formatCatalog(others)}`);
+    const found = scored
+      .map(({ t }) => `${t.name}: ${t.description}\nParameters: ${JSON.stringify(t.parameters)}${recipeOf(t.name)}`)
+      .join('\n\n');
     const more = allScored.slice(6).map((x) => x.t.name);
-    const moreNote = more.length ? `\n\nAlso matched (call find_tools with exact name for parameters): ${more.join(', ')}.` : '';
+    const moreNote = more.length ? `\n\nAlso matched (call find_tools with exact name for parameters & recipes): ${more.join(', ')}.` : '';
     return said(`${defaultsBanner(scored.map((x) => x.t))}${found}${moreNote}\n\nRun one with use_tool: {"name": "…", "arguments": {…}}.`);
   }
 
@@ -1807,7 +1847,7 @@ export class Agent {
     return guideTopics(new Set(this.usable.map((t) => t.name)));
   }
 
-  /** A guide's text, for the tools there are (a small window gets the video guide in brief). */
+  /** A guide's text, for the tools there are (local/tight windows get one lean, non-redundant guide; `find_tools` gives full parameters & recipes on demand). */
   private guideText(topic: GuideTopic, names: Set<string>): string {
     const has = (name: string) => names.has(name);
     const edit = has('media_compose') || has('edit_image') ? MEDIA_EDIT_GUIDE : '';
@@ -1816,14 +1856,18 @@ export class Agent {
     if (topic === 'document') return DOCUMENT_GUIDE;
     const hasMake = [...MAKE_TOOLS].some((n) => has(n));
     const defaultsLine = hasMake ? mediaDefaultsNote(this.options.media?.()) : '';
-    const make = hasMake ? `${defaultsLine ? `- ${defaultsLine}\n` : ''}${MEDIA_MAKE_GUIDE}${has('generate_3d_model') ? MODEL3D_GUIDE : ''}` : '';
-    if (topic === 'media') return make + edit;
-    if (!has('generate_video')) return make + edit;
-    // (where the tools are found or on a tight window, in brief too: a local model reads its every token)
+    const defaultsHeader = defaultsLine ? `- ${defaultsLine}\n` : '';
+    const make = hasMake ? `${defaultsHeader}${MEDIA_MAKE_GUIDE}${has('generate_3d_model') ? MODEL3D_GUIDE : ''}` : '';
+    if (topic === 'media') return this.discovering ? make : make + edit;
+    if (!has('generate_video')) return this.discovering ? make : make + edit;
+    // Where tools are found on demand (or on a tight window), return ONE clean unified brief instead of triplicating tool flags.
     const provider = this.options.provider();
     const wideWindow = !provider || this.window(provider) >= 32_000;
-    const script = has('media_compose') && wideWindow && !this.discovering ? VIDEO_SCRIPT_GUIDE : VIDEO_SCRIPT_BRIEF;
-    return make + script + (has('media_compose') && this.canDelegate ? VIDEO_DELEGATE_GUIDE : '') + edit;
+    const fullVideo = has('media_compose') && wideWindow && !this.discovering;
+    if (!fullVideo) {
+      return `${defaultsHeader}${VIDEO_SCRIPT_BRIEF}${has('media_compose') && this.canDelegate ? VIDEO_DELEGATE_GUIDE : ''}`;
+    }
+    return make + VIDEO_SCRIPT_GUIDE + (has('media_compose') && this.canDelegate ? VIDEO_DELEGATE_GUIDE : '') + edit;
   }
 
   /** The guide tool: the guide joins the instructions (from the next step on). */
@@ -2257,8 +2301,8 @@ ${personInstructionsText(own)}` : ''}`;
       emit({ type: 'agent_task', callId, id, title, state: 'done', result: `${outcome.verdict === 'pass' ? 'passed' : 'sent back'}: ${outcome.notes}` });
       lines.push(
         outcome.verdict === 'pass'
-          ? `Review of /${picture.path}: passed. ${outcome.notes}`
-          : `Review of /${picture.path}: sent back (try ${redos} of ${MAX_REDOS}). ${outcome.notes}\nFix it at the same path: use edit_image for a targeted fix (change one object/color/expression via \`prompt\`, or instant \`crop\`/\`adjust\`/\`texts\`), OR remake it from scratch with generate_image (clearer prompt, reference_images, or another seed)${redos >= MAX_REDOS ? `; or, if this is the best of the tries, take it with review_frame and accept, noting what is still off` : ''}. It cannot be animated until it passes.`,
+          ? `Review of /${picture.path}: passed. ${outcome.notes} (${picture.kind === 'start' || picture.kind === 'end' ? 'Ready to animate — or use edit_image first to remove any stray objects/clutter or refine a detail, or generate_image to recreate at /' + picture.path + '.' : picture.kind === 'character' ? 'Character reference ready — or recreate it at /' + picture.path + ' with generate_image (clearer prompt/new seed) or refine with edit_image if you want a better character design.' : 'You can still refine it with edit_image or recreate it at /' + picture.path + ' with generate_image if you want a better take.'})`
+          : `Review of /${picture.path}: sent back (try ${redos} of ${MAX_REDOS}). ${outcome.notes}\nFix it at the same path: use edit_image to remove unwanted objects/clutter or fix a specific detail (via \`prompt\`, or instant \`crop\`/\`adjust\`/\`texts\`), OR remake it from scratch with generate_image (clearer prompt, reference_images, or another seed)${redos >= MAX_REDOS ? `; or, if this is the best of the tries, take it with review_frame and accept, noting what is still off` : ''}. It cannot be animated until it passes.`,
       );
     }
     return lines.length ? `\n\n${lines.join('\n\n')}` : '';
@@ -2272,11 +2316,12 @@ ${personInstructionsText(own)}` : ''}`;
     const scriptPath = picture.story ? `${picture.story}/script.md` : 'script.md';
     const script = vfs.exists(`/${scriptPath}`) ? vfs.readText(`/${scriptPath}`) : '';
     const what: Record<string, string> = {
-      start: `the start frame of shot ${picture.shot ?? '(not given)'}`,
+      start: `the start frame of shot ${picture.shot ?? '(not given)'} (flag any unwanted objects/clutter to remove with edit_image before animating)`,
       end: `the end frame of shot ${picture.shot ?? '(not given)'}, made by editing its start frame`,
       background: `the background of scene ${picture.scene ?? '(not given)'}: the place with no people in it`,
       character: "a character's reference image",
       prop: "a prop's reference image",
+      storyboard: `a storyboard concept for shot ${picture.shot ?? '(not given)'}`,
     };
     const refs = picture.references.length
       ? picture.references.map((r, i) => `- /${r}${i === 0 && picture.kind === 'end' ? ' (its start frame)' : ''}`).join('\n')
@@ -2321,18 +2366,95 @@ ${personInstructionsText(own)}` : ''}`;
       },
     });
     reviewer.reviewing = { path: picture.path, references: picture.references, whole: false, zooms: 0, seen: new Set(), flagged: !!picture.flagged };
-    // The picture and its references come with the task, small: a once-over in one request.
+    // Find up to 2 earlier context images in this story:
+    // - previous clip's actual last frame (shot{N-1}-last.png) or previous passed shot frame (for live continuity)
+    // - this shot's storyboard concept (if one exists and isn't already in references) or scene background
+    const alreadyShown = new Set([picture.path, ...picture.references].map((p) => p.toLowerCase()));
+    const continuityItems: Array<{ path: string; label: string }> = [];
+    const addContinuity = (p: string | undefined, label: string) => {
+      if (!p) return;
+      const norm = normalizePath(p);
+      if (!norm || alreadyShown.has(norm.toLowerCase()) || !imageMimeFor(norm) || !vfs.exists(`/${norm}`)) return;
+      alreadyShown.add(norm.toLowerCase());
+      continuityItems.push({ path: norm, label });
+    };
+    for (const extra of picture.compareWith ?? []) addContinuity(extra, 'earlier frame');
+    if (picture.story !== undefined && (picture.kind === 'character' || picture.kind === 'start' || picture.kind === 'end' || picture.kind === 'background' || !picture.kind)) {
+      const allRevs = vfs.exists('/.oaiy/reviews.json') ? readReviews(vfs) : {};
+      const passedInStory = Object.entries(allRevs)
+        .filter(([p, r]) => r.media !== 'video' && r.verdict === 'pass' && storyFolder(vfs, p) === picture.story && !alreadyShown.has(p.toLowerCase()) && vfs.exists(`/${p}`));
+      const shotNum = (s?: string) => (s && /^\d+/.test(s) ? Number(/^(\d+)/.exec(s)![1]) : NaN);
+      if (picture.kind === 'character') {
+        const earlierChars = passedInStory.filter(([, r]) => r.kind === 'character').slice(-2);
+        for (const [cp] of earlierChars) addContinuity(cp, 'earlier character reference');
+      } else if (picture.kind === 'background') {
+        const earlierBg = passedInStory.filter(([, r]) => r.kind === 'background').at(-1)?.[0];
+        addContinuity(earlierBg, 'earlier frame');
+      } else {
+        const curShot = shotNum(picture.shot);
+        // Prefer the actual captured last frame of the previous video clip (`shot{N-1}-last.png`) when present!
+        if (!Number.isNaN(curShot) && curShot > 1) {
+          const prevPrefix = picture.story ? `${picture.story}/` : '';
+          const prevLastCandidates = [
+            `${prevPrefix}frames/shot${curShot - 1}-last.png`,
+            `${prevPrefix}shot${curShot - 1}-last.png`,
+          ];
+          const prevLast = prevLastCandidates.find((c) => vfs.exists(`/${c}`));
+          addContinuity(prevLast, 'previous clip last frame');
+        }
+        const priorShots = passedInStory
+          .filter(([, r]) => r.kind === 'start' || r.kind === 'end')
+          .sort((a, b) => {
+            const na = shotNum(a[1].shot);
+            const nb = shotNum(b[1].shot);
+            if (!Number.isNaN(na) && !Number.isNaN(nb)) return na - nb;
+            return 0;
+          });
+        const bestPrior = !Number.isNaN(curShot)
+          ? [...priorShots].reverse().find(([, r]) => shotNum(r.shot) < curShot)?.[0] ?? priorShots.at(-1)?.[0]
+          : priorShots.at(-1)?.[0];
+        if (!continuityItems.length) addContinuity(bestPrior, 'earlier frame');
+        // Attach this shot's matching storyboard concept (end-stage concept for `end`, start concept for `start`) or scene background if not already in references.
+        if (picture.shot) {
+          const shotConcepts = passedInStory.filter(([, r]) => r.kind === 'storyboard' && r.shot === picture.shot).map(([p]) => p);
+          const isEndFile = (p: string) => /[-_]end(?:[-_]|\.[^.]+$)/i.test(p);
+          const preferredConcept = picture.kind === 'end'
+            ? shotConcepts.find(isEndFile) ?? shotConcepts[0]
+            : shotConcepts.find((p) => !isEndFile(p)) ?? shotConcepts[0];
+          addContinuity(preferredConcept, picture.kind === 'end' ? 'end-stage storyboard concept' : 'storyboard concept');
+        }
+        const sceneBg = passedInStory.find(([, r]) => r.kind === 'background' && (!picture.scene || r.scene === picture.scene))?.[0]
+          ?? passedInStory.find(([, r]) => r.kind === 'background')?.[0];
+        addContinuity(sceneBg, 'earlier frame');
+      }
+    }
+    const continuityAttach = continuityItems.slice(0, 2);
+
+    // The picture, its references, and up to 2 continuity/concept frames come with the task, small: a once-over in one request.
     const attached: ImagePart[] = [];
     const shown: string[] = [];
-    for (const [i, path] of [picture.path, ...picture.references.slice(0, 3)].entries()) {
-      const mime = imageMimeFor(path);
-      if (!mime || !vfs.exists(`/${path}`)) continue;
+    const toAttach: Array<{ path: string; kind: 'main' | 'ref' | 'prev'; label?: string }> = [
+      { path: picture.path, kind: 'main' },
+      ...picture.references.slice(0, 3).map((path) => ({ path, kind: 'ref' as const })),
+      ...continuityAttach.map((item) => ({ path: item.path, kind: 'prev' as const, label: item.label })),
+    ];
+    for (const item of toAttach) {
+      const mime = imageMimeFor(item.path);
+      if (!mime || !vfs.exists(`/${item.path}`)) continue;
       try {
-        const view = await viewImage(vfs.readBytes(`/${path}`), mime, { maxSize: i === 0 ? REVIEW_VIEW_SIZE : REVIEW_REFERENCE_SIZE, label: path });
+        const view = await viewImage(vfs.readBytes(`/${item.path}`), mime, { maxSize: item.kind === 'main' ? REVIEW_VIEW_SIZE : REVIEW_REFERENCE_SIZE, label: item.path });
         attached.push(view.image);
-        shown.push(i === 0 ? `${attached.length}. the picture, /${path}` : `${attached.length}. reference /${path}`);
-        if (i === 0) reviewer.reviewing.whole = true;
-        reviewer.reviewing.seen.add(path);
+        shown.push(
+          item.kind === 'main'
+            ? `${attached.length}. the picture, /${item.path}`
+            : item.kind === 'ref'
+              ? `${attached.length}. reference /${item.path}`
+              : item.label === 'storyboard concept'
+                ? `${attached.length}. storyboard concept /${item.path} (check planned framing/composition)`
+                : `${attached.length}. ${item.label ?? 'earlier frame'} /${item.path} (check continuity with this)`,
+        );
+        if (item.kind === 'main') reviewer.reviewing.whole = true;
+        reviewer.reviewing.seen.add(item.path);
       } catch {
         /* it can look with view_image */
       }
@@ -2357,17 +2479,21 @@ ${personInstructionsText(own)}` : ''}`;
     return { error: reason, trail: trail.slice(-10) };
   }
 
-  /** review_frame: review a picture again, or take it as it is after the tries it had. */
+  /** review_frame: review any project image (comparing with refs & earlier frames), or take it as it is after the tries it had. */
   private async reviewFrame(call: ToolCall, emit: (e: AgentEvent) => void, signal?: AbortSignal): Promise<ToolResult> {
     const vfs = this.options.vfs;
     const reply = (content: string, isError = false): ToolResult => ({ id: call.id, name: call.name, content: isError ? `Error: ${content}` : content, isError });
     const path = typeof call.input.path === 'string' ? normalizePath(call.input.path) : '';
     if (!path) return reply('path is required', true);
     if (this.toolContext.images === false) return reply('this model does not take images, so it cannot review pictures', true);
+    if (!vfs.exists(`/${path}`) || !imageMimeFor(path)) return reply(`/${path} is not an existing image file`, true);
+    const compareWith = Array.isArray(call.input.compare_with)
+      ? call.input.compare_with.map((p) => normalizePath(String(p))).filter((p) => p && p !== path && vfs.exists(`/${p}`))
+      : [];
     const reviews = readReviews(vfs);
-    const review = reviewOf(vfs, reviews, path);
-    if (!review) return reply(`/${path} is not a picture made for a scripted video as it is now (made with generate_image in a folder with a script.md), so there is nothing to review`, true);
+    let review = reviewOf(vfs, reviews, path);
     if (call.input.accept === true) {
+      if (!review) return reply(`/${path} is not a picture made for a scripted video as it is now (made with generate_image in a folder with a script.md), so there is nothing to accept`, true);
       if (review.verdict === 'pass') return reply(`/${path} has already passed its review.`);
       if (review.flagged) return reply(`the user flagged /${path} (${review.notes ?? ''}): make it again, fixing that`, true);
       if (review.redos < MAX_REDOS && (review.failures ?? 0) < MAX_REVIEW_FAILURES) return reply(`/${path} has been sent back ${review.redos} time${review.redos === 1 ? '' : 's'}: make it again, fixing what the review said (it can be taken as it is after ${MAX_REDOS} tries, or when ${MAX_REVIEW_FAILURES} reviews could not reach a verdict)`, true);
@@ -2377,13 +2503,33 @@ ${personInstructionsText(own)}` : ''}`;
       writeReviews(vfs, reviews);
       return reply(`Took /${path} as it is. Tell the user what is still off in it: ${notes}.`);
     }
-    // Sent back and not made again since: the same picture would only be judged again.
-    if (review.verdict === 'redo' && !(review.flagged && /^flagged by the user/.test(review.notes ?? ''))) {
+    if (!review) {
+      // Allow proactive visual review on any image (even outside reviews.json or edited standalone).
+      const prev = reviews[path]?.media !== 'video' ? reviews[path] : undefined;
+      review = {
+        hash: contentHash(vfs.readBytes(`/${path}`)),
+        verdict: 'waiting',
+        redos: prev?.redos ?? 0,
+        kind: prev?.kind,
+        shot: prev?.shot,
+        scene: prev?.scene,
+        references: prev?.references ?? [],
+      };
+      reviews[path] = review;
+      writeReviews(vfs, reviews);
+    }
+    // Sent back and not made again since: the same picture would only be judged again (unless user flagged or new compare_with given).
+    if (review.verdict === 'redo' && !compareWith.length && !(review.flagged && /^flagged by the user/.test(review.notes ?? ''))) {
       return reply(`/${path} is the picture that was sent back, unchanged since: ${review.notes ?? 'see its review'}. Make it again at the same path, fixing that; its new version is reviewed as soon as it is made.${review.redos >= MAX_REDOS && !review.flagged ? ' Or, as it has had enough tries, take it as it is with review_frame and accept.' : ''}`, true);
     }
     // What the user said when they flagged it (true when they said nothing, or the reviewer has since said what is wrong).
     const flagged = review.flagged ? (/^flagged by the user: ([\s\S]+)$/.exec(review.notes ?? '')?.[1] ?? true) : undefined;
-    const text = await this.reviewPictures(call.id, [{ path, kind: review.kind, shot: review.shot, scene: review.scene, references: review.references ?? [], story: storyFolder(vfs, path) ?? '', fix: review.fix, flagged }], emit, signal);
+    const text = await this.reviewPictures(
+      call.id,
+      [{ path, kind: review.kind, shot: review.shot, scene: review.scene, references: review.references ?? [], story: storyFolder(vfs, path) ?? '', fix: review.fix, flagged, ...(compareWith.length ? { compareWith } : {}) }],
+      emit,
+      signal,
+    );
     return reply(text.trim());
   }
 
@@ -3631,7 +3777,7 @@ ${personInstructionsText(own)}` : ''}`;
     return [
       `Not made yet. Before the first picture, clip or voice, check the script against what the user asked for.`,
       `The user's request, word for word:\n"""\n${request}\n"""`,
-      `Read ${scripts.map((s) => `/${s}`).join(' and ')} and go through the request point by point: everything it asks for (the story and what happens, in its order; the characters, how they look and what they say; the places; how many scenes or shots, and how long; the style; anything it says to do or avoid) must be in the script as the user asked it, not changed, left out or swapped for something else. The rules for writing a script only fill in what the request leaves open. Fix the script with edit_file where it differs (say what you changed), then call ${call.name} again.`,
+      `Read ${scripts.map((s) => `/${s}`).join(' and ')} and go through the request point by point: everything it asks for (the story and what happens, in its order; the characters, how they look and what they say; the places; how many scenes or shots, and how long; the style; anything it says to do or avoid) must be in the script as the user asked it, not changed, left out or swapped for something else. The rules for writing a script only fill in what the request leaves open. Fix the script with edit_file where it differs (say what you changed), then call ${call.name} again. Remember: every talking shot MUST be a solo close-up of ONLY the speaker's face (no other characters in frame), NEVER add subtitles/captions unless the user asked for them, and build in order: character refs (review & recreate if needed) + voices + backgrounds → concept storyboard (\`frame: "storyboard"\`, passing scene background + visible character refs in \`reference_images\`!) mapping all shots/motions (& end poses where needed) first → then shot-by-shot final start (+ optional end) frames + animated clips (always passing \`say\` + \`voice\` on dialogue shots).`,
     ].join('\n\n');
   }
 
@@ -4086,7 +4232,8 @@ ${personInstructionsText(own)}` : ''}`;
             if (typeof rawPath !== 'string' || !rawPath.trim()) return false;
             try {
               const p = normalizePath(rawPath);
-              if (this.toolContext.images !== false && storyFolder(this.options.vfs, p) !== null) return false;
+              const isSb = spec.call.input?.frame === 'storyboard' || isStoryboardConceptImage(p);
+              if (this.toolContext.images !== false && !isSb && storyFolder(this.options.vfs, p) !== null) return false;
             } catch {
               return false;
             }

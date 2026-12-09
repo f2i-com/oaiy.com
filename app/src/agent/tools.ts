@@ -21,14 +21,14 @@ import { executeSqlite, inspectSqliteSchema, listSqliteDatabases, querySqlite, v
 import { DEFAULT_VIEW_SIZE, MAX_VIEW_SIZE, imageMimeFor, imageSize, viewImage, type ImagePart } from './images';
 import { DEFAULT_VIDEO_REVIEW_FRAMES, FRAME_KINDS, MAX_REDOS, MAX_REVIEW_FAILURES, MAX_VIDEO_REDOS, awaitingReview, contentHash, readReviews, reviewOf, storyFolder, writeReviews, type FrameKind } from './review';
 import { VOICES_FILE, keepVoice, ownVoice, projectVoiceList, readProjectVoices, savedName, voiceFor, writeProjectVoices, type ProjectVoices } from './voices';
-import { SOUNDTRACK_FORMATS, SPEECH_FORMATS, createVoice, defaultImageEditModel, defaultMediaModel, generate3dModel, generateImage, generateMusic, generateSoundEffect, generateSpeech, generateVideo, mediaBase, mediaReady, removeBackground, upscaleImage, upscaleVideo, type MediaFile, type MediaKind, type MediaSettings, type SpeechFormat } from './media';
+import { SOUNDTRACK_FORMATS, SPEECH_FORMATS, applyNoSubtitleDefaults, createVoice, defaultImageEditModel, defaultMediaModel, generate3dModel, generateImage, generateMusic, generateSoundEffect, generateSpeech, generateVideo, mediaBase, mediaReady, removeBackground, upscaleImage, upscaleVideo, type MediaFile, type MediaKind, type MediaSettings, type SpeechFormat } from './media';
 import { maybeSpillOutput, safeTextSlice } from './spill';
 import { applyPatchToVfs, nearestBlockHint, refuseRunaway, runawayNesting } from './patch';
 import { ASK_USER_SPEC, ASK_USER_TOOL } from './askUser';
 import { EXIT_PLAN_MODE_TOOL } from './planMode';
 import { withToolTimeout } from './repair';
 import { TRANSITION_VALUES, VIDEO_TOOL_SPECS, formatComposeSummary, parseComposeOverlay, parseFlip, parseImageAdjust, parseRectInput, parseTransition, parseZoom, recordProgrammaticRedo, runProgrammaticClipAudit, runVideoTool } from './videoTools';
-import { checkShotCharacterReferences, findProjectReferences, isCharacterReferenceImage, recordGeneratedClip, recordGeneratedImage, remapProjectPaths } from '../media/project';
+import { checkShotCharacterReferences, checkShotDialogue, findProjectReferences, isCharacterReferenceImage, isStoryboardConceptImage, recordGeneratedClip, recordGeneratedImage, remapProjectPaths } from '../media/project';
 
 export { runawayNesting };
 
@@ -479,8 +479,8 @@ export function mediaTools(media: MediaSettings | null | undefined, voices?: Pro
           ...(supportsNegative ? { negative_prompt: { type: 'string', description: 'What to keep out of the picture (models that take it)' } } : {}),
           seed: int,
           reference_images: { type: 'array', items: str, description: 'Project paths of pictures to edit or combine' },
-          frame: { type: 'string', enum: [...FRAME_KINDS], description: 'For a scripted video: what this picture is (a shot\'s start or end frame, a scene\'s background, a character\'s reference image (a person or animal, or part of one), or a prop\'s (a non-living object))' },
-          shot: { type: 'string', description: 'For a start or end frame: its shot in the script, e.g. 3' },
+          frame: { type: 'string', enum: [...FRAME_KINDS], description: 'Scripted video picture role: storyboard concept (never animated directly), final start or optional end frame, scene background, character ref, or prop ref' },
+          shot: { type: 'string', description: 'For a storyboard concept, start frame, or end frame: its shot in the script, e.g. 3' },
           scene: { type: 'string', description: 'For a background: its scene in the script, e.g. 2' },
           release: { type: 'boolean', description: 'Set true only on your final image when done generating/regenerating and you want the server to unload the image model from VRAM immediately. Omit or leave false while making multiple images so the model stays warm in VRAM.' },
         },
@@ -495,7 +495,7 @@ export function mediaTools(media: MediaSettings | null | undefined, voices?: Pro
     const defaultVideoNoLipSync = lipSync && !!chosenVideo && !chosenVideoInfo?.lipSync;
     const defaultIsH3Video = chosenVideoInfo?.family === 'minimax-h3';
     const h3VideoGuide = defaultIsH3Video
-      ? ' MiniMax-H3: native 24 fps video + 32 kHz stereo audio; supports start_image only (I2VA), optional start_image + end_image (FL2VA keyframing), text-only, `audio: false`, and lip sync via `say`/`soundtrack` (auto-wrapped in `<d>...</d>` and auto-extended if speech exceeds `seconds`). Always run ONE `generate_video` call at a time (never batch multiple in parallel). For talking shots: start speaking FIRST in the prompt (never put 3 s of silent actions before speaking, or pass `audio_offset` to delay speech after a reaction beat!). Leave native audio ON (`audio: true`) for frame-synced Foley/SFX (pen clicks, mug clinks, stamps, clock ticks). Omit negative_prompt.'
+      ? ' MiniMax-H3: native 24 fps video + 32 kHz stereo audio; supports start_image only (I2VA), optional start_image + end_image (FL2VA keyframing), text-only, `audio: false`, and lip sync via `say`/`soundtrack` (auto-wrapped in `<d>...</d>` and auto-extended if speech exceeds `seconds`). Always run ONE `generate_video` call at a time (never batch multiple in parallel). For talking shots: MUST be a solo close-up of ONLY the speaker\'s face, start speaking FIRST in the prompt (or pass `audio_offset` to delay speech after a reaction beat!). Leave native audio ON (`audio: true`) for frame-synced Foley/SFX (pen clicks, mug clinks, stamps, clock ticks). Omit negative_prompt (OAIY auto-appends clean no-subtitle/no-caption framing so the model does not render unwanted subtitles).'
       : '';
     const vidLead = leadDefault(
       chosenVideo,
@@ -508,10 +508,10 @@ export function mediaTools(media: MediaSettings | null | undefined, voices?: Pro
         `Create a short video (MP4) (${where}): from text, a start_image alone, or start_image + optional end_image.${vidLead} ` +
         'Prompt with 1–2 concrete chronological physical motion beats in order (setup → action → reaction/settle), sized for 2–5 s: actions, speed, prop contact, expressions, gaze, camera (static deadpan hold, push-in, whip pan, shake, tracking), plus desired ambience/SFX (or quiet room tone, no music) to avoid stray native audio — or set `audio: false` for a silent clip. Focus on motion/sound, not repeating what keyframes already show. For comedy, leave beats for pauses, slow blinks, double-takes and reaction holds. ' +
         'Keep every clip to 5 seconds or less (`seconds` <= 5). For scripted stories, make each clip from its shot in the script (pass `shot`). ' +
-        'Give negative_prompt with what must not appear (watermark, text, logo, subtitles, extra limbs) where supported (omit for MiniMax-H3). ' +
+        'Give negative_prompt with what must not appear (watermark, text, logo, subtitles, captions, extra limbs) where supported (OAIY automatically defaults anti-subtitle suppression on every video — omit negative_prompt for MiniMax-H3). ' +
         (media.discovered
           ? 'Speech: pass `say` (+ `voice`) or `soundtrack` (+ `transcript`). Without `seconds`, length fits the line (<= 5 s; one short sentence per clip). ' +
-            'Only one person may be in the frame while someone speaks (solo close-up, no other faces, or the wrong mouth moves). '
+            'Only one person may be in the frame while someone speaks — every talking shot MUST be a solo close-up of ONLY the speaker\'s face (no wide/two-shots, no other faces, so there is zero confusion about whose lips move). '
           : '') +
         (media.discovered && ready.speech && lipSync
           ? 'Give each recurring speaker a saved voice (create_voice once), then give `say` (the line) and `voice` (their saved voice) with a model that has lip-synced speech; describe them speaking with lips moving. '
@@ -739,12 +739,13 @@ export function mediaTools(media: MediaSettings | null | undefined, voices?: Pro
     tools.push({
       name: 'review_frame',
       description:
-        `Have a picture of a scripted video reviewed again (it is reviewed once as it is made, and again here when that review reached no verdict), or, with accept, take it as it is after it was sent back ${MAX_REDOS} times or ${MAX_REVIEW_FAILURES} reviews reached no verdict, saying what is still off. A frame that has not passed its review cannot be animated, and no new picture is made while one waits for its review.`,
+        `Review any image for quality, script fit, and cross-frame continuity (pass optional \`compare_with\` paths to compare against earlier frames/refs). Scripted video images auto-review on creation; with \`accept: true\`, takes a frame after ${MAX_REDOS} tries or ${MAX_REVIEW_FAILURES} inconclusive reviews.`,
       parameters: {
         type: 'object',
         required: ['path'],
         properties: {
           path: str,
+          compare_with: { type: 'array', items: str, description: 'Optional earlier frames/backgrounds/refs to compare against for continuity' },
           accept: { type: 'boolean', description: `Take it as it is (only after ${MAX_REDOS} tries)` },
           notes: { type: 'string', description: 'With accept: what is still off' },
         },
@@ -2398,14 +2399,26 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       const storyDir = storyFolder(vfs, path);
       // Visual frame review runs only when the model can accept images.
       const story = ctx.images === false ? null : storyDir;
-      const kind = typeof input.frame === 'string' && (FRAME_KINDS as readonly string[]).includes(input.frame) ? (input.frame as FrameKind) : undefined;
+      const explicitKind = typeof input.frame === 'string' && (FRAME_KINDS as readonly string[]).includes(input.frame) ? (input.frame as FrameKind) : undefined;
+      const inferredKind: FrameKind | undefined =
+        explicitKind ??
+        (storyDir !== null
+          ? isStoryboardConceptImage(path)
+            ? 'storyboard'
+            : /(?:^|\/)(?:refs|characters)\//i.test(path) && !/prop/i.test(path)
+              ? 'character'
+              : /(?:^|\/)props\//i.test(path)
+                ? 'prop'
+                : undefined
+          : undefined);
+      const kind = inferredKind;
       const label = (k: string) => (typeof input[k] === 'number' ? String(input[k]) : typeof input[k] === 'string' && (input[k] as string).trim() ? (input[k] as string).trim() : undefined);
       let refConsistencyNote = '';
       if (storyDir !== null) {
         const reviews = vfs.exists('/.oaiy/reviews.json') ? readReviews(vfs) : {};
+        const again = new RegExp(`^${path.replace(/\.png$/i, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(-\\d+)?\\.png$`, 'i');
         if (story !== null) {
           // Making the waiting picture again is its remake; anything else waits for the review.
-          const again = new RegExp(`^${path.replace(/\.png$/i, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(-\\d+)?\\.png$`, 'i');
           const waiting = awaitingReview(vfs, reviews).filter((p) => !again.test(p));
           if (waiting.length) throw new Error(`${waiting.map((p) => `/${p}`).join(', ')} ${waiting.length === 1 ? 'is' : 'are'} still waiting for review: run review_frame on ${waiting.length === 1 ? 'it' : 'them'} before making another picture`);
           // A picture sent back is made again where it is: a fix under another name
@@ -2415,6 +2428,26 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
             const p = sentBack[0];
             const r = reviews[p];
             throw new Error(`/${p} was sent back (${r.notes ?? 'see its review'}): make it again first, at the same path (/${p}), fixing that. A remake under another name leaves the old picture in place.${r.redos >= MAX_REDOS && !r.flagged ? ` It has had ${r.redos} tries: if it is the best of them, take it with review_frame and accept instead.` : ''}`);
+          }
+        } else {
+          // On text-only models, if a character/prop reference failed its programmatic sheet check and still has retries left, recreate it before building scenes from it!
+          const failedRef = Object.keys(reviews).find((p) => {
+            const r = reviews[p];
+            return (
+              r.media !== 'video' &&
+              (r.kind === 'character' || r.kind === 'prop') &&
+              r.verdict === 'redo' &&
+              r.redos < MAX_REDOS &&
+              !again.test(p) &&
+              storyFolder(vfs, p) === storyDir &&
+              Boolean(reviewOf(vfs, reviews, p))
+            );
+          });
+          if (failedRef) {
+            const r = reviews[failedRef]!;
+            throw new Error(
+              `/${failedRef} failed its ${r.kind} reference review (${r.notes ?? 'needs remake'}, try ${r.redos}/${MAX_REDOS}): recreate it first at the same path (/${failedRef}) with generate_image (pure white background, full figure with clean margins, new seed) or clean it up with remove_background / edit_image before making other images.`,
+            );
           }
         }
         const first = referencePaths[0] ? reviews[referencePaths[0]]?.kind : undefined;
@@ -2433,6 +2466,7 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
             path,
             kind,
             shot: label('shot'),
+            scene: label('scene'),
             prompt,
             referencePaths,
             maxReferences: editCapableInfo.maxReferences,
@@ -2466,11 +2500,18 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
         out.files.push(p);
         recordGeneratedImage(vfs, { path: p, kind, shot: label('shot'), prompt });
       });
+      let charReviewNote = '';
+      const isStoryboard = kind === 'storyboard' || isStoryboardConceptImage(path, kind);
       if (story !== null) {
         const reviews = readReviews(vfs);
         const shot = label('shot');
         const scene = label('scene');
         for (const p of paths) {
+          if (isStoryboard) {
+            // Storyboard concepts are quick composition guides (not animated directly), so record without heavy blocking review.
+            reviews[p] = { hash: contentHash(result.images[paths.indexOf(p)]), verdict: 'pass', redos: 0, kind: 'storyboard', shot, scene, references: referencePaths };
+            continue;
+          }
           // Tries at the same picture add up: after MAX_REDOS it may be taken as it is.
           const before = reviews[p];
           // What the last try was sent back for (by the reviewer or the user), for this review to check.
@@ -2479,14 +2520,70 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
           out.review.push({ path: p, kind, shot, scene, references: referencePaths, story, ...(fix ? { fix } : {}) });
         }
         writeReviews(vfs, reviews);
+      } else if (storyDir !== null && isStoryboard) {
+        const reviews = readReviews(vfs);
+        const shot = label('shot');
+        const scene = label('scene');
+        for (const p of paths) {
+          reviews[p] = { hash: contentHash(result.images[paths.indexOf(p)]), verdict: 'pass', redos: 0, kind: 'storyboard', shot, scene, references: referencePaths };
+        }
+        writeReviews(vfs, reviews);
+      } else if (storyDir !== null && (kind === 'character' || kind === 'prop')) {
+        // Programmatic reference-sheet review for text-only models (checks clean white background, subject visibility, and margins).
+        const reviews = readReviews(vfs);
+        const notes: string[] = [];
+        const analyze = await import('../media/analyze').catch(() => null);
+        for (let i = 0; i < paths.length; i++) {
+          const p = paths[i]!;
+          const bytes = result.images[i]!;
+          const before = reviews[p];
+          const sheet = analyze ? await analyze.inspectCharacterSheet(bytes, 'image/png').catch(() => null) : null;
+          if (sheet && !sheet.pass) {
+            const redos = (before?.redos ?? 0) + 1;
+            const reason = sheet.issues.join('; ');
+            reviews[p] = {
+              hash: contentHash(bytes),
+              verdict: redos >= MAX_REDOS ? 'pass' : 'redo',
+              redos,
+              kind,
+              references: referencePaths,
+              notes: reason,
+              fix: reason,
+            };
+            notes.push(
+              redos >= MAX_REDOS
+                ? `[${kind} review (${redos}/${MAX_REDOS}, max tries reached)]: ${sheet.summary} Proceeding with current sheet, or refine with edit_image / remove_background.`
+                : `[${kind} review FAILED (try ${redos}/${MAX_REDOS})]: ${sheet.summary} Recreate /${p} at the same path with generate_image (pure solid white #FFFFFF background, full body/whole object centered with clean white margins, new seed) or clean up with remove_background + edit_image.`,
+            );
+          } else {
+            reviews[p] = {
+              hash: contentHash(bytes),
+              verdict: 'pass',
+              redos: before?.redos ?? 0,
+              kind,
+              references: referencePaths,
+              ...(sheet ? { notes: sheet.summary } : {}),
+            };
+            notes.push(
+              sheet
+                ? `[${kind} review]: ${sheet.summary} You can still recreate /${p} with generate_image (new prompt/seed) or refine with edit_image if needed.`
+                : `[${kind} reference saved]: You can recreate /${p} at the same path with generate_image (new prompt/seed) or refine with edit_image if needed.`,
+            );
+          }
+        }
+        writeReviews(vfs, reviews);
+        if (notes.length) charReviewNote = ` ${notes.join(' ')}`;
       }
       const size = await imageSize(result.images[0], 'image/png').catch(() => null);
       const negNote = droppedNegative ? ` (Note: omitted negative_prompt because ${modelInfo!.id} does not support negative prompts.)` : '';
+      const storyboardNote = isStoryboard
+        ? ' Storyboard concept saved (blocking/motion guide only — not animated directly; when producing this shot, render its final frame: "start" [and optional frame: "end" if this shot needs a guided start→end transition] using this concept + previous clip last frame + background + character refs, clean up any clutter with edit_image, then animate).'
+        : '';
       const lookNote = ctx.images === false
         ? 'Shown to the user in the chat (current model is text-only, so skip view_image).'
         : `Shown to the user in the chat; use view_image to look at ${paths.length > 1 ? 'them' : 'it'}.`;
       const defaultNote = nonDefaultReminder(isEdit ? 'image editing' : 'image', chosenDefault, requestedModel, result.model, isEdit && defaultInfo?.edits === false);
-      return `Saved ${paths.map((p) => `/${p}`).join(', ')}: ${size ? `${size.width}×${size.height} px` : result.size ?? 'PNG'}, made with ${result.model}. ${lookNote}${refConsistencyNote}${negNote}${defaultNote}`;
+      return `Saved ${paths.map((p) => `/${p}`).join(', ')}: ${size ? `${size.width}×${size.height} px` : result.size ?? 'PNG'}, made with ${result.model}. ${lookNote}${charReviewNote}${storyboardNote}${refConsistencyNote}${negNote}${defaultNote}`;
     }
     case 'generate_video': {
       const media = ctx.media?.();
@@ -2509,11 +2606,16 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
             : `/${key} was sent back by its review${review.notes ? ` (${review.notes})` : ''}: make it again, or after ${MAX_REDOS} tries take it with review_frame and accept`);
         }
       }
-      if (startPath) {
-        const startNorm = normalizePath(startPath);
-        const startRevKind = vfs.exists('/.oaiy/reviews.json') ? readReviews(vfs)[startNorm]?.kind : undefined;
-        if (isCharacterReferenceImage(vfs, startNorm, startRevKind)) {
-          throw new Error(`/${startNorm} is a character reference sheet (blank white background), not a shot frame: generate a shot start frame first (generate_image with frame: "start" and reference_images: [background, "${startNorm}"]) and pass that frame as start_image`);
+      for (const framePath of [startPath, endPath]) {
+        if (!framePath) continue;
+        const frameNorm = normalizePath(framePath);
+        const frameRevKind = vfs.exists('/.oaiy/reviews.json') ? readReviews(vfs)[frameNorm]?.kind : undefined;
+        if (isCharacterReferenceImage(vfs, frameNorm, frameRevKind)) {
+          throw new Error(`/${frameNorm} is a character reference sheet (blank white background), not a shot frame: generate a shot frame first (generate_image with frame: "start" and reference_images: [background, "${frameNorm}"]) and pass that frame instead`);
+        }
+        if (isStoryboardConceptImage(frameNorm, frameRevKind)) {
+          const isEndTarget = framePath === endPath;
+          throw new Error(`/${frameNorm} is a storyboard concept image (blocking guide), not a final shot ${isEndTarget ? 'end' : 'start'} frame: render the final frame: "${isEndTarget ? 'end' : 'start'}" first with generate_image (combining ${isEndTarget ? 'the final start frame + ' : 'the previous clip\'s last frame + '}"${frameNorm}" + visible character refs), review/edit out any clutter with edit_image, then animate that final frame`);
         }
       }
       const startImage = startPath ? projectImage(vfs, startPath) : undefined;
@@ -2523,9 +2625,39 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       const soundtrack = text('soundtrack') ? projectFile(vfs, text('soundtrack')!) : undefined;
       // The words in the soundtrack: without them the picture barely moves its lips.
       const transcript = soundtrack ? text('transcript') ?? ctx.spoken?.get(normalizePath(text('soundtrack')!)) : undefined;
+      const nativeAudio = typeof input.audio === 'boolean' ? input.audio : undefined;
+      const shotLabel = typeof input.shot === 'number' ? String(input.shot) : text('shot');
+      const clipStoryDir = storyFolder(vfs, path);
+      let resolvedVoice: string | undefined;
+      if (clipStoryDir !== null && (media.discovered || mediaReady(media).speech)) {
+        const projVoices = readProjectVoices(vfs);
+        const savedVoices = [
+          ...new Set([
+            ...Object.keys(projVoices.local),
+            ...Object.keys(projVoices.voices),
+            ...projectVoiceList(projVoices, media.voices ?? []).map((v) => v.name),
+          ]),
+        ];
+        const dlgCheck = checkShotDialogue(vfs, {
+          storyDir: clipStoryDir,
+          path,
+          shot: shotLabel,
+          prompt,
+          say,
+          soundtrack: text('soundtrack'),
+          voice: text('voice'),
+          voiceDescription: text('voice_description'),
+          nativeAudio,
+          savedVoices,
+        });
+        if (dlgCheck.error) throw new Error(dlgCheck.error);
+        resolvedVoice = dlgCheck.resolvedVoice;
+      }
+      const effectiveVoice = text('voice') ?? resolvedVoice;
       const chosenDefault = defaultMediaModel(media, 'video');
       const requestedModel = resolveRequestedModel(input.model, media, 'video');
       const model = requestedModel ?? chosenDefault;
+      const modelInfo = media.videoModels.find((m) => m.id === model);
       const defaultInfo = media.videoModels.find((m) => m.id === chosenDefault);
       // A size whose shape differs from the start frame's would crop the frame
       // (a portrait close-up loses its top and bottom): the frame's shape wins.
@@ -2539,9 +2671,7 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
           size = undefined;
         }
       }
-      const nativeAudio = typeof input.audio === 'boolean' ? input.audio : undefined;
       if (nativeAudio === false && (say || soundtrack)) throw new Error('the soundtrack / speech is the clip\'s audio; omit `audio: false` when passing `say` or `soundtrack`');
-      const shotLabel = typeof input.shot === 'number' ? String(input.shot) : text('shot');
       const saveLastRaw = text('save_last_frame');
       const saveLastPath = saveLastRaw
         ? (/\.png$/i.test(normalizePath(saveLastRaw)) ? normalizePath(saveLastRaw) : `${normalizePath(saveLastRaw).replace(/\.[a-z0-9]{1,5}$/i, '')}.png`)
@@ -2552,20 +2682,26 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
         : undefined;
       const rawMode = text('soundtrack_mode');
       const soundtrackMode = rawMode === 'frozen' || rawMode === 'inpaint' || rawMode === 'guide' ? rawMode : undefined;
+      const cleanVideo = applyNoSubtitleDefaults({
+        prompt,
+        negativePrompt: text('negative_prompt'),
+        modelInfo,
+        hasSpeech: Boolean(say || soundtrack),
+      });
       ctx.progress?.(`starting the video${model ? ` with ${model}` : ''}…`);
       const result = await generateVideo(media, {
-        prompt,
+        prompt: cleanVideo.prompt,
         model,
         seconds: typeof input.seconds === 'number' ? input.seconds : typeof input.seconds === 'string' && Number(input.seconds) > 0 ? Number(input.seconds) : undefined,
         size,
         startImage,
         endImage,
-        negativePrompt: text('negative_prompt'),
+        negativePrompt: cleanVideo.negativePrompt,
         nativeAudio,
         seed: rawSeed,
         audioOffset,
         soundtrackMode,
-        speech: say ? { input: say, voice: voiceFor(vfs, text('voice')), instructions: text('voice_description') } : undefined,
+        speech: say ? { input: say, voice: voiceFor(vfs, effectiveVoice), instructions: text('voice_description') } : undefined,
         audio: soundtrack,
         transcript,
       }, (message) => ctx.progress?.(message), ctx.signal);
@@ -2588,7 +2724,7 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
         audioOffset,
         soundtrackMode,
         say,
-        voice: text('voice'),
+        voice: effectiveVoice,
         soundtrack: normSoundtrack,
       });
       // Programmatic motion / cutoff / lip-sync check runs automatically (even on text-only LLMs!).
@@ -2648,27 +2784,47 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
         });
       }
       let lastFrameNote = '';
-      if (saveLastPath) {
+      const autoLastPath =
+        !saveLastPath && clipStoryDir !== null
+          ? shotLabel
+            ? `${clipStoryDir ? `${clipStoryDir}/` : ''}frames/shot${shotLabel.replace(/[^a-z0-9_-]/gi, '')}-last.png`
+            : `${path.replace(/\.mp4$/i, '')}-last.png`
+          : undefined;
+      const targetLastPath = saveLastPath ?? autoLastPath;
+      if (targetLastPath) {
         try {
           const edit = await import('../media/edit');
           const extracted = await edit.videoFrames(result.bytes, path, { last: true });
           const last = extracted.frames.at(-1);
           if (last) {
-            vfs.writeFile(`/${saveLastPath}`, last.png, { parents: true });
-            // Clear any stale frame review on that path so continuous-shot reuse is never blocked.
+            vfs.writeFile(`/${targetLastPath}`, last.png, { parents: true });
+            // Clear any stale frame review on that path so reuse is never blocked.
             const reviews = readReviews(vfs);
-            if (reviews[saveLastPath]) {
-              delete reviews[saveLastPath];
+            if (reviews[targetLastPath]) {
+              delete reviews[targetLastPath];
               writeReviews(vfs, reviews);
             }
-            out.files.push(saveLastPath);
-            lastFrameNote = ` Saved exact last frame (frame ${last.frame}, ${last.time} s) to /${saveLastPath} — ready to pass directly as the next shot's start_image (trim start: 0.04 in media_compose).`;
+            if (saveLastPath) {
+              out.files.push(saveLastPath);
+              lastFrameNote = ` Saved exact last frame (frame ${last.frame}, ${last.time} s) to /${saveLastPath} — ready to pass directly as the next shot's start_image (trim start: 0.04 in media_compose).`;
+            } else {
+              lastFrameNote = ` Captured clip last frame at /${targetLastPath} (for the next shot: pass it directly as start_image to continue seamlessly, pass it in reference_images for same-scene visual continuity on a cut, or start a new scene from its background + storyboard concept).`;
+            }
           }
         } catch (err) {
-          lastFrameNote = ` Could not auto-extract last frame to /${saveLastPath} (${(err as Error).message}); use video_frames with last: true if needed.`;
+          if (saveLastPath) {
+            lastFrameNote = ` Could not auto-extract last frame to /${saveLastPath} (${(err as Error).message}); use video_frames with last: true if needed.`;
+          }
         }
       }
-      const facts = [result.seconds && `${result.seconds} s`, result.size, result.seed !== undefined ? `seed ${result.seed}` : '', nativeAudio === false ? 'silent' : '', `${(result.bytes.byteLength / 1e6).toFixed(1)} MB`].filter(Boolean).join(', ');
+      const dialogueFact = say
+        ? `dialogue (${effectiveVoice ?? 'voice'})`
+        : normSoundtrack
+          ? `soundtrack (/${normSoundtrack})`
+          : nativeAudio === false
+            ? 'silent'
+            : '';
+      const facts = [result.seconds && `${result.seconds} s`, result.size, result.seed !== undefined ? `seed ${result.seed}` : '', dialogueFact, `${(result.bytes.byteLength / 1e6).toFixed(1)} MB`].filter(Boolean).join(', ');
       const frameNote = normStart && normEnd
         ? ` (start: /${normStart}, end: /${normEnd})`
         : normStart
@@ -3102,6 +3258,7 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
         images: ctx.images,
         outFiles: out.files,
         outReview: out.review,
+        outVideoReview: out.videoReview,
       });
       return text ?? '';
     }
