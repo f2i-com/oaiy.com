@@ -185,6 +185,10 @@ fn extract_tar_gz_with_limit(archive: &Path, dst: &Path, max_stream_bytes: u64) 
         .map_err(|e| format!("cannot open {}: {e}", archive.display()))?;
     let limited = flate2::read::GzDecoder::new(file).take(max_stream_bytes);
     let mut tar = tar::Archive::new(limited);
+    // On Windows, tar headers with 0444/0555 bits would set the Windows read-only
+    // attribute on unpacked files/dirs, breaking later upgrades and uninstalls.
+    #[cfg(not(unix))]
+    tar.set_preserve_permissions(false);
     std::fs::create_dir_all(dst).map_err(|e| format!("cannot create {}: {e}", dst.display()))?;
     let mut total: u64 = 0;
     let mut count = 0usize;
@@ -330,14 +334,75 @@ fn settle_modes(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Elsewhere a file's access is its folder's.
-#[cfg(not(unix))]
-fn settle_modes(_dir: &Path) -> Result<(), String> {
+/// Clear read-only attributes across a directory tree without following symlinks so
+/// upgrades, staging cleanup, and uninstalls succeed even if an archive or folder
+/// contained read-only files (common on Windows when copying from git or tarballs).
+fn clear_readonly_tree(dir: &Path) -> Result<(), String> {
+    let make_writable = |path: &Path| -> Result<(), String> {
+        let meta = std::fs::symlink_metadata(path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Ok(());
+        }
+        let mut perms = meta.permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = perms.mode();
+            let desired = if meta.is_dir() { mode | 0o700 } else { mode | 0o200 };
+            if desired != mode {
+                perms.set_mode(desired);
+                std::fs::set_permissions(path, perms)
+                    .map_err(|e| format!("cannot make {} writable: {e}", path.display()))?;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if perms.readonly() {
+                perms.set_readonly(false);
+                std::fs::set_permissions(path, perms)
+                    .map_err(|e| format!("cannot clear read-only on {}: {e}", path.display()))?;
+            }
+        }
+        Ok(())
+    };
+    make_writable(dir)?;
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            clear_readonly_tree(&path)?;
+        } else {
+            make_writable(&path)?;
+        }
+    }
     Ok(())
 }
 
+/// Remove a directory tree, clearing read-only attributes first on permission errors.
+fn remove_dir_all_writable(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let _ = clear_readonly_tree(dir);
+            std::fs::remove_dir_all(dir)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// On non-Unix platforms, ensure staged plugin files are writable so future
+/// upgrades and uninstalls are not blocked by copied read-only attributes.
+#[cfg(not(unix))]
+fn settle_modes(dir: &Path) -> Result<(), String> {
+    clear_readonly_tree(dir)
+}
+
 /// The directory that actually holds the manifest: either `root` itself, or a
-/// single top-level folder inside it (the usual shape of a packaged archive).
+/// single top-level folder inside it (the usual shape of a packaged archive),
+/// ignoring macOS Finder's `__MACOSX` resource-fork folder.
 fn manifest_root(root: &Path) -> PathBuf {
     if root.join("manifest.json").is_file() {
         return root.to_path_buf();
@@ -346,7 +411,12 @@ fn manifest_root(root: &Path) -> PathBuf {
         let dirs: Vec<PathBuf> = read
             .filter_map(|e| e.ok())
             .map(|e| e.path())
-            .filter(|p| p.is_dir())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_none_or(|n| n != "__MACOSX")
+            })
             .collect();
         if dirs.len() == 1 && dirs[0].join("manifest.json").is_file() {
             return dirs[0].clone();
@@ -438,9 +508,19 @@ pub fn install_from_path_stopping(source: &Path, plugins_root: &Path, trust: &Tr
         let mut budget = MAX_TOTAL_BYTES;
         let mut entries = 0usize;
         if source.is_dir() {
+            if let (Ok(canon_src), Ok(canon_root)) =
+                (std::fs::canonicalize(source), std::fs::canonicalize(plugins_root))
+            {
+                if canon_root == canon_src || canon_root.starts_with(&canon_src) {
+                    return Err(
+                        "the source folder contains OAIY's plugins directory — choose a single plugin folder instead"
+                            .into(),
+                    );
+                }
+            }
             copy_tree(source, &staging, &mut budget, &mut entries)?;
         } else {
-            let name = source.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let name = source.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
             if name.ends_with(".zip") {
                 extract_zip(source, &staging)?;
             } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
@@ -489,7 +569,7 @@ pub fn install_from_path_stopping(source: &Path, plugins_root: &Path, trust: &Tr
             return Err(format!("cannot move the plugin into place: {e}; previous bundle preserved"));
         }
         if replaced {
-            if let Err(e) = std::fs::remove_dir_all(&backup) {
+            if let Err(e) = remove_dir_all_writable(&backup) {
                 log::warn!("plugin installed, but old bundle remains at {}: {e}", backup.display());
             }
         }
@@ -504,7 +584,7 @@ pub fn install_from_path_stopping(source: &Path, plugins_root: &Path, trust: &Tr
         })
     })();
 
-    let _ = std::fs::remove_dir_all(&staging);
+    let _ = remove_dir_all_writable(&staging);
     result
 }
 
@@ -521,14 +601,14 @@ pub fn uninstall(id: &str, plugins_root: &Path) -> Result<(), String> {
     if !dir.exists() {
         return Err(format!("no plugin {id:?} is installed"));
     }
-    std::fs::remove_dir_all(&dir)
+    remove_dir_all_writable(&dir)
         .map_err(|e| format!("cannot remove the {id:?} plugin: its folder could not be removed ({e}). It may be open in another program"))?;
     // The writable dir lives outside the bundle now, so removing the bundle no
     // longer takes it along. Delete it explicitly: a plugin's state outliving
     // its uninstall surprises people, and Aokie's includes phone pairing keys.
     let data = super::runner::plugin_data_dir(&dir);
     if data.exists() {
-        std::fs::remove_dir_all(&data)
+        remove_dir_all_writable(&data)
             .map_err(|e| format!("removed the {id:?} plugin but not its data at {} ({e})", data.display()))?;
     }
     Ok(())
@@ -1143,5 +1223,65 @@ mod tests {
             "expected stream-limit abort on PAX bomb, got: {err2}"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn installs_uppercase_zip_and_ignores_macos_resource_fork_folder() {
+        use std::io::Write;
+        let base = tmp("upper-macosx");
+        let root = base.join("plugins");
+        let zip_path = base.join("DEMO-PLUGIN.ZIP");
+        let manifest = br#"{"schemaVersion":1,"id":"demo","name":"Demo","version":"1.0.0","pluginApiVersion":1,"entry":{"kind":"process","command":"x.exe"}}"#;
+        {
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+            for (name, bytes) in [
+                ("__MACOSX/demo/._manifest.json", b"appledouble" as &[u8]),
+                ("demo/manifest.json", manifest as &[u8]),
+                ("demo/x.exe", b"binary" as &[u8]),
+            ] {
+                zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                zip.write_all(bytes).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let out = install_from_path(&zip_path, &root, &dev_trust(&base)).unwrap();
+        assert_eq!(out.id, "demo");
+        assert!(root.join("demo/manifest.json").is_file());
+        let _ = remove_dir_all_writable(&base);
+    }
+
+    #[test]
+    fn refuses_installing_plugins_root_or_ancestor_directory() {
+        let base = tmp("ancestor-guard");
+        let root = base.join("plugins");
+        std::fs::create_dir_all(&root).unwrap();
+        let err_same = install_from_path(&root, &root, &dev_trust(&base)).unwrap_err();
+        assert!(err_same.contains("plugins directory"), "{err_same}");
+        let err_parent = install_from_path(&base, &root, &dev_trust(&base)).unwrap_err();
+        assert!(err_parent.contains("plugins directory"), "{err_parent}");
+        let _ = remove_dir_all_writable(&base);
+    }
+
+    #[test]
+    fn installs_replaces_and_uninstalls_read_only_plugin_files() {
+        let base = tmp("readonly-files");
+        let src = base.join("src");
+        let root = base.join("plugins");
+        write_plugin(&src, "demo");
+        let mut perms = std::fs::metadata(src.join("x.exe")).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(src.join("x.exe"), perms).unwrap();
+
+        install_from_path(&src, &root, &dev_trust(&base)).unwrap();
+        // Make an installed file read-only explicitly to verify replace + uninstall clear it.
+        let mut inst_perms = std::fs::metadata(root.join("demo/x.exe")).unwrap().permissions();
+        inst_perms.set_readonly(true);
+        std::fs::set_permissions(root.join("demo/x.exe"), inst_perms).unwrap();
+
+        let replaced = install_from_path(&src, &root, &dev_trust(&base)).unwrap();
+        assert!(replaced.replaced);
+        uninstall("demo", &root).unwrap();
+        assert!(!root.join("demo").exists());
+        let _ = remove_dir_all_writable(&base);
     }
 }

@@ -16,9 +16,14 @@ import { normalizePath } from '../vfs/vfs';
 
 export const PRUNE_MARKER = '\n\n[... older tool output pruned to save context ...]\n\n';
 const PRESERVE_GUIDE_LINE = /^\[(?:OAIY|bot\.computer)\] The (?:app|web|video|media|document) guide (?:is now in your instructions|follows)[^\n]*/gm;
+const PRESERVE_SPILL_LINE = /^\[Full [^\n]* saved verbatim to \/\.oaiy\/spill\/[^\n]*\]$/gm;
 const READ_DEDUP_STUB = /^\[\/[^\n]* is unchanged since you read it earlier in this conversation\./;
 const READ_PAST_EOF_STUB = /^\[\/[^\n]* has \d+ lines?, so there is nothing from line \d+ on\./;
+const BLOCKED_NOOP_RESULT = /^(?:Not written:|Not added:|Not made yet\.)/;
 const MIN_SUPERSEDED_CHARS = 240;
+const DEFAULT_READ_LINES = 400;
+const DEFAULT_READ_CHARS = 40_000;
+const DEFAULT_LIST_DEPTH = 3;
 
 export interface PruneConfig {
   /** Minimum code-point length before a tool result is pruned (default 8,192). */
@@ -58,7 +63,27 @@ function isNonSupersedingReadResult(content: string): boolean {
   );
 }
 
-function readSignature(call: ToolCall): { kind: 'read' | 'list'; path: string; sig: string } | null {
+function unwrapUseTool(call: ToolCall): ToolCall {
+  if (call.name !== 'use_tool') return call;
+  const innerName = typeof call.input.name === 'string' ? call.input.name.trim() : '';
+  if (!innerName) return call;
+  const rawArgs = call.input.arguments;
+  let innerInput: Record<string, unknown> = {};
+  if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+    innerInput = rawArgs as Record<string, unknown>;
+  } else if (typeof rawArgs === 'string' && rawArgs.trim()) {
+    try {
+      const parsed = JSON.parse(rawArgs);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) innerInput = parsed as Record<string, unknown>;
+    } catch {
+      /* keep empty */
+    }
+  }
+  return { id: call.id, name: innerName, input: innerInput };
+}
+
+function readSignature(rawCall: ToolCall): { kind: 'read' | 'list'; path: string; sig: string } | null {
+  const call = unwrapUseTool(rawCall);
   if (call.name === 'read_file') {
     const path = normRelPath(call.input.path);
     if (!path) return null;
@@ -68,31 +93,34 @@ function readSignature(call: ToolCall): { kind: 'read' | 'list'; path: string; s
         ? Math.max(0, Math.floor(call.input.char_start))
         : 0;
       const charCount = typeof call.input.char_count === 'number' && Number.isFinite(call.input.char_count)
-        ? Math.max(1, Math.floor(call.input.char_count))
-        : 'default';
+        ? Math.min(Math.max(1, Math.floor(call.input.char_count)), DEFAULT_READ_CHARS)
+        : DEFAULT_READ_CHARS;
       return { kind: 'read', path, sig: `read-char:${path}:${charStart}:${charCount}` };
     }
     const offset = typeof call.input.offset === 'number' && Number.isFinite(call.input.offset)
       ? Math.max(1, Math.floor(call.input.offset))
       : 1;
     const limit = typeof call.input.limit === 'number' && Number.isFinite(call.input.limit)
-      ? Math.max(1, Math.floor(call.input.limit))
-      : 'default';
+      ? Math.min(Math.max(1, Math.floor(call.input.limit)), DEFAULT_READ_LINES)
+      : DEFAULT_READ_LINES;
     return { kind: 'read', path, sig: `read-line:${path}:${offset}:${limit}` };
   }
   if (call.name === 'list_files') {
     const path = normRelPath(call.input.path ?? '');
     const depth = typeof call.input.depth === 'number' && Number.isFinite(call.input.depth)
-      ? Math.floor(call.input.depth)
-      : 'default';
+      ? Math.max(1, Math.floor(call.input.depth))
+      : DEFAULT_LIST_DEPTH;
     const ignored = call.input.include_ignored === true ? '1' : '0';
     return { kind: 'list', path, sig: `list:${path}:${depth}:${ignored}` };
   }
   return null;
 }
 
-function preserveGuidesOf(text: string): string {
-  const preserved = [...text.matchAll(PRESERVE_GUIDE_LINE)].map((m) => m[0]);
+function preserveLinesOf(text: string): string {
+  const preserved = [
+    ...[...text.matchAll(PRESERVE_GUIDE_LINE)].map((m) => m[0]),
+    ...[...text.matchAll(PRESERVE_SPILL_LINE)].map((m) => m[0]),
+  ];
   return preserved.length ? `\n${preserved.join('\n')}` : '';
 }
 
@@ -128,11 +156,14 @@ export function pruneToolText(text: string, config: PruneConfig = {}): string | 
   const head = points.slice(0, maxHead).join('');
   const tail = maxTail > 0 ? points.slice(points.length - maxTail).join('') : '';
   const omitted = points.slice(maxHead, maxTail > 0 ? points.length - maxTail : points.length).join('');
-  const preservedGuides = [...omitted.matchAll(PRESERVE_GUIDE_LINE)].map((m) => m[0]);
-  const guideSuffix = preservedGuides.length ? `${preservedGuides.join('\n')}\n` : '';
-  const next = `${head}${PRUNE_MARKER}${guideSuffix}${tail}`;
+  const preservedMeta = [
+    ...[...omitted.matchAll(PRESERVE_GUIDE_LINE)].map((m) => m[0]),
+    ...[...omitted.matchAll(PRESERVE_SPILL_LINE)].map((m) => m[0]),
+  ];
+  const metaSuffix = preservedMeta.length ? `${preservedMeta.join('\n')}\n` : '';
+  const next = `${head}${PRUNE_MARKER}${metaSuffix}${tail}`;
   const after = codePointLength(next);
-  if (after >= total || (after > threshold && !preservedGuides.length)) return null;
+  if (after >= total || (after > threshold && !preservedMeta.length)) return null;
   return next;
 }
 
@@ -167,8 +198,9 @@ export function pruneOldToolResults(
       for (let ri = 0; ri < t.results.length; ri++) {
         const r = t.results[ri]!;
         if (r.isError) continue;
-        const call = callsById.get(r.id);
-        if (!call) continue;
+        const rawCall = callsById.get(r.id);
+        if (!rawCall) continue;
+        const call = unwrapUseTool(rawCall);
         const slotKey = `${idx}:${ri}`;
         resolvedCall.set(slotKey, call);
         const rs = readSignature(call);
@@ -176,6 +208,8 @@ export function pruneOldToolResults(
           if (rs.kind !== 'read' || !isNonSupersedingReadResult(r.content)) {
             lastSeenSig.set(rs.sig, idx);
           }
+        } else if (BLOCKED_NOOP_RESULT.test(r.content)) {
+          continue;
         } else if (call.name === 'write_file') {
           const p = normRelPath(call.input.path);
           if (p) mutatedAt.push({ idx, path: p, reason: 'overwritten' });
@@ -187,6 +221,15 @@ export function pruneOldToolResults(
           if (from) mutatedAt.push({ idx, path: from, reason: 'renamed' });
           const to = normRelPath(call.input.to);
           if (to) mutatedAt.push({ idx, path: to, reason: 'overwritten' });
+        } else if (call.name === 'copy_file' && call.input.overwrite === true) {
+          const to = normRelPath(call.input.to);
+          if (to) mutatedAt.push({ idx, path: to, reason: 'overwritten' });
+        } else if (call.name === 'apply_patch' && typeof call.input.patch === 'string') {
+          for (const m of call.input.patch.matchAll(/^\*\*\* (Add File|Delete File|Move to): (.+)$/gm)) {
+            const p = normRelPath(m[2]?.trim());
+            if (!p) continue;
+            mutatedAt.push({ idx, path: p, reason: m[1] === 'Delete File' ? 'deleted' : 'overwritten' });
+          }
         }
       }
     }
@@ -205,13 +248,13 @@ export function pruneOldToolResults(
         if (latest !== undefined && latest > idx) {
           const label = rs.kind === 'read' ? `read of /${rs.path}` : `listing of /${rs.path}`;
           const verb = rs.kind === 'read' ? 're-read' : 'listed again';
-          superseded.set(slotKey, `[superseded: older ${label} (${verb} later in this conversation)]${preserveGuidesOf(r.content)}`);
+          superseded.set(slotKey, `[superseded: older ${label} (${verb} later in this conversation)]${preserveLinesOf(r.content)}`);
           continue;
         }
         if (rs.kind === 'read') {
           const mut = mutatedAt.find((m) => m.idx > idx && pathMatches(rs.path, m.path));
           if (mut) {
-            superseded.set(slotKey, `[superseded: older read of /${rs.path} (${mut.reason} later in this conversation)]${preserveGuidesOf(r.content)}`);
+            superseded.set(slotKey, `[superseded: older read of /${rs.path} (${mut.reason} later in this conversation)]${preserveLinesOf(r.content)}`);
           }
         }
       }

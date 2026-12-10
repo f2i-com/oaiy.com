@@ -182,7 +182,7 @@ function anthropicMessages(turns: Turn[], stripThinking = false): unknown[] {
   let lastUserIdx = -1;
   for (let i = turns.length - 1; i >= 0; i--) {
     const t = turns[i]!;
-    if (t.role === 'user' && !t.automatic) {
+    if (t.role === 'user' && (!t.automatic || t.summary)) {
       lastUserIdx = i;
       break;
     }
@@ -250,7 +250,7 @@ function openAIMessages(system: string, turns: Turn[], includeReasoning: boolean
   if (includeReasoning) {
     for (let i = turns.length - 1; i >= 0; i--) {
       const t = turns[i]!;
-      if (t.role === 'user' && !t.automatic) {
+      if (t.role === 'user' && (!t.automatic || t.summary)) {
         lastUserIdx = i;
         break;
       }
@@ -525,11 +525,7 @@ export async function sendTurn(
     const outcome = await postStreamed(provider, url, body, options, (event) => stream.accept(event));
     return decodeAnthropic(outcome.streamed ? stream.result() : outcome.data, outcome.streamed ? stream.parseErrors : undefined);
   }
-  const includeReasoning = /deepseek/i.test(url) || /deepseek[-_]?(?:r1|reasoner)/i.test(model)
-    ? true
-    : isOaiyLike(provider)
-      ? 'when-present'
-      : false;
+  const includeReasoning = replaysReasoning({ ...provider, baseUrl: url });
   const body: Record<string, unknown> = {
     // Following OAIY's Engines: no model named, so the engine uses the one chosen there (naming the last one seen would load it back).
     ...(followsEngine ? {} : { model }),

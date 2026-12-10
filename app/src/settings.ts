@@ -19,32 +19,89 @@ const LEGACY_DB = 'bot.computer';
 const STORE = 'kv';
 const MIGRATED_KEY = 'migrated-from-bot-computer';
 
+let dbPending: Promise<IDBDatabase> | null = null;
+
 function db(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  dbPending ??= new Promise<IDBDatabase>((resolve, reject) => {
     const request = indexedDB.open(DB, 1);
-    request.onupgradeneeded = () => request.result.createObjectStore(STORE);
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains(STORE)) {
+        request.result.createObjectStore(STORE);
+      }
+    };
+    request.onsuccess = () => {
+      const handle = request.result;
+      handle.onversionchange = () => {
+        handle.close();
+        dbPending = null;
+      };
+      handle.onclose = () => {
+        dbPending = null;
+      };
+      resolve(handle);
+    };
+    request.onerror = () => {
+      dbPending = null;
+      reject(request.error ?? new Error('Failed to open settings database'));
+    };
+    request.onblocked = () => {
+      dbPending = null;
+      reject(new Error('Settings database open was blocked'));
+    };
   });
+  return dbPending;
 }
 
 async function get<T>(key: string): Promise<T | undefined> {
   const d = await db();
   return new Promise((resolve, reject) => {
-    const r = d.transaction(STORE, 'readonly').objectStore(STORE).get(key);
-    r.onsuccess = () => resolve(r.result as T | undefined);
-    r.onerror = () => reject(r.error);
+    const tx = d.transaction(STORE, 'readonly');
+    const r = tx.objectStore(STORE).get(key);
+    let settled = false;
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(err instanceof Error ? err : new Error(String(err ?? `Failed to read ${key}`)));
+    };
+    r.onsuccess = () => {
+      if (settled) return;
+      settled = true;
+      resolve(r.result as T | undefined);
+    };
+    r.onerror = () => fail(r.error);
+    tx.onerror = () => fail(tx.error);
+    tx.onabort = () => fail(tx.error ?? new Error(`Transaction aborted reading ${key}`));
+  });
+}
+
+async function putMany(entries: Array<[string, unknown]>): Promise<void> {
+  if (entries.length === 0) return;
+  const d = await db();
+  return new Promise((resolve, reject) => {
+    const tx = d.transaction(STORE, 'readwrite');
+    const store = tx.objectStore(STORE);
+    let settled = false;
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(err instanceof Error ? err : new Error(String(err ?? 'Failed to write settings')));
+    };
+    tx.oncomplete = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    tx.onerror = () => fail(tx.error);
+    tx.onabort = () => fail(tx.error ?? new Error('Settings write aborted'));
+    for (const [key, value] of entries) {
+      const r = store.put(value, key);
+      r.onerror = () => fail(r.error);
+    }
   });
 }
 
 async function put(key: string, value: unknown): Promise<void> {
-  const d = await db();
-  return new Promise((resolve, reject) => {
-    const tx = d.transaction(STORE, 'readwrite');
-    tx.objectStore(STORE).put(value, key);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  await putMany([[key, value]]);
 }
 
 async function readLegacyEntries(): Promise<Map<string, unknown> | null> {
@@ -54,7 +111,7 @@ async function readLegacyEntries(): Promise<Map<string, unknown> | null> {
     const dbs = await indexedDB.databases().catch(() => null);
     if (dbs && !dbs.some((info) => info.name === LEGACY_DB)) return null;
   }
-  const legacyDb = await new Promise<IDBDatabase | null>((resolve) => {
+  const legacyDb = await new Promise<IDBDatabase | null>((resolve, reject) => {
     let created = false;
     const req = indexedDB.open(LEGACY_DB);
     req.onupgradeneeded = (event) => {
@@ -71,7 +128,11 @@ async function readLegacyEntries(): Promise<Map<string, unknown> | null> {
         resolve(req.result);
       }
     };
-    req.onerror = () => resolve(null);
+    req.onerror = () => {
+      if (created) resolve(null);
+      else reject(req.error ?? new Error('Failed to open legacy settings database'));
+    };
+    req.onblocked = () => reject(new Error('Legacy settings database open was blocked'));
   });
   if (!legacyDb) return null;
   try {
@@ -81,16 +142,26 @@ async function readLegacyEntries(): Promise<Map<string, unknown> | null> {
       const tx = legacyDb.transaction(STORE, 'readonly');
       const store = tx.objectStore(STORE);
       const req = store.openCursor();
+      let settled = false;
+      const fail = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        reject(err instanceof Error ? err : new Error(String(err ?? 'Failed to read legacy settings')));
+      };
       req.onsuccess = () => {
+        if (settled) return;
         const cursor = req.result;
         if (!cursor) {
+          settled = true;
           resolve();
           return;
         }
         if (typeof cursor.key === 'string') entries.set(cursor.key, cursor.value);
         cursor.continue();
       };
-      req.onerror = () => reject(req.error);
+      req.onerror = () => fail(req.error);
+      tx.onerror = () => fail(tx.error);
+      tx.onabort = () => fail(tx.error ?? new Error('Legacy settings read aborted'));
     });
     return entries;
   } finally {
@@ -100,12 +171,20 @@ async function readLegacyEntries(): Promise<Map<string, unknown> | null> {
 
 let legacyMigrationPending: Promise<void> | null = null;
 
+function isCryptoKey(value: unknown): value is CryptoKey {
+  if (!value || typeof value !== 'object') return false;
+  if (typeof CryptoKey !== 'undefined') return value instanceof CryptoKey;
+  return 'type' in value && 'algorithm' in value;
+}
+
 /**
  * One-time, lossless migration from the pre-rename IndexedDB database
  * (`bot.computer`) into `oaiy-agent`. Preserves any keys already saved in
  * `oaiy-agent`, copies missing keys (including `messages.calls`, `providers`,
  * and `agent-settings`), and re-seals encrypted fields if `oaiy-agent` has
- * already generated its own AES-GCM `secret-key`.
+ * already generated its own AES-GCM `secret-key`. Commits all migrated entries
+ * and the completion flag in a single transaction; transient open/read errors
+ * leave the flag unset so the next start retries cleanly.
  */
 async function migrateLegacySettings(): Promise<void> {
   if (await get<boolean>(MIGRATED_KEY)) return;
@@ -116,17 +195,18 @@ async function migrateLegacySettings(): Promise<void> {
       return;
     }
     const existingSecret = await get<CryptoKey>('secret-key');
-    const legacySecret = legacy.get('secret-key') as CryptoKey | undefined;
+    const legacySecretRaw = legacy.get('secret-key');
+    const legacySecret = isCryptoKey(legacySecretRaw) ? legacySecretRaw : undefined;
     const canCopySealedDirectly = !existingSecret && !!legacySecret;
+    const toWrite: Array<[string, unknown]> = [];
     if (canCopySealedDirectly && legacySecret) {
-      await put('secret-key', legacySecret);
-      secretKeyPending = Promise.resolve(legacySecret);
+      toWrite.push(['secret-key', legacySecret]);
     }
 
     const plainKeys = ['messages', 'agent-settings', 'gate', 'active-provider', 'last-project', 'last-kept-project'] as const;
     for (const key of plainKeys) {
       if (legacy.has(key) && (await get<unknown>(key)) === undefined) {
-        await put(key, legacy.get(key));
+        toWrite.push([key, legacy.get(key)]);
       }
     }
 
@@ -134,8 +214,12 @@ async function migrateLegacySettings(): Promise<void> {
       if (!sealed) return null;
       if (canCopySealedDirectly) return sealed;
       if (!legacySecret) return null;
-      const plain = await openWithKey(legacySecret, sealed);
-      return plain ? await seal(plain) : null;
+      try {
+        const plain = await openWithKey(legacySecret, sealed);
+        return plain ? await seal(plain) : null;
+      } catch {
+        return null;
+      }
     };
 
     if (legacy.has('providers') && (await get<unknown>('providers')) === undefined) {
@@ -143,16 +227,18 @@ async function migrateLegacySettings(): Promise<void> {
       if (Array.isArray(legacyProviders)) {
         const migrated: StoredProvider[] = [];
         for (const item of legacyProviders as StoredProvider[]) {
-          migrated.push({ ...item, apiKeySealed: await reseal(item.apiKeySealed) });
+          if (item && typeof item === 'object') {
+            migrated.push({ ...item, apiKeySealed: await reseal(item.apiKeySealed) });
+          }
         }
-        await put('providers', migrated);
+        toWrite.push(['providers', migrated]);
       }
     }
 
     if (legacy.has('media') && (await get<unknown>('media')) === undefined) {
       const legacyMedia = legacy.get('media') as (Omit<MediaSettings, 'apiKey'> & { apiKeySealed?: Sealed | null }) | undefined;
       if (legacyMedia && typeof legacyMedia === 'object') {
-        await put('media', { ...legacyMedia, apiKeySealed: await reseal(legacyMedia.apiKeySealed) });
+        toWrite.push(['media', { ...legacyMedia, apiKeySealed: await reseal(legacyMedia.apiKeySealed) }]);
       }
     }
 
@@ -160,13 +246,18 @@ async function migrateLegacySettings(): Promise<void> {
       const legacyDesktop = legacy.get('desktop') as { origin: string; tokenSealed?: Sealed | null } | null | undefined;
       if (legacyDesktop && typeof legacyDesktop === 'object' && typeof legacyDesktop.origin === 'string') {
         const tokenSealed = await reseal(legacyDesktop.tokenSealed);
-        if (tokenSealed) await put('desktop', { origin: legacyDesktop.origin, tokenSealed });
+        if (tokenSealed) toWrite.push(['desktop', { origin: legacyDesktop.origin, tokenSealed }]);
       }
     }
 
-    await put(MIGRATED_KEY, true);
+    toWrite.push([MIGRATED_KEY, true]);
+    await putMany(toWrite);
+    if (canCopySealedDirectly && legacySecret) {
+      secretKeyPending = Promise.resolve(legacySecret);
+    }
   } catch {
-    // A corrupt or inaccessible legacy DB must never block booting with the current DB.
+    // A transient or corrupt legacy DB must never block booting with the current DB;
+    // leaving MIGRATED_KEY unset allows a clean retry on the next boot.
   }
 }
 
@@ -177,10 +268,15 @@ function ensureLegacyMigrated(): Promise<void> {
   return legacyMigrationPending;
 }
 
-/** Reset cached migration / key state (tests only). */
+/** Reset cached migration / key / DB state (tests only). */
 export function resetSettingsCacheForTests(): void {
+  const prevDb = dbPending;
+  dbPending = null;
   secretKeyPending = null;
   legacyMigrationPending = null;
+  if (prevDb) {
+    void prevDb.then((handle) => handle.close()).catch(() => {});
+  }
 }
 
 let secretKeyPending: Promise<CryptoKey> | null = null;
@@ -212,7 +308,7 @@ async function seal(text: string): Promise<Sealed | null> {
 }
 
 async function openWithKey(key: CryptoKey, sealed: Sealed | null | undefined): Promise<string> {
-  if (!sealed) return '';
+  if (!sealed || !sealed.iv || !sealed.data) return '';
   try {
     const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: sealed.iv as BufferSource }, key, sealed.data);
     return new TextDecoder().decode(plain);

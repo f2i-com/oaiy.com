@@ -1068,19 +1068,24 @@ impl PluginHost {
         // small enough that the realistic case, quitting during a slow start,
         // is covered.
         let abandon: Option<&str> = match self.procs.lock() {
-            Ok(mut t) if !t.shutting_down => {
-                // Published BEFORE the handshake, which can take
-                // HANDSHAKE_TIMEOUT — far longer than app exit is willing to
-                // wait, and `stop_during_start` is not read until afterwards.
-                t.starting_procs.insert(id.to_string(), process.clone());
-                // And the log ring, so the output of a start that never
-                // completes — the ModuleNotFoundError, the missing DLL — is
-                // still readable once `start` has returned. That is the
-                // commonest plugin failure there is.
-                t.log_rings.insert(id.to_string(), process.logs.clone());
-                None
+            Ok(mut t) => {
+                if t.shutting_down {
+                    Some("OAIY Desktop is shutting down")
+                } else if t.stop_during_start.remove(id) {
+                    Some("stopped while it was starting")
+                } else {
+                    // Published BEFORE the handshake, which can take
+                    // HANDSHAKE_TIMEOUT — far longer than app exit is willing to
+                    // wait, and `stop_during_start` is not read until afterwards.
+                    t.starting_procs.insert(id.to_string(), process.clone());
+                    // And the log ring, so the output of a start that never
+                    // completes — the ModuleNotFoundError, the missing DLL — is
+                    // still readable once `start` has returned. That is the
+                    // commonest plugin failure there is.
+                    t.log_rings.insert(id.to_string(), process.logs.clone());
+                    None
+                }
             }
-            Ok(_) => Some("OAIY Desktop is shutting down"),
             // Nothing can hold a handle to this child, so the only alternative
             // to killing it is leaking it.
             Err(_) => Some("the process table is unusable"),
@@ -1107,8 +1112,18 @@ impl PluginHost {
         ) {
             Ok(_) => {}
             Err(e) => {
-                let reason = format!("did not complete the init handshake: {e}");
+                let stopped_by_request = self
+                    .procs
+                    .lock()
+                    .map(|mut t| t.stop_during_start.remove(id))
+                    .unwrap_or(false);
                 process.kill();
+                if stopped_by_request {
+                    drop(claim);
+                    self.set_state(id, PluginState::Stopped, Some("Stopped while starting.".into()));
+                    return Err(format!("{id} was stopped while it was starting"));
+                }
+                let reason = format!("did not complete the init handshake: {e}");
                 self.set_state(id, PluginState::Crashed, Some(reason.clone()));
                 return Err(reason);
             }
@@ -1167,24 +1182,42 @@ impl PluginHost {
     /// overrides a start that is still mid-handshake — a stop that can be
     /// outraced by its own plugin coming up is not a stop.
     pub fn stop(&self, id: &str) -> Result<(), String> {
-        let (process, start_in_flight) = {
+        let (process, starting_proc, being_stopped, start_in_flight) = {
             let mut t = self.procs.lock().map_err(|_| "process table poisoned")?;
             // Cancel any pending crash-restart: the user said stop, and a timer
             // resurrecting the plugin afterwards reads as the stop not working.
             t.restarts.remove(id);
             let in_flight = t.starting.contains(id);
             if in_flight {
-                // The start will observe this when its handshake completes and
-                // kill the process instead of registering it.
+                // The start will observe this when its handshake completes (or fails
+                // after we kill `starting_proc` below) and abandon instead of registering.
                 t.stop_during_start.insert(id.to_string());
             }
+            let starting_proc = t.starting_procs.remove(id);
+            let being_stopped = t.stopping.get(id).cloned();
             t.started_at.remove(id);
             let process = t.running.remove(id);
             if let Some(p) = &process {
                 t.stopping.insert(id.to_string(), Arc::clone(p));
             }
-            (process, in_flight)
+            (process, starting_proc, being_stopped, in_flight)
         };
+        // Kill a mid-handshake child right away so upgrades/uninstalls do not race
+        // a live binary holding Windows file locks for up to HANDSHAKE_TIMEOUT.
+        if let Some(p) = starting_proc {
+            p.kill();
+        }
+        // If another thread is already shutting down this plugin, wait for that
+        // child to actually exit before returning so the bundle dir is free to move/delete.
+        if let Some(p) = being_stopped {
+            let until = Instant::now() + super::runner::SHUTDOWN_GRACE + Duration::from_secs(1);
+            while p.check_exited().is_none() && Instant::now() < until {
+                thread::sleep(Duration::from_millis(50));
+            }
+            if p.check_exited().is_none() {
+                p.kill();
+            }
+        }
         match process {
             Some(p) => {
                 p.shutdown();

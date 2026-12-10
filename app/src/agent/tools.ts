@@ -1564,13 +1564,18 @@ function snapshotReadVersions(ctx: ToolContext, fromKey: string, vfs: Vfs): Map<
 /** Remap prior fresh `ctx.reads` versions from `fromKey` (file or folder subtree) to `toKey` after a rename. */
 function remapReadTree(ctx: ToolContext, fromKey: string, toKey: string, vfs: Vfs, prevVersions?: Map<string, number>): void {
   const dirPrefix = `${fromKey}/`;
+  const snapshotReads = new Map(ctx.reads);
   const moved: Array<[string, number]> = [];
-  for (const [k, ver] of [...ctx.reads.entries()]) {
+  for (const [k, ver] of snapshotReads.entries()) {
     if (k === fromKey || k === `${fromKey}#partial`) {
       const isPartial = k.endsWith('#partial');
-      const wasFresh = !prevVersions || prevVersions.get(fromKey) === ver;
+      const baseVer = isPartial ? snapshotReads.get(fromKey) : ver;
+      const wasFresh = baseVer !== undefined && (!prevVersions || prevVersions.get(fromKey) === baseVer);
       if (wasFresh) {
-        moved.push([isPartial ? `${toKey}#partial` : toKey, vfs.exists(`/${toKey}`) ? vfs.version(`/${toKey}`) : ver]);
+        moved.push([
+          isPartial ? `${toKey}#partial` : toKey,
+          isPartial ? 1 : vfs.exists(`/${toKey}`) ? vfs.version(`/${toKey}`) : ver,
+        ]);
       }
       ctx.reads.delete(k);
     } else if (k.startsWith(dirPrefix)) {
@@ -1579,9 +1584,10 @@ function remapReadTree(ctx: ToolContext, fromKey: string, toKey: string, vfs: Vf
       const rel = isPartial ? rest.slice(0, -'#partial'.length) : rest;
       const srcPath = `${fromKey}/${rel}`;
       const nextPath = `${toKey}/${rel}`;
-      const wasFresh = !prevVersions || prevVersions.get(srcPath) === ver;
+      const baseVer = isPartial ? snapshotReads.get(srcPath) : ver;
+      const wasFresh = baseVer !== undefined && (!prevVersions || prevVersions.get(srcPath) === baseVer);
       if (wasFresh) {
-        const nextVer = vfs.exists(`/${nextPath}`) ? vfs.version(`/${nextPath}`) : ver;
+        const nextVer = isPartial ? 1 : vfs.exists(`/${nextPath}`) ? vfs.version(`/${nextPath}`) : ver;
         moved.push([isPartial ? `${nextPath}#partial` : nextPath, nextVer]);
       }
       ctx.reads.delete(k);
@@ -1590,6 +1596,28 @@ function remapReadTree(ctx: ToolContext, fromKey: string, toKey: string, vfs: Vf
   invalidateReadTree(ctx, toKey);
   invalidateReadTree(ctx, fromKey);
   for (const [k, ver] of moved) ctx.reads.set(k, ver);
+}
+
+/** Invalidate cached read spans/trees for files written or deleted by sandbox execution (`code_run` / `sandbox_shell`). */
+function invalidateSandboxChanges(ctx: ToolContext, changes: { written: Set<string>; deleted: Set<string> }): void {
+  for (const raw of changes.deleted) {
+    try {
+      const k = normalizePath(raw);
+      if (k) invalidateReadTree(ctx, k);
+    } catch {
+      /* ignore invalid paths */
+    }
+  }
+  for (const raw of changes.written) {
+    try {
+      const k = normalizePath(raw);
+      if (!k) continue;
+      invalidateReadSpans(ctx, k);
+      ctx.reads.delete(`${k}#partial`);
+    } catch {
+      /* ignore invalid paths */
+    }
+  }
 }
 
 /** Remap or delete `/.oaiy/reviews.json` keys (and reference paths) when a file or folder is renamed or deleted. */
@@ -1666,8 +1694,8 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       const lines: string[] = [];
       let more = 0;
       for (const e of walked.entries) {
-        const rel = start ? e.path.slice(start.length + 1) : e.path;
-        if (rel.split('/').length > depth) continue;
+        const rel = !start ? e.path : e.path === start ? e.path : e.path.slice(start.length + 1);
+        if (e.path !== start && rel.split('/').length > depth) continue;
         if (lines.length >= 2000) {
           more++;
           continue;
@@ -1720,9 +1748,12 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
           ctx.readSpans.delete(oldest);
         }
       };
-      if (typeof input.char_start === 'number') {
+      if (typeof input.char_start === 'number' && Number.isFinite(input.char_start)) {
         const start = Math.max(0, Math.floor(input.char_start));
-        const count = Math.min(Math.max(1, typeof input.char_count === 'number' ? Math.floor(input.char_count) : READ_CHARS), READ_CHARS);
+        const count =
+          typeof input.char_count === 'number' && Number.isFinite(input.char_count)
+            ? Math.min(Math.max(1, Math.floor(input.char_count)), READ_CHARS)
+            : READ_CHARS;
         const spanKey = `${key}\0char:${start}:${count}`;
         const slice = text.slice(start, start + count);
         readAs(start === 0 && slice.length === text.length);
@@ -1734,8 +1765,11 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
         return result;
       }
       const lines = text.split('\n');
-      const offset = typeof input.offset === 'number' ? Math.max(1, Math.floor(input.offset)) : 1;
-      const limit = typeof input.limit === 'number' ? Math.min(Math.max(1, input.limit), READ_LINES) : READ_LINES;
+      const offset = typeof input.offset === 'number' && Number.isFinite(input.offset) ? Math.max(1, Math.floor(input.offset)) : 1;
+      const limit =
+        typeof input.limit === 'number' && Number.isFinite(input.limit)
+          ? Math.min(Math.max(1, Math.floor(input.limit)), READ_LINES)
+          : READ_LINES;
       // (past the end: said so, where it was a TypeError, three of which in a row stopped a run whose model looked for
       // the end of a line that ran on for 6,831 characters)
       if (offset > lines.length) {
@@ -1980,6 +2014,11 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       const projSync = input.update_references === false
         ? { updatedProjects: [], updatedRefs: 0 }
         : remapProjectPaths(vfs, fromKey, toKey);
+      for (const projPath of projSync.updatedProjects) {
+        invalidateReadSpans(ctx, projPath);
+        ctx.reads.delete(projPath);
+        ctx.reads.delete(`${projPath}#partial`);
+      }
       const syncNote = projSync.updatedRefs > 0
         ? ` (updated ${projSync.updatedRefs} path reference${projSync.updatedRefs === 1 ? '' : 's'} in ${projSync.updatedProjects.map((p) => `/${p}`).join(', ')})`
         : '';
@@ -2016,6 +2055,7 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       }
       const itemCount = srcInfo.type === 'dir' ? vfs.walk(`/${fromKey}`, { includeIgnored: true, limit: Number.MAX_SAFE_INTEGER }).entries.length : 0;
       vfs.copy(`/${fromKey}`, `/${toKey}`);
+      invalidateReadTree(ctx, toKey);
       if (ctx.spoken?.size) {
         const prefix = `${fromKey}/`;
         for (const [k, line] of [...ctx.spoken.entries()]) {
@@ -2129,6 +2169,7 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       const hint = browserHint(`${stderr}\n${stdout}`) ?? (lang === 'python' ? execHint(stderr, source, 'code_run') ?? (file === undefined ? moduleHint(stderr, source, 'code_run', pyFilesNamed(vfs)) : null) : null);
       if (hint) report.hint = hint;
       reportChanges(report, host.changes);
+      invalidateSandboxChanges(ctx, host.changes);
       return JSON.stringify(report, null, 1);
     }
     case 'sandbox_shell': {
@@ -2155,6 +2196,7 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       const hint = execHint(errors, command, 'sandbox_shell') ?? (/\bpython3?\s+-c\b/.test(command) ? moduleHint(errors, command, 'sandbox_shell', pyFilesNamed(vfs)) : null);
       if (hint) report.hint = hint;
       reportChanges(report, host.changes);
+      invalidateSandboxChanges(ctx, host.changes);
       return JSON.stringify(report, null, 1);
     }
     case 'view_image': {
@@ -2202,6 +2244,7 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       if (!name) return listExamples();
       if (typeof input.install_to === 'string') {
         const installed = await installExample(vfs, name, normalizePath(input.install_to));
+        if (installed.root) invalidateReadTree(ctx, installed.root);
         return `Copied the example into ${appLabel(installed.root)} (${installed.files} files).\n${describeApp(vfs, installed.root)}\nRun softn_check with app "${installed.root}" to see it in the preview.`;
       }
       const shown = await describeExample(name, typeof input.file === 'string' && input.file.trim() ? input.file : undefined);
@@ -2262,15 +2305,18 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       const root = target.ok ? target.root : typeof input.app === 'string' && input.app.trim() ? normalizePath(input.app) : '';
       const sql = typeof input.sql === 'string' ? input.sql : '';
       const manifestKey = root ? `${root}/manifest.json` : 'manifest.json';
-      const hadManifestRead = ctx.reads.has(manifestKey) || ctx.reads.has(`${manifestKey}#partial`);
+      const beforeVer = vfs.exists(`/${manifestKey}`) ? vfs.version(`/${manifestKey}`) : null;
       const res = await executeSqlite(vfs, root, sql, {
         database: typeof input.database === 'string' ? input.database : undefined,
         params: Array.isArray(input.params) ? input.params : undefined,
         registerInManifest: input.register_in_manifest !== false,
         signal: ctx.signal,
       });
-      if (hadManifestRead && vfs.exists(`/${manifestKey}`)) {
-        ctx.reads.set(manifestKey, vfs.version(`/${manifestKey}`));
+      const afterVer = vfs.exists(`/${manifestKey}`) ? vfs.version(`/${manifestKey}`) : null;
+      if (afterVer !== beforeVer) {
+        invalidateReadSpans(ctx, manifestKey);
+        ctx.reads.delete(manifestKey);
+        ctx.reads.delete(`${manifestKey}#partial`);
       }
       return JSON.stringify(res, null, 2);
     }
@@ -3274,6 +3320,7 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
     case 'softn_import': {
       const path = normalizePath(need(input, 'path'));
       const imported = importSoftn(vfs, vfs.readBytes(path), path.split('/').pop()!, typeof input.parent === 'string' ? normalizePath(input.parent) : '');
+      if (imported.root) invalidateReadTree(ctx, imported.root);
       return `Unpacked /${path} into ${appLabel(imported.root)} (${imported.files} files).\n${describeApp(vfs, imported.root)}\nRun softn_check with app "${imported.root}" to see it in the preview.`;
     }
     case 'web_fetch': {

@@ -11,11 +11,11 @@
       "needs": "A Bluetooth USB adapter, and the phone to pair with it.",
       "source": {
         "kind": "folder",
-        "note": "The AI Receptionist cannot be downloaded from here yet. If you have its plugin from Aokie, unzip it and choose the folder it makes.",
+        "note": "The AI Receptionist cannot be downloaded from here yet. If you have its plugin from Aokie, choose the .zip file directly (or unzip it and choose the folder).",
         "notes": {
-          "macos": "The AI Receptionist cannot be downloaded from here yet. If you have its plugin for the Mac from Aokie (a .zip with \"macos\" in its name), unzip it and choose the folder it makes.",
-          "windows": "The AI Receptionist cannot be downloaded from here yet. If you have its plugin for Windows from Aokie (a .zip with \"windows\" in its name), unzip it and choose the folder it makes.",
-          "linux": "The AI Receptionist cannot be downloaded from here yet. If you have its plugin for Linux from Aokie (a .zip with \"linux\" in its name), unzip it and choose the folder it makes."
+          "macos": "The AI Receptionist cannot be downloaded from here yet. If you have its plugin for the Mac from Aokie (a .zip with \"macos\" in its name), choose the .zip file directly (or unzip it and choose the folder).",
+          "windows": "The AI Receptionist cannot be downloaded from here yet. If you have its plugin for Windows from Aokie (a .zip with \"windows\" in its name), choose the .zip file directly (or unzip it and choose the folder).",
+          "linux": "The AI Receptionist cannot be downloaded from here yet. If you have its plugin for Linux from Aokie (a .zip with \"linux\" in its name), choose the .zip file directly (or unzip it and choose the folder)."
         },
         "lookIn": [
           "{exeDir}/plugins/aokie",

@@ -2478,6 +2478,9 @@ pub(crate) fn cors_layer() -> CorsLayer {
         .allow_headers(tower_http::cors::AllowHeaders::mirror_request())
         // The dashboard (another origin) reads /api/modules' ETag to ask again with If-None-Match.
         .expose_headers([axum::http::header::ETAG])
+        // Cache CORS preflight answers so periodic lease renewals and pagehide keepalive releases
+        // don't pay an extra OPTIONS round-trip every tick.
+        .max_age(std::time::Duration::from_secs(600))
 }
 
 /// `router` behind the same gate `serve` puts in front of everything, for the

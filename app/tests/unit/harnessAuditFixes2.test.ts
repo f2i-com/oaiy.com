@@ -132,15 +132,12 @@ describe('OAIY Agent Harness Audit Regression Tests (Batch 2)', () => {
     const badEdit = { name: 'edit_file', input: { path: 'a.ts', old_string: 'MISSING', new_string: 'X' } };
     const okRead = { name: 'read_file', input: { path: 'a.ts' } };
 
-    // 4 single failing steps, then 5th step calls badEdit (triggers hardStop: true) followed by 5th okRead (triggers consecutive non-stopping reminder)
+    // Step 1: 4 failing badEdit calls (deduplicated to 1 step failure; errorStreaks reaches 4).
+    // Step 2: 5th badEdit triggers error-repeat hardStop: true BEFORE 3 consecutive okRead calls emit a non-stopping reminder.
     const turns = [
-      { calls: [badEdit, okRead] },
-      { calls: [badEdit, okRead] },
-      { calls: [badEdit, okRead] },
-      { calls: [badEdit, okRead] },
-      // On step 5, badEdit hits error-repeat count 5 (hardStop: true) BEFORE okRead runs in the same step
-      { calls: [badEdit, okRead, okRead, okRead, okRead, okRead] },
-      { text: 'Should never reach step 6' },
+      { calls: [badEdit, badEdit, badEdit, badEdit] },
+      { calls: [badEdit, okRead, okRead, okRead] },
+      { text: 'Should never reach step 3' },
     ];
     fakeProvider('openai', turns);
 

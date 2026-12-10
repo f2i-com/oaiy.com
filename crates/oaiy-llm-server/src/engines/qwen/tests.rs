@@ -1107,4 +1107,10 @@ fn qwen_xml_normalizes_python_booleans_for_boolean_schemas() {
     let bad = "<tool_call>\n<function=generate_video>\n<parameter=audio>\nyes\n</parameter>\n</function>\n</tool_call>";
     let err = Calls::Qwen.normalize_in(bad, &tools, false).unwrap_err();
     assert!(err.contains("invalid JSON parameter audio"), "{err}");
+
+    // Undeclared / extra parameters fall back to string (or JSON when valid) instead of failing XML->DSML parsing.
+    let extra = "<tool_call>\n<function=generate_video>\n<parameter=audio>\nfalse\n</parameter>\n<parameter=alias_note>\nhello world\n</parameter>\n<parameter=extra_num>\n42\n</parameter>\n</function>\n</tool_call>";
+    let norm_extra = Calls::Qwen.normalize_in(extra, &tools, false).unwrap();
+    assert!(norm_extra.contains("name=\"alias_note\" string=\"true\">hello world<"), "{norm_extra}");
+    assert!(norm_extra.contains("name=\"extra_num\" string=\"false\">42<"), "{norm_extra}");
 }

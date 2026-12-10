@@ -530,7 +530,7 @@ export function applyPatchToVfs(
       }
       // Enforce read-before-edit & stale check if the file existed before this patch.
       if (!overlay.has(key)) {
-        const seen = reads.get(key) ?? reads.get(`${key}#partial`);
+        const seen = reads.get(key);
         const currentVersion = vfs.version(`/${key}`);
         if (!seen) {
           throw new Error(`read /${key} with read_file before updating it with apply_patch`);

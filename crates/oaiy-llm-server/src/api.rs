@@ -184,7 +184,11 @@ fn now() -> u64 {
 }
 
 fn random_id(prefix: &str) -> String {
-    let mut s = SystemTime::now().duration_since(UNIX_EPOCH).map_or(7, |d| d.as_nanos() as u64) ^ (std::process::id() as u64) << 32;
+    static ID_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = ID_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut s = SystemTime::now().duration_since(UNIX_EPOCH).map_or(7, |d| d.as_nanos() as u64)
+        ^ (std::process::id() as u64).wrapping_shl(32)
+        ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let alphabet = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     let mut out = String::from(prefix);
     for _ in 0..24 {
@@ -1815,6 +1819,16 @@ fn resolve_max_tokens(requested: Option<f64>, default_max_tokens: usize, max_seq
             (v.max(1.0) as usize).min(max_seq)
         }
     })
+}
+
+#[test]
+fn random_id_produces_unique_ids_in_tight_loop() {
+    let mut seen = std::collections::HashSet::with_capacity(1000);
+    for _ in 0..1000 {
+        let id = random_id("call_");
+        assert!(id.starts_with("call_"));
+        assert!(seen.insert(id), "duplicate random_id generated in same tick");
+    }
 }
 
 #[test]

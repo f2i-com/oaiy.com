@@ -6,7 +6,7 @@ import { HELP, PHONE_HELP, internetCommand } from './commands';
 import { NetGate } from './gate/netgate';
 import { sandboxAvailable, zippModule } from './sandbox/runner';
 import { loadSettings, saveAgentSettings, saveDesktop, saveGate, saveLastKeptProject, saveLastProject, saveMedia, saveMessages, saveProviders, type AgentThinking } from './settings';
-import { Desktop, type Contact, type NetworkModel } from './desktop/bridge';
+import { Desktop, DesktopError, type Contact, type NetworkModel } from './desktop/bridge';
 import { DesktopEvents, Sessions, TEST_NUMBER, callerNotesTool, phoneConversationsTool, tellAgentTool, type Session, type Thread } from './sessions';
 import { displayNumber, samePerson, setLocalCountry } from './phoneNumbers';
 import { Callbacks, isBlocked, type Screening } from './callbacks';
@@ -3571,87 +3571,158 @@ With that done, Settings → Images, video and audio → Find OAIY sets it up.`)
    * hidden webview experiences a brief scheduling hiccup.
    */
   const LEASE_TTL_MS = 90_000;
-  let keepingLeases = false;
+  let leaseRun: Promise<void> | null = null;
   let rerunLeases = false;
+  let callsLeaseUntil = 0;
+  let textsLeaseUntil = 0;
+  let tasksLeaseUntil = 0;
+  const monoNow = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+  const timeoutSignal = (ms: number): AbortSignal => {
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+      return AbortSignal.timeout(ms);
+    }
+    const c = new AbortController();
+    setTimeout(() => c.abort(), ms);
+    return c.signal;
+  };
+  const isLeaseRejected = (error: unknown): boolean =>
+    error instanceof DesktopError && error.status >= 400 && error.status < 500;
 
   /**
    * Answering calls, texts and flow tasks: hold each lease while answering is
    * on (OAIY's own window takes it over), and let it go when turned off.
    */
-  async function keepTextLease(): Promise<void> {
-    if (keepingLeases) {
+  function keepTextLease(): Promise<void> {
+    if (leaseRun) {
       rerunLeases = true;
-      return;
+      return leaseRun;
     }
-    keepingLeases = true;
-    try {
-      do {
-        rerunLeases = false;
-        const was = holdsTexts;
-        const d = desktop;
-        const phone = phoneOn();
-        // Acquire/release calls, texts and tasks independently so a slow Aokie
-        // blocked-list fetch never delays or blocks the answer-calls lease.
-        const wasCalls = holdsCalls;
-        const wasCallsErr = callsLeaseError;
-        const takeCalls = async () => {
-          if (!d || !messages.calls || !phone) {
-            if (holdsCalls && d) void d.release('answer-calls', pageId);
-            holdsCalls = false;
-            callsLeaseError = '';
-          } else {
-            try {
-              const lease = await d.lease('answer-calls', pageId, LEASE_TTL_MS, IN_OAIY, AbortSignal.timeout(5_000));
-              holdsCalls = lease.granted;
-              callsLeaseError = lease.granted ? '' : `held by ${lease.holder || 'another page'}`;
-            } catch (error) {
+    leaseRun = (async () => {
+      try {
+        do {
+          rerunLeases = false;
+          const was = holdsTexts;
+          const d = desktop;
+          const phone = phoneOn();
+          // Acquire/release calls, texts and tasks independently so a slow Aokie
+          // blocked-list fetch never delays or blocks the answer-calls lease.
+          const wasCalls = holdsCalls;
+          const wasCallsErr = callsLeaseError;
+          const takeCalls = async () => {
+            if (!d || !messages.calls || !phone) {
+              if ((holdsCalls || callsLeaseUntil > monoNow()) && d) void d.release('answer-calls', pageId);
               holdsCalls = false;
-              callsLeaseError = error instanceof Error ? error.message : String(error);
-              console.warn('[oaiy] answer-calls lease failed:', callsLeaseError);
+              callsLeaseUntil = 0;
+              callsLeaseError = '';
+            } else {
+              const reqAt = monoNow();
+              try {
+                const lease = await d.lease('answer-calls', pageId, LEASE_TTL_MS, IN_OAIY, timeoutSignal(5_000));
+                if (desktop !== d || !messages.calls || !phoneOn()) {
+                  if (lease.granted) void d.release('answer-calls', pageId);
+                  holdsCalls = false;
+                  callsLeaseUntil = 0;
+                  callsLeaseError = '';
+                  return;
+                }
+                holdsCalls = lease.granted;
+                callsLeaseUntil = lease.granted ? reqAt + LEASE_TTL_MS : 0;
+                callsLeaseError = lease.granted ? '' : `held by ${lease.holder || 'another page'}`;
+              } catch (error) {
+                if (desktop !== d || !messages.calls || !phoneOn()) {
+                  holdsCalls = false;
+                  callsLeaseUntil = 0;
+                  callsLeaseError = '';
+                  return;
+                }
+                const msg = error instanceof Error ? error.message : String(error);
+                if (isLeaseRejected(error) || monoNow() >= callsLeaseUntil) {
+                  holdsCalls = false;
+                  callsLeaseUntil = 0;
+                  callsLeaseError = msg;
+                }
+                console.warn('[oaiy] answer-calls lease failed:', msg);
+              }
             }
-          }
-        };
-        const takeTexts = async () => {
-          // Texts and calls are the phone's: no lease for them while there is none (the desktop would refuse it).
-          // An outreach waiting on texts' replies keeps it (only its people are answered while answering is off).
-          if (!d || !(messages.answer || outreach?.textsOpen()) || !phone) {
-            if (holdsTexts && d) void d.release('answer-texts', pageId);
-            holdsTexts = false;
-            // Not asking for the texts any more: who else holds them is no longer known (and what is kept from now is this page's own).
-            textHolder = '';
-          } else {
-            try {
-              const lease = await d.lease('answer-texts', pageId, LEASE_TTL_MS, IN_OAIY, AbortSignal.timeout(5_000));
-              holdsTexts = lease.granted;
-              textHolder = lease.granted ? '' : lease.holder;
-            } catch {
+          };
+          const takeTexts = async () => {
+            // Texts and calls are the phone's: no lease for them while there is none (the desktop would refuse it).
+            // An outreach waiting on texts' replies keeps it (only its people are answered while answering is off).
+            const wantTexts = () => messages.answer || !!outreach?.textsOpen();
+            if (!d || !wantTexts() || !phone) {
+              if ((holdsTexts || textsLeaseUntil > monoNow()) && d) void d.release('answer-texts', pageId);
               holdsTexts = false;
+              textsLeaseUntil = 0;
+              // Not asking for the texts any more: who else holds them is no longer known (and what is kept from now is this page's own).
               textHolder = '';
+            } else {
+              const reqAt = monoNow();
+              try {
+                const lease = await d.lease('answer-texts', pageId, LEASE_TTL_MS, IN_OAIY, timeoutSignal(5_000));
+                if (desktop !== d || !wantTexts() || !phoneOn()) {
+                  if (lease.granted) void d.release('answer-texts', pageId);
+                  holdsTexts = false;
+                  textsLeaseUntil = 0;
+                  textHolder = '';
+                  return;
+                }
+                holdsTexts = lease.granted;
+                textsLeaseUntil = lease.granted ? reqAt + LEASE_TTL_MS : 0;
+                textHolder = lease.granted ? '' : lease.holder;
+              } catch (error) {
+                if (desktop !== d || !wantTexts() || !phoneOn() || isLeaseRejected(error) || monoNow() >= textsLeaseUntil) {
+                  holdsTexts = false;
+                  textsLeaseUntil = 0;
+                  textHolder = '';
+                }
+              }
             }
-          }
-        };
-        const takeTasks = async () => {
-          // Flows' tasks: answered while the desktop is connected.
-          holdsTasks = d ? await d.lease('answer-tasks', pageId, LEASE_TTL_MS, IN_OAIY, AbortSignal.timeout(5_000)).then((l) => l.granted, () => false) : false;
-        };
-        await Promise.all([takeCalls(), takeTexts(), takeTasks()]);
-        if (holdsCalls !== wasCalls || callsLeaseError !== wasCallsErr) renderPhoneChip();
-        if (holdsTexts && !was && messages.answer) {
-          // (The blocked list first: a blocked number's waiting text is not answered.)
-          void (async () => {
+          };
+          const takeTasks = async () => {
+            // Flows' tasks: answered while the desktop is connected.
+            if (!d) {
+              holdsTasks = false;
+              tasksLeaseUntil = 0;
+              return;
+            }
+            const reqAt = monoNow();
             try {
-              await sessions?.refreshBlocked();
-              const n = sessions?.answerWaiting() ?? 0;
-              if (n) chat.system(`Answering ${n} text message${n > 1 ? 's' : ''} that came while this page was not answering.`);
-            } catch {
-              /* a slow or starting phone never blocks lease renewal */
+              const lease = await d.lease('answer-tasks', pageId, LEASE_TTL_MS, IN_OAIY, timeoutSignal(5_000));
+              if (desktop !== d) {
+                if (lease.granted) void d.release('answer-tasks', pageId);
+                holdsTasks = false;
+                tasksLeaseUntil = 0;
+                return;
+              }
+              holdsTasks = lease.granted;
+              tasksLeaseUntil = lease.granted ? reqAt + LEASE_TTL_MS : 0;
+            } catch (error) {
+              if (desktop !== d || isLeaseRejected(error) || monoNow() >= tasksLeaseUntil) {
+                holdsTasks = false;
+                tasksLeaseUntil = 0;
+              }
             }
-          })();
-        }
-      } while (rerunLeases);
-    } finally {
-      keepingLeases = false;
-    }
+          };
+          await Promise.all([takeCalls(), takeTexts(), takeTasks()]);
+          if (holdsCalls !== wasCalls || callsLeaseError !== wasCallsErr) renderPhoneChip();
+          if (holdsTexts && !was && messages.answer) {
+            // (The blocked list first: a blocked number's waiting text is not answered.)
+            void (async () => {
+              try {
+                await sessions?.refreshBlocked();
+                const n = sessions?.answerWaiting() ?? 0;
+                if (n) chat.system(`Answering ${n} text message${n > 1 ? 's' : ''} that came while this page was not answering.`);
+              } catch {
+                /* a slow or starting phone never blocks lease renewal */
+              }
+            })();
+          }
+        } while (rerunLeases);
+      } finally {
+        leaseRun = null;
+      }
+    })();
+    return leaseRun;
   }
 
   /** The flows made tools on the desktop, as the agents' tools. */
@@ -3787,6 +3858,8 @@ With that done, Settings → Images, video and audio → Find OAIY sets it up.`)
     if (holdsCalls && desktop) void desktop.release('answer-calls', pageId);
     if (holdsTexts && desktop) void desktop.release('answer-texts', pageId);
     holdsCalls = holdsTexts = false;
+    callsLeaseUntil = textsLeaseUntil = 0;
+    callsLeaseError = '';
     textHolder = '';
     phoneConnected = null;
     for (const s of sessions?.list ?? []) if (s.kind !== 'task' && s.running) sessions?.stop(s);
@@ -3856,6 +3929,11 @@ With that done, Settings → Images, video and audio → Find OAIY sets it up.`)
     if (holdsTexts && desktop) void desktop.release('answer-texts', pageId);
     if (holdsCalls && desktop) void desktop.release('answer-calls', pageId);
     if (holdsTasks && desktop) void desktop.release('answer-tasks', pageId);
+    holdsTexts = holdsCalls = holdsTasks = false;
+    callsLeaseUntil = textsLeaseUntil = tasksLeaseUntil = 0;
+  });
+  window.addEventListener('pageshow', (event) => {
+    if (event.persisted && desktop) void keepTextLease();
   });
 
   async function openPhone(): Promise<void> {
@@ -3981,13 +4059,13 @@ With that done, Settings → Images, video and audio → Find OAIY sets it up.`)
   // hidden Agent page claims `answer-calls` as soon as OAIY Desktop starts.
   if (desktop) {
     desktopEvents.start();
+    // The phone's calls, its chip and call backs start once the desktop says there is a phone.
+    startModules();
     void keepTextLease();
     followTasks();
     // OAIY's control tools, for the person's conversations.
     void refreshControl();
     void refreshFlowTools();
-    // The phone's calls, its chip and call backs start once the desktop says there is a phone.
-    startModules();
   } else applyModules(UNPAIRED);
   // A tab does not wait for its look at OAIY (design R4: nothing on the boot path waits for what leaves the site): a saved OAIY that does not
   // answer (a network the person is not on) costs the page 3 s otherwise. The page draws and the desktop starts as it always did; what is found

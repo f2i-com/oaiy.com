@@ -7,16 +7,23 @@ interface MockDbState {
 }
 
 /** Minimal synchronous-microtask IndexedDB mock supporting open, cursor, get, put, abort, and databases(). */
-function createMockIndexedDb(initial?: Map<string, MockDbState>): {
+function createMockIndexedDb(
+  initial?: Map<string, MockDbState>,
+  options?: { failLegacyOpen?: () => boolean },
+): {
   idb: IDBFactory;
   dbs: Map<string, MockDbState>;
+  writeTxCount: () => number;
 } {
   const dbs = initial ?? new Map<string, MockDbState>();
+  let writeTx = 0;
 
   function makeDbHandle(name: string, state: MockDbState): IDBDatabase {
     const handle = {
       name,
       version: state.version,
+      onversionchange: null as (() => void) | null,
+      onclose: null as (() => void) | null,
       get objectStoreNames() {
         const names = [...state.stores.keys()];
         return {
@@ -30,32 +37,51 @@ function createMockIndexedDb(initial?: Map<string, MockDbState>): {
         if (!state.stores.has(storeName)) state.stores.set(storeName, new Map());
         return {} as IDBObjectStore;
       },
-      transaction(_storeName: string, _mode: IDBTransactionMode) {
+      transaction(_storeName: string, mode: IDBTransactionMode) {
+        if (mode === 'readwrite') writeTx++;
+        let pending = 0;
+        let completed = false;
+        const finishOne = () => {
+          pending--;
+          if (pending === 0 && !completed) {
+            completed = true;
+            queueMicrotask(() => {
+              (tx.oncomplete as (() => void) | null)?.();
+            });
+          }
+        };
         const tx: Record<string, unknown> = {
           oncomplete: null,
           onerror: null,
+          onabort: null,
+          error: null,
           abort() {
-            /* handled in open() */
+            completed = true;
+            queueMicrotask(() => {
+              (tx.onabort as (() => void) | null)?.();
+            });
           },
           objectStore(s: string) {
             const map = state.stores.get(s);
             if (!map) throw new Error(`missing store ${s}`);
             return {
               get(key: string) {
+                pending++;
                 const req: Record<string, unknown> = { result: undefined, error: null, onsuccess: null, onerror: null };
                 queueMicrotask(() => {
                   req.result = map.get(key);
                   (req.onsuccess as (() => void) | null)?.();
-                  (tx.oncomplete as (() => void) | null)?.();
+                  finishOne();
                 });
                 return req;
               },
               put(value: unknown, key: string) {
+                pending++;
                 const req: Record<string, unknown> = { result: key, error: null, onsuccess: null, onerror: null };
                 queueMicrotask(() => {
                   map.set(key, value);
                   (req.onsuccess as (() => void) | null)?.();
-                  (tx.oncomplete as (() => void) | null)?.();
+                  finishOne();
                 });
                 return req;
               },
@@ -102,8 +128,14 @@ function createMockIndexedDb(initial?: Map<string, MockDbState>): {
         onupgradeneeded: null,
         onsuccess: null,
         onerror: null,
+        onblocked: null,
       };
       queueMicrotask(() => {
+        if (name === 'bot.computer' && options?.failLegacyOpen?.()) {
+          req.error = new DOMException('Transient I/O error', 'UnknownError');
+          (req.onerror as (() => void) | null)?.();
+          return;
+        }
         const existing = dbs.get(name);
         if (!existing) {
           const state: MockDbState = { version: version ?? 1, stores: new Map() };
@@ -131,7 +163,7 @@ function createMockIndexedDb(initial?: Map<string, MockDbState>): {
     },
   } as unknown as IDBFactory;
 
-  return { idb, dbs };
+  return { idb, dbs, writeTxCount: () => writeTx };
 }
 
 async function sealWith(key: CryptoKey, text: string): Promise<{ iv: Uint8Array; data: ArrayBuffer }> {
@@ -231,5 +263,53 @@ describe('settings legacy bot.computer -> oaiy-agent migration', () => {
     resetSettingsCacheForTests();
     const after = await loadSettings();
     expect(after.messages.calls).toBe(false);
+  });
+
+  it('does not permanently mark migrated on a transient legacy DB open error and retries on the next load', async () => {
+    const legacyKv = new Map<string, unknown>([
+      ['messages', { answer: true, calls: true, instructions: '', callInstructions: 'Book calls', callBack: false, callBackFilter: 'answered', callBackLine: '', country: 'AU' }],
+      ['last-project', 'proj-retry'],
+    ]);
+    const initial = new Map<string, MockDbState>([
+      ['bot.computer', { version: 1, stores: new Map([['kv', legacyKv]]) }],
+    ]);
+    let fail = true;
+    const { idb, dbs, writeTxCount } = createMockIndexedDb(initial, { failLegacyOpen: () => fail });
+    Object.defineProperty(globalThis, 'indexedDB', { value: idb, configurable: true, writable: true });
+
+    const first = await loadSettings();
+    expect(first.messages.calls).toBe(false);
+    expect(dbs.get('oaiy-agent')?.stores.get('kv')?.get('migrated-from-bot-computer')).toBeUndefined();
+
+    // Next boot succeeds and commits all migrated keys + flag atomically in one transaction.
+    fail = false;
+    resetSettingsCacheForTests();
+    const beforeTx = writeTxCount();
+    const second = await loadSettings();
+    expect(second.messages.calls).toBe(true);
+    expect(second.messages.callInstructions).toBe('Book calls');
+    expect(second.lastProjectId).toBe('proj-retry');
+    expect(dbs.get('oaiy-agent')?.stores.get('kv')?.get('migrated-from-bot-computer')).toBe(true);
+    expect(writeTxCount() - beforeTx).toBe(1);
+  });
+
+  it('migrates plain keys even when legacy secret-key is corrupt or non-CryptoKey', async () => {
+    const legacyKv = new Map<string, unknown>([
+      ['secret-key', { bogus: true }],
+      ['messages', { answer: true, calls: true, instructions: 'Hi', callInstructions: '', callBack: false, callBackFilter: 'answered', callBackLine: '', country: 'AU' }],
+      ['providers', [{ id: 'p1', name: 'Local', baseUrl: 'http://127.0.0.1:8080/v1', model: 'qwen', apiKeySealed: { iv: new Uint8Array(12), data: new ArrayBuffer(16) } }]],
+      ['last-project', 'proj-plain'],
+    ]);
+    const initial = new Map<string, MockDbState>([
+      ['bot.computer', { version: 1, stores: new Map([['kv', legacyKv]]) }],
+    ]);
+    const { idb } = createMockIndexedDb(initial);
+    Object.defineProperty(globalThis, 'indexedDB', { value: idb, configurable: true, writable: true });
+
+    const settings = await loadSettings();
+    expect(settings.messages.calls).toBe(true);
+    expect(settings.lastProjectId).toBe('proj-plain');
+    expect(settings.providers).toHaveLength(1);
+    expect(settings.providers[0].apiKey).toBe('');
   });
 });

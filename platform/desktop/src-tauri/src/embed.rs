@@ -1025,6 +1025,9 @@ pub fn preload<R: Runtime>(app: &AppHandle<R>) {
             return;
         }
         let _one = placing();
+        if app.get_webview(Page::Agent.label()).is_some() {
+            return;
+        }
         keyboard_joins(&app, crate::update::gui::DASHBOARD_LABEL, 0);
         // (a pixel, and out of sight where that can be: it is hidden a moment after it is made)
         let rect = [0.0, 0.0, 1.0, 1.0];

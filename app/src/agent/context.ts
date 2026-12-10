@@ -179,6 +179,7 @@ export function overflowWindow(message: string): { overflow: boolean; tokens: nu
     /available context size \((\d+)/i.exec(message) ??
     /past the context \((\d+)\)/i.exec(message) ??
     /n_ctx(?:_slot)?\s*[=:]\s*(\d+)/i.exec(message) ??
+    />\s*(\d{4,7})\s+maximum/i.exec(message) ??
     /(\d{4,7}) tokens? (?:maximum|limit)/i.exec(message);
   return { overflow: true, tokens: stated ? Number(stated[1]) : null };
 }

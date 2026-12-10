@@ -90,10 +90,20 @@ const READ_ONLY_OBSERVE_TOOLS = new Set([
   'grep',
   'glob',
   'view_image',
+  'find_tools',
+  'guide',
   'softn_docs',
   'softn_components',
+  'softn_check',
   'softn_inspect',
+  'page_check',
   'page_inspect',
+  'preview_screenshot',
+  'preview_viewport',
+  'media_info',
+  'inspect_video',
+  'check_lipsync',
+  'web_fetch',
   'sqlite_list_databases',
   'sqlite_schema',
   'sqlite_query',
@@ -111,17 +121,70 @@ const STATIC_READ_TOOLS = new Set([
   'softn_components',
 ]);
 
+const TARGET_ERROR_TOOLS = new Set(['edit_file', 'apply_patch', 'write_file', 'code_run', 'sandbox_shell']);
+
 const STATIC_READ_WARN_COUNT = 6;
 const STATIC_READ_STOP_COUNT = 10;
+const TARGET_ERROR_WARN_COUNT = 4;
+const TARGET_ERROR_STOP_COUNT = 7;
 
-const RECENT_RING_LIMIT = 15;
+const RECENT_RING_LIMIT = 20;
 
 function normalizeErrorSig(text: string): string {
   return text
     .slice(0, 240)
+    .replace(/\/\.oaiy\/spill\/[^\s\]]+/g, '/.oaiy/spill/<file>')
     .replace(/\d+/g, '#')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function normPathLike(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.trim().replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
+}
+
+function normalizeCallArgsForGuard(call: Pick<ToolCall, 'name' | 'input'>): unknown {
+  if (call.name === 'read_file' && call.input && typeof call.input === 'object') {
+    const inp = call.input as Record<string, unknown>;
+    const normalized: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(inp)) {
+      if (k === 'force') continue;
+      normalized[k] = v;
+    }
+    if (typeof inp.path === 'string') normalized.path = normPathLike(inp.path);
+    const hasCharMode = typeof inp.char_start === 'number' || typeof inp.char_count === 'number';
+    if (hasCharMode) {
+      normalized.char_start = typeof inp.char_start === 'number' && Number.isFinite(inp.char_start) ? Math.max(0, Math.floor(inp.char_start)) : 0;
+      normalized.char_count = typeof inp.char_count === 'number' && Number.isFinite(inp.char_count) ? Math.min(Math.max(1, Math.floor(inp.char_count)), 40_000) : 40_000;
+    } else {
+      normalized.offset = typeof inp.offset === 'number' && Number.isFinite(inp.offset) ? Math.max(1, Math.floor(inp.offset)) : 1;
+      normalized.limit = typeof inp.limit === 'number' && Number.isFinite(inp.limit) ? Math.min(Math.max(1, Math.floor(inp.limit)), 400) : 400;
+    }
+    return normalized;
+  }
+  return call.input;
+}
+
+function isReadOnlyCall(call: Pick<ToolCall, 'name' | 'input'>): boolean {
+  if (READ_ONLY_OBSERVE_TOOLS.has(call.name)) return true;
+  if (call.name === 'softn_examples') {
+    const installTo = (call.input as Record<string, unknown> | undefined)?.install_to;
+    return typeof installTo !== 'string' || !installTo.trim();
+  }
+  return false;
+}
+
+function targetScopeOf(call: Pick<ToolCall, 'name' | 'input'>): string {
+  const inp = call.input as Record<string, unknown> | undefined;
+  if (!inp) return '';
+  if (typeof inp.path === 'string') return normPathLike(inp.path);
+  if (typeof inp.file === 'string') return normPathLike(inp.file);
+  if (call.name === 'apply_patch' && typeof inp.patch === 'string') {
+    const m = /^\*\*\* (?:Add|Update|Delete) File: (.+)$/m.exec(inp.patch);
+    if (m?.[1]) return normPathLike(m[1]);
+  }
+  return '';
 }
 
 export class RepeatToolGuard {
@@ -134,6 +197,7 @@ export class RepeatToolGuard {
   private count = 0;
   private recent: Array<{ key: string; name: string; canonical: string }> = [];
   private errorStreaks = new Map<string, number>();
+  private targetErrorStreaks = new Map<string, number>();
   private staticReadStreaks = new Map<string, number>();
 
   constructor(config: RepeatGuardConfig = {}) {
@@ -165,15 +229,16 @@ export class RepeatToolGuard {
     this.count = 0;
     this.recent = [];
     this.errorStreaks.clear();
+    this.targetErrorStreaks.clear();
     this.staticReadStreaks.clear();
   }
 
   /**
    * Observe one executed tool call and return an escalating reminder if a repeat or oscillating cycle threshold was crossed.
    */
-  observe(call: Pick<ToolCall, 'name' | 'input'>, outcome?: { isError?: boolean; errorText?: string }): RepeatReminder | null {
+  observe(call: Pick<ToolCall, 'name' | 'input'>, outcome?: { isError?: boolean; errorText?: string; mutated?: boolean }): RepeatReminder | null {
     if (this.excluded.has(call.name)) return null;
-    const canonical = canonicalizeArgs(call.input);
+    const canonical = canonicalizeArgs(normalizeCallArgsForGuard(call));
     const key = `${call.name}\0${canonical}`;
     if (key === this.lastKey) {
       this.count++;
@@ -189,7 +254,8 @@ export class RepeatToolGuard {
     // so error streaks stay accurate and a hard-stopping error repeat isn't masked by a non-stopping consecutive reminder.
     let errorReminder: RepeatReminder | null = null;
     if (outcome?.isError) {
-      const errKey = `${key}\0${normalizeErrorSig(outcome.errorText ?? '')}`;
+      const errSig = normalizeErrorSig(outcome.errorText ?? '');
+      const errKey = `${key}\0${errSig}`;
       const errCount = (this.errorStreaks.get(errKey) ?? 0) + 1;
       this.errorStreaks.set(errKey, errCount);
       if (errCount === 3 || errCount >= 5) {
@@ -206,11 +272,33 @@ export class RepeatToolGuard {
             `- arguments: ${previewArguments(canonical, this.previewChars)}\n` +
             `The same call keeps failing with the same error. Stop repeating it and change your approach or arguments based on the error message.`,
         };
+      } else if (TARGET_ERROR_TOOLS.has(call.name)) {
+        const target = targetScopeOf(call);
+        const tKey = `${call.name}\0${target}\0${errSig}`;
+        const tCount = (this.targetErrorStreaks.get(tKey) ?? 0) + 1;
+        this.targetErrorStreaks.set(tKey, tCount);
+        if (tCount === TARGET_ERROR_WARN_COUNT || tCount >= TARGET_ERROR_STOP_COUNT) {
+          errorReminder = {
+            tier: 'detailed',
+            kind: 'error-repeat',
+            hardStop: tCount >= TARGET_ERROR_STOP_COUNT,
+            count: tCount,
+            toolName: call.name,
+            message:
+              `[OAIY] Repeated failing ${call.name} attempts${target ? ` on /${target}` : ''} detected:\n` +
+              `- failed_attempts: ${tCount}\n` +
+              `- error: ${errSig}\n` +
+              `Multiple attempts keep hitting the same error. Change your strategy instead of tweaking arguments around the same failing call, or explain what is blocking you.`,
+          };
+        }
       }
-    } else if (!outcome?.isError && !READ_ONLY_OBSERVE_TOOLS.has(call.name)) {
-      // A non-read-only tool succeeded — clear prior error and static-read streaks so fresh work starts clean.
+    } else if (!outcome?.isError && !isReadOnlyCall(call)) {
+      // A non-read-only tool succeeded: clear error streaks, and clear static read streaks only when workspace state may have changed.
       this.errorStreaks.clear();
-      this.staticReadStreaks.clear();
+      this.targetErrorStreaks.clear();
+      if (outcome?.mutated !== false) {
+        this.staticReadStreaks.clear();
+      }
     }
 
     // Track repeated identical static read-only calls across intervening read-only noise (never mutating workspace).
@@ -267,8 +355,8 @@ export class RepeatToolGuard {
     // 2b. Repeated identical static read-only call with no mutating tools in between.
     if (staticReadReminder?.hardStop) return staticReadReminder;
 
-    // 3. Oscillating Period-2 (`ABABAB`) and Period-3 (`ABCABCABC`) tool call cycles.
-    for (const period of [2, 3] as const) {
+    // 3. Oscillating Period-2 (`ABABAB`), Period-3 (`ABCABCABC`), and Period-4 (`ABCDABCDABCD`) tool call cycles.
+    for (const period of [2, 3, 4] as const) {
       const n = this.recent.length;
       if (n < period * 3) continue;
       const tail = this.recent.slice(n - period);

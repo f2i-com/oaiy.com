@@ -212,6 +212,7 @@ impl ParkedState {
             kv.ssm_conv[i] = slot.ssm_conv.take().map(|t| backend.to_device(t));
         }
         kv.len = self.len;
+        kv.host_rows = self.len;
         Ok(())
     }
 }

@@ -28,6 +28,7 @@ import { findModels } from '../preview/model';
 import { imageMimeFor, viewImage, type ImagePart } from './images';
 import { createCheckpoint, diffSnapshots, revertCheckpoint, snapshotVfs, type DeliverableFile, type TurnCheckpoint } from './deliverables';
 import { pruneOldToolResults, type PruneConfig } from './pruner';
+import { safeTextSlice } from './spill';
 import { RepeatToolGuard, type RepeatReminder } from './repeatGuard';
 import { WorkspaceInstructions } from './instructions';
 import { abortedToolResult, executeToolBatch, isParallelSafeCall, markParallelImageBatches, type BatchCallSpec } from './toolBatch';
@@ -849,7 +850,7 @@ function estimateChars(turns: Turn[], charsPerToken = DEFAULT_CHARS_PER_TOKEN, t
   if (thinkingMode === 'active') {
     for (let i = turns.length - 1; i >= 0; i--) {
       const t = turns[i]!;
-      if (t.role === 'user' && !t.automatic) {
+      if (t.role === 'user' && (!t.automatic || t.summary)) {
         lastUserIdx = i;
         break;
       }
@@ -1051,12 +1052,25 @@ function requestIndex(turns: Turn[]): number {
   return -1;
 }
 
+const TRIM_PRESERVE_LINES = /^(?:\[(?:OAIY|bot\.computer)\] The (?:app|web|video|media|document) guide (?:is now in your instructions|follows)[^\n]*|\[Full [^\n]* saved verbatim to \/\.oaiy\/spill\/[^\n]*\])$/gm;
+
+function trimToolContent(content: string, limit: number, note: string): string {
+  if (content.length <= limit) return content;
+  const head = safeTextSlice(content, limit, false);
+  const rest = content.slice(head.length);
+  const preserved = [...rest.matchAll(TRIM_PRESERVE_LINES)].map((m) => m[0]);
+  const keep = preserved.length ? `\n${preserved.join('\n')}` : '';
+  return `${head}\n${note}${keep}`;
+}
+
 /** Text cut to about `max` characters: its start and its end kept, and the cut marked with what it left out. */
 function headAndTail(text: string, max: number, why: string): string {
   if (text.length <= max) return text;
-  const head = Math.ceil(max / 2);
-  const tail = Math.floor(max / 2);
-  return `${text.slice(0, head)}\n[… ${text.length - head - tail} characters left out here ${why} …]\n${text.slice(text.length - tail)}`;
+  const headLen = Math.ceil(max / 2);
+  const tailLen = Math.floor(max / 2);
+  const head = safeTextSlice(text, headLen, false);
+  const tail = safeTextSlice(text, tailLen, true);
+  return `${head}\n[… ${Math.max(0, text.length - head.length - tail.length)} characters left out here ${why} …]\n${tail}`;
 }
 
 /** The least of a message the last step of trimming keeps: its first and last few hundred characters. */
@@ -1081,9 +1095,10 @@ export function trimmed(
   if (measure(turns) <= maxChars) return turns;
   const origToolContent = trimmedToolIds ? new Map<string, string>() : null;
   if (origToolContent) {
-    for (const t of turns) {
+    for (let ti = 0; ti < turns.length; ti++) {
+      const t = turns[ti]!;
       if (t.role !== 'tool') continue;
-      for (const r of t.results) origToolContent.set(r.id, r.content);
+      for (let ri = 0; ri < t.results.length; ri++) origToolContent.set(`${ti}:${ri}`, t.results[ri]!.content);
     }
   }
   const cutoff = turns.length - KEEP_RECENT_TURNS;
@@ -1093,8 +1108,8 @@ export function trimmed(
       if (i >= cutoff) return t;
       // The request being worked on (and what the user said while it ran) is kept word for word: the work is checked against it.
       if (t.role === 'user' && !t.automatic && i >= request) return t;
-      if (t.role === 'tool') return { role: 'tool', results: t.results.map((r) => (r.content.length > limit ? { ...r, content: `${r.content.slice(0, limit)}\n[older output trimmed to save context]` } : r)) };
-      if (t.role === 'user' && t.text.length > limit * 4 && !t.summary) return { ...t, text: `${t.text.slice(0, limit * 4)}\n[trimmed to save context]` };
+      if (t.role === 'tool') return { role: 'tool', results: t.results.map((r) => (r.content.length > limit ? { ...r, content: trimToolContent(r.content, limit, '[older output trimmed to save context]') } : r)) };
+      if (t.role === 'user' && t.text.length > limit * 4 && !t.summary) return { ...t, text: `${safeTextSlice(t.text, limit * 4, false)}\n[trimmed to save context]` };
       return t;
     });
   let out = shrink(500);
@@ -1102,31 +1117,45 @@ export function trimmed(
   // Still over: the recent turns hold something huge (a long read, a big search). Cut their tool output too, the latest least.
   for (const limit of [8000, 3000, 1000]) {
     if (measure(out) <= maxChars) break;
-    out = out.map((t, i): Turn => (t.role === 'tool' && i < out.length - 1 ? { role: 'tool', results: t.results.map((r) => (r.content.length > limit ? { ...r, content: `${r.content.slice(0, limit)}\n[cut to fit the model's context]` } : r)) } : t));
+    out = out.map((t, i): Turn => (t.role === 'tool' && i < out.length - 1 ? { role: 'tool', results: t.results.map((r) => (r.content.length > limit ? { ...r, content: trimToolContent(r.content, limit, "[cut to fit the model's context]") } : r)) } : t));
     const lastTool = out[out.length - 1];
-    if (measure(out) > maxChars && lastTool?.role === 'tool') out[out.length - 1] = { role: 'tool', results: lastTool.results.map((r) => (r.content.length > limit * 2 ? { ...r, content: `${r.content.slice(0, limit * 2)}\n[cut to fit the model's context: read less at a time]` } : r)) };
+    if (measure(out) > maxChars && lastTool?.role === 'tool') out[out.length - 1] = { role: 'tool', results: lastTool.results.map((r) => (r.content.length > limit * 2 ? { ...r, content: trimToolContent(r.content, limit * 2, "[cut to fit the model's context: read less at a time]") } : r)) };
+  }
+  // Still over with active-turn thinking replayed: drop thinking from older assistant turns first so user messages stay whole.
+  if (thinkingMode === 'active' && measure(out) > maxChars) {
+    for (let i = 0; i < out.length && measure(out) > maxChars; i++) {
+      const t = out[i]!;
+      if (t.role === 'assistant' && t.thinking) {
+        const { thinking: _dropped, ...rest } = t;
+        out[i] = rest;
+      }
+    }
   }
   // Still over: a message too big for the room on its own (a log or a document pasted in, the request among them), the
   // biggest first. Its start and its end are kept, the cut marked: sent whole, it was refused, then compacted (there was
   // nothing to compact), sent and refused again, and again on each Try again.
   const cut = new Set<number>();
-  for (let over = measure(out) - maxChars; over > 0; over = measure(out) - maxChars) {
-    let at = -1;
-    for (const [i, t] of out.entries()) {
-      if (t.role !== 'user' || t.summary || cut.has(i) || t.text.length <= MIN_KEPT_MESSAGE) continue;
-      if (at < 0 || t.text.length > (out[at] as Extract<Turn, { role: 'user' }>).text.length) at = i;
+  for (const allowSummary of [false, true]) {
+    for (let over = measure(out) - maxChars; over > 0; over = measure(out) - maxChars) {
+      let at = -1;
+      for (const [i, t] of out.entries()) {
+        if (t.role !== 'user' || (!allowSummary && t.summary) || cut.has(i) || t.text.length <= MIN_KEPT_MESSAGE) continue;
+        if (at < 0 || t.text.length > (out[at] as Extract<Turn, { role: 'user' }>).text.length) at = i;
+      }
+      if (at < 0) break;
+      cut.add(at);
+      const turn = out[at] as Extract<Turn, { role: 'user' }>;
+      // (the marker's own words counted too)
+      out[at] = { ...turn, text: headAndTail(turn.text, Math.max(MIN_KEPT_MESSAGE, turn.text.length - over - 200), "to fit the model's context") };
     }
-    if (at < 0) break;
-    cut.add(at);
-    const turn = out[at] as Extract<Turn, { role: 'user' }>;
-    // (the marker's own words counted too)
-    out[at] = { ...turn, text: headAndTail(turn.text, Math.max(MIN_KEPT_MESSAGE, turn.text.length - over - 200), "to fit the model's context") };
   }
   if (trimmedToolIds && origToolContent) {
-    for (const t of out) {
+    for (let ti = 0; ti < out.length; ti++) {
+      const t = out[ti]!;
       if (t.role !== 'tool') continue;
-      for (const r of t.results) {
-        if (origToolContent.get(r.id) !== r.content) trimmedToolIds.add(r.id);
+      for (let ri = 0; ri < t.results.length; ri++) {
+        const r = t.results[ri]!;
+        if (origToolContent.get(`${ti}:${ri}`) !== r.content) trimmedToolIds.add(r.id);
       }
     }
   }
@@ -1247,6 +1276,7 @@ export class Agent {
       }
     }
     this.toolContext.readSpans?.clear();
+    this.lastReadSig.clear();
     this.trimmedToolCallIds.clear();
     this.prunedToolCount = this.recountPrunedTools();
     return { checkpoint, ...outcome };
@@ -1302,10 +1332,12 @@ export class Agent {
       isToolResultActive: (callId: string) => {
         if (this.trimmedToolCallIds.has(callId)) return false;
         const start = viewStart(this.turns);
-        for (let i = start; i < this.turns.length; i++) {
+        // Scan backwards so reused call IDs (e.g. `call_0` on local servers) check the latest occurrence first.
+        for (let i = this.turns.length - 1; i >= start; i--) {
           const t = this.turns[i]!;
           if (t.role !== 'tool') continue;
-          for (const r of t.results) {
+          for (let j = t.results.length - 1; j >= 0; j--) {
+            const r = t.results[j]!;
             if (r.id === callId) return !this.prunedToolContents.has(r);
           }
         }
@@ -1523,15 +1555,26 @@ export class Agent {
    * run stops. A 33B clicked an app's Ride, waited 24 s, then 25 s, … 30 s, on a ride whose pace stayed 0.0.
    */
   private repeatedStep(calls: ToolCall[], results: ToolResult[], wrote: boolean): number {
-    // (an ordinal too: "the 4th time" after "the 3rd" is the same note)
-    const numbersAside = (text: string) => text.replace(/\d+(\.\d+)?(st|nd|rd|th)?/g, '#');
+    // (an ordinal too: "the 4th time" after "the 3rd" is the same note; spill paths vary by callId)
+    const numbersAside = (text: string) =>
+      text.replace(/\/\.oaiy\/spill\/[^\s\]]+/g, '/.oaiy/spill/<file>').replace(/\d+(\.\d+)?(st|nd|rd|th)?/g, '#');
     // (a call's number values aside, not the digits in its names: big1.txt and big2.txt are other files; nor where it reads:
     // offset 401 is another page than offset 1, however alike their lines are, numbers aside)
     const valuesAside = (input: unknown) => JSON.stringify(input, (key, v: unknown) => (typeof v === 'number' && !PLACE_KEYS.has(key) ? '#' : v));
     const canonicalInput = (c: ToolCall) => {
       if (!wrote && c.name === 'read_file' && typeof c.input.path === 'string') {
         try {
-          return valuesAside({ ...c.input, path: normalizePath(c.input.path) });
+          const { force: _force, ...rest } = c.input;
+          const hasCharMode = typeof c.input.char_start === 'number' || typeof c.input.char_count === 'number';
+          const normalized: Record<string, unknown> = { ...rest, path: normalizePath(c.input.path) };
+          if (hasCharMode) {
+            normalized.char_start = typeof c.input.char_start === 'number' && Number.isFinite(c.input.char_start) ? Math.max(0, Math.floor(c.input.char_start)) : 0;
+            normalized.char_count = typeof c.input.char_count === 'number' && Number.isFinite(c.input.char_count) ? Math.min(Math.max(1, Math.floor(c.input.char_count)), 40_000) : 40_000;
+          } else {
+            normalized.offset = typeof c.input.offset === 'number' && Number.isFinite(c.input.offset) ? Math.max(1, Math.floor(c.input.offset)) : 1;
+            normalized.limit = typeof c.input.limit === 'number' && Number.isFinite(c.input.limit) ? Math.min(Math.max(1, Math.floor(c.input.limit)), 400) : 400;
+          }
+          return valuesAside(normalized);
         } catch {
           /* fall through */
         }
@@ -1550,9 +1593,9 @@ export class Agent {
           if (this.options.vfs.exists(`/${key}`)) {
             const ver = this.options.vfs.version(`/${key}`);
             const span =
-              typeof c.input.char_start === 'number'
-                ? `char:${Math.max(0, Math.floor(c.input.char_start))}:${typeof c.input.char_count === 'number' ? Math.max(1, Math.floor(c.input.char_count)) : 'default'}`
-                : `line:${typeof c.input.offset === 'number' ? Math.max(1, Math.floor(c.input.offset)) : 1}:${typeof c.input.limit === 'number' ? Math.max(1, Math.floor(c.input.limit)) : 'default'}`;
+              typeof c.input.char_start === 'number' && Number.isFinite(c.input.char_start)
+                ? `char:${Math.max(0, Math.floor(c.input.char_start))}:${typeof c.input.char_count === 'number' && Number.isFinite(c.input.char_count) ? Math.min(Math.max(1, Math.floor(c.input.char_count)), 40_000) : 40_000}`
+                : `line:${typeof c.input.offset === 'number' && Number.isFinite(c.input.offset) ? Math.max(1, Math.floor(c.input.offset)) : 1}:${typeof c.input.limit === 'number' && Number.isFinite(c.input.limit) ? Math.min(Math.max(1, Math.floor(c.input.limit)), 400) : 400}`;
             const cacheKey = `${key}\0${span}\0v${ver}`;
             if (/^\[\/[^\n]* is unchanged since you read it earlier in this conversation\./.test(r.content)) {
               const cached = this.lastReadSig.get(cacheKey);
@@ -2044,15 +2087,27 @@ export class Agent {
     // (whole, unless too long for the window: its start and its end then, the cut marked).
     const video = read.includes('video') && !this.options.role;
     const summarized = this.requestOutOfView();
-    // Avoid mutating systemPrompt on live mid-run interjections that are still verbatim in `this.view()`;
-    // only include interjections that were compacted out of view so the prompt KV-cache prefix stays warm.
-    const request = video || summarized ? this.requestWords(true, summarized, summarized ? viewStart(this.turns) : undefined) : '';
-    const quoted = summarized ? headAndTail(request, video ? Math.max(4000, this.quoteRoom()) : this.quoteRoom(), "to fit the model's context") : request.length > 4000 ? `${request.slice(0, 4000)} […]` : request;
-    const why = [summarized ? 'the part of the conversation it was in was summarized to make room' : '', video ? "the script and everything made follow it; the guide's rules only fill in what it leaves open" : ''].filter(Boolean).join('; ');
-    const asked = request ? `\n\nThe user's request being worked on, word for word, for reference (${why}):\n"""\n${quoted}\n"""` : '';
     const base = discovering ? FOUND_PROMPT : `${BASE_PROMPT}${this.canPlan ? PLAN_GUIDE : ''}`;
     // (the person's own last: they come after everything OAIY says, and say they win where the two differ)
     const own = this.options.personInstructions?.().trim() ?? '';
+    const baseFixedChars =
+      base.length +
+      guides.length +
+      (this.options.role?.length ?? 0) +
+      (this.instructions ? this.instructions.length + 2 : 0) +
+      (own ? personInstructionsText(own).length + 2 : 0) +
+      JSON.stringify(this.listed).length;
+    // Avoid mutating systemPrompt on live mid-run interjections that are still verbatim in `this.view()`;
+    // only include interjections that were compacted out of view so the prompt KV-cache prefix stays warm.
+    const request = video || summarized ? this.requestWords(true, summarized, summarized ? viewStart(this.turns) : undefined) : '';
+    const room = this.quoteRoom(baseFixedChars, video);
+    const quoted = summarized
+      ? headAndTail(request, room, "to fit the model's context")
+      : request.length > Math.min(4000, room)
+        ? `${request.slice(0, Math.min(4000, room))} […]`
+        : request;
+    const why = [summarized ? 'the part of the conversation it was in was summarized to make room' : '', video ? "the script and everything made follow it; the guide's rules only fill in what it leaves open" : ''].filter(Boolean).join('; ');
+    const asked = request ? `\n\nThe user's request being worked on, word for word, for reference (${why}):\n"""\n${quoted}\n"""` : '';
     return `${base}${guides}${asked}${this.options.role ?? ''}${this.instructions ? `
 
 ${this.instructions}` : ''}${own ? `
@@ -2983,85 +3038,107 @@ ${personInstructionsText(own)}` : ''}`;
     return replaysReasoning(provider) ? 'active' : 'none';
   }
 
+  /** Commit a planned Stage-1 pruned view into `prunedToolContents` without mutating `this.turns` (saved chat history stays verbatim). */
+  private commitStage1Pruning(start: number, prunedView: Turn[]): void {
+    for (let i = 0; i < prunedView.length; i++) {
+      const origTurn = this.turns[start + i];
+      const prunedTurn = prunedView[i];
+      if (origTurn?.role !== 'tool' || prunedTurn?.role !== 'tool') continue;
+      for (let j = 0; j < origTurn.results.length; j++) {
+        const origRes = origTurn.results[j]!;
+        const prunedRes = prunedTurn.results[j];
+        const prevContent = this.prunedToolContents.get(origRes) ?? origRes.content;
+        if (prunedRes && prunedRes.content !== prevContent) {
+          if (!this.prunedToolContents.has(origRes)) this.prunedToolCount++;
+          this.prunedToolContents.set(origRes, prunedRes.content);
+        }
+      }
+    }
+  }
+
   /** Apply Stage-1 tool-result pruning into `prunedToolContents` without mutating `this.turns` (saved chat history stays verbatim). */
   private applyStage1Pruning(minReclaimChars = 0, config?: PruneConfig): { prunedResults: number; charsRemoved: number } {
     const start = viewStart(this.turns);
     const currentView = this.view();
     const pruned = pruneOldToolResults(currentView, 0, config);
     if (pruned.prunedResults > 0 && pruned.charsRemoved >= minReclaimChars) {
-      for (let i = 0; i < currentView.length; i++) {
-        const origTurn = this.turns[start + i];
-        const prunedTurn = pruned.turns[i];
-        if (origTurn?.role !== 'tool' || prunedTurn?.role !== 'tool') continue;
-        for (let j = 0; j < origTurn.results.length; j++) {
-          const origRes = origTurn.results[j]!;
-          const prunedRes = prunedTurn.results[j];
-          const prevContent = this.prunedToolContents.get(origRes) ?? origRes.content;
-          if (prunedRes && prunedRes.content !== prevContent) {
-            if (!this.prunedToolContents.has(origRes)) this.prunedToolCount++;
-            this.prunedToolContents.set(origRes, prunedRes.content);
-          }
-        }
-      }
+      this.commitStage1Pruning(start, pruned.turns);
       return { prunedResults: pruned.prunedResults, charsRemoved: pruned.charsRemoved };
     }
     return { prunedResults: 0, charsRemoved: 0 };
   }
 
   /**
-   * Before a request: if the prompt would pass the compaction threshold, first run Stage-1
+   * Before a request: if the prompt would pass the compaction threshold, speculatively test Stage-1
    * deterministic, model-free tool-result pruning (superseded-read dedup + gentle head/tail trim,
    * followed by a tighter pass if still over budget, with hysteresis so tiny prunes don't bust KV
-   * cache on every step); if still over threshold (or forced), run Stage-2 LLM summarization.
+   * cache on every step). Only commit Stage-1 if it alone brings the prompt under threshold (or if
+   * Stage-2 cannot summarize); otherwise run Stage-2 LLM summarization directly on the warm,
+   * unpruned prefix so prefix-aligned KV cache hits remain intact.
    */
   private async fit(provider: ProviderConfig, emit: (e: AgentEvent) => void, signal?: AbortSignal, force = false): Promise<void> {
     const b = this.budget(provider);
     // Too small to hold the instructions and tools with room to work: say so, rather than fail in circles.
     if (b.prompt < 1024) throw new Error(`The model's context window (${formatTokens(b.window)} tokens) is too small for OAIY: its instructions and tools alone take about ${formatTokens(b.fixed)}. Give the model a bigger window (OAIY's engine: Engines → Settings → Context, 65536; Ollama: OLLAMA_CONTEXT_LENGTH=32768 or more, then Detect in Settings), or set the size in Settings if the detected one is wrong.`);
-    const used = this.estimate(this.view());
+    const start = viewStart(this.turns);
+    const currentView = this.view();
+    const used = this.estimate(currentView);
     emit({ type: 'context', used: used + b.fixed, window: b.window });
     const threshold = b.prompt * (this.options.compactAt?.() ?? DEFAULT_COMPACT_AT);
     if (!force && used <= threshold) return;
 
-    // Stage 1a: deduplicate superseded read_file/list_files results + gentle trim of oversized older outputs.
+    // Stage 1a (speculative): deduplicate superseded read_file/list_files results + gentle trim of oversized older outputs.
     // Hysteresis: require reclaiming a meaningful batch (min 12 KB or 12% of prompt budget) unless forced,
     // avoiding 1-turn prefix mutations on every consecutive step near the threshold.
     const minBatchChars = force ? 0 : Math.min(12_000, Math.floor(b.prompt * this.charsPerToken * 0.12));
-    const pruned = this.applyStage1Pruning(minBatchChars);
-    let totalPruned = pruned.prunedResults;
+    let candidate = currentView;
+    let totalPruned = 0;
     let usedAfter = used;
-    if (pruned.prunedResults > 0) {
-      usedAfter = this.estimate(this.view());
+    const stage1a = pruneOldToolResults(currentView, 0);
+    if (stage1a.prunedResults > 0 && stage1a.charsRemoved >= minBatchChars) {
+      candidate = stage1a.turns;
+      totalPruned = stage1a.prunedResults;
+      usedAfter = this.estimate(candidate);
     }
-    // Stage 1b: on larger windows (>16k) with deep history (>=10 turns), run a tighter deterministic prune
+    // Stage 1b (speculative): on larger windows (>16k) with deep history (>=10 turns), try a tighter deterministic prune
     // before invoking LLM summarization; on small windows, prefer coherent summarization over aggressive truncation.
-    if ((force || usedAfter > threshold) && b.window > 16_384 && this.view().length >= 10) {
-      const tight = this.applyStage1Pruning(totalPruned > 0 ? 0 : minBatchChars, {
+    if ((force || usedAfter > threshold) && b.window > 16_384 && candidate.length >= 10) {
+      const tight = pruneOldToolResults(candidate, 0, {
         thresholdChars: 4_096,
         headChars: 1_800,
         tailChars: 600,
         protectRecentTurns: 6,
       });
-      if (tight.prunedResults > 0) {
+      if (tight.prunedResults > 0 && (totalPruned > 0 || tight.charsRemoved >= minBatchChars)) {
+        candidate = tight.turns;
         totalPruned += tight.prunedResults;
-        usedAfter = this.estimate(this.view());
+        usedAfter = this.estimate(candidate);
       }
     }
-    if (totalPruned > 0) {
+    if (!force && totalPruned > 0 && usedAfter <= threshold) {
+      this.commitStage1Pruning(start, candidate);
       const before = used + b.fixed;
       const after = usedAfter + b.fixed;
       emit({ type: 'compact', turns: totalPruned, before, after, how: 'pruned' });
       emit({ type: 'context', used: after, window: b.window });
-      if (!force && usedAfter <= threshold) return;
+      return;
     }
 
-    // Stage 2: LLM summarization with mechanical fallback.
-    await this.compact(provider, b, emit, signal);
+    // Stage 2: LLM summarization with mechanical fallback, run against the warm unpruned prefix.
+    const summarized = await this.compact(provider, b, emit, signal);
+    if (!summarized && totalPruned > 0) {
+      this.commitStage1Pruning(start, candidate);
+      const before = used + b.fixed;
+      const after = usedAfter + b.fixed;
+      emit({ type: 'compact', turns: totalPruned, before, after, how: 'pruned' });
+      emit({ type: 'context', used: after, window: b.window });
+    }
   }
 
   /**
    * Manually compact the current conversation (used by `/compact` and the context meter button):
-   * runs Stage-1 deterministic tool-result pruning first, then Stage-2 summarization if history remains.
+   * runs Stage-2 summarization first on the warm unpruned prefix so KV cache hits stay high,
+   * falling back to Stage-1 deterministic pruning if there is not enough history to summarize.
    */
   async compactNow(emit: (e: AgentEvent) => void, signal?: AbortSignal): Promise<{ compacted: boolean; before: number; after: number; how?: 'pruned' | 'summary' | 'trimmed'; turns?: number }> {
     const provider = this.options.provider();
@@ -3077,16 +3154,18 @@ ${personInstructionsText(own)}` : ''}`;
       }
       emit(e);
     };
-    const pruned = this.applyStage1Pruning(0);
-    if (pruned.prunedResults > 0) {
-      const mid = this.estimate(this.view()) + b.fixed;
-      capture({ type: 'compact', turns: pruned.prunedResults, before: initial, after: mid, how: 'pruned' });
-      capture({ type: 'context', used: mid, window: b.window });
+    const summarized = await this.compact(provider, b, capture, signal);
+    if (!summarized) {
+      const pruned = this.applyStage1Pruning(0);
+      if (pruned.prunedResults > 0) {
+        const mid = this.estimate(this.view()) + b.fixed;
+        capture({ type: 'compact', turns: pruned.prunedResults, before: initial, after: mid, how: 'pruned' });
+        capture({ type: 'context', used: mid, window: b.window });
+      }
     }
-    await this.compact(provider, this.budget(provider), capture, signal);
     const after = this.estimate(this.view()) + this.budget(provider).fixed;
     emit({ type: 'context', used: after, window: b.window });
-    return { compacted: lastHow !== undefined && after < initial, before: initial, after, how: lastHow, turns: lastTurns };
+    return { compacted: lastHow !== undefined, before: initial, after, how: lastHow, turns: lastTurns };
   }
 
   /**
@@ -3094,51 +3173,52 @@ ${personInstructionsText(own)}` : ''}`;
    * recent turns (about a third of the room) stay word for word, starting on
    * a user or assistant turn so every tool result keeps the call it answers.
    */
-  private async compact(provider: ProviderConfig, b: { window: number; fixed: number; prompt: number; reply: number }, emit: (e: AgentEvent) => void, signal?: AbortSignal): Promise<void> {
+  private async compact(provider: ProviderConfig, b: { window: number; fixed: number; prompt: number; reply: number }, emit: (e: AgentEvent) => void, signal?: AbortSignal): Promise<boolean> {
     const start = viewStart(this.turns);
-    // Respect Stage-1 pruned tool contents so already-pruned turns don't blow up tail sizing or summarizer input.
+    // Respect Stage-1 pruned tool contents and dropped older images so tail sizing and prefix-aligned summarization match what is actually sent.
     const view = this.view();
+    const effectiveView = withoutOldImages(view, this.keepImages);
     const before = this.estimate(view) + b.fixed;
     // Cap the kept verbatim tail on large windows (especially local engines) so compaction reclaims real
     // headroom and drops active context back into the fast decode band instead of clinging to 16k+ tokens.
     const maxTailTokens = Math.min(b.prompt * 0.3, isLocalLike(provider) ? 6_000 : 12_000);
     const tailChars = maxTailTokens * this.charsPerToken;
-    let keepFrom = view.length;
+    let keepFrom = effectiveView.length;
     let chars = 0;
     const thinkMode = this.thinkingCharMode(provider, provider.type === 'anthropic');
     let lastUserIdx = -1;
     if (thinkMode === 'active') {
-      for (let i = view.length - 1; i >= 0; i--) {
-        const t = view[i]!;
-        if (t.role === 'user' && !t.automatic) {
+      for (let i = effectiveView.length - 1; i >= 0; i--) {
+        const t = effectiveView[i]!;
+        if (t.role === 'user' && (!t.automatic || t.summary)) {
           lastUserIdx = i;
           break;
         }
       }
     }
-    for (let i = view.length - 1; i >= 1; i--) {
+    for (let i = effectiveView.length - 1; i >= 1; i--) {
       const inc = thinkMode === 'anthropic' ? 'anthropic' : thinkMode === 'active' && i > lastUserIdx;
-      chars += turnChars(view[i], this.charsPerToken, inc);
-      if (chars > tailChars && keepFrom < view.length) break;
+      chars += turnChars(effectiveView[i], this.charsPerToken, inc);
+      if (chars > tailChars && keepFrom < effectiveView.length) break;
       keepFrom = i;
     }
     // One turn on its own (a huge first message): there is nothing before it to summarize, and
     // summarizing it would replace the request itself; trimming handles it.
-    if (keepFrom >= view.length) return;
+    if (keepFrom >= view.length) return false;
     while (keepFrom > 0 && view[keepFrom]?.role === 'tool') keepFrom--;
     const old = view.slice(0, keepFrom);
     // Nothing old enough to summarize: only the request being worked on (with what the user added while it ran) and OAIY's
     // own notes, the last summary among them (one huge recent step, or a summary just made). Summarized, the request was
     // read from then on as a paraphrase, for a model request and often a longer prompt; trimming makes the room instead.
     const asked = requestIndex(view);
-    if (old.every((t, i) => t.role === 'user' && (t.automatic || t.summary || i >= asked))) return;
+    if (old.every((t, i) => t.role === 'user' && (t.automatic || t.summary || i >= asked))) return false;
     emit({ type: 'status', message: `Summarizing ${old.length} earlier turns to make room in the context…` });
     let summary: string;
     let how: 'summary' | 'trimmed' = 'summary';
     const oldChars = estimateChars(old, this.charsPerToken);
     try {
-      // Preserve the exact image-stripping decisions from `view` so prefix-aligned summarization never re-attaches dropped images.
-      const prefixOld = withoutOldImages(view, this.keepImages).slice(0, keepFrom);
+      // Preserve the exact image-stripping decisions from `effectiveView` so prefix-aligned summarization never re-attaches dropped images.
+      const prefixOld = effectiveView.slice(0, keepFrom);
       const written = await this.summarize(old, provider, b, signal, prefixOld);
       // Guard against runaway/non-compressing LLM summaries on non-trivial histories.
       if (oldChars > 4_000 && written.length > oldChars * 0.85) {
@@ -3152,6 +3232,10 @@ ${personInstructionsText(own)}` : ''}`;
       how = 'trimmed';
     }
     const anchor = how === 'summary' ? this.anchoredCompactionState(old) : '';
+    if (anchor) {
+      const stripped = summary.replace(/\n*Verified state snapshot:[\s\S]*$/i, '').trim();
+      if (stripped) summary = stripped;
+    }
     const note: Turn = {
       role: 'user',
       automatic: true,
@@ -3161,11 +3245,14 @@ ${personInstructionsText(own)}` : ''}`;
     this.turns.splice(start + keepFrom, 0, note);
     // Earlier read_file results are now summarized out of view — allow fresh full reads if requested again.
     this.toolContext.readSpans?.clear();
+    this.lastReadSig.clear();
     this.trimmedToolCallIds.clear();
     this.prunedToolCount = this.recountPrunedTools();
     // (the instructions now quote the request, if it was among the turns summarized: counted with them)
     const after = this.estimate(this.view()) + this.budget(provider).fixed;
     emit({ type: 'compact', turns: old.length, before, after, how });
+    emit({ type: 'context', used: after, window: b.window });
+    return true;
   }
 
   /**
@@ -3178,10 +3265,13 @@ ${personInstructionsText(own)}` : ''}`;
     const silentSink = { text: () => {}, thinking: () => {}, toolStart: () => {}, toolArgs: () => {} };
 
     // Fast path: prefix-aligned compaction reusing the warm systemPrompt + tools + conversation prefix (including kept images).
+    // Mark the summarizer instruction `automatic: true` so `openAIMessages` does not move `lastUserIdx` past the active
+    // turn and strip replayed `reasoning_content` (which would invalidate Qwen 4's warm KV prefix).
     const prefixTurns = wellFormed([
       ...(prefixOld ?? withoutOldImages(old, this.keepImages)),
       {
         role: 'user',
+        automatic: true,
         text: `${SUMMARIZER_PROMPT}\n\nDo NOT call any tools. Write only the summary of the conversation above.`,
       },
     ]);
@@ -3241,42 +3331,124 @@ ${personInstructionsText(own)}` : ''}`;
     const deleted = new Set<string>();
     const seenRenames = new Set<string>();
     let lastNote = '';
-    const failedIds = new Set<string>();
+    const normPath = (raw: string): string => {
+      try {
+        return normalizePath(raw);
+      } catch {
+        return raw.trim();
+      }
+    };
+    const parseList = (line: string): string[] =>
+      line
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    // Carry forward verified state from any earlier summary turn (LLM snapshot or mechanical fallback)
+    // so multi-round compaction never loses exact paths across LLM and fallback boundaries.
     for (const t of old) {
-      if (t.role !== 'tool') continue;
-      for (const r of t.results) {
-        if (r.isError) failedIds.add(r.id);
+      if (t.role !== 'user' || !t.summary) continue;
+      for (const rawLine of t.text.split('\n')) {
+        const line = rawLine.trim();
+        const modRest = line.startsWith('- Modified/created:')
+          ? line.slice('- Modified/created:'.length)
+          : line.startsWith('Files changed:')
+            ? line.slice('Files changed:'.length)
+            : null;
+        if (modRest !== null) {
+          for (const p of parseList(modRest)) {
+            const np = normPath(p);
+            if (np) {
+              changed.add(np);
+              deleted.delete(np);
+            }
+          }
+          continue;
+        }
+        const renRest = line.startsWith('- Renamed/moved:')
+          ? line.slice('- Renamed/moved:'.length)
+          : line.startsWith('Renamed/moved:')
+            ? line.slice('Renamed/moved:'.length)
+            : null;
+        if (renRest !== null) {
+          for (const entry of parseList(renRest)) {
+            if (!seenRenames.has(entry)) {
+              seenRenames.add(entry);
+              renamed.push(entry);
+            }
+          }
+          continue;
+        }
+        const delRest = line.startsWith('- Deleted:')
+          ? line.slice('- Deleted:'.length)
+          : line.startsWith('Deleted:')
+            ? line.slice('Deleted:'.length)
+            : null;
+        if (delRest !== null) {
+          for (const p of parseList(delRest)) {
+            const np = normPath(p);
+            if (np) {
+              deleted.add(np);
+              changed.delete(np);
+            }
+          }
+        }
       }
     }
-    for (const t of old) {
+    // Pair each assistant turn strictly with its immediately following tool turn so reused call IDs never cross-contaminate.
+    for (let i = 0; i < old.length; i++) {
+      const t = old[i]!;
       if (t.role !== 'assistant') continue;
       if (t.text.trim()) lastNote = t.text.trim().replace(/\s+/g, ' ').slice(0, 220);
+      const next = old[i + 1];
+      const resById = new Map<string, ToolResult>();
+      if (next?.role === 'tool') {
+        for (const r of next.results) resById.set(r.id, r);
+      }
       for (const rawCall of t.calls) {
-        if (failedIds.has(rawCall.id)) continue;
+        const res = resById.get(rawCall.id);
+        if (res?.isError) continue;
+        if (res && /^(?:Not written:|Not added:|Not made yet\.)/.test(res.content)) continue;
         const c = rawCall.name === 'use_tool' ? this.unwrapped(rawCall) : rawCall;
         if (c.parseError) continue;
         if (c.name === 'read_file' && typeof c.input.path === 'string') {
-          read.add(c.input.path);
+          read.add(normPath(c.input.path));
         } else if (c.name === 'rename_file' && typeof c.input.from === 'string' && typeof c.input.to === 'string') {
-          const entry = `${c.input.from} -> ${c.input.to}`;
+          const from = normPath(c.input.from);
+          const to = normPath(c.input.to);
+          const entry = `${from} -> ${to}`;
           if (!seenRenames.has(entry)) {
             seenRenames.add(entry);
             renamed.push(entry);
           }
+          if (changed.delete(from)) changed.add(to);
+          deleted.delete(to);
         } else if (c.name === 'delete_file' && typeof c.input.path === 'string') {
-          deleted.add(c.input.path);
+          const p = normPath(c.input.path);
+          deleted.add(p);
+          changed.delete(p);
         } else if (c.name === 'copy_file' && typeof c.input.to === 'string') {
-          changed.add(c.input.to);
+          const p = normPath(c.input.to);
+          changed.add(p);
+          deleted.delete(p);
         } else if ((c.name === 'edit_image' || c.name === 'remove_background' || c.name === 'upscale_image' || c.name === 'upscale_video' || c.name === 'media_compose') && typeof (c.input.output ?? c.input.path) === 'string') {
-          changed.add(String(c.input.output ?? c.input.path));
+          const p = normPath(String(c.input.output ?? c.input.path));
+          changed.add(p);
+          deleted.delete(p);
         } else if (typeof c.input.path === 'string' && /write|edit|append|generate_/.test(c.name)) {
-          changed.add(c.input.path);
+          const p = normPath(c.input.path);
+          changed.add(p);
+          deleted.delete(p);
         } else if (c.name === 'apply_patch' && typeof c.input.patch === 'string') {
           for (const m of c.input.patch.matchAll(/^\*\*\* (Add File|Update File|Delete File|Move to): (.+)$/gm)) {
-            const p = m[2]?.trim();
+            const p = m[2] ? normPath(m[2]) : '';
             if (!p) continue;
-            if (m[1] === 'Delete File') deleted.add(p);
-            else changed.add(p);
+            if (m[1] === 'Delete File') {
+              deleted.add(p);
+              changed.delete(p);
+            } else {
+              changed.add(p);
+              deleted.delete(p);
+            }
           }
         }
       }
@@ -3321,11 +3493,27 @@ ${personInstructionsText(own)}` : ''}`;
    */
   private mechanicalSummary(old: Turn[], from: number): string {
     const asked = requestIndex(this.turns);
-    const requests = old.filter((t, i): t is Extract<Turn, { role: 'user' }> => t.role === 'user' && !t.automatic && !t.summary && (asked < 0 || from + i < asked)).map((t) => `- ${(t.displayText ?? stripInjectedUserContext(t.text)).slice(0, 300)}`);
+    const keepAsked = !!this.options.conversation || asked < 0;
+    const requests = old
+      .filter((t, i): t is Extract<Turn, { role: 'user' }> => t.role === 'user' && !t.automatic && !t.summary && (keepAsked || from + i < asked))
+      .map((t) => `- ${(t.displayText ?? stripInjectedUserContext(t.text)).slice(0, 300)}`);
     const f = this.extractCompactionFacts(old);
     const earlier = old.find((t) => t.role === 'user' && t.summary) as Extract<Turn, { role: 'user' }> | undefined;
+    let earlierProse = '';
+    if (earlier) {
+      earlierProse = earlier.text
+        .replace(/^\[(?:OAIY|bot\.computer)\][^\n]*\n(?:<project>[\s\S]*?<\/project>\n\n)?/, '')
+        .replace(/^(?:Earlier summary:\n)+/i, '')
+        .replace(/\n*Verified state snapshot:[\s\S]*$/i, '')
+        .replace(/\n*\(A model-written summary could not be made; read files again where details matter\.\)\s*$/i, '')
+        .replace(/\n*(?:Plan|Files changed|Renamed\/moved|Deleted|Files read|Last assistant note):[^\n]*(?:\n|$)/gi, '\n')
+        .replace(/\n*Recent errors:\n(?:- [^\n]*\n?)*/gi, '\n')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+      if (earlierProse.length > 2000) earlierProse = headAndTail(earlierProse, 2000, 'from an earlier summary');
+    }
     return [
-      earlier ? `Earlier summary:\n${earlier.text.replace(/^\[(?:OAIY|bot\.computer)\][^\n]*\n(<project>[\s\S]*?<\/project>\n\n)?/, '')}` : '',
+      earlierProse ? `Earlier summary:\n${earlierProse}` : '',
       requests.length ? `Requests:\n${requests.join('\n')}` : '',
       f.changed.length ? `Files changed: ${f.changed.join(', ')}` : '',
       f.renamed.length ? `Renamed/moved: ${f.renamed.join(', ')}` : '',
@@ -3343,7 +3531,7 @@ ${personInstructionsText(own)}` : ''}`;
 
   private async request(provider: ProviderConfig, emit: (e: AgentEvent) => void, signal?: AbortSignal): Promise<Reply> {
     let lastError: unknown;
-    let overflowRetried = false;
+    let overflowRetries = 0;
     // (a call the server could not read is asked again twice, told each time what was wrong: Nanbeige 4.3 33B with its
     // thinking on left a call's path out twice in a row, and wrote it whole on a third try about half the time)
     let callRetries = 0;
@@ -3507,12 +3695,16 @@ ${personInstructionsText(own)}` : ''}`;
       } catch (error) {
         lastError = error;
         if (!(error instanceof AIProviderError)) throw error;
-        // Too long for the server: it often says how long it can take. Compact and try once more.
+        // Too long for the server: it often says how long it can take. Compact and try again (up to twice when images can still be shed).
         const overflow = contextOverflow(error);
-        if (overflow.overflow && !overflowRetried) {
-          overflowRetried = true;
+        const canRetryOverflow = overflowRetries === 0 || (overflowRetries < 2 && sent.some(hasImages) && effectiveKeep > 0);
+        if (overflow.overflow && canRetryOverflow) {
+          overflowRetries++;
           if (sent.some(hasImages)) {
             imageKeepCap = effectiveKeep <= 1 ? 0 : Math.floor(effectiveKeep / 2);
+          } else if (!overflow.tokens || overflow.tokens >= b.window) {
+            // Non-image prompt overflowed without revealing a smaller window: tighten chars/token estimate for trimming & compaction.
+            this.charsPerToken = Math.max(1.5, Math.min(this.charsPerToken * 0.72, 2.5));
           }
           if (overflow.tokens && overflow.tokens < b.window) {
             this.windowOverride = { key: `${provider.id}|${provider.modelId}`, tokens: overflow.tokens };
@@ -3557,6 +3749,7 @@ ${personInstructionsText(own)}` : ''}`;
         // same `dirs.indexOf(dirs.indexOf(…` again.)
         if (/generation_repetition/.test(said) && !repeatRetried) {
           repeatRetried = true;
+          this.varyNext = true;
           this.turns.push({ role: 'user', text: repetitionNote(said), automatic: true });
           emit({ type: 'status', message: 'The model got stuck repeating itself; asking again' });
           continue;
@@ -3631,7 +3824,16 @@ ${personInstructionsText(own)}` : ''}`;
     const provider = this.options.provider();
     if (!provider || !isLocalLike(provider)) return;
     const b = this.budget(provider);
-    const sent = wellFormed(trimmed(this.view(), this.keepImages, b.prompt * this.charsPerToken));
+    const sent = wellFormed(
+      trimmed(
+        this.view(),
+        this.keepImages,
+        b.prompt * this.charsPerToken,
+        undefined,
+        this.charsPerToken,
+        this.thinkingCharMode(provider),
+      ),
+    );
     if (sent.at(-1)?.role !== 'user') return;
     const read = new AbortController();
     const done = () => read.abort();
@@ -3887,10 +4089,19 @@ ${personInstructionsText(own)}` : ''}`;
     return at >= 0 && at < start && first?.role === 'user' && !!first.summary;
   }
 
-  /** The most of a summarized request the instructions quote, in characters: about a sixth of the window (fixed chars/token so recalibration never mutates systemPrompt and busts KV cache). */
-  private quoteRoom(): number {
+  /** The most of a summarized request the instructions quote, in characters: about a sixth of the window, capped so quoting never starves conversation headroom (fixed chars/token so recalibration never mutates systemPrompt and busts KV cache). */
+  private quoteRoom(baseFixedChars?: number, forVideo = false): number {
     const provider = this.options.provider();
-    return provider ? Math.max(2000, Math.floor(this.window(provider) * 0.15 * DEFAULT_CHARS_PER_TOKEN)) : 8000;
+    if (!provider) return 8000;
+    const window = this.window(provider);
+    const share = Math.max(forVideo ? 4000 : 2000, Math.floor(window * 0.15 * DEFAULT_CHARS_PER_TOKEN));
+    if (baseFixedChars === undefined) return share;
+    const baseFixedTokens = Math.ceil(baseFixedChars / DEFAULT_CHARS_PER_TOKEN);
+    const { reply } = budgetFor(window, baseFixedTokens);
+    const minConvTokens = window <= 8_192 ? 1_536 : 2_048;
+    const maxQuoteTokens = Math.max(0, window - reply - baseFixedTokens - minConvTokens);
+    const maxQuoteChars = Math.max(256, Math.floor(maxQuoteTokens * DEFAULT_CHARS_PER_TOKEN) - 240);
+    return Math.min(share, maxQuoteChars);
   }
 
   /** Messages a run ended before it could read: to send as the next request. */
@@ -4089,7 +4300,6 @@ ${personInstructionsText(own)}` : ''}`;
       };
       this.sameCheck = { signature: '', count: 0 };
       this.sameStep = { signature: '', count: 0 };
-      this.lastReadSig.clear();
       let planThisRun = false;
       let planNoted = false;
       // Steps since the plan last changed, for a reminder when the work drifts.
@@ -4148,7 +4358,19 @@ ${personInstructionsText(own)}` : ''}`;
       };
       for (let step = 1; step <= maxSteps; step++) {
         signal?.throwIfAborted();
-        this.readInbox(emit);
+        if (this.readInbox(emit)) {
+          repeatGuard.reset();
+          this.sameStep = { signature: '', count: 0 };
+          this.sameCheck = { signature: '', count: 0 };
+          failures = 0;
+          lastFailure = '';
+          cutOff = 0;
+          idleNudges = 0;
+          lastSaid = '';
+          repeatNudged = false;
+          emptyThinkNudged = false;
+          unchangedWrites.clear();
+        }
         if (this.pendingPlanNotice) {
           if (this.pendingPlanNotice === PLAN_MODE_ENTER_NOTE) this.planModeNotified = true;
           this.turns.push({ role: 'user', text: this.pendingPlanNotice, automatic: true });
@@ -4164,6 +4386,42 @@ ${personInstructionsText(own)}` : ''}`;
         const reply = await this.request(provider, emit, signal);
         this.streamed = '';
         emit({ type: 'usage', usage: reply.usage });
+        // Guarantee every tool call carries a unique ID across this reply and prior turns so colliding server IDs
+        // (e.g. reused `call_0` or same-tick local IDs) cannot overwrite results in wellFormed(), repair, or compaction.
+        if (reply.calls.length) {
+          const usedIds = new Set<string>();
+          for (const t of this.turns) {
+            if (t.role === 'assistant') for (const c of t.calls) usedIds.add(c.id);
+          }
+          const remappedIndices = new Map<number, string>();
+          let dedupSeq = 0;
+          const dedupCalls = reply.calls.map((c, idx) => {
+            let id = c.id?.trim() || `call_${step}_${idx}`;
+            if (usedIds.has(id)) {
+              let candidate = `${id}_${step}_${idx}_${++dedupSeq}`;
+              while (usedIds.has(candidate)) candidate = `${id}_${step}_${idx}_${++dedupSeq}`;
+              id = candidate;
+              remappedIndices.set(idx, id);
+            }
+            usedIds.add(id);
+            return id === c.id ? c : { ...c, id };
+          });
+          if (remappedIndices.size > 0) {
+            reply.calls = dedupCalls;
+            if (provider.type === 'anthropic' && Array.isArray(reply.anthropicContent)) {
+              let toolIdx = 0;
+              reply.anthropicContent = reply.anthropicContent.map((b) => {
+                if (b && typeof b === 'object' && (b as { type?: unknown }).type === 'tool_use') {
+                  const nextId = remappedIndices.get(toolIdx);
+                  toolIdx++;
+                  return nextId ? { ...(b as Record<string, unknown>), id: nextId } : b;
+                }
+                return b;
+              });
+            }
+          }
+        }
+        if (reply.text.trim() || reply.calls.length > 0) emptyThinkNudged = false;
         this.turns.push({ role: 'assistant', text: reply.text, calls: reply.calls, anthropicContent: provider.type === 'anthropic' ? reply.anthropicContent : undefined, ...(reply.thinking ? { thinking: reply.thinking.length > MAX_KEPT_THINKING ? `${reply.thinking.slice(0, MAX_KEPT_THINKING)} […]` : reply.thinking } : {}) });
         if (!reply.calls.length) {
           // A message came in while it answered: not done until it has read it.
@@ -4262,9 +4520,11 @@ ${personInstructionsText(own)}` : ''}`;
         // (Counted once a step: three of the same write in one reply were "told each time" when they were told nothing.)
         const unchangedStopRef: { value: { path: string; times: number } | null } = { value: null };
         const unchangedHere = new Set<string>();
-        // The errors this step's calls got: one counts once a step toward the same failure in a row (three edits of an
-        // unread file, refused in the same words in one reply, stopped the run before the model had seen any of them).
-        const failedHere = new Set<string>();
+        // The errors this step's calls got (normalized so changing line numbers / spill paths still match): one counts once
+        // a step toward the same failure in a row, and trailing read-only calls in a mixed step do not mask a repeat failure.
+        const stepErrors: string[] = [];
+        const normFail = (s: string) =>
+          s.replace(/\/\.oaiy\/spill\/[^\s\]]+/g, '/.oaiy/spill/<file>').replace(/\d+/g, '#').trim();
         const touchedPaths: string[] = [];
 
         type PreparedOutcome = {
@@ -4453,7 +4713,7 @@ ${personInstructionsText(own)}` : ''}`;
                 }
               }
             }
-            if (call.name === 'write_file' && !result.isError && typeof call.input.path === 'string') {
+            if (call.name === 'write_file' && !result.isError && !stopped && !scriptCheck && typeof call.input.path === 'string') {
               const path = normalizePath(call.input.path);
               const times = (rewrites.get(path) ?? 0) + 1;
               rewrites.set(path, times);
@@ -4497,18 +4757,25 @@ ${personInstructionsText(own)}` : ''}`;
               sincePlan = 0;
             }
             emit({ type: 'tool_result', result });
-            if (result.isError && failedHere.has(result.content)) {
-              /* counted for this step already */
-            } else if (result.isError && result.content === lastFailure) failures++;
-            else failures = result.isError ? 1 : 0;
-            if (result.isError) failedHere.add(result.content);
-            lastFailure = result.isError ? result.content : '';
+            if (result.isError) {
+              const key = normFail(result.content);
+              if (!stepErrors.includes(key)) stepErrors.push(key);
+            }
           },
         });
         if (batch.aborted || signal?.aborted) {
           throw signal?.reason ?? new AIProviderError('cancelled', 'Stopped.');
         }
         callIndex = reply.calls.length;
+        if (stepErrors.length === 0 || changes.length > 0) {
+          failures = 0;
+          lastFailure = '';
+        } else if (lastFailure && stepErrors.includes(lastFailure)) {
+          failures++;
+        } else {
+          failures = 1;
+          lastFailure = stepErrors[stepErrors.length - 1]!;
+        }
         for (const c of changes) {
           changedThisRun.add(c.path);
           touchedPaths.push(c.path);
@@ -4525,11 +4792,14 @@ ${personInstructionsText(own)}` : ''}`;
         const same = this.repeatedStep(ran, results, changes.length > 0 || ran.some((c) => c.name === 'update_plan'));
         let lastReminder: RepeatReminder | null = null;
         if (results.length) {
-          // Always observe every call + outcome so consecutive repeat, error-repeat, and Period-2/3 cycle detectors stay in sync.
+          // Always observe every call + outcome so consecutive repeat, error-repeat, target-error, and Period-2/3/4 cycle detectors stay in sync.
           for (let i = 0; i < ran.length; i++) {
             const c = ran[i]!;
             const res = results[i];
-            const rem = repeatGuard.observe(c, res ? { isError: res.isError, errorText: res.isError ? res.content : undefined } : undefined);
+            const mutated =
+              changes.some((ch) => ch.index === i) ||
+              (c.name === 'generate_image' && !res?.isError && batchSpecs[i]?.parallel === true);
+            const rem = repeatGuard.observe(c, res ? { isError: res.isError, errorText: res.isError ? res.content : undefined, mutated } : undefined);
             if (rem && (!lastReminder?.hardStop || rem.hardStop)) lastReminder = rem;
           }
         }

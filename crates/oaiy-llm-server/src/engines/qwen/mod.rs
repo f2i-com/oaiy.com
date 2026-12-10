@@ -727,7 +727,7 @@ fn normalize_in(text: &str, tools: &[Json], started_in_thought: bool) -> Result<
             } else if accepts_bool && (trimmed == "True" || trimmed == "False") {
                 // Qwen3/Qwen4 XML tool calls frequently emit Python-capitalized booleans.
                 (false, if trimmed == "True" { "true" } else { "false" }.to_owned())
-            } else if schema_untyped(prop) {
+            } else if prop.is_none() || schema_untyped(prop) {
                 match Json::parse(trimmed.as_bytes()) {
                     Ok(parsed) => (false, parsed.to_json()),
                     Err(_) => (true, value.to_owned()),
@@ -1564,7 +1564,8 @@ impl QwenEngine {
             }
             let error = match result { Ok(Ok(())) => None, Ok(Err(e)) => Some(e), Err(_) => Some(past.unwrap_or_else(|| "native Qwen inference failed".into())) };
             if let Some(e) = error {
-                let keep_kv = e.starts_with("tool_contract_error:") && self.kv.len == self.covered.len();
+                let keep_kv = (e.starts_with("tool_contract_error:") || e.starts_with("generation_repetition:"))
+                    && self.kv.len == self.covered.len();
                 if !keep_kv {
                     self.kv.reset();
                     self.covered.clear();
@@ -1784,9 +1785,11 @@ impl QwenEngine {
                 }
             }
         }
-        // Qwen3.8-Flash-Next's, a whole state of its cache's slots (no images' yet: their positions are not keyed).
-        if let Some(rows) = hybrid.row_slots().filter(|_| model.is_none() && job.images.is_empty()) {
-            if let Some((saved, snap)) = self.disk.as_mut().and_then(|d| d.load_best(&keys, keys.len()-1, start, self.log)) {
+        // Qwen3.8-Flash-Next's, a whole state of its cache's slots: text before the first image shares sequential
+        // text positions and can restore from disk; post-image MRoPE positions are not keyed yet.
+        let flash_until = self::text_until(job, false, keys.len());
+        if let Some(rows) = hybrid.row_slots().filter(|_| model.is_none() && flash_until > 0) {
+            if let Some((saved, snap)) = self.disk.as_mut().and_then(|d| d.load_best(&keys, flash_until.min(keys.len()-1), start, self.log)) {
                 match snap.restore_whole(&mut self.kv, &rows) {
                     Ok(()) => {
                         // (as above: the attention's rows are the disk's now, so no older checkpoint goes with them)

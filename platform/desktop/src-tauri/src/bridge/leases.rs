@@ -7,8 +7,8 @@
 //! OAIY's own window asks with `prefer`, and takes the lease over.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::Path;
 use axum::http::StatusCode;
@@ -27,8 +27,14 @@ pub struct Lease {
 }
 
 static LEASES: Mutex<Option<HashMap<String, Lease>>> = Mutex::new(None);
+static CLOCK_EPOCH: OnceLock<Instant> = OnceLock::new();
 
+/// Monotonic milliseconds since this process's first lease check, immune to NTP/DST/clock jumps.
 fn now_ms() -> u64 {
+    CLOCK_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn wall_now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
@@ -127,17 +133,19 @@ pub async fn take_lease(Path(name): Path<String>, Json(body): Json<TakeLease>) -
         .map(|l| l.holder.clone());
     let ttl_ms = body.ttl_ms.unwrap_or(30_000);
     let (granted, lease) = take(leases, &name, &body.holder, ttl_ms, body.prefer, now);
+    let remaining_ms = lease.expires_at_ms.saturating_sub(now);
+    let wall_expires_at_ms = wall_now_ms().saturating_add(remaining_ms);
     if granted && prior_active_holder.as_deref() != Some(lease.holder.as_str()) {
         log::info!(
             "lease {name} granted to {} (ttl {} ms{})",
             lease.holder,
-            lease.expires_at_ms.saturating_sub(now),
+            remaining_ms,
             if prior_active_holder.is_some() { ", taken over" } else { "" },
         );
     } else if !granted {
         log::warn!("lease {name} denied for {}: currently held by {}", body.holder, lease.holder);
     }
-    (StatusCode::OK, Json(json!({"name": name, "granted": granted, "holder": lease.holder, "expiresAtMs": lease.expires_at_ms}))).into_response()
+    (StatusCode::OK, Json(json!({"name": name, "granted": granted, "holder": lease.holder, "expiresAtMs": wall_expires_at_ms}))).into_response()
 }
 
 #[cfg(test)]

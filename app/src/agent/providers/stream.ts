@@ -430,12 +430,28 @@ export class OpenAIStream {
     // reuse index 0 for sequential calls (sometimes emitting `id` one chunk before `function.name`).
     // Allocate a new slot so later fragments stay separated instead of overwriting the earlier call's id.
     const there = this.calls.get(index);
-    if (rawIndex !== null && id && there?.id && there.id !== id) {
+    const sameIndexNewCall =
+      rawIndex !== null &&
+      !!there?.name &&
+      typeof fn.name === 'string' &&
+      fn.name.length > 0 &&
+      there.args.trim().length > 0 &&
+      (() => {
+        try {
+          JSON.parse(there.args);
+          return true;
+        } catch {
+          return false;
+        }
+      })();
+    if (rawIndex !== null && ((id && there?.id && there.id !== id) || sameIndexNewCall)) {
       let existing: number | null = null;
-      for (const [k, c] of this.calls) {
-        if (c.id === id) {
-          existing = k;
-          break;
+      if (id && !sameIndexNewCall) {
+        for (const [k, c] of this.calls) {
+          if (c.id === id) {
+            existing = k;
+            break;
+          }
         }
       }
       if (existing !== null) {

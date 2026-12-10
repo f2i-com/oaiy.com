@@ -946,8 +946,8 @@ export const plugins = {
     request<{ lines: LogLine[] }>(
       `/api/plugins/${encodeURIComponent(id)}/logs?tail=${tail}`,
     ),
-  /** Install (or replace) a plugin from a path on this machine — a plugin folder
-   *  or a .tar.gz of one. Installing native code, so it's Desktop-window only.
+  /** Install (or replace) a plugin from a path on this machine — a plugin folder,
+   *  .zip or .tar.gz of one. Installing native code, so it's Desktop-window only.
    *  `setup` is there when the plugin declares a setup wizard; `trust` is what its
    *  package was found to be (a signed package that fails is not installed at all). */
   install: (source: string) =>
@@ -964,6 +964,8 @@ export const plugins = {
     }>(
       '/api/plugins/install',
       { method: 'POST', body: JSON.stringify({ source }) },
+      // Large archives + stopping a running plugin + restarting/handshaking can easily exceed the 15 s default.
+      120_000,
     ),
   /** Trust this exact, unsigned package (bound to a digest of its files: a change to
    *  any file needs it again). Takes the plugin's id and nothing else; Desktop-window
@@ -972,7 +974,7 @@ export const plugins = {
     request<PluginRecord>(`/api/plugins/${encodeURIComponent(id)}/trust`, { method: 'POST' }),
   /** Stop a plugin and remove it from disk. */
   uninstall: (id: string) =>
-    request<void>(`/api/plugins/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    request<void>(`/api/plugins/${encodeURIComponent(id)}`, { method: 'DELETE' }, 60_000),
 };
 
 /** An invocable action surface a plugin contributes (`manifest.serviceDefinitions`). */

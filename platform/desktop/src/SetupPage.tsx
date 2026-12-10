@@ -4,6 +4,7 @@ import {
   agentPreferences,
   appConfig,
   codex,
+  DESKTOP_LAUNCH,
   engineRecommendation,
   engines,
   isTauri,
@@ -517,9 +518,9 @@ function PluginsStep({
       </div>
       {!ownBoxOpen && (
         <details className="setup-other-plugin">
-          <summary>Another plugin, from a folder on this computer</summary>
+          <summary>Another plugin, from a file or folder on this computer</summary>
           <FolderInstall
-            hint={`A plugin folder, .zip or .tar.gz on this computer${isTauri() ? ' (Browse picks a folder: type or paste the path of a .zip or .tar.gz)' : ''}. Installing a plugin installs code this computer runs: install only plugins you trust.`}
+            hint="A plugin folder, .zip or .tar.gz on this computer. Installing a plugin installs code this computer runs: install only plugins you trust."
             onInstalled={installedNow}
           />
         </details>
@@ -575,7 +576,7 @@ function CatalogCard({
         {!installed && chosen && (
           <FolderInstall compact initial={entry.source.path ?? ''} hint={entry.source.path ? `Found on this computer.` : catalogNote(entry.source)} onInstalled={onInstalled} expectId={entry.id} />
         )}
-        {!installed && !chosen && <small className="form-hint">Tick it to install it{entry.source.path ? ' (found on this computer)' : ' from its folder'}.</small>}
+        {!installed && !chosen && <small className="form-hint">Tick it to install it{entry.source.path ? ' (found on this computer)' : ' from a file or folder'}.</small>}
       </div>
     </div>
   );
@@ -631,7 +632,7 @@ function FolderInstall({
     setError(null);
     try {
       const out = await pluginsApi.install(source);
-      if (expectId && out.id !== expectId) toast.push({ kind: 'info', title: `That folder held ${out.name}`, body: `Installed it as ${out.id}.` });
+      if (expectId && out.id !== expectId) toast.push({ kind: 'info', title: `That package held ${out.name}`, body: `Installed it as ${out.id}.` });
       toast.push({ kind: 'success', title: out.replaced ? `Updated ${out.name} to v${out.version}` : `Installed ${out.name} v${out.version}` });
       onInstalled(out.id);
     } catch (e) {
@@ -641,27 +642,40 @@ function FolderInstall({
     }
   };
   return (
-    <div className={compact ? 'setup-folder is-compact' : 'setup-folder'}>
+    <form
+      className={compact ? 'setup-folder is-compact' : 'setup-folder'}
+      onSubmit={(e) => {
+        e.preventDefault();
+        void install();
+      }}
+    >
       {title && <h3 className="section-title">{title}</h3>}
       <div className="setup-folder-row">
-        <input type="text" placeholder="The plugin’s folder, .zip or .tar.gz" value={path} aria-label="Plugin folder, .zip or .tar.gz" onChange={(e) => { setPath(e.target.value); setError(null); }} />
-        {isTauri() && (
+        <input
+          type="text"
+          placeholder="The plugin’s folder, .zip or .tar.gz"
+          value={path}
+          disabled={busy}
+          aria-label="Plugin folder, .zip or .tar.gz"
+          onChange={(e) => { setPath(e.target.value); setError(null); }}
+        />
+        {isTauri() && !DESKTOP_LAUNCH.isolated && (
           <>
-            <button type="button" className="btn" onClick={() => void browseFile()}>
+            <button type="button" className="btn" disabled={busy} onClick={() => void browseFile()}>
               <FileArchive size={14} /> Choose file
             </button>
-            <button type="button" className="btn" onClick={() => void browseFolder()}>
+            <button type="button" className="btn" disabled={busy} onClick={() => void browseFolder()}>
               <FolderOpen size={14} /> Choose folder
             </button>
           </>
         )}
-        <button type="button" className="btn btn-primary" disabled={busy || !path.trim()} onClick={() => void install()}>
+        <button type="submit" className="btn btn-primary" disabled={busy || !path.trim()}>
           {busy ? <Loader2 size={14} className="spin" /> : <Plug size={14} />} Install
         </button>
       </div>
       {hint && <small className="form-hint">{hint}</small>}
       {error && <p className="card-warn" role="alert">{error}</p>}
-    </div>
+    </form>
   );
 }
 

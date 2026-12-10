@@ -1341,7 +1341,15 @@ async fn install_plugin(
     State(st): State<BridgeState>,
     Json(body): Json<InstallBody>,
 ) -> axum::response::Response {
-    let source = std::path::PathBuf::from(body.source.trim());
+    let raw = body.source.trim();
+    // Strip matching surrounding quotes (e.g. Windows Explorer "Copy as path").
+    let unquoted = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(raw)
+        .trim();
+    let source = std::path::PathBuf::from(unquoted);
     if source.as_os_str().is_empty() {
         return bridge_error(StatusCode::BAD_REQUEST, "invalid_request", "a source path is required".into());
     }

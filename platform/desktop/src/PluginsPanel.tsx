@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import {
   appConfig,
+  DESKTOP_LAUNCH,
   isTauri,
   plugins,
   openInExplorer,
@@ -278,7 +279,7 @@ export default function PluginsPanel() {
         // (not read, and the banner above says why: no "Loading" under it that never ends)
         !error && <div className="empty-state is-loading">Loading plugins…</div>
       ) : list.length === 0 ? (
-        <PluginCatalog onInstall={(path) => setInstallSource(path)} />
+        <PluginCatalog onInstall={(path) => { setInstallSource(path); setInstallError(null); }} />
       ) : (
         <section className="service-section">
           <div className="section-title-row">
@@ -362,24 +363,47 @@ export default function PluginsPanel() {
                 type="text"
                 placeholder={PLUGIN_PATH_EXAMPLE}
                 value={installSource}
+                disabled={installing}
                 onChange={(e) => {
                   setInstallSource(e.target.value);
                   setInstallError(null);
                 }}
               />
-              {isTauri() && (
+              {isTauri() && !DESKTOP_LAUNCH.isolated && (
                 <>
                   <button
                     type="button"
                     className="btn"
-                    onClick={() => void appConfig.pickPluginArchive().then((p) => { if (p) { setInstallSource(p); setInstallError(null); } }).catch(() => {})}
+                    disabled={installing}
+                    onClick={() =>
+                      void appConfig
+                        .pickPluginArchive()
+                        .then((p) => {
+                          if (p) {
+                            setInstallSource(p);
+                            setInstallError(null);
+                          }
+                        })
+                        .catch((e) => setInstallError(e instanceof Error ? e.message : String(e)))
+                    }
                   >
                     <FileArchive size={14} /> Choose file
                   </button>
                   <button
                     type="button"
                     className="btn"
-                    onClick={() => void appConfig.pickFolder().then((p) => { if (p) { setInstallSource(p); setInstallError(null); } }).catch(() => {})}
+                    disabled={installing}
+                    onClick={() =>
+                      void appConfig
+                        .pickFolder()
+                        .then((p) => {
+                          if (p) {
+                            setInstallSource(p);
+                            setInstallError(null);
+                          }
+                        })
+                        .catch((e) => setInstallError(e instanceof Error ? e.message : String(e)))
+                    }
                   >
                     <FolderOpen size={14} /> Choose folder
                   </button>

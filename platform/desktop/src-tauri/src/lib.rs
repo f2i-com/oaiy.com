@@ -1213,7 +1213,10 @@ async fn pick_folder(webview: tauri::Webview, app: tauri::AppHandle) -> Result<O
     dashboard_only(&webview)?;
     use tauri_plugin_dialog::DialogExt;
     let (tx, rx) = tokio::sync::oneshot::channel();
-    app.dialog().file().pick_folder(move |f| {
+    let dialog = app.dialog().file();
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    let dialog = dialog.set_parent(&webview.window());
+    dialog.pick_folder(move |f| {
         let _ = tx.send(f);
     });
     let picked = rx.await.map_err(|e| e.to_string())?;
@@ -1226,13 +1229,20 @@ async fn pick_plugin_archive(webview: tauri::Webview, app: tauri::AppHandle) -> 
     dashboard_only(&webview)?;
     use tauri_plugin_dialog::DialogExt;
     let (tx, rx) = tokio::sync::oneshot::channel();
-    app.dialog()
+    #[cfg(target_os = "linux")]
+    const EXTS: &[&str] = &["zip", "ZIP", "gz", "GZ", "tgz", "TGZ"];
+    #[cfg(not(target_os = "linux"))]
+    const EXTS: &[&str] = &["zip", "gz", "tgz"];
+    let dialog = app
+        .dialog()
         .file()
         .set_title("Choose a plugin archive")
-        .add_filter("Plugin archive (.zip, .tar.gz, .tgz)", &["zip", "gz", "tgz"])
-        .pick_file(move |f| {
-            let _ = tx.send(f);
-        });
+        .add_filter("Plugin archive (.zip, .tar.gz, .tgz)", EXTS);
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    let dialog = dialog.set_parent(&webview.window());
+    dialog.pick_file(move |f| {
+        let _ = tx.send(f);
+    });
     let picked = rx.await.map_err(|e| e.to_string())?;
     Ok(picked.and_then(|fp| fp.as_path().map(|p| p.display().to_string())))
 }
@@ -1243,7 +1253,18 @@ async fn pick_model_file(webview: tauri::Webview, app: tauri::AppHandle) -> Resu
     dashboard_only(&webview)?;
     use tauri_plugin_dialog::DialogExt;
     let (tx, rx) = tokio::sync::oneshot::channel();
-    app.dialog().file().set_title("Choose a language model file").add_filter("GGUF language model", &["gguf"]).pick_file(move |f| {
+    #[cfg(target_os = "linux")]
+    const EXTS: &[&str] = &["gguf", "GGUF"];
+    #[cfg(not(target_os = "linux"))]
+    const EXTS: &[&str] = &["gguf"];
+    let dialog = app
+        .dialog()
+        .file()
+        .set_title("Choose a language model file")
+        .add_filter("GGUF language model", EXTS);
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    let dialog = dialog.set_parent(&webview.window());
+    dialog.pick_file(move |f| {
         let _ = tx.send(f);
     });
     let picked = rx.await.map_err(|e| e.to_string())?;
