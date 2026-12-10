@@ -7,12 +7,21 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const m = vi.hoisted(() => ({ list: vi.fn(), catalog: vi.fn(), push: vi.fn() }));
+const m = vi.hoisted(() => ({
+  list: vi.fn(),
+  catalog: vi.fn(),
+  push: vi.fn(),
+  isTauri: vi.fn(() => false),
+  pickPluginArchive: vi.fn(),
+  pickFolder: vi.fn(),
+}));
 
 vi.mock('./api', async (importOriginal) => {
   const real = await importOriginal<typeof import('./api')>();
   return {
     ...real,
+    isTauri: () => m.isTauri(),
+    appConfig: { ...real.appConfig, pickPluginArchive: m.pickPluginArchive, pickFolder: m.pickFolder },
     plugins: { ...real.plugins, list: m.list },
     serviceDefinitions: { list: vi.fn().mockResolvedValue({ definitions: [] }) },
     setup: {
@@ -62,6 +71,7 @@ beforeEach(() => {
   resetSetupState();
   invalidate('pluginsSnapshot');
   for (const f of Object.values(m)) f.mockReset();
+  m.isTauri.mockReturnValue(false);
   m.catalog.mockResolvedValue({ plugins: [aokie(null)] });
   host = document.createElement('div');
   document.body.appendChild(host);
@@ -125,5 +135,27 @@ describe('the Plugins page', () => {
     await act(async () => banner.querySelector<HTMLButtonElement>('button')!.click());
     await settle();
     expect(host.querySelector('.load-error')).toBeNull();
+  });
+
+  it('lets the person pick either a plugin archive file (.zip/.tar.gz) or a folder inside the desktop window', async () => {
+    m.isTauri.mockReturnValue(true);
+    m.list.mockResolvedValue({ root: '/plugins', plugins: [] });
+    m.pickPluginArchive.mockResolvedValue('C:\\Users\\sam\\Downloads\\aokie-plugin-windows-v0.0.8-managed-beta.zip');
+    m.pickFolder.mockResolvedValue('C:\\Users\\sam\\plugins\\aokie');
+    await render();
+    const chooseFile = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Choose file')!;
+    const chooseFolder = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Choose folder')!;
+    expect(chooseFile).toBeTruthy();
+    expect(chooseFolder).toBeTruthy();
+
+    await act(async () => chooseFile.click());
+    await settle();
+    expect(m.pickPluginArchive).toHaveBeenCalledTimes(1);
+    expect(host.querySelector<HTMLInputElement>('.dl-form input')!.value).toBe('C:\\Users\\sam\\Downloads\\aokie-plugin-windows-v0.0.8-managed-beta.zip');
+
+    await act(async () => chooseFolder.click());
+    await settle();
+    expect(m.pickFolder).toHaveBeenCalledTimes(1);
+    expect(host.querySelector<HTMLInputElement>('.dl-form input')!.value).toBe('C:\\Users\\sam\\plugins\\aokie');
   });
 });

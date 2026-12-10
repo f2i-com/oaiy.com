@@ -13,6 +13,8 @@ import type { ToolCall } from './protocol';
 export interface RepeatGuardConfig {
   /** Consecutive-repeat counts that trigger escalating reminders (default `[3, 5, 8]`). */
   thresholds?: number[];
+  /** Consecutive identical call count that hard-stops the run (default `max(8, last threshold)`). */
+  hardStopThreshold?: number;
   /** Maximum characters of canonical arguments quoted in the detailed reminder (default 500). */
   argumentsPreviewChars?: number;
   /** Tool names transparent to the chain (neither increment nor reset). */
@@ -73,7 +75,7 @@ function previewArguments(canonical: string, cap: number): string {
 
 export interface RepeatReminder {
   tier: 'gentle' | 'detailed';
-  kind?: 'consecutive' | 'cycle' | 'error-repeat';
+  kind?: 'consecutive' | 'cycle' | 'error-repeat' | 'read-repeat';
   hardStop?: boolean;
   count: number;
   toolName: string;
@@ -97,6 +99,21 @@ const READ_ONLY_OBSERVE_TOOLS = new Set([
   'sqlite_query',
 ]);
 
+/** Pure workspace/docs inspection tools whose output cannot change until a non-read-only tool runs. */
+const STATIC_READ_TOOLS = new Set([
+  'read_file',
+  'list_files',
+  'file_info',
+  'search_file',
+  'grep',
+  'glob',
+  'softn_docs',
+  'softn_components',
+]);
+
+const STATIC_READ_WARN_COUNT = 6;
+const STATIC_READ_STOP_COUNT = 10;
+
 const RECENT_RING_LIMIT = 15;
 
 function normalizeErrorSig(text: string): string {
@@ -110,12 +127,14 @@ function normalizeErrorSig(text: string): string {
 export class RepeatToolGuard {
   private readonly thresholds: number[];
   private readonly thresholdSet: Set<number>;
+  private readonly hardStopThreshold: number;
   private readonly previewChars: number;
   private readonly excluded: Set<string>;
   private lastKey = '';
   private count = 0;
   private recent: Array<{ key: string; name: string; canonical: string }> = [];
   private errorStreaks = new Map<string, number>();
+  private staticReadStreaks = new Map<string, number>();
 
   constructor(config: RepeatGuardConfig = {}) {
     const raw = config.thresholds ?? [...REPEAT_GUARD_DEFAULTS.thresholds];
@@ -130,16 +149,23 @@ export class RepeatToolGuard {
     }
     this.thresholds = [...raw].sort((a, b) => a - b);
     this.thresholdSet = new Set(this.thresholds);
+    const defaultStop = Math.max(8, this.thresholds[this.thresholds.length - 1]!);
+    const stopAt = config.hardStopThreshold ?? defaultStop;
+    if (!Number.isInteger(stopAt) || stopAt < 2) {
+      throw new Error(`RepeatToolGuard: invalid hardStopThreshold ${stopAt} (must be integer >= 2)`);
+    }
+    this.hardStopThreshold = stopAt;
     this.previewChars = config.argumentsPreviewChars ?? REPEAT_GUARD_DEFAULTS.argumentsPreviewChars;
     this.excluded = new Set(config.exclude ?? ['update_plan']);
   }
 
-  /** Reset consecutive chain, cycle ring buffer, and error streaks (e.g. when a new user request starts). */
+  /** Reset consecutive chain, cycle ring buffer, and error/read streaks (e.g. when a new user request starts). */
   reset(): void {
     this.lastKey = '';
     this.count = 0;
     this.recent = [];
     this.errorStreaks.clear();
+    this.staticReadStreaks.clear();
   }
 
   /**
@@ -181,16 +207,42 @@ export class RepeatToolGuard {
             `The same call keeps failing with the same error. Stop repeating it and change your approach or arguments based on the error message.`,
         };
       }
-    } else if (outcome && !outcome.isError && !READ_ONLY_OBSERVE_TOOLS.has(call.name)) {
-      // A non-read-only tool succeeded — clear prior error streaks so fresh work starts clean.
+    } else if (!outcome?.isError && !READ_ONLY_OBSERVE_TOOLS.has(call.name)) {
+      // A non-read-only tool succeeded — clear prior error and static-read streaks so fresh work starts clean.
       this.errorStreaks.clear();
+      this.staticReadStreaks.clear();
+    }
+
+    // Track repeated identical static read-only calls across intervening read-only noise (never mutating workspace).
+    // Strictly consecutive identical calls (`readCount === this.count`) are already handled by the consecutive chain above.
+    let staticReadReminder: RepeatReminder | null = null;
+    if (!outcome?.isError && STATIC_READ_TOOLS.has(call.name)) {
+      const readCount = (this.staticReadStreaks.get(key) ?? 0) + 1;
+      this.staticReadStreaks.set(key, readCount);
+      if (readCount > this.count && (readCount === STATIC_READ_WARN_COUNT || readCount >= STATIC_READ_STOP_COUNT)) {
+        staticReadReminder = {
+          tier: 'detailed',
+          kind: 'read-repeat',
+          hardStop: readCount >= STATIC_READ_STOP_COUNT,
+          count: readCount,
+          toolName: call.name,
+          message:
+            `[OAIY] Repeated unchanged workspace inspection detected:\n` +
+            `- tool: ${call.name}\n` +
+            `- repeats_without_changes: ${readCount}\n` +
+            `- arguments: ${previewArguments(canonical, this.previewChars)}\n` +
+            `Nothing in the workspace has changed between these calls. Stop re-reading the same file or search and edit the code, run a test, or explain what is blocking you.`,
+        };
+      }
     }
 
     if (errorReminder?.hardStop) return errorReminder;
 
-    // 1. Exact consecutive identical calls (`A, A, A, ...`).
-    if (this.thresholdSet.has(this.count)) {
-      if (this.count === this.thresholds[0]) {
+    // 1. Exact consecutive identical calls (`A, A, A, ...`). Hard-stop once `hardStopThreshold` is reached so
+    //    loops never go silent past the last reminder threshold.
+    if (this.thresholdSet.has(this.count) || this.count >= this.hardStopThreshold) {
+      const isHardStop = this.count >= this.hardStopThreshold;
+      if (this.count === this.thresholds[0] && !isHardStop) {
         return {
           tier: 'gentle',
           kind: 'consecutive',
@@ -202,6 +254,7 @@ export class RepeatToolGuard {
       return {
         tier: 'detailed',
         kind: 'consecutive',
+        ...(isHardStop ? { hardStop: true } : {}),
         count: this.count,
         toolName: call.name,
         message: `[OAIY] ${detailedReminder(call.name, this.count, previewArguments(canonical, this.previewChars))}`,
@@ -210,6 +263,9 @@ export class RepeatToolGuard {
 
     // 2. Repeated identical failing call across intervening read-only inspection calls (non-stopping tier).
     if (errorReminder) return errorReminder;
+
+    // 2b. Repeated identical static read-only call with no mutating tools in between.
+    if (staticReadReminder?.hardStop) return staticReadReminder;
 
     // 3. Oscillating Period-2 (`ABABAB`) and Period-3 (`ABCABCABC`) tool call cycles.
     for (const period of [2, 3] as const) {
@@ -247,6 +303,8 @@ export class RepeatToolGuard {
         };
       }
     }
+
+    if (staticReadReminder) return staticReadReminder;
 
     return null;
   }

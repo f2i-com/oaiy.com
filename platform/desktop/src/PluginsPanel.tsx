@@ -7,6 +7,7 @@ import {
   ScrollText,
   Plug,
   TriangleAlert,
+  FileArchive,
   FolderOpen,
   Trash2,
   Boxes,
@@ -367,13 +368,22 @@ export default function PluginsPanel() {
                 }}
               />
               {isTauri() && (
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => void appConfig.pickFolder().then((p) => p && setInstallSource(p)).catch(() => {})}
-                >
-                  <FolderOpen size={14} /> Browse
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void appConfig.pickPluginArchive().then((p) => { if (p) { setInstallSource(p); setInstallError(null); } }).catch(() => {})}
+                  >
+                    <FileArchive size={14} /> Choose file
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void appConfig.pickFolder().then((p) => { if (p) { setInstallSource(p); setInstallError(null); } }).catch(() => {})}
+                  >
+                    <FolderOpen size={14} /> Choose folder
+                  </button>
+                </>
               )}
             </span>
           </label>

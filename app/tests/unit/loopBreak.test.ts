@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Agent } from '../../src/agent/agent';
+import { Agent, type AgentEvent } from '../../src/agent/agent';
 import { variedFields } from '../../src/agent/protocol';
+import { RepeatToolGuard } from '../../src/agent/repeatGuard';
 import { moduleHint, runTool } from '../../src/agent/tools';
 import { NetGate } from '../../src/gate/netgate';
 import { Vfs } from '../../src/vfs/vfs';
@@ -118,6 +119,79 @@ describe('a step after the same step again and again', () => {
     expect(variedFields(OAIY, { varied: true })).toMatchObject({ temperature: 1, seed: expect.any(Number) });
     expect(variedFields(LOCAL, { varied: true })).toMatchObject({ temperature: 1 });
     expect(variedFields(OPENAI, { varied: true })).toEqual({});
+  });
+
+  it('catches and stops repeated read_file loops on large files (>= 1,200 chars) despite full/stub dedup alternation', async () => {
+    // Regression: read_file alternates full text (odd reads) and compact unchanged stubs (even reads) on files
+    // >= 1,200 chars; previously that flipped repeatedStep()'s signature every turn so the agent looped 30+ times.
+    const vfs = new Vfs();
+    const enigma = Array.from({ length: 80 }, (_, i) => `function rotorStep_${i}(ch) { return (ch + ${i}) % 26; }`).join('\n');
+    expect(enigma.length).toBeGreaterThan(1_200);
+    vfs.writeFile('/apps/enigma-machine/enigma.js', enigma, { parents: true });
+    const agent = new Agent({ vfs, gate: new NetGate(), provider: () => OAIY, projectSummary: () => 'Project: enigma' });
+    const events: AgentEvent[] = [];
+    // Alternate with and without leading slash to confirm path normalization too.
+    const fake = fakeProvider(
+      'openai',
+      Array.from({ length: 12 }, (_, i) => ({
+        text: 'I see the issue now. Let me check what is happening with the rotor positions:',
+        calls: [{ name: 'read_file', input: { path: i % 2 === 0 ? 'apps/enigma-machine/enigma.js' : '/apps/enigma-machine/enigma.js' } }],
+      })),
+    );
+    await agent.run('fix decryption in apps/enigma-machine/enigma.js', (e) => events.push(e));
+
+    // Must warn on step 3 with targeted read-only guidance and vary sampling on step 4+
+    const body3 = JSON.stringify(fake.bodies[3].messages);
+    expect(body3).toContain('This step is the same as the 2 before it');
+    expect(body3).toContain('You already have the current contents of /apps/enigma-machine/enigma.js above');
+    expect(body3).toContain('Do NOT repeat the same read/search call again');
+    expect(fake.bodies[3].temperature).toBe(1);
+    expect(Number.isInteger(fake.bodies[3].seed)).toBe(true);
+
+    // Must hard-stop on step 6 instead of looping to maxSteps
+    expect(fake.bodies).toHaveLength(6);
+    expect(events.at(-1)).toMatchObject({
+      type: 'error',
+      message: expect.stringContaining('the same calls with the same results 6 times in a row'),
+    });
+  });
+
+  it('hard-stops consecutive identical tool calls at threshold (never goes silent after 8) and catches static read loops across intervening searches', () => {
+    const guard = new RepeatToolGuard();
+    const call = { name: 'search_file', input: { path: 'a.js', pattern: 'rotor' } };
+    for (let i = 1; i <= 7; i++) {
+      const rem = guard.observe(call, { isError: false });
+      expect(rem?.hardStop).toBeUndefined();
+    }
+    const at8 = guard.observe(call, { isError: false });
+    expect(at8?.kind).toBe('consecutive');
+    expect(at8?.hardStop).toBe(true);
+    // Past 8 must still hard-stop rather than going silent.
+    const at9 = guard.observe(call, { isError: false });
+    expect(at9?.kind).toBe('consecutive');
+    expect(at9?.hardStop).toBe(true);
+
+    // Interleaved read-only noise breaking consecutive/cycle streaks still hits read-repeat warn (6) and hardStop (10).
+    const g2 = new RepeatToolGuard();
+    const read = { name: 'read_file', input: { path: 'apps/enigma-machine/enigma.js' } };
+    for (let i = 1; i <= 9; i++) {
+      const r = g2.observe(read, { isError: false });
+      if (i === 6) {
+        expect(r?.kind).toBe('read-repeat');
+        expect(r?.hardStop).toBe(false);
+      } else {
+        expect(r).toBeNull();
+      }
+      // Distinct read-only grep every turn breaks both consecutive and Period-2/3 cycle detectors.
+      expect(g2.observe({ name: 'grep', input: { pattern: `probe_${i}` } }, { isError: false })).toBeNull();
+    }
+    const at10 = g2.observe(read, { isError: false });
+    expect(at10?.kind).toBe('read-repeat');
+    expect(at10?.hardStop).toBe(true);
+
+    // Succeeding on an edit clears static read streaks cleanly.
+    expect(g2.observe({ name: 'edit_file', input: { path: 'apps/enigma-machine/enigma.js', old_string: 'a', new_string: 'b' } }, { isError: false })).toBeNull();
+    expect(g2.observe(read, { isError: false })).toBeNull();
   });
 });
 

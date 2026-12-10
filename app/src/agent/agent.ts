@@ -494,6 +494,8 @@ export function sentCodeError(call: ToolCall, result: ToolResult): string | null
  * error's line: told to "read the file the error points to and edit it", Nanbeige 4.3 33B sent code_run the same script
  * six times, the error in that script.
  */
+const READ_ONLY_LOOP_TOOLS = new Set(['read_file', 'list_files', 'file_info', 'grep', 'glob', 'search_file']);
+
 function sameStepNote(same: number, calls: ToolCall[], results: ToolResult[]): string {
   const head = `[OAIY] This step is the same as the ${same - 1} before it: the same calls (numbers aside), and the same results.`;
   const sent = results.flatMap((result, i) => (result.isError ? [{ tool: calls[i]?.name ?? result.name, error: calls[i] ? sentCodeError(calls[i], result) : null, hinted: /^ "hint": /m.test(result.content) }] : []));
@@ -501,6 +503,24 @@ function sameStepNote(same: number, calls: ToolCall[], results: ToolResult[]): s
     const tools = [...new Set(sent.map((s) => s.tool))].join(' and ');
     const errors = [...new Set(sent.map((s) => s.error!.replace(/[.!]+$/, '')))].slice(0, 3).join('; ');
     return `${head} The error is in the code you sent to ${tools}, not in a file of the project: ${errors}. Running that code again gives the same error, so change that code before you run it again${sent.some((s) => s.hinted) ? ' (the hint in its result says what to use instead)' : ''}. If you cannot, stop and tell the user what is wrong.`;
+  }
+  if (calls.length && calls.every((c) => READ_ONLY_LOOP_TOOLS.has(c.name)) && results.every((r) => !r.isError)) {
+    const paths = [
+      ...new Set(
+        calls
+          .map((c) => {
+            if (typeof c.input.path !== 'string' || !c.input.path.trim()) return null;
+            try {
+              return `/${normalizePath(c.input.path)}`;
+            } catch {
+              return c.input.path;
+            }
+          })
+          .filter((p): p is string => !!p),
+      ),
+    ];
+    const target = paths.length ? paths.join(', ') : 'those files';
+    return `${head} You already have the current contents of ${target} above — nothing has changed since your last read. Do NOT repeat the same read/search call again. Apply your fix now (edit_file, apply_patch, or write_file), run a test, inspect a different file or line range, or stop and explain to the user what is blocking you.`;
   }
   return `${head} Nothing has changed, so running them again, or waiting longer, will not change what they say. If they report errors, fix them now: read the file the error points to and edit it. If what they show is not what the app should do (a value that should change and does not), read the code that should change it and fix that. If you cannot, stop and tell the user what is wrong.`;
 }
@@ -1309,6 +1329,7 @@ export class Agent {
     this.failingApps.clear();
     this.toolContext.reads.clear();
     this.toolContext.readSpans?.clear();
+    this.lastReadSig.clear();
     this.toolContext.shell = { cwd: '/', env: {} };
     // A flag given to the conversation before and not fixed yet goes first again, with the person's words: the new
     // conversation is given it whole (as the flags still waiting are), instead of being pushed to fix a picture it was
@@ -1492,6 +1513,8 @@ export class Agent {
   readonly failingApps = new Map<string, string>();
   private sameCheck = { signature: '', count: 0 };
   private sameStep = { signature: '', count: 0 };
+  /** Normalized content signatures of recent non-stub read_file results (`path\0span\0vN` -> `numbersAside(content)`). */
+  private lastReadSig = new Map<string, string>();
 
   /**
    * A step's calls and results against the steps before: how many in a row were the same (numbers aside, as a
@@ -1505,7 +1528,53 @@ export class Agent {
     // (a call's number values aside, not the digits in its names: big1.txt and big2.txt are other files; nor where it reads:
     // offset 401 is another page than offset 1, however alike their lines are, numbers aside)
     const valuesAside = (input: unknown) => JSON.stringify(input, (key, v: unknown) => (typeof v === 'number' && !PLACE_KEYS.has(key) ? '#' : v));
-    const signature = JSON.stringify([calls.map((c) => [c.name, wrote ? c.input : valuesAside(c.input)]), results.map((r) => numbersAside(r.content))]);
+    const canonicalInput = (c: ToolCall) => {
+      if (!wrote && c.name === 'read_file' && typeof c.input.path === 'string') {
+        try {
+          return valuesAside({ ...c.input, path: normalizePath(c.input.path) });
+        } catch {
+          /* fall through */
+        }
+      }
+      return wrote ? c.input : valuesAside(c.input);
+    };
+    const resultSignature = (r: ToolResult, i: number) => {
+      const c = calls[i];
+      // Large unchanged files (>= 1,200 chars) alternate between full text and compact dedup stubs in read_file.
+      // Resolve unchanged-read stubs back to the cached normalized signature of that exact (path, span, version) so
+      // alternating full/stub reads still match as the same step while real content changes (or ordinal-only rewrites)
+      // continue to compare by numbersAside(content).
+      if (!r.isError && c?.name === 'read_file' && typeof c.input.path === 'string') {
+        try {
+          const key = normalizePath(c.input.path);
+          if (this.options.vfs.exists(`/${key}`)) {
+            const ver = this.options.vfs.version(`/${key}`);
+            const span =
+              typeof c.input.char_start === 'number'
+                ? `char:${Math.max(0, Math.floor(c.input.char_start))}:${typeof c.input.char_count === 'number' ? Math.max(1, Math.floor(c.input.char_count)) : 'default'}`
+                : `line:${typeof c.input.offset === 'number' ? Math.max(1, Math.floor(c.input.offset)) : 1}:${typeof c.input.limit === 'number' ? Math.max(1, Math.floor(c.input.limit)) : 'default'}`;
+            const cacheKey = `${key}\0${span}\0v${ver}`;
+            if (/^\[\/[^\n]* is unchanged since you read it earlier in this conversation\./.test(r.content)) {
+              const cached = this.lastReadSig.get(cacheKey);
+              if (cached !== undefined) return cached;
+            } else {
+              const sig = numbersAside(r.content);
+              this.lastReadSig.delete(cacheKey);
+              this.lastReadSig.set(cacheKey, sig);
+              if (this.lastReadSig.size > 64) {
+                const oldest = this.lastReadSig.keys().next().value;
+                if (oldest !== undefined) this.lastReadSig.delete(oldest);
+              }
+              return sig;
+            }
+          }
+        } catch {
+          /* fall through */
+        }
+      }
+      return numbersAside(r.content);
+    };
+    const signature = JSON.stringify([calls.map((c) => [c.name, canonicalInput(c)]), results.map(resultSignature)]);
     this.sameStep = signature === this.sameStep.signature ? { signature, count: this.sameStep.count + 1 } : { signature, count: 1 };
     return this.sameStep.count;
   }
@@ -4020,6 +4089,7 @@ ${personInstructionsText(own)}` : ''}`;
       };
       this.sameCheck = { signature: '', count: 0 };
       this.sameStep = { signature: '', count: 0 };
+      this.lastReadSig.clear();
       let planThisRun = false;
       let planNoted = false;
       // Steps since the plan last changed, for a reminder when the work drifts.
@@ -4500,7 +4570,15 @@ ${personInstructionsText(own)}` : ''}`;
         }
         if (lastReminder?.hardStop) {
           emitDeliverables();
-          emit({ type: 'error', message: `The agent got stuck in a repeating tool loop (${lastReminder.kind === 'cycle' ? `${lastReminder.count} oscillating cycles` : `${lastReminder.count} identical failing calls on ${lastReminder.toolName}`}), so the run stopped. Say how to proceed, or "continue" to let it try again.` });
+          const reason =
+            lastReminder.kind === 'cycle'
+              ? `${lastReminder.count} oscillating cycles`
+              : lastReminder.kind === 'consecutive'
+                ? `${lastReminder.count} identical consecutive calls on ${lastReminder.toolName}`
+                : lastReminder.kind === 'read-repeat'
+                  ? `${lastReminder.count} repeated unchanged reads via ${lastReminder.toolName}`
+                  : `${lastReminder.count} identical failing calls on ${lastReminder.toolName}`;
+          emit({ type: 'error', message: `The agent got stuck in a repeating tool loop (${reason}), so the run stopped. Say how to proceed, or "continue" to let it try again.` });
           return;
         }
         if (unchangedStopRef.value) {

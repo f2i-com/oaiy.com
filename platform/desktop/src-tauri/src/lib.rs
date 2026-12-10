@@ -1220,6 +1220,23 @@ async fn pick_folder(webview: tauri::Webview, app: tauri::AppHandle) -> Result<O
     Ok(picked.and_then(|fp| fp.as_path().map(|p| p.display().to_string())))
 }
 
+/// Tauri command: a native picker for a plugin archive (`.zip`, `.tar.gz`, `.tgz`): its path, or None when cancelled.
+#[tauri::command]
+async fn pick_plugin_archive(webview: tauri::Webview, app: tauri::AppHandle) -> Result<Option<String>, String> {
+    dashboard_only(&webview)?;
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Choose a plugin archive")
+        .add_filter("Plugin archive (.zip, .tar.gz, .tgz)", &["zip", "gz", "tgz"])
+        .pick_file(move |f| {
+            let _ = tx.send(f);
+        });
+    let picked = rx.await.map_err(|e| e.to_string())?;
+    Ok(picked.and_then(|fp| fp.as_path().map(|p| p.display().to_string())))
+}
+
 /// Tauri command: a native picker for a language model file (`.gguf`): its path, or None when cancelled.
 #[tauri::command]
 async fn pick_model_file(webview: tauri::Webview, app: tauri::AppHandle) -> Result<Option<String>, String> {
@@ -1556,6 +1573,7 @@ pub fn run() {
             set_data_dir,
             set_models_dir,
             pick_folder,
+            pick_plugin_archive,
             pick_model_file,
             add_engine_model,
             restart_app,

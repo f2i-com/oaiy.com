@@ -1522,6 +1522,8 @@ export const appConfig = {
   /** Set (or reset, with '') the models folder — separate from the data dir. */
   setModelsDir: (path: string) => tauriInvoke<void>('set_models_dir', { path }),
   pickFolder: () => tauriInvoke<string | null>('pick_folder'),
+  /** A native picker for a plugin archive (.zip, .tar.gz, .tgz); `null` when it was closed. */
+  pickPluginArchive: () => tauriInvoke<string | null>('pick_plugin_archive'),
   restart: () => tauriInvoke<void>('restart_app'),
   migrationPlan: () => tauriInvoke<MigratePlan>('migration_plan'),
   startMigration: (mode: 'copy' | 'move') =>

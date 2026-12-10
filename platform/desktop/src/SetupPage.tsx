@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { Check, Download, FolderOpen, Link2, Loader2, Package, Plug, ShieldCheck, Sparkles } from 'lucide-react';
+import { Check, Download, FileArchive, FolderOpen, Link2, Loader2, Package, Plug, ShieldCheck, Sparkles } from 'lucide-react';
 import {
   agentPreferences,
   appConfig,
@@ -602,10 +602,24 @@ function FolderInstall({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => setPath((p) => p || initial), [initial]);
-  const browse = async () => {
+  const browseFile = async () => {
+    try {
+      const picked = await appConfig.pickPluginArchive();
+      if (picked) {
+        setPath(picked);
+        setError(null);
+      }
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+  const browseFolder = async () => {
     try {
       const picked = await appConfig.pickFolder();
-      if (picked) setPath(picked);
+      if (picked) {
+        setPath(picked);
+        setError(null);
+      }
     } catch (e) {
       setError(errorText(e));
     }
@@ -630,11 +644,16 @@ function FolderInstall({
     <div className={compact ? 'setup-folder is-compact' : 'setup-folder'}>
       {title && <h3 className="section-title">{title}</h3>}
       <div className="setup-folder-row">
-        <input type="text" placeholder="The plugin’s folder, .zip or .tar.gz" value={path} aria-label="Plugin folder, .zip or .tar.gz" onChange={(e) => setPath(e.target.value)} />
+        <input type="text" placeholder="The plugin’s folder, .zip or .tar.gz" value={path} aria-label="Plugin folder, .zip or .tar.gz" onChange={(e) => { setPath(e.target.value); setError(null); }} />
         {isTauri() && (
-          <button type="button" className="btn" onClick={() => void browse()}>
-            <FolderOpen size={14} /> Browse
-          </button>
+          <>
+            <button type="button" className="btn" onClick={() => void browseFile()}>
+              <FileArchive size={14} /> Choose file
+            </button>
+            <button type="button" className="btn" onClick={() => void browseFolder()}>
+              <FolderOpen size={14} /> Choose folder
+            </button>
+          </>
         )}
         <button type="button" className="btn btn-primary" disabled={busy || !path.trim()} onClick={() => void install()}>
           {busy ? <Loader2 size={14} className="spin" /> : <Plug size={14} />} Install
