@@ -511,6 +511,9 @@ impl VoiceHub {
         self.emit(event);
         // Nobody to answer them: the call decides what to do (it never hangs up on a caller while the owner is being rung).
         if !self.page_answers() && !self.in_handoff(call) {
+            log::warn!(
+                "voice: {call}: caller spoke but no OAIY Agent page holds the `{ANSWER_CALLS}` lease; ending call with NO_ANSWERER_GOODBYE (check Agent -> Phone -> Answer calls)"
+            );
             if let Some((_, tx)) = self.inner.calls.lock().unwrap().get(call) {
                 let _ = tx.send(CallCommand::NoAnswerer);
             }

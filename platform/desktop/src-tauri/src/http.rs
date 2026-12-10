@@ -1897,6 +1897,15 @@ fn tighten(auth: &AuthConfig, mut req: Request) -> Result<Request, axum::respons
         if changes || kept {
             // (said apart from the other refusals, so that a window of OAIY's own that left its token off a request
             // can be told from a stranger by whoever reads the answer; it tells a stranger nothing it can use)
+            if path.starts_with("/api/bridge/leases/") || path.starts_with("/api/modules") || path.starts_with("/api/voice") {
+                log::warn!(
+                    "http: refused {} {} from name-only origin {:?} (has_bearer={})",
+                    m,
+                    path,
+                    origin,
+                    bearer.is_some(),
+                );
+            }
             return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": NAME_ONLY_REFUSAL }))).into_response());
         }
     }
@@ -1917,6 +1926,7 @@ fn tighten(auth: &AuthConfig, mut req: Request) -> Result<Request, axum::respons
     // phone: the Agent's, in OAIY's own window, or in a tab with its own token (which has returned above). Here and not in
     // `is_bridge_exec_path`, which is the old guard's, held to its frozen copy (`legacy_neutrality`).
     if m == Method::POST && path.starts_with("/api/bridge/leases/") && !origin.as_deref().is_some_and(is_allowed_origin_privileged) {
+        log::warn!("http: refused {} {} (origin={:?}, has_bearer={})", m, path, origin, bearer.is_some());
         return Err(refuse());
     }
     if read && path == "/api/services" && from_a_page(&req) && !trusted {

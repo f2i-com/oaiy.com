@@ -107,6 +107,7 @@ pub async fn take_lease(Path(name): Path<String>, Json(body): Json<TakeLease>) -
     // A module's lease (answering calls or texts: the phone's) is not granted while the module is off.
     if let Some(module) = crate::modules::lease_module(&name) {
         if !body.release && !crate::modules::is_enabled(module.id) {
+            log::warn!("lease {name} refused for {}: module {} is disabled", body.holder, module.id);
             return crate::modules::disabled_response(module.id);
         }
     }
@@ -114,9 +115,28 @@ pub async fn take_lease(Path(name): Path<String>, Json(body): Json<TakeLease>) -
     let leases = guard.get_or_insert_with(HashMap::new);
     if body.release {
         let released = release(leases, &name, &body.holder);
+        if released {
+            log::info!("lease {name} released by {}", body.holder);
+        }
         return (StatusCode::OK, Json(json!({"name": name, "released": released}))).into_response();
     }
-    let (granted, lease) = take(leases, &name, &body.holder, body.ttl_ms.unwrap_or(30_000), body.prefer, now_ms());
+    let now = now_ms();
+    let prior_active_holder = leases
+        .get(&name)
+        .filter(|l| l.expires_at_ms > now)
+        .map(|l| l.holder.clone());
+    let ttl_ms = body.ttl_ms.unwrap_or(30_000);
+    let (granted, lease) = take(leases, &name, &body.holder, ttl_ms, body.prefer, now);
+    if granted && prior_active_holder.as_deref() != Some(lease.holder.as_str()) {
+        log::info!(
+            "lease {name} granted to {} (ttl {} ms{})",
+            lease.holder,
+            lease.expires_at_ms.saturating_sub(now),
+            if prior_active_holder.is_some() { ", taken over" } else { "" },
+        );
+    } else if !granted {
+        log::warn!("lease {name} denied for {}: currently held by {}", body.holder, lease.holder);
+    }
     (StatusCode::OK, Json(json!({"name": name, "granted": granted, "holder": lease.holder, "expiresAtMs": lease.expires_at_ms}))).into_response()
 }
 

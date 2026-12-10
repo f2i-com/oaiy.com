@@ -109,7 +109,7 @@ pub fn serve_agent_over_http<R: Runtime>(app: &AppHandle<R>) {
 /// second webview whose arguments differ from the first's. A hidden window
 /// must keep working (the agent answers text messages in the background), so
 /// its timers are not throttled.
-pub const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows";
+pub const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,IntensiveWakeUpThrottling --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
@@ -1040,6 +1040,7 @@ pub fn preload<R: Runtime>(app: &AppHandle<R>) {
                 // The keyboard is the dashboard's as OAIY starts: a webview made here takes none ([`builder`]), and
                 // should WebView2 have given it one all the same, it goes back.
                 keyboard_home(&app);
+                log::info!("embed: preloaded {} (hidden)", Page::Agent.label());
             }
             Err(e) => log::warn!("the agent's page was not made at startup: {e}"),
         }
@@ -1196,7 +1197,10 @@ fn builder<R: Runtime>(app: &AppHandle<R>, page: Page) -> WebviewBuilder<R> {
             }
             if payload.event() == PageLoadEvent::Finished {
                 // (loaded: it may be brought in once it has had a moment to draw, `show_embedded`)
-                LOADED[page.slot()].store(true, SeqCst);
+                let first_load = !LOADED[page.slot()].swap(true, SeqCst);
+                if first_load && page == Page::Agent {
+                    log::info!("embed: {} finished initial load", page.label());
+                }
                 let _ = webview.eval(theme_script(theme(webview.app_handle())));
                 if page == Page::Flows {
                     if let Some(script) = PENDING_FLOWS_INTENT.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -2012,5 +2016,14 @@ mod tests {
         for path in ["/webpage/page-host.js", "/softn/assets/entry.js", "/assets/main.js", "/webpage/index.html", "/softn/index.html", "/modelview/index.html"] {
             assert_eq!(status(path, Some("cross-site")), StatusCode::OK, "{path}");
         }
+    }
+
+    #[test]
+    fn browser_args_match_tauri_conf_and_disable_background_throttling() {
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let main_args = conf["app"]["windows"][0]["additionalBrowserArgs"].as_str().unwrap();
+        assert_eq!(main_args, BROWSER_ARGS, "WebView2 refuses child webviews whose browser args differ from the main window's");
+        assert!(BROWSER_ARGS.contains("IntensiveWakeUpThrottling"));
+        assert!(BROWSER_ARGS.contains("--disable-background-timer-throttling"));
     }
 }

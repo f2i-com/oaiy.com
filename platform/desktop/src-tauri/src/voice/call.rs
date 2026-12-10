@@ -1228,6 +1228,12 @@ where
                                     }
                                 }
                                 hub.emit(started);
+                                if !hub.page_answers() && !hub.in_handoff(&ids.call) {
+                                    log::warn!(
+                                        "voice: {}: call began with no OAIY Agent page holding the `answer-calls` lease — caller will hear NO_ANSWERER_GOODBYE unless an Agent page takes the lease before they finish speaking",
+                                        ids.call
+                                    );
+                                }
                                 // A request for the owner that the session before this one began, and that still rings (the line moved to this session while it
                                 // did): this session keeps the caller from silence and gives up on it as it would on its own, so that the app is told how it came
                                 // out even if the phone never says (the model was told it would be). One an owner device has taken is the takeover's, not a ring.
