@@ -376,6 +376,9 @@ fn build(path: &Path, backend: Arc<dyn Backend>, cache_devices: Vec<Arc<dyn Back
         kv_heads_per_layer: None,
         mrope_sections: None,
         deepstack_layers: 0,
+        n_physical_layers: layers,
+        num_loops: 1,
+        skip_loop_final_norm: false,
     };
     let tok = tokenizer(path, vocab)?;
     let l = Loader {
@@ -436,11 +439,12 @@ fn build(path: &Path, backend: Arc<dyn Backend>, cache_devices: Vec<Arc<dyn Back
                     ffn_down,
                     moe: None,
                     attn_q: l.weight(&format!("{a}.q_proj"), h, 2 * heads * hd, None, None)?,
+                    attn_gate: None,
                     attn_k: l.weight(&format!("{a}.k_proj"), h, kv * hd, None, None)?,
                     attn_v: l.weight(&format!("{a}.v_proj"), h, kv * hd, None, None)?,
                     attn_output: l.weight(&format!("{a}.o_proj"), heads * hd, h, None, None)?,
-                    attn_q_norm: l.tensor(&format!("{a}.q_norm.weight"), &[hd], true, None)?,
-                    attn_k_norm: l.tensor(&format!("{a}.k_norm.weight"), &[hd], true, None)?,
+                    attn_q_norm: Some(l.tensor(&format!("{a}.q_norm.weight"), &[hd], true, None)?),
+                    attn_k_norm: Some(l.tensor(&format!("{a}.k_norm.weight"), &[hd], true, None)?),
                 });
             }
             Some("linear_attention") => {

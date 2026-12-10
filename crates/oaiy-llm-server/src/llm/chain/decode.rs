@@ -159,6 +159,8 @@ struct ChainState {
     /// Its layers, `first..first + count`, and whether it runs the head after them (the last device's state).
     first: usize,
     count: usize,
+    /// Physical blocks in `m.common.blocks` (for looped models `cfg.num_loops > 1`, `l % n_phys` indexes the weights).
+    n_phys: usize,
     head: bool,
     kv: Mutex<ChainKv>,
     /// A prompt's chunk's and a check's vectors, kept from run to run ([`RunVecs`]).
@@ -252,7 +254,13 @@ fn make_state(backend: &dyn Backend, m: &Dense<'_>, layers: std::ops::Range<usiz
         Weight::Quant(q) if chain.holds(q) => Some(()),
         _ => None,
     };
-    let blocks = &m.common.blocks[layers.clone()];
+    let cfg = m.cfg;
+    let looped = cfg.num_loops > 1;
+    let n_phys = m.common.blocks.len();
+    if looped && (layers.start != 0 || layers.end != cfg.n_layers || n_phys == 0 || n_phys * cfg.num_loops != cfg.n_layers) {
+        return None;
+    }
+    let blocks = if looped { &m.common.blocks[..] } else { &m.common.blocks[layers.clone()] };
     for b in blocks {
         for w in [&b.attn_q, &b.attn_k, &b.attn_v, &b.attn_output, &b.ffn_down] {
             held(w)?;
@@ -265,7 +273,6 @@ fn make_state(backend: &dyn Backend, m: &Dense<'_>, layers: std::ops::Range<usiz
     if head {
         held(&m.common.output)?;
     }
-    let cfg = m.cfg;
     if cfg.n_kv_heads == 0 || cfg.n_heads % cfg.n_kv_heads != 0 {
         return None;
     }
@@ -278,17 +285,19 @@ fn make_state(backend: &dyn Backend, m: &Dense<'_>, layers: std::ops::Range<usiz
     let ff = m.common.blocks[0].ffn_pair.ff();
     let (d, qd, kvd) = (cfg.embedding_dim, cfg.n_heads * cfg.head_dim, cfg.n_kv_heads * cfg.head_dim);
     let halves = chain.halves_only(cfg.n_heads, cfg.n_kv_heads, cfg.head_dim) && chain.halves_few_rows(cfg.n_heads, cfg.n_kv_heads, cfg.head_dim) && (0..cfg.n_layers).all(|l| m.layer(l).2.is_none());
+    let norm_range = if looped { 0..n_phys } else { layers.clone() };
     Some(ChainState {
         first: layers.start,
         count: layers.len(),
+        n_phys,
         head,
         kv: Mutex::new(ChainKv { layers: Vec::new(), cap: 0, out: chain.vec(1), owner: 0, halves }),
         run_vecs: Mutex::new(RunVecs(Vec::new())),
         rope_tables: m.ropes().0.iter().map(|_| chain.vec(cfg.head_dim)).collect(),
-        post_norms: m.post_norms.as_ref().map(|norms| norms[layers.clone()].iter().map(|(a, f)| (upload(a), upload(f))).collect()),
+        post_norms: m.post_norms.as_ref().map(|norms| norms[norm_range.clone()].iter().map(|(a, f)| (upload(a), upload(f))).collect()),
         attn_norms: blocks.iter().map(|b| upload(&b.attn_norm)).collect(),
         ffn_norms: blocks.iter().map(|b| upload(&b.ffn_norm)).collect(),
-        qk_norms: m.qk_norms.as_ref().map(|norms| norms[layers.clone()].iter().map(|(q, k)| (upload(q), upload(k))).collect()),
+        qk_norms: m.qk_norms.as_ref().map(|norms| norms[norm_range].iter().map(|(q, k)| (upload(q), upload(k))).collect()),
         output_norm: upload(&m.common.output_norm),
         x: chain.vec(d),
         xn: chain.vec(d),
@@ -610,16 +619,19 @@ fn record_part<'c>(chain: &'c dyn ggml_rs::DeviceChain, m: &Dense<'_>, st: &Chai
             }
             // the chunk's vectors are its own: no bind groups kept to hold their memory after it
             rec.keep_groups(false);
+            let looped = cfg.num_loops > 1;
             for l in st.first..st.first + st.count {
-                let (b, i) = (&m.common.blocks[l], l - st.first);
-                rec.rmsnorm_rows(&x, &st.attn_norms[i], &xn, t, cfg.rms_eps);
+                let i = l - st.first;
+                let bi = if looped { l % st.n_phys } else { i };
+                let b = &m.common.blocks[if looped { l % st.n_phys } else { l }];
+                rec.rmsnorm_rows(&x, &st.attn_norms[bi], &xn, t, cfg.rms_eps);
                 rec.matmul_rows(quant(&b.attn_q), &xn, &q, t);
                 rec.matmul_rows(quant(&b.attn_k), &xn, &k, t);
                 rec.matmul_rows(quant(&b.attn_v), &xn, &v, t);
                 let (qq, kk) = match &st.qk_norms {
                     Some(norms) => {
-                        rec.rmsnorm_rows(&q, &norms[i].0, &qn, t * n_h, cfg.rms_eps);
-                        rec.rmsnorm_rows(&k, &norms[i].1, &kn, t * n_kv, cfg.rms_eps);
+                        rec.rmsnorm_rows(&q, &norms[bi].0, &qn, t * n_h, cfg.rms_eps);
+                        rec.rmsnorm_rows(&k, &norms[bi].1, &kn, t * n_kv, cfg.rms_eps);
                         (&qn, &kn)
                     }
                     None => (&q, &k),
@@ -641,12 +653,12 @@ fn record_part<'c>(chain: &'c dyn ggml_rs::DeviceChain, m: &Dense<'_>, st: &Chai
                 rec.matmul_rows(quant(&b.attn_output), &attn, &proj, t);
                 match &st.post_norms {
                     Some(norms) => {
-                        rec.rmsnorm_rows(&proj, &norms[i].0, &proj_n, t, cfg.rms_eps);
+                        rec.rmsnorm_rows(&proj, &norms[bi].0, &proj_n, t, cfg.rms_eps);
                         rec.add(&x, &proj_n);
                     }
                     None => rec.add(&x, &proj),
                 }
-                rec.rmsnorm_rows(&x, &st.ffn_norms[i], &xn, t, cfg.rms_eps);
+                rec.rmsnorm_rows(&x, &st.ffn_norms[bi], &xn, t, cfg.rms_eps);
                 let FfnPair::Fused(gu) = &b.ffn_pair else { unreachable!("the chain state checked the pair") };
                 rec.matmul_rows(quant(gu), &xn, &gate_up, t);
                 if m.gelu {
@@ -657,7 +669,7 @@ fn record_part<'c>(chain: &'c dyn ggml_rs::DeviceChain, m: &Dense<'_>, st: &Chai
                 rec.matmul_rows(quant(&b.ffn_down), &act, &proj, t);
                 match &st.post_norms {
                     Some(norms) => {
-                        rec.rmsnorm_rows(&proj, &norms[i].1, &proj_n, t, cfg.rms_eps);
+                        rec.rmsnorm_rows(&proj, &norms[bi].1, &proj_n, t, cfg.rms_eps);
                         rec.add(&x, &proj_n);
                     }
                     None => rec.add(&x, &proj),
@@ -665,6 +677,11 @@ fn record_part<'c>(chain: &'c dyn ggml_rs::DeviceChain, m: &Dense<'_>, st: &Chai
                 // (Qwen3-VL: a DeepStack merger's tokens at the picture's rows, after the layer)
                 if let Some(ds) = deepstack.get(l) {
                     rec.add(&x, ds);
+                }
+                // (Nanbeige4.3-3B looped Llama: output_norm between passes unless skip_loop_final_norm)
+                if looped && !cfg.skip_loop_final_norm && (l + 1) % st.n_phys == 0 && l + 1 < cfg.n_layers {
+                    rec.rmsnorm_rows(&x, &st.output_norm, &xn, t, cfg.rms_eps);
+                    rec.copy(&xn, 0, &x, 0, t * d);
                 }
             }
             if st.head {
@@ -741,16 +758,19 @@ impl ChainDecoder {
             } else {
                 chain.upload(&st.x, &row_in);
             }
+            let looped = cfg.num_loops > 1;
             for l in st.first..st.first + st.count {
-                let (b, i) = (&m.common.blocks[l], l - st.first);
-                rec.rmsnorm(&st.x, &st.attn_norms[i], &st.xn, cfg.rms_eps);
+                let i = l - st.first;
+                let bi = if looped { l % st.n_phys } else { i };
+                let b = &m.common.blocks[if looped { l % st.n_phys } else { l }];
+                rec.rmsnorm(&st.x, &st.attn_norms[bi], &st.xn, cfg.rms_eps);
                 rec.matmul(quant(&b.attn_q), &st.xn, &st.q);
                 rec.matmul(quant(&b.attn_k), &st.xn, &st.k);
                 rec.matmul(quant(&b.attn_v), &st.xn, &st.v);
                 let (q, k) = match &st.qk_norms {
                     Some(norms) => {
-                        rec.rmsnorm_rows(&st.q, &norms[i].0, &st.qn, n_h, cfg.rms_eps);
-                        rec.rmsnorm_rows(&st.k, &norms[i].1, &st.kn, n_kv, cfg.rms_eps);
+                        rec.rmsnorm_rows(&st.q, &norms[bi].0, &st.qn, n_h, cfg.rms_eps);
+                        rec.rmsnorm_rows(&st.k, &norms[bi].1, &st.kn, n_kv, cfg.rms_eps);
                         (&st.qn, &st.kn)
                     }
                     None => (&st.q, &st.k),
@@ -772,12 +792,12 @@ impl ChainDecoder {
                 match &st.post_norms {
                     Some(norms) => {
                         rec.matmul(quant(&b.attn_output), &g.out, &st.proj);
-                        rec.rmsnorm(&st.proj, &norms[i].0, &st.proj_n, cfg.rms_eps);
+                        rec.rmsnorm(&st.proj, &norms[bi].0, &st.proj_n, cfg.rms_eps);
                         rec.add(&st.x, &st.proj_n);
                     }
                     None => rec.matmul_add(quant(&b.attn_output), &g.out, &st.x, &st.proj),
                 }
-                rec.rmsnorm(&st.x, &st.ffn_norms[i], &st.xn, cfg.rms_eps);
+                rec.rmsnorm(&st.x, &st.ffn_norms[bi], &st.xn, cfg.rms_eps);
                 let FfnPair::Fused(gu) = &b.ffn_pair else { unreachable!("the chain state checked the pair") };
                 rec.matmul(quant(gu), &st.xn, &st.gate_up);
                 if m.gelu {
@@ -788,10 +808,14 @@ impl ChainDecoder {
                 match &st.post_norms {
                     Some(norms) => {
                         rec.matmul(quant(&b.ffn_down), &st.act, &st.proj);
-                        rec.rmsnorm(&st.proj, &norms[i].1, &st.proj_n, cfg.rms_eps);
+                        rec.rmsnorm(&st.proj, &norms[bi].1, &st.proj_n, cfg.rms_eps);
                         rec.add(&st.x, &st.proj_n);
                     }
                     None => rec.matmul_add(quant(&b.ffn_down), &st.act, &st.x, &st.proj),
+                }
+                if looped && !cfg.skip_loop_final_norm && (l + 1) % st.n_phys == 0 && l + 1 < cfg.n_layers {
+                    rec.rmsnorm(&st.x, &st.output_norm, &st.xn, cfg.rms_eps);
+                    rec.copy(&st.xn, 0, &st.x, 0, cfg.embedding_dim);
                 }
             }
             if st.head {

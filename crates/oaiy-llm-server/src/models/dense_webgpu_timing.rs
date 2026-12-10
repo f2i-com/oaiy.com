@@ -1948,7 +1948,7 @@ fn a_chained_qwen35_run_answers_as_the_host_path() {
     let gpu = b.clone();
     let backend: Arc<dyn ggml_rs::Backend> = Arc::new(b);
     let gguf = gguf::GgufFile::open(&path).unwrap();
-    let model = if matches!(gguf.get_str("general.architecture").ok(), Some("qwen35moe" | "lfm2moe")) {
+    let model = if matches!(gguf.get_str("general.architecture").ok(), Some("qwen35moe" | "lfm2moe" | "minicpm5_moe")) {
         let make = |_: usize, e: crate::llm::ExpertBlocks| -> crate::llm::Result<Box<dyn ggml_rs::exl3::Experts>> {
             let data = ggml_rs_wgpu::quant::moe::QuantExpertsData { hidden: e.hidden, ff: e.ff, experts: e.experts, gate: e.gate, up: e.up, down: e.down, shared: e.shared, routing: e.routing };
             gpu.quant_experts(data).map_err(crate::llm::LlamaError::Config)
@@ -2078,7 +2078,7 @@ fn a_chained_runs_rows_are_its_devices_alone_and_come_back_where_wanted() {
     let gpu = b.clone();
     let backend: Arc<dyn ggml_rs::Backend> = Arc::new(b);
     let gguf = gguf::GgufFile::open(&path).unwrap();
-    let model = if matches!(gguf.get_str("general.architecture").ok(), Some("qwen35moe" | "lfm2moe")) {
+    let model = if matches!(gguf.get_str("general.architecture").ok(), Some("qwen35moe" | "lfm2moe" | "minicpm5_moe")) {
         let make = |_: usize, e: crate::llm::ExpertBlocks| -> crate::llm::Result<Box<dyn ggml_rs::exl3::Experts>> {
             let data = ggml_rs_wgpu::quant::moe::QuantExpertsData { hidden: e.hidden, ff: e.ff, experts: e.experts, gate: e.gate, up: e.up, down: e.down, shared: e.shared, routing: e.routing };
             gpu.quant_experts(data).map_err(crate::llm::LlamaError::Config)

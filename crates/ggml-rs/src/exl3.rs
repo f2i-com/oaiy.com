@@ -130,6 +130,10 @@ pub enum Routing {
     /// the scores' sum (plus 1e-6, as transformers' `norm_topk_prob` divides) times `scale`; no shared expert (its
     /// place in the row weighted 0, its logit unread).
     Sigmoid { bias: Vec<f32>, scale: f32 },
+    /// MiniCPM5-MoE (`expert_gating_func` 2 with an ungated shared expert): each routed expert's score is the sigmoid
+    /// of its logit, top k chosen by `score + bias`, weighted by `score / (sum + norm_eps) * scale`, and the shared
+    /// expert slot receives constant weight `shared_weight` (`1.0` when a shared expert is present).
+    SigmoidShared { bias: Vec<f32>, scale: f32, shared_weight: f32, norm_eps: f32 },
     /// DeepSeek-V2 / Unlimited-SVG (`scoring_func = "softmax"`, `norm_topk_prob = false`): full softmax over all
     /// routed experts, top k picked by logit (tie to lower index) and weighted by their unrenormalized full-softmax
     /// probability times `scale`; shared expert slot weighted 0 (run separately if present).
@@ -142,6 +146,9 @@ impl Routing {
         match self {
             Routing::Softmax => route(logits, top_k),
             Routing::Sigmoid { bias, scale } => route_sigmoid(logits, top_k, bias, *scale),
+            Routing::SigmoidShared { bias, scale, shared_weight, norm_eps } => {
+                route_sigmoid_with(logits, top_k, bias, *scale, *shared_weight, *norm_eps)
+            }
             Routing::SoftmaxUnnorm { scale } => route_softmax_unnorm(logits, top_k, *scale),
         }
     }
@@ -178,6 +185,19 @@ pub fn route_softmax_unnorm(logits: &[f32], top_k: usize, scale: f32) -> Vec<(us
 /// [`Routing::Sigmoid`]'s routing of one row: the top `top_k` by score plus bias (a tie to the lower index), their
 /// scores summed in that order.
 pub fn route_sigmoid(logits: &[f32], top_k: usize, bias: &[f32], scale: f32) -> Vec<(usize, f32)> {
+    route_sigmoid_with(logits, top_k, bias, scale, 0.0, 1e-6)
+}
+
+/// [`Routing::SigmoidShared`]'s routing of one row: top `top_k` by `sigmoid(logit) + bias` (ties to lower index),
+/// weighted by `sigmoid(logit) / (sum + norm_eps) * scale`, with constant `shared_weight` on the shared slot.
+pub fn route_sigmoid_with(
+    logits: &[f32],
+    top_k: usize,
+    bias: &[f32],
+    scale: f32,
+    shared_weight: f32,
+    norm_eps: f32,
+) -> Vec<(usize, f32)> {
     if logits.is_empty() {
         return Vec::new();
     }
@@ -195,9 +215,9 @@ pub fn route_sigmoid(logits: &[f32], top_k: usize, bias: &[f32], scale: f32) -> 
         top.insert(at, e);
         top.truncate(k);
     }
-    let sum = top.iter().map(|&e| score[e]).sum::<f32>() + 1e-6;
+    let sum = top.iter().map(|&e| score[e]).sum::<f32>() + norm_eps;
     let mut out: Vec<(usize, f32)> = top.iter().map(|&e| (e, score[e] / sum * scale)).collect();
-    out.push((routed, 0.0));
+    out.push((routed, shared_weight));
     out
 }
 

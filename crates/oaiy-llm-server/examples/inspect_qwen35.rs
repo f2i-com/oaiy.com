@@ -113,12 +113,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let attn_layer_idx = m.attention_layers.iter().position(|&b| b).unwrap_or(0);
     println!("== Block {attn_layer_idx} (Attention) ==");
-    if let Qwen35Block::Attention { attn_q, attn_k, attn_v, attn_q_norm, attn_k_norm, .. } = &m.blocks[attn_layer_idx] {
+    if let Qwen35Block::Attention { attn_q, attn_gate, attn_k, attn_v, attn_q_norm, attn_k_norm, .. } = &m.blocks[attn_layer_idx] {
         println!("  attn_q shape:       {:?}", attn_q.shape());
+        if let Some(g) = attn_gate {
+            println!("  attn_gate shape:    {:?}", g.shape());
+        }
         println!("  attn_k shape:       {:?}", attn_k.shape());
         println!("  attn_v shape:       {:?}", attn_v.shape());
-        println!("  attn_q_norm shape:  {:?}", attn_q_norm.shape());
-        println!("  attn_k_norm shape:  {:?}", attn_k_norm.shape());
+        println!("  attn_q_norm shape:  {:?}", attn_q_norm.as_ref().map(|t| t.shape()));
+        println!("  attn_k_norm shape:  {:?}", attn_k_norm.as_ref().map(|t| t.shape()));
     }
     println!();
 

@@ -571,8 +571,9 @@ impl CommonTensors {
             _ => None,
         };
 
-        let mut blocks = Vec::with_capacity(cfg.n_layers);
-        for i in 0..cfg.n_layers {
+        let n_phys = if cfg.n_physical_layers > 0 { cfg.n_physical_layers } else { cfg.n_layers };
+        let mut blocks = Vec::with_capacity(n_phys);
+        for i in 0..n_phys {
             let ffn_gate = idx.take_weight(&format!("blk.{i}.ffn_gate.weight"), &[])?;
             let ffn_up   = idx.take_weight(&format!("blk.{i}.ffn_up.weight"),   &[])?;
             blocks.push(CommonBlockTensors {

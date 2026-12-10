@@ -75,6 +75,7 @@ fn encode_text_segment(tok: &Tokenizer, text: &str, out: &mut Vec<u32>) -> Resul
     let pieces = match tok.pre {
         crate::PreTokenizer::Qwen3 | crate::PreTokenizer::Qwen4 => pretokenizer::split_qwen3(text),
         crate::PreTokenizer::Gpt4o => pretokenizer::split_gpt4o(text),
+        crate::PreTokenizer::MiniCpm5 => pretokenizer::split_minicpm5(text),
         crate::PreTokenizer::Llama3 => pretokenizer::split_llama3(text),
     };
     for piece in pieces {

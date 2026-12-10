@@ -326,6 +326,9 @@ impl Inkling2Config {
             kv_heads_per_layer: Some(self.kv_head_counts.clone()),
             mrope_sections: None,
             deepstack_layers: 0,
+            n_physical_layers: self.n_phys_layers,
+            num_loops: 1,
+            skip_loop_final_norm: false,
         }
     }
 

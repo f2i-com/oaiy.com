@@ -87,6 +87,28 @@ pub fn split_gpt4o(text: &str) -> Vec<&str> {
     split_with_lookahead(re, text)
 }
 
+/// MiniCPM5's two-stage pretokenizer (`tokenizer.ggml.pre = "minicpm5"`):
+///   1. `Split(\p{N}{1,3}, Isolated)` — isolates 1-3 digit runs first
+///   2. `Split(llama3_with_\p{N}+, Isolated)` — splits each remaining span with
+///      the Llama-3 regex (including `\s+(?!\S)|\s+` lookahead within that span).
+pub fn split_minicpm5(text: &str) -> Vec<&str> {
+    static NUM: OnceLock<Regex> = OnceLock::new();
+    let num = NUM.get_or_init(|| Regex::new(r"\p{N}{1,3}").expect("minicpm5 digit regex compiles"));
+    let mut pieces = Vec::new();
+    let mut pos = 0;
+    for m in num.find_iter(text) {
+        if m.start() > pos {
+            pieces.extend(split_llama3(&text[pos..m.start()]));
+        }
+        pieces.push(m.as_str());
+        pos = m.end();
+    }
+    if pos < text.len() {
+        pieces.extend(split_llama3(&text[pos..]));
+    }
+    pieces
+}
+
 #[cfg(test)]
 mod lookahead_tests {
     use super::*;
@@ -95,7 +117,7 @@ mod lookahead_tests {
     /// digits come three at a time and Qwen's one by one.
     #[test]
     fn whitespace_before_a_word_leaves_it_one_space() {
-        for split in [split_llama3 as fn(&str) -> Vec<&str>, split_qwen3, split_gpt4o] {
+        for split in [split_llama3 as fn(&str) -> Vec<&str>, split_qwen3, split_gpt4o, split_minicpm5] {
             assert_eq!(split("fn f() {\n    let v = 1;\n}"), ["fn", " f", "()", " {\n", "   ", " let", " v", " =", " ", "1", ";\n", "}"]);
             assert_eq!(split("a  b"), ["a", " ", " b"]);
             assert_eq!(split("a b"), ["a", " b"]);
@@ -106,6 +128,11 @@ mod lookahead_tests {
         assert_eq!(split_llama3("in 2026 and 12345"), ["in", " ", "202", "6", " and", " ", "123", "45"]);
         assert_eq!(split_gpt4o("in 2026 and 12345"), ["in", " ", "202", "6", " and", " ", "123", "45"]);
         assert_eq!(split_qwen3("in 2026"), ["in", " ", "2", "0", "2", "6"]);
+        // MiniCPM5 isolates 1-3 digit runs before applying the Llama-3 regex, so whitespace
+        // immediately before a digit run ends its own isolated span (kept intact, not lookahead-split).
+        assert_eq!(split_minicpm5("in 2026 and 12345"), ["in", " ", "202", "6", " and", " ", "123", "45"]);
+        assert_eq!(split_minicpm5("  12345 foo"), ["  ", "123", "45", " foo"]);
+        assert_eq!(split_minicpm5("a123b"), ["a", "123", "b"]);
         // GPT-4o / Inkling-2 attaches English contractions to the preceding word and splits camelCase runs.
         assert_eq!(split_gpt4o("don't CamelCase"), ["don't", " Camel", "Case"]);
         assert_eq!(split_gpt4o("a/b"), ["a", "/b"]);

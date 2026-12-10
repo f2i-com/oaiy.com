@@ -33,6 +33,8 @@ const KNOWN: Array<[RegExp, number]> = [
   [/qwen-?4|qwen4/i, 131_072],
   [/qwen-?3|qwen3/i, 32_768],
   [/qwen-?2\.5/i, 32_768],
+  [/minicpm-?5/i, 524_288],
+  [/nanbeige-?4\.3/i, 524_288],
   [/mistral-large|mixtral/i, 131_072],
 ];
 

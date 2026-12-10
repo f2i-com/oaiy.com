@@ -50,7 +50,7 @@ impl QuantExpertsData {
                 return Err(format!("the shared expert's {what}: {} values, not {}", m.len(), h * f));
             }
         }
-        if let Routing::Sigmoid { bias, .. } = &self.routing {
+        if let Routing::Sigmoid { bias, .. } | Routing::SigmoidShared { bias, .. } = &self.routing {
             if bias.len() != e {
                 return Err(format!("a selection bias of {} values for {e} experts", bias.len()));
             }

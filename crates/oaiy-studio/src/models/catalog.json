@@ -261,6 +261,54 @@
       "add": ["MiniCPM-V-4.7-35B-A3B-gguf/MiniCPM-V-4_7-35B-A3B-Q4_K_M.gguf", "MiniCPM-V-4.7-35B-A3B-gguf/mmproj-model-f16.gguf"]
     },
     {
+      "id": "minicpm5-15b-a2.5b",
+      "group": "llm",
+      "name": "MiniCPM5 15B-A2.5B",
+      "about": "OpenBMB's sparse mixture of experts (2.5B active of 15B, 160 experts + 1 shared) with gated attention, thinking, and XML/CDATA tool calling: fast on a 12 GB GPU.",
+      "license": "Apache-2.0",
+      "size_gb": 9.1,
+      "vram_gb": 11,
+      "agent_tools": true,
+      "parts": [{ "repo": "openbmb/MiniCPM5-15B-A2.5B-GGUF", "include": ["MiniCPM5-15B-A2.5B-Q4_K_M.gguf"], "into": "MiniCPM5-15B-A2.5B-GGUF" }],
+      "add": ["MiniCPM5-15B-A2.5B-GGUF/MiniCPM5-15B-A2.5B-Q4_K_M.gguf"]
+    },
+    {
+      "id": "minicpm5-15b-a2.5b-q8",
+      "group": "llm",
+      "name": "MiniCPM5 15B-A2.5B (Q8_0)",
+      "about": "OpenBMB's MiniCPM5 15B-A2.5B at 8 bits (Q8_0), nearly indistinguishable from the original weights, with reasoning and tool calling: fits on a 20–24 GB GPU.",
+      "license": "Apache-2.0",
+      "size_gb": 16.0,
+      "vram_gb": 18,
+      "agent_tools": true,
+      "parts": [{ "repo": "openbmb/MiniCPM5-15B-A2.5B-GGUF", "include": ["MiniCPM5-15B-A2.5B-Q8_0.gguf"], "into": "MiniCPM5-15B-A2.5B-Q8_0" }],
+      "add": ["MiniCPM5-15B-A2.5B-Q8_0/MiniCPM5-15B-A2.5B-Q8_0.gguf"]
+    },
+    {
+      "id": "nanbeige4.3-3b",
+      "group": "llm",
+      "name": "Nanbeige4.3 3B",
+      "about": "Nanbeige's compact looped-transformer reasoning model (22 physical layers run in 2 loops = 44 logical layers) with thinking and tool calling: fits easily on a 4–6 GB GPU or CPU.",
+      "license": "Apache-2.0",
+      "size_gb": 2.8,
+      "vram_gb": 4,
+      "agent_tools": true,
+      "parts": [{ "repo": "Nanbeige/Nanbeige4.3-3B-GGUF", "include": ["Nanbeige4.3-3B-Q4_K_M.gguf"], "into": "Nanbeige4.3-3B-GGUF" }],
+      "add": ["Nanbeige4.3-3B-GGUF/Nanbeige4.3-3B-Q4_K_M.gguf"]
+    },
+    {
+      "id": "nanbeige4.3-3b-q8",
+      "group": "llm",
+      "name": "Nanbeige4.3 3B (Q8_0)",
+      "about": "Nanbeige4.3 3B at 8 bits (Q8_0), near-full quality with reasoning and tool calling: fits on an 8 GB GPU.",
+      "license": "Apache-2.0",
+      "size_gb": 4.4,
+      "vram_gb": 6,
+      "agent_tools": true,
+      "parts": [{ "repo": "Nanbeige/Nanbeige4.3-3B-GGUF", "include": ["Nanbeige4.3-3B-Q8_0.gguf"], "into": "Nanbeige4.3-3B-Q8_0" }],
+      "add": ["Nanbeige4.3-3B-Q8_0/Nanbeige4.3-3B-Q8_0.gguf"]
+    },
+    {
       "id": "lfm2.5-24b-a2b",
       "group": "llm",
       "name": "LFM2.5 24B-A2B",

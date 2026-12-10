@@ -61,6 +61,8 @@ pub(crate) enum PreTokenizer {
     /// Qwen4 uses Qwen3.5's regex without NFC normalization (matches tiktoken / `normalizer: null`).
     Qwen4,
     Gpt4o,
+    /// MiniCPM5 isolates 1-3 digit runs before Llama-3 pretokenization (`normalizer: null`).
+    MiniCpm5,
 }
 
 #[derive(Debug, Clone)]
@@ -344,6 +346,7 @@ impl Tokenizer {
                 Some("qwen2" | "qwen35") => PreTokenizer::Qwen3,
                 Some("qwen4") => PreTokenizer::Qwen4,
                 Some("inkling2" | "gpt-4o" | "gpt4o") => PreTokenizer::Gpt4o,
+                Some("minicpm5") => PreTokenizer::MiniCpm5,
                 _ => PreTokenizer::Llama3,
             }
         } else {

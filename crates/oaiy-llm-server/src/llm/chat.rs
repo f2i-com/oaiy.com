@@ -60,6 +60,10 @@ pub fn apply_chat_template(arch: &Architecture, messages: &[ChatMessage], add_as
         Architecture::Qwen2 | Architecture::Qwen3Vl => chatml_template(messages, add_assistant, false),
         // LFM2's ChatML after its `<|startoftext|>`, the reply opening on its thought.
         Architecture::Lfm2Moe => lfm2_template(messages, add_assistant),
+        // MiniCPM5-MoE's ChatML after `<s>`, the reply opening on `<think>\n`.
+        Architecture::MiniCpm5Moe => minicpm5_template(messages, add_assistant),
+        // Nanbeige4.3-3B uses ChatML with `<think>\n`.
+        Architecture::Nanbeige => chatml_template(messages, add_assistant, false),
         // GLM-5.3-Flash.
         Architecture::Glm5Next => glm5next_template(messages, add_assistant),
         // Thinking Machines Lab Inkling-2 / Inkling-2-Mini.
@@ -384,7 +388,8 @@ pub fn chat_stop_tokens(arch: &Architecture) -> &'static [&'static str] {
         Architecture::Gemma4 => &["<turn|>"],
         Architecture::Qwen2 | Architecture::Qwen3 | Architecture::Qwen35 |
         Architecture::Qwen3Moe | Architecture::Qwen3Vl | Architecture::Qwen3VlMoe |
-        Architecture::Qwen35Moe | Architecture::Qwen36MoeVl | Architecture::Lfm2Moe => &["<|im_end|>"],
+        Architecture::Qwen35Moe | Architecture::Qwen36MoeVl | Architecture::Lfm2Moe | Architecture::Nanbeige => &["<|im_end|>"],
+        Architecture::MiniCpm5Moe => &["<|im_end|>", "</s>"],
         // GLM-5.3-Flash. Resolved from the GGUF vocab, not guessed:
         // eos 154820 = `<|endoftext|>`, eot 154827 = `<|user|>`, eom 154829 =
         // `<|observation|>`. GLM ends an assistant turn by emitting the *next*
@@ -411,6 +416,28 @@ fn lfm2_template(messages: &[ChatMessage], add_assistant: bool) -> String {
     }
     if add_assistant {
         out.push_str("<|im_start|>assistant\n<think>");
+    }
+    out
+}
+
+/// MiniCPM5-MoE's template (its `chat_template.jinja` without tools): `<s>`, then ChatML; the
+/// reply opened with `<think>\n`.
+fn minicpm5_template(messages: &[ChatMessage], add_assistant: bool) -> String {
+    let mut out = String::from("<s>");
+    for m in messages {
+        let role = match m.role {
+            Role::System => "system",
+            Role::User => "user",
+            Role::Assistant => "assistant",
+        };
+        if m.role == Role::Assistant && !m.content.contains("<think>") && !m.content.contains("</think>") {
+            out.push_str(&format!("<|im_start|>assistant\n<think>\n\n</think>\n\n{}<|im_end|>\n", m.content.trim_start_matches('\n')));
+        } else {
+            out.push_str(&format!("<|im_start|>{role}\n{}<|im_end|>\n", m.content));
+        }
+    }
+    if add_assistant {
+        out.push_str("<|im_start|>assistant\n<think>\n");
     }
     out
 }

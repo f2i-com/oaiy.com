@@ -105,8 +105,8 @@ struct LayerVecs {
 }
 
 enum Mixer {
-    /// The per-head q and k norms, and which of the attention cache's layers is this one's.
-    Attention { q_norm: DeviceVec, k_norm: DeviceVec, slot: usize },
+    /// The optional per-head q and k norms, and which of the attention cache's layers is this one's.
+    Attention { q_norm: Option<DeviceVec>, k_norm: Option<DeviceVec>, slot: usize },
     /// An LFM2 short conv's weights (`[d, kernel]`), and which recurrent state is this one's (its conv window; the
     /// delta-net state there a placeholder).
     Conv { conv_w: DeviceVec, slot: usize },
@@ -136,8 +136,10 @@ struct Dims {
     router: usize,
     /// The rows a piece takes at most where a MoE model's experts route no more on its device at once (0: as many).
     moe_rows: usize,
-    /// Whether an attention layer's q has a gate half (Qwen3.5's; LFM2's has none).
+    /// Whether an attention layer gates its output with `sigmoid(gate)` (Qwen3.5 interleaved in `q`, MiniCPM5-MoE separate `attn_gate`).
     gated: bool,
+    /// Whether the attention output gate is a separate projection (`attn_gate`, MiniCPM5-MoE) instead of interleaved in `attn_q`.
+    separate_gate: bool,
     /// An LFM2 short conv's in-projection's width (`3 d`: each row's B, C and x); 0: none.
     bcx: usize,
 }
@@ -336,7 +338,7 @@ impl<'a> W<'a> {
 /// A layer's projections a run reads: the model's own (on the first device), or their copies on the second.
 #[derive(Clone, Copy)]
 enum LayerW<'a> {
-    Attention { q: W<'a>, k: W<'a>, v: W<'a>, o: W<'a>, ffn: FfnW<'a>, down: W<'a>, moe: Option<&'a Qwen35Moe> },
+    Attention { q: W<'a>, gate: Option<W<'a>>, k: W<'a>, v: W<'a>, o: W<'a>, ffn: FfnW<'a>, down: W<'a>, moe: Option<&'a Qwen35Moe> },
     /// `ba` none where the fused beta-alpha projection's weights are f32 (the layer's vectors hold them); `moe` a MoE
     /// layer's experts (its `ffn` and `down` then its shared expert's, unread here: the experts hold it)
     Ssm { qkv: W<'a>, gate: W<'a>, ba: Option<W<'a>>, out: W<'a>, ffn: FfnW<'a>, down: W<'a>, moe: Option<&'a Qwen35Moe> },
@@ -359,8 +361,8 @@ impl<'a> LayerW<'a> {
             FfnPair::Split { gate, up } => FfnW::Split(W::of(gate), W::of(up)),
         };
         match b {
-            Qwen35Block::Attention { attn_q, attn_k, attn_v, attn_output, ffn_pair, ffn_down, moe, .. } => {
-                LayerW::Attention { q: W::of(attn_q), k: W::of(attn_k), v: W::of(attn_v), o: W::of(attn_output), ffn: ffn(ffn_pair), down: W::of(ffn_down), moe: moe.as_deref() }
+            Qwen35Block::Attention { attn_q, attn_gate, attn_k, attn_v, attn_output, ffn_pair, ffn_down, moe, .. } => {
+                LayerW::Attention { q: W::of(attn_q), gate: attn_gate.as_ref().map(W::of), k: W::of(attn_k), v: W::of(attn_v), o: W::of(attn_output), ffn: ffn(ffn_pair), down: W::of(ffn_down), moe: moe.as_deref() }
             }
             Qwen35Block::Ssm { attn_qkv, attn_gate, ssm_ba, ssm_out, ffn_pair, ffn_down, moe, .. } => LayerW::Ssm {
                 qkv: W::of(attn_qkv),
@@ -406,9 +408,9 @@ impl SplitW {
             })
         };
         Some(match w {
-            // (a MoE layer's experts are its device's: not copied; nor is a short conv)
-            LayerW::Attention { moe: Some(_), .. } | LayerW::Ssm { moe: Some(_), .. } | LayerW::Conv { .. } => return None,
-            LayerW::Attention { q, k, v, o, ffn: f, down, moe: None } => SplitW::Attention { q: c(q)?, k: c(k)?, v: c(v)?, o: c(o)?, ffn: ffn(f)?, down: c(down)? },
+            // (a MoE layer's experts are its device's: not copied; nor is a short conv or separate attn_gate)
+            LayerW::Attention { moe: Some(_), .. } | LayerW::Attention { gate: Some(_), .. } | LayerW::Ssm { moe: Some(_), .. } | LayerW::Conv { .. } => return None,
+            LayerW::Attention { q, gate: None, k, v, o, ffn: f, down, moe: None } => SplitW::Attention { q: c(q)?, k: c(k)?, v: c(v)?, o: c(o)?, ffn: ffn(f)?, down: c(down)? },
             LayerW::Ssm { qkv, gate, ba, out, ffn: f, down, moe: None } => SplitW::Ssm {
                 qkv: c(qkv)?,
                 gate: c(gate)?,
@@ -432,7 +434,7 @@ impl SplitW {
         }
         match self {
             SplitW::Attention { q, k, v, o, ffn: f, down } => {
-                LayerW::Attention { q: W::Quant(q), k: W::Quant(k), v: W::Quant(v), o: W::Quant(o), ffn: ffn(f), down: W::Quant(down), moe: None }
+                LayerW::Attention { q: W::Quant(q), gate: None, k: W::Quant(k), v: W::Quant(v), o: W::Quant(o), ffn: ffn(f), down: W::Quant(down), moe: None }
             }
             SplitW::Ssm { qkv, gate, ba, out, ffn: f, down } => {
                 LayerW::Ssm { qkv: W::Quant(qkv), gate: W::Quant(gate), ba: ba.as_ref().map(W::Quant), out: W::Quant(out), ffn: ffn(f), down: W::Quant(down), moe: None }
@@ -582,7 +584,7 @@ impl Work {
             conv: first(&self.conv, t * s.ch),
             core: first(&self.core, t * s.nv * s.dv),
             proj: first(&self.proj, t * s.d),
-            qfull: first(&self.qfull, t * s.n_h * 2 * s.hd),
+            qfull: first(&self.qfull, if s.gated && !s.separate_gate { t * s.n_h * 2 * s.hd } else { 1 }),
             q: first(&self.q, t * s.n_h * s.hd),
             gate: first(&self.gate, t * s.n_h * s.hd),
             k: first(&self.k, t * s.n_kv * s.hd),
@@ -625,7 +627,7 @@ impl Work {
             conv: v(t * s.ch),
             core: v(t * s.nv * s.dv),
             proj: v(t * s.d),
-            qfull: v(t * s.n_h * 2 * s.hd),
+            qfull: v(if s.gated && !s.separate_gate { t * s.n_h * 2 * s.hd } else { 1 }),
             q: v(t * s.n_h * s.hd),
             gate: v(t * s.n_h * s.hd),
             k: v(t * s.n_kv * s.hd),
@@ -823,7 +825,7 @@ mod position_tests {
     #[test]
     fn a_growth_the_device_refuses_leaves_a_cache_the_next_prompt_makes_anew() {
         use std::sync::atomic::Ordering::SeqCst;
-        let s = super::Dims { d: 5120, n_h: 24, n_kv: 4, hd: 256, rot: 0, ff: 0, nv: 0, nk: 0, dk: 0, dv: 0, ch: 0, kern: 0, vocab: 0, router: 0, moe_rows: 0, gated: true, bcx: 0 };
+        let s = super::Dims { d: 5120, n_h: 24, n_kv: 4, hd: 256, rot: 0, ff: 0, nv: 0, nk: 0, dk: 0, dv: 0, ch: 0, kern: 0, vocab: 0, router: 0, moe_rows: 0, gated: true, separate_gate: false, bcx: 0 };
         let (slots, row) = (16, 2 * s.n_kv * s.hd);
         for keep in [1024, 0] {
             let chain = Counting { live: Default::default(), most: Default::default(), left: usize::MAX.into() };
@@ -853,7 +855,7 @@ mod position_tests {
     #[test]
     fn a_cache_grows_without_holding_the_old_one_beside_the_new() {
         use std::sync::atomic::Ordering::SeqCst;
-        let s = super::Dims { d: 5120, n_h: 24, n_kv: 4, hd: 256, rot: 0, ff: 0, nv: 0, nk: 0, dk: 0, dv: 0, ch: 0, kern: 0, vocab: 0, router: 0, moe_rows: 0, gated: true, bcx: 0 };
+        let s = super::Dims { d: 5120, n_h: 24, n_kv: 4, hd: 256, rot: 0, ff: 0, nv: 0, nk: 0, dk: 0, dv: 0, ch: 0, kern: 0, vocab: 0, router: 0, moe_rows: 0, gated: true, separate_gate: false, bcx: 0 };
         let (slots, row) = (16, 2 * s.n_kv * s.hd);
         let layer = |cap: usize| cap * row * 4;
         for keep in [16_384, 0] {
@@ -984,7 +986,7 @@ fn scratch_words(chain: &dyn DeviceChain, s: &Dims, cap: usize) -> usize {
 /// states kept from inside a run and their rows' vectors, and the recordings' own ([`SPARE`]).
 fn beside_words(chain: &dyn DeviceChain, st: &State, cap: usize) -> usize {
     let s = st.dims;
-    let (state, conv) = (s.nv * s.dv * s.dk, (s.kern - 1) * s.ch);
+    let (state, conv) = (s.nv * s.dv * s.dk, s.kern.saturating_sub(1) * s.ch);
     chain.attention_out_len(s.n_h, s.hd, cap) + Work::words(&s, 2 * MAX_ROWS) + 2 * scratch_words(chain, &s, cap) + 3 * st.ssm_layers.len() * (state + conv) + TAP_ROWS * 2 * (s.ch + s.nv * s.dv + s.nv) + SPARE.iter().sum::<usize>()
         + drafts::mtp_words(chain, st, cap)
 }
@@ -1125,7 +1127,7 @@ fn layer_vecs(chain: &dyn DeviceChain, b: &Qwen35Block, slot: usize) -> LayerVec
     let router = |moe: &Option<Box<Qwen35Moe>>| moe.as_ref().map(|m| up(&m.router.to_host()));
     match b {
         Qwen35Block::Attention { attn_norm, attn_q_norm, attn_k_norm, post_norm, moe, .. } => {
-            LayerVecs { attn_norm: up(attn_norm), post_norm: up(post_norm), mixer: Mixer::Attention { q_norm: up(attn_q_norm), k_norm: up(attn_k_norm), slot }, router: router(moe) }
+            LayerVecs { attn_norm: up(attn_norm), post_norm: up(post_norm), mixer: Mixer::Attention { q_norm: attn_q_norm.as_ref().map(up), k_norm: attn_k_norm.as_ref().map(up), slot }, router: router(moe) }
         }
         Qwen35Block::Conv { attn_norm, conv, post_norm, moe, .. } => {
             LayerVecs { attn_norm: up(attn_norm), post_norm: up(post_norm), mixer: Mixer::Conv { conv_w: up(conv), slot }, router: router(moe) }
@@ -1217,32 +1219,49 @@ fn record_layers<'w>(rec: &mut dyn ggml_rs::ChainRecorder, s: &Dims, eps: f32, l
             rec.rmsnorm_rows(&w.x, &lv.attn_norm, &w.xn, t, eps);
         }
         let (ffn, down, moe) = match (lw, &lv.mixer) {
-            (LayerW::Attention { q, k, v, o, ffn, down, moe }, Mixer::Attention { q_norm, k_norm, slot }) => {
-                // each head's q is its query then its gate (LFM2's its query alone)
-                q.rows(rec, &w.xn, if s.gated { &w.qfull } else { &w.q }, t);
+            (LayerW::Attention { q, gate, k, v, o, ffn, down, moe }, Mixer::Attention { q_norm, k_norm, slot }) => {
+                // Qwen3.5 interleaves query and gate in `q`, MiniCPM5-MoE has a separate `gate` projection, LFM2 is ungated.
+                if let Some(gate_w) = gate {
+                    q.rows(rec, &w.xn, &w.q, t);
+                    gate_w.rows(rec, &w.xn, &w.gate, t);
+                } else {
+                    q.rows(rec, &w.xn, if s.gated { &w.qfull } else { &w.q }, t);
+                    if s.gated {
+                        rec.copy_cols(&w.qfull, &w.q, t * s.n_h, s.hd, 2 * s.hd, 0);
+                        rec.copy_cols(&w.qfull, &w.gate, t * s.n_h, s.hd, 2 * s.hd, s.hd);
+                    }
+                }
                 k.rows(rec, &w.xn, &w.k, t);
                 v.rows(rec, &w.xn, &w.v, t);
-                if s.gated {
-                    rec.copy_cols(&w.qfull, &w.q, t * s.n_h, s.hd, 2 * s.hd, 0);
-                    rec.copy_cols(&w.qfull, &w.gate, t * s.n_h, s.hd, 2 * s.hd, s.hd);
-                }
-                rec.rmsnorm_rows(&w.q, q_norm, &w.qn, t * s.n_h, eps);
-                rec.rmsnorm_rows(&w.k, k_norm, &w.kn, t * s.n_kv, eps);
-                rec.rope_partial_rows(&w.qn, t, s.n_h, s.hd, s.rot, &w.table);
-                rec.rope_partial_rows(&w.kn, t, s.n_kv, s.hd, s.rot, &w.table);
+                let qq = match q_norm {
+                    Some(qn) => {
+                        rec.rmsnorm_rows(&w.q, qn, &w.qn, t * s.n_h, eps);
+                        &w.qn
+                    }
+                    None => &w.q,
+                };
+                let kk = match k_norm {
+                    Some(kn) => {
+                        rec.rmsnorm_rows(&w.k, kn, &w.kn, t * s.n_kv, eps);
+                        &w.kn
+                    }
+                    None => &w.k,
+                };
+                rec.rope_partial_rows(qq, t, s.n_h, s.hd, s.rot, &w.table);
+                rec.rope_partial_rows(kk, t, s.n_kv, s.hd, s.rot, &w.table);
                 if b.halves_only {
                     // the cache's halves alone: the rows stored as halves; a step's attention over them, a prompt's on
                     // the tensor cores, and a few rows' (fewer than they take) each a step's
                     let half = &b.half.expect("a cache held as halves").0[*slot];
-                    rec.store_rows_halved(&w.kn, half, t, kvd, past, row, 0);
+                    rec.store_rows_halved(kk, half, t, kvd, past, row, 0);
                     rec.store_rows_halved(&w.v, half, t, kvd, past, row, kvd);
                     if t == 1 {
-                        rec.attention_halved(&w.qn, half, b.attn, s.n_h, s.n_kv, s.hd, 0, past + 1, b.cap, scale);
-                    } else if !(t > SPEC_ROWS && rec.attention_rows_halved(&w.qn, half, b.attn, t, s.n_h, s.n_kv, s.hd, past, scale)) {
+                        rec.attention_halved(qq, half, b.attn, s.n_h, s.n_kv, s.hd, 0, past + 1, b.cap, scale);
+                    } else if !(t > SPEC_ROWS && rec.attention_rows_halved(qq, half, b.attn, t, s.n_h, s.n_kv, s.hd, past, scale)) {
                         let (q1, o1) = b.one.expect("a step's query and output vectors");
                         let qd = s.n_h * s.hd;
                         for r in 0..t {
-                            rec.copy(&w.qn, r * qd, q1, 0, qd);
+                            rec.copy(qq, r * qd, q1, 0, qd);
                             rec.attention_halved(q1, half, o1, s.n_h, s.n_kv, s.hd, 0, past + r + 1, b.cap, scale);
                             rec.copy(o1, 0, b.attn, r * qd, qd);
                         }
@@ -1251,12 +1270,12 @@ fn record_layers<'w>(rec: &mut dyn ggml_rs::ChainRecorder, s: &Dims, eps: f32, l
                     (ffn, down, moe)
                 } else {
                 let kvl = &b.kvl[*slot];
-                rec.store_rows(&w.kn, kvl, t, kvd, past, row, 0);
+                rec.store_rows(kk, kvl, t, kvd, past, row, 0);
                 rec.store_rows(&w.v, kvl, t, kvd, past, row, kvd);
                 if let (1, Some((half, done))) = (t, b.half) {
                     // the rows since the halves were last brought up (this step's, and a prompt's before it)
                     rec.halve(kvl, &half[*slot], done * row, (past + 1 - done) * row);
-                    rec.attention_halved(&w.qn, &half[*slot], b.attn, s.n_h, s.n_kv, s.hd, 0, past + 1, b.cap, scale);
+                    rec.attention_halved(qq, &half[*slot], b.attn, s.n_h, s.n_kv, s.hd, 0, past + 1, b.cap, scale);
                 } else if let (Some((half, done)), Some((q1, o1))) = (b.half, b.one) {
                     // a few rows deep in a long cache (a check of drafted tokens): each row's attention a step's, the
                     // halves brought up to the run's last row and each row's keys those up to its own position (the
@@ -1264,14 +1283,14 @@ fn record_layers<'w>(rec: &mut dyn ggml_rs::ChainRecorder, s: &Dims, eps: f32, l
                     rec.halve(kvl, &half[*slot], done * row, (past + t - done) * row);
                     let qd = s.n_h * s.hd;
                     for r in 0..t {
-                        rec.copy(&w.qn, r * qd, q1, 0, qd);
+                        rec.copy(qq, r * qd, q1, 0, qd);
                         rec.attention_halved(q1, &half[*slot], o1, s.n_h, s.n_kv, s.hd, 0, past + r + 1, b.cap, scale);
                         rec.copy(o1, 0, b.attn, r * qd, qd);
                     }
                 } else if t == 1 {
-                    rec.attention(&w.qn, kvl, b.attn, s.n_h, s.n_kv, s.hd, 0, past + 1, b.cap, scale);
+                    rec.attention(qq, kvl, b.attn, s.n_h, s.n_kv, s.hd, 0, past + 1, b.cap, scale);
                 } else {
-                    rec.attention_rows(&w.qn, kvl, b.attn, t, s.n_h, s.n_kv, s.hd, past, None, scale);
+                    rec.attention_rows(qq, kvl, b.attn, t, s.n_h, s.n_kv, s.hd, past, None, scale);
                 }
                 gate_out(rec, s, b.attn, w, o, t);
                 (ffn, down, moe)
@@ -1480,7 +1499,7 @@ impl Qwen35Chain {
         // (a layer's words a position, and the rows a cache of `positions` is made with: `reserve_halves`', `reserve`'s)
         let words = if st.halves_only { row / 2 } else { row };
         let cap_of = |positions: usize| if st.halves_only { halves_cap(positions) } else { positions.next_power_of_two().max(256) };
-        let (state, conv) = (s.nv * s.dv * s.dk, (s.kern - 1) * s.ch);
+        let (state, conv) = (s.nv * s.dv * s.dk, s.kern.saturating_sub(1) * s.ch);
         let scratch_of = |cap: usize| scratch_words(chain, &s, cap);
         // what a prompt's run makes beside a cache of `cap` rows, and the words of it
         let beside = |cap: usize| {
@@ -1588,25 +1607,34 @@ impl Qwen35Chain {
                 let cfg = &m.config;
                 let sc = &m.ssm_cfg;
                 let held = |w: &Weight| W::held(chain, w);
-                // (an LFM2 model's recurrent layers are short convs: no delta net, whose sizes are then placeholders of
-                // one, its states' too; its attention layers' q has no gate)
-                let lfm2 = m.blocks.iter().any(|b| matches!(b, Qwen35Block::Conv { .. }));
-                let (nv, nk, dk) = if lfm2 { (1, 1, 1) } else { (sc.time_step_rank, sc.group_count, sc.state_size) };
-                let dv = if lfm2 { 1 } else if nv == 0 { 0 } else { sc.inner_size / nv };
+                let has_ssm = m.blocks.iter().any(|b| matches!(b, Qwen35Block::Ssm { .. }));
+                let has_conv = m.blocks.iter().any(|b| matches!(b, Qwen35Block::Conv { .. }));
+                let separate_gate = m.blocks.iter().any(|b| matches!(b, Qwen35Block::Attention { attn_gate: Some(_), .. }));
+                if has_ssm && has_conv {
+                    return None;
+                }
+                let (nv, nk, dk, dv, kern) = if has_ssm {
+                    let dv = if sc.time_step_rank == 0 { 0 } else { sc.inner_size / sc.time_step_rank };
+                    (sc.time_step_rank, sc.group_count, sc.state_size, dv, sc.conv_kernel)
+                } else if has_conv {
+                    (1, 1, 1, 1, sc.conv_kernel)
+                } else {
+                    (1, 1, 1, 1, 1)
+                };
                 let (n_h, n_kv, hd, d) = (cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.embedding_dim);
-                if (!lfm2 && (nv == 0 || nk == 0 || dk != dv || ![16, 32, 64, 128].contains(&dk))) || !(2..=8).contains(&sc.conv_kernel) {
+                if has_ssm && (nv == 0 || nk == 0 || dk != dv || ![16, 32, 64, 128].contains(&dk) || !(2..=8).contains(&kern)) {
                     return None;
                 }
-                if lfm2 && m.blocks.iter().any(|b| matches!(b, Qwen35Block::Ssm { .. })) {
+                if has_conv && !(2..=8).contains(&kern) {
                     return None;
                 }
-                let gated = !lfm2;
+                let gated = separate_gate
+                    || m.blocks.iter().any(|b| matches!(b, Qwen35Block::Attention { attn_q, attn_gate: None, .. } if attn_q.shape()[0] == 2 * n_h * hd));
                 if n_kv == 0 || n_h % n_kv != 0 || cfg.rope_dim == 0 || cfg.rope_dim > hd || cfg.rope_dim % 2 != 0 || !held(&m.output) {
                     return None;
                 }
-                let ch = if lfm2 { d } else { 2 * nk * dk + nv * dv };
-                // (the dense FFNs' width: a MoE model's first layer's where every layer has experts, its shared
-                // expert's)
+                let ch = if has_ssm { 2 * nk * dk + nv * dv } else if has_conv { d } else { 1 };
+                // (the dense FFNs' width: a MoE model's first dense layer's, or its first layer's where every layer has experts)
                 let has_moe = |b: &Qwen35Block| match b {
                     Qwen35Block::Attention { moe, .. } | Qwen35Block::Ssm { moe, .. } | Qwen35Block::Conv { moe, .. } => moe.is_some(),
                 };
@@ -1626,28 +1654,30 @@ impl Qwen35Chain {
                     Qwen35Block::Attention { moe, .. } | Qwen35Block::Ssm { moe, .. } | Qwen35Block::Conv { moe, .. } => moe.as_ref().map(|m| m.router.dim(0)),
                 }).collect();
                 let router = routers.first().copied().unwrap_or(0);
-                // (LFM2's first layers dense, the rest with experts; Qwen's every layer one or the other)
-                if routers.iter().any(|&r| r != router) || (router > 0 && !lfm2 && routers.len() != m.blocks.len()) {
+                // Every MoE layer must share the same router width (leading dense layers have no router).
+                if routers.iter().any(|&r| r != router) {
                     return None;
                 }
-                // a layer's FFN: dense and held, or (a MoE layer's of no shared expert) none
+                // a layer's FFN: dense and held, or (a MoE layer whose experts hold any shared expert) none
                 let ffn_ok = |p: &FfnPair, down: &Weight, moe: &Option<Box<Qwen35Moe>>| (moe.is_some() && is_no_ffn(down)) || (held(down) && pair_held(p) && p.ff() == ff);
                 for b in &m.blocks {
                     let ok = match b {
                         Qwen35Block::Attention { moe, .. } | Qwen35Block::Ssm { moe, .. } | Qwen35Block::Conv { moe, .. } if !moe_held(moe) => false,
-                        Qwen35Block::Attention { attn_q, attn_k, attn_v, attn_output, ffn_pair, ffn_down, moe, .. } => {
+                        Qwen35Block::Attention { attn_q, attn_gate, attn_k, attn_v, attn_output, ffn_pair, ffn_down, moe, .. } => {
                             [attn_q, attn_k, attn_v, attn_output].into_iter().all(held)
-                                && attn_q.shape()[0] == if gated { 2 } else { 1 } * n_h * hd
+                                && attn_gate.is_some() == separate_gate
+                                && attn_gate.as_ref().is_none_or(|g| held(g) && g.shape()[0] == n_h * hd)
+                                && attn_q.shape()[0] == if gated && !separate_gate { 2 } else { 1 } * n_h * hd
                                 && ffn_ok(ffn_pair, ffn_down, moe)
                         }
                         Qwen35Block::Conv { in_proj, out_proj, conv, ffn_pair, ffn_down, moe, .. } => {
-                            [in_proj, out_proj].into_iter().all(held) && in_proj.shape()[0] == 3 * d && conv.numel() == d * sc.conv_kernel && ffn_ok(ffn_pair, ffn_down, moe)
+                            [in_proj, out_proj].into_iter().all(held) && in_proj.shape()[0] == 3 * d && conv.numel() == d * kern && ffn_ok(ffn_pair, ffn_down, moe)
                         }
                         Qwen35Block::Ssm { attn_qkv, attn_gate, ssm_ba, ssm_out, ffn_pair, ffn_down, ssm_conv1d, .. } => {
                             [attn_qkv, attn_gate, ssm_out, ffn_down].into_iter().all(held)
                                 && attn_qkv.shape()[0] == ch
                                 && attn_gate.shape()[0] == nv * dv
-                                && ssm_conv1d.numel() == ch * sc.conv_kernel
+                                && ssm_conv1d.numel() == ch * kern
                                 && (held(ssm_ba) || matches!(ssm_ba, Weight::Dense(t) if t.shape() == [2 * nv, d]))
                                 && pair_held(ffn_pair)
                                 && ffn_pair.ff() == ff
@@ -1658,7 +1688,7 @@ impl Qwen35Chain {
                     }
                 }
                 let upload = |t: &Tensor| upload_tensor(chain, t);
-                let dims = Dims { d, n_h, n_kv, hd, rot: cfg.rope_dim, ff, nv, nk, dk, dv, ch, kern: sc.conv_kernel, vocab: cfg.vocab_size, router, moe_rows: if router > 0 { m.moe_rows } else { 0 }, gated, bcx: if lfm2 { 3 * d } else { 0 } };
+                let dims = Dims { d, n_h, n_kv, hd, rot: cfg.rope_dim, ff, nv, nk, dk, dv, ch, kern, vocab: cfg.vocab_size, router, moe_rows: if router > 0 { m.moe_rows } else { 0 }, gated, separate_gate, bcx: if has_conv { 3 * d } else { 0 } };
                 let (mut attention_layers, mut ssm_layers) = (Vec::new(), Vec::new());
                 let layers = m
                     .blocks
@@ -1680,10 +1710,10 @@ impl Qwen35Chain {
                     .collect();
                 let pool = Pool {
                     states: ssm_layers.iter().map(|_| chain.vec(nv * dk * dv)).collect(),
-                    convs: ssm_layers.iter().map(|_| chain.vec((sc.conv_kernel - 1) * ch)).collect(),
+                    convs: ssm_layers.iter().map(|_| chain.vec(kern.saturating_sub(1) * ch)).collect(),
                 };
                 let spec = m.mtp.as_ref().and_then(|mtp| {
-                    let Qwen35Block::Attention { attn_norm, attn_q, attn_q_norm, attn_k, attn_k_norm, attn_v, attn_output, post_norm, ffn_pair, ffn_down, .. } = &mtp.block else { return None };
+                    let Qwen35Block::Attention { attn_norm, attn_q, attn_q_norm: Some(attn_q_norm), attn_k, attn_k_norm: Some(attn_k_norm), attn_v, attn_output, post_norm, ffn_pair, ffn_down, .. } = &mtp.block else { return None };
                     let ok = [&mtp.eh_proj, attn_q, attn_k, attn_v, attn_output, ffn_down].into_iter().all(held) && pair_held(ffn_pair) && ffn_pair.ff() == ff && attn_q.shape()[0] == 2 * n_h * hd;
                     if !ok {
                         return None;

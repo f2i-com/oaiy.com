@@ -83,7 +83,7 @@ impl LlamaModel {
     /// nothing moved, where a weight is not one a chain holds, `other` has no room, or chains are switched off.
     pub fn split_onto(&mut self, other: Arc<dyn Backend>, from: usize) -> bool {
         use crate::llm::loader::{FfnPair, Weight};
-        if std::env::var_os("OAIY_NO_CHAIN").is_some() || from == 0 || from >= self.weights.blocks.len() {
+        if std::env::var_os("OAIY_NO_CHAIN").is_some() || self.config.num_loops > 1 || from == 0 || from >= self.weights.blocks.len() {
             return false;
         }
         let Some(chain) = other.chain() else { return false };
@@ -153,8 +153,9 @@ impl LlamaModel {
         let mut x = backend.embed_lookup(&self.weights.tok_embd, tokens, cfg.embedding_dim);
         let positions: Vec<u32> = (past..past + seq).map(|p| p as u32).collect();
 
+        let n_phys = self.weights.blocks.len();
         for layer in 0..cfg.n_layers {
-            let b = &self.weights.blocks[layer];
+            let b = &self.weights.blocks[layer % n_phys];
 
             let xn = ops::rmsnorm(backend, &x, &b.attn_norm, cfg.rms_eps);
             let [q_flat, k_flat, v_flat]: [Tensor; 3] =
@@ -184,6 +185,14 @@ impl LlamaModel {
             let activated = b.ffn_pair.swiglu(backend, &xn2);
             let ffn_out = b.ffn_down.linear(backend, &activated);
             ops::add_inplace(backend, &mut x, &ffn_out);
+
+            if cfg.num_loops > 1
+                && !cfg.skip_loop_final_norm
+                && (layer + 1) % n_phys == 0
+                && layer + 1 < cfg.n_layers
+            {
+                x = ops::rmsnorm(backend, &x, &self.weights.output_norm, cfg.rms_eps);
+            }
         }
 
         kv.commit(seq);

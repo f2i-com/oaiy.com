@@ -1114,3 +1114,32 @@ fn qwen_xml_normalizes_python_booleans_for_boolean_schemas() {
     assert!(norm_extra.contains("name=\"alias_note\" string=\"true\">hello world<"), "{norm_extra}");
     assert!(norm_extra.contains("name=\"extra_num\" string=\"false\">42<"), "{norm_extra}");
 }
+
+#[test]
+fn minicpm5_native_stream_holds_tool_xml_and_emits_dsml() {
+    let tools = vec![Json::parse(
+        br#"{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"}}}}}"#,
+    )
+    .unwrap()];
+    let reply = "Thinking about <function name=\"read_file\"><param name=\"path\">x</param></function>.</think>\n\nChecking now.\n<function name=\"read_file\"><param name=\"path\">src/main.rs</param><param name=\"limit\">50</param></function>";
+    let mut stream = NativeStream::with_thinking(Calls::MiniCpm5, true);
+    let mut decoded = String::new();
+    let mut emitted = String::new();
+    let mut previews = String::new();
+    for ch in reply.chars() {
+        decoded.push(ch);
+        emitted.push_str(&stream.push(&decoded, &tools, false).unwrap());
+        if let Some((delta, _)) = stream.tool_preview(&decoded).unwrap() {
+            previews.push_str(&delta);
+        }
+    }
+    // Before completion, prose after `</think>` streamed, while the real `<function ...>` call stayed buffered.
+    assert!(emitted.contains("Thinking about <function name=\"read_file\">"), "{emitted}");
+    assert!(emitted.ends_with("Checking now.\n"), "{emitted:?}");
+    assert!(previews.starts_with("<function name=\"read_file\">"), "{previews:?}");
+    // On completion, the buffered call is normalized into DSML without breaking the already-streamed prefix.
+    emitted.push_str(&stream.push(&decoded, &tools, true).unwrap());
+    assert!(emitted.contains(&format!("<{DSML} calls><{DSML} invoke name=\"read_file\">")), "{emitted}");
+    assert!(emitted.contains("name=\"path\" string=\"true\">src/main.rs<"), "{emitted}");
+    assert!(emitted.contains("name=\"limit\" string=\"false\">50<"), "{emitted}");
+}

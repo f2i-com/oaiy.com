@@ -152,7 +152,7 @@ impl Model {
         let arch_str = g.architecture()?.to_string();
         let arch = Architecture::from_str(&arch_str);
         match arch {
-            Architecture::Llama | Architecture::Mistral | Architecture::Qwen2 => {
+            Architecture::Llama | Architecture::Mistral | Architecture::Qwen2 | Architecture::Nanbeige => {
                 // Mixtral / other Llama-arch MoE GGUFs set <arch>.expert_count
                 // > 0. Detect early and route to the MoE loader.
                 let n_experts = g.get_u64(&format!("{arch_str}.expert_count")).unwrap_or(0);
@@ -188,9 +188,9 @@ impl Model {
             // (`Qwen3Model::forward_embeds_positions`); its tower the `qwen3vl_merger` mmproj's.
             Architecture::Qwen3Vl => Ok(Self::Qwen3(Qwen3Model::from_gguf(g, backend)?)),
             Architecture::Qwen35Moe => Ok(Self::Qwen35Moe(Qwen35MoeModel::from_gguf(g, backend)?)),
-            // LFM2-MoE as a Qwen3.5 hybrid of short convs, its experts a GPU's (the server's
-            // `Qwen35Model::from_gguf_with`): refused here, where nothing holds them
-            Architecture::Lfm2Moe => Ok(Self::Qwen35(Qwen35Model::from_gguf(g, backend)?)),
+            // LFM2-MoE and MiniCPM5-MoE use the Qwen3.5 MoE/hybrid runtime, whose experts are
+            // created by the server's `Qwen35Model::from_gguf_with`: refused here without an ExpertsMaker.
+            Architecture::Lfm2Moe | Architecture::MiniCpm5Moe => Ok(Self::Qwen35(Qwen35Model::from_gguf(g, backend)?)),
             Architecture::Inkling2 | Architecture::Inkling2Loop => {
                 Ok(Self::Inkling2(Box::new(Inkling2Model::from_gguf(g, backend)?)))
             }

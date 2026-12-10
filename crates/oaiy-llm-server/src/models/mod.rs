@@ -134,6 +134,8 @@ pub enum Flavour {
     Chatml(Arc<tokenizer::Tokenizer>, Option<String>),
     /// LFM2 (`lfm2moe`, served as a Qwen3.5 hybrid): its own template and Python-list calls (`crate::engines::lfm2`).
     Lfm2(Arc<tokenizer::Tokenizer>),
+    /// MiniCPM5-MoE (`minicpm5_moe`, served on the Qwen3.5 MoE engine): `<s>` + ChatML + `<function name="...">` XML/CDATA calls (`crate::engines::minicpm5`).
+    MiniCpm5(Arc<tokenizer::Tokenizer>),
     /// Thinking Machines Lab Inkling-2 / Inkling-2-Mini (GGUF or native safetensors):
     /// native `<|message_*|>` / `<|content_*|>` chat template, tool declarations, and optional vision (`bool`).
     Inkling2(Arc<tokenizer::Tokenizer>, bool),
@@ -152,7 +154,7 @@ impl Flavour {
         match self {
             Self::Deepseek(t) | Self::UnlimitedSvg(t, _) => t.encode(text),
             // `llm` applies BOS through the template, so not again here.
-            Self::Gguf(t, _) | Self::Qwen(t, _) | Self::Chatml(t, _) | Self::Lfm2(t) | Self::Inkling2(t, _) | Self::Dense(t, ..) => t.encode(text, false).unwrap_or_default(),
+            Self::Gguf(t, _) | Self::Qwen(t, _) | Self::Chatml(t, _) | Self::Lfm2(t) | Self::MiniCpm5(t) | Self::Inkling2(t, _) | Self::Dense(t, ..) => t.encode(text, false).unwrap_or_default(),
         }
     }
 
@@ -163,7 +165,7 @@ impl Flavour {
             Self::Qwen(..) | Self::Chatml(..) => Some("<|image_pad|>"),
             Self::Gguf(_, marker) | Self::Dense(_, _, _, marker, _) => *marker,
             Self::Inkling2(_, true) => Some(crate::engines::inkling2::IMAGE_PLACEHOLDER),
-            Self::Inkling2(_, false) | Self::UnlimitedSvg(_, _) | Self::Lfm2(_) => None,
+            Self::Inkling2(_, false) | Self::UnlimitedSvg(_, _) | Self::Lfm2(_) | Self::MiniCpm5(_) => None,
         }
     }
 
@@ -177,7 +179,7 @@ impl Flavour {
             // `dsv41::Tokenizer::literal()` would split them. Control markers (BOS/EOS and unbacked `<image>`)
             // are stripped on the joined message body inside `engines::unlimited_svg::chat_prompt`.
             Self::UnlimitedSvg(_, _) => text.to_owned(),
-            Self::Gguf(t, _) | Self::Qwen(t, _) | Self::Chatml(t, _) | Self::Lfm2(t) | Self::Inkling2(t, _) | Self::Dense(t, ..) => t.literal(text, keep).into_owned(),
+            Self::Gguf(t, _) | Self::Qwen(t, _) | Self::Chatml(t, _) | Self::Lfm2(t) | Self::MiniCpm5(t) | Self::Inkling2(t, _) | Self::Dense(t, ..) => t.literal(text, keep).into_owned(),
         }
     }
 
@@ -246,6 +248,7 @@ impl Flavour {
             Self::Qwen(_, style) => crate::engines::qwen::chat_prompt_as(msgs, opts, *style),
             Self::Chatml(_, system) => crate::engines::qwen::chatml_prompt(msgs, opts, system.as_deref()),
             Self::Lfm2(_) => crate::engines::lfm2::chat_prompt(msgs, opts),
+            Self::MiniCpm5(_) => crate::engines::minicpm5::chat_prompt(msgs, opts),
             Self::Inkling2(_, allow_images) => crate::engines::inkling2::chat_prompt(msgs, opts, *allow_images),
             Self::UnlimitedSvg(_, allow_images) => crate::engines::unlimited_svg::chat_prompt(msgs, *allow_images),
             Self::Gguf(_, marker) => {
@@ -306,7 +309,7 @@ impl Flavour {
                 tail.ends_with(crate::dsv41::chat::THINK_START)
                     || tail.ends_with(&format!("{}<｜action｜>", crate::dsv41::chat::THINK_START))
             }
-            Self::Qwen(_, _) | Self::Chatml(_, _) | Self::Lfm2(_) | Self::Gguf(_, _) => true,
+            Self::Qwen(_, _) | Self::Chatml(_, _) | Self::Lfm2(_) | Self::MiniCpm5(_) | Self::Gguf(_, _) => true,
         }
     }
 }
@@ -728,7 +731,7 @@ fn dense_arch(gguf: &gguf::GgufFile) -> Option<crate::llm::Architecture> {
     let name = gguf.get_str("general.architecture").ok()?;
     let experts = gguf.get_u64(&format!("{name}.expert_count")).unwrap_or(0) > 0;
     match A::from_str(name) {
-        arch @ (A::Llama | A::Mistral | A::Qwen2) if !experts => Some(arch),
+        arch @ (A::Llama | A::Mistral | A::Qwen2 | A::Nanbeige) if !experts => Some(arch),
         arch @ (A::Qwen3 | A::Gemma3 | A::Gemma3n | A::Gemma4) => Some(arch),
         _ => None,
     }
@@ -2214,18 +2217,21 @@ impl Models {
     fn qwen35_moe(&self, name: &str, gguf: &gguf::GgufFile, backend: &Arc<dyn ggml_rs::Backend>) -> Result<crate::llm::Model> {
         #[cfg(feature = "webgpu")]
         {
-            let b = backend.as_any().downcast_ref::<ggml_rs_wgpu::WgpuBackend>().ok_or_else(|| Error::Arg(format!("{name}: a MoE model's experts need a GPU (WebGPU)")))?;
+            let wgpu = backend.as_any().downcast_ref::<ggml_rs_wgpu::WgpuBackend>();
             let on_host = std::sync::atomic::AtomicUsize::new(0);
             let make = |_: usize, e: crate::llm::ExpertBlocks| -> crate::llm::Result<Box<dyn ggml_rs::exl3::Experts>> {
                 let data = ggml_rs_wgpu::quant::moe::QuantExpertsData { hidden: e.hidden, ff: e.ff, experts: e.experts, gate: e.gate, up: e.up, down: e.down, shared: e.shared, routing: e.routing };
-                let made = b.quant_experts(data).map_err(crate::llm::LlamaError::Config)?;
+                let made = match wgpu {
+                    Some(b) => b.quant_experts(data).map_err(crate::llm::LlamaError::Config)?,
+                    None => ggml_rs_wgpu::quant::moe::quant_experts_cpu(data).map_err(crate::llm::LlamaError::Config)?,
+                };
                 if made.on_host() {
                     on_host.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 Ok(made)
             };
             let mut m = crate::llm::Qwen35Model::from_gguf_with(gguf, Arc::clone(backend), Some(&make)).map_err(|e| Error::Arg(e.to_string()))?;
-            let cores = b.f16_tensor_cores() && std::env::var_os("OAIY_QUANT_MOE_NO_COOP").is_none();
+            let cores = wgpu.is_some_and(|b| b.f16_tensor_cores() && std::env::var_os("OAIY_QUANT_MOE_NO_COOP").is_none());
             m.moe_rows = if cores { 0 } else { 64 };
             let host = on_host.into_inner();
             if host > 0 {
@@ -2298,11 +2304,10 @@ impl Models {
             let vision_path = o.vision.then(|| o.vision_projectors.get(&spec.name)).flatten().cloned();
             return self.finish_inkling2(spec, &path, vision_path.as_deref(), model, vision, &backend);
         }
-        // (Qwen3.5-MoE, `qwen35moe`: Qwen3.6-35B-A3B's and MiniCPM-V 4.7 35B-A3B's architecture, the Qwen3.5 hybrid's
-        // layers with routed experts, which a GPU's kernels hold; and LFM2-MoE, `lfm2moe`, a hybrid of short convs and
-        // attention with experts, served as one: LFM2.5-24B-A2B's)
+        // (Qwen3.5-MoE `qwen35moe`, LFM2-MoE `lfm2moe`, and MiniCPM5-MoE `minicpm5_moe` share the Qwen3.5 MoE engine)
         let lfm2 = gguf.get_str("general.architecture").ok() == Some("lfm2moe");
-        let moe = gguf.get_str("general.architecture").ok() == Some("qwen35moe") || lfm2;
+        let minicpm5 = gguf.get_str("general.architecture").ok() == Some("minicpm5_moe");
+        let moe = gguf.get_str("general.architecture").ok() == Some("qwen35moe") || lfm2 || minicpm5;
         // (Qwen3-VL, `qwen3vl`: Qwen3's dense decoder with its pictures' positions in three axes and DeepStack, served
         // by the same engine for its pictures, in a template with no thought)
         let qwen3vl = gguf.get_str("general.architecture").ok() == Some("qwen3vl");
@@ -2404,8 +2409,10 @@ impl Models {
                 }
             };
             let mut cfg = self.base_cfg(spec, max_seq);
-            // (LFM2 reads no pictures: its own picture token stands in, never met)
-            cfg.image_token_id = Some(tok.token_id("<|image_pad|>").or_else(|| lfm2.then(|| tok.token_id("<image>")).flatten()).ok_or_else(|| Error::Arg("Qwen tokenizer lacks image_pad".into()))?);
+            // (MiniCPM5-MoE reads text only and has no picture token; LFM2 falls back to `<image>`)
+            if !minicpm5 {
+                cfg.image_token_id = Some(tok.token_id("<|image_pad|>").or_else(|| lfm2.then(|| tok.token_id("<image>")).flatten()).ok_or_else(|| Error::Arg("Qwen tokenizer lacks image_pad".into()))?);
+            }
             cfg.qwen_vision = projector.as_ref().map(|p|p.config().clone());
             // MiniCPM-V 4.7: its markers' ids from its own tokenizer
             if let Some(crate::llm::MmProj::MiniCpmV(m)) = &projector {
@@ -2426,7 +2433,13 @@ impl Models {
                 crate::engines::qwen::Pictures::Qwen
             };
             let (jobs,rx) = std::sync::mpsc::channel();
-            let calls = if lfm2 { crate::engines::qwen::Calls::Lfm2 } else { crate::engines::qwen::Calls::Qwen };
+            let calls = if lfm2 {
+                crate::engines::qwen::Calls::Lfm2
+            } else if minicpm5 {
+                crate::engines::qwen::Calls::MiniCpm5
+            } else {
+                crate::engines::qwen::Calls::Qwen
+            };
             let mut e = crate::engines::qwen::QwenEngine::new(model,projector,max_seq,!o.quiet && !o.silent).repetition_guard(o.repetition_guard).minicpmv(cfg.minicpmv.clone()).calls(calls);
             if let Some(dir) = &o.prompt_cache {
                 // Separate format/implementation namespace; replacing weights
@@ -2447,7 +2460,13 @@ impl Models {
                 }
             }
             let thread = std::thread::Builder::new().name("qwen-model".into()).spawn(move || e.run(rx)).map_err(Error::Io)?;
-            let flavour = if lfm2 { Flavour::Lfm2(tok) } else { Flavour::Qwen(tok, pictures) };
+            let flavour = if lfm2 {
+                Flavour::Lfm2(tok)
+            } else if minicpm5 {
+                Flavour::MiniCpm5(tok)
+            } else {
+                Flavour::Qwen(tok, pictures)
+            };
             return Ok(Live {name:spec.name.clone(),jobs,thread,cfg:Arc::new(cfg),flavour:Arc::new(flavour)});
         }
         // Dense models (Llama, Mistral and Qwen2 without experts, Qwen3, Gemma 3, 3n and 4) are loaded whole onto
@@ -2471,6 +2490,7 @@ impl Models {
             let mut alone = false;
             #[cfg(feature = "webgpu")]
             if let (crate::llm::Model::Llama(m), Some(b)) = (&mut model, backend.as_any().downcast_ref::<ggml_rs_wgpu::WgpuBackend>()) {
+                if m.config.num_loops == 1 {
                 let (layers, model_max) = (m.config.n_layers, m.config.context_length);
                 let want = if self.opts.ctx_asked && self.opts.ctx != 0 { self.opts.ctx.min(model_max) } else { AUTO_CTX.min(model_max) };
                 // (a layer's row of a card's f32 copy of the cache, and what a prompt's run makes beside it)
@@ -2496,6 +2516,7 @@ impl Models {
                             self.say(format!("{}: its later layers could not go to the {name} at {at}: it stays on one card", spec.name));
                         }
                     }
+                }
                 }
             }
             let empty_thought = gguf.get_str("tokenizer.chat_template").is_ok_and(opens_empty_thought);

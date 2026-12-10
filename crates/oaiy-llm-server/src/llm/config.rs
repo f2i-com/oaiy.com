@@ -82,6 +82,13 @@ pub enum Architecture {
     /// Thinking Machines Lab Inkling-2-Mini (`inkling2_loop`): looped-core Inkling-2 with
     /// prelude + 3-pass recurrent core with cross-pass message bank & 4-way controllers + postlude.
     Inkling2Loop,
+    /// Nanbeige4.3-3B (`nanbeige`): looped Llama architecture (`block_count` physical blocks run
+    /// `num_loops` times with distinct KV slots per logical layer and optional `output_norm` between loops).
+    Nanbeige,
+    /// OpenBMB MiniCPM5-MoE (`minicpm5_moe`, e.g. MiniCPM5-15B-A2.5B): full GQA attention with separate
+    /// `attn_gate` sigmoid output gating, `leading_dense_block_count` dense FFN layers, then sigmoid-routed
+    /// top-k MoE with selection bias (`exp_probs_b.bias`), routed scaling factor, and an ungated shared expert.
+    MiniCpm5Moe,
     /// Architectures recognized but not yet implemented.
     Unsupported(String),
 }
@@ -106,6 +113,8 @@ impl Architecture {
             "lfm2moe"      => Self::Lfm2Moe,
             "inkling2"     => Self::Inkling2,
             "inkling2_loop" => Self::Inkling2Loop,
+            "nanbeige"     => Self::Nanbeige,
+            "minicpm5_moe" => Self::MiniCpm5Moe,
             other          => Self::Unsupported(other.to_string()),
         }
     }
@@ -131,6 +140,8 @@ impl Architecture {
             Self::Lfm2Moe     => "lfm2moe",
             Self::Inkling2    => "inkling2",
             Self::Inkling2Loop => "inkling2_loop",
+            Self::Nanbeige    => "nanbeige",
+            Self::MiniCpm5Moe => "minicpm5_moe",
             Self::Unsupported(s) => s.as_str(),
         }
     }
@@ -142,10 +153,10 @@ impl Architecture {
     ///     don't permute; runtime applies the rotation directly.
     pub fn rope_type(&self) -> RopeType {
         match self {
-            Self::Llama | Self::Mistral => RopeType::Normal,
+            Self::Llama | Self::Mistral | Self::Nanbeige => RopeType::Normal,
             Self::Qwen2 | Self::Qwen3 | Self::Qwen35 | Self::Qwen35Moe | Self::Qwen3Moe |
             Self::Qwen3Vl | Self::Qwen3VlMoe | Self::Qwen36MoeVl |
-            Self::Gemma3 | Self::Gemma3n | Self::Gemma4 | Self::Lfm2Moe => RopeType::NeoX,
+            Self::Gemma3 | Self::Gemma3n | Self::Gemma4 | Self::Lfm2Moe | Self::MiniCpm5Moe => RopeType::NeoX,
             // glm5next and inkling2/inkling2_loop are NoPE — `rope.dimension_count` is 0 and
             // the GGUF carries no rope tensors, so this value is never applied.
             // It is reported rather than left to the fallback so `OAIY info`
@@ -212,6 +223,13 @@ pub struct ModelConfig {
     pub mrope_sections: Option<[usize; 3]>,
     /// Qwen3-VL: the first layers after each of which a DeepStack merger's tokens are added (`n_deepstack_layers`).
     pub deepstack_layers: usize,
+    /// Physical transformer blocks stored in the GGUF (equals `n_layers` for non-looped architectures;
+    /// for looped `nanbeige`, `n_layers = n_physical_layers * num_loops` with distinct KV slots per logical layer).
+    pub n_physical_layers: usize,
+    /// Number of sequential passes through the physical block stack (`nanbeige.num_loops`, default 1).
+    pub num_loops: usize,
+    /// Whether to skip applying `output_norm` between consecutive loops (`nanbeige.skip_loop_final_norm`, default false).
+    pub skip_loop_final_norm: bool,
 }
 
 /// Backwards-compat alias for the v0 name.
@@ -258,9 +276,23 @@ impl ModelConfig {
         let stored_layers = get_u64("block_count")? as usize;
         // Qwen GGUFs include NextN/MTP blocks after the ordinary trunk. They
         // predict future tokens and must not run as extra sequential layers.
-        let n_layers = if arch == Architecture::Qwen35 {
+        let n_physical_layers = if arch == Architecture::Qwen35 {
             qwen_trunk_layers(stored_layers, get_u64_or("nextn_predict_layers", 0) as usize)?
         } else { stored_layers };
+        let (num_loops, skip_loop_final_norm) = if arch == Architecture::Nanbeige {
+            let loops = get_u64_or("num_loops", 1) as usize;
+            if loops == 0 {
+                return Err(LlamaError::Config("nanbeige.num_loops must be >= 1".into()));
+            }
+            let skip = g.get_bool("nanbeige.skip_loop_final_norm").unwrap_or(false);
+            (loops, skip)
+        } else {
+            (1, false)
+        };
+        let n_layers = n_physical_layers
+            .checked_mul(num_loops)
+            .filter(|&n| n > 0 && n <= 1024)
+            .ok_or_else(|| LlamaError::Config(format!("invalid looped layer count {n_physical_layers} * {num_loops}")))?;
         // Gemma 3n stores `feed_forward_length` as a per-layer array, not a
         // scalar — the stub loader doesn't use the value, so 0 is a safe sentinel.
         let ff_dim         = get_u64("feed_forward_length").map(|v| v as usize).unwrap_or(0);
@@ -448,6 +480,9 @@ impl ModelConfig {
             kv_heads_per_layer,
             mrope_sections,
             deepstack_layers,
+            n_physical_layers,
+            num_loops,
+            skip_loop_final_norm,
         })
     }
 

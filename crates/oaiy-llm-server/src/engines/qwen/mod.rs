@@ -572,7 +572,7 @@ fn split_tool_call_end(s: &str) -> Option<(&str, &str)> {
 }
 
 /// Returns `true` for an explicitly declared JSON Schema property with no type/union/value constraint (`{}`).
-fn schema_untyped(prop: Option<&Json>) -> bool {
+pub(crate) fn schema_untyped(prop: Option<&Json>) -> bool {
     let Some(Json::Obj(_)) = prop else { return false };
     let prop = prop.unwrap();
     !["type", "anyOf", "oneOf", "allOf", "enum", "const", "properties", "items"]
@@ -583,7 +583,7 @@ fn schema_untyped(prop: Option<&Json>) -> bool {
 /// Returns `(accepts_string, accepts_null, accepts_bool)` for a JSON Schema property, supporting
 /// single `type`, nullable type arrays (`["boolean", "null"]`), `enum`/`const`, and `anyOf`/`oneOf`
 /// unions (bounded recursion depth).
-fn schema_value_kinds(prop: Option<&Json>) -> (bool, bool, bool) {
+pub(crate) fn schema_value_kinds(prop: Option<&Json>) -> (bool, bool, bool) {
     fn inner(prop: Option<&Json>, depth: usize) -> (bool, bool, bool) {
         if depth >= 16 {
             return (false, false, false);
@@ -1447,13 +1447,15 @@ pub struct QwenEngine {
     calls: Calls,
 }
 
-/// How a model writes its tool calls: Qwen's `<tool_call>` XML, or LFM2's Python list between
-/// `<|tool_call_start|>` and `<|tool_call_end|>` (`crate::engines::lfm2`).
+/// How a model writes its tool calls: Qwen's `<tool_call>` XML, LFM2's Python list between
+/// `<|tool_call_start|>` and `<|tool_call_end|>` (`crate::engines::lfm2`), or MiniCPM5's
+/// `<function name="..."><param name="...">...</param></function>` XML (`crate::engines::minicpm5`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Calls {
     #[default]
     Qwen,
     Lfm2,
+    MiniCpm5,
 }
 
 impl Calls {
@@ -1462,6 +1464,7 @@ impl Calls {
         match self {
             Calls::Qwen => ("<tool_call>", "<tool_call"),
             Calls::Lfm2 => (crate::engines::lfm2::CALL_START, "<|tool_call_start"),
+            Calls::MiniCpm5 => (crate::engines::minicpm5::CALL_START, crate::engines::minicpm5::CALL_START),
         }
     }
 
@@ -1470,6 +1473,7 @@ impl Calls {
         match self {
             Calls::Qwen => normalize_in(text, tools, started_in_thought),
             Calls::Lfm2 => crate::engines::lfm2::normalize_in(text, tools, started_in_thought),
+            Calls::MiniCpm5 => crate::engines::minicpm5::normalize_in(text, tools, started_in_thought),
         }
     }
 }
@@ -1968,7 +1972,11 @@ impl QwenEngine {
         // for its repeat, presence and frequency penalties (`crate::engines::job::penalize_reply`).
         let (mut in_call, mut prose) = (false, std::collections::VecDeque::<u32>::new());
         let open_tag = self.calls.open().0;
-        let close = match self.calls { Calls::Qwen => "</tool_call>", Calls::Lfm2 => crate::engines::lfm2::CALL_END };
+        let close = match self.calls {
+            Calls::Qwen => "</tool_call>",
+            Calls::Lfm2 => crate::engines::lfm2::CALL_END,
+            Calls::MiniCpm5 => crate::engines::minicpm5::CALL_END,
+        };
         let call_overlap = open_tag.len().max(close.len());
         let mut rng = job.sampling.seed ^ 0x9E3779B97F4A7C15;
         // (OAIY_CHAIN_PROFILE: the prompt's kernels said here, the reply's alone after)
@@ -2148,7 +2156,7 @@ impl QwenEngine {
             let delta = stream.push(&decoded, &job.tools, false)?;
             if !delta.is_empty() { let _ = job.events.send(Event::Text(delta)); }
             if !in_thought && decoded.len() > prev_len {
-                if self.calls == Calls::Qwen && !job.tools.is_empty() {
+                if matches!(self.calls, Calls::Qwen | Calls::MiniCpm5) && !job.tools.is_empty() {
                     in_call = stream.call_start_at.is_some();
                 } else {
                     let mut scan = prev_len.saturating_sub(call_overlap);

@@ -18,6 +18,8 @@ pub(crate) mod unlimited_svg;
 pub(crate) mod qwen;
 // LiquidAI's LFM2 chat format (LFM2.5-24B-A2B, run as a Qwen3.5 hybrid).
 pub(crate) mod lfm2;
+// OpenBMB's MiniCPM5-MoE chat format (MiniCPM5-15B-A2.5B, run as a Qwen3.5 MoE model).
+pub(crate) mod minicpm5;
 // OrcaSAQ (EXL3: packed on any GPU through WebGPU, else decoded on the CPU), its PEFT adapters and its Qwen vision
 // tower.
 pub(crate) mod orcasaq;

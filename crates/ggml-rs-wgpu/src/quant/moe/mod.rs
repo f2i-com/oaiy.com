@@ -241,7 +241,7 @@ impl QuantMoe {
         };
         let shared = data.shared.as_ref().map(|s| [Dense::stacked(b, &s[0], &s[1], 2 * f, h), Dense::new(b, &s[2], h, f)]);
         let bias = match &data.routing {
-            Routing::Sigmoid { bias, .. } => {
+            Routing::Sigmoid { bias, .. } | Routing::SigmoidShared { bias, .. } => {
                 let v = b.vec(bias.len());
                 DeviceChain::upload(b, &v, bias);
                 Some(v)
@@ -501,13 +501,24 @@ impl QuantMoe {
         match (&self.routing, &self.bias) {
             (Routing::Sigmoid { scale, .. }, Some(bias)) => {
                 if rows == 1 && self.routed <= 256 && self.cache.is_none() {
-                    record_route_sigmoid_step_fused(rec, &buf(logits), &buf(bias), &st, self.routed, top_k, *scale);
+                    record_route_sigmoid_step_fused(rec, &buf(logits), &buf(bias), &st, self.routed, top_k, *scale, 0.0, 1e-6);
                     fused_route = true;
                 } else if rows == 1 && self.routed <= 256 {
-                    record_route_sigmoid(rec, &buf(logits), &buf(bias), None, &st, self.routed, top_k, rows, *scale);
+                    record_route_sigmoid(rec, &buf(logits), &buf(bias), None, &st, self.routed, top_k, rows, *scale, 0.0, 1e-6);
                 } else {
                     let pick = rec.scratch(rows * (self.routed + 1));
-                    record_route_sigmoid(rec, &buf(logits), &buf(bias), Some(&buf(&pick)), &st, self.routed, top_k, rows, *scale);
+                    record_route_sigmoid(rec, &buf(logits), &buf(bias), Some(&buf(&pick)), &st, self.routed, top_k, rows, *scale, 0.0, 1e-6);
+                }
+            }
+            (Routing::SigmoidShared { scale, shared_weight, norm_eps, .. }, Some(bias)) => {
+                if rows == 1 && self.routed <= 256 && self.cache.is_none() {
+                    record_route_sigmoid_step_fused(rec, &buf(logits), &buf(bias), &st, self.routed, top_k, *scale, *shared_weight, *norm_eps);
+                    fused_route = true;
+                } else if rows == 1 && self.routed <= 256 {
+                    record_route_sigmoid(rec, &buf(logits), &buf(bias), None, &st, self.routed, top_k, rows, *scale, *shared_weight, *norm_eps);
+                } else {
+                    let pick = rec.scratch(rows * (self.routed + 1));
+                    record_route_sigmoid(rec, &buf(logits), &buf(bias), Some(&buf(&pick)), &st, self.routed, top_k, rows, *scale, *shared_weight, *norm_eps);
                 }
             }
             (Routing::SoftmaxUnnorm { scale }, _) => {
@@ -730,13 +741,24 @@ impl QuantMoe {
         match (&self.routing, &self.bias) {
             (Routing::Sigmoid { scale, .. }, Some(bias)) => {
                 if self.routed <= 256 && self.cache.is_none() {
-                    record_route_sigmoid_step_fused(rec, &buf(logits), &buf(bias), &st, self.routed, top_k, *scale);
+                    record_route_sigmoid_step_fused(rec, &buf(logits), &buf(bias), &st, self.routed, top_k, *scale, 0.0, 1e-6);
                     fused_route = true;
                 } else if self.routed <= 256 {
-                    record_route_sigmoid(rec, &buf(logits), &buf(bias), None, &st, self.routed, top_k, 1, *scale);
+                    record_route_sigmoid(rec, &buf(logits), &buf(bias), None, &st, self.routed, top_k, 1, *scale, 0.0, 1e-6);
                 } else {
                     let pick = rec.scratch(self.routed + 1);
-                    record_route_sigmoid(rec, &buf(logits), &buf(bias), Some(&buf(&pick)), &st, self.routed, top_k, 1, *scale);
+                    record_route_sigmoid(rec, &buf(logits), &buf(bias), Some(&buf(&pick)), &st, self.routed, top_k, 1, *scale, 0.0, 1e-6);
+                }
+            }
+            (Routing::SigmoidShared { scale, shared_weight, norm_eps, .. }, Some(bias)) => {
+                if self.routed <= 256 && self.cache.is_none() {
+                    record_route_sigmoid_step_fused(rec, &buf(logits), &buf(bias), &st, self.routed, top_k, *scale, *shared_weight, *norm_eps);
+                    fused_route = true;
+                } else if self.routed <= 256 {
+                    record_route_sigmoid(rec, &buf(logits), &buf(bias), None, &st, self.routed, top_k, 1, *scale, *shared_weight, *norm_eps);
+                } else {
+                    let pick = rec.scratch(self.routed + 1);
+                    record_route_sigmoid(rec, &buf(logits), &buf(bias), Some(&buf(&pick)), &st, self.routed, top_k, 1, *scale, *shared_weight, *norm_eps);
                 }
             }
             (Routing::SoftmaxUnnorm { scale }, _) => {

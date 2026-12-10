@@ -126,14 +126,18 @@ pub enum Qwen35Block {
         /// a Qwen3.5-MoE layer's routed experts ([`Qwen35Moe`]), which then are the FFN.
         moe:          Option<Box<Qwen35Moe>>,
     },
-    /// Standard multi-head attention block with MRoPE. Same shape conventions
-    /// as Qwen 3 dense, plus per-head Q/K-norm.
+    /// Standard multi-head attention block with MRoPE / NeoX RoPE. Same shape conventions
+    /// as Qwen 3 dense, plus optional per-head Q/K-norm and either interleaved Q+gate in
+    /// `attn_q` (Qwen3.5) or a separate `attn_gate` projection (MiniCPM5-MoE).
     Attention {
         attn_norm:    Tensor,
         attn_q:       Weight,
-        attn_q_norm:  Tensor,
+        /// Separate attention output gate (`blk.{i}.attn_gate.weight`, `[n_h * hd, d]`):
+        /// present in MiniCPM5-MoE; `None` for Qwen3.5 (interleaved in `attn_q`) and LFM2 (ungated).
+        attn_gate:    Option<Weight>,
+        attn_q_norm:  Option<Tensor>,
         attn_k:       Weight,
-        attn_k_norm:  Tensor,
+        attn_k_norm:  Option<Tensor>,
         attn_v:       Weight,
         attn_output:  Weight,
         /// Pre-FFN RMSNorm scale — see Ssm variant docstring.
@@ -236,7 +240,7 @@ impl SsmConfig {
     /// its conv window's, `[kernel - 1, channels]`: a delta net's q and k of every key head and v of
     /// every value head, a short conv's the model's width.
     pub fn conv_shape(&self) -> [usize; 2] {
-        [self.conv_kernel - 1, 2 * self.state_size * self.group_count + self.inner_size]
+        [self.conv_kernel.saturating_sub(1), 2 * self.state_size * self.group_count + self.inner_size]
     }
 }
 
@@ -359,9 +363,10 @@ impl Qwen35Model {
         let block = Qwen35Block::Attention {
             attn_norm: t("attn_norm.weight")?,
             attn_q: w("attn_q.weight")?,
-            attn_q_norm: t("attn_q_norm.weight")?,
+            attn_gate: None,
+            attn_q_norm: Some(t("attn_q_norm.weight")?),
             attn_k: w("attn_k.weight")?,
-            attn_k_norm: t("attn_k_norm.weight")?,
+            attn_k_norm: Some(t("attn_k_norm.weight")?),
             attn_v: w("attn_v.weight")?,
             attn_output: w("attn_output.weight")?,
             post_norm: t("post_attention_norm.weight")?,
@@ -413,11 +418,12 @@ impl Qwen35Model {
     pub fn from_gguf_with(g: &GgufFile, backend: Arc<dyn Backend>, experts: Option<ExpertsMaker<'_>>) -> Result<Self> {
         let arch = g.architecture()?.to_string();
         let lfm2 = arch == "lfm2moe";
+        let minicpm5 = arch == "minicpm5_moe";
         let n_experts = g.get_u64(&format!("{arch}.expert_count")).unwrap_or(0) as usize;
         let top_k = g.get_u64(&format!("{arch}.expert_used_count")).unwrap_or(0) as usize;
         if n_experts > 0 && (experts.is_none() || top_k == 0 || top_k > n_experts) {
             return Err(LlamaError::Config(format!(
-                "a Qwen3.5-MoE model ({n_experts} experts, {top_k} a token) needs its experts held by a GPU's kernels (the server's), which load it as `Qwen35MoeModel` here"
+                "a MoE model ({arch}: {n_experts} experts, {top_k} a token) needs its experts held by the server's MoE backend (`Qwen35Model::from_gguf_with`)"
             )));
         }
         let config = ModelConfig::from_gguf(g)?;
@@ -428,8 +434,10 @@ impl Qwen35Model {
         let get = |suffix: &str| -> Result<u64> {
             Ok(g.get_u64(&format!("{arch}.{suffix}"))?)
         };
-        // (LFM2's conv layers: a kernel and nothing else)
-        let ssm_cfg = if lfm2 {
+        // (MiniCPM5-MoE is all full-attention; LFM2's conv layers keep a kernel and width alone)
+        let ssm_cfg = if minicpm5 {
+            SsmConfig { conv_kernel: 0, group_count: 0, inner_size: 0, state_size: 0, time_step_rank: 0 }
+        } else if lfm2 {
             SsmConfig { conv_kernel: get("shortconv.l_cache")? as usize, group_count: 0, inner_size: config.embedding_dim, state_size: 0, time_step_rank: 0 }
         } else {
             SsmConfig {
@@ -442,19 +450,24 @@ impl Qwen35Model {
         };
 
         // ----- Attention layer mask --------------------------------------
-        // (LFM2's: its layers with KV heads, from `attention.head_count_kv`'s array)
+        // (MiniCPM5-MoE: every layer is attention; LFM2's: layers with KV heads from `attention.head_count_kv`)
         let interval = g.get_u64(&format!("{arch}.full_attention_interval"))
             .map(|v| v as usize).unwrap_or(4);
-        let attention_layers: Vec<bool> = match (&config.recurrent_layers, lfm2) {
-            (Some(recurrent), true) => recurrent.iter().map(|&r| !r).collect(),
-            (None, true) => return Err(LlamaError::Config("an LFM2 model's attention.head_count_kv is an array of its layers' KV heads".into())),
-            _ => (0..config.n_layers).map(|i| i % interval == interval - 1).collect(),
+        let attention_layers: Vec<bool> = if minicpm5 {
+            vec![true; config.n_layers]
+        } else {
+            match (&config.recurrent_layers, lfm2) {
+                (Some(recurrent), true) => recurrent.iter().map(|&r| !r).collect(),
+                (None, true) => return Err(LlamaError::Config("an LFM2 model's attention.head_count_kv is an array of its layers' KV heads".into())),
+                _ => (0..config.n_layers).map(|i| i % interval == interval - 1).collect(),
+            }
         };
-        // LFM2's experts: sigmoid-gated (`expert_gating_func` 2), from this layer on
-        let dense_layers = if lfm2 { get("leading_dense_block_count").unwrap_or(0) as usize } else { 0 };
-        if lfm2 && n_experts > 0 && g.get_u64(&format!("{arch}.expert_gating_func")).unwrap_or(2) != 2 {
-            return Err(LlamaError::Config("an LFM2-MoE model whose experts are not sigmoid-gated".into()));
+        // LFM2 and MiniCPM5 experts: sigmoid-gated (`expert_gating_func` 2), from `leading_dense_block_count` on.
+        let dense_layers = if lfm2 || minicpm5 { get("leading_dense_block_count").unwrap_or(0) as usize } else { 0 };
+        if (lfm2 || minicpm5) && n_experts > 0 && g.get_u64(&format!("{arch}.expert_gating_func")).unwrap_or(2) != 2 {
+            return Err(LlamaError::Config(format!("a {arch} model whose experts are not sigmoid-gated")));
         }
+        let n_shared = if minicpm5 { get("expert_shared_count").unwrap_or(0) as usize } else { 0 };
 
         // ----- Common embeddings + LM head -----------------------------
         // Keep an untied packed embedding table mapped, decoding only selected
@@ -490,7 +503,7 @@ impl Qwen35Model {
         // device's budget and sent to it as it is used, the two halves as the file maps them instead (the fused copy
         // was the host's memory, held; the file's pages the system keeps or reads again from the drive)
         // (a MoE layer's: its shared expert's)
-        let shexp = if n_experts > 0 && !lfm2 { "_shexp" } else { "" };
+        let shexp = if n_experts > 0 && !lfm2 && !minicpm5 { "_shexp" } else { "" };
         let ffn_pair = |i: usize| -> Result<FfnPair> {
             let take = |name: &str| idx.take_weight(&format!("blk.{i}.{name}{shexp}.weight"), &[]);
             if backend.streams_weights() {
@@ -521,15 +534,38 @@ impl Qwen35Model {
                 Ok(out)
             };
             let ff = info("ffn_gate_exps")?.numel() as usize / (n_experts * h);
-            // (LFM2's: no shared expert, its routing's selection bias)
-            let routing = if lfm2 {
+            let read_bias = || -> Result<Vec<f32>> {
                 let t = g.tensor_by_name(&format!("blk.{i}.exp_probs_b.bias")).ok_or_else(|| LlamaError::Config(format!("blk.{i}.exp_probs_b.bias is missing")))?;
                 let mut bias = vec![0f32; t.numel() as usize];
                 ggml_quants::dequantize(t.dtype, &g.tensor_bytes(t)?, &mut bias).map_err(|e| LlamaError::Config(format!("blk.{i}.exp_probs_b: {e}")))?;
+                Ok(bias)
+            };
+            // LFM2: sigmoid + bias, no shared expert; MiniCPM5: sigmoid + bias + scale + ungated shared expert (1.0).
+            let (routing, shared) = if lfm2 {
+                let bias = read_bias()?;
                 let scale = g.get_f32(&format!("{arch}.expert_weights_scale")).unwrap_or(1.0);
-                ggml_rs::exl3::Routing::Sigmoid { bias, scale }
+                (ggml_rs::exl3::Routing::Sigmoid { bias, scale }, None)
+            } else if minicpm5 {
+                let bias = read_bias()?;
+                let scale = g.get_f32(&format!("{arch}.expert_weights_scale")).unwrap_or(1.0);
+                let shared = if n_shared > 0 {
+                    let sg = values("ffn_gate_shexp")?;
+                    let su = values("ffn_up_shexp")?;
+                    let sd = values("ffn_down_shexp")?;
+                    if sg.len() != ff * h || su.len() != ff * h || sd.len() != ff * h {
+                        return Err(LlamaError::Config(format!(
+                            "blk.{i}: shared expert shape mismatch ({} values, expected {ff} x {h})",
+                            sg.len()
+                        )));
+                    }
+                    Some([sg, su, sd])
+                } else {
+                    None
+                };
+                let shared_weight = if shared.is_some() { 1.0 } else { 0.0 };
+                (ggml_rs::exl3::Routing::SigmoidShared { bias, scale, shared_weight, norm_eps: 1e-20 }, shared)
             } else {
-                ggml_rs::exl3::Routing::Softmax
+                (ggml_rs::exl3::Routing::Softmax, Some([values("ffn_gate_shexp")?, values("ffn_up_shexp")?, values("ffn_down_shexp")?]))
             };
             let blocks = ExpertBlocks {
                 hidden: h,
@@ -538,12 +574,12 @@ impl Qwen35Model {
                 gate: raw("ffn_gate_exps")?,
                 up: raw("ffn_up_exps")?,
                 down: raw("ffn_down_exps")?,
-                shared: if lfm2 { None } else { Some([values("ffn_gate_shexp")?, values("ffn_up_shexp")?, values("ffn_down_shexp")?]) },
+                shared,
                 routing,
             };
             let mut router = values("ffn_gate_inp")?;
-            // (the shared expert's gate the last row: LFM2's a row of zeros, unread)
-            router.extend(if lfm2 { vec![0f32; h] } else { values("ffn_gate_inp_shexp")? });
+            // (the shared expert's gate the last row: LFM2 & MiniCPM5 carry a row of zeros, unread by sigmoid routing)
+            router.extend(if lfm2 || minicpm5 { vec![0f32; h] } else { values("ffn_gate_inp_shexp")? });
             if router.len() != (n_experts + 1) * h {
                 return Err(LlamaError::Config(format!("blk.{i}: a router of {} values, not {} x {h}", router.len(), n_experts + 1)));
             }
@@ -551,7 +587,26 @@ impl Qwen35Model {
         };
         let mut blocks = Vec::with_capacity(config.n_layers);
         for (i, &is_attn) in attention_layers.iter().enumerate() {
-            let blk = if lfm2 {
+            let blk = if minicpm5 {
+                let t = |name: &str| idx.take(&format!("blk.{i}.{name}.weight"), &[]);
+                let w = |name: &str| idx.take_weight(&format!("blk.{i}.{name}.weight"), &[]);
+                let moe = moe(i)?;
+                let (ffn_pair, ffn_down) = if moe.is_some() { no_ffn(config.embedding_dim) } else { (ffn_pair(i)?, ffn_down(i)?) };
+                Qwen35Block::Attention {
+                    attn_norm: t("attn_norm")?,
+                    attn_q: w("attn_q")?,
+                    attn_gate: Some(w("attn_gate")?),
+                    attn_q_norm: None,
+                    attn_k: w("attn_k")?,
+                    attn_k_norm: None,
+                    attn_v: w("attn_v")?,
+                    attn_output: w("attn_output")?,
+                    post_norm: t("ffn_norm")?,
+                    ffn_pair,
+                    ffn_down,
+                    moe,
+                }
+            } else if lfm2 {
                 let t = |name: &str| idx.take(&format!("blk.{i}.{name}.weight"), &[]);
                 let w = |name: &str| idx.take_weight(&format!("blk.{i}.{name}.weight"), &[]);
                 let moe = moe(i)?;
@@ -560,9 +615,10 @@ impl Qwen35Model {
                     Qwen35Block::Attention {
                         attn_norm: t("attn_norm")?,
                         attn_q: w("attn_q")?,
-                        attn_q_norm: t("attn_q_norm")?,
+                        attn_gate: None,
+                        attn_q_norm: Some(t("attn_q_norm")?),
                         attn_k: w("attn_k")?,
-                        attn_k_norm: t("attn_k_norm")?,
+                        attn_k_norm: Some(t("attn_k_norm")?),
                         attn_v: w("attn_v")?,
                         attn_output: w("attn_output")?,
                         post_norm: t("ffn_norm")?,
@@ -590,9 +646,10 @@ impl Qwen35Model {
                 Qwen35Block::Attention {
                     attn_norm:   idx.take(&format!("blk.{i}.attn_norm.weight"), &[])?,
                     attn_q:      idx.take_weight(&format!("blk.{i}.attn_q.weight"), &[])?,
-                    attn_q_norm: idx.take(&format!("blk.{i}.attn_q_norm.weight"), &[])?,
+                    attn_gate:   None,
+                    attn_q_norm: Some(idx.take(&format!("blk.{i}.attn_q_norm.weight"), &[])?),
                     attn_k:      idx.take_weight(&format!("blk.{i}.attn_k.weight"), &[])?,
-                    attn_k_norm: idx.take(&format!("blk.{i}.attn_k_norm.weight"), &[])?,
+                    attn_k_norm: Some(idx.take(&format!("blk.{i}.attn_k_norm.weight"), &[])?),
                     attn_v:      idx.take_weight(&format!("blk.{i}.attn_v.weight"), &[])?,
                     attn_output: idx.take_weight(&format!("blk.{i}.attn_output.weight"), &[])?,
                     post_norm:   idx.take(&format!("blk.{i}.post_attention_norm.weight"), &[])?,
@@ -882,7 +939,7 @@ impl Qwen35Model {
     /// op by op: [`Self::forward_embeds_host`]'s, and the multi-token-prediction layer's.
     #[allow(clippy::too_many_arguments)]
     fn attention_block_host(&self, blk: &Qwen35Block, layer: usize, x: &mut Tensor, seq: usize, kv: &mut KvCache, positions: &[u32], multimodal: Option<&[[u32; 3]]>) {
-        let Qwen35Block::Attention { attn_norm, attn_q, attn_q_norm, attn_k, attn_k_norm, attn_v, attn_output, post_norm, ffn_pair, ffn_down, moe } = blk else {
+        let Qwen35Block::Attention { attn_norm, attn_q, attn_gate, attn_q_norm, attn_k, attn_k_norm, attn_v, attn_output, post_norm, ffn_pair, ffn_down, moe } = blk else {
             unreachable!("an attention block")
         };
         let cfg = &self.config;
@@ -893,16 +950,14 @@ impl Qwen35Model {
         let n_h = cfg.n_heads;
         let scale = 1.0 / (head_dim as f32).sqrt();
         let xn = ops::rmsnorm(backend, x, attn_norm, cfg.rms_eps);
-        let q_full = attn_q.linear(backend, &xn);    // [seq, n_h * 2 * head_dim]
+        let q_full = attn_q.linear(backend, &xn);    // [seq, n_h * 2 * head_dim] or [seq, n_h * head_dim]
         let k_flat = attn_k.linear(backend, &xn);
         let v_flat = attn_v.linear(backend, &xn);
 
-        // Split q_full per head: first head_dim → query, second head_dim → gate.
-        // On CUDA this is a single kernel writing both halves directly on
-        // device — eliminates the per-attention-layer host roundtrip.
-        // (LFM2's q is the query alone: no gate)
-        let gated = q_full.dim(q_full.rank() - 1) == 2 * n_h * head_dim;
-        let (q_only, q_gate) = if gated {
+        // Split q_full per head (Qwen3.5), compute separate gate (MiniCPM5-MoE), or ungated (LFM2).
+        let (q_only, q_gate) = if let Some(wg) = attn_gate {
+            (q_full, Some(wg.linear(backend, &xn)))
+        } else if q_full.dim(q_full.rank() - 1) == 2 * n_h * head_dim {
             let (q, g) = backend.split_q_and_gate(&q_full, n_h, head_dim);
             (q, Some(g))
         } else {
@@ -912,8 +967,14 @@ impl Qwen35Model {
         let k_3d = k_flat.reshape(vec![seq, n_h_kv, head_dim]).expect("k reshape");
         let v_3d = v_flat.reshape(vec![seq, n_h_kv, head_dim]).expect("v reshape");
 
-        let mut q = ops::rmsnorm(backend, &q_3d, attn_q_norm, cfg.rms_eps);
-        let mut k = ops::rmsnorm(backend, &k_3d, attn_k_norm, cfg.rms_eps);
+        let mut q = match attn_q_norm {
+            Some(qn) => ops::rmsnorm(backend, &q_3d, qn, cfg.rms_eps),
+            None => q_3d,
+        };
+        let mut k = match attn_k_norm {
+            Some(kn) => ops::rmsnorm(backend, &k_3d, kn, cfg.rms_eps),
+            None => k_3d,
+        };
 
         // Qwen3.5: partial RoPE — only the first `cfg.rope_dim` dims of
         // each head's `head_dim`-wide slice get rotated (the
@@ -1390,14 +1451,15 @@ fn upload_block(b: Qwen35Block, backend: &dyn Backend) -> Qwen35Block {
             moe,
         },
         Qwen35Block::Attention {
-            attn_norm, attn_q, attn_q_norm, attn_k, attn_k_norm, attn_v,
+            attn_norm, attn_q, attn_gate, attn_q_norm, attn_k, attn_k_norm, attn_v,
             attn_output, post_norm, ffn_pair, ffn_down, moe,
         } => Qwen35Block::Attention {
             attn_norm:   backend.to_device(attn_norm),
             attn_q:      attn_q.try_to_device(backend, m),
-            attn_q_norm: backend.to_device(attn_q_norm),
+            attn_gate:   attn_gate.map(|w| w.try_to_device(backend, m)),
+            attn_q_norm: attn_q_norm.map(|t| backend.to_device(t)),
             attn_k:      attn_k.try_to_device(backend, m),
-            attn_k_norm: backend.to_device(attn_k_norm),
+            attn_k_norm: attn_k_norm.map(|t| backend.to_device(t)),
             attn_v:      attn_v.try_to_device(backend, m),
             attn_output: attn_output.try_to_device(backend, m),
             post_norm:   backend.to_device(post_norm),

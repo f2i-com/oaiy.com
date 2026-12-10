@@ -412,6 +412,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) j
     let n = p[0].x;
     let k = p[0].y;
     let scale = bitcast<f32>(p[0].z);
+    let shared_w = bitcast<f32>(p[0].w);
+    let eps = select(bitcast<f32>(p[1].x), 1e-6, p[1].x == 0u);
     let r = wg.x;
     let lr = r * (n + 1u);
     var e = 0u;
@@ -425,7 +427,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) j
     if (j < k) {
         var sum = 0.0;
         for (var i = 0u; i < k; i++) { sum += sc[i]; }
-        w[r * (k + 1u) + j] = v / (sum + 1e-6) * scale;
+        w[r * (k + 1u) + j] = v / (sum + eps) * scale;
         let at = 4u * (r * k + j);
         jobs[at] = 2u * e;
         jobs[at + 1u] = r;
@@ -433,7 +435,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) j
         jobs[at + 3u] = r;
     }
     if (j == 0u) {
-        w[r * (k + 1u) + k] = 0.0;
+        w[r * (k + 1u) + k] = shared_w;
     }
 }
 "#;
@@ -494,6 +496,8 @@ fn main(@builtin(local_invocation_index) li: u32) {
     let n = p[0].x;
     let k = p[0].y;
     let scale = bitcast<f32>(p[0].z);
+    let shared_w = bitcast<f32>(p[0].w);
+    let eps = select(bitcast<f32>(p[1].x), 1e-6, p[1].x == 0u);
     if (li < n) {
         let s = 1.0 / (1.0 + exp(-logits[li]));
         let s_ok = select(0.0, s, (bitcast<u32>(s) & 0x7fffffffu) <= 0x7f800000u);
@@ -519,7 +523,7 @@ fn main(@builtin(local_invocation_index) li: u32) {
         var sum = 0.0;
         for (var i = 0u; i < k; i++) { sum += top_s[i]; }
         let e = top_e[li];
-        w[li] = top_s[li] / (sum + 1e-6) * scale;
+        w[li] = top_s[li] / (sum + eps) * scale;
         let at = 4u * li;
         jobs_gu[at] = 2u * e;
         jobs_gu[at + 1u] = 0u;
@@ -527,7 +531,7 @@ fn main(@builtin(local_invocation_index) li: u32) {
         jobs_gu[at + 3u] = 0u;
     }
     if (li == 0u) {
-        w[k] = 0.0;
+        w[k] = shared_w;
     }
 }
 "#;
@@ -536,18 +540,46 @@ fn main(@builtin(local_invocation_index) li: u32) {
 /// directly (down pass reads `e = jobs_gu[4*j] >> 1`, row `j` via `mode == 2`, eliminating `jobs_d` write
 /// and one full serial GPU dispatch per layer).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn record_route_sigmoid_step_fused(rec: &mut crate::chain::Recorder<'_>, logits: &wgpu::Buffer, bias: &wgpu::Buffer, st: &Step, routed: usize, top_k: usize, scale: f32) {
+pub(crate) fn record_route_sigmoid_step_fused(
+    rec: &mut crate::chain::Recorder<'_>,
+    logits: &wgpu::Buffer,
+    bias: &wgpu::Buffer,
+    st: &Step,
+    routed: usize,
+    top_k: usize,
+    scale: f32,
+    shared_weight: f32,
+    norm_eps: f32,
+) {
     let buf = |v: &DeviceVec| v.inner.downcast_ref::<wgpu::Buffer>().expect("a WebGPU chain's vector").clone();
     assert!(routed <= 256 && top_k <= 32 && top_k <= routed, "moe: the top {top_k} of {routed} experts");
     let d = rec.gpu().dummy().clone();
-    rec.dispatch_wide("moe-route-sigmoid-step-fused", ROUTE_SIGMOID_STEP_FUSED, [logits, bias, &d, &d, &d, &d, &buf(&st.jobs_gu), &buf(&st.w)], &[routed as u32, top_k as u32, scale.to_bits()], (1, 1, 1));
+    rec.dispatch_wide(
+        "moe-route-sigmoid-step-fused",
+        ROUTE_SIGMOID_STEP_FUSED,
+        [logits, bias, &d, &d, &d, &d, &buf(&st.jobs_gu), &buf(&st.w)],
+        &[routed as u32, top_k as u32, scale.to_bits(), shared_weight.to_bits(), norm_eps.to_bits()],
+        (1, 1, 1),
+    );
 }
 
-/// [`record_route`] for LFM2's routing: the scores and their bias into `pick` (`[rows, routed + 1]`, a scratch
+/// [`record_route`] for LFM2's / MiniCPM5's routing: the scores and their bias into `pick` (`[rows, routed + 1]`, a scratch
 /// vector), ranked there, then weighted from the logits ([`ROUTE_SIGMOID_PICK`], [`ROUTE_RANK`],
 /// [`ROUTE_SIGMOID_WEIGHTS`]). For `rows == 1 && routed <= 256`, fuses pick+rank in workgroup memory with zero scratch.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn record_route_sigmoid(rec: &mut crate::chain::Recorder<'_>, logits: &wgpu::Buffer, bias: &wgpu::Buffer, pick: Option<&wgpu::Buffer>, st: &Step, routed: usize, top_k: usize, rows: usize, scale: f32) {
+pub(crate) fn record_route_sigmoid(
+    rec: &mut crate::chain::Recorder<'_>,
+    logits: &wgpu::Buffer,
+    bias: &wgpu::Buffer,
+    pick: Option<&wgpu::Buffer>,
+    st: &Step,
+    routed: usize,
+    top_k: usize,
+    rows: usize,
+    scale: f32,
+    shared_weight: f32,
+    norm_eps: f32,
+) {
     let buf = |v: &DeviceVec| v.inner.downcast_ref::<wgpu::Buffer>().expect("a WebGPU chain's vector").clone();
     assert!(routed <= 1024 && top_k <= 32 && top_k <= routed, "moe: the top {top_k} of {routed} experts");
     let d = rec.gpu().dummy().clone();
@@ -562,7 +594,13 @@ pub(crate) fn record_route_sigmoid(rec: &mut crate::chain::Recorder<'_>, logits:
         rec.dispatch_wide("moe-route-sigmoid-pick", ROUTE_SIGMOID_PICK, [logits, bias, &d, &d, &d, &d, pick, &drw], &[routed as u32, rows as u32], (g.min(65535), g.div_ceil(65535).max(1), 1));
         rec.dispatch_wide("moe-route-rank", ROUTE_RANK, [pick, &d, &d, &d, &d, &d, &jd, &drw], &[routed as u32, top_k as u32], (rows as u32, (routed as u32).div_ceil(64), 1));
     }
-    rec.dispatch_wide("moe-route-sigmoid-weights", ROUTE_SIGMOID_WEIGHTS, [logits, &jd, &d, &d, &d, &d, &buf(&st.jobs_gu), &buf(&st.w)], &[routed as u32, top_k as u32, scale.to_bits()], (rows as u32, 1, 1));
+    rec.dispatch_wide(
+        "moe-route-sigmoid-weights",
+        ROUTE_SIGMOID_WEIGHTS,
+        [logits, &jd, &d, &d, &d, &d, &buf(&st.jobs_gu), &buf(&st.w)],
+        &[routed as u32, top_k as u32, scale.to_bits(), shared_weight.to_bits(), norm_eps.to_bits()],
+        (rows as u32, 1, 1),
+    );
 }
 
 /// A prompt's routed jobs grouped by expert on the GPU, as [`many_order`] groups them on the host: each expert's down
