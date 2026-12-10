@@ -5682,18 +5682,23 @@ fn a_file_of_a_hundred_thousand_entries_is_refused_at_once() {
     // times the entries take about four times as long and not sixteen, whatever the machine does meanwhile: a fixed number of seconds is a
     // test of the machine, which is busy when a suite runs beside others.)
     let lifted = RestoreOptions { limits: Limits { max_entries: 120_000, max_manifest_bytes: 64 << 20, ..Limits::default() }, ..options() };
-    let (result, _, took) = peak::measured(|| restore::stage(&dst.0, &file, PASS, &Ticks::all(), &lifted));
+    let (result, _, took, cpu) = peak::measured_cpu(|| restore::stage(&dst.0, &file, PASS, &Ticks::all(), &lifted));
     let staged = result.unwrap();
     assert_eq!(staged.files, 0, "none of it is known to the table, so none of it is staged");
     let quarter: Vec<(String, u64, Fill)> = (0..25_000).map(|i| (format!("unknown/f{i:06}"), 2, Fill::Json)).collect();
     let small = out.0.join("quarter.oaiybackup");
     craft_streaming(&small, &quarter);
-    let (result, _, took_quarter) = peak::measured(|| restore::stage(&dst.0, &small, PASS, &Ticks::all(), &lifted));
+    let (result, _, took_quarter, cpu_quarter) = peak::measured_cpu(|| restore::stage(&dst.0, &small, PASS, &Ticks::all(), &lifted));
     assert_eq!(result.unwrap().files, 0);
-    eprintln!("25,000 entries took {took_quarter:?}, 100,000 took {took:?}");
-    // The line is eight times, as far from four (linear) as from sixteen (the square) by ratio: a busy CI runner has taken 6.4 times
-    // for a linear run (95 s against 15 s), where a quiet machine takes 4.0.
-    assert!(took < took_quarter * 8 + std::time::Duration::from_secs(3), "four times the entries took {took:?} against {took_quarter:?}: the time grows with the square of the size");
+    eprintln!("25,000 entries took {took_quarter:?} wall ({cpu_quarter:?} cpu), 100,000 took {took:?} wall ({cpu:?} cpu)");
+    // Compare this thread's own CPU time (falling back to wall-clock only if the OS has no thread CPU clock) so
+    // sibling tests preempting this thread on a busy CI runner cannot make a linear run look quadratic. The line
+    // stays at eight times, as far from four (linear) as from sixteen (the square) by ratio.
+    let (full, q) = match (cpu, cpu_quarter) {
+        (Some(f), Some(q)) if !q.is_zero() => (f, q),
+        _ => (took, took_quarter),
+    };
+    assert!(full < q * 8 + std::time::Duration::from_secs(3), "four times the entries took {full:?} against {q:?} (wall {took:?} vs {took_quarter:?}): the time grows with the square of the size");
     assert!(took < std::time::Duration::from_secs(240), "100,000 entries took {took:?}");
 }
 
