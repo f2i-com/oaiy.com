@@ -15,16 +15,23 @@
 //! programs are found beside this program (installed), in `OAIY_ENGINES_DIR`,
 //! or in the repository's release build.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{mpsc, Mutex, OnceLock};
 
 static RUNNING: Mutex<Option<oaiy_studio::Running>> = Mutex::new(None);
 /// What runs the eGPU, as the plugin providing it says (`crate::egpu`): given to the engines started here now, and
 /// again whenever they start.
 static EGPU_RUNTIME: Mutex<Option<oaiy_studio::EgpuRuntime>> = Mutex::new(None);
+/// Verified schemaVersion 5 plugins (custom API routes & inference runtimes) supervised by OAIY Desktop,
+/// handed to embedded `oaiy-studio` now and again whenever it starts (`crate::plugin_engines`).
+static EXTERNAL_PLUGINS: Mutex<Vec<oaiy_studio::ExternalPlugin>> = Mutex::new(Vec::new());
 /// Where the engines' control pages are now: set each time they are found or started (they may come back on another port
 /// after a restart, and the Engines page and the activity an install asks about must follow them there).
 static UI_URL: Mutex<Option<String>> = Mutex::new(None);
+/// Boot starts Studio and the plugin host on separate threads. Only HTTP plugins need
+/// to wait for Studio to bind its actual ports before constructing their environment.
+static ENGINE_BOOT: Mutex<Option<mpsc::Receiver<()>>> = Mutex::new(None);
 static BUNDLED: OnceLock<PathBuf> = OnceLock::new();
 
 /// The engines an installer carries, `<resources>/resources/engines`: the portable language-model server
@@ -47,8 +54,11 @@ static MODELS_DIR: OnceLock<PathBuf> = OnceLock::new();
 /// own page had a "Save models in" of its own, which could name another folder than Settings did. Each start of the
 /// engines writes this folder into their settings (`oaiy_studio::host_downloads_dir`, which keeps the folder they
 /// used before known to them: nothing in it is moved, or lost sight of), and their page shows it with no field.
-pub fn set_models_dir(dir: PathBuf) {
+pub fn prepare_start(dir: PathBuf) -> mpsc::Sender<()> {
     let _ = MODELS_DIR.set(dir);
+    let (done, ready) = mpsc::channel();
+    *ENGINE_BOOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(ready);
+    done
 }
 
 /// The folder an install's engines were saving models to, where it should become the desktop's Models folder: for an
@@ -297,6 +307,12 @@ fn start_with(data_dir: &Path, m: Mode) -> Result<String, String> {
     crate::http::set_engines_ui(&url);
     *UI_URL.lock().unwrap_or_else(|e| e.into_inner()) = Some(url.clone());
     let mut started = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    // Hold RUNNING while applying the snapshot so a concurrent update cannot be lost
+    // between reading EXTERNAL_PLUGINS and publishing the running Studio.
+    let ext_plugins = EXTERNAL_PLUGINS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if !ext_plugins.is_empty() {
+        running.studio.provide_plugins(ext_plugins);
+    }
     // (the Hugging Face token is the desktop's: told now where the app has said where it is, else when it does,
     // [`keep_hf_token`], which looks here under the same lock)
     if let Some(token) = HF_TOKEN.get() {
@@ -575,6 +591,69 @@ pub fn provide_egpu(runtime: Option<oaiy_studio::EgpuRuntime>) {
     }
 }
 
+/// Hand verified schemaVersion 5 plugins (`crate::plugin_engines`) to embedded `oaiy-studio`,
+/// now and at each future start.
+pub fn provide_plugins(plugins: Vec<oaiy_studio::ExternalPlugin>) {
+    let running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    *EXTERNAL_PLUGINS.lock().unwrap_or_else(|e| e.into_inner()) = plugins.clone();
+    if let Some(running) = running.as_ref() {
+        running.studio.provide_plugins(plugins);
+    }
+}
+
+/// Populate the same model paths and callbacks as standalone Studio. An attached
+/// Studio has its own supervisor and never receives Desktop plugin registrations.
+pub(crate) fn plugin_environment(
+    manifest: &crate::plugins::PluginManifest,
+    http_token: &str,
+    env: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    {
+        let mut boot = ENGINE_BOOT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ready) = boot.as_ref() {
+            if let Err(mpsc::RecvTimeoutError::Timeout) = ready.recv_timeout(crate::plugins::runner::HANDSHAKE_TIMEOUT) {
+                return Err("the engines are still starting, try starting the plugin again shortly".into());
+            }
+            *boot = None;
+        }
+    }
+    if let Some(models) = MODELS_DIR.get() {
+        env.insert("OAIY_MODELS_DIR".into(), models.display().to_string());
+    }
+    if let Some(programs) = programs_dir() {
+        env.insert("OAIY_ENGINES_DIR".into(), programs.display().to_string());
+    }
+    if let Some(running) = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        hosted_plugin_environment(running, manifest, http_token, env);
+    }
+    Ok(())
+}
+
+fn hosted_plugin_environment(
+    running: &oaiy_studio::Running,
+    manifest: &crate::plugins::PluginManifest,
+    http_token: &str,
+    env: &mut BTreeMap<String, String>,
+) {
+    if manifest.inference.is_some() {
+        env.insert("OAIY_CONFIG_ROOT".into(), running.studio.root.display().to_string());
+        env.insert("OAIY_CONFIG_PATH".into(), running.studio.config_path.display().to_string());
+    }
+    if manifest.grants("oaiy.gpu.lease") {
+        env.insert("OAIY_PLUGIN_BROKER_URL".into(), format!("{}/api/plugins/gpu", running.ui_url));
+        env.insert("OAIY_PLUGIN_BROKER_TOKEN".into(), http_token.to_string());
+    }
+    if manifest.grants("oaiy.gateway.call") {
+        env.insert("OAIY_GATEWAY_URL".into(), running.gateway_url.clone());
+        // gateway_key() vouches for a browser Origin. A native callback instead
+        // needs the configured gateway API key, when the user has set one.
+        let config = running.studio.config();
+        if let Some(key) = config.get("gateway").and_then(|g| g.get("api_key")).and_then(|k| k.as_str()).filter(|k| !k.is_empty()) {
+            env.insert("OAIY_GATEWAY_KEY".into(), key.to_string());
+        }
+    }
+}
+
 /// Stop the engines this desktop started (a studio that was already running is left running), and give back the studio that
 /// was stopped. Its shutdown waits for the language model's server and the kept picture worker to exit, but only a few seconds
 /// for a media job's worker, which the job's own thread goes on ending: an update asks the studio until it has
@@ -839,6 +918,36 @@ mod tests {
         let gone = install("gone", Some(&base.join("not-there")));
         assert_eq!(models_dir_to_adopt(&gone, None, &gone.join("models")), None);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hosted_inference_plugin_receives_only_granted_callbacks_on_the_live_ports() {
+        let data = std::env::temp_dir().join(format!("oaiy-plugin-env-{}", std::process::id()));
+        let config = config_path(&data);
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, r#"{"gateway":{"api_key":"studio-test-key"}}"#).unwrap();
+        let args = oaiy_studio::Args {
+            config: config.clone(), open: Some("none".into()), ui_port: Some(0), port: Some(0), start_llm: false,
+        };
+        let running = oaiy_studio::launch(&args, true).unwrap();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/plugins/template-llm");
+        let mut manifest = crate::plugins::PluginManifest::load(&dir).unwrap();
+        manifest.capabilities.push("oaiy.gateway.call".into());
+        let mut env = BTreeMap::new();
+        hosted_plugin_environment(&running, &manifest, "launch-token", &mut env);
+        assert_eq!(env["OAIY_CONFIG_PATH"], config.display().to_string());
+        assert_eq!(env["OAIY_CONFIG_ROOT"], config.parent().unwrap().display().to_string());
+        assert_eq!(env["OAIY_GATEWAY_URL"], running.gateway_url);
+        assert_eq!(env["OAIY_GATEWAY_KEY"], "studio-test-key");
+        assert_eq!(env["OAIY_PLUGIN_BROKER_URL"], format!("{}/api/plugins/gpu", running.ui_url));
+        assert_eq!(env["OAIY_PLUGIN_BROKER_TOKEN"], "launch-token");
+
+        manifest.capabilities = vec!["oaiy.*".into(), "oaiy.inference.llm".into()];
+        env.clear();
+        hosted_plugin_environment(&running, &manifest, "launch-token", &mut env);
+        assert!(!env.keys().any(|key| key.starts_with("OAIY_GATEWAY") || key.starts_with("OAIY_PLUGIN_BROKER")));
+        running.studio.shutdown();
+        let _ = std::fs::remove_dir_all(data);
     }
 
     #[test]

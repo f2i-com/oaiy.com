@@ -131,6 +131,24 @@ try {
   await page.goto(base);
   await page.waitForSelector('.tree-row', { timeout: 60_000 });
 
+  await check('the workspace and empty preview open the template chooser without a model', async () => {
+    await page.click('.new-softn');
+    await page.waitForSelector('dialog.modal[open] .template-card');
+    const source = JSON.parse(readFileSync('public/softn/SOURCE.json', 'utf8'));
+    await page.waitForFunction(release => document.querySelector('.template-runtime')?.textContent === 'SoftN ' + release, {}, source.release);
+    await page.keyboard.press('Escape');
+    expect(await page.$eval('.new-softn', b => b === document.activeElement), 'focus did not return to the new app button');
+    await page.click('#pane-tab-preview');
+    await page.click('.preview-start-actions .primary');
+    await page.waitForSelector('dialog.modal[open] .template-card');
+    await page.type('.app-name input', 'My custom app');
+    await page.click('.template-card[data-template="react"]');
+    await page.click('.where-option input[value="folder"]');
+    expect(await page.$eval('.folder-field input', field => field.value) === 'my-custom-app', 'changing template replaced a custom name');
+    await page.keyboard.press('Escape');
+    await page.click('#pane-tab-editor');
+  });
+
   await check('New SoftN app asks in a modal (not a browser prompt), and the app renders live in the sandboxed preview', async () => {
     await page.type('.chat-input', '/softn new');
     await page.keyboard.press('Enter');
@@ -386,6 +404,8 @@ try {
     }
     await page.click('dialog.modal details.template-examples summary');
     await page.evaluate(() => [...document.querySelectorAll('dialog.modal .template-card')].find((c) => c.textContent.includes('Twenty48')).click());
+    await page.click('dialog.modal details.template-examples summary');
+    expect(await page.$eval('dialog.modal details.template-examples summary', s => s.innerText.includes('Twenty48')), 'collapsed gallery hid the selected example');
     expect((await page.$eval('dialog.modal input[type=text]', (i) => i.value)) === 'Twenty48', 'the name did not follow the example');
     await page.evaluate(() => document.querySelector('dialog.modal input[value=folder]').click());
     // A folder that already holds an app is refused in the dialog.
@@ -405,6 +425,22 @@ try {
     expect(picked.value === 'app:games/2048', `the preview is not on the new app: ${JSON.stringify(picked)}; chat: ${(await page.$eval('.chat-log', (e) => e.textContent)).slice(-300)}; tree: ${await page.$$eval('.tree-row .name', (els) => els.map((e) => e.textContent).join(','))}`);
     const manifest = await page.evaluate(() => document.querySelector('.chat-log').textContent);
     expect(manifest.includes('a copy of the twenty48 example'), manifest.slice(-300));
+  });
+
+  await check('the preview exports the selected app, including the project root beside a nested app', async () => {
+    // The menu test already downloaded Tasks.softn. Chromium can overwrite that file in place.
+    const exportsDir = mkdtempSync(join(downloads, 'preview-'));
+    await cdp.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: exportsDir });
+    for (const [key, name] of [['app:games/2048', 'Twenty48'], ['app:', 'Tasks']]) {
+      await page.select('.preview-app', key);
+      await waitStatus(page, /live/, key);
+      await page.click('button.preview-export');
+      const file = join(exportsDir, name + '.softn');
+      for (let i = 0; i < 50 && !existsSync(file); i++) await new Promise(r => setTimeout(r, 100));
+      expect(existsSync(file), 'missing export for ' + key + ' — ' + readdirSync(exportsDir).join(', '));
+      const manifest = unzipSync(readFileSync(file))['manifest.json'];
+      expect(JSON.parse(new TextDecoder().decode(manifest)).name === name, 'wrong app exported for ' + key);
+    }
   });
 
   await check('the file tree asks for names and confirmations in modals', async () => {
@@ -456,6 +492,34 @@ try {
       }
     } finally {
       await host.close();
+    }
+  });
+
+  await check('on a phone, creating an app opens Preview and keeps actions on screen', async () => {
+    const context = await browser.createBrowserContext();
+    try {
+      const phone = await context.newPage();
+      await phone.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
+      await phone.goto(base);
+      await phone.waitForSelector('.chat-new-app', { visible: true });
+      await phone.click('.chat-new-app');
+      await phone.waitForSelector('dialog.modal[open] .template-card');
+      await phone.click('dialog.modal button.primary');
+      await phone.waitForSelector('.workspace[data-view="preview"] .preview-export', { visible: true });
+      await waitStatus(phone, /live/, 'mobile preview');
+      for (const width of [390, 320]) {
+        await phone.setViewport({ width, height: 680, isMobile: true, hasTouch: true });
+        const clipped = await phone.evaluate(() => {
+          const toolbar = document.querySelector('.preview .pane-title');
+          return [...document.querySelectorAll('.topbar .chip[hidden], .preview-tools button, .preview-status, .preview-size-note')].filter(el => {
+            const rect = el.getBoundingClientRect();
+            return rect.width && (el.hidden || rect.left < 0 || rect.right > toolbar.getBoundingClientRect().right || el.scrollWidth > el.clientWidth + 1);
+          }).map(el => el.className);
+        });
+        expect(!clipped.length, `at ${width}px check ${clipped.join(', ')}`);
+      }
+    } finally {
+      await context.close();
     }
   });
 } finally {

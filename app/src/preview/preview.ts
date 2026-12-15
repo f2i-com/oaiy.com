@@ -350,9 +350,21 @@ function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   });
 }
 
+interface SoftnActions {
+  create(): void;
+  import(): void;
+  export(root: string): void;
+}
+
 export class Preview {
   readonly element = h('section.preview');
-  private readonly status = h('span.preview-status', '');
+  private readonly status = h('span.preview-status', { 'aria-live': 'polite' });
+  private readonly exportButton = h('button.preview-export', {
+    type: 'button', title: 'Download this app as a .softn file', 'aria-label': 'Export .softn', hidden: true,
+    onclick: () => {
+      if (this.target?.kind === 'app') this.actions?.export(this.target.root);
+    },
+  }, icon('download'), h('span.label', 'Export .softn'));
   private readonly picker = h('select.preview-app', { title: 'What to show: a SoftN app, a web page or a 3D model of the project', 'aria-label': 'Preview target' });
   private readonly sizePicker = h('select.preview-size', { title: 'The size of the screen the page is shown on', 'aria-label': 'Preview viewport size' });
   private readonly sizeWidth = h('input.preview-size-input', { type: 'number', min: String(MIN_VIEWPORT), max: String(MAX_VIEWPORT), title: 'Width in CSS pixels', 'aria-label': 'Viewport width in pixels' }) as HTMLInputElement;
@@ -443,7 +455,7 @@ export class Preview {
     this.layout();
   }
 
-  constructor(private vfs: Vfs, private readonly projectId: () => string) {
+  constructor(private vfs: Vfs, private readonly projectId: () => string, private readonly actions?: SoftnActions) {
     // (Reload starts the app or page over in a new frame, also where a change would have been taken in place)
     const reload = h('button.preview-reload', { title: 'Start it again from the beginning', 'aria-label': 'Reload', onclick: () => this.render(true) }, icon('refresh'), h('span.label', 'Reload'));
     // The app and 3D model viewer follow OAIY's own theme (not the system's, which can differ).
@@ -514,13 +526,14 @@ export class Preview {
         this.banner.hidden = false;
       }
     });
-    // (the status after the size picker, then Shot, Reload and Full screen at the right; on a narrow pane they are their icons)
-    this.element.append(h('div.pane-title', h('span.preview-kicker', 'Preview'), this.picker, this.sizePicker, this.sizeCustom, this.sizeNote, this.status, this.shotButton, reload, this.fullButton), this.banner, this.frameHost);
+    const controls = h('div.preview-controls', this.picker, this.sizePicker, this.sizeCustom, this.sizeNote);
+    const tools = h('div.preview-tools', { role: 'group', 'aria-label': 'Preview actions' }, this.exportButton, this.shotButton, reload, this.fullButton);
+    this.element.append(h('div.pane-title', controls, this.status, tools), this.banner, this.frameHost);
     this.picker.hidden = true;
     this.sizeCustom.hidden = true;
     this.sizeNote.hidden = true;
     this.shotButton.hidden = true;
-    this.showMessage('Open a web page (an .html file), a 3D model (a .glb file) or a SoftN app (/softn new) to see it here.');
+    this.showStart();
   }
 
   private async saveToolbarShot(): Promise<void> {
@@ -573,6 +586,7 @@ export class Preview {
       this.sizeCustom.hidden = this.sizePicker.value !== 'custom';
     }
     this.shotButton.hidden = !this.target;
+    this.exportButton.hidden = !this.actions || this.target?.kind !== 'app' || !apps.includes(this.target.root);
     return apps;
   }
 
@@ -715,7 +729,8 @@ export class Preview {
 
   private layout(): void {
     const frame = this.frame;
-    const size = this.viewportSize;
+    // A previous app's simulated screen size must not shrink the start screen.
+    const size = this.target ? this.viewportSize : null;
     this.resizedAt = Date.now();
     this.stage.classList.toggle('sized', !!size);
     if (!size) {
@@ -750,6 +765,24 @@ export class Preview {
 
   // --- what the frame says ----------------------------------------------------------
 
+  private showStart(): void {
+    const buttons = this.actions && h('div.preview-start-actions',
+      h('button.primary', { type: 'button', 'aria-haspopup': 'dialog', onclick: this.actions.create }, icon('plus'), 'New SoftN app'),
+      h('button', { type: 'button', onclick: this.actions.import }, icon('upload'), 'Import .softn'),
+    );
+    const art = h('div.preview-art', { 'aria-hidden': 'true' },
+      h('span.preview-art-code', icon('code')),
+      h('span.preview-art-window', h('span', icon('app')), h('i'), h('i'), h('i')),
+    );
+    this.stage.replaceChildren(h('div.preview-start',
+      art,
+      h('h2', 'Live preview'),
+      h('p', 'Start a SoftN app or open an HTML page or 3D model from Files. Your changes appear here as you edit.'),
+      buttons,
+    ));
+    this.layout();
+  }
+
   private showMessage(text: string): void {
     clear(this.stage);
     this.stage.append(
@@ -762,9 +795,12 @@ export class Preview {
   }
 
   private setStatus(text: string, kind: 'ok' | 'busy' | 'error' = 'busy', title = ''): void {
-    this.status.textContent = text;
+    // Keep update timestamps available in compact views without crowding out the state itself.
+    const short = /^(live|shown)( · .+)$/.exec(text);
+    if (short) this.status.replaceChildren(short[1], h('span.preview-stamp', short[2]));
+    else this.status.textContent = text;
     this.status.dataset.kind = kind;
-    this.status.title = title;
+    this.status.title = short ? [text, title].filter(Boolean).join(' — ') : title;
     const clickable = kind === 'error' && this.problems.some((p) => p.level === 'error');
     this.status.classList.toggle('clickable', clickable);
     if (clickable) {
@@ -1351,7 +1387,8 @@ export class Preview {
   private async renderApp(root: string, generation: number): Promise<void> {
     if (!isSoftnApp(this.vfs, root)) {
       this.setStatus('');
-      this.showMessage(this.target ? `${appLabel(root)} is not a SoftN app any more.` : 'Nothing to show yet. A web page is any .html file of the project; a SoftN app is a folder whose manifest.json names its main page, such as index.html, as "main" (/softn new starts one).');
+      if (this.target) this.showMessage(`${appLabel(root)} is not a SoftN app any more.`);
+      else this.showStart();
       this.settle({ ok: false, errors: [`${appLabel(root)} is not a SoftN app: a manifest.json whose "main" names its main page (such as index.html) is missing`] });
       return;
     }

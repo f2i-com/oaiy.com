@@ -315,8 +315,14 @@
       const star = /\*\s+as\s+([\w$]+)/.exec(def);
       if (star) parts.push("const " + star[1] + " = " + tmp + ";");
       if (braces) {
-        const picks = braces[1].split(",").map((x) => x.trim()).filter(Boolean).map((x) => { const a = x.split(/\s+as\s+/); return a.length > 1 ? a[0] + ": " + a[1] : a[0]; });
-        if (picks.length) parts.push("const { " + picks.join(", ") + " } = " + tmp + ";");
+        // ZIPP's global eval leaves destructured const bindings uninitialised.
+        // Read each named import from the same module, keeping its local alias.
+        for (const item of braces[1].split(",")) {
+          const [name, alias] = item.trim().split(/\s+as\s+/);
+          if (!name) continue;
+          const key = /^['"]/.test(name) ? name : JSON.stringify(name);
+          parts.push("const " + (alias || name) + " = " + tmp + "[" + key + "];");
+        }
       }
       return ind + parts.join(" ");
     });

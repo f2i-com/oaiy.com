@@ -2204,6 +2204,9 @@ pub async fn serve(
     // The eGPU's provider: what it says runs the card goes to the engines.
     #[cfg(feature = "gui")]
     crate::egpu::start(bridge.host.clone(), bridge.plugins.clone());
+    // Verified schemaVersion 5 API & inference plugins: synced to embedded oaiy-studio.
+    #[cfg(feature = "gui")]
+    crate::plugin_engines::start(bridge.host.clone(), bridge.plugins.clone());
     // The setup wizard's record. Made now when there is none, so a desktop
     // already in use is recorded as set up before any window asks.
     let setup_routes = {

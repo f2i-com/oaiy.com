@@ -337,15 +337,199 @@ fn with_model(body: &[u8], model: &str) -> Option<Vec<u8>> {
     Some(v.to_json().into_bytes())
 }
 
+/// Stream a request directly to a schemaVersion 5 plugin's private loopback HTTP server.
+/// Preserves SSE, MJPEG (`multipart/x-mixed-replace`), fMP4, WebM, chunked PCM, and JSON with zero buffering.
+pub fn proxy_plugin_route(
+    studio: &Arc<Studio>,
+    req: &Request,
+    w: &mut TcpStream,
+    m: crate::plugins::MatchedPluginRoute,
+    trusted: bool,
+) -> io::Result<bool> {
+    // The gateway consumes browser query authentication. Pass through the
+    // rest of the query byte-for-byte, including repeated or encoded fields.
+    let mut path = req.path.clone();
+    if let Some((route, query)) = req.path.split_once('?').filter(|_| m.route.query_key_auth || trusted) {
+        let params: Vec<_> = query.split('&').filter(|part| {
+            let name = part.split_once('=').map_or(*part, |(k, _)| k);
+            oaiy_engine::http::percent_decode(name) != "key"
+        }).collect();
+        path = route.to_owned();
+        if !params.is_empty() {
+            path.push('?');
+            path.push_str(&params.join("&"));
+        }
+    }
+    proxy_plugin_http(
+        studio,
+        req,
+        w,
+        &m.plugin_id,
+        &m.addr,
+        &m.http_token,
+        &path,
+        &req.body,
+        trusted,
+    )
+}
+
+fn proxy_plugin_http(
+    studio: &Arc<Studio>,
+    req: &Request,
+    w: &mut TcpStream,
+    plugin_id: &str,
+    addr: &str,
+    http_token: &str,
+    upstream_path: &str,
+    body: &[u8],
+    trusted: bool,
+) -> io::Result<bool> {
+    let auth = format!("Bearer {http_token}");
+    let ctype = req.header("content-type").unwrap_or("application/json").to_string();
+    let pub_base = public_base(studio, req);
+    let mut headers: Vec<(&str, &str)> = vec![
+        ("Authorization", auth.as_str()),
+        ("X-OAIY-Public-Base", pub_base.as_str()),
+    ];
+    if !body.is_empty() || req.header("content-type").is_some() {
+        headers.push(("Content-Type", ctype.as_str()));
+    }
+    if let Some(a) = req.header("accept") {
+        headers.push(("Accept", a));
+    }
+    if let Some(r) = req.header("range") {
+        headers.push(("Range", r));
+    }
+    if trusted {
+        headers.push(("X-OAIY-Trusted", "1"));
+    }
+    if incognito_mode(studio) || incognito_header(req) {
+        headers.push(("X-OAIY-Incognito", "1"));
+    }
+    if let Some(session) = req.header("x-oaiy-session") {
+        headers.push(("X-OAIY-Session", session));
+    }
+    let caller = w.try_clone().ok();
+    let wanted = || caller.as_ref().is_none_or(|c| !caller_gone(c));
+    let response = match fetch_while(addr, &req.method, upstream_path, &headers, body, UPSTREAM_READ, &wanted) {
+        Ok(r) => r,
+        Err(e) if e.kind() == io::ErrorKind::ConnectionAborted && !wanted() => {
+            return Ok(false);
+        }
+        Err(e) => {
+            return send(w, Err(fail(502, format!("plugin {plugin_id} did not answer: {e}"))));
+        }
+    };
+    relay_plugin_response(w, response)
+}
+
+fn relay_plugin_response(w: &mut TcpStream, response: oaiy_engine::http::Response) -> io::Result<bool> {
+    let status = response.status;
+    let rtype = response.header("content-type").unwrap_or("application/json").to_string();
+    let rtype_lc = rtype.to_ascii_lowercase();
+    let streamed = rtype_lc.contains("event-stream")
+        || rtype_lc.contains("multipart/x-mixed-replace")
+        || rtype_lc.starts_with("video/")
+        || rtype_lc.starts_with("audio/pcm")
+        || response.header("transfer-encoding").is_some_and(|t| t.to_ascii_lowercase().contains("chunked"))
+        || response.header("content-length").is_none();
+    if streamed {
+        let mut out = Stream::start_status(w, status, &rtype)?;
+        let r = response.for_each_chunk(|chunk| out.send(chunk));
+        if r.is_ok() {
+            out.finish()?;
+        }
+        r.map(|_| true)
+    } else {
+        let mut extra: Vec<(&str, String)> = Vec::new();
+        for name in ["cache-control", "content-disposition", "location"] {
+            if let Some(v) = response.header(name) {
+                extra.push((name, v.to_string()));
+            }
+        }
+        let body = response.body(64 << 20)?;
+        let refs: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        respond_with(w, status, &rtype, &refs, &body, true).map(|_| true)
+    }
+}
+
+/// Forward an OpenAI chat/completions call to a running `inference` plugin serving that model.
+fn plugin_llm_proxy(
+    studio: &Arc<Studio>,
+    req: &Request,
+    w: &mut TcpStream,
+    cfg: &Json,
+    upstream: &str,
+    target: crate::plugins::InferenceTarget,
+) -> io::Result<bool> {
+    let endpoint_path = if upstream == "/v1/completions" {
+        target.inference.endpoints.completions.clone()
+    } else {
+        target.inference.endpoints.chat.clone()
+    };
+    let mut body = std::borrow::Cow::Borrowed(&req.body[..]);
+    if let Some(rewritten) = with_model(&req.body, &target.model_id) {
+        body = std::borrow::Cow::Owned(rewritten);
+    }
+    let needs_gpu = target.inference.gpu.needs_lease && target.inference.gpu.device_policy != "coexist";
+    let _lease = if needs_gpu {
+        let lease = match studio.media.chat_lease(true, CHAT_WAIT) {
+            Ok(l) => l,
+            Err(e) => return send(w, Err(fail(503, e))),
+        };
+        studio.media.let_go_local();
+        if target.inference.gpu.device_policy == "pause_llm"
+            && studio.llm.is_running()
+            && !crate::media::pinned(cfg)
+        {
+            studio.llm.stop();
+        }
+        Some(lease)
+    } else {
+        None
+    };
+    proxy_plugin_http(
+        studio,
+        req,
+        w,
+        &target.plugin_id,
+        &target.addr,
+        &target.http_token,
+        &endpoint_path,
+        &body,
+        false,
+    )
+}
+
 /// Forward to oaiy-llm-server, starting it if needed, and stream the reply back.
 fn proxy(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream, upstream: &str) -> io::Result<bool> {
     let cfg = studio.config();
+    let parsed = Json::parse(&req.body).ok();
+    let requested = parsed.as_ref().and_then(|b| b.get("model")).and_then(Json::as_str)
+        .map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let mut model = media::resolve_model(&cfg, requested.as_deref());
+    // Keep configured model names stable. The qualified form is unambiguous
+    // and must never silently pass the prompt to a different provider.
+    if let Some(name) = requested.as_deref() {
+        if name.starts_with("plugin:") || model.as_deref() != Some(name) {
+            if let Some(target) = studio.plugins.find_inference_plugin("llm", name) {
+                return plugin_llm_proxy(studio, req, w, &cfg, upstream, target);
+            }
+            if name.starts_with("plugin:") {
+                return send(w, Err(fail(404, format!("unknown or unavailable plugin model {name}"))));
+            }
+        }
+    } else if model.is_none() {
+        if let Some(target) = studio.plugins.find_default_inference_plugin("llm") {
+            return plugin_llm_proxy(studio, req, w, &cfg, upstream, target);
+        }
+    }
     if !cfg.get("llm").is_some_and(|l| bool_or(l, "enabled", true)) {
         return send(w, Err(fail(503, "the language model is disabled")));
     }
     // The end of an incognito session: a model that is not running holds nothing of it (never started for this);
     // when running, forward directly without releasing warm media workers or overwriting `studio.llm.resident`.
-    if let Some(session) = Json::parse(&req.body).ok().and_then(|b| b.get("oaiy_forget_session").and_then(Json::as_str).map(str::to_owned)) {
+    if let Some(session) = parsed.and_then(|b| b.get("oaiy_forget_session").and_then(Json::as_str).map(str::to_owned)) {
         let Some(endpoint) = studio.llm.endpoint() else {
             return json_reply(w, 200, &Json::obj([("object", Json::str("oaiy.session.forgotten")), ("session", Json::str(session))]));
         };
@@ -359,8 +543,6 @@ fn proxy(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream, upstream: &str)
     }
     // A model on the media GPU waits for a media job there (and a server that is
     // not running loads its default model first); one on other GPUs goes ahead.
-    let requested = Json::parse(&req.body).ok().and_then(|b| b.get("model").and_then(Json::as_str).map(str::to_owned));
-    let mut model = media::resolve_model(&cfg, requested.as_deref());
     // (the request names this model itself, not the default it was given for no name or a name not configured)
     let named = requested.is_some() && requested == model;
     // A model set to run on the eGPU (a Mac's, through tinygrad's server): its chats are answered there while that
@@ -397,8 +579,9 @@ fn proxy(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream, upstream: &str)
         Err(e) => return send(w, Err(fail(503, e))),
     };
     if exclusive {
-        // Free any warm local image worker before starting or hot-switching an LLM onto the media GPU.
+        // Free any warm local image worker and idle unloadable plugins before starting or hot-switching an LLM onto the media GPU.
         studio.media.let_go_local();
+        studio.plugins.unload_all_unloadable("LLM starting on shared GPU");
     }
     // A request that names no model is answered by the model this computer's engine holds where it holds another than
     // the default (the eGPU's, which does not answer), as it was; one that names a model it was started without is
@@ -515,6 +698,30 @@ fn models(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream) -> io::Result<
                 }
             }
         }
+    }
+    // Merge models provided by active schemaVersion 5 inference plugins.
+    let mut all_seen: std::collections::HashSet<_> = data.iter()
+        .map(|m| (str_or(m, "type", "llm").to_owned(), str_or(m, "id", "").to_owned()))
+        .collect();
+    for pm in studio.plugins.public_models(&cfg) {
+        if !all_seen.insert((pm.kind.clone(), pm.id.clone())) {
+            continue;
+        }
+        // Preserve custom capabilities such as generator, family and frame
+        // rate while keeping the identity and routing fields authoritative.
+        let mut entry = pm.raw.clone();
+        for (field, value) in [
+            ("id", Json::str(&pm.id)),
+            ("object", Json::str("model")),
+            ("created", Json::Int(now() as i64)),
+            ("owned_by", Json::str(&pm.owned_by)),
+            ("type", Json::str(&pm.kind)),
+            ("plugin", Json::str(&pm.plugin_id)),
+            ("loaded", Json::Bool(pm.loaded)),
+        ] {
+            crate::util::set(&mut entry, field, value);
+        }
+        data.push(entry);
     }
     let _ = req;
     json_reply(w, 200, &Json::obj([("object", Json::str("list")), ("data", Json::Arr(data))]))

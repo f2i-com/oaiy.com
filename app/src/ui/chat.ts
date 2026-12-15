@@ -307,6 +307,8 @@ export class ChatPane {
       file: (path: string) => Uint8Array | null;
       /** Open a project file (or, for an unpacked .softn, its app) in the workspace. */
       open: (path: string, app?: string) => void;
+      /** On a phone the editor toolbar is on another tab. Starters need no model. */
+      newApp?: () => void;
       /** The person flagged a picture the agent made, with what is wrong ('' when they did not say). */
       flag?: (path: string, comment: string) => void;
       /** Outreach (the runner's lists of people to call or text): the live card under start_outreach. */
@@ -1351,9 +1353,12 @@ export class ChatPane {
     this.hero.append(h('div.chat-welcome-heading', h('span.chat-empty-icon', icon(OWN_ICON[this.own])), h('h2', s.title)));
     if (setup) {
       // Let people draft before connecting a model. The example prompts take space only when opened.
-      this.hero.append(h('p', 'Choose a model to start a conversation. A local model keeps your messages on this computer. An online provider receives what you send.'),
-        h('div.chat-setup', h('button.primary', { type: 'button', onclick: setup },
-          icon('plug'), IN_WINDOW ? "Choose the Agent's AI" : 'Set up an AI provider')),
+      this.hero.append(h('p', 'Choose a model to chat. A local model keeps your messages on this computer. An online provider receives what you send.'),
+        h('div.chat-setup',
+          h('button.primary', { type: 'button', onclick: setup }, icon('plug'), IN_WINDOW ? "Choose the Agent's AI" : 'Set up an AI provider'),
+          this.own === 'project' && this.handlers.newApp
+            ? h('button.chat-new-app', { type: 'button', 'aria-haspopup': 'dialog', onclick: this.handlers.newApp }, icon('plus'), 'New SoftN app')
+            : null),
         h('details.chat-examples', { open: examplesOpen }, h('summary', 'Browse example prompts', icon('chevron-down')), suggestions));
     } else {
       this.hero.append(h('p', s.text), suggestions);

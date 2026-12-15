@@ -175,7 +175,8 @@ it('embeds Ed25519-verified ZIPP runtime extensions into container-runtime/exten
     mkdirSync(join(extCache, 'flash-v0.0.3'), { recursive: true });
     writeFileSync(join(extCache, 'flash-v0.0.3', 'zipp-flash-0.0.3.zip'), packZip);
     writeFileSync(join(extCache, 'flash-v0.0.3', 'SHA256SUMS'), sumsBytes);
-    writeFileSync(join(extCache, 'flash-v0.0.3', 'runtime-manifest.sig'), JSON.stringify(sigEnvelope, null, 2));
+    const sigPath = join(extCache, 'flash-v0.0.3', 'runtime-manifest.sig');
+    writeFileSync(sigPath, JSON.stringify(sigEnvelope, null, 2));
 
     const lockPath = join(scratch, 'test-extensions.lock.json');
     writeFileSync(
@@ -195,6 +196,8 @@ it('embeds Ed25519-verified ZIPP runtime extensions into container-runtime/exten
             archiveSha256: sha(packZip),
             manifestSha256: sha(manifestBytes),
             sumsSha256: sha(sumsBytes),
+            signatureKeyId: sigEnvelope.keyId,
+            licenseVersion: manifestObj.licenseVersion,
             licenseSha256: sha(licenseBytes),
           },
         },
@@ -235,11 +238,40 @@ it('embeds Ed25519-verified ZIPP runtime extensions into container-runtime/exten
     expect(stamp.extensions?.count).toBe(1);
     expect(stamp.extensions?.runtimes?.['zipp-flash']?.signed).toBe(true);
 
-    // Tampered Ed25519 signature must fail closed and leave the working runtime untouched.
-    writeFileSync(
-      join(extCache, 'flash-v0.0.3', 'runtime-manifest.sig'),
-      JSON.stringify({ ...sigEnvelope, signature: Buffer.alloc(64, 0xaa).toString('base64url') }),
-    );
+    // A changed signing or licence policy must invalidate --ensure even if the pack bytes are unchanged.
+    const original = readFileSync(lockPath, 'utf8');
+    const expectPolicyFailure = (lock, reason) => {
+      writeFileSync(lockPath, JSON.stringify(lock));
+      const result = spawnSync(process.execPath, [script, '--ensure'], { encoding: 'utf8', env });
+      expect(result.status, result.stderr).toBe(1);
+      expect(result.stderr).toContain(reason);
+      expect(JSON.parse(readFileSync(join(runtime, 'SOURCE.json'), 'utf8'))).toEqual(stamp);
+    };
+    const wrongKey = JSON.parse(original);
+    wrongKey.runtimes['zipp-flash'].signatureKeyId = 'another-key';
+    expectPolicyFailure(wrongKey, 'signatureKeyId');
+    const wrongLicense = JSON.parse(original);
+    wrongLicense.runtimes['zipp-flash'].licenseVersion = '9.9';
+    expectPolicyFailure(wrongLicense, 'licenseVersion');
+
+    // Pinning a signer requires its signature even when no active keys were supplied.
+    rmSync(sigPath);
+    expectPolicyFailure({ ...JSON.parse(original), trustedKeys: [] }, 'runtime-manifest.sig required but missing');
+    writeFileSync(lockPath, original);
+
+    // An unchanged installation must still work offline without the original signature file.
+    const current = spawnSync(process.execPath, [script, '--ensure'], { encoding: 'utf8', env });
+    expect(current.status, current.stderr).toBe(0);
+
+    // A modified catalogue must trigger verification even with the original policy.
+    const cataloguePath = join(extRoot, 'catalogue.json');
+    const catalogue = readFileSync(cataloguePath, 'utf8');
+    writeFileSync(cataloguePath, catalogue + '\n');
+    expectPolicyFailure(JSON.parse(original), 'runtime-manifest.sig required but missing');
+    writeFileSync(cataloguePath, catalogue);
+
+    // Tampering with the signature blocks a fresh install and preserves the working runtime.
+    writeFileSync(sigPath, JSON.stringify({ ...sigEnvelope, signature: Buffer.alloc(64, 0xaa).toString('base64url') }));
     const badSig = spawnSync(process.execPath, [script], { encoding: 'utf8', env });
     expect(badSig.status).toBe(1);
     expect(badSig.stderr).toContain('Ed25519 signature mismatch');

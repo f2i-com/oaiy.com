@@ -666,6 +666,24 @@ pub struct CompanionBroker {
 }
 
 impl PluginHost {
+    /// Running schemaVersion 5 plugins that reported a valid loopback HTTP server:
+    /// `(plugin_id, loopback_addr, http_token, initial_models)`.
+    pub fn running_http_plugins(&self) -> Vec<(String, String, String, Vec<Value>)> {
+        let Ok(t) = self.procs.lock() else {
+            return Vec::new();
+        };
+        t.running
+            .iter()
+            .filter_map(|(id, proc)| {
+                if proc.check_exited().is_some() {
+                    return None;
+                }
+                let (addr, token, models) = proc.http_info()?;
+                Some((id.clone(), addr, token, models))
+            })
+            .collect()
+    }
+
     pub(crate) fn screen_capability(&self, id: &str, capability: &str) -> Result<ScreenCapabilityLease, (&'static str, &'static str)> {
         {
             let reg = self.registry.lock().map_err(|_| ("capability_unavailable", "The plugin registry is unavailable."))?;
@@ -1001,6 +1019,7 @@ impl PluginHost {
             reg.adopt_launch(id, &permit);
         }
         let plugin_api_version = permit.manifest().plugin_api_version;
+        let uses_loopback_http = permit.manifest().uses_loopback_http();
 
         self.set_state(id, PluginState::Starting, Some("Launching…".into()));
 
@@ -1110,7 +1129,36 @@ impl PluginHost {
             self.dev_mode,
             companion_bootstrap,
         ) {
-            Ok(_) => {}
+            Ok(init_val) => {
+                if uses_loopback_http {
+                    let raw_addr = init_val
+                        .get("httpEndpoint")
+                        .and_then(|e| e.get("addr"))
+                        .and_then(Value::as_str)
+                        .or_else(|| init_val.get("httpAddr").and_then(Value::as_str))
+                        .unwrap_or("")
+                        .trim();
+                    let parsed = raw_addr
+                        .parse::<std::net::SocketAddr>()
+                        .ok()
+                        .filter(|sa| sa.ip().is_loopback() && sa.port() > 0);
+                    let Some(sa) = parsed else {
+                        process.kill();
+                        drop(claim);
+                        let reason = format!(
+                            "schemaVersion 5 plugin did not return a valid loopback httpEndpoint.addr in plugin.init (got {raw_addr:?})"
+                        );
+                        self.set_state(id, PluginState::Crashed, Some(reason.clone()));
+                        return Err(reason);
+                    };
+                    let models = init_val
+                        .get("models")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    process.set_http_endpoint(sa.to_string(), models);
+                }
+            }
             Err(e) => {
                 let stopped_by_request = self
                     .procs

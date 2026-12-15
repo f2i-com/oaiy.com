@@ -132,6 +132,11 @@
       }
     ]
   },
+  "plugins": {
+    "enabled": true,
+    "dir": "plugins",
+    "disabled": []
+  },
   "llm": {
     "enabled": true,
     "autostart": false,

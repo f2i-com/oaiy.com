@@ -1,0 +1,13 @@
+{
+  "models": [
+    {
+      "id": "template-llm-demo",
+      "name": "Template Custom LLM (Example Card)",
+      "group": "llm",
+      "summary": "Example modelCatalog entry supplied by the template-llm plugin (replace parts[] with your Hugging Face repo & files).",
+      "size_gb": 0.1,
+      "vram_gb": 1,
+      "parts": []
+    }
+  ]
+}

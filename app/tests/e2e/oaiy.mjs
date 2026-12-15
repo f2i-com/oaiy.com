@@ -249,12 +249,20 @@ try {
     expect(chip === 'OAIY · qwen3.8-27b', chip);
     await page.click('button.settings-button');
     await page.waitForSelector('dialog.settings[open]');
-    const media = await page.$eval('.media-settings', (s) => ({ text: s.textContent, inputs: [...s.querySelectorAll('input')].map((i) => i.value) }));
+    const media = await page.$eval('.media-settings', (s) => ({
+      text: s.textContent,
+      address: s.querySelector('input')?.value,
+      models: Object.fromEntries([...s.querySelectorAll('input[list]')].map(i => [i.getAttribute('list'), { value: i.value, placeholder: i.placeholder }])),
+    }));
+    await page.evaluate(() => [...document.querySelectorAll('dialog.settings button')].find((b) => b.textContent === 'Cancel').click());
     // (OAIY's engines in words, not their service's name)
     expect(media.text.includes(`OAIY's engines (version 0.1.0) at ${new URL(oaiyUrl).origin} (images, video, speech, music, sound effects and 3D models)`) && !media.text.includes('oaiy-studio'), media.text);
-    expect(media.inputs.includes('pixal3d'), JSON.stringify(media.inputs));
-    expect(media.inputs.includes(`${oaiyUrl}/v1`) && media.inputs.includes('qwen-image-turbo-q4') && media.inputs.includes('ltx-2.3'), JSON.stringify(media.inputs));
-    await page.evaluate(() => [...document.querySelectorAll('dialog.settings button')].find((b) => b.textContent === 'Cancel').click());
+    expect(media.address === `${oaiyUrl}/v1`, media.address);
+    // A discovered model follows the engine default until someone types an override.
+    for (const [kind, model] of Object.entries({ model3d: 'pixal3d', image: 'qwen-image-turbo-q4', video: 'ltx-2.3' })) {
+      const input = media.models[`media-${kind}-models`];
+      expect(input?.value === '' && input.placeholder === `Engine default (${model})`, JSON.stringify(media.models));
+    }
   });
 
   await check('the agent makes an image and a video with OAIY; both land in the project and play in the chat', async () => {

@@ -253,6 +253,8 @@ mod engines;
 #[cfg(feature = "gui")]
 mod egpu;
 #[cfg(feature = "gui")]
+mod plugin_engines;
+#[cfg(feature = "gui")]
 mod migrate;
 #[cfg(feature = "gui")]
 mod notify;
@@ -1774,12 +1776,13 @@ pub fn run() {
                     .filter(|chosen| validate_local_dir_path(chosen).is_ok())
                     .map(PathBuf::from)
                     .unwrap_or_else(|| resolve_models_dir(app.handle(), &data_dir));
-                crate::engines::set_models_dir(engines_models);
+                let engines_ready = crate::engines::prepare_start(engines_models);
                 let data_dir = data_dir.clone();
                 std::thread::spawn(move || {
                     if let Err(e) = crate::engines::start(&data_dir) {
                         log::warn!("engines: {e}");
                     }
+                    let _ = engines_ready.send(());
                 });
             }
 

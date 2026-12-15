@@ -56,6 +56,7 @@ pub const DEFAULT: &str = r#"{
     ]
   },
   "privacy": { "incognito": false },
+  "plugins": { "enabled": true, "dir": "plugins", "disabled": [] },
   "downloads": { "dir": "", "hf_token": "", "curl": "" },
   "llm": {
     "enabled": true,

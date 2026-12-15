@@ -1,11 +1,10 @@
 # Plugins
 
-A plugin adds something OAIY cannot do by itself: a device, a connector with commands,
-events for flows, pages in the dashboard, tools for the Agent. The first is **Aokie
-Phone Bridge**, which brings a mobile phone's calls and texts and provides the AI
-Receptionist (see [The AI Receptionist](RECEPTIONIST.md)).
+A plugin can add an inference engine, API routes, a device, connector commands,
+events for flows, dashboard pages or tools for the Agent. **Aokie Phone Bridge** brings a mobile
+phone's calls and texts to [The AI Receptionist](RECEPTIONIST.md).
 
-This page covers what a plugin is, its manifest (schemaVersion 4), and the setup wizard
+This page covers what a plugin is, its manifest (schemaVersion 4 or 5), and the setup wizard
 a plugin declares. The host code is in `platform/desktop/src-tauri/src/plugins/`
 (manifest, process, host), `modules/` (what plugins contribute) and `setup.rs` (the
 wizard's record); the wizard's screens are in `platform/desktop/src/`.
@@ -192,7 +191,7 @@ the machine first, and signing does not make a download safe to fetch and run.
 
 | Field | What |
 |---|---|
-| `schemaVersion` | 1 to 4. Version 4 adds `modules`, `agentTools` and `setup`; under an older version those sections are refused, not half-honoured. |
+| `schemaVersion` | 1 to 5. Version 4 adds `modules`, `agentTools` and `setup`. Version 5 adds `api` and `inference`. |
 | `id`, `name`, `version`, `publisher`, `description` | Who it is. |
 | `pluginApiVersion` | The process protocol version (1). |
 | `minDesktopVersion` | Refused only when it is newer than this OAIY; a value that cannot be read is a warning. |
@@ -326,3 +325,108 @@ installing a driver): a check that fails meanwhile only means "not yet".
 | `POST /api/setup/plugins/:id/steps/:step` | `{status: done \| skipped \| todo}` |
 | `POST /api/setup/plugins/:id/finish` | Records its setup version as finished (refused until its capabilities are accepted) |
 | `POST /api/setup/plugins/:id/check/:step[?check=when]` | Runs a step's check: `{passed, detail}` |
+
+---
+
+## API & Inference Extensions (`schemaVersion: 5`)
+
+`schemaVersion: 5` extends plugins with two additive sections — **`api`** and **`inference`** — so new AI engines (custom LLMs, rerankers, media pipelines) and new HTTP/streaming APIs can slot straight into both **OAIY Desktop** and standalone **`oaiy-studio`** without modifying OAIY core.
+
+Both sections require `schemaVersion: 5`. Desktop registers running plugins with the Studio instance that it launches. When Desktop attaches to an independently running Studio, install API and inference plugins in that Studio.
+
+Manage Desktop plugins through **Connections → Plugins**. The embedded Studio uses Desktop's verified registrations and skips local folder scans.
+
+Standalone Studio accepts plugin installation, removal, restart and rescans only from the same computer. Its local loader starts enabled programs and extracts ZIP files from `plugins.dir` on startup and rescan. Only put trusted bundles there. Standalone Studio checks manifests and archive paths but does not verify publisher signatures. Set `plugins.enabled` to `false` to disable automatic loading.
+
+Use `inference.kinds` for model discovery and the matching `oaiy.inference.<kind>` capability for each declared kind. Plugins may define a new kind such as `reranker`. The gateway routes LLM requests through the standard chat and completion endpoints. For other kinds, declare the generation API under `api.routes` and advertise its operations. A model listing alone does not add an HTTP handler.
+
+### Loopback HTTP Transport
+
+Stdio JSON-RPC 2.0 handles lifecycle (`plugin.init`, `plugin.health`, `connector.request`, `plugin.shutdown`), while high-bandwidth and streaming traffic (SSE tokens, MJPEG, fMP4, WebM, PCM audio, 64 MiB uploads) flows over a **private loopback HTTP/1.1 server**:
+
+1. The host generates a fresh per-launch secret `OAIY_PLUGIN_HTTP_TOKEN` and passes it in the plugin's scrubbed environment (alongside `OAIY_PLUGIN_ID`, `OAIY_PLUGIN_DATA_DIR`, `OAIY_ENGINES_DIR`, `OAIY_MODELS_DIR`, `OAIY_CONFIG_ROOT`, `OAIY_PLUGIN_BROKER_URL`, `OAIY_PLUGIN_BROKER_TOKEN`, and — **only** when `oaiy.gateway.call` is declared — `OAIY_GATEWAY_URL` and `OAIY_GATEWAY_KEY`).
+2. During `plugin.init`, the plugin binds `127.0.0.1:0`, enforces `Authorization: Bearer <OAIY_PLUGIN_HTTP_TOKEN>` on every HTTP request, and returns its address in the JSON-RPC result:
+   ```json
+   {
+     "protocolVersion": 1,
+     "httpEndpoint": { "addr": "127.0.0.1:54321" },
+     "models": [{ "id": "my-custom-llm", "type": "llm", "loaded": true }]
+   }
+   ```
+3. The host strictly verifies that `httpEndpoint.addr` is a loopback `IP:port` with a non-zero port (preventing SSRF to LAN/metadata/external addresses).
+
+### Capabilities
+
+| Capability | What it permits |
+|---|---|
+| `oaiy.api.route` | Mount custom HTTP / streaming route prefixes declared in `api.routes` |
+| `oaiy.inference.<kind>` | Register models and handle inference for `<kind>` (`llm`, `image`, `video`, `reranker`, `speech`, `music`, `sound`, `model3d`, `embeddings`) |
+| `oaiy.gateway.call` | Receive `OAIY_GATEWAY_URL` / `OAIY_GATEWAY_KEY` to call back into OAIY's default LLM, TTS, or Image endpoints |
+| `oaiy.gpu.lease` | Coordinate VRAM leases with OAIY's GPU broker (`/api/plugins/gpu/acquire` and `/release`) |
+
+### `api` Section (Custom HTTP / Streaming Routes)
+
+```json
+"api": {
+  "transport": "loopback_http",
+  "routes": [
+    {
+      "prefix": "/ext/my-plugin",
+      "methods": ["GET", "POST"],
+      "streaming": true,
+      "auth": "gateway",
+      "queryKeyAuth": false,
+      "description": "Custom endpoints exposed through OAIY's gateway",
+      "operations": [
+        { "method": "GET", "path": "/ext/my-plugin/ping", "description": "Health check" }
+      ]
+    }
+  ]
+}
+```
+
+- **Prefix rules**: must start with `/v1/` or `/ext/<plugin-id>`, contain no `..`, `?`, `#`, whitespace, or control chars, and cannot shadow reserved core routes (`/health`, `/v1/discovery`, `/.well-known`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/files`, `/api`).
+- **Zero-buffering streaming**: responses with `text/event-stream`, `multipart/x-mixed-replace`, `video/*`, `audio/pcm`, or `Transfer-Encoding: chunked` stream chunk-by-chunk straight to callers.
+- **Discovery & auth**: mounted routes inherit OAIY's gateway Bearer API key + CORS gates (with optional `queryKeyAuth: true` for browser `<video>` / `<img>` / `EventSource` `?key=` auth) and appear automatically in `GET /v1/discovery`. Use a separate `auth: "open"` route for public static files. A nested route owns its subtree, including its method restrictions.
+
+### `inference` Section (Custom LLMs, Media & GPU Leases)
+
+```json
+"inference": {
+  "kinds": ["llm"],
+  "modelCatalog": "catalog.json",
+  "gpu": {
+    "needsLease": true,
+    "defaultVramGb": 8.0,
+    "canUnload": true,
+    "devicePolicy": "auto"
+  },
+  "endpoints": {
+    "health": "/health",
+    "models": "/v1/models",
+    "chat": "/v1/chat/completions",
+    "completions": "/v1/completions",
+    "unload": "/internal/unload"
+  }
+}
+```
+
+- **LLM routing**: models advertised by an `inference.kinds: ["llm"]` plugin appear in `GET /v1/models` and `GET /v1/discovery`. Calls to `POST /v1/chat/completions` or `POST /v1/completions` naming that model (or `"plugin:<id>/<model>"`) stream directly to the plugin without launching `oaiy-llm-server`. When names collide, the built-in model keeps the short name and the plugin model uses its qualified name. The Studio Playground lists plugin LLMs under their provider.
+- **Model catalog**: an optional `modelCatalog` (plain relative path confined to the plugin bundle) merges its `models[]` download cards directly into OAIY Studio's Get Models catalog (`GET /api/downloads`).
+- **GPU lease broker & unload**: when `gpu.canUnload` is `true`, Studio invokes `POST <endpoints.unload>` to reclaim VRAM when another model needs the shared GPU, or on `POST /api/plugins/:id/unload`.
+
+### Reference Plugins in This Repo
+
+- **`examples/plugins/template-llm/`** — minimal Python template demonstrating custom LLM inference (buffered + streaming SSE), custom `/ext/template-llm/*` routes, `catalog.json`, and `/internal/unload`.
+
+### Studio Control API Endpoints
+
+| Route | What |
+|---|---|
+| `GET /api/plugins` | List Desktop-verified and standalone Studio plugins, routes, models, and GPU leases |
+| `POST /api/plugins/install` | Install a ZIP from an upload or local path |
+| `DELETE /api/plugins/:id` | Remove a standalone plugin bundle |
+| `POST /api/plugins/rescan` | Rescan `plugins.dir` (default `plugins/`) and start/stop standalone plugins |
+| `POST /api/plugins/:id/restart` | Restart a standalone Studio plugin |
+| `POST /api/plugins/:id/unload` | Ask a `canUnload` inference plugin to release GPU VRAM (`/internal/unload`) |
+| `GET /api/logs?source=plugins` | Stream plugin supervisor and child logs |

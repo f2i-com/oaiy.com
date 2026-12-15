@@ -47,6 +47,33 @@ fn entry(id: &str) -> Option<&'static Json> {
     entries().iter().find(|e| str_or(e, "id", "") == id)
 }
 
+/// Built-in catalog entries plus any `inference.modelCatalog` entries from active schemaVersion 5 plugins.
+fn all_entries(studio: &Studio) -> Vec<Json> {
+    let mut out: Vec<Json> = entries().to_vec();
+    let mut seen: std::collections::HashSet<String> = out
+        .iter()
+        .map(|e| str_or(e, "id", "").to_string())
+        .collect();
+    for pe in studio.plugins.catalog_entries() {
+        let id = str_or(&pe, "id", "").to_string();
+        if !id.is_empty() && seen.insert(id) {
+            out.push(pe);
+        }
+    }
+    out
+}
+
+fn entry_for(studio: &Studio, id: &str) -> Option<Json> {
+    if let Some(e) = entry(id) {
+        return Some(e.clone());
+    }
+    studio
+        .plugins
+        .catalog_entries()
+        .into_iter()
+        .find(|e| str_or(e, "id", "") == id)
+}
+
 fn strings(v: Option<&Json>) -> Vec<String> {
     v.and_then(Json::as_array).unwrap_or(&[]).iter().filter_map(Json::as_str).map(str::to_string).collect()
 }
@@ -1019,12 +1046,12 @@ impl Downloads {
         if self.closed() {
             return Err(STOPPING.into());
         }
-        let e = entry(id).ok_or_else(|| format!("no model {id} in the catalog"))?;
+        let e = entry_for(studio, id).ok_or_else(|| format!("no model {id} in the catalog"))?;
         if let Some(t) = token.as_deref() {
             check_token(t.trim())?;
         }
         let dir = chosen_dir(studio, dir)?;
-        let mut ids: Vec<String> = strings(e.get("needs")).into_iter().filter(|n| entry(n).is_some_and(|x| !installed(x, &dir))).collect();
+        let mut ids: Vec<String> = strings(e.get("needs")).into_iter().filter(|n| entry_for(studio, n).is_some_and(|x| !installed(&x, &dir))).collect();
         ids.push(id.to_string());
         {
             let mut list = self.list.lock().unwrap_or_else(|p| p.into_inner());
@@ -1235,17 +1262,17 @@ impl Downloads {
 
     /// Add a downloaded model to the model list again.
     pub fn add_again(&self, studio: &Arc<Studio>, id: &str, dir: Option<PathBuf>) -> Result<Json, String> {
-        let e = entry(id).ok_or_else(|| format!("no model {id} in the catalog"))?;
+        let e = entry_for(studio, id).ok_or_else(|| format!("no model {id} in the catalog"))?;
         let dir = dir.unwrap_or_else(|| default_dir(studio));
-        if !installed(e, &dir) {
-            return Err(format!("{} is not downloaded in {}", str_or(e, "name", id), dir.display()));
+        if !installed(&e, &dir) {
+            return Err(format!("{} is not downloaded in {}", str_or(&e, "name", id), dir.display()));
         }
         let _adding = self.adding.lock().unwrap_or_else(|p| p.into_inner());
         if self.closed() {
             return Err(STOPPING.into());
         }
-        let added = register(studio, e, &dir)?;
-        studio.log.push(format!("added {} again from {}", str_or(e, "name", id), dir.display()));
+        let added = register(studio, &e, &dir)?;
+        studio.log.push(format!("added {} again from {}", str_or(&e, "name", id), dir.display()));
         Ok(Json::obj([("added", Json::Arr(added.iter().map(Json::str).collect()))]))
     }
 
@@ -1255,7 +1282,7 @@ impl Downloads {
         let cfg = studio.config();
         let list = self.list.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let elsewhere = remembered_dirs(studio);
-        let models: Vec<Json> = entries()
+        let models: Vec<Json> = all_entries(studio)
             .iter()
             .map(|e| {
                 let id = str_or(e, "id", "");
@@ -1312,7 +1339,28 @@ impl Downloads {
             ("token_host", Json::Bool(self.token_hosted())),
             // (the host has none and this computer's environment does: said on the page, which cannot show or change it)
             ("token_env", Json::Bool(self.token_is_environments())),
-            ("groups",catalog().get("groups").cloned().unwrap_or(Json::Arr(Vec::new()))),
+            ("groups", {
+                let mut groups: Vec<Json> = catalog().get("groups").and_then(Json::as_array).map(|a| a.to_vec()).unwrap_or_default();
+                let mut seen: std::collections::HashSet<String> = groups.iter().map(|g| str_or(g, "id", "").to_string()).collect();
+                for pg in studio.plugins.catalog_groups() {
+                    let id = str_or(&pg, "id", "").to_string();
+                    if !id.is_empty() && seen.insert(id) {
+                        groups.push(pg);
+                    }
+                }
+                for m in &models {
+                    let g = str_or(m, "group", "").to_string();
+                    if !g.is_empty() && seen.insert(g.clone()) {
+                        let mut chars = g.chars();
+                        let label = match chars.next() {
+                            Some(c) => format!("{}{}", c.to_ascii_uppercase(), chars.as_str()),
+                            None => g.clone(),
+                        };
+                        groups.push(Json::obj([("id", Json::str(&g)), ("name", Json::str(label)), ("about", Json::str("Plugin-provided models."))]));
+                    }
+                }
+                Json::Arr(groups)
+            }),
             ("models", Json::Arr(models)),
         ])
     }
@@ -1323,13 +1371,13 @@ impl Downloads {
     /// bytes of each, the folder's free space, and the models it needs that are not here yet. Asks Hugging Face for
     /// the files' list (`token`: as for [`Downloads::start`]).
     pub fn plan_of(&self, studio: &Studio, id: &str, token: Option<String>, dir: Option<PathBuf>) -> Result<Json, String> {
-        let e = entry(id).ok_or_else(|| format!("no model {id} in the catalog"))?;
+        let e = entry_for(studio, id).ok_or_else(|| format!("no model {id} in the catalog"))?;
         // (the folder the download would go to: the one the page has in its box, saved or not, else where downloads go;
         // as Download takes it, `~` its home folder, refused where it is not a full path)
         let dir = chosen_dir(studio, dir)?;
         let cfg = studio.config();
         let token = self.token_for(&cfg, token.as_deref())?;
-        let files = plan(&cfg, e, &dir, token.as_deref()).map_err(|e| self.in_host_words(e))?;
+        let files = plan(&cfg, &e, &dir, token.as_deref()).map_err(|e| self.in_host_words(e))?;
         let here = library::scan(&library::roots(&studio.root, &cfg, &dir));
         // Each file: in place, on this computer elsewhere, on a computer on the network, or to download.
         let mut said: Vec<(&'static str, Option<String>, Option<bool>)> = files
@@ -1394,10 +1442,10 @@ impl Downloads {
                 Json::obj(o)
             })
             .collect();
-        let needs: Vec<Json> = strings(e.get("needs")).into_iter().filter(|n| entry(n).is_some_and(|x| !installed(x, &dir))).map(Json::str).collect();
+        let needs: Vec<Json> = strings(e.get("needs")).into_iter().filter(|n| entry_for(studio, n).is_some_and(|x| !installed(&x, &dir))).map(Json::str).collect();
         Ok(Json::obj([
             ("id", Json::str(id)),
-            ("name", Json::str(str_or(e, "name", id))),
+            ("name", Json::str(str_or(&e, "name", id))),
             ("gated", Json::Bool(e.get("gated").and_then(Json::as_bool).unwrap_or(false))),
             ("token", Json::Bool(token.is_some())),
             ("dir", Json::str(dir.to_string_lossy())),
@@ -1482,15 +1530,15 @@ impl Downloads {
     }
 
     fn run(&self, studio: &Arc<Studio>, id: &str) {
-        let Some(e) = entry(id) else { return };
-        let name = str_or(e, "name", id).to_string();
+        let Some(e) = entry_for(studio, id) else { return };
+        let name = str_or(&e, "name", id).to_string();
         let dir = self.list.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|d| d.id == id).map(|d| d.dir.clone()).unwrap_or_else(|| default_dir(studio));
         self.update(id, |d| {
             d.status = "downloading";
             d.file = "listing the files".into();
         });
         studio.log.push(format!("downloading {name} into {}", dir.display()));
-        let fetched = if self.closed() { Ok(Want::Pause) } else { self.fetch(studio, e, &dir) };
+        let fetched = if self.closed() { Ok(Want::Pause) } else { self.fetch(studio, &e, &dir) };
         // (paused or cancelled, then asked for again before the pause was seen: its turn again, not left paused, nor
         // cancelled once what it had is gone)
         let again = || !self.closed() && self.wanted(id) == Want::Run;
@@ -1512,8 +1560,8 @@ impl Downloads {
                 }
                 // (a model downloaded and added before, with a file of it fetched again by Resume, is in the settings
                 // already: completed there, not added again (register_in))
-                let already = configured_here(studio, e, &dir);
-                let registered = register(studio, e, &dir);
+                let already = configured_here(studio, &e, &dir);
+                let registered = register(studio, &e, &dir);
                 drop(adding);
                 match registered {
                     Ok(added) => {
@@ -2080,6 +2128,16 @@ fn section_name(section: &str) -> &str {
 /// Adds what the entry names to the model list, as the Models page's Add does: the first a model, each after it added
 /// to that model (a part of it: a GGUF's vision projector, a Qwen Image model's base, text encoder and vision tower).
 fn register(studio: &Arc<Studio>, e: &Json, dir: &Path) -> Result<Vec<String>, String> {
+    // Plugin-supplied catalog models are discovered dynamically by their plugin from `OAIY_MODELS_DIR`
+    // (no core `oaiy-studio` registry entry is required unless core already recognizes the model).
+    if !str_or(e, "plugin", "").is_empty() {
+        let root = studio.root.clone();
+        if let Ok((added, _)) = studio.update_config(|cfg| register_in(cfg, e, dir, &root).map_err(|err| (400, err))) {
+            return Ok(added);
+        }
+        let label = str_or(e, "name", str_or(e, "id", "plugin model"));
+        return Ok(vec![format!("{label} (plugin)")]);
+    }
     // (on the settings as they are now, under the save's lock: a save beside it neither loses this nor is lost)
     let root = studio.root.clone();
     studio.update_config(|cfg| register_in(cfg, e, dir, &root).map_err(|e| (400, e))).map(|(added, _)| added).map_err(|(_, e)| e)

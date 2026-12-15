@@ -327,9 +327,12 @@ export function verifyAndUnpackLockedPack({
   }
 
   if (signatureEnvelope) {
+    if (lockEntry.signatureKeyId !== undefined && signatureEnvelope.keyId !== lockEntry.signatureKeyId) {
+      throw new Error(`${runtimeId}: runtime-manifest.sig signing key does not match lock signatureKeyId`);
+    }
     const sigRes = verifyDetachedEd25519(manifestBytes, signatureEnvelope, trustedKeys, revokedKeyIds);
     if (!sigRes.valid) throw new Error(`${runtimeId}: runtime-manifest.sig invalid: ${sigRes.reason}`);
-  } else if (requireSignature) {
+  } else if (requireSignature || lockEntry.signatureKeyId !== undefined) {
     throw new Error(`${runtimeId}: runtime-manifest.sig required but missing`);
   }
 
@@ -338,6 +341,9 @@ export function verifyAndUnpackLockedPack({
   if (manifest.runtimeId !== runtimeId) throw new Error(`${runtimeId}: manifest runtimeId mismatch (${manifest.runtimeId})`);
   if (manifest.runtimeVersion !== lockEntry.version) {
     throw new Error(`${runtimeId}: manifest version ${manifest.runtimeVersion} != lock ${lockEntry.version}`);
+  }
+  if (lockEntry.licenseVersion !== undefined && manifest.licenseVersion !== lockEntry.licenseVersion) {
+    throw new Error(`${runtimeId}: signed manifest licenseVersion does not match lock licenseVersion`);
   }
   if (manifest.adapterApiVersion !== lockEntry.adapterApiVersion || manifest.adapterApiVersion !== 1) {
     throw new Error(`${runtimeId}: adapterApiVersion mismatch (${manifest.adapterApiVersion})`);
@@ -416,7 +422,8 @@ export async function embedSoftnExtensions(
   const runtimePrefix = findContainerRuntimePrefix(softnDir);
   if (!runtimePrefix) return null;
 
-  const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+  const lockBytes = fs.readFileSync(lockPath);
+  const lock = JSON.parse(lockBytes.toString('utf8'));
   if (lock.lockVersion !== 1) throw new Error(`Unsupported extensions lockVersion ${lock.lockVersion}`);
   if (lock.registry?.repository !== PINNED_EXTENSION_REPO_URL) {
     throw new Error(`Lockfile registry.repository must be ${PINNED_EXTENSION_REPO_URL}`);
@@ -573,7 +580,7 @@ export async function embedSoftnExtensions(
     count: staged.length,
     files: totalFiles,
     bytes: totalBytes,
-    lock_sha256: sha256Hex(fs.readFileSync(lockPath)),
+    lock_sha256: sha256Hex(lockBytes),
     catalogue_sha256: sha256Hex(catBytes),
     runtimes: Object.fromEntries(
       staged.map((s) => [
@@ -601,8 +608,13 @@ export function extensionsCurrent(softnDir, { lockPath = DEFAULT_LOCK_PATH, core
   if (coreOnly) return !fs.existsSync(extDir);
   if (!fs.existsSync(catPath)) return false;
   try {
-    const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-    const cat = JSON.parse(fs.readFileSync(catPath, 'utf8'));
+    // Reverify even identical archives if the approved signer or licence has changed.
+    const stamp = JSON.parse(fs.readFileSync(path.join(softnDir, 'SOURCE.json'), 'utf8')).extensions;
+    const lockBytes = fs.readFileSync(lockPath);
+    const catBytes = fs.readFileSync(catPath);
+    if (stamp?.lock_sha256 !== sha256Hex(lockBytes) || stamp.catalogue_sha256 !== sha256Hex(catBytes)) return false;
+    const lock = JSON.parse(lockBytes.toString('utf8'));
+    const cat = JSON.parse(catBytes.toString('utf8'));
     const expected = Object.entries(lock.runtimes ?? {}).filter(([, e]) => e?.enabled !== false);
     const actualKeys = Object.keys(cat.runtimes ?? {});
     if (actualKeys.length !== expected.length) return false;

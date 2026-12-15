@@ -79,8 +79,13 @@ export default defineConfig({
   // Code the Agent shares with the flow editor and the providers origin (../shared, plain TypeScript).
   resolve: { alias: { '@oaiy/shared': sharedDir } },
   // One fixed port, so a local server (OAIY) can allow the Agent by its origin, http://localhost:5317.
-  // src-tauri/target is Cargo's: its files are locked while it builds the desktop app.
-  server: { port: 5317, strictPort: true, headers: isolation, watch: { ignored: ['**/src-tauri/**'] }, fs: { allow: [searchForWorkspaceRoot(process.cwd()), sharedDir] } },
+  // Watchers on Windows can lock Cargo outputs and prevent the SoftN installer
+  // from renaming its staged directories while the dev server is running.
+  server: {
+    port: 5317, strictPort: true, headers: isolation,
+    watch: { ignored: ['**/src-tauri/**', '**/.softn-install-*', '**/.softn-fetch-*-*'] },
+    fs: { allow: [searchForWorkspaceRoot(process.cwd()), sharedDir] },
+  },
   preview: { port: 5317, strictPort: true, headers: isolation },
   worker: { format: 'es' },
   build: {

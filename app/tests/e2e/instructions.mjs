@@ -99,6 +99,11 @@ async function answer(req, res, route) {
   });
   if (process.env.E2E_DEBUG) console.log(`     (${kind} on ${route}: "${user.slice(0, 40)}", ${body.messages.length} messages)`);
   if (kind === 'call') return res.end(chunks('Yes, we are open on Saturday.') + end());
+  // Local models discover most tools on demand. Ask for the actual catalogue so that
+  // both the presence and the absence of business tools are checked in this mode too.
+  if (kind === 'own' && steps === 0 && user.endsWith('List your tools.') && asked.at(-1).tools.includes('find_tools')) {
+    return res.end(end([{ name: 'find_tools', input: { query: '' } }]));
+  }
   if (/Think it over/.test(user) && steps === 0) {
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
     res.write(sse({ choices: [{ index: 0, delta: { reasoning_content: 'Let me think about this.' } }] }));
@@ -275,7 +280,14 @@ async function ask(page, text) {
     throw new Error(`${error.message}; the chat said: ${said}; the desktop was last asked: ${desktopSeen.filter((p) => !/events|leases|voice/.test(p)).slice(-6).join(', ')}`);
   });
   await idle(page);
-  return asked.slice(from).find((a) => a.kind === 'own');
+  const [first, next] = asked.slice(from).filter((a) => a.kind === 'own');
+  if (text !== 'List your tools.' || !first.tools.includes('find_tools')) return first;
+  const result = JSON.parse(next?.messages ?? '[]').findLast((m) => m.role === 'tool');
+  const catalogue = result && textOf(result);
+  expect(catalogue?.includes('Your other tools:') && catalogue.includes('Call find_tools with a task'), 'find_tools did not return the full catalogue');
+  const discovered = [...catalogue.matchAll(/(?:^|; |: )([\w.-]+) \(/gm)].map((match) => match[1]);
+  expect(discovered.length > 0, 'empty tool catalogue');
+  return { ...first, tools: [...first.tools, ...discovered] };
 }
 /** The chat's last note, once it says what `pattern` matches. */
 async function noteSaying(page, pattern) {
@@ -513,7 +525,7 @@ try {
   await check('"None" gives it no instructions of the person\'s; with no limit a step thinks at most half of what it may write; off, not at all', async () => {
     await setInstructions(page, 'none', undefined, true);
     await setSettings(page, { unlimited: true });
-    const step = await ask(page, 'Hello again.');
+    const step = await ask(page, 'List your tools.');
     expect(!step.system.includes('<user_instructions>'), step.system.slice(-600));
     expect(same(step.thinking, { type: 'enabled', budget_tokens: Math.floor(step.maxTokens / 2) }) && step.maxTokens === 16_384, JSON.stringify([step.thinking, step.maxTokens]));
     // (its business tools on again: all of OAIY's tools are back)

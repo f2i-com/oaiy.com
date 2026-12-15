@@ -31,6 +31,14 @@ fn body(req: &Request) -> Result<Json, String> {
     Json::parse(&req.body).map_err(|e| format!("request body: {e}"))
 }
 
+fn plugin_management(studio: &Studio, local: bool) -> Result<(), &'static str> {
+    crate::plugins::require_standalone(studio)?;
+    if !local {
+        return Err("Manage plugins from Studio on the computer running OAIY.");
+    }
+    Ok(())
+}
+
 /// Hosts this listener answers to: its own address, `localhost` and loopback
 /// on its port, and the configured host.
 pub fn allowed_host(host: &str, port: u16, configured: &str) -> bool {
@@ -89,6 +97,19 @@ pub fn gate(studio: &Studio, req: &Request, port: u16, peer_loopback: bool) -> O
             return refuse(401, "this control port needs the gateway API key");
         }
     }
+    // Reject changes to executable plugins before reading an upload. Listing,
+    // unloading and the separately authenticated GPU broker stay available.
+    let manages_plugins = match (req.method.as_str(), route) {
+        ("POST", "/api/plugins/install" | "/api/plugins/rescan") => true,
+        ("POST", path) => path.starts_with("/api/plugins/") && path.ends_with("/restart"),
+        ("DELETE", path) => path.starts_with("/api/plugins/"),
+        _ => false,
+    };
+    if manages_plugins {
+        if let Err(why) = plugin_management(studio, local) {
+            return refuse(403, why);
+        }
+    }
     None
 }
 
@@ -129,13 +150,26 @@ pub fn handle(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream) -> io::Res
     if let Some(rest) = route.strip_prefix("/api/play/") {
         // The playground: every target, no key, local references allowed.
         let (target, sub) = rest.split_once('/').map_or((rest, String::new()), |(t, s)| (t, format!("/{s}")));
+        // Any active schemaVersion 5 plugin route under `/v1/<target>` is proxied directly as trusted!
+        let plugin_path = format!("/v1/{target}{sub}");
+        if let Some(pm) = studio.plugins.match_route(method, &plugin_path) {
+            let qs = req.path.split_once('?').map_or(String::new(), |(_, q)| format!("?{q}"));
+            let forwarded = Request::new(method, &format!("{plugin_path}{qs}"), req.headers().to_vec(), req.body.clone());
+            return gateway::proxy_plugin_route(studio, &forwarded, w, pm, true);
+        }
         let target = match target {
             "chat" | "completions" | "models" | "images" | "edits" | "videos" | "speech" | "voices" | "music" | "sound" | "model3d" | "health" => target,
             _ => return err(w, 404, "unknown playground target"),
         };
         if matches!(target, "chat" | "completions") {
-            if let Some(why) = not_a_model_here(&cfg, &req.body) {
-                return err(w, 404, &why);
+            let plugin_model = Json::parse(&req.body)
+                .ok()
+                .and_then(|b| b.get("model").and_then(Json::as_str).map(str::to_string))
+                .is_some_and(|m| studio.plugins.find_inference_plugin("llm", &m).is_some());
+            if !plugin_model {
+                if let Some(why) = not_a_model_here(&cfg, &req.body) {
+                    return err(w, 404, &why);
+                }
             }
         }
         let m = Matched { target: target.into(), spec: "openai".into(), rest: sub };
@@ -155,7 +189,18 @@ pub fn handle(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream) -> io::Res
         }
         // (the settings with their version, which a save of them sends back, and their secrets said to be set, not said)
         ("GET", "/api/config") => Ok(studio.config_for_page()),
-        ("PUT" | "POST", "/api/config") => body(req).map_err(|e| (400, e)).and_then(|v| studio.save_config_from(v)).map(|_| studio.config_for_page()),
+        ("PUT" | "POST", "/api/config") => body(req).map_err(|e| (400, e)).and_then(|mut v| {
+            // Remote settings edits cannot redirect the next automatic scan.
+            if plugin_management(studio, local).is_err() {
+                if let Json::Obj(fields) = &mut v {
+                    fields.retain(|(key, _)| key != "plugins");
+                    if let Some(plugins) = cfg.get("plugins") {
+                        fields.push(("plugins".into(), plugins.clone()));
+                    }
+                }
+            }
+            studio.save_config_from(v)
+        }).map(|_| studio.config_for_page()),
         ("POST", "/api/config/reset-routes") => studio
             .update_config(|next| {
                 let defaults = config::default_json();
@@ -178,6 +223,7 @@ pub fn handle(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream) -> io::Res
                 Some("llm") => &studio.llm.log,
                 Some("egpu") => &studio.egpu.log,
                 Some("media") => &studio.media.log,
+                Some("plugins") => &studio.plugins.log,
                 _ => &studio.log,
             };
             Ok(Json::obj([("lines", ring.since(after))]))
@@ -357,6 +403,114 @@ pub fn handle(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream) -> io::Res
             })?;
             Ok(studio.downloads.state(studio))
         }),
+        ("GET", "/api/plugins") => Ok(Json::obj([
+            ("plugins", studio.plugins.status_json()),
+            ("management_notice", plugin_management(studio, local).err().map_or(Json::Null, Json::str)),
+        ])),
+        ("POST", "/api/plugins/rescan") => {
+            studio.plugins.sync_local(studio);
+            Ok(Json::obj([("plugins", studio.plugins.status_json())]))
+        }
+        ("POST", "/api/plugins/install") => {
+            let ct_raw = req.header("content-type").unwrap_or("");
+            let ct = ct_raw.to_ascii_lowercase();
+            let zip_bytes: Result<Vec<u8>, (u16, String)> = if ct.starts_with("multipart/form-data") {
+                crate::api::multipart::parse(ct_raw, &req.body)
+                    .map_err(|e| (400, e))
+                    .and_then(|parts| {
+                        parts
+                            .into_iter()
+                            .find(|p| p.filename.is_some() || p.name == "file" || p.name == "plugin")
+                            .map(|p| p.data)
+                            .ok_or_else(|| (400, "multipart upload must include a .zip plugin file".into()))
+                    })
+            } else if ct.starts_with("application/json") {
+                body(req).map_err(|e| (400, e)).and_then(|b| {
+                    let raw_path = str_or(&b, "path", "").trim().to_string();
+                    if raw_path.is_empty() {
+                        return Err((400, "path to a local .zip plugin file is required".into()));
+                    }
+                    let p = PathBuf::from(&raw_path);
+                    if !p.is_file() {
+                        return Err((400, format!("plugin ZIP not found at {}", p.display())));
+                    }
+                    std::fs::read(&p).map_err(|e| (400, format!("cannot read {}: {e}", p.display())))
+                })
+            } else if !req.body.is_empty() {
+                Ok(req.body.clone())
+            } else {
+                Err((400, "upload a plugin .zip file (application/zip, multipart/form-data, or {\"path\": ...})".into()))
+            };
+            zip_bytes.and_then(|bytes| {
+                studio
+                    .plugins
+                    .install_zip_bytes(studio, &bytes)
+                    .map(|inst| {
+                        Json::obj([
+                            ("ok", Json::Bool(true)),
+                            (
+                                "installed",
+                                Json::obj([
+                                    ("id", Json::str(&inst.id)),
+                                    ("name", Json::str(&inst.name)),
+                                    ("version", Json::str(&inst.version)),
+                                    ("replaced", Json::Bool(inst.replaced)),
+                                ]),
+                            ),
+                            ("plugins", studio.plugins.status_json()),
+                        ])
+                    })
+                    .map_err(|e| (400, e))
+            })
+        }
+        ("DELETE", r) if r.strip_prefix("/api/plugins/").is_some_and(|id| !id.is_empty() && !id.contains('/')) => {
+            let id = r.strip_prefix("/api/plugins/").unwrap_or_default();
+            studio
+                .plugins
+                .uninstall_local(studio, id)
+                .map(|()| Json::obj([("ok", Json::Bool(true)), ("plugins", studio.plugins.status_json())]))
+                .map_err(|e| (400, e))
+        }
+        ("POST", r) if r.strip_prefix("/api/plugins/").and_then(|x| x.strip_suffix("/restart")).is_some_and(|id| !id.is_empty() && !id.contains('/')) => {
+            let id = r.strip_prefix("/api/plugins/").and_then(|x| x.strip_suffix("/restart")).unwrap_or_default();
+            studio.plugins.restart_local(studio, id)
+                .map(|()| Json::obj([("plugins", studio.plugins.status_json())]))
+                .map_err(|e| (400, e))
+        }
+        ("POST", r) if r.strip_prefix("/api/plugins/").and_then(|x| x.strip_suffix("/unload")).is_some_and(|id| !id.is_empty() && !id.contains('/')) => {
+            let id = r.strip_prefix("/api/plugins/").and_then(|x| x.strip_suffix("/unload")).unwrap_or_default();
+            studio.plugins.unload_plugin(id, "requested via control UI").map_err(|e| (400, e))
+        }
+        // A per-launch credential may only manage the declaring plugin's own GPU lease.
+        ("POST", "/api/plugins/gpu/acquire" | "/api/plugins/gpu/release") => {
+            let tok = req.header("x-oaiy-broker-token").unwrap_or("");
+            body(req).map_err(|e| (400, e)).and_then(|b| {
+                let pid = str_or(&b, "plugin_id", "").trim();
+                if !studio.plugins.broker_authorized(pid, tok) {
+                    return Err((401, "invalid plugin broker credential".into()));
+                }
+                if route.ends_with("/release") {
+                    let released = studio.plugins.release_gpu_lease(pid);
+                    return Ok(Json::obj([("ok", Json::Bool(true)), ("released", Json::Bool(released))]));
+                }
+                let device = str_or(&b, "device", "gpu0").trim();
+                let vram_gb = b.get("vram_gb").and_then(Json::as_f64).unwrap_or(0.0);
+                let policy = str_or(&b, "device_policy", "auto");
+                if policy == "pause_llm" && studio.llm.is_running() && !crate::media::pinned(&cfg) {
+                    studio.llm.stop();
+                }
+                if policy != "coexist" {
+                    studio.media.let_go_local();
+                }
+                let lease = studio.plugins.acquire_gpu_lease(pid, device, vram_gb);
+                Ok(Json::obj([
+                    ("ok", Json::Bool(true)),
+                    ("plugin_id", Json::str(&lease.plugin_id)),
+                    ("device", Json::str(&lease.device)),
+                    ("vram_gb", Json::Num(lease.vram_gb)),
+                ]))
+            })
+        }
         ("GET", "/api/browse") => crate::system::browse(req.query("path").as_deref()).map_err(|e| (400, e)),
         ("POST", "/api/detect") => body(req).map_err(|e| (400, e)).and_then(|b| {
             let path = PathBuf::from(str_or(&b, "path", ""));
@@ -724,6 +878,36 @@ mod tests {
         assert!(!allowed_host("localhost", 7860, "127.0.0.1"));
         assert!(allowed_host("192.168.1.20:7860", 7860, "0.0.0.0"));
         assert!(!allowed_host("192.168.1.20:9999", 7860, "0.0.0.0"));
+    }
+
+    #[test]
+    fn executable_plugins_are_managed_only_by_a_local_standalone_studio() {
+        let root = std::env::temp_dir().join(format!("oaiy-plugin-gate-{}", std::process::id()));
+        let cfg = Json::parse(br#"{"ui":{"host":"0.0.0.0"},"gateway":{"api_key":"test-key"}}"#).unwrap();
+        let standalone = Studio::for_test(&root, cfg.clone());
+        let hosted = Studio::for_test(&root, cfg).hosted_by(crate::HostPages {
+            key: String::new(), serves: Arc::new(|_| false),
+        });
+        let status = |studio: &Studio, method: &str, path: &str, local: bool| {
+            let host = if local { "localhost:7860" } else { "192.168.1.20:7860" };
+            let headers = vec![("Host".into(), host.into()), ("Authorization".into(), "Bearer test-key".into())];
+            gate(studio, &Request::new(method, path, headers, Vec::new()), 7860, local).map(|r| r.status)
+        };
+        for (method, path) in [
+            ("POST", "/api/plugins/install"), ("POST", "/api/plugins/rescan"),
+            ("POST", "/api/plugins/demo/restart"), ("DELETE", "/api/plugins/demo"),
+        ] {
+            assert_eq!(status(&standalone, method, path, true), None, "{path}");
+            assert_eq!(status(&standalone, method, path, false), Some(403), "{path}");
+            assert_eq!(status(&hosted, method, path, true), Some(403), "{path}");
+        }
+        for (method, path) in [
+            ("GET", "/api/plugins"), ("POST", "/api/plugins/demo/unload"),
+            ("POST", "/api/plugins/gpu/acquire"), ("POST", "/api/plugins/gpu/release"),
+        ] {
+            assert_eq!(status(&hosted, method, path, true), None, "{path}");
+            assert_eq!(status(&standalone, method, path, false), None, "{path}");
+        }
     }
 
     /// A Playground chat naming a model this computer does not have (a paired computer's, by its name) is refused and

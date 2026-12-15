@@ -332,9 +332,9 @@ describe('a problem as the banner says it (B1)', () => {
 describe('the note beside the size picker when the pane is phone-sized (R2)', () => {
   it('says the width and that it is the phone layout at 768 px and under, and nothing above', () => {
     expect(PHONE_LAYOUT_MAX).toBe(768);
-    expect(fitNote(651)).toBe('651 px wide: phone layout');
-    expect(fitNote(768)).toBe('768 px wide: phone layout');
-    expect(fitNote(650.6)).toBe('651 px wide: phone layout');
+    expect(fitNote(651)).toBe('651 px · Phone layout');
+    expect(fitNote(768)).toBe('768 px · Phone layout');
+    expect(fitNote(650.6)).toBe('651 px · Phone layout');
     expect(fitNote(769)).toBe('');
     expect(fitNote(1366)).toBe('');
     // a pane that is not on screen has no width, and no note

@@ -523,6 +523,7 @@ async function main(): Promise<void> {
       }
     },
     open: (path, app) => openFromChat(path, app),
+    newApp: () => void startSoftn(),
     flag: (path, comment) => flagFromChat(path, comment),
     // Outreach's live card: its state, and pause, resume and stop (asked first), and its results.
     outreach: {
@@ -669,7 +670,12 @@ async function main(): Promise<void> {
   tree.moving = (from, to, move) => editor.move(from, to, move);
   editor.onMove = (path) => tree.select(path);
   const terminal = new TerminalPane(null as unknown as Vfs, gate);
-  const preview = new Preview(null as unknown as Vfs, () => project?.meta.id ?? 'none');
+  const startSoftn = () => newSoftnApp().catch((error: unknown) => notice(`Could not start the app: ${(error as Error).message}`));
+  const preview = new Preview(null as unknown as Vfs, () => project?.meta.id ?? 'none', {
+    create: startSoftn,
+    import: importSoftnFile,
+    export: (root) => void exportSoftn(root || '/', shownFiles ?? project).catch((error: unknown) => notice(`Could not export the app: ${(error as Error).message}`)),
+  });
   // An error while the person uses the app or page: one click asks the agent to fix it.
   preview.onFix = (target, problems) => {
     if (controller) {
@@ -2331,7 +2337,10 @@ async function main(): Promise<void> {
     }
   }
 
-  const EXAMPLE_ICONS: Record<string, string> = { notes: '📝', twenty48: '🔢', showcase: '📊', 'three-demo': '🧊', 'gpu-demo': '⚡', 'device-kit': '📷' };
+  const EXAMPLE_ICONS: Record<string, string> = {
+    notes: 'file-text', twenty48: 'hash', showcase: 'layers', 'three-demo': 'cube', 'gpu-demo': 'cpu', 'device-kit': 'camera',
+    'vanilla-js': 'braces', react: 'react', vue: 'vue', 'fullstack-sqlite': 'database',
+  };
 
   /**
    * A new SoftN app, from the task-list starter, a blank page or one of the
@@ -2339,6 +2348,7 @@ async function main(): Promise<void> {
    * folder (/softn new <folder>) it skips the dialog and uses the starter.
    */
   async function newSoftnApp(folder?: string): Promise<void> {
+    let destination = shownFiles ?? project;
     let choice: NewAppChoice | null;
     if (folder) {
       choice = { name: folder.split('/').filter(Boolean).pop() ?? 'app', start: 'starter', where: 'folder', folder };
@@ -2346,24 +2356,24 @@ async function main(): Promise<void> {
       const catalogue = await exampleCatalogue().catch(() => []);
       const web = catalogue.filter(e => e.tags.includes('web app') && e.tags.includes('starter'));
       choice = await newAppDialog({
-        projectName: project.meta.name,
+        projectName: destination.meta.name,
         folderProblem: (dir, start) => {
           const paths = catalogue.find(e => e.slug === start)?.files ?? (start === 'blank' ? SOFTN_BLANK : SOFTN_STARTER).map(([path]) => path);
-          return starterFolderProblem(project.vfs, dir, paths);
+          return starterFolderProblem(destination.vfs, dir, paths);
         },
         templates: [
-          { id: 'starter', name: 'Task list', description: 'A small working app: add, tick off and delete tasks.', icon: '☑' },
-          { id: 'blank', name: 'Blank', description: 'One page and an empty logic file.', icon: '◻' },
-          ...web.map(e => ({ id: e.slug, name: e.name, label: e.tags[0], description: `${e.name} · ${e.description}`, icon: '</>' })),
+          { id: 'starter', name: 'Task list', description: 'Add and complete tasks', icon: 'checklist' },
+          { id: 'blank', name: 'Blank', description: 'Start with an empty page', icon: 'file-plus' },
+          ...web.map(e => ({ id: e.slug, name: e.name, label: e.tags[0], description: e.description, icon: EXAMPLE_ICONS[e.slug] ?? 'code' })),
         ],
-        examples: catalogue.filter(e => !web.includes(e)).map(e => ({ id: e.slug, name: e.name, description: e.description, icon: EXAMPLE_ICONS[e.slug] ?? '◆' })),
+        examples: catalogue.filter(e => !web.includes(e)).map(e => ({ id: e.slug, name: e.name, description: e.description, icon: EXAMPLE_ICONS[e.slug] ?? 'app' })),
       });
     }
     if (!choice) return;
     const files: Array<[string, string | Uint8Array]> = choice.start === 'starter' ? SOFTN_STARTER : choice.start === 'blank' ? SOFTN_BLANK : await exampleBundle(choice.start);
     let root = '';
     if (choice.where === 'folder') {
-      const problem = starterFolderProblem(project.vfs, choice.folder, files.map(([path]) => path));
+      const problem = starterFolderProblem(destination.vfs, choice.folder, files.map(([path]) => path));
       if (problem) {
         chat.system(problem, 'error');
         return;
@@ -2372,6 +2382,7 @@ async function main(): Promise<void> {
     } else {
       if (!(await mayLeaveRun())) return;
       await openProject(await createProject(choice.name));
+      destination = project;
     }
     const prefix = root ? `${root}/` : '';
     for (const [path, data] of files) {
@@ -2385,19 +2396,23 @@ async function main(): Promise<void> {
           /* keep it as it is */
         }
       }
-      project.vfs.writeFile(`/${prefix}${path}`, content, { parents: true });
+      destination.vfs.writeFile(`/${prefix}${path}`, content, { parents: true });
     }
-    await project.flush();
-    const main = readManifest(project.vfs, root)?.main;
+    await destination.flush();
+    if (destination !== shownFiles) return;
+    const main = readManifest(destination.vfs, root)?.main;
     tree.select(`/${prefix}${typeof main === 'string' ? main : MAIN_PAGE}`);
     preview.setApp(root);
-    showPane('preview');
-    const from = choice.start === 'starter' ? 'a small task list to start from' : choice.start === 'blank' ? 'a blank page to start from' : `a copy of the ${choice.start} example`;
-    chat.system(`New SoftN app "${choice.name}" in ${appLabel(root)}: ${from}. Ask the agent to change it into what you want; the preview updates as it works. Export it with /softn export${root ? ` ${root}` : ''}.`);
+    if (narrow.matches) showView('preview');
+    else showPane('preview');
+    const from = choice.start === 'starter' ? 'the task list starter' : choice.start === 'blank' ? 'a blank page' : `a copy of the ${choice.start} example`;
+    chat.system(`New SoftN app "${choice.name}" in ${appLabel(root)} from ${from}. Preview updates as you edit.`);
   }
 
-  function pickApp(folder?: string): string | null {
-    const target = resolveApp(project.vfs, folder ?? (findApps(project.vfs).length > 1 ? preview.app : undefined));
+  function pickApp(folder?: string, source = project): string | null {
+    // The root app has the key ''. An explicit '/' distinguishes it from an omitted selection.
+    const selected = preview.target?.kind === 'app' && source === shownFiles ? preview.target.root || '/' : undefined;
+    const target = resolveApp(source.vfs, folder ?? selected);
     if (!target.ok) {
       chat.system(`${target.reason}. /softn new starts one; /softn import unpacks a .softn file.`, 'error');
       return null;
@@ -2405,23 +2420,26 @@ async function main(): Promise<void> {
     return target.root;
   }
 
-  async function exportSoftn(folder?: string): Promise<void> {
+  async function exportSoftn(folder?: string, source = project): Promise<void> {
     editor.flush();
-    const root = pickApp(folder);
+    const root = pickApp(folder, source);
     if (root === null) return;
-    const errors = [...checkProject(project.vfs, root), ...(await logicSyntax(project.vfs, root).catch(() => []))].filter((f) => f.level === 'error');
-    const name = downloadSoftn(project.vfs, root, project.meta.name);
+    const errors = [...checkProject(source.vfs, root), ...(await logicSyntax(source.vfs, root).catch(() => []))].filter((f) => f.level === 'error');
+    const name = downloadSoftn(source.vfs, root, source.meta.name);
     chat.system(errors.length ? `Exported ${appLabel(root)} as ${name}, but it has problems that will stop it loading:\n${formatFindings(errors)}` : `Exported ${appLabel(root)} as ${name}.`, errors.length ? 'error' : 'info');
   }
 
   function importSoftnFile(): void {
+    const destination = shownFiles ?? project;
     fileInput('.softn,.zip,application/zip', false, async (files) => {
       const file = files[0];
       try {
-        const imported = importSoftn(project.vfs, new Uint8Array(await file.arrayBuffer()), file.name);
-        await project.flush();
+        const imported = importSoftn(destination.vfs, new Uint8Array(await file.arrayBuffer()), file.name);
+        await destination.flush();
+        if (destination !== shownFiles) return;
         preview.setApp(imported.root);
-        showPane('preview');
+        if (narrow.matches) showView('preview');
+        else showPane('preview');
         tree.select(`/${imported.root}/manifest.json`);
         chat.system(`Imported "${imported.name}" into ${imported.root}/ (${imported.files} files). It is shown in the preview; the agent can read it, change it, or build a new app from it in another folder.`);
       } catch (error) {
@@ -2609,9 +2627,9 @@ A project can hold several apps, each in its own folder (any folder whose manife
     menuSep(),
     incognitoButton,
     menuSep(),
-    h('button', { title: 'Start a SoftN app: from a starter, a blank page or an example; in a new project or a folder of this one', onclick: () => newSoftnApp().catch((error: unknown) => chat.system(`Could not start the app: ${(error as Error).message}`, 'error')) }, icon('app'), 'New SoftN app'),
+    h('button', { title: 'Start a SoftN app in a new project or a folder of this one', onclick: startSoftn }, icon('app'), 'New SoftN app'),
     h('button', { title: 'Unpack a .softn file into a folder of this project', onclick: () => importSoftnFile() }, icon('upload'), 'Import .softn…'),
-    h('button', { title: 'Download the SoftN app in the preview as a .softn file', onclick: () => void exportSoftn() }, icon('package'), 'Export .softn'),
+    h('button', { title: 'Download the SoftN app in the preview as a .softn file', onclick: () => void exportSoftn(undefined, shownFiles ?? project) }, icon('package'), 'Export .softn'),
     menuSep(),
     // (the Instructions chip's dialog: on a phone the chip gives way, and this is where it is)
     h('button.instructions-item', { title: "Whose instructions this project's conversation takes (yours, its own, or none), and whether the business's tools are offered here", onclick: () => void editInstructions() }, icon('file-text'), 'Instructions…'),
@@ -2695,7 +2713,8 @@ A project can hold several apps, each in its own folder (any folder whose manife
   preview.element.id = 'pane-preview';
   preview.element.setAttribute('role', 'tabpanel');
   preview.element.setAttribute('aria-labelledby', 'pane-tab-preview');
-  const center = h('div.center', h('div.center-bar', filesToggle, centerTabs), h('div.center-main', editor.element, preview.element), terminal.element);
+  const newAppButton = h('button.new-softn', { type: 'button', 'aria-haspopup': 'dialog', onclick: startSoftn }, icon('plus'), 'New SoftN app');
+  const center = h('div.center', h('div.center-bar', filesToggle, centerTabs, newAppButton), h('div.center-main', editor.element, preview.element), terminal.element);
   function showPane(pane: 'editor' | 'preview'): void {
     center.dataset.pane = pane;
     selectTab(centerTabs, (b) => b.dataset.pane === pane);

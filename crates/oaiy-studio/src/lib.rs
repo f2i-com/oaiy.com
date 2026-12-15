@@ -32,6 +32,12 @@ mod llm;
 pub use llm::egpu::{available as egpu_available, Runtime as EgpuRuntime};
 // The media worker and the jobs it takes: pictures, speech, music, sound effects, 3D models.
 mod media;
+// Schema v5 API & inference plugin host (Desktop-verified and standalone Studio plugins).
+pub mod plugins;
+pub use plugins::{
+    ExternalPlugin, InferenceTarget, PluginEndpoints, PluginGpu, PluginInference, PluginModel,
+    PluginRoute, PluginRouteOp,
+};
 // The models loaded on each GPU as one view, and what loaded and let them go.
 mod resources;
 use api::{discovery, gateway};
@@ -68,6 +74,8 @@ pub struct Studio {
     /// tinygrad's LLM server on a card the engine cannot reach itself (a Mac's eGPU); nothing elsewhere.
     pub egpu: Arc<egpu::Egpu>,
     pub media: Arc<media::Media>,
+    /// Schema v5 API & inference plugin host (Desktop-provided and standalone Studio plugins).
+    pub plugins: Arc<plugins::PluginManager>,
     pub system: system::System,
     pub log: Arc<LogRing>,
     /// Models being downloaded from the catalog.
@@ -163,6 +171,19 @@ impl Studio {
     /// Whether the studio has stopped for good ([`Studio::shutdown`]).
     pub fn closed(&self) -> bool {
         self.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Hand verified schemaVersion 5 plugins (supervised by OAIY Desktop) to this studio.
+    pub fn provide_plugins(&self, plugins: Vec<ExternalPlugin>) {
+        self.plugins.provide_external(plugins);
+    }
+
+    pub(crate) fn gateway_url_string(&self) -> String {
+        self.gateway_url.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub(crate) fn ui_url_string(&self) -> String {
+        self.ui_url.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     /// The eGPU's Python, tinygrad and launcher from a provider (OAIY Desktop's eGPU plugin), or the settings' again
@@ -485,6 +506,8 @@ impl Studio {
         // The worker kept for pictures, waiting for the next: no job, so nothing above ends it, and an update would
         // find its program still running (on Windows the installer cannot replace it).
         self.media.end_serving(false, "the studio is stopping");
+        // Standalone schemaVersion 5 plugins supervised by this studio.
+        self.plugins.shutdown();
         // The card's server let go of the card, a few seconds of it: an ordinary quit waited up to 25 s for it, and the
         // server lets the card go by itself as OAIY ends (its lifeline closes). An update waits for the rest before it
         // hands off ([`await_egpu_let_go`]): the OAIY it started found tinygrad's lock still taken.
@@ -543,6 +566,7 @@ impl Studio {
                 ("jobs", Json::Arr(self.media.list().iter().take(60).map(|j| j.to_json(&root)).collect())),
                 ("private", self.media.private_activity()),
             ])),
+            ("plugins", self.plugins.status_json()),
         ])
     }
 }
@@ -591,6 +615,7 @@ impl Studio {
             config: RwLock::new(cfg),
             llm,
             egpu: Arc::new(egpu::Egpu::new()),
+            plugins: Arc::new(plugins::PluginManager::new()),
             media,
             system: system::System::new(),
             log: Arc::new(LogRing::new(50)),
@@ -846,10 +871,19 @@ fn gateway_gate(studio: &Studio, req: &oaiy_engine::http::Request) -> Option<oai
     let cfg = studio.config();
     let gateway = cfg.get("gateway").cloned().unwrap_or(Json::Null);
     let key = str_or(&gateway, "api_key", "").to_string();
-    let target = gateway::route(gateway.get("routes").and_then(Json::as_array).unwrap_or(&[]), &req.method, req.route()).map(|m| m.target);
+    let plugin_match = studio.plugins.match_route(&req.method, req.route());
+    let target = if plugin_match.is_some() {
+        Some("plugin".to_string())
+    } else {
+        gateway::route(gateway.get("routes").and_then(Json::as_array).unwrap_or(&[]), &req.method, req.route()).map(|m| m.target)
+    };
+    let query_key_allowed = plugin_match.as_ref().is_some_and(|pm| pm.route.query_key_auth)
+        || matches!(target.as_deref(), Some("files"));
     let keyed = !key.is_empty()
         && (key_matches(req.header("authorization"), &key)
-            || (target.as_deref() == Some("files") && req.query("key").is_some_and(|k| same_secret(k.as_bytes(), key.as_bytes()))));
+            || (query_key_allowed
+                && req.method == "GET"
+                && req.query("key").is_some_and(|k| same_secret(k.as_bytes(), key.as_bytes()))));
     if !keyed && oaiy_engine::http::listens_on_loopback(str_or(&gateway, "host", "127.0.0.1")) && req.header("host").is_some_and(|h| !gateway_host_ok(h, &gateway)) {
         return refuse(403, "this gateway answers to its loopback address only (localhost or 127.0.0.1): set gateway.public_url for a proxy in front of it, or send the API key", "permission_error", "forbidden_host");
     }
@@ -860,14 +894,21 @@ fn gateway_gate(studio: &Studio, req: &oaiy_engine::http::Request) -> Option<oai
     // Origin) are served only to the origins listed in gateway.cors_origins; apps and scripts send no Origin.
     if key.is_empty() {
         if let Some(origin) = req.header("origin") {
-            let allowed = gateway.get("cors_origins").and_then(Json::as_array).unwrap_or(&[]).iter().filter_map(Json::as_str)
-                .any(|o| o == "*" || o.trim_end_matches('/').eq_ignore_ascii_case(origin));
+            let own_origin = req.header("host").is_some_and(|h| {
+                format!("http://{h}").eq_ignore_ascii_case(origin)
+                    || format!("https://{h}").eq_ignore_ascii_case(origin)
+            });
+            let allowed = own_origin
+                || gateway.get("cors_origins").and_then(Json::as_array).unwrap_or(&[]).iter().filter_map(Json::as_str)
+                    .any(|o| o == "*" || o.trim_end_matches('/').eq_ignore_ascii_case(origin));
             if !allowed {
                 return refuse(403, &format!("requests from {origin} are not allowed; add it to gateway.cors_origins, or set an API key"), "permission_error", "origin_not_allowed");
             }
             // (a page at one of this computer's own names, which any program listening here serves pages under: in the
             // engines OAIY Desktop runs, answered with the key it gives its own pages and the ones paired with it)
-            if studio.unvouched_page(origin, req.header("authorization")) {
+            // A plugin UI served directly by this gateway is also a page
+            // served by the host. Other loopback ports still need its key.
+            if !own_origin && studio.unvouched_page(origin, req.header("authorization")) {
                 return refuse(
                     403,
                     &format!("requests from {origin} are answered with the key OAIY Desktop gives its own pages, or an API key: {origin} is a name any web server on this computer can serve a page under"),
@@ -879,7 +920,8 @@ fn gateway_gate(studio: &Studio, req: &oaiy_engine::http::Request) -> Option<oai
         return None;
     }
     // (no route, discovery and health answer without the key: discovery says only that one is needed)
-    let open = req.method == "GET" && req.route() == "/.well-known/oaiy.json";
+    let open = (req.method == "GET" && req.route() == "/.well-known/oaiy.json")
+        || plugin_match.as_ref().is_some_and(|pm| pm.route.auth == "open");
     match target.as_deref() {
         Some("health" | "discovery") | None => None,
         Some(_) if open || keyed => None,
@@ -901,6 +943,10 @@ fn public(studio: &Arc<Studio>, req: &oaiy_engine::http::Request, w: &mut std::n
     // Discovery answers without the key too, saying only that one is needed.
     if req.method == "GET" && req.route() == "/.well-known/oaiy.json" {
         return gateway::json_reply(w, 200, &discovery::document(studio, &gateway::public_base(studio, req), keyed(req)));
+    }
+    // Active schemaVersion 5 plugin API routes (reserved core routes can never be claimed by plugins).
+    if let Some(pm) = studio.plugins.match_route(&req.method, req.route()) {
+        return gateway::proxy_plugin_route(studio, req, w, pm, false);
     }
     let Some(m) = gateway::route(&routes, &req.method, req.route()) else {
         if req.route() == "/" {
@@ -1091,6 +1137,7 @@ pub fn launch_hosted(args: &Args, quiet: bool, host_pages: Option<HostPages>) ->
         config: RwLock::new(cfg.clone()),
         llm,
         egpu: Arc::new(egpu::Egpu::new()),
+        plugins: Arc::new(plugins::PluginManager::new()),
         media,
         system: system::System::new(),
         log: Arc::new(LogRing::new(1000)),
@@ -1226,6 +1273,8 @@ pub fn launch_hosted(args: &Args, quiet: bool, host_pages: Option<HostPages>) ->
     });
     serve(ui_listener, Arc::clone(&studio), true);
     serve(gw_listener, Arc::clone(&studio), false);
+    // Load standalone schemaVersion 5 plugins once the gateway & UI listeners are up.
+    studio.plugins.sync_local(&studio);
 
     if !quiet {
         println!("oaiy-studio {}", env!("CARGO_PKG_VERSION"));
@@ -1485,6 +1534,7 @@ mod tests {
         // What the desktop serves itself (a Mac's and Linux's Agent, from its own port), the origins no page has by name,
         // and a program are answered as before.
         for headers in [
+            vec![("Host", "127.0.0.1:8080"), ("Origin", "http://127.0.0.1:8080")],
             vec![("Host", "127.0.0.1:8080"), ("Origin", AGENT_HTTP_ORIGIN)],
             vec![("Host", "127.0.0.1:8080"), ("Origin", "oaiy://localhost")],
             vec![("Host", "127.0.0.1:8080"), ("Origin", "oaiyagent://localhost")],

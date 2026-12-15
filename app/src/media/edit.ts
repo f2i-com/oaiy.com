@@ -786,8 +786,11 @@ async function mixSound(
   spec: ComposeSpec,
 ): Promise<{ buffer: AudioBuffer | null; peak: number; limitedBy?: number; placements: AudioPlacement[] }> {
   const withClipSound = spec.clipAudio !== false ? clips.filter((c) => c.audio && !c.spec.mute && (c.spec.volume ?? 1) > 0) : [];
-  const activeTracks = specs.filter((t) => !t.muted && (t.volume ?? 1) > 0);
-  if (!withClipSound.length && !activeTracks.length) return { buffer: null, peak: 0, placements: [] };
+  // Zero gain can still trigger ducking on other sounds. Muting disables the whole track.
+  const activeTracks = specs.filter((t) => !t.muted && (
+    (t.volume ?? 1) > 0 || (t.volume === 0 && t.duck !== undefined && t.duck >= 0 && t.duck < 1)
+  ));
+  if (!withClipSound.length && !activeTracks.some((t) => (t.volume ?? 1) > 0)) return { buffer: null, peak: 0, placements: [] };
   const length = Math.max(1, Math.ceil(total * SAMPLE_RATE));
   const ctx = new OfflineAudioContext({ numberOfChannels: 2, length, sampleRate: SAMPLE_RATE });
   const master = ctx.createGain();

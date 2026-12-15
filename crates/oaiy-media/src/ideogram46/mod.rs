@@ -204,23 +204,30 @@ pub fn check_image_size(name: &str, width: usize, height: usize) -> Result<(), S
     Ok(())
 }
 
+/// Max pixel area encoded/decoded safely within WebGPU's 4 GiB single-buffer limit
+/// (`WgpuSdxlVae` allocates `H * W * 128 * 4 = 512 bytes/pixel`; `2048 * 2048` = 2 GiB peak).
+pub const MAX_VAE_SAFE_PIXELS: usize = 2048 * 2048;
+
 /// Snap a reference image `(width, height)` to multiples of `32` (`vae_scale_factor * reference_patch_size`),
-/// scaling down if area exceeds `MAX_IMAGE_PIXELS`.
+/// scaling down if area exceeds `MAX_VAE_SAFE_PIXELS` so high-resolution camera photos never exceed
+/// WebGPU's 4 GiB `max_buffer_size` during Flux.2 VAE encoding.
 pub fn snap_reference_size(width: usize, height: usize) -> (usize, usize) {
     let step = VAE_SCALE_FACTOR * REFERENCE_PATCH_SIZE; // 32
-    let scale = 1.0f64.min((MAX_IMAGE_PIXELS as f64 / (width.max(1) as f64 * height.max(1) as f64)).sqrt());
+    let limit = MAX_IMAGE_PIXELS.min(MAX_VAE_SAFE_PIXELS);
+    let scale = 1.0f64.min((limit as f64 / (width.max(1) as f64 * height.max(1) as f64)).sqrt());
     let new_w = ((width as f64 * scale) as usize / step * step).max(step);
     let new_h = ((height as f64 * scale) as usize / step * step).max(step);
     (new_w, new_h)
 }
 
-/// Snap an output size derived from a reference image to multiples of `16` (within Ideogram 4.6 bounds).
+/// Snap an output size derived from a reference image to multiples of `16` (within Ideogram 4.6 & WebGPU VAE bounds).
 pub fn snap_output_size_from_reference(width: usize, height: usize) -> (usize, usize) {
     let step = VAE_SCALE_FACTOR * PATCH_SIZE; // 16
-    let scale = 1.0f64.min((MAX_IMAGE_PIXELS as f64 / (width.max(1) as f64 * height.max(1) as f64)).sqrt());
+    let limit = MAX_IMAGE_PIXELS.min(MAX_VAE_SAFE_PIXELS);
+    let scale = 1.0f64.min((limit as f64 / (width.max(1) as f64 * height.max(1) as f64)).sqrt());
     let mut w = (((width as f64 * scale) / step as f64).round() as usize * step).clamp(MIN_IMAGE_SIDE, MAX_IMAGE_SIDE);
     let mut h = (((height as f64 * scale) / step as f64).round() as usize * step).clamp(MIN_IMAGE_SIDE, MAX_IMAGE_SIDE);
-    while w.saturating_mul(h) > MAX_IMAGE_PIXELS {
+    while w.saturating_mul(h) > limit {
         if w >= h && w > MIN_IMAGE_SIDE {
             w -= step;
         } else if h > MIN_IMAGE_SIDE {

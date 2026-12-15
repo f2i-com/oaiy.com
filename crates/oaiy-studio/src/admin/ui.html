@@ -953,6 +953,7 @@ input.dl-search:focus { outline: none; border-color: var(--gpu); box-shadow: 0 0
       <button data-view="endpoints" title="Endpoints" data-first data-more><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/></svg><span class="label">Endpoints</span></button>
       <button data-view="settings" title="Settings" data-more><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 00.3 1.8l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.8-.3 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1.1-1.5 1.7 1.7 0 00-1.8.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.8 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.5-1.1 1.7 1.7 0 00-.3-1.8l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.8.3H9a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.5 1.7 1.7 0 001.8-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.8V9a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z"/></svg><span class="label"><span class="not-in-oaiy">Settings</span><span class="only-in-oaiy">Engine settings</span></span></button>
       <button data-view="logs" title="Logs" data-more><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg><span class="label">Logs</span></button>
+      <button data-view="plugins" title="Plugins" data-more><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v5M7 7h10v4a5 5 0 01-10 0V7zM12 16v6"/></svg><span class="label">Plugins</span></button>
       <button class="more" id="sections-more" title="All sections" aria-expanded="false" aria-controls="sections"><svg class="i-more" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="19" cy="12" r="1.4"/></svg><svg class="i-less" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg><span class="label">More</span></button>
       <!-- (in OAIY's window, where the sections are a row at the top: the line More's sections open on) -->
       <i class="row-break" aria-hidden="true"></i>
@@ -1545,6 +1546,7 @@ input.dl-search:focus { outline: none; border-color: var(--gpu); box-shadow: 0 0
           <button role="tab" aria-selected="true" data-log="studio">Engines</button>
           <button role="tab" aria-selected="false" data-log="llm">Language model</button>
           <button role="tab" aria-selected="false" data-log="media">Media</button>
+          <button role="tab" aria-selected="false" data-log="plugins">Plugins</button>
           <button role="tab" aria-selected="false" data-log="egpu" id="log-egpu" hidden>eGPU</button>
         </div>
         <div class="log-tools">
@@ -1564,6 +1566,27 @@ input.dl-search:focus { outline: none; border-color: var(--gpu); box-shadow: 0 0
       <div class="log-wrap">
         <div class="log" id="log" tabindex="0" role="log" aria-live="off" aria-label="Log"></div>
         <button type="button" class="btn log-jump" id="log-jump" hidden>Auto-scroll paused · Jump to bottom</button>
+      </div>
+    </section>
+
+    <!-- Plugins -->
+    <section class="view" id="v-plugins" aria-labelledby="h-plugins">
+      <h1 id="h-plugins">Plugins</h1>
+      <p class="lede" id="plugin-management-note">Plugins can add inference engines, API routes and model catalogs.</p>
+      <div class="block" id="plugin-install" hidden>
+        <div class="spread">
+          <h2>Install from ZIP</h2>
+          <div class="row">
+            <input type="file" id="plugin-zip-input" accept=".zip,application/zip" hidden>
+            <button type="button" class="btn go" id="plugin-zip-btn">Install plugin (.zip)</button>
+            <button type="button" class="btn" id="plugin-rescan-btn">Rescan plugins/</button>
+          </div>
+        </div>
+        <p class="muted small" id="plugin-install-note" style="margin:8px 0 0">Only install plugins you trust. Studio runs plugins from uploaded ZIP files and the configured plugins folder.</p>
+      </div>
+      <div class="block">
+        <div class="spread"><h2>Installed plugins</h2><span class="muted small" id="plugins-count"></span></div>
+        <div id="plugins-list"><div class="empty">Reading…</div></div>
       </div>
     </section>
   </main>
@@ -1965,6 +1988,7 @@ function show(target) {
   if (view === "play") requestAnimationFrame(fitPlayground);
   if (view === "gallery") refreshGallery();
   if (view === "endpoints") renderCompanion();
+  if (view === "plugins") refreshPlugins();
   if (view === "get") { if (!sys) refreshSystem(); refreshDownloads(true); }
 }
 // A press on a section goes to its top, the one already shown too.
@@ -3040,6 +3064,11 @@ function renderState() {
   $("#foot-llm").className = "dot " + (lent || paused || none ? "" : l.state); $("#foot-llm-text").textContent = label;
   renderChosen(label, lent || paused || none ? "" : l.state === "ready" ? "good" : l.state === "failed" ? "bad" : "");
   if (JSON.stringify(state.peers || []) !== peersSeen) { peersSeen = JSON.stringify(state.peers || []); if (cfg) { renderSelects(); renderModels(); } }
+  const pluginChoices = pluginChatGroups("");
+  if (pluginChoices !== pluginChoicesSeen) {
+    pluginChoicesSeen = pluginChoices;
+    if (cfg) { renderSelects(); renderFirstRun(); }
+  }
   renderPinTags();
   renderEgpu();
   const priv = state.media.private || [];
@@ -3080,7 +3109,7 @@ function renderState() {
   $("#cfg-path").textContent = "Configuration: " + state.config_path;
 }
 // The eGPU's block under Settings: there where the engines offer it (a Mac), with what tinygrad's server is doing.
-let egpuOfferedBefore = null, peersSeen = "[]";
+let egpuOfferedBefore = null, peersSeen = "[]", pluginChoicesSeen = "";
 function renderEgpu() {
   const e = state?.egpu, block = $("#egpu-block");
   block.hidden = !e?.available;
@@ -3216,6 +3245,17 @@ function peerGroups(kind, kept) {
     return `<option value="${esc(value)}" data-node="${esc(id)}" data-node-name="${esc(n.name)}" data-model="${esc(p.model)}" ${value === kept ? "selected" : ""}>${esc(p.model)} · ${esc(n.name)}${!p.ready && n.online ? " (its engines are not answering)" : ""}</option>`;
   }).join("")}</optgroup>`).join("");
 }
+// Always qualify a plugin model. A second provider can advertise the same
+// short name without changing which engine receives this conversation.
+function pluginChatGroups(kept) {
+  return (state?.plugins || []).filter(p => p.state === "running").map(p => {
+    const options = p.models.filter(m => m.type === "llm").map(m => {
+      const value = `plugin:${p.id}/${m.id}`;
+      return `<option value="${esc(value)}" ${kept === value ? "selected" : ""}>${esc(m.id)}</option>`;
+    }).join("");
+    return options ? `<optgroup label="${esc(p.name)} (plugin)">${options}</optgroup>` : "";
+  }).join("");
+}
 // The model a Playground menu has chosen: this computer's (by its name), or a paired computer's (and which).
 function chosen(sel) {
   const o = $(sel).selectedOptions[0];
@@ -3227,8 +3267,9 @@ function renderSelects() {
   // (this computer's models under a group of their own where a paired computer's are offered too)
   const opts = (kind, names, def, kept) => {
     const own = names.map(n => `<option ${n === (kept || def) ? "selected" : ""}>${esc(n)}</option>`).join(""), peers = peerGroups(kind, kept);
-    if (!own && !peers) return "<option value=''>No model yet (see Get models)</option>";
-    return (own && peers ? `<optgroup label="On this computer">${own}</optgroup>` : own) + peers;
+    const plugins = kind === "llm" ? pluginChatGroups(kept) : "";
+    if (!own && !plugins && !peers) return "<option value=''>No model yet (see Get models)</option>";
+    return (own && (peers || plugins) ? `<optgroup label="On this computer">${own}</optgroup>` : own) + plugins + peers;
   };
   const keep = id => $(id).value;
   const on = section => Object.keys(section?.models || {}).filter(n => section.models[n].enabled !== false);
@@ -4502,7 +4543,7 @@ $("#dl-token-save").onclick = async () => {
 function renderFirstRun() {
   if (!cfg) return;
   // (the age check, downloaded, is named by key as the picture tools are: something is there to use)
-  const any = (cfg.llm?.models || []).length || Object.values(cfg.media || {}).some(s => s && typeof s === "object" && s.models && Object.keys(s.models).length) || cfg.media?.picture?.background || cfg.media?.picture?.upscaler || cfg.media?.faceage?.model;
+  const any = (cfg.llm?.models || []).length || pluginChatGroups("") || Object.values(cfg.media || {}).some(s => s && typeof s === "object" && s.models && Object.keys(s.models).length) || cfg.media?.picture?.background || cfg.media?.picture?.upscaler || cfg.media?.faceage?.model;
   $("#first-run").hidden = !!any; $("#models-first-run").hidden = !!any;
 }
 
@@ -4515,6 +4556,100 @@ async function refresh() {
   // (the eGPU's memory and load are the state's: shown as they come)
   if (sys && state?.egpu?.usage && $("#v-overview").classList.contains("on")) renderHardware();
 }
+
+/* ---------- plugins ---------- */
+async function refreshPlugins() {
+  const listEl = $("#plugins-list");
+  const countEl = $("#plugins-count");
+  if (!listEl) return;
+  try {
+    const res = await api("/api/plugins");
+    const items = Array.isArray(res?.plugins) ? res.plugins : [];
+    const canManage = res?.management_notice === null;
+    $("#plugin-install").hidden = !canManage;
+    $("#plugin-management-note").textContent = res?.management_notice || "Plugins can add inference engines, API routes and model catalogs.";
+    if (countEl) countEl.textContent = `${items.length} loaded`;
+    if (!items.length) {
+      listEl.innerHTML = `<div class="empty">No plugins loaded yet.</div>`;
+      return;
+    }
+    const gw = (state?.gateway_url || `http://127.0.0.1:${cfg?.gateway?.port || 8080}`).replace(/\/$/, "");
+    listEl.innerHTML = items.map(p => {
+      const ok = p.state === "running";
+      const pillCls = ok ? "good" : "bad";
+      const routes = (p.routes || []).map(r => `<code>${esc(r)}</code>`).join(" ");
+      const kinds = (p.inference_kinds || []).map(k => `<span class="tag">${esc(k)}</span>`).join(" ");
+      const models = (p.models || []).map(m => `<code>${esc(m.id)}</code>`).join(", ");
+      const uiUrl = p.ui_path ? `${gw}${p.ui_path}` : "";
+      const errLine = p.error ? `<p class="small" style="color:var(--bad);margin:8px 0 0">${esc(p.error)}</p>` : "";
+      return `<div class="block" style="margin:0 0 12px;padding:14px">
+        <div class="spread">
+          <div>
+            <strong>${esc(p.name || p.id)}</strong>
+            <span class="muted small" style="margin-left:8px">${esc(p.id)} · v${esc(p.version || "?")} · ${esc(p.source || "local")}</span>
+          </div>
+          <span class="tag ${pillCls}">${esc(p.state || "unknown")}</span>
+        </div>
+        <div class="small muted" style="margin:8px 0 0;display:flex;flex-wrap:wrap;gap:10px;align-items:center">
+          ${kinds ? `<span>Inference: ${kinds}</span>` : ""}
+          ${routes ? `<span>Routes: ${routes}</span>` : ""}
+          ${models ? `<span>Models: ${models}</span>` : ""}
+        </div>
+        ${errLine}
+        <div class="row" style="margin-top:12px">
+          ${uiUrl ? `<a class="btn go" href="${esc(uiUrl)}" target="_blank" rel="noopener noreferrer">Open UI</a>` : ""}
+          ${canManage && p.source !== "desktop" ? `<button type="button" class="btn" data-plugin-restart="${esc(p.id)}">Restart</button>` : ""}
+          ${p.can_unload ? `<button type="button" class="btn" data-plugin-unload="${esc(p.id)}">Unload GPU</button>` : ""}
+          ${canManage && p.source !== "desktop" ? `<button type="button" class="btn warn" data-plugin-remove="${esc(p.id)}">Remove</button>` : ""}
+        </div>
+      </div>`;
+    }).join("");
+    $$("[data-plugin-restart]", listEl).forEach(b => b.onclick = async () => {
+      try { await api(`/api/plugins/${encodeURIComponent(b.dataset.pluginRestart)}/restart`, {method: "POST"}); toast("Plugin restarted"); await refreshPlugins(); }
+      catch (e) { toast(e.message, true); }
+    });
+    $$("[data-plugin-unload]", listEl).forEach(b => b.onclick = async () => {
+      try { await api(`/api/plugins/${encodeURIComponent(b.dataset.pluginUnload)}/unload`, {method: "POST"}); toast("Plugin GPU unloaded"); await refreshPlugins(); }
+      catch (e) { toast(e.message, true); }
+    });
+    $$("[data-plugin-remove]", listEl).forEach(b => b.onclick = async () => {
+      const id = b.dataset.pluginRemove;
+      if (!await ask({title: `Remove plugin ${id}?`, text: "Stops the plugin and removes its files from plugins/. Downloaded models and saved data are kept.", buttons: [{label: "Cancel", value: null}, {label: "Remove", value: "ok", kind: "warn"}]})) return;
+      try { await api(`/api/plugins/${encodeURIComponent(id)}`, {method: "DELETE"}); toast(`Removed plugin ${id}`); await refreshPlugins(); refreshDownloads(true); }
+      catch (e) { toast(e.message, true); }
+    });
+  } catch (e) {
+    listEl.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+  }
+}
+$("#plugin-zip-btn")?.addEventListener("click", () => $("#plugin-zip-input")?.click());
+$("#plugin-zip-input")?.addEventListener("change", async e => {
+  const file = e.target.files?.[0];
+  e.target.value = "";
+  if (!file) return;
+  const note = $("#plugin-install-note");
+  if (note) note.textContent = `Installing ${file.name} (${(file.size / 1048576).toFixed(2)} MB)…`;
+  try {
+    const headers = Object.assign({"Content-Type": "application/zip"}, key ? {Authorization: "Bearer " + key} : {});
+    const r = await fetch("/api/plugins/install", {method: "POST", headers, body: file});
+    const text = await r.text();
+    let data; try { data = JSON.parse(text); } catch { data = text; }
+    if (!r.ok) throw new Error(data?.error?.message || text || r.statusText);
+    const inst = data?.installed;
+    const msg = inst ? `${inst.replaced ? "Upgraded" : "Installed"} ${inst.name} v${inst.version} — live now!` : "Plugin installed";
+    if (note) note.textContent = msg;
+    toast(msg);
+    await refreshPlugins();
+    refreshDownloads(true);
+  } catch (err) {
+    if (note) note.textContent = `Install failed: ${err.message}`;
+    toast(err.message, true);
+  }
+});
+$("#plugin-rescan-btn")?.addEventListener("click", async () => {
+  try { await api("/api/plugins/rescan", {method: "POST"}); toast("Plugins rescanned"); await refreshPlugins(); refreshDownloads(true); }
+  catch (e) { toast(e.message, true); }
+});
 async function refreshSystem() { try { sys = await api("/api/system"); renderHardware(); macWords(); if (dl && $("#v-get").classList.contains("on")) renderDownloads(); } catch {} }
 (async () => {
   await refresh(); await refreshSystem(); await loadConfig(); renderState(); renderHardware(); loadVoices();

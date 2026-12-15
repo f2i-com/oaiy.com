@@ -145,10 +145,21 @@ fn capped(text: String) -> String {
     format!("{}… (cut)", &text[..end])
 }
 
+/// Private loopback HTTP server announced by a schemaVersion 5 plugin in `plugin.init`.
+#[derive(Debug, Clone)]
+pub struct LoopbackHttpInfo {
+    pub addr: String,
+    pub models: Vec<Value>,
+}
+
 pub struct PluginProcess {
     pub plugin_id: String,
     pub pid: u32,
     pub logs: LogBuffer,
+    /// Per-launch secret handed to a schemaVersion 5 plugin via `OAIY_PLUGIN_HTTP_TOKEN`.
+    http_token: Option<String>,
+    /// Validated loopback `ip:port` + initial models returned in `plugin.init`.
+    http_endpoint: Arc<Mutex<Option<LoopbackHttpInfo>>>,
     child: Arc<Mutex<Option<Child>>>,
     /// All stdin writes go through a bounded channel to ONE writer thread.
     ///
@@ -249,7 +260,7 @@ impl PluginProcess {
             .map_err(|e| format!("cannot create plugin data dir {}: {e}", data_dir.display()))?;
 
         // (the computer's environment, where OAIY runs from an AppImage: not its libraries and programs)
-        let env = plugin_env(
+        let mut env = plugin_env(
             oaiy_host_env::vars(),
             &manifest.id,
             &data_dir,
@@ -258,6 +269,20 @@ impl PluginProcess {
             opts.dev_mode,
             crate::modules::provided_by(manifest).contains(crate::modules::PHONE),
         );
+        let http_token = if manifest.uses_loopback_http() {
+            let mut bytes = [0u8; 32];
+            getrandom::getrandom(&mut bytes)
+                .map_err(|e| format!("could not create private plugin HTTP token: {e}"))?;
+            let tok: String = std::iter::once("oaiy_plg_".to_string())
+                .chain(bytes.iter().map(|b| format!("{b:02x}")))
+                .collect();
+            env.insert("OAIY_PLUGIN_HTTP_TOKEN".into(), tok.clone());
+            #[cfg(feature = "gui")]
+            crate::engines::plugin_environment(manifest, &tok, &mut env)?;
+            Some(tok)
+        } else {
+            None
+        };
 
         let mut cmd = Command::new(&exe);
         cmd.args(&manifest.entry.args)
@@ -481,12 +506,28 @@ impl PluginProcess {
             plugin_id: manifest.id.clone(),
             pid,
             logs,
+            http_token,
+            http_endpoint: Arc::new(Mutex::new(None)),
             child,
             write_tx,
             pending,
             next_id: Arc::new(Mutex::new(1)),
             ended_by_host,
         })
+    }
+
+    /// Record the validated loopback HTTP endpoint reported by a schemaVersion 5 plugin in `plugin.init`.
+    pub fn set_http_endpoint(&self, addr: String, models: Vec<Value>) {
+        if let Ok(mut g) = self.http_endpoint.lock() {
+            *g = Some(LoopbackHttpInfo { addr, models });
+        }
+    }
+
+    /// Return `(addr, http_token, initial_models)` if this process hosts a schemaVersion 5 loopback HTTP server.
+    pub fn http_info(&self) -> Option<(String, String, Vec<Value>)> {
+        let token = self.http_token.clone()?;
+        let info = self.http_endpoint.lock().ok()?.clone()?;
+        Some((info.addr, token, info.models))
     }
 
     /// Why OAIY ended the process itself, where it did (its output could not be read on); None for an exit of its own,

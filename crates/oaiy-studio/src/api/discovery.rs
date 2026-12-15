@@ -87,7 +87,7 @@ fn describe(target: &str) -> &'static str {
     match target {
         "chat" => "chat completions, streamed as server-sent events with stream: true",
         "completions" => "raw text completions",
-        "models" => "model list; each entry has type llm | image | video | speech | music | sound | model3d",
+        "models" => "model list; each entry has type llm | image | video | speech | music | sound | model3d (plus any active inference plugin kinds)",
         "background" => "a picture's background removed (BiRefNet): the object on a transparent background, synchronous",
         "upscale" => "a picture made two or four times larger with its detail restored (Real-ESRGAN), synchronous",
         "images" => "text-to-image; add images: [{image_url}] to edit",
@@ -191,7 +191,7 @@ pub fn document(studio: &Studio, base: &str, authorized: bool) -> Json {
         .iter()
         .filter(|m| bool_or(m, "enabled", true))
         .collect();
-    let llm_default = {
+    let mut llm_default = {
         let d = str_or(&llm, "default_model", "");
         if !d.is_empty() && enabled_llms.iter().any(|m| str_or(m, "name", "") == d) {
             d.to_string()
@@ -199,7 +199,7 @@ pub fn document(studio: &Studio, base: &str, authorized: bool) -> Json {
             enabled_llms.first().map(|m| str_or(m, "name", "").to_string()).unwrap_or_default()
         }
     };
-    let llm_models: Vec<Json> = enabled_llms
+    let mut llm_models: Vec<Json> = enabled_llms
         .into_iter()
         .map(|m| {
             let name = str_or(m, "name", "");
@@ -218,6 +218,18 @@ pub fn document(studio: &Studio, base: &str, authorized: bool) -> Json {
             )
         })
         .collect();
+    // Dynamically include models served by active schemaVersion 5 inference plugins (both `llm`
+    // and any custom plugin-defined kinds).
+    let plugin_models = studio.plugins.public_models(&cfg);
+    for pm in plugin_models.iter().filter(|m| m.kind == "llm") {
+        if !llm_models.iter().any(|e| str_or(e, "id", "") == pm.id) {
+            let is_def = llm_default.is_empty();
+            if is_def {
+                llm_default = pm.id.clone();
+            }
+            llm_models.push(plugin_discovery_model(pm, is_def));
+        }
+    }
     let section = |kind: &str| media.get(kind).filter(|s| bool_or(s, "enabled", true));
     let image = section("image");
     // What a request without `model` gets: the default when enabled, else the first enabled.
@@ -404,9 +416,12 @@ pub fn document(studio: &Studio, base: &str, authorized: bool) -> Json {
     };
 
     let routes = gateway.get("routes").and_then(Json::as_array).unwrap_or(&[]);
-    let endpoints: Vec<Json> = routes
+    let plugin_endpoints = studio.plugins.discovery_endpoints(base);
+    let plugin_paths: std::collections::HashSet<&str> = plugin_endpoints.iter().map(|(p, _)| p.as_str()).collect();
+    let mut endpoints: Vec<Json> = routes
         .iter()
         .filter(|r| bool_or(r, "enabled", true))
+        .filter(|r| !plugin_paths.contains(str_or(r, "path", "").trim_end_matches('/')))
         .map(|r| {
             let (path, target, spec) = (str_or(r, "path", ""), str_or(r, "target", ""), str_or(r, "spec", "openai"));
             let method = if target == "videos" && spec == "openai" { "POST" } else { str_or(r, "method", "POST") };
@@ -435,38 +450,79 @@ pub fn document(studio: &Studio, base: &str, authorized: bool) -> Json {
             Json::Obj(e)
         })
         .collect();
+    for (_, mut pe) in plugin_endpoints {
+        let id = str_or(&pe, "plugin_id", "");
+        let models: Vec<_> = plugin_models.iter().filter(|m| m.plugin_id == id).map(|m| Json::str(&m.id)).collect();
+        if !models.is_empty() {
+            crate::util::set(&mut pe, "models", Json::Arr(models));
+        }
+        endpoints.push(pe);
+    }
+
+    // Group any non-core plugin-defined inference kinds dynamically into `models.<kind>` and `defaults.<kind>`.
+    let mut models_fields: Vec<(String, Json)> = vec![
+        ("llm".into(), Json::Arr(llm_models)),
+        ("image".into(), Json::Arr(image_models)),
+        ("video".into(), Json::Arr(video_models)),
+        ("speech".into(), Json::Arr(speech_models)),
+        ("music".into(), Json::Arr(music_models)),
+        ("sound".into(), Json::Arr(sound_models)),
+        ("model3d".into(), Json::Arr(model3d_models)),
+        ("background".into(), Json::Arr(background_models.clone())),
+        ("upscale".into(), Json::Arr(upscale_models.clone())),
+    ];
+    let mut defaults_fields: Vec<(String, Json)> = vec![
+        ("llm".into(), Json::str(&llm_default)),
+        ("image".into(), Json::str(&image_default)),
+        ("image_edit".into(), Json::str(&image_edit_default)),
+        ("video".into(), Json::str(&video_default)),
+        ("speech".into(), Json::str(&speech_default)),
+        ("music".into(), Json::str(&music_default)),
+        ("sound".into(), Json::str(&sound_default)),
+        ("model3d".into(), Json::str(&model3d_default)),
+        ("background".into(), background_models.first().and_then(|m| m.get("id").cloned()).unwrap_or(Json::str(""))),
+        ("upscale".into(), upscale_models.first().and_then(|m| m.get("id").cloned()).unwrap_or(Json::str(""))),
+    ];
+    let mut extra_kinds: std::collections::BTreeMap<String, Vec<Json>> = std::collections::BTreeMap::new();
+    let mut extra_defaults: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for pm in &plugin_models {
+        if pm.kind.is_empty() || pm.kind == "llm" {
+            continue;
+        }
+        if let Some((_, Json::Arr(existing))) = models_fields.iter_mut().find(|(k, _)| k == &pm.kind) {
+            if !existing.iter().any(|e| str_or(e, "id", "") == pm.id) {
+                let is_def = existing.is_empty();
+                existing.push(plugin_discovery_model(pm, is_def));
+                if is_def {
+                    if let Some((_, d)) = defaults_fields.iter_mut().find(|(k, _)| k == &pm.kind) {
+                        if d.as_str().unwrap_or("").is_empty() {
+                            *d = Json::str(&pm.id);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let list = extra_kinds.entry(pm.kind.clone()).or_default();
+        if !list.iter().any(|e| str_or(e, "id", "") == pm.id) {
+            let is_def = list.is_empty();
+            if is_def {
+                extra_defaults.insert(pm.kind.clone(), pm.id.clone());
+            }
+            list.push(plugin_discovery_model(pm, is_def));
+        }
+    }
+    for (kind, list) in extra_kinds {
+        let def = extra_defaults.remove(&kind).unwrap_or_default();
+        models_fields.push((kind.clone(), Json::Arr(list)));
+        defaults_fields.push((kind, Json::str(def)));
+    }
 
     doc.extend([
         ("endpoints".into(), Json::Arr(endpoints)),
-        (
-            "models".into(),
-            Json::obj([
-                ("llm", Json::Arr(llm_models)),
-                ("image", Json::Arr(image_models)),
-                ("video", Json::Arr(video_models)),
-                ("speech", Json::Arr(speech_models)),
-                ("music", Json::Arr(music_models)),
-                ("sound", Json::Arr(sound_models)),
-                ("model3d", Json::Arr(model3d_models)),
-                ("background", Json::Arr(background_models.clone())),
-                ("upscale", Json::Arr(upscale_models.clone())),
-            ]),
-        ),
-        (
-            "defaults".into(),
-            Json::obj([
-                ("llm", Json::str(&llm_default)),
-                ("image", Json::str(&image_default)),
-                ("image_edit", Json::str(&image_edit_default)),
-                ("video", Json::str(&video_default)),
-                ("speech", Json::str(&speech_default)),
-                ("music", Json::str(&music_default)),
-                ("sound", Json::str(&sound_default)),
-                ("model3d", Json::str(&model3d_default)),
-                ("background", background_models.first().and_then(|m| m.get("id").cloned()).unwrap_or(Json::str(""))),
-                ("upscale", upscale_models.first().and_then(|m| m.get("id").cloned()).unwrap_or(Json::str(""))),
-            ]),
-        ),
+        ("plugins".into(), studio.plugins.status_json()),
+        ("models".into(), Json::Obj(models_fields)),
+        ("defaults".into(), Json::Obj(defaults_fields)),
         (
             "voices".into(),
             Json::obj([
@@ -520,6 +576,32 @@ pub fn document(studio: &Studio, base: &str, authorized: bool) -> Json {
         ),
     ]);
     Json::Obj(doc)
+}
+
+/// Convert a [`crate::plugins::PluginModel`] into a `/v1/discovery` model entry, preserving any
+/// extra capabilities/fields reported by the plugin (e.g. `family`, `fps`, `default_size`,
+/// `streaming`, `files_present`, `missing_files`) while guaranteeing standard fields exist.
+fn plugin_discovery_model(pm: &crate::plugins::PluginModel, fallback_default: bool) -> Json {
+    let mut fields: Vec<(String, Json)> = match &pm.raw {
+        Json::Obj(f) => f
+            .iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "object" | "created" | "owned_by" | "type" | "id" | "plugin" | "default" | "loaded"))
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    };
+    let ensure = |fields: &mut Vec<(String, Json)>, key: &str, val: Json| {
+        if !fields.iter().any(|(k, _)| k == key) {
+            fields.push((key.to_string(), val));
+        }
+    };
+    ensure(&mut fields, "id", Json::str(&pm.id));
+    ensure(&mut fields, "default", Json::Bool(fallback_default));
+    ensure(&mut fields, "loaded", Json::Bool(pm.loaded));
+    ensure(&mut fields, "plugin", Json::str(&pm.plugin_id));
+    ensure(&mut fields, "files_present", Json::Bool(true));
+    ensure(&mut fields, "missing_files", Json::Arr(Vec::new()));
+    Json::Obj(fields)
 }
 
 /// The context of the model the eGPU holds or is loading (a Mac's): its engine's once it has said it, else the
@@ -729,5 +811,83 @@ mod tests {
         crate::util::set(crate::models::registry::obj_mut(&mut cfg, &["media", "image"]).unwrap(), "default_edit_model", Json::str(""));
         let doc2 = document(&studio_with(&root, cfg), "http://127.0.0.1:8080", true);
         assert_eq!(doc2.get("defaults").and_then(|d| d.get("image_edit")).and_then(Json::as_str), Some("qwen"));
+    }
+
+    #[test]
+    fn discovery_lists_dynamic_plugin_inference_models_and_routes() {
+        let root = std::env::temp_dir();
+        let cfg = crate::config::default_json();
+        let studio = studio_with(&root, cfg);
+        studio.plugins.provide_external(vec![crate::plugins::ExternalPlugin {
+            id: "test-custom-inference".into(),
+            name: "Custom Inference Plugin".into(),
+            version: "1.0.0".into(),
+            dir: root.clone(),
+            addr: "127.0.0.1:19123".into(),
+            http_token: "tok".into(),
+            capabilities: vec![
+                "oaiy.inference.custom_gen".into(),
+                "oaiy.api.route".into(),
+            ],
+            inference: Some(crate::plugins::PluginInference {
+                kinds: vec!["custom_gen".into()],
+                model_catalog: None,
+                gpu: crate::plugins::PluginGpu::default(),
+                endpoints: crate::plugins::PluginEndpoints::default(),
+            }),
+            initial_models: vec![crate::plugins::PluginModel {
+                id: "custom-model-v1".into(),
+                kind: "custom_gen".into(),
+                plugin_id: "test-custom-inference".into(),
+                owned_by: "plugin:test-custom-inference".into(),
+                loaded: true,
+                raw: Json::parse(br#"{"id":"custom-model-v1","streaming":true,"extra_flag":true}"#).unwrap(),
+            }],
+            routes: vec![crate::plugins::PluginRoute {
+                prefix: "/v1/custom_gen".into(),
+                methods: vec!["GET".into(), "POST".into()],
+                streaming: true,
+                auth: "gateway".into(),
+                query_key_auth: false,
+                description: "Custom dynamically loaded inference API".into(),
+                operations: vec![
+                    crate::plugins::PluginRouteOp {
+                        method: "POST".into(),
+                        path: "/v1/custom_gen/jobs".into(),
+                        description: "Start custom job".into(),
+                    },
+                    crate::plugins::PluginRouteOp {
+                        method: "GET".into(),
+                        path: "/v1/custom_gen/jobs/{id}/stream".into(),
+                        description: "Stream custom job".into(),
+                    },
+                ],
+            }],
+        }]);
+        let doc = document(&studio, "http://127.0.0.1:8080", true);
+        assert_eq!(
+            doc.get("defaults").and_then(|d| d.get("custom_gen")).and_then(Json::as_str),
+            Some("custom-model-v1")
+        );
+        let models = doc
+            .get("models")
+            .and_then(|m| m.get("custom_gen"))
+            .and_then(Json::as_array)
+            .unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].get("id").and_then(Json::as_str), Some("custom-model-v1"));
+        assert_eq!(models[0].get("streaming"), Some(&Json::Bool(true)));
+        assert_eq!(models[0].get("extra_flag"), Some(&Json::Bool(true)));
+        assert_eq!(models[0].get("plugin").and_then(Json::as_str), Some("test-custom-inference"));
+        let ep = doc
+            .get("endpoints")
+            .and_then(Json::as_array)
+            .unwrap()
+            .iter()
+            .find(|e| str_or(e, "path", "") == "/v1/custom_gen")
+            .expect("custom plugin endpoint listed");
+        assert_eq!(ep.get("streaming"), Some(&Json::Bool(true)));
+        let ops = ep.get("operations").and_then(Json::as_array).unwrap();
+        assert!(ops.iter().any(|o| str_or(o, "path", "").ends_with("/jobs/{id}/stream")));
     }
 }

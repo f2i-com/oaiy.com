@@ -42,14 +42,54 @@ pub const SUPPORTED_PLUGIN_API: std::ops::RangeInclusive<u32> = 1..=1;
 ///
 /// Aokie ships `3`. Older first-party manifests exist at `1` and `2`, and the
 /// differences are additive, so all of them parse. `4` adds `modules`,
-/// `agentTools` and `setup` (see [`V4_SECTIONS`]).
-pub const SUPPORTED_SCHEMA_VERSIONS: std::ops::RangeInclusive<u32> = 1..=4;
+/// `agentTools` and `setup` (see [`V4_SECTIONS`]). `5` adds `api` and
+/// `inference` (see [`V5_SECTIONS`]).
+pub const SUPPORTED_SCHEMA_VERSIONS: std::ops::RangeInclusive<u32> = 1..=5;
 
 /// The sections schemaVersion 4 adds. Under an older schemaVersion each is
 /// refused, not half-honoured: a host that predates the section would ignore
 /// it, and a plugin that believes it declared something it did not is worse
 /// than one that fails to load.
 pub const V4_SECTIONS: &[&str] = &["modules", "agentTools", "setup"];
+
+/// The sections schemaVersion 5 adds: custom HTTP/streaming API routes (`api`)
+/// and pluggable LLM/media inference runtimes (`inference`). Refused under
+/// schemaVersion < 5.
+pub const V5_SECTIONS: &[&str] = &["api", "inference"];
+
+/// Built-in `inference.kinds` values; any valid lowercase identifier is also accepted via
+/// [`is_valid_inference_kind`] so plugins can add new inference categories without modifying core.
+pub const INFERENCE_KINDS: &[&str] = &[
+    "llm",
+    "image",
+    "video",
+    "speech",
+    "music",
+    "sound",
+    "model3d",
+    "embeddings",
+];
+
+pub fn is_valid_inference_kind(kind: &str) -> bool {
+    let b = kind.as_bytes();
+    !b.is_empty()
+        && b.len() <= 32
+        && b[0].is_ascii_lowercase()
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-')
+}
+
+const V5_ALLOWED_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"];
+
+const V5_RESERVED_ROUTES: &[&str] = &[
+    "/health",
+    "/v1/discovery",
+    "/.well-known",
+    "/v1/models",
+    "/v1/chat/completions",
+    "/v1/completions",
+    "/files",
+    "/api",
+];
 
 /// This desktop's version, which a manifest's `minDesktopVersion` is held to.
 pub const DESKTOP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -172,6 +212,12 @@ pub struct PluginManifest {
     /// schemaVersion 4: the plugin's setup wizard.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup: Option<SetupDecl>,
+    /// schemaVersion 5: custom HTTP / streaming API routes proxied by the gateway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<ApiDecl>,
+    /// schemaVersion 5: pluggable LLM / media inference runtime & model catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference: Option<InferenceDecl>,
     /// Unknown keys (`ui`, `data`, `serviceDefinitions`, …) are retained rather
     /// than rejected: the manifest schema is additive within a major, so a
     /// newer plugin must not be refused for carrying a field this host has no
@@ -192,6 +238,116 @@ pub struct PluginManifest {
 
 fn default_schema_version() -> u32 {
     1
+}
+
+// ---- schemaVersion 5: api & inference ------------------------------------------------
+
+fn default_api_transport() -> String {
+    "loopback_http".into()
+}
+
+fn default_route_methods() -> Vec<String> {
+    vec!["GET".into(), "POST".into()]
+}
+
+fn default_route_auth() -> String {
+    "gateway".into()
+}
+
+fn default_device_policy() -> String {
+    "auto".into()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiRouteOpDecl {
+    #[serde(default = "default_op_method")]
+    pub method: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+fn default_op_method() -> String {
+    "GET".into()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiRouteDecl {
+    pub prefix: String,
+    #[serde(default = "default_route_methods")]
+    pub methods: Vec<String>,
+    #[serde(default)]
+    pub streaming: bool,
+    #[serde(default = "default_route_auth")]
+    pub auth: String,
+    #[serde(default)]
+    pub query_key_auth: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operations: Vec<ApiRouteOpDecl>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiDecl {
+    #[serde(default = "default_api_transport")]
+    pub transport: String,
+    #[serde(default)]
+    pub routes: Vec<ApiRouteDecl>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InferenceGpuDecl {
+    #[serde(default)]
+    pub needs_lease: bool,
+    #[serde(default)]
+    pub default_vram_gb: f64,
+    #[serde(default)]
+    pub can_unload: bool,
+    #[serde(default = "default_device_policy")]
+    pub device_policy: String,
+}
+
+impl Default for InferenceGpuDecl {
+    fn default() -> Self {
+        Self {
+            needs_lease: false,
+            default_vram_gb: 0.0,
+            can_unload: false,
+            device_policy: default_device_policy(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InferenceEndpointsDecl {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unload: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InferenceDecl {
+    pub kinds: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_catalog: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<InferenceGpuDecl>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoints: Option<InferenceEndpointsDecl>,
 }
 
 // ---- schemaVersion 4: modules ------------------------------------------------------
@@ -818,7 +974,130 @@ impl PluginManifest {
             self.resolve_agent_tools(&definitions).map_err(ManifestError::Invalid)?
         };
         self.validate_setup()?;
+        // schemaVersion 5's sections (`api`, `inference`).
+        self.validate_v5()?;
 
+        Ok(())
+    }
+
+    /// True when this schemaVersion 5 plugin declares custom HTTP routes or an inference runtime
+    /// that communicates over a private loopback HTTP server.
+    pub fn uses_loopback_http(&self) -> bool {
+        self.api.as_ref().is_some_and(|a| !a.routes.is_empty()) || self.inference.is_some()
+    }
+
+    fn validate_v5(&mut self) -> Result<(), ManifestError> {
+        let caps = self.resolved_capabilities();
+        if let Some(api) = &mut self.api {
+            let transport = api.transport.trim();
+            if transport != "loopback_http" {
+                return Err(ManifestError::Unsupported(format!(
+                    "api.transport {transport:?} (only \"loopback_http\" is supported)"
+                )));
+            }
+            if !api.routes.is_empty() && !caps.contains("oaiy.api.route") {
+                return Err(ManifestError::Invalid(
+                    "api.routes requires declaring capability \"oaiy.api.route\"".into(),
+                ));
+            }
+            let mut prefixes = BTreeSet::new();
+            for (idx, r) in api.routes.iter_mut().enumerate() {
+                let norm = validate_v5_route_prefix(&self.id, &r.prefix)
+                    .map_err(|e| ManifestError::Invalid(format!("api.routes[{idx}]: {e}")))?;
+                if !prefixes.insert(norm.clone()) {
+                    return Err(ManifestError::Invalid(format!(
+                        "api.routes[{idx}]: duplicate prefix {norm:?}"
+                    )));
+                }
+                r.prefix = norm;
+                if r.methods.is_empty() {
+                    return Err(ManifestError::Invalid(format!(
+                        "api.routes[{idx}]: methods must not be empty"
+                    )));
+                }
+                let mut norm_methods = Vec::new();
+                for m in &r.methods {
+                    let verb = m.trim().to_ascii_uppercase();
+                    if !V5_ALLOWED_METHODS.contains(&verb.as_str()) {
+                        return Err(ManifestError::Invalid(format!(
+                            "api.routes[{idx}]: invalid HTTP method {verb:?}"
+                        )));
+                    }
+                    if !norm_methods.contains(&verb) {
+                        norm_methods.push(verb);
+                    }
+                }
+                r.methods = norm_methods;
+                let auth = r.auth.trim().to_ascii_lowercase();
+                if auth != "gateway" && auth != "open" {
+                    return Err(ManifestError::Invalid(format!(
+                        "api.routes[{idx}]: auth {auth:?} must be \"gateway\" or \"open\""
+                    )));
+                }
+                r.auth = auth;
+            }
+        }
+        if let Some(inf) = &mut self.inference {
+            if inf.kinds.is_empty() {
+                return Err(ManifestError::Invalid("inference.kinds must not be empty".into()));
+            }
+            let mut norm_kinds = Vec::new();
+            for k in &inf.kinds {
+                let kind = k.trim().to_ascii_lowercase();
+                if !is_valid_inference_kind(&kind) {
+                    return Err(ManifestError::Invalid(format!(
+                        "inference.kinds contains invalid kind {kind:?} (must be 1-32 lowercase ASCII letters, digits, '_' or '-')"
+                    )));
+                }
+                let req_cap = format!("oaiy.inference.{kind}");
+                if !caps.contains(&req_cap) {
+                    return Err(ManifestError::Invalid(format!(
+                        "inference kind {kind:?} requires declaring capability {req_cap:?}"
+                    )));
+                }
+                if !norm_kinds.contains(&kind) {
+                    norm_kinds.push(kind);
+                }
+            }
+            inf.kinds = norm_kinds;
+            if let Some(catalog) = inf.model_catalog.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                super::trust::plain_package_path(catalog).map_err(|e| {
+                    ManifestError::Invalid(format!("inference.modelCatalog {catalog:?}: {e}"))
+                })?;
+            }
+            if let Some(gpu) = &mut inf.gpu {
+                if gpu.needs_lease && !caps.contains("oaiy.gpu.lease") {
+                    return Err(ManifestError::Invalid(
+                        "inference.gpu.needsLease requires declaring capability \"oaiy.gpu.lease\"".into(),
+                    ));
+                }
+                let policy = gpu.device_policy.trim().to_ascii_lowercase();
+                if !matches!(policy.as_str(), "auto" | "pause_llm" | "coexist") {
+                    return Err(ManifestError::Invalid(format!(
+                        "inference.gpu.devicePolicy {policy:?} must be \"auto\", \"pause_llm\", or \"coexist\""
+                    )));
+                }
+                gpu.device_policy = policy;
+            }
+            if let Some(ep) = &inf.endpoints {
+                for (name, val) in [
+                    ("health", ep.health.as_deref()),
+                    ("models", ep.models.as_deref()),
+                    ("chat", ep.chat.as_deref()),
+                    ("completions", ep.completions.as_deref()),
+                    ("unload", ep.unload.as_deref()),
+                ] {
+                    if let Some(p) = val {
+                        let p = p.trim();
+                        if !p.starts_with('/') || p.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '\\')) || p.split('/').any(|s| s == "..") {
+                            return Err(ManifestError::Invalid(format!(
+                                "inference.endpoints.{name} {p:?} must be a clean absolute path starting with '/'"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1183,6 +1462,13 @@ impl PluginManifest {
                 // Non-connector wildcards (`flow.*`) expand over the host's own
                 // capability list.
                 for host_cap in HOST_CAPABILITIES {
+                    // Studio requires exact grants for v5. In particular an old
+                    // oaiy.* grant must never start sharing gateway credentials.
+                    if matches!(*host_cap, "oaiy.api.route" | "oaiy.gateway.call" | "oaiy.gpu.lease")
+                        || host_cap.starts_with("oaiy.inference.")
+                    {
+                        continue;
+                    }
                     if host_cap.starts_with(prefix) {
                         out.insert((*host_cap).to_string());
                     }
@@ -1225,7 +1511,12 @@ impl PluginManifest {
         }
         self.resolved_capabilities()
             .into_iter()
-            .filter(|c| !HOST_CAPABILITIES.contains(&c.as_str()) && !declared.contains(c))
+            .filter(|c| {
+                let is_custom_inference = c
+                    .strip_prefix("oaiy.inference.")
+                    .is_some_and(is_valid_inference_kind);
+                !is_custom_inference && !HOST_CAPABILITIES.contains(&c.as_str()) && !declared.contains(c)
+            })
             .collect()
     }
 
@@ -1279,6 +1570,17 @@ pub const HOST_CAPABILITIES: &[&str] = &[
     "oaiy.services.read",
     "oaiy.companion.admission",
     "oaiy.browser.open",
+    "oaiy.api.route",
+    "oaiy.gateway.call",
+    "oaiy.gpu.lease",
+    "oaiy.inference.llm",
+    "oaiy.inference.image",
+    "oaiy.inference.video",
+    "oaiy.inference.speech",
+    "oaiy.inference.music",
+    "oaiy.inference.sound",
+    "oaiy.inference.model3d",
+    "oaiy.inference.embeddings",
 ];
 
 /// Pre-OAIY spellings of host capabilities, mapped to their canonical names.
@@ -1307,19 +1609,54 @@ pub const LEGACY_HOST_CAPABILITY_ALIASES: &[(&str, &str)] = &[
     ("services.read", "oaiy.services.read"),
 ];
 
-/// A schemaVersion 4 section under an older schemaVersion is refused, with
+fn validate_v5_route_prefix(plugin_id: &str, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('/') {
+        return Err(format!("prefix {trimmed:?} must start with '/'"));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '\\')) {
+        return Err(format!("prefix {trimmed:?} contains disallowed characters"));
+    }
+    let norm = trimmed.trim_end_matches('/');
+    if norm.is_empty() {
+        return Err("prefix cannot be '/'".into());
+    }
+    if norm.split('/').any(|s| s == ".." || s == ".") {
+        return Err(format!("prefix {norm:?} must not contain '.' or '..' segments"));
+    }
+    let ext_own = format!("/ext/{plugin_id}");
+    if !(norm.starts_with("/v1/") || norm == ext_own || norm.starts_with(&format!("{ext_own}/"))) {
+        return Err(format!(
+            "prefix {norm:?} must start with \"/v1/\" or \"{ext_own}\""
+        ));
+    }
+    for reserved in V5_RESERVED_ROUTES {
+        if norm == *reserved || norm.starts_with(&format!("{reserved}/")) || reserved.starts_with(&format!("{norm}/")) {
+            return Err(format!("prefix {norm:?} conflicts with reserved core route {reserved:?}"));
+        }
+    }
+    Ok(norm.to_string())
+}
+
+/// A schemaVersion 4 or 5 section under an older schemaVersion is refused, with
 /// the version as the reason.
 fn refuse_newer_sections(manifest: &Value) -> Result<(), ManifestError> {
     let version = manifest.get("schemaVersion").and_then(Value::as_u64).unwrap_or(1);
-    if version >= 4 {
-        return Ok(());
+    if version < 4 {
+        if let Some(key) = V4_SECTIONS.iter().find(|key| manifest.get(**key).is_some()) {
+            return Err(ManifestError::Invalid(format!(
+                "{key} needs schemaVersion 4, and this manifest declares {version}: a section is refused under an older schemaVersion rather than half-honoured"
+            )));
+        }
     }
-    match V4_SECTIONS.iter().find(|key| manifest.get(**key).is_some()) {
-        Some(key) => Err(ManifestError::Invalid(format!(
-            "{key} needs schemaVersion 4, and this manifest declares {version}: a section is refused under an older schemaVersion rather than half-honoured"
-        ))),
-        None => Ok(()),
+    if version < 5 {
+        if let Some(key) = V5_SECTIONS.iter().find(|key| manifest.get(**key).is_some()) {
+            return Err(ManifestError::Invalid(format!(
+                "{key} needs schemaVersion 5, and this manifest declares {version}: a section is refused under an older schemaVersion rather than half-honoured"
+            )));
+        }
     }
+    Ok(())
 }
 
 fn canonical_capability(cap: &str) -> &str {
@@ -1515,6 +1852,10 @@ mod tests {
         let caps = m.resolved_capabilities();
         assert!(caps.contains("oaiy.flow.run"));
         assert!(caps.contains("oaiy.services.read"));
+        assert!(!caps.contains("oaiy.gateway.call"));
+        assert!(!caps.contains("oaiy.gpu.lease"));
+        assert!(!caps.contains("oaiy.api.route"));
+        assert!(!caps.contains("oaiy.inference.llm"));
         // It must not reach connector commands.
         assert!(!caps.iter().any(|c| c.starts_with("connector.")), "{caps:?}");
     }
@@ -2409,6 +2750,88 @@ mod tests {
             assert!(newer("0.2.0", have), "{have}");
         }
         assert!(needs_newer_desktop("0.1.9", "0.1.9-").is_err());
+    }
+
+    #[test]
+    fn a_v5_api_and_inference_manifest_parses_and_validates() {
+        let m = serde_json::json!({
+            "schemaVersion": 5,
+            "id": "custom-realtime-engine",
+            "name": "Custom Realtime Engine",
+            "version": "1.0.0",
+            "pluginApiVersion": 1,
+            "entry": { "kind": "process", "command": "plugin.exe", "args": [] },
+            "capabilities": ["oaiy.api.route", "oaiy.inference.realtime", "oaiy.gateway.call", "oaiy.gpu.lease"],
+            "api": {
+                "transport": "loopback_http",
+                "routes": [{
+                    "prefix": "/v1/realtime",
+                    "methods": ["GET", "POST", "DELETE"],
+                    "streaming": true,
+                    "auth": "gateway",
+                    "queryKeyAuth": true,
+                    "description": "Custom streaming endpoints"
+                }]
+            },
+            "inference": {
+                "kinds": ["realtime"],
+                "modelCatalog": "catalog.json",
+                "gpu": { "needsLease": true, "defaultVramGb": 8.0, "canUnload": true, "devicePolicy": "auto" }
+            }
+        });
+        let dir = write_manifest(&m);
+        let parsed = PluginManifest::load(dir.path()).expect("valid schemaVersion 5 manifest");
+        assert!(parsed.uses_loopback_http());
+        assert!(parsed.unknown_capabilities().is_empty(), "{:?}", parsed.unknown_capabilities());
+        assert_eq!(parsed.api.as_ref().unwrap().routes[0].prefix, "/v1/realtime");
+        assert_eq!(parsed.inference.as_ref().unwrap().kinds, vec!["realtime"]);
+    }
+
+    #[test]
+    fn a_v5_section_under_v4_or_reserved_route_or_missing_cap_is_refused() {
+        let mut m = serde_json::json!({
+            "schemaVersion": 4,
+            "id": "custom-llm",
+            "name": "Custom LLM",
+            "version": "1.0.0",
+            "pluginApiVersion": 1,
+            "entry": { "kind": "process", "command": "plugin.exe", "args": [] },
+            "capabilities": ["oaiy.api.route", "oaiy.inference.llm"],
+            "api": { "routes": [{ "prefix": "/v1/custom" }] },
+            "inference": { "kinds": ["llm"] }
+        });
+        let dir = write_manifest(&m);
+        let err = PluginManifest::load(dir.path()).unwrap_err().reason();
+        assert!(err.contains("schemaVersion 5"), "got: {err}");
+
+        // Reserved core route hijack is refused under v5 too.
+        m["schemaVersion"] = serde_json::json!(5);
+        m["api"]["routes"][0]["prefix"] = serde_json::json!("/v1/chat/completions");
+        let dir2 = write_manifest(&m);
+        let err2 = PluginManifest::load(dir2.path()).unwrap_err().reason();
+        assert!(err2.contains("reserved core route"), "got: {err2}");
+        m["api"]["routes"][0]["prefix"] = serde_json::json!("/v1/chat");
+        let parent = write_manifest(&m);
+        assert!(PluginManifest::load(parent.path()).unwrap_err().reason().contains("reserved core route"));
+
+        // Missing inference capability is refused.
+        m["api"]["routes"][0]["prefix"] = serde_json::json!("/ext/custom-llm/ping");
+        m["capabilities"] = serde_json::json!(["oaiy.api.route"]);
+        let dir3 = write_manifest(&m);
+        let err3 = PluginManifest::load(dir3.path()).unwrap_err().reason();
+        assert!(err3.contains("oaiy.inference.llm"), "got: {err3}");
+
+        // Path-traversing modelCatalog is refused.
+        m["capabilities"] = serde_json::json!(["oaiy.api.route", "oaiy.inference.llm"]);
+        m["inference"]["modelCatalog"] = serde_json::json!("../../secret.json");
+        let dir4 = write_manifest(&m);
+        assert!(PluginManifest::load(dir4.path()).is_err());
+
+        // A wildcard cannot substitute for an explicit GPU broker grant.
+        m["inference"] = serde_json::json!({"kinds": ["llm"], "gpu": {"needsLease": true}});
+        m["capabilities"] = serde_json::json!(["oaiy.api.route", "oaiy.inference.llm", "oaiy.*"]);
+        let unleased = write_manifest(&m);
+        assert!(PluginManifest::load(unleased.path()).unwrap_err().reason().contains("oaiy.gpu.lease"));
     }
 
     /// Minimal scratch directory helper, so these tests need no dev-dependency.

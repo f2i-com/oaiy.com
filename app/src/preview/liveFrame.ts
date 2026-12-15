@@ -243,7 +243,7 @@ export const PHONE_LAYOUT_MAX = 768;
 /** The note beside the size picker when the pane itself is phone-sized; '' when it is not. */
 export function fitNote(width: number): string {
   const w = Math.round(width);
-  return w > 0 && w <= PHONE_LAYOUT_MAX ? `${w} px wide: phone layout` : '';
+  return w > 0 && w <= PHONE_LAYOUT_MAX ? `${w} px · Phone layout` : '';
 }
 
 const releaseOf = (zipp: { release?: unknown; version?: unknown } | undefined): string => {

@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 5,
+  "id": "template-llm",
+  "name": "Template LLM & API Plugin",
+  "version": "1.0.0",
+  "publisher": "OAIY",
+  "description": "Minimal reference schemaVersion 5 plugin showing how to add custom LLM inference (/v1/models, /v1/chat/completions with SSE streaming), custom HTTP/SSE API routes (/ext/template-llm), downloadable model cards, and GPU unload coordination without modifying OAIY core.",
+  "pluginApiVersion": 1,
+  "entry": {
+    "kind": "process",
+    "command": "run.cmd",
+    "args": []
+  },
+  "capabilities": [
+    "oaiy.api.route",
+    "oaiy.inference.llm",
+    "oaiy.gpu.lease"
+  ],
+  "api": {
+    "transport": "loopback_http",
+    "routes": [
+      {
+        "prefix": "/ext/template-llm",
+        "methods": ["GET", "POST"],
+        "streaming": true,
+        "auth": "gateway",
+        "queryKeyAuth": false,
+        "description": "Custom API extension endpoints exposed by the Template LLM plugin",
+        "operations": [
+          {
+            "method": "GET",
+            "path": "/ext/template-llm/ping",
+            "description": "Health & version check through OAIY's gateway"
+          },
+          {
+            "method": "GET",
+            "path": "/ext/template-llm/stream",
+            "description": "Example live Server-Sent Events (SSE) stream proxied with zero buffering"
+          }
+        ]
+      }
+    ]
+  },
+  "inference": {
+    "kinds": ["llm"],
+    "modelCatalog": "catalog.json",
+    "gpu": {
+      "needsLease": false,
+      "defaultVramGb": 0.0,
+      "canUnload": true,
+      "devicePolicy": "coexist"
+    },
+    "endpoints": {
+      "health": "/health",
+      "models": "/v1/models",
+      "chat": "/v1/chat/completions",
+      "completions": "/v1/completions",
+      "unload": "/internal/unload"
+    }
+  }
+}

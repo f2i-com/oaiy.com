@@ -2637,6 +2637,7 @@ impl Media {
                 studio.llm.set_paused(true);
             }
         }
+        studio.plugins.unload_all_unloadable("media job starting on shared GPU");
         self.update(&job.id, |j| j.device = Some(format!("gpu{device}")));
         let result = if job.cancel.load(Ordering::Relaxed) {
             Err("cancelled".into())

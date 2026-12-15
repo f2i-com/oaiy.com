@@ -224,6 +224,17 @@ pub fn snapshot(studio: &Studio) -> Json {
             ("pinned", Json::Bool(false)),
         ]));
     }
+    for lease in studio.plugins.active_gpu_leases() {
+        models.push(Json::obj([
+            ("model", Json::str(&lease.plugin_id)),
+            ("kind", Json::str("plugin")),
+            ("device", Json::str(&lease.device)),
+            ("state", Json::str("in_use")),
+            ("leases", Json::Int(1)),
+            ("pinned", Json::Bool(false)),
+            ("estimated_mb", Json::Int((lease.vram_gb * 1024.0) as i64)),
+        ]));
+    }
     Json::obj([
         ("devices", Json::Arr(devices)),
         ("models", Json::Arr(models)),
