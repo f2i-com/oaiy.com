@@ -465,6 +465,11 @@ impl Model {
                 }
             }
             let (out, next_pre, _routes) = self.block(l, &h, t, start_pos, &pre_mix, on_device, trace)?;
+            // Let the refill thread finish transfers as subsequent layers run. Waiting for
+            // a whole pass would exhaust the small pool of device readback buffers.
+            if matches!(self.experts.format, ExpertFormat::Gguf { .. }) {
+                self.experts.settle_tiers();
+            }
             h = out;
             pre_mix = next_pre;
             trace(&format!("layer{l:02}.out"), &h);

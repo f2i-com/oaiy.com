@@ -543,6 +543,14 @@ pub struct ExpertJob<'a> {
     pub weights: &'a [f32],
 }
 
+/// A displaced device record. Where the card can send its original bytes back,
+/// `restore` finishes that transfer on the refill thread, off the decode path.
+pub struct Evicted {
+    pub layer: u32,
+    pub expert: u32,
+    pub restore: Option<Box<dyn FnOnce(&mut [u8]) -> bool + Send>>,
+}
+
 /// [`expert_forward_batch`] for several experts at once, their matmuls made elsewhere (a GPU's): each job's output,
 /// `[rows, DIM]`, in order. It quantizes the activations and takes the SwiGLU as [`expert_forward_batch`] does (with
 /// `fake_quant_fp8` and [`swiglu`]), so only the sums are made there.
@@ -590,10 +598,9 @@ pub trait ExpertsKernel: Send + Sync {
         Vec::new()
     }
 
-    /// The experts it has let go of since it was last asked (each to hold one used more in its place), `(layer,
-    /// expert)` each: RAM, which let them go when they came here, may read them back ([`crate::dsv41::moe::Experts::
-    /// settle_tiers`]), so each stays in one tier or the other. By default none.
-    fn evicted(&self) -> Vec<(u32, u32)> {
+    /// Records it displaced since the last call, for [`crate::dsv41::moe::Experts::settle_tiers`]
+    /// to return to RAM. By default none.
+    fn evicted(&self) -> Vec<Evicted> {
         Vec::new()
     }
 

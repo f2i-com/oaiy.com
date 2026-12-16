@@ -460,6 +460,13 @@ impl Ecache {
 
     /// The record for `(layer, expert)`, read through `store` on a miss.
     pub fn acquire(&self, layer: u32, expert: u32, store: &dyn WeightStore) -> Result<HostLease> {
+        self.acquire_or_restore(layer, expert, store, |_| false)
+    }
+
+    /// Like [`Self::acquire`], with a chance to return an evicted device record to RAM
+    /// before going back to the drive. A successful restore fills the entire buffer and
+    /// costs no store read. The reservation lets a concurrent request wait for that copy.
+    pub fn acquire_or_restore(&self, layer: u32, expert: u32, store: &dyn WeightStore, restore: impl FnOnce(&mut [u8]) -> bool) -> Result<HostLease> {
         let key = (layer, expert);
         let size = self.record_bytes(layer);
         let mut g = self.book();
@@ -482,9 +489,9 @@ impl Ecache {
             }
         }
 
-        g.count_miss(size);
         let budget = self.budget_bytes();
         if !g.make_room(budget, size, self.policy) {
+            g.count_miss(size);
             drop(g);
             return self.read_around(layer, expert, store);
         }
@@ -520,14 +527,19 @@ impl Ecache {
             inflight.active = false;
             g.release(key);
             g.spare.clear();
+            g.count_miss(size);
             self.budget_bytes.fetch_min(g.held, std::sync::atomic::Ordering::Relaxed);
             drop(g);
             self.read_done.notify_all();
             return self.read_around(layer, expert, store);
         };
-        let read = store.fetch(layer, expert, &mut buf);
+        let restored = restore(&mut buf);
+        let read = if restored { Ok(()) } else { store.fetch(layer, expert, &mut buf) };
 
         let mut g = self.book();
+        if !restored {
+            g.count_miss(size);
+        }
         inflight.active = false;
         let out = match read {
             Ok(()) => {
@@ -968,6 +980,26 @@ mod tests {
         assert_eq!(c.len(), 0);
         c.acquire(2, 3, &s).unwrap();
         assert_eq!(c.len(), 1);
+    }
+
+    #[test]
+    fn a_device_restore_coalesces_with_demand_and_falls_back_to_the_store() {
+        let s = Store::new(8);
+        let c = Ecache::new(16, 8, CachePolicy::Lfru);
+        let a = c.acquire_or_restore(1, 0, &s, |dst| {
+            assert_eq!(c.held_bytes(), 8);
+            dst.copy_from_slice(&s.record(1, 0));
+            true
+        }).unwrap();
+        assert_eq!(&*a, &s.record(1, 0));
+        c.acquire_or_restore(1, 0, &s, |_| panic!("a cache hit should skip restore")).unwrap();
+        assert_eq!((c.stats().hits, c.stats().misses, s.reads()), (1, 0, 0));
+        let b = c.acquire_or_restore(1, 1, &s, |dst| {
+            dst.fill(0xff);
+            false
+        }).unwrap();
+        assert_eq!(&*b, &s.record(1, 1));
+        assert_eq!((c.stats().bytes_read, s.reads()), (8, 1));
     }
 
     #[test]

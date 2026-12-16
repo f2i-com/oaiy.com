@@ -1119,6 +1119,41 @@ layers use the same `per_layer_token_embd.weight` tensor with global row offsets
 OAIY reads the selected rows directly from disk. The WebGPU expert kernels handle
 the mixture of Q2_K, Q3_K and Q4_K projections in this quantization.
 
+### Expert transfers on the 1214 GGUF
+
+RAM holds each layer's packed records at their actual size. With 27 GiB of weights
+per GPU on two RTX 5090s, 3,708 routed experts fit on the cards and the other
+11,652 take 132.2 GiB in RAM. This excludes the server's other allocations. The
+server can answer during background loading. For comparable timings, wait for
+the log line reporting how many experts the RAM tier and the GPUs hold.
+
+Even with every expert in memory, a change of topic can cause disk reads. Moving
+a popular expert to the GPU frees its RAM copy and displaces another expert from
+the card. The GPU now copies the displaced matrices to a readback buffer before
+overwriting them. A worker returns the bytes to RAM and removes the two padding
+bytes from each Q3_K block. File reads run on a separate worker so they cannot
+delay the reuse of those buffers.
+
+This path runs when the combined cache can cover the model. Each scratch pool
+allows four transfers in flight. If a pool fills up, the device cannot return
+the original format, or a transfer fails, the engine can still read the shard.
+Set `OAIY_DSV41_PROFILE=1` to see store reads and upload times per request.
+
+Measured on Windows with the two cards above, `--ram-gb 153`, 65,536 tokens
+of context, vision enabled and identical starting usage profiles. Each release
+build ran the same 14 streaming requests at temperature zero after idle loading.
+The earlier build was `ff5553e6`. All outputs matched byte for byte.
+
+| Workload | Earlier decode | New decode | Earlier wall time | New wall time |
+| --- | ---: | ---: | ---: | ---: |
+| Six new prompts, 32 tokens each | 8.12 tok/s | 13.90 tok/s | 34.89 s | 20.22 s |
+| The same six again | 15.20 tok/s | 16.94 tok/s | 18.46 s | 16.45 s |
+| Two new prompts, 112 tokens each | 12.30 tok/s | 13.77 tok/s | 21.74 s | 18.69 s |
+
+During generation of the first six replies, the store supplied about 0.05 GB
+of expert weights, down from 27.49 GB. Wall time includes prompt processing.
+The workspace tests ran alongside part of the final run, so expect some variation.
+
 ## GGUF checkpoints (2026-10-25)
 
 A GGUF of llama.cpp's `deepseek41` layout loads as the checkpoint does (`dsv41::gguf_file`): its

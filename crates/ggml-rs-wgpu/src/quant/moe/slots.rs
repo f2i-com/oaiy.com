@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::exl3::SlotsBegun;
+use std::sync::atomic::AtomicUsize;
 
 /// Where an expert's record holds one of its matrices: its blocks' first byte, their type, and its shape (`n` rows of
 /// `k` weights, a row's blocks after another's).
@@ -28,6 +29,20 @@ pub struct QuantLayout {
 /// One-row jobs a call's kept vectors take ([`QuantSlots::begin_many`]): a decode step's experts in one set of slots,
 /// most of a layer's six. A call of more goes through the recording's scratch.
 const STEP_JOBS: usize = 8;
+
+/// A scratch pool can have this many displaced records on their way back to RAM. Each uses one
+/// of the device's pooled read-back buffers, typically 16 MiB for a DeepSeek K-quant expert.
+const MAX_RETURNS: usize = 4;
+
+/// Held by both the map callback and the consumer. Dropping a queued consumer before it runs
+/// releases the reservation as soon as the device has finished with the buffer.
+struct ReturnPermit(Arc<AtomicUsize>);
+
+impl Drop for ReturnPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// Each pair's SwiGLU as DeepSeek-V4.1's routed experts make it, as the down projection reads it: the gate's and up's
 /// sums rounded to bf16, the up clamped to `[-limit, limit]` and the gate to `limit` at most (`limit` 0: neither),
@@ -89,6 +104,8 @@ pub struct QuantSlots {
     /// A step's vectors (jobs of one row each, up to [`STEP_JOBS`]), made at its first call and kept with their bind
     /// groups for every call after; held by the call that uses them.
     step: Mutex<Option<StepScratch>>,
+    /// Pending read-backs of records displaced by copies out of this pool.
+    returning: Arc<AtomicUsize>,
 }
 
 impl std::fmt::Debug for QuantSlots {
@@ -161,7 +178,7 @@ impl WgpuBackend {
         };
         let gu = group(2 * n, kg, hidden, ff, gw);
         let down = group(n, kd, ff, hidden, dw);
-        Some(QuantSlots { b: self.clone(), gu, down, slots: n, hidden, ff, nbytes, mapped, step: Mutex::new(None) })
+        Some(QuantSlots { b: self.clone(), gu, down, slots: n, hidden, ff, nbytes, mapped, step: Mutex::new(None), returning: Arc::new(AtomicUsize::new(0)) })
     }
 }
 
@@ -291,6 +308,104 @@ fn row_bytes_of(p: &QuantProj) -> usize {
     row_bytes(p.dtype, p.k)
 }
 
+/// Undo the layout of the three matrices in a slot. Q3_K is padded to 112 bytes on the device,
+/// with a 110-byte payload in each block. The other supported types are already in GGUF order.
+fn unpack_return(layout: &QuantLayout, mut packed: &[u8], out: &mut [u8]) -> bool {
+    if out.len() < layout.bytes {
+        return false;
+    }
+    for p in &layout.proj {
+        let bytes = p.n * row_bytes_of(p);
+        let dst = &mut out[p.at..p.at + bytes];
+        if p.dtype == GgmlType::Q3_K {
+            let (src, rest) = packed.split_at(bytes / 110 * 112);
+            for (block, raw) in src.chunks_exact(112).zip(dst.chunks_exact_mut(110)) {
+                raw.copy_from_slice(&block[..110]);
+            }
+            packed = rest;
+        } else {
+            let (src, rest) = packed.split_at(bytes);
+            dst.copy_from_slice(src);
+            packed = rest;
+        }
+    }
+    true
+}
+
+#[test]
+fn deepseek_slot_returns_remove_only_q3_padding() {
+    let p = |at, dtype| QuantProj { at, dtype, k: 512, n: 1 };
+    let layout = QuantLayout { bytes: 728, proj: [p(0, GgmlType::Q3_K), p(220, GgmlType::Q3_K), p(440, GgmlType::Q4_K)] };
+    let src: Vec<_> = (0..layout.bytes).map(|i| (i % 251) as u8).collect();
+    let mut packed = Vec::new();
+    for block in src[..440].chunks_exact(110) {
+        packed.extend_from_slice(block);
+        packed.extend([0xfe, 0xff]);
+    }
+    packed.extend_from_slice(&src[440..]);
+    let mut out = vec![0; layout.bytes + 1];
+    assert!(!unpack_return(&layout, &packed, &mut out[..layout.bytes - 1]));
+    assert!(unpack_return(&layout, &packed, &mut out));
+    assert_eq!(out[..layout.bytes], src);
+    assert_eq!(out[layout.bytes], 0);
+}
+
+/// Several overwrites of the same slot before the first read-back is consumed. The callbacks
+/// must return the old bytes independently, even when consumed out of order on another thread.
+#[cfg(target_endian = "little")]
+#[test]
+fn deepseek_slot_returns_are_bounded_and_capture_before_replacement() {
+    use GgmlType::{Q2_K, Q3_K, Q4_K};
+    let Ok(b) = WgpuBackend::new(Some(1 << 30)) else { return };
+    let (h, f) = (512, 256);
+    for [gu, down] in [[Q2_K, Q2_K], [Q2_K, Q3_K], [Q2_K, Q4_K], [Q3_K, Q2_K], [Q3_K, Q3_K]] {
+        let (g, d) = (row_bytes(gu, h) * f, row_bytes(down, f) * h);
+        let layout = QuantLayout {
+            bytes: 2 * g + d,
+            proj: [QuantProj { at: 0, dtype: gu, k: h, n: f }, QuantProj { at: g, dtype: gu, k: h, n: f }, QuantProj { at: 2 * g, dtype: down, k: f, n: h }],
+        };
+        let count = MAX_RETURNS + 2;
+        let records: Vec<u8> = (0..count * layout.bytes).map(|i| (i % 251) as u8).collect();
+        let rows: Vec<_> = records.chunks_exact(layout.bytes).collect();
+        let scratch = b.quant_slots_mapped(count, h, f, [gu, down]).unwrap();
+        let held = b.quant_slots(2, h, f, [gu, down]).unwrap();
+        scratch.put_many(0, &rows, &layout);
+        scratch.copy_slot_marked(0, &held, 1, &[]);
+        let table = b.vec_of_bytes(&[0; 8]);
+        let mut returns = Vec::new();
+        for i in 1..=MAX_RETURNS {
+            returns.push(scratch.copy_slot_returning(i, &held, 1, &[(&table, 0, i as u32)], &layout).unwrap());
+        }
+        // A full queue must still copy the new expert and mark its table.
+        assert!(scratch.copy_slot_returning(count - 1, &held, 1, &[(&table, 1, 123)], &layout).is_none());
+        let marks = b.gpu.read(table.inner.downcast_ref::<wgpu::Buffer>().unwrap(), 8);
+        assert_eq!(marks, [(MAX_RETURNS as u32).to_le_bytes(), 123u32.to_le_bytes()].concat());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut record = vec![0; layout.bytes];
+                for (i, finish) in returns.into_iter().enumerate().rev() {
+                    assert!(finish(&mut record));
+                    assert_eq!(record, rows[i]);
+                }
+            });
+        });
+        let mut record = vec![0; layout.bytes];
+        let finish = scratch.copy_slot_returning(0, &held, 1, &[], &layout).unwrap();
+        assert!(finish(&mut record));
+        assert_eq!(record, rows[count - 1]);
+        let incomplete = QuantLayout { bytes: layout.bytes + 1, ..layout };
+        assert!(scratch.copy_slot_returning(1, &held, 1, &[], &incomplete).is_none());
+        let finish = scratch.copy_slot_returning(0, &held, 1, &[], &layout).unwrap();
+        assert!(finish(&mut record));
+        assert_eq!(record, rows[1]);
+        let short = scratch.copy_slot_returning(1, &held, 1, &[], &layout).unwrap();
+        assert!(!short(&mut record[..layout.bytes - 1]));
+        drop(scratch.copy_slot_returning(0, &held, 1, &[], &layout).unwrap());
+        b.gpu.wait(None);
+        assert_eq!(scratch.returning.load(Ordering::Relaxed), 0);
+    }
+}
+
 /// One group's jobs (`jobs`, `count` of them) on `x`'s rows into `y`'s (job `j`'s row `j`), as [`QuantMoe`]'s pass
 /// runs a layer the card holds whole; `skip`: a job whose matrix is `u32::MAX` skipped, its row left as it was.
 #[allow(clippy::too_many_arguments)]
@@ -396,11 +511,74 @@ impl QuantSlots {
     /// matrices' words copied by the GPU, in its turn after the work submitted before it, and `marks` (`(table, value's
     /// place, value)` each) written in the same submission, as [`crate::exl3::Exl3Slots::copy_slot_marked`] copies.
     pub fn copy_slot_marked(&self, from: usize, to: &QuantSlots, at: usize, marks: &[(&DeviceVec, usize, u32)]) {
+        self.copy_slot(from, to, at, marks, None);
+    }
+
+    /// As [`Self::copy_slot_marked`], also saving the old destination before overwriting it. The
+    /// returned function waits for this submission only and writes the displaced expert's original
+    /// GGUF record into the caller's buffer. It can run on a background thread. On unsupported
+    /// layouts or a full read-back queue the copy still runs and returns None. A failed map or a
+    /// short output returns false, so the caller can fetch the record from the file instead.
+    pub fn copy_slot_returning(&self, from: usize, to: &QuantSlots, at: usize, marks: &[(&DeviceVec, usize, u32)], old: &QuantLayout) -> Option<Box<dyn FnOnce(&mut [u8]) -> bool + Send>> {
+        use std::time::Duration;
+        let gpu = &self.b.gpu;
+        let bytes = ((2 * to.gu.mwords + to.down.mwords) * 4) as u64;
+        let size = bytes.next_power_of_two();
+        // Only a compact record can be reconstructed byte for byte. The GPU never saw any gaps.
+        let supported = cfg!(target_endian = "little")
+            && size <= gpu.limits.max_buffer_size
+            && old.proj.iter().all(|p| matches!(p.dtype, GgmlType::Q2_K | GgmlType::Q3_K | GgmlType::Q4_K))
+            && to.fits(old)
+            && old.proj.iter().enumerate().all(|(i, p)| p.at + p.n * row_bytes_of(p) == old.proj.get(i + 1).map_or(old.bytes, |next| next.at))
+            && old.proj[0].at == 0;
+        if !supported || self.returning.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < MAX_RETURNS).then_some(n + 1)).is_err() {
+            self.copy_slot_marked(from, to, at, marks);
+            return None;
+        }
+        let permit = Arc::new(ReturnPermit(Arc::clone(&self.returning)));
+        let mapping = Arc::clone(&permit);
+        let staging = gpu.staging(size);
+        let index = self.copy_slot(from, to, at, marks, Some(&staging));
+        let (tx, rx) = std::sync::mpsc::channel();
+        staging.slice(..bytes).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r.is_ok());
+            drop(mapping);
+        });
+        let (gpu, layout) = (Arc::clone(gpu), *old);
+        Some(Box::new(move |out| {
+            let _permit = permit;
+            let mapped = match rx.try_recv() {
+                Ok(ok) => ok,
+                Err(_) => {
+                    let wait = wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(Duration::from_secs(5)) };
+                    // Another thread polling the device may have taken the callback but not run it yet.
+                    gpu.device.poll(wait).is_ok() && rx.recv_timeout(Duration::from_secs(1)).unwrap_or(false)
+                }
+            };
+            if !mapped {
+                return false;
+            }
+            let ok = match staging.slice(..bytes).get_mapped_range() {
+                Ok(view) => unpack_return(&layout, &view, out),
+                Err(_) => false,
+            };
+            staging.unmap();
+            gpu.unstage(vec![(size, staging)]);
+            ok
+        }))
+    }
+
+    fn copy_slot(&self, from: usize, to: &QuantSlots, at: usize, marks: &[(&DeviceVec, usize, u32)], save: Option<&wgpu::Buffer>) -> wgpu::SubmissionIndex {
         assert!(Arc::ptr_eq(&self.b.gpu, &to.b.gpu) && from < self.slots && at < to.slots, "quant slots: a copy between GPUs, or past the slots");
         assert!((self.hidden, self.ff, self.gu.kind, self.down.kind) == (to.hidden, to.ff, to.gu.kind, to.down.kind), "quant slots: a copy between experts of other shapes");
         let gpu = &self.b.gpu;
         let buf = |v: &DeviceVec| v.inner.downcast_ref::<wgpu::Buffer>().expect("a WebGPU vector").clone();
         let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("oaiy-quant-slot-copy") });
+        if let Some(staging) = save {
+            let (gu, down) = ((2 * to.gu.mwords * 4) as u64, (to.down.mwords * 4) as u64);
+            enc.copy_buffer_to_buffer(&to.gu.words, at as u64 * gu, staging, 0, gu);
+            enc.copy_buffer_to_buffer(&to.down.words, at as u64 * down, staging, gu, down);
+        }
         for (a, b, per) in [(&self.gu, &to.gu, 2usize), (&self.down, &to.down, 1)] {
             let words = (per * a.mwords * 4) as u64;
             enc.copy_buffer_to_buffer(&a.words, from as u64 * words, &b.words, at as u64 * words, words);
@@ -410,7 +588,7 @@ impl QuantSlots {
             assert!(*place < table.len, "quant slots: a mark past its table");
             gpu.queue().write_buffer(&buf(table), (*place * 4) as u64, &value.to_le_bytes());
         }
-        gpu.queue().submit([enc.finish()]);
+        gpu.queue().submit([enc.finish()])
     }
 
     /// `jobs`' experts (each a slot and its rows, `[rows, hidden]`), in one recording: gate and up, the SwiGLU clamped

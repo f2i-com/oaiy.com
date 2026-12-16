@@ -14,6 +14,7 @@ use oaiy_engine::store::WeightStore;
 use oaiy_engine::{Error, Result};
 
 use crate::dsv41::config::Config;
+use crate::dsv41::expert::Evicted;
 use crate::dsv41::formats::to_bf16;
 use crate::dsv41::linear::{load_vec, Out, Weight};
 use crate::dsv41::ops::{silu, softplus};
@@ -43,27 +44,45 @@ pub struct Experts {
     pub format: crate::dsv41::expert::ExpertFormat,
 }
 
-/// The thread [`Experts::settle_tiers`] reads on, started when first needed and ended when its owner is dropped
-/// (its channel closed).
+/// [`Experts::settle_tiers`] returns device records and reads from the drive on independent
+/// workers. A slow file read must not hold up the return of a card's staging buffers. Each
+/// worker starts on first use and finishes when its owner drops the sender.
 #[derive(Default)]
 pub struct Refill {
-    tx: Mutex<Option<mpsc::Sender<Vec<(u32, u32)>>>>,
+    drive: RefillWorker,
+    device: RefillWorker,
 }
 
 impl Refill {
-    fn send(&self, picks: Vec<(u32, u32)>, cache: &Arc<Ecache>, store: &Arc<dyn WeightStore>, gpu: &Arc<dyn crate::dsv41::expert::ExpertsKernel>) {
+    fn send(&self, picks: Vec<Evicted>, cache: &Arc<Ecache>, store: &Arc<dyn WeightStore>, gpu: &Arc<dyn crate::dsv41::expert::ExpertsKernel>) {
+        let (copies, reads) = picks.into_iter().partition(|p| p.restore.is_some());
+        self.device.send(copies, cache, store, gpu);
+        self.drive.send(reads, cache, store, gpu);
+    }
+}
+
+#[derive(Default)]
+struct RefillWorker {
+    tx: Mutex<Option<mpsc::Sender<Vec<Evicted>>>>,
+}
+
+impl RefillWorker {
+    fn send(&self, picks: Vec<Evicted>, cache: &Arc<Ecache>, store: &Arc<dyn WeightStore>, gpu: &Arc<dyn crate::dsv41::expert::ExpertsKernel>) {
+        if picks.is_empty() {
+            return;
+        }
         let mut tx = self.tx.lock().unwrap_or_else(|p| p.into_inner());
         if tx.is_none() {
-            let (sender, rx) = mpsc::channel::<Vec<(u32, u32)>>();
+            let (sender, rx) = mpsc::channel::<Vec<Evicted>>();
             let (cache, store, gpu) = (Arc::clone(cache), Arc::clone(store), Arc::clone(gpu));
             let spawned = std::thread::Builder::new().name("oaiy-expert-refill".into()).spawn(move || {
                 while let Ok(picks) = rx.recv() {
-                    for (layer, e) in picks {
+                    for Evicted { layer, expert: e, restore } in picks {
                         if !cache.can_fit(layer) || cache.probe(layer, e) || gpu.keeps(layer, e) {
                             continue;
                         }
                         // the lease dropped at once: a leased record is never evicted
-                        let _ = cache.acquire(layer, e, store.as_ref());
+                        let _ = cache.acquire_or_restore(layer, e, store.as_ref(), |dst| restore.is_some_and(|copy| copy(dst)));
                     }
                 }
             });
@@ -194,13 +213,10 @@ impl Experts {
         });
     }
 
-    /// The tiers kept apart after a pass: what the GPU's kernel took in off the steps' path since the last call
-    /// ([`crate::dsv41::expert::ExpertsKernel::taken`]) let go of here, and what it let go of (each for one used
-    /// more: [`crate::dsv41::expert::ExpertsKernel::evicted`]) read back into the RAM cache on a thread of its own, off
-    /// the steps' path. RAM let each go when the GPU took it (an expert in one place, so the two tiers hold more
-    /// between them), so one let go there was in neither, and its next use waited for the drive (a reply's some 2.5 s
-    /// of reads where the tiers held every expert of the model). One RAM holds already, one the GPU has taken again,
-    /// and any while RAM is full (reading it would push out another) are left.
+    /// Release RAM copies the GPU took and put displaced records back in RAM. For GGUF,
+    /// do this after each layer so the device can reuse its readback buffers. Where the
+    /// device cannot return the original bytes, refill from the drive in the background.
+    /// Skip records that are already back in either tier or would displace another.
     pub fn settle_tiers(&self) {
         let Some(gpu) = &self.gpu else { return };
         for (layer, e) in gpu.taken() {
@@ -429,25 +445,70 @@ pub fn route(cfg: &Config, logits: &[f32], bias: &[f32], t: usize) -> Vec<Route>
 /// the reference `Gate`'s `image_mask` path).
 pub fn route_mixed(cfg: &Config, logits: &[f32], bias: &[f32], image_bias: Option<(&[f32], &[bool])>, t: usize) -> Vec<Route> {
     let n = bias.len();
+    // Reuse the score buffers and the permutation across all rows of a prompt.
+    let mut scores = vec![0.0; n];
+    let mut order: Vec<usize> = (0..n).collect();
     (0..t)
         .map(|i| {
             let bias = match image_bias {
                 Some((vl, mask)) if mask[i] => vl,
                 _ => bias,
             };
-            let scores: Vec<f32> = logits[i * n..(i + 1) * n].iter().map(|&v| softplus(v).sqrt()).collect();
-            let mut order: Vec<usize> = (0..n).collect();
-            order.sort_by(|&a, &b| (scores[b] + bias[b]).total_cmp(&(scores[a] + bias[a])).then(a.cmp(&b)));
-            order.truncate(cfg.n_activated_experts);
-            let mut weights: Vec<f32> = order.iter().map(|&e| scores[e]).collect();
-            if weights.len() > 1 {
-                let s = weights.iter().sum::<f32>() + 1e-20;
-                weights.iter_mut().for_each(|w| *w /= s);
+            for (score, &logit) in scores.iter_mut().zip(&logits[i * n..(i + 1) * n]) {
+                *score = softplus(logit).sqrt();
             }
-            weights.iter_mut().for_each(|w| *w *= cfg.route_scale);
-            Route { experts: order.into_iter().map(|e| e as u32).collect(), weights }
+            select_route(&scores, bias, &mut order, cfg.n_activated_experts, cfg.route_scale)
         })
         .collect()
+}
+
+/// Only the top six of 384 scores need sorting. The id breaks ties at the
+/// cutoff, and sorting those selected keeps the normalization sum in order.
+fn select_route(scores: &[f32], bias: &[f32], order: &mut [usize], k: usize, scale: f32) -> Route {
+    let cmp = |&a: &usize, &b: &usize| (scores[b] + bias[b]).total_cmp(&(scores[a] + bias[a])).then(a.cmp(&b));
+    let chosen = if k < order.len() { order.select_nth_unstable_by(k, cmp).0 } else { order };
+    chosen.sort_unstable_by(cmp);
+    let mut weights: Vec<f32> = chosen.iter().map(|&e| scores[e]).collect();
+    if weights.len() > 1 {
+        let s = weights.iter().sum::<f32>() + 1e-20;
+        weights.iter_mut().for_each(|w| *w /= s);
+    }
+    weights.iter_mut().for_each(|w| *w *= scale);
+    Route { experts: chosen.iter().map(|&e| e as u32).collect(), weights }
+}
+
+/// An expert's tokens, their rows of x and their weights in token order.
+type ExpertRows = (Vec<usize>, Vec<f32>, Vec<f32>);
+
+/// Count each expert's rows before copying them. A long prompt gathers
+/// hundreds of MB a layer, so avoid growing the matrices as each row arrives.
+fn gather_rows(routes: &[Route], used: &[u32], x: &[f32], d: usize) -> Vec<ExpertRows> {
+    if let [route] = routes {
+        return used.iter().map(|e| {
+            let i = route.experts.iter().position(|id| id == e).expect("a used expert is routed");
+            (vec![0], x[..d].to_vec(), vec![route.weights[i]])
+        }).collect();
+    }
+    // The used ids are in ascending order. Reuse the histogram to look up
+    // each expert's position in that order in the scatter pass.
+    let mut indices = vec![0usize; used.last().map_or(0, |&id| id as usize + 1)];
+    for &e in routes.iter().flat_map(|r| &r.experts) {
+        indices[e as usize] += 1;
+    }
+    let mut gathered = Vec::with_capacity(used.len());
+    for (j, &e) in used.iter().enumerate() {
+        let rows = std::mem::replace(&mut indices[e as usize], j);
+        gathered.push((Vec::with_capacity(rows), Vec::with_capacity(rows * d), Vec::with_capacity(rows)));
+    }
+    for (i, route) in routes.iter().enumerate() {
+        for (&e, &weight) in route.experts.iter().zip(&route.weights) {
+            let (toks, xs, ws) = &mut gathered[indices[e as usize]];
+            toks.push(i);
+            xs.extend_from_slice(&x[i * d..(i + 1) * d]);
+            ws.push(weight);
+        }
+    }
+    gathered
 }
 
 impl Moe {
@@ -543,20 +604,7 @@ impl Moe {
             && (experts.gpu.is_some() || matches!(experts.format, crate::dsv41::expert::ExpertFormat::Exl3 { .. }))
         {
             // every row routed to each expert, in row order: its rows of x and their weights
-            let gathered: Vec<(Vec<usize>, Vec<f32>, Vec<f32>)> = used
-                .iter()
-                .map(|e| {
-                    let (mut toks, mut xs, mut ws) = (Vec::new(), Vec::new(), Vec::new());
-                    for (i, r) in routes.iter().enumerate() {
-                        if let Some(k) = r.experts.iter().position(|x| x == e) {
-                            toks.push(i);
-                            xs.extend_from_slice(&x[i * d..(i + 1) * d]);
-                            ws.push(r.weights[k]);
-                        }
-                    }
-                    (toks, xs, ws)
-                })
-                .collect();
+            let gathered = gather_rows(&routes, &used, x, d);
             let gpu = experts.gpu.as_ref();
             let held = gpu.map_or_else(|| vec![false; used.len()], |g| g.holds(self.layer, &used, &gathered.iter().map(|g| g.0.len()).collect::<Vec<_>>()));
             // (those the router's call is making behind it, where the kernel makes the layer's held experts there: the
@@ -780,20 +828,7 @@ impl Moe {
             // after another, the reads were a third of a prompt's MoE and the experts' matmuls the rest.
             _ => {
                 // every token routed to each expert, in token order
-                let gathered: Vec<(Vec<usize>, Vec<f32>, Vec<f32>)> = used
-                    .iter()
-                    .map(|e| {
-                        let (mut toks, mut xs, mut ws) = (Vec::new(), Vec::new(), Vec::new());
-                        for (i, r) in routes.iter().enumerate() {
-                            if let Some(k) = r.experts.iter().position(|x| x == e) {
-                                toks.push(i);
-                                xs.extend_from_slice(&x[i * d..(i + 1) * d]);
-                                ws.push(r.weights[k]);
-                            }
-                        }
-                        (toks, xs, ws)
-                    })
-                    .collect();
+                let gathered = gather_rows(&routes, &used, x, d);
                 let done = self.prompt_experts(cfg, experts, &used, &gathered, &acquire)?;
                 gathered.into_iter().zip(done).map(|((toks, _, _), out)| (toks, out)).collect()
             }
@@ -831,7 +866,7 @@ impl Moe {
         cfg: &Config,
         experts: &Experts,
         used: &[u32],
-        gathered: &[(Vec<usize>, Vec<f32>, Vec<f32>)],
+        gathered: &[ExpertRows],
         acquire: &(dyn Fn(u32) -> Result<HostLease> + Sync),
     ) -> Result<Vec<Vec<f32>>> {
         /// What has been read and nobody has taken (fewest tokens first), how many records are still to land, and
@@ -846,7 +881,6 @@ impl Moe {
         let tokens: Vec<usize> = gathered.iter().map(|g| g.0.len()).collect();
         let held = gpu.map_or_else(|| vec![false; n], |g| g.holds(self.layer, used, &tokens));
         let mut order: Vec<usize> = (0..n).filter(|&j| !held[j]).collect();
-        order.sort_by_key(|&j| std::cmp::Reverse(tokens[j]));
         // (workers on every hardware thread but two where a GPU works beside them: the thread that drives it quantizes
         // its rows and makes their SwiGLU between its calls, and on a core it shared with a worker what the GPU held
         // took 5.8 s of a 276-token prompt where 3.5)
@@ -864,8 +898,21 @@ impl Moe {
         } else {
             all
         };
-        let floor = gpu_min_rows(&experts.format);
-        let state = Mutex::new(Landed { ready: std::collections::VecDeque::new(), left: order.len(), failed: None });
+        // A GPU working alone has to take all the rows, even when the
+        // configured threshold for sharing with host workers is higher.
+        let floor = if threads == 0 { 1 } else { gpu_min_rows(&experts.format) };
+        // On a warm layer the caller can take the leases directly. This
+        // avoids eight thread starts per layer and fills the first GPU group.
+        let mut ready = std::collections::VecDeque::with_capacity(order.len());
+        if threads == 0 && order.iter().all(|&j| experts.cache.probe(self.layer, used[j])) {
+            order.sort_by_key(|&j| tokens[j]);
+            for j in order.drain(..) {
+                ready.push_back((j, acquire(used[j])?));
+            }
+        } else {
+            order.sort_by_key(|&j| std::cmp::Reverse(tokens[j]));
+        }
+        let state = Mutex::new(Landed { ready, left: order.len(), failed: None });
         let landed = std::sync::Condvar::new();
         let next = AtomicUsize::new(0);
         let mut done: Vec<Option<Vec<f32>>> = (0..n).map(|_| None).collect();
@@ -1026,6 +1073,59 @@ impl Moe {
             })
             .collect();
         w2.forward(&h, t, Out::Bf16)
+    }
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+
+    #[test]
+    fn partial_selection_matches_sorting_every_score() {
+        let n = 384;
+        let mut order: Vec<_> = (0..n).collect();
+        // Reuse the permutation across rows. Force equal scores at the cutoff.
+        for shift in [0, 1, 17] {
+            let scores: Vec<_> = (0..n).map(|i| ((i * 31 + shift) % 17) as f32 / 7.0).collect();
+            let bias: Vec<_> = (0..n).map(|i| ((i + shift) % 3) as f32 / 5.0).collect();
+            let mut sorted: Vec<_> = (0..n).collect();
+            sorted.sort_by(|&a, &b| (scores[b] + bias[b]).total_cmp(&(scores[a] + bias[a])).then(a.cmp(&b)));
+            for k in [6, 1, 0, n, n + 1] {
+                let got = select_route(&scores, &bias, &mut order, k, 1.5);
+                let ids = &sorted[..k.min(n)];
+                let sum = ids.iter().map(|&j| scores[j]).sum::<f32>() + 1e-20;
+                let expected: Vec<_> = ids.iter().map(|&j| if k > 1 { scores[j] / sum } else { scores[j] }).map(|w| w * 1.5).collect();
+                assert_eq!(got.experts, ids.iter().map(|&j| j as u32).collect::<Vec<_>>());
+                assert_eq!(got.weights, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn gathered_rows_match_one_scan_per_expert() {
+        let routes = [
+            Route { experts: vec![9, 1], weights: vec![0.3, 1.2] },
+            Route { experts: vec![2, 9], weights: vec![0.7, 0.8] },
+            Route { experts: vec![1, 2], weights: vec![1.1, 0.4] },
+        ];
+        let x = [0., 1., 2., 3., 4., 5.];
+        for rows in 1..=routes.len() {
+            let mut used: Vec<_> = routes[..rows].iter().flat_map(|r| r.experts.iter().copied()).collect();
+            used.sort_unstable();
+            used.dedup();
+            let gathered = gather_rows(&routes[..rows], &used, &x, 2);
+            for (&e, got) in used.iter().zip(gathered) {
+                let mut want = (Vec::new(), Vec::new(), Vec::new());
+                for (i, r) in routes[..rows].iter().enumerate() {
+                    if let Some(j) = r.experts.iter().position(|&id| id == e) {
+                        want.0.push(i);
+                        want.1.extend_from_slice(&x[2 * i..2 * i + 2]);
+                        want.2.push(r.weights[j]);
+                    }
+                }
+                assert_eq!(got, want);
+            }
+        }
     }
 }
 
