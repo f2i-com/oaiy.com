@@ -326,9 +326,8 @@ pub(crate) struct Fused {
     outs: Vec<Vec<f32>>,
 }
 
-/// What gives a layer's [`Fused`] experts once the device has made them (behind the router's call: the host routes
-/// and makes the rest meanwhile).
-pub(crate) type FusedLater<'a> = Box<dyn FnOnce() -> Fused + 'a>;
+/// A layer's [`Fused`] experts and shared output, computed while the host routes the rest.
+pub(crate) type FusedLater<'a> = Box<dyn FnOnce() -> (Fused, Vec<f32>) + 'a>;
 
 impl Fused {
     /// From what the call read back: its `k` candidates' experts then their slots (u32 bits, [`u32::MAX`] where not
@@ -691,7 +690,8 @@ impl Moe {
                         // kernel's own outputs are; one it did not make (not among its candidates, or come into its pool
                         // after it was submitted: rare) read and made here.
                         if let Some(later) = fused {
-                            let f = later();
+                            let (f, output) = later();
+                            shared = Some(output);
                             let mut lost: Vec<u32> = Vec::new();
                             let mut n = 0;
                             for j in (0..used.len()).filter(|&j| by_call[j]) {

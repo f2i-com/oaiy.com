@@ -408,6 +408,47 @@ fn a_groups_parts_in_a_program_are_each_parts_own_projection() {
     }
 }
 
+/// Compare the adjacent pair with separate submissions, including the intermediate bf16 rounding.
+/// Reuse the same program with different input values, then split it between post and pre again.
+#[test]
+fn deepseek_hc_post_pre_matches_separate_dispatches_bit_for_bit() {
+    let Some(b) = backend() else { return };
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    let bf = |x| half::bf16::from_f32(x).to_f32();
+    for d in [513, 5120] {
+        let mix: Vec<_> = (0..24).map(|i| (i * 7 % 19 + 1) as f32 / 23.0).collect();
+        let other: Vec<_> = mix.iter().copied().rev().collect();
+        // Only the first pair may fuse. The others change the input, coefficients or stride.
+        for (h, m, width) in [(4, 2, d), (1, 2, d), (4, 3, d), (4, 2, d - 1)] {
+            for run in 0..2 {
+                let out: Vec<_> = (0..d).map(|i| bf(((i * 113 + run * 107) % 2011) as f32 / 343.0 - 2.0)).collect();
+                let res: Vec<_> = (0..4 * d).map(|i| bf(((i * 59 + run * 97) % 2999) as f32 / 733.0 - 2.0)).collect();
+                let steps = [
+                    ProgramStep::Input(&out),
+                    ProgramStep::Input(&res),
+                    ProgramStep::Input(&mix),
+                    ProgramStep::Input(&other),
+                    ProgramStep::HcPost { out: 0, res: 1, mix: 2, d },
+                    ProgramStep::HcPre { h, mix: m, d: width },
+                ];
+                let got = run_program(&b, &steps, &[(4, 0, 4 * d), (5, 0, width)]).unwrap();
+                // On the first run use a separate arena so the second replays the adjacent pair.
+                let (post, pre) = if run == 0 {
+                    let post = run_program(&b, &steps[..5], &[(4, 0, 4 * d)]).unwrap();
+                    let separate = [ProgramStep::Input(if h == 4 { &post[0] } else { &res }), ProgramStep::Input(if m == 2 { &mix } else { &other }), ProgramStep::HcPre { h: 0, mix: 1, d: width }];
+                    let pre = run_program(&b, &separate, &[(2, 0, width)]).unwrap();
+                    (post, pre)
+                } else {
+                    let (post, later) = run_program_parts(&b, &steps, &[(4, 0, 4 * d)], 5, &[(5, 0, width)]).unwrap();
+                    (post, later.wait())
+                };
+                assert_eq!(bits(&got[0]), bits(&post[0]), "post {d}, run {run}");
+                assert_eq!(bits(&got[1]), bits(&pre[0]), "pre {d}, width {width}, run {run}");
+            }
+        }
+    }
+}
+
 /// A program's hyper-connection steps ([`run_program`]) are their definitions within a rounding: the post (copy `j`
 /// of `bf16(post[j] out + sum_i comb[i][j] res[i])`, `comb[i][j]` at `8 + 4 i + j` of the mix), the pre
 /// (`bf16(sum_i pre[i] h[i])`), and the host's norm of that to the bit; an f32 matrix's sums of the stream beside

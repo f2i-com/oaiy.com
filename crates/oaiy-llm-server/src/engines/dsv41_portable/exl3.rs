@@ -166,9 +166,13 @@ impl Slots {
     }
 
     fn put_many(&self, first: usize, records: &[&[u8]], layout: &Layout) {
+        self.put_many_with_workers(first, records, layout, 16);
+    }
+
+    fn put_many_with_workers(&self, first: usize, records: &[&[u8]], layout: &Layout, workers: usize) {
         match (self, layout) {
             (Slots::Exl3(s), Layout::Exl3(l)) => s.put_many(first, records, l),
-            (Slots::Quant(s), Layout::Quant(l)) => s.put_many(first, records, l),
+            (Slots::Quant(s), Layout::Quant(l)) => s.put_many_with_workers(first, records, l, workers),
             _ => unreachable!("a layer's slots are of its checkpoint's kind"),
         }
     }
@@ -301,6 +305,75 @@ struct Placement {
     /// A GGUF's current layer's routed experts. A prompt may still be submitting their held jobs while its
     /// scratch jobs finish. Empty on EXL3, whose host promoter runs across layers.
     routed: Vec<bool>,
+    /// Reconsider the number of duplicate records only when the host budget changes.
+    planned_bytes: usize,
+    recent: Option<Recent>,
+}
+
+/// The tail of each dedicated card's pools can turn over quickly if RAM has room
+/// to retain those records. Track which slots actually have a copy. Growing
+/// the budget mid-session can make a slot eligible after it has been filled.
+struct Recent {
+    start: Vec<usize>,
+    retained: Vec<Vec<bool>>,
+    last: Vec<u64>,
+    now: u64,
+    interval: u64,
+    decode: bool,
+}
+
+impl Recent {
+    /// Allocate no more than two fifths of each eligible pool. Reserve the largest
+    /// record's size for every copy, irrespective of which layers win the slots.
+    fn new(widths: &[usize], spare: usize, layers: usize, per_layer: usize) -> Option<Self> {
+        let total: usize = widths.iter().sum();
+        let count = spare.min(total * 2 / 5);
+        if count == 0 {
+            return None;
+        }
+        let retained: Vec<_> = widths.iter().map(|&n| vec![false; n * count / total]).collect();
+        // Zero widths also stand for real pools on the trunk card. No slot in
+        // those pools may compete for a retained record.
+        let start = widths.iter().zip(&retained).map(|(&n, tail)| if tail.is_empty() { usize::MAX } else { n - tail.len() }).collect();
+        Some(Self { start, retained, last: vec![0; layers * per_layer], now: 0, interval: 16 * layers as u64, decode: false })
+    }
+
+    /// Discount idle residents only during decode. A long prompt can touch most
+    /// of a layer in one pass, so it still competes on frequency alone.
+    fn score(&self, key: usize, uses: u32) -> u32 {
+        let periods = (self.now - self.last[key]) / self.interval;
+        uses.checked_shr(periods.min(32) as u32).unwrap_or(0)
+    }
+
+    /// Whether the old record already had a RAM copy, and whether to keep the new one.
+    fn replace(&mut self, (p, s): (usize, usize)) -> (bool, bool) {
+        if s < self.start[p] {
+            return (false, false);
+        }
+        (std::mem::replace(&mut self.retained[p][s - self.start[p]], true), true)
+    }
+}
+
+#[test]
+fn recent_experts_only_use_spare_capacity_on_eligible_cards() {
+    let widths = [0, 10, 20, 1];
+    assert!(Recent::new(&widths, 0, 40, 384).is_none());
+    let mut r = Recent::new(&widths, 7, 40, 384).unwrap();
+    assert_eq!(r.start, [usize::MAX, 8, 16, usize::MAX]);
+    assert_eq!(r.replace((0, 45)), (false, false));
+    assert_eq!(r.replace((1, 7)), (false, false));
+    assert_eq!(r.replace((1, 8)), (false, true));
+    assert_eq!(r.replace((1, 8)), (true, true));
+    assert_eq!(r.replace((1, 9)), (false, true));
+    assert_eq!(r.replace((3, 0)), (false, false));
+    let mut r = Recent::new(&widths, 100, 40, 384).unwrap();
+    assert_eq!(r.retained.iter().map(Vec::len).sum::<usize>(), 10);
+    r.now = 16 * 40;
+    r.last[2] = 1;
+    assert_eq!(r.score(1, 10), 5);
+    assert_eq!(r.score(2, 10), 10);
+    r.now *= 32;
+    assert_eq!(r.score(1, u32::MAX), 0);
 }
 
 /// What the tier has done since the model loaded: experts computed from their slots, experts put through the scratch
@@ -540,7 +613,7 @@ impl WgpuExl3Experts {
         let keys: Vec<Vec<Option<(u32, u32)>>> = pools.iter().map(|p| if p.scratch { Vec::new() } else { vec![None; p.slots.slots()] }).collect();
         let free = keys.iter().map(Vec::len).collect();
         let routed = if gguf { vec![false; per_layer] } else { Vec::new() };
-        let placed = RwLock::new(Placement { at: HashMap::new(), keys, free, routed });
+        let placed = RwLock::new(Placement { at: HashMap::new(), keys, free, routed, planned_bytes: 0, recent: None });
         let uses = (0..layouts.len() * per_layer).map(|_| AtomicU32::new(0)).collect();
         let rates = cards.iter().map(|_| AtomicU64::new(RATE_GUESS.to_bits())).collect();
         let peaks = cards.iter().map(|_| AtomicU64::new(RATE_GUESS.to_bits())).collect();
@@ -675,8 +748,44 @@ impl WgpuExl3Experts {
         marks
     }
 
-    /// `layer`'s `expert` into a free slot of its class, if there is one and it is not held already: whether it was.
-    pub(crate) fn take(&self, layer: u32, expert: u32, record: &[u8]) -> bool {
+    /// Give each dedicated card's recent slots a share of spare host memory.
+    /// Include slots yet to fill, using the smallest record of each class to
+    /// bound how much space the card will save even before routing is known.
+    fn plan_recent(&self, cache: &oaiy_engine::ecache::Ecache) {
+        let budget = cache.budget_bytes();
+        if self.cards.len() < 2 || self.home.is_some() || !self.is_gguf() || self.placement().planned_bytes == budget {
+            return;
+        }
+        let mut placed = self.placed.write().unwrap_or_else(|p| p.into_inner());
+        placed.planned_bytes = budget;
+        // A smaller budget may have evicted some copies already. The normal
+        // refill path can still fetch a displaced record from disk.
+        if let Some(old) = placed.recent.take() {
+            for (p, tail) in old.retained.iter().enumerate() {
+                for (s, &retained) in tail.iter().enumerate() {
+                    if retained {
+                        if let Some((l, e)) = placed.keys[p][old.start[p] + s] {
+                            cache.remove(l, e);
+                        }
+                    }
+                }
+            }
+        }
+        let all: usize = (0..self.layouts.len()).map(|l| cache.record_bytes(l as u32) * self.per_layer).sum();
+        let mut on_cards = 0;
+        let mut widths = Vec::with_capacity(self.pools.len());
+        for (p, keys) in self.pools.iter().zip(&placed.keys) {
+            let smallest = self.layouts.iter().enumerate().filter(|(_, l)| l.class() == p.class).map(|(l, _)| cache.record_bytes(l as u32)).min().unwrap_or(0);
+            on_cards += keys.len() * smallest;
+            widths.push(if p.card > 0 { keys.len() } else { 0 });
+        }
+        let spare = budget.saturating_sub(all.saturating_sub(on_cards)) / cache.rec_bytes().max(1);
+        placed.recent = Recent::new(&widths, spare, self.layouts.len(), self.per_layer);
+    }
+
+    /// Install one record during idle fill. The return value tells the caller
+    /// whether to release any existing host copy.
+    fn take(&self, layer: u32, expert: u32, record: &[u8], cache: &oaiy_engine::ecache::Ecache, store: &dyn oaiy_engine::store::WeightStore) -> bool {
         let mut placed = self.placed.write().unwrap_or_else(|p| p.into_inner());
         if placed.at.contains_key(&(layer, expert)) {
             return false;
@@ -706,6 +815,24 @@ impl WgpuExl3Experts {
         placed.free[p] -= 1;
         placed.at.insert((layer, expert), (p, s));
         self.counts.taken.fetch_add(1, Ordering::Relaxed);
+        if placed.recent.as_ref().is_some_and(|r| s >= r.start[p]) {
+            drop(placed);
+            // The original bytes are still in the reader's buffer. Save them
+            // now so the first reply need not bring them back over PCIe.
+            let copied = cache.probe(layer, expert) || (cache.can_fit(layer) && cache.acquire_or_restore(layer, expert, store, |dst| {
+                dst.copy_from_slice(&record[..dst.len()]);
+                true
+            }).is_ok());
+            if copied {
+                let mut placed = self.placed.write().unwrap_or_else(|p| p.into_inner());
+                if placed.keys[p][s] == Some((layer, expert)) {
+                    if let Some(r) = &mut placed.recent {
+                        r.replace((p, s));
+                    }
+                }
+                return false;
+            }
+        }
         true
     }
 
@@ -725,10 +852,14 @@ impl WgpuExl3Experts {
         }
         let at = match self.free_slot(&placed, layer, Some(card)) {
             Some(at) => at,
-            // A GGUF's recent uploads already cover short bursts in scratch. Wait for one
-            // more use before paying for the return trip of a displaced record.
-            None if uses < KEEP_USES + u32::from(self.is_gguf()) => return false,
+            None if uses < KEEP_USES => return false,
             None => {
+                // Require one more use before paying for a GGUF record's return trip.
+                let recent = placed.recent.as_ref().filter(|r| r.decode);
+                let only_recent = self.is_gguf() && uses == KEEP_USES;
+                if only_recent && recent.is_none() {
+                    return false;
+                }
                 let mut least: Option<(usize, usize, u32)> = None;
                 // Idle fill installs the profile's favourites first. Break ties from the other
                 // end so the first new subject doesn't immediately discard those favourites.
@@ -737,7 +868,14 @@ impl WgpuExl3Experts {
                 let own = self.own_pool(layer).filter(|&p| self.is_gguf() && self.pools[p].card == card);
                 let others = order(self.pools.len()).filter(|&p| Some(p) != own && self.may_hold(p, layer) && self.pools[p].card == card);
                 'pools: for p in own.into_iter().chain(others) {
+                    let start = recent.map_or(usize::MAX, |r| r.start[p]);
+                    if only_recent && start >= placed.keys[p].len() {
+                        continue;
+                    }
                     for s in order(placed.keys[p].len()) {
+                        if only_recent && s < start {
+                            break;
+                        }
                         let Some((l, e)) = placed.keys[p][s] else { continue };
                         // Some GGUF type pairs occur in just one layer. Allow its idle experts to be replaced,
                         // protecting all routed jobs (including prompt chunks not submitted yet). EXL3 still
@@ -746,6 +884,10 @@ impl WgpuExl3Experts {
                             continue;
                         }
                         let n = self.uses_of(l, e);
+                        let n = match recent {
+                            Some(r) if s >= start => r.score(l as usize * self.per_layer + e as usize, n),
+                            _ => n,
+                        };
                         if least.is_none_or(|(.., m)| n < m) {
                             least = Some((p, s, n));
                             if n == 0 {
@@ -761,13 +903,14 @@ impl WgpuExl3Experts {
             }
         };
         let gone = placed.keys[at.0][at.1];
+        let (already_in_ram, retain) = placed.recent.as_mut().map_or((false, false), |r| r.replace(at));
         let marks = self.marks(layer, expert, at, gone);
         let (src, dest) = (&self.pools[from.0].slots, &self.pools[at.0].slots);
         // Save the displaced matrices in the same submission that overwrites them. The
         // readback thread reconstructs the exact record using the old layer's layout.
         let old = gone.and_then(|(l, _)| self.layouts.get(l as usize));
         let restore = match (src, dest, old) {
-            (Slots::Quant(s), Slots::Quant(d), Some(Layout::Quant(layout))) if self.return_records.load(Ordering::Relaxed) => {
+            (Slots::Quant(s), Slots::Quant(d), Some(Layout::Quant(layout))) if !already_in_ram && self.return_records.load(Ordering::Relaxed) => {
                 s.copy_slot_returning(from.1, d, at.1, &marks, layout)
             }
             _ => {
@@ -784,7 +927,9 @@ impl WgpuExl3Experts {
         }
         placed.at.insert((layer, expert), at);
         self.counts.kept.fetch_add(1, Ordering::Relaxed);
-        self.kept.lock().unwrap_or_else(|p| p.into_inner()).push((layer, expert));
+        if !retain {
+            self.kept.lock().unwrap_or_else(|p| p.into_inner()).push((layer, expert));
+        }
         true
     }
 
@@ -861,6 +1006,7 @@ impl WgpuExl3Experts {
     /// from the RAM tier where a request read it there (and let go from it), else read from `store` on several
     /// threads. Whether any slot is left to fill.
     pub(crate) fn fill_some(&self, store: &dyn oaiy_engine::store::WeightStore, cache: &oaiy_engine::ecache::Ecache, order: Option<&[(u32, u32)]>, count: usize) -> bool {
+        self.plan_recent(cache);
         let (layers, per_layer) = store.shape();
         let total = layers as usize * per_layer as usize;
         let mut picks = Vec::with_capacity(count);
@@ -890,7 +1036,7 @@ impl WgpuExl3Experts {
         let (in_ram, to_read): (Vec<(u32, u32)>, Vec<(u32, u32)>) = picks.into_iter().partition(|&(l, e)| cache.probe(l, e));
         for (l, e) in in_ram {
             if let Ok(lease) = cache.acquire(l, e, store) {
-                let taken = self.take(l, e, &lease);
+                let taken = self.take(l, e, &lease, cache, store);
                 drop(lease);
                 if taken {
                     cache.remove(l, e);
@@ -904,7 +1050,7 @@ impl WgpuExl3Experts {
                     let mut record = vec![0u8; store.record_bytes()];
                     while let Some(&(l, e)) = to_read.get(turn.fetch_add(1, Ordering::Relaxed)) {
                         if store.fetch(l, e, &mut record).is_ok() {
-                            self.take(l, e, &record);
+                            self.take(l, e, &record, cache, store);
                         }
                     }
                 });
@@ -950,7 +1096,7 @@ impl WgpuExl3Experts {
     /// expert the pool's slots hold still (a recent pass put it there) is made from its slot as it is, the rest put into
     /// the slots used longest ago (runs of slots side by side in one put). Each expert is then kept on the card where
     /// it is used enough ([`Self::keep`]).
-    fn through_scratch(&self, layer: u32, p: usize, jobs: &[ExpertJob<'_>], list: &[usize], limit: f32) -> Vec<(usize, Vec<f32>)> {
+    fn through_scratch(&self, layer: u32, p: usize, jobs: &[ExpertJob<'_>], list: &[usize], limit: f32, workers: usize) -> Vec<(usize, Vec<f32>)> {
         let (pool, layout) = (&self.pools[p], &self.layouts[layer as usize]);
         let mut held = pool.busy.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::with_capacity(list.len());
@@ -968,7 +1114,7 @@ impl WgpuExl3Experts {
                 let uploading = std::time::Instant::now();
                 for run in puts.chunk_by(|a, b| b.0 == a.0 + 1) {
                     let records: Vec<&[u8]> = run.iter().map(|&(_, r)| r).collect();
-                    pool.slots.put_many(run[0].0, &records, layout);
+                    pool.slots.put_many_with_workers(run[0].0, &records, layout, workers);
                 }
                 let took = uploading.elapsed().as_secs_f64() * 1e6;
                 crate::dsv41::profile::add(crate::dsv41::profile::Part::ExpertUpload, uploading);
@@ -1056,20 +1202,28 @@ impl ExpertsKernel for WgpuExl3Experts {
         let busy: Vec<(usize, &Vec<usize>)> = scratch.iter().copied().zip(&lists).filter(|(_, l)| !l.is_empty()).collect();
         let made: Vec<(usize, Vec<f32>)> = match busy.as_slice() {
             [] => Vec::new(),
-            [(p, list)] => self.through_scratch(layer, *p, jobs, list, swiglu_limit),
+            [(p, list)] => self.through_scratch(layer, *p, jobs, list, swiglu_limit, 16),
             // Both cards already share the workers used to fill their mapped buffers. Reuse them
             // for the two independent calls as well, instead of starting a thread at each layer.
             [(p, first), (q, second)] if self.is_gguf() => {
+                // A common split is one upload on a four-lane link and two on eight lanes.
+                // Giving both 16 workers starved the larger transfer. Divide the work by
+                // bytes that actually need uploading, ignoring hits in the scratch pools.
+                let total: f64 = load.iter().sum();
+                let workers = |p: usize| {
+                    let bytes = load[scratch.iter().position(|&s| s == p).expect("a scratch pool")];
+                    if bytes == total { 16 } else { (18.0 * bytes / total).round().clamp(4.0, 16.0) as usize }
+                };
                 let (mut a, b) = rayon::join(
-                    || self.through_scratch(layer, *p, jobs, first, swiglu_limit),
-                    || self.through_scratch(layer, *q, jobs, second, swiglu_limit),
+                    || self.through_scratch(layer, *p, jobs, first, swiglu_limit, workers(*p)),
+                    || self.through_scratch(layer, *q, jobs, second, swiglu_limit, workers(*q)),
                 );
                 a.extend(b);
                 a
             }
             [(p, list), rest @ ..] => std::thread::scope(|scope| {
-                let handles: Vec<_> = rest.iter().map(|&(q, l)| scope.spawn(move || self.through_scratch(layer, q, jobs, l, swiglu_limit))).collect();
-                let mut made = self.through_scratch(layer, *p, jobs, list, swiglu_limit);
+                let handles: Vec<_> = rest.iter().map(|&(q, l)| scope.spawn(move || self.through_scratch(layer, q, jobs, l, swiglu_limit, 16))).collect();
+                let mut made = self.through_scratch(layer, *p, jobs, list, swiglu_limit, 16);
                 for h in handles {
                     made.extend(h.join().expect("an EXL3 experts' card panicked"));
                 }
@@ -1086,14 +1240,14 @@ impl ExpertsKernel for WgpuExl3Experts {
     /// Which of `experts` the cards hold; each counted as used (the counts halved every
     /// [`crate::dsv41::moe::USES_AGE_STEPS`] steps of every layer).
     fn holds(&self, layer: u32, experts: &[u32], tokens: &[usize]) -> Vec<bool> {
-        let _ = tokens;
         for &e in experts {
             if let Some(n) = self.uses.get(layer as usize * self.per_layer + e as usize) {
                 n.fetch_add(1, Ordering::Relaxed);
             }
         }
         let every = crate::dsv41::moe::USES_AGE_STEPS * self.layouts.len() as u64;
-        if (self.calls.fetch_add(1, Ordering::Relaxed) + 1) % every == 0 {
+        let now = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
+        if now % every == 0 {
             for n in &self.uses {
                 n.store(n.load(Ordering::Relaxed) / 2, Ordering::Relaxed);
             }
@@ -1102,6 +1256,13 @@ impl ExpertsKernel for WgpuExl3Experts {
         // the held jobs and the scratch jobs of all the prompt's chunks, up to the next layer's call.
         if self.is_gguf() {
             let mut placed = self.placed.write().unwrap_or_else(|p| p.into_inner());
+            if let Some(r) = &mut placed.recent {
+                r.now = now;
+                r.decode = experts.len() <= 6 && tokens.iter().all(|&n| n == 1);
+                for &e in experts {
+                    r.last[layer as usize * self.per_layer + e as usize] = now;
+                }
+            }
             placed.routed.fill(false);
             for &e in experts {
                 if let Some(mark) = placed.routed.get_mut(e as usize) {
@@ -1189,7 +1350,7 @@ impl ExpertsKernel for WgpuExl3Experts {
     }
 
     /// Of `records` (a decode step's, read for experts the cards did not hold and since put through the scratch slots),
-    /// those the cards kept: RAM lets them go (an expert in one place). Nothing is taken in here: an expert is kept
+    /// those the cards kept exclusively: RAM lets them go. Nothing is taken in here: an expert is kept
     /// from its scratch slot by a copy of the card's memory, where a slot written from the record again was a second
     /// upload of it.
     fn offer(&self, layer: u32, records: &[(u32, &[u8])]) -> Vec<u32> {
@@ -1210,6 +1371,7 @@ impl ExpertsKernel for WgpuExl3Experts {
             let room = cache.n_slots();
             let can_cover = room > 0 && room.saturating_add(self.placement().at.len()) >= self.layouts.len() * self.per_layer;
             self.return_records.store(can_cover, Ordering::Relaxed);
+            self.plan_recent(cache);
         }
     }
 
@@ -1370,4 +1532,54 @@ fn gguf_idle_fill_and_single_layer_replacement() {
         assert_eq!(store.1.load(Ordering::Relaxed), 4, "the refill must not read the file again");
     }
     assert_eq!(kernel.holds(0, &[0, 1, 2], &[1; 3]), [true, false, true]);
+
+    // Exercise a dedicated card even on a machine with a single adapter. Allocate
+    // three held slots per layer on the second logical card and release the split.
+    let cards = [Arc::clone(&kernel.cards[0]), Arc::clone(&kernel.cards[0])];
+    let mut other = WgpuExl3Experts::new_within(&format, &cards, 4, Some(6), Some(vec![1, 1])).unwrap();
+    let sizes = other.layouts.iter().map(Layout::bytes).collect();
+    let cache = oaiy_engine::ecache::Ecache::with_layer_sizes(8 * bytes, sizes, oaiy_engine::CachePolicy::Lfru);
+    while other.fill_some(&store, &cache, None, 1) {}
+    other.home = None;
+    other.pass_done(1, &cache, &store);
+    let scratch = other.pools.iter().position(|p| p.card == 1 && p.scratch && p.class == other.class(0)).unwrap();
+    let promote = |e| {
+        let lease = cache.acquire(0, e, &store).unwrap();
+        other.pools[scratch].slots.put_many(0, &[&lease], &other.layouts[0]);
+        for _ in 0..2 {
+            assert_eq!(other.holds(0, &[e], &[1]), [false]);
+        }
+        assert!(other.keep(0, e, (scratch, 0)));
+        assert!(other.offer(0, &[(e, &lease)]).is_empty());
+        other.evicted().pop().unwrap()
+    };
+    let old = promote(3);
+    assert_eq!(old.expert, 2);
+    if cfg!(target_endian = "little") {
+        let restore = old.restore.expect("first swap must return the record filled from disk");
+        cache.acquire_or_restore(0, 2, &store, restore).unwrap();
+    }
+    for _ in 0..32 {
+        other.holds(0, &[0], &[1]);
+    }
+    let old = promote(2);
+    assert_eq!(old.expert, 3);
+    assert!(old.restore.is_none() && cache.probe(0, 3));
+    cache.set_budget(bytes);
+    other.pass_done(1, &cache, &store);
+    assert!(!cache.probe(0, 2));
+    assert!(other.placement().recent.is_none());
+
+    // With room from the start, the idle reader saves the tail of each pool
+    // without another read. No second copy is needed for the front slots.
+    let mut warmed = WgpuExl3Experts::new_within(&format, &cards, 4, Some(6), Some(vec![1, 1])).unwrap();
+    warmed.home = None;
+    let sizes = warmed.layouts.iter().map(Layout::bytes).collect();
+    let cache = oaiy_engine::ecache::Ecache::with_layer_sizes(8 * bytes, sizes, oaiy_engine::CachePolicy::Lfru);
+    let reads = store.1.load(Ordering::Relaxed);
+    while warmed.fill_some(&store, &cache, None, 1) {}
+    assert_eq!(store.1.load(Ordering::Relaxed) - reads, 6);
+    assert_eq!(cache.len(), 2);
+    assert!(cache.probe(0, 2) && cache.probe(1, 2));
+    assert_eq!(warmed.tier(), (6, 6));
 }

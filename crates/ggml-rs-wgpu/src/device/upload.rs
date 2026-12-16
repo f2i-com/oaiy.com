@@ -139,6 +139,11 @@ impl crate::Gpu {
     /// staging in the host's memory the GPU copied at 1.7 to 2.5 GB/s, where the threads write the card's memory at
     /// 21.7 over eight lanes.
     pub(crate) fn write_mapped(&self, parts: &[(&wgpu::Buffer, u64, usize, &(dyn Fn(usize, &mut [u8]) + Sync))]) {
+        self.write_mapped_with_workers(parts, 16);
+    }
+
+    /// Bound the number of parallel chunks when two cards draw from the same host memory.
+    pub(crate) fn write_mapped_with_workers(&self, parts: &[(&wgpu::Buffer, u64, usize, &(dyn Fn(usize, &mut [u8]) + Sync))], workers: usize) {
         use std::sync::atomic::{AtomicU8, Ordering};
         // (0 waiting, 1 mapped, 2 refused)
         let ask = |state: &std::sync::Arc<AtomicU8>, &(buffer, offset, len, _): &(&wgpu::Buffer, u64, usize, &(dyn Fn(usize, &mut [u8]) + Sync))| {
@@ -171,7 +176,7 @@ impl crate::Gpu {
         {
             let mut views: Vec<wgpu::BufferViewMut> = parts.iter().map(|&(buffer, offset, len, _)| buffer.slice(offset..offset + len as u64).get_mapped_range_mut().expect("webgpu: a mapped buffer")).collect();
             let total: usize = parts.iter().map(|p| p.2).sum();
-            let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
+            let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(workers.max(1));
             let each = total.div_ceil(threads).div_ceil(4096) * 4096;
             // (on rayon's threads, which are there already: a thread started for each share cost some 2.5 ms a call,
             // most of a record's upload where a pass puts one or two into a card's scratch slots)

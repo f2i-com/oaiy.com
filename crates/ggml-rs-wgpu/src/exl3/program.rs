@@ -268,7 +268,11 @@ pub(super) fn input_once<'a>(steps: &mut Vec<ProgramStep<'a>>, x: &'a [f32]) -> 
 const HC: usize = 4;
 
 /// [`ProgramStep::HcPost`]'s kernel: a thread an element of `out`, each copy's sum in the host's order.
-const HC_POST: &str = r#"
+/// The next step can collapse the four rounded copies in that very thread. Keep both outputs:
+/// the FFN's mixing projection and the host still read the four copies.
+macro_rules! hc_post {
+    ($binding:literal, $collapse:literal) => {
+        concat!($binding, r#"
 @group(0) @binding(0) var<storage, read> out: array<f32>;
 @group(0) @binding(1) var<storage, read> res: array<f32>;
 @group(0) @binding(2) var<storage, read> mix: array<f32>;
@@ -290,12 +294,22 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let r1 = res[d + k];
     let r2 = res[2u * d + k];
     let r3 = res[3u * d + k];
+    var post: vec4<f32>;
     for (var j = 0u; j < 4u; j++) {
         let r = mix[8u + j] * r0 + mix[12u + j] * r1 + mix[16u + j] * r2 + mix[20u + j] * r3;
-        y[j * d + k] = bf16(mix[4u + j] * o + r);
+        let rounded = bf16(mix[4u + j] * o + r);
+        y[j * d + k] = rounded;
+        post[j] = rounded;
     }
+"#, $collapse, "\n}\n")
+    };
 }
-"#;
+
+const HC_POST: &str = hc_post!("", "");
+const HC_POST_PRE: &str = hc_post!(
+    "@group(0) @binding(7) var<storage, read_write> pre: array<f32>;",
+    "    pre[k] = bf16(mix[0] * post.x + mix[1] * post.y + mix[2] * post.z + mix[3] * post.w);"
+);
 
 /// [`ProgramStep::SwigluBf16`]'s kernel: a thread an element, `p[0].y` the limit's bits.
 const SWIGLU_BF16: &str = r#"
@@ -643,8 +657,20 @@ fn run_parts<'a>(b: &'a WgpuBackend, steps: &[ProgramStep<'_>], reads: &[(usize,
         match recipe {
             Some(dispatches) => rec.replay(dispatches),
             None => {
-                for i in range {
+                let mut i = range.start;
+                while i < range.end {
+                    // Fuse only a direct consumer of this post, with the same coefficients and width,
+                    // and never across the split between the two submissions.
+                    if let [ProgramStep::HcPost { out, res, mix, d }, ProgramStep::HcPre { h, mix: pre_mix, d: width }, ..] = &steps[i..range.end] {
+                        if *h == i && mix == pre_mix && d == width {
+                            let at = [&buf(v(*out)), &buf(v(*res)), &buf(v(*mix)), &dummy, &dummy, &dummy, &buf(v(i)), &buf(v(i + 1))];
+                            rec.dispatch_wide("ds-hc-post-pre", HC_POST_PRE, at, &[*d as u32], ((*d as u32).div_ceil(256), 1, 1));
+                            i += 2;
+                            continue;
+                        }
+                    }
                     record(&mut rec, i);
+                    i += 1;
                 }
             }
         }

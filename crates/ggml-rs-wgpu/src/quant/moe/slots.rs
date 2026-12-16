@@ -464,6 +464,12 @@ impl QuantSlots {
     /// quant_slots_mapped`]) take the gate's and up's rows of them all and the down's written in place by the host's
     /// threads, at once; others, the rows packed here and written by the queue. Nothing may be running on these slots.
     pub fn put_many(&self, first: usize, records: &[&[u8]], layout: &QuantLayout) {
+        self.put_many_with_workers(first, records, layout, 16);
+    }
+
+    /// As [`Self::put_many`], limiting the workers filling a mapped upload. A smaller
+    /// upload can leave more host bandwidth for a simultaneous larger one.
+    pub fn put_many_with_workers(&self, first: usize, records: &[&[u8]], layout: &QuantLayout, workers: usize) {
         let n = records.len();
         assert!(first + n <= self.slots && self.fits(layout), "quant slots: slots {first}..{} of {}, or an expert of another shape", first + n, self.slots);
         assert!(records.iter().all(|r| r.len() >= layout.bytes), "quant slots: a record shorter than its layout");
@@ -476,10 +482,10 @@ impl QuantSlots {
         let d_fill = |from: usize, part: &mut [u8]| pack_part(&self.down, &[pd], records, from, part);
         let gpu = &self.b.gpu;
         if self.mapped {
-            gpu.write_mapped(&[
+            gpu.write_mapped_with_workers(&[
                 (&self.gu.words, (2 * first * gw) as u64, 2 * n * gw, &gu_fill as &(dyn Fn(usize, &mut [u8]) + Sync)),
                 (&self.down.words, (first * dw) as u64, n * dw, &d_fill),
-            ]);
+            ], workers);
             return;
         }
         let write = |g: &Group, proj: &[QuantProj], fill: &(dyn Fn(usize, &mut [u8]) + Sync)| {

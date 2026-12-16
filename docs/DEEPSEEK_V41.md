@@ -1181,6 +1181,39 @@ prompts finished in essentially the same total time.
 | Two new prompts, 112 tokens each | 13.77 tok/s | 15.27 tok/s | 18.69 s | 17.18 s |
 | All 608 generated tokens | 14.68 tok/s | 16.12 tok/s | 55.36 s | 52.60 s |
 
+### Keeping a RAM copy on a dedicated expert card
+
+When the entire expert set fits across RAM and the GPUs, spare host memory can
+cover some slots twice. Only dedicated expert cards use this policy. The
+server reserves space for the largest record per copy, caps the share at 40%
+of each pool and recalculates it when the host memory budget changes. During
+idle loading it saves the selected records directly from the disk reader's
+buffer. Subsequent replacements can leave the CPU copy in place and skip
+the GPU readback. On the machine above, 785 records were shared. The 12,508
+records in RAM (141.8 GiB) and 3,637 slots on the cards still accounted for
+all 15,360 distinct experts.
+
+During decode, a resident in that part of the cache loses half its ranking
+score for each 16 steps without a hit. Two uses can earn a slot there. The
+other slots and multirow prompts still use the regular frequency counts.
+The two cards divide upload workers by the volume of new data. The router
+also returns its result earlier so that the GPU can compute the shared
+expert while the host starts the uploads. The two consecutive hyper-connection
+operations share one dispatch and keep their intermediate bf16 rounding.
+
+Compared with `d2079196` on the same 14 requests, the server uploaded 22,328
+expert records during generation, down from 25,767. No reply needed expert
+reads from disk during generation. Prompt processing read about 0.69 GB of
+expert records, up from 0.15 GB. First streamed content arrived in 0.92 s on
+average, down from 1.06 s. All 14 outputs matched byte for byte.
+
+| Workload | Previous decode | New decode | Previous wall time | New wall time |
+| --- | ---: | ---: | ---: | ---: |
+| Six new prompts, 32 tokens each | 15.65 tok/s | 18.37 tok/s | 18.96 s | 16.36 s |
+| The same six again | 17.81 tok/s | 20.67 tok/s | 16.46 s | 14.12 s |
+| Two new prompts, 112 tokens each | 15.27 tok/s | 18.46 tok/s | 17.18 s | 14.30 s |
+| All 608 generated tokens | 16.12 tok/s | 19.08 tok/s | 52.60 s | 44.78 s |
+
 ## GGUF checkpoints (2026-10-25)
 
 A GGUF of llama.cpp's `deepseek41` layout loads as the checkpoint does (`dsv41::gguf_file`): its

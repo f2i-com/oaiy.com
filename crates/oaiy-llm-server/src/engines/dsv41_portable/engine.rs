@@ -411,7 +411,7 @@ impl Engine {
                     "  the experts' RAM tier holds {} ({:.1} GiB){}: {:.1} s of idle reading ({:.1} GB read into RAM since the model loaded)",
                     c.len(),
                     c.held_bytes() as f64 / (1u64 << 30) as f64,
-                    if pinned > 0 { format!(", the {}GPUs {pinned} more for good", if exl3.is_some() { "" } else { "other " }) } else { String::new() },
+                    if pinned > 0 { format!(", the {}GPUs hold {pinned}", if exl3.is_some() { "" } else { "other " }) } else { String::new() },
                     w.reading.as_secs_f64(),
                     read as f64 / 1e9
                 );

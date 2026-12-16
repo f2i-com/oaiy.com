@@ -549,13 +549,12 @@ impl Model {
             let collapsed: Vec<f32> = per_token(t, |i| hc::pre(&h[tok(i)], &pre_mix[i])).concat();
             crate::dsv41::profile::add(crate::dsv41::profile::Part::Mixing, mixing);
             let x = rmsnorm(&collapsed, &ly.attn_norm, eps);
-            // The six vectors a layer's program reads back after its attention (the output, the stream after it, the
-            // FFN's input, the router's logits, the mixing's projections, the shared expert's sums), as the rest of the
-            // step takes them.
-            type Made<'k> = (Vec<f32>, Vec<f32>, Vec<f32>, Option<(Vec<f32>, Vec<f32>, Vec<f32>, Option<crate::dsv41::moe::FusedLater<'k>>)>);
-            let taken = |p: Vec<Vec<f32>>, fused| -> Made<'_> {
-                let [a, h1, x, logits, proj, shared]: [Vec<f32>; 6] = p.try_into().expect("six vectors read back");
-                let shared: Vec<f32> = shared.into_iter().map(crate::dsv41::formats::to_bf16).collect();
+            // The split program returns the shared expert with the held experts. The single
+            // submission returns it alongside the other five vectors.
+            type Made<'k> = (Vec<f32>, Vec<f32>, Vec<f32>, Option<(Vec<f32>, Option<Vec<f32>>, Vec<f32>, Option<crate::dsv41::moe::FusedLater<'k>>)>);
+            let taken = |mut p: Vec<Vec<f32>>, fused: Option<_>| -> Made<'_> {
+                let shared = fused.is_none().then(|| p.pop().expect("shared expert").into_iter().map(crate::dsv41::formats::to_bf16).collect());
+                let [a, h1, x, logits, proj]: [Vec<f32>; 5] = p.try_into().expect("five vectors read back");
                 (a, h1, x, Some((logits, shared, proj, fused)))
             };
             let mut foretold = None;
@@ -645,7 +644,7 @@ impl Model {
             let ffn_mix_here = side_ffn.is_none().then(|| mixes(&h1, &ly.hc_ffn));
             let (m, routes, ffn_proj) = match made {
                 Some((logits, shared, proj, fused)) => {
-                    let (m, routes) = ly.moe.forward_from(cfg, &x, t, experts, logits, None, Some(shared), fused, image)?;
+                    let (m, routes) = ly.moe.forward_from(cfg, &x, t, experts, logits, None, shared, fused, image)?;
                     (m, routes, Some(proj))
                 }
                 None => ly.moe.forward_side(cfg, &x, t, experts, side_ffn.map(|w| (w, &h1[..])), image)?,
@@ -709,25 +708,30 @@ fn run_tail<'a, 'k: 'a>(
     steps.push(Step::Norm { x: h1 + 1, weight: &ly.ffn_norm, eps: cfg.norm_eps, rows: 1, width: d });
     let [router, w1, w3, w2] = ly.moe.router_and_shared();
     let made = steps.len();
-    for w in [router, w1, w3] {
-        steps.push(Step::Mul { w, x: xn, rows: 1 });
-    }
+    steps.push(Step::Mul { w: router, x: xn, rows: 1 });
     steps.push(Step::Mul { w: fw, x: h1, rows: 1 });
+    // The router can release the host to start expert uploads before the shared
+    // expert's three projections. Keep them together in the second submission.
+    let split = steps.len();
+    steps.push(Step::Mul { w: w1, x: xn, rows: 1 });
+    steps.push(Step::Mul { w: w3, x: xn, rows: 1 });
     let act = steps.len();
     let limit = cfg.swiglu_limit;
-    steps.push(Step::SwigluBf16 { gate: made + 1, up: made + 2, len: w1.n(), silu: crate::dsv41::moe::silu_bf16_table(limit), limit });
+    steps.push(Step::SwigluBf16 { gate: split, up: split + 1, len: w1.n(), silu: crate::dsv41::moe::silu_bf16_table(limit), limit });
     steps.push(Step::Mul { w: w2, x: act, rows: 1 });
-    let reads = [(a, 0, d), (h1, 0, HC * d), (xn, 0, d), (made, 0, router.n()), (made + 3, 0, fw.n()), (act + 1, 0, w2.n())];
+    let reads = [(a, 0, d), (h1, 0, HC * d), (xn, 0, d), (made, 0, router.n()), (made + 1, 0, fw.n()), (act + 1, 0, w2.n())];
     let k = crate::dsv41::moe::FUSED_CANDIDATES;
     match experts.gpu.as_ref().and_then(|g| g.fused(l as u32)) {
         Some(held) => {
             let cands = steps.len();
             steps.push(Step::Candidates { logits: made, bias: ly.moe.bias(), held, layer: l as u32, k });
             steps.push(Step::Held { held, layer: l as u32, x: xn, cands, limit });
-            let (now, later) = crate::dsv41::linear::run_program_parts(router, &steps, &reads, cands, &[(cands, 2 * k, 2 * k), (cands + 1, 0, k * d)])?;
+            let tail = [reads[5], (cands, 2 * k, 2 * k), (cands + 1, 0, k * d)];
+            let (now, later) = crate::dsv41::linear::run_program_parts(router, &steps, &reads[..5], split, &tail)?;
             let later: crate::dsv41::moe::FusedLater<'k> = Box::new(move || {
-                let r = later();
-                crate::dsv41::moe::Fused::from_read(&r[0], &r[1], k, d)
+                let [shared, ids, outs]: [Vec<f32>; 3] = later().try_into().expect("three deferred reads");
+                let shared = shared.into_iter().map(crate::dsv41::formats::to_bf16).collect();
+                (crate::dsv41::moe::Fused::from_read(&ids, &outs, k, d), shared)
             });
             Some((now, Some(later)))
         }
