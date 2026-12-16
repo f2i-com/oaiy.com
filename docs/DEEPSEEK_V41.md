@@ -1184,10 +1184,10 @@ prompts finished in essentially the same total time.
 ### Keeping a RAM copy on a dedicated expert card
 
 When the entire expert set fits across RAM and the GPUs, spare host memory can
-cover some slots twice. Only dedicated expert cards use this policy. The
-server reserves space for the largest record per copy, caps the share at 40%
-of each pool and recalculates it when the host memory budget changes. During
-idle loading it saves the selected records directly from the disk reader's
+cover some slots twice. The first implementation used only dedicated expert
+cards. It reserved space for the largest record per copy, capped the share at
+40% of each pool and recalculated it when the host memory budget changed. During
+idle loading the server saves the selected records directly from the disk reader's
 buffer. Subsequent replacements can leave the CPU copy in place and skip
 the GPU readback. On the machine above, 785 records were shared. The 12,508
 records in RAM (141.8 GiB) and 3,637 slots on the cards still accounted for
@@ -1213,6 +1213,44 @@ average, down from 1.06 s. All 14 outputs matched byte for byte.
 | The same six again | 17.81 tok/s | 20.67 tok/s | 16.46 s | 14.12 s |
 | Two new prompts, 112 tokens each | 15.27 tok/s | 18.46 tok/s | 17.18 s | 14.30 s |
 | All 608 generated tokens | 16.12 tok/s | 19.08 tok/s | 52.60 s | 44.78 s |
+
+### Starting expert uploads earlier on the 1214 GGUF
+
+For a decode step with experts on the router's GPU, the host first reads only
+the normalized input and router logits. It can start the missing experts'
+uploads while the GPU computes the mixing projection and shared expert, runs
+the resident candidates and returns the residual stream. Each group of GGUF
+experts can share one input upload and one list of slot IDs. Repeated calls
+with the same number of one-row jobs and clamp can reuse the GPU dispatches.
+
+On devices with 32-lane subgroups, attention uses subgroup operations for the
+score reduction and softmax maximum. Empty chunks clear their results and skip
+the weighted sum. The other devices retain the workgroup implementation.
+The GPU test compares scores, partial sums and final outputs bit for bit.
+
+When spare RAM permits, the first card can now keep a host copy for up to
+one in sixteen slots in each pool. Dedicated cards still use up to 40%.
+A mirrored expert used in the preceding 16 steps stays in place during
+decode. Prompt batches still compete by frequency. The same RAM ceiling
+and GPU budgets apply.
+
+The CPU now uses the existing worker pool for the prompt's hyper-connections.
+Each worker fills its rows of the residual stream directly. A single token
+runs inline.
+
+Compared with `244e3bd8` on the same two RTX 5090s, all 14 replies matched
+byte for byte. The server uploaded 21,913 expert records during generation,
+down from 22,328. Neither run read expert records from disk during generation.
+The RAM tier held 12,605 records (142.9 GiB), up 1.1 GiB. Average time to
+first streamed content rose from 0.922 s to 0.932 s. These are single runs
+with short prompts, zero prompt tokens reused and both tiers warm.
+
+| Workload | Previous decode | New decode | Previous wall time | New wall time |
+| --- | ---: | ---: | ---: | ---: |
+| Six new prompts, 32 tokens each | 18.37 tok/s | 19.37 tok/s | 16.36 s | 15.95 s |
+| The same six again | 20.67 tok/s | 22.08 tok/s | 14.12 s | 13.55 s |
+| Two new prompts, 112 tokens each | 18.46 tok/s | 19.72 tok/s | 14.30 s | 13.53 s |
+| All 608 generated tokens | 19.08 tok/s | 20.29 tok/s | 44.78 s | 43.02 s |
 
 ## GGUF checkpoints (2026-10-25)
 

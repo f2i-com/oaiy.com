@@ -359,6 +359,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 /// Every kernel of a decode step's attention on the device ([`ProgramStep::Rope`] to [`ProgramStep::HcMix`]) made now,
 /// on `b`: made as a model's first reply needed them, they were some seconds of it.
 pub fn make_attention_kernels(b: &WgpuBackend) {
+    let [scores, parts, join] = attend::attend_kernels(b.gpu.subgroups32());
     let kernels: [(&'static str, &'static str); 18] = [
         ("ds-rope", attend::DS_ROPE),
         ("ds-fp8", attend::DS_FP8),
@@ -372,9 +373,9 @@ pub fn make_attention_kernels(b: &WgpuBackend) {
         ("ds-block-best", attend::DS_BLOCK_BEST),
         ("ds-block-flags", attend::DS_BLOCK_FLAGS),
         ("ds-mask-blocks", attend::DS_MASK_BLOCKS),
-        ("ds-attend-scores", attend::DS_ATTEND_SCORES),
-        ("ds-attend-parts", attend::DS_ATTEND_PARTS),
-        ("ds-attend-join", attend::DS_ATTEND_JOIN),
+        scores,
+        parts,
+        join,
         ("ds-attend-rows", attend::DS_ATTEND_ROWS),
         ("ds-hc-mix", attend::DS_HC_MIX),
         ("exl3-rmsnorm-host", NORM_AS_HOST),
@@ -629,9 +630,10 @@ fn run_parts<'a>(b: &'a WgpuBackend, steps: &[ProgramStep<'_>], reads: &[(usize,
                 let words = [*dim as u32, *win as u32, count as u32, *word, scale.to_bits(), *heads as u32];
                 let at = [&buf(v(*q)), &buf(v(*window)), &rows, &picks, &buf(v(*pos)), &buf(sink), &scratch, &drw];
                 let grid = (*heads as u32, attend::ATTEND_CHUNKS as u32, 1);
-                rec.dispatch_wide("ds-attend-scores", attend::DS_ATTEND_SCORES, at, &words, grid);
-                rec.dispatch_wide("ds-attend-parts", attend::DS_ATTEND_PARTS, at, &words, grid);
-                rec.dispatch_wide("ds-attend-join", attend::DS_ATTEND_JOIN, [&dummy, &dummy, &dummy, &dummy, &dummy, &buf(sink), &scratch, &buf(v(i))], &words, (*heads as u32, 1, 1));
+                let [scores, parts, join] = attend::attend_kernels(b.gpu.subgroups32());
+                rec.dispatch_wide(scores.0, scores.1, at, &words, grid);
+                rec.dispatch_wide(parts.0, parts.1, at, &words, grid);
+                rec.dispatch_wide(join.0, join.1, [&dummy, &dummy, &dummy, &dummy, &dummy, &buf(sink), &scratch, &buf(v(i))], &words, (*heads as u32, 1, 1));
             }
             ProgramStep::HcMix { proj, pos, word, n, norm_eps, iters, hc_eps, .. } => {
                 let (base, scale) = (norm_weights[i].as_ref().expect("its base"), tables[i].as_ref().expect("its scale"));

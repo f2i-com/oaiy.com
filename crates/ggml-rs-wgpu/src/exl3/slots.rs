@@ -58,6 +58,11 @@ impl SlotsBegun<'_> {
         let ys = launched.wait();
         drop(held);
         for ((i, mine, rows, hidden), y) in subs.into_iter().zip(ys) {
+            if let [j] = mine[..] {
+                debug_assert_eq!(y.len(), rows[0] * hidden);
+                outs[i][j] = y;
+                continue;
+            }
             let mut at = 0;
             for (j, n) in mine.into_iter().zip(rows) {
                 outs[i][j] = y[at..at + n * hidden].to_vec();

@@ -254,6 +254,67 @@ fn deepseek_rope_runs_after_attention_warmup() {
     assert_eq!(got[0], [-2.0, 1.0, 3.0, 4.0]);
 }
 
+/// Compare raw scores, chunk sums, weighted values and the rounded output, bit for bit.
+/// Include empty rows within a subgroup, a wrapped window, and every supported head dimension.
+#[test]
+fn deepseek_attention_subgroup_scores_match_the_workgroup_tree_bit_for_bit() {
+    use ggml_rs::ChainRecorder;
+    let Some(b) = backend() else { return };
+    if !b.gpu.subgroups32() {
+        eprintln!("skipping the 32-lane score comparison on a device without 32-lane subgroups");
+        return;
+    }
+    let (heads, win, rows) = (5usize, 128usize, 512usize);
+    let mut seed = 0x354a_75b9u32;
+    let mut values = |len: usize| {
+        let bits: Vec<u32> = (0..len)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                // Signed bf16 values spanning 16 binades, so the order of the adds matters.
+                (seed & 0x807f_0000) | ((114 + seed % 16) << 23)
+            })
+            .collect();
+        b.vec_of_bytes(bytemuck::cast_slice(&bits))
+    };
+    let picks: Vec<u32> = (0..rows as u32).map(|i| if i % 7 == 0 { u32::MAX } else { i * 73 % rows as u32 }).collect();
+    let idx = b.vec_of_bytes(bytemuck::cast_slice(&picks));
+    let sink = b.vec_of_bytes(bytemuck::cast_slice(&[0.0f32, 0.125, -1.0, 2.0, -0.5]));
+    let buf = |v: &DeviceVec| v.inner.downcast_ref::<wgpu::Buffer>().unwrap().clone();
+    for dim in [128, 256, 384, 512] {
+        let (q, window, ckv) = (values(heads * dim), values(win * dim), values(rows * dim));
+        let len = heads * (attend::ATTEND_MOST + attend::ATTEND_CHUNKS * (1 + dim));
+        let grid = (heads as u32, attend::ATTEND_CHUNKS as u32, 1);
+        for (pos, count) in [(0u32, 0u32), (34, 17), (4821, 512)] {
+            let words = b.vec_of_bytes(&pos.to_le_bytes());
+            let params = [dim as u32, win as u32, count, 0, (dim as f32).powf(-0.5).to_bits(), heads as u32];
+            let mut rec = crate::chain::Recorder::new(&b);
+            for subgroup in [false, true] {
+                // Empty chunks must overwrite stale values in a replayed program's scratch.
+                let scratch = b.vec_of_bytes(bytemuck::cast_slice(&vec![f32::NAN; len]));
+                let out = b.vec(heads * dim);
+                let [scores, parts, join] = attend::attend_kernels(subgroup);
+                let bindings = [&buf(&q), &buf(&window), &buf(&ckv), &buf(&idx), &buf(&words), &buf(&sink), &buf(&scratch), &buf(&out)];
+                rec.dispatch_wide(scores.0, scores.1, bindings, &params, grid);
+                rec.dispatch_wide(parts.0, parts.1, bindings, &params, grid);
+                rec.dispatch_wide(join.0, join.1, bindings, &params, (heads as u32, 1, 1));
+                rec.read(&scratch);
+                rec.read(&out);
+            }
+            let got = Box::new(rec).finish();
+            for (reference, fast) in [(0usize, 2usize), (1, 3)] {
+                for (i, (&a, &s)) in got[reference].iter().zip(&got[fast]).enumerate() {
+                    assert!(!s.is_nan(), "unwritten or invalid value at {i}");
+                    assert_eq!(a.to_bits(), s.to_bits(), "dim {dim}, pos {pos}, count {count}, buffer {fast}, offset {i}");
+                }
+            }
+            assert!(got[2][..heads * attend::ATTEND_MOST].contains(&f32::NEG_INFINITY));
+            assert!(got[3].iter().any(|v| v.is_finite() && *v != 0.0));
+        }
+    }
+}
+
 /// The shortlist switches between all positions and the ranked kernel on the same picks buffer.
 /// Replay after crossing back must overwrite the whole buffer, including previously valid positions.
 #[test]

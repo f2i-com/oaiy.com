@@ -76,15 +76,16 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
-/// [`QuantSlots::record`]'s vectors for up to [`STEP_JOBS`] jobs of one row: the inputs, the two job lists, the gate's
-/// and up's sums, the SwiGLU's and the outputs.
+/// A step's persistent vectors. The down pass reads the slot IDs from the gate and up jobs.
 struct StepScratch {
     x: DeviceVec,
     jgu: DeviceVec,
-    jd: DeviceVec,
     out_gu: DeviceVec,
     act: DeviceVec,
     out_d: DeviceVec,
+    /// One recording per job count, keyed by the clamp's bits. The slot buffers and shape are
+    /// fixed for this pool, and the input rows and slot IDs are uploaded again on every replay.
+    recipes: [Option<(u32, Vec<crate::Dispatch>)>; STEP_JOBS],
 }
 
 /// Experts of one shape and pair of types (their gate's and up's, their down's) in slots on one GPU
@@ -406,6 +407,55 @@ fn deepseek_slot_returns_are_bounded_and_capture_before_replacement() {
     }
 }
 
+/// The generic recording has separate down jobs. Use it as a bitwise reference while a
+/// step varies its dispatch count and clamp, reorders slots and shares or changes its input.
+#[test]
+fn deepseek_slot_step_replays_with_new_inputs_and_slots() {
+    use GgmlType::{Q2_K, Q3_K};
+    let Ok(b) = WgpuBackend::new(Some(1 << 30)) else { return };
+    let (h, f) = (512, 256);
+    let g = row_bytes(Q2_K, h) * f;
+    let layout = QuantLayout {
+        bytes: 2 * g + row_bytes(Q3_K, f) * h,
+        proj: [QuantProj { at: 0, dtype: Q2_K, k: h, n: f }, QuantProj { at: g, dtype: Q2_K, k: h, n: f }, QuantProj { at: 2 * g, dtype: Q3_K, k: f, n: h }],
+    };
+    let slots = b.quant_slots(4, h, f, [Q2_K, Q3_K]).unwrap();
+    let mut bytes: Vec<u8> = (0..4 * layout.bytes).map(|i| (i % 251) as u8).collect();
+    for record in bytes.chunks_exact_mut(layout.bytes) {
+        for block in record[..2 * g].chunks_exact_mut(84) {
+            block[80..].copy_from_slice(&[0, 0x20, 0, 0x20]);
+        }
+        for block in record[2 * g..].chunks_exact_mut(110) {
+            block[108..].copy_from_slice(&[0, 0x20]);
+        }
+    }
+    slots.put_many(0, &bytes.chunks_exact(layout.bytes).collect::<Vec<_>>(), &layout);
+    let x: Vec<f32> = (0..4 * h).map(|i| (i % 37) as f32 / 37.0 - 0.25).collect();
+    let rows: Vec<_> = x.chunks_exact(h).collect();
+    let shared = [(3, rows[1]), (0, rows[1]), (2, rows[1])];
+    let distinct = [(1, rows[3]), (2, rows[0]), (3, rows[2])];
+    let single = [(2, rows[0])];
+    let mut unclamped = None;
+    for (jobs, limit) in [(&shared[..], 0.0), (&single[..], 1.5), (&distinct[..], 0.0), (&shared[..], 0.125), (&distinct[..], 0.125), (&shared[..], 0.0)] {
+        let reference = {
+            // A busy step uses the generic scratch and the original two job lists.
+            let _busy = slots.step.lock().unwrap();
+            slots.forward(jobs, limit)
+        };
+        let got = slots.forward(jobs, limit);
+        assert_eq!(got.len(), jobs.len());
+        for (actual, expected) in got.iter().zip(&reference) {
+            assert_eq!(actual.len(), h);
+            assert!(actual.iter().zip(expected).all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+        }
+        if unclamped.is_none() {
+            unclamped = Some(got);
+        } else if limit == 0.125 && jobs[0].0 == 3 {
+            assert_ne!(unclamped.as_ref(), Some(&got), "the test clamp must change the result");
+        }
+    }
+}
+
 /// One group's jobs (`jobs`, `count` of them) on `x`'s rows into `y`'s (job `j`'s row `j`), as [`QuantMoe`]'s pass
 /// runs a layer the card holds whole; `skip`: a job whose matrix is `u32::MAX` skipped, its row left as it was.
 #[allow(clippy::too_many_arguments)]
@@ -417,8 +467,9 @@ pub(super) fn pass(rec: &mut crate::chain::Recorder<'_>, g: &Group, x: &DeviceVe
     let ntiles = (g.n / 16) as u32;
     let (ob, blocks, rows, identity) = match order {
         Order::Jobs => (d.clone(), count, 1, 1),
+        Order::DownFromGu => (d.clone(), count, 1, 2),
         Order::Blocks(o, blocks, rows) => (buf(o), blocks, rows, 0),
-        Order::At(..) | Order::DownFromGu => unreachable!("a slots' pass orders its blocks from the first"),
+        Order::At(..) => unreachable!("a slots' pass orders its blocks from the first"),
     };
     let coop = rows > FEW_MAX;
     let lanes = few_lanes(g.kind, g.k);
@@ -642,13 +693,18 @@ impl QuantSlots {
             })
             .collect();
         rec.keep_groups(steps.iter().all(Option::is_some));
+        // A recipe replaces the entire recording, before its reads. Several pools in one
+        // recording still use their own stable vectors but record their dispatches together.
+        let replay = subs.len() == 1 && !crate::profile::chain_on() && !crate::profile::pieces_on();
         let recorded: Vec<(DeviceVec, Vec<usize>)> = subs
             .iter()
             .zip(&mut steps)
             .map(|((i, _, these), step)| {
                 let s = parts[*i].0;
-                let step = step.as_mut().map(|g| &*g.get_or_insert_with(|| s.step_scratch()));
-                s.record(&mut rec, these, limit, step).expect("jobs with rows")
+                match step {
+                    Some(g) => s.record_step(&mut rec, these, limit, g.get_or_insert_with(|| s.step_scratch()), replay),
+                    None => s.record(&mut rec, these, limit).expect("jobs with rows"),
+                }
             })
             .collect();
         for (out, _) in &recorded {
@@ -664,13 +720,50 @@ impl QuantSlots {
     fn step_scratch(&self) -> StepScratch {
         let (h, f, n) = (self.hidden, self.ff, STEP_JOBS);
         let v = |len: usize| self.b.vec(len);
-        StepScratch { x: v(n * h), jgu: v(4 * n), jd: v(2 * n), out_gu: v(2 * n * f), act: v(n * f), out_d: v(n * h) }
+        StepScratch { x: v(n * h), jgu: v(4 * n), out_gu: v(2 * n * f), act: v(n * f), out_d: v(n * h), recipes: Default::default() }
     }
 
-    /// `jobs` recorded into `rec` as [`Self::forward`] runs them, through `step`'s vectors where given (jobs of one row
-    /// each, no more than it takes): the vector their outputs will be in (`[rows, hidden]` each, in order) and each
+    /// One row per job with the step vectors locked through completion. The router usually
+    /// sends the same input to all these experts, so only upload that row once.
+    fn record_step(&self, rec: &mut crate::chain::Recorder, jobs: &[(usize, &[f32])], limit: f32, s: &mut StepScratch, replay: bool) -> (DeviceVec, Vec<usize>) {
+        let n = jobs.len();
+        debug_assert!((1..=STEP_JOBS).contains(&n));
+        assert!(jobs.iter().all(|&(slot, x)| slot < self.slots && x.len() == self.hidden), "quant slots: a step's slot or input row");
+        let first = jobs[0].1;
+        let shared = jobs.iter().all(|&(_, x)| std::ptr::eq(x, first));
+        if shared {
+            DeviceChain::upload(&self.b, &s.x, first);
+        } else {
+            let mut xs = Vec::with_capacity(n * self.hidden);
+            for &(_, x) in jobs {
+                xs.extend_from_slice(x);
+            }
+            DeviceChain::upload(&self.b, &s.x, &xs);
+        }
+        let mut ids = [0u32; 4 * STEP_JOBS];
+        for (r, &(slot, _)) in jobs.iter().enumerate() {
+            let x = if shared { 0 } else { r as u32 };
+            ids[4 * r..4 * r + 4].copy_from_slice(&[2 * slot as u32, x, 2 * slot as u32 + 1, x]);
+        }
+        DeviceChain::upload(&self.b, &s.jgu, bytemuck::cast_slice(&ids[..4 * n]));
+        let recipe = &mut s.recipes[n - 1];
+        if let Some((_, dispatches)) = recipe.as_ref().filter(|(bits, _)| replay && *bits == limit.to_bits()) {
+            rec.replay(dispatches.clone());
+        } else {
+            pass(rec, &self.gu, &s.x, &s.jgu, 2 * n, Order::Jobs, &s.out_gu, self.slots, false);
+            swiglu_pairs(rec, &s.out_gu, &s.act, self.ff, n, limit);
+            pass(rec, &self.down, &s.act, &s.jgu, n, Order::DownFromGu, &s.out_d, self.slots, false);
+            if replay {
+                *recipe = rec.recipe().map(|dispatches| (limit.to_bits(), dispatches));
+            }
+        }
+        (DeviceVec { len: n * self.hidden, inner: s.out_d.inner.clone() }, vec![1; n])
+    }
+
+    /// `jobs` recorded into `rec` as [`Self::forward`] runs them, through the recording's scratch.
+    /// The vector their outputs will be in (`[rows, hidden]` each, in order) and each
     /// job's rows; None where they have no rows.
-    fn record(&self, rec: &mut crate::chain::Recorder, jobs: &[(usize, &[f32])], limit: f32, step: Option<&StepScratch>) -> Option<(DeviceVec, Vec<usize>)> {
+    fn record(&self, rec: &mut crate::chain::Recorder, jobs: &[(usize, &[f32])], limit: f32) -> Option<(DeviceVec, Vec<usize>)> {
         let (h, f) = (self.hidden, self.ff);
         let rows: Vec<usize> = jobs.iter().map(|(_, x)| x.len() / h).collect();
         let pairs: usize = rows.iter().sum();
@@ -692,11 +785,8 @@ impl QuantSlots {
         let one = rows.iter().all(|&n| n == 1);
         let b = &self.b;
         let up = |v: &DeviceVec, data: &[u32]| DeviceChain::upload(b, v, &data.iter().map(|&u| f32::from_bits(u)).collect::<Vec<_>>());
-        let (x, jgu, jd, out_gu, act, out_d) = match step.filter(|_| one && pairs <= STEP_JOBS) {
-            // (the outputs' vector as long as these jobs' rows: what is read back)
-            Some(s) => (s.x.clone(), s.jgu.clone(), s.jd.clone(), s.out_gu.clone(), s.act.clone(), DeviceVec { len: pairs * h, inner: s.out_d.inner.clone() }),
-            None => (rec.scratch(pairs * h), rec.scratch(4 * pairs), rec.scratch(2 * pairs), rec.scratch(2 * pairs * f), rec.scratch(pairs * f), rec.scratch(pairs * h)),
-        };
+        let (x, jgu, jd) = (rec.scratch(pairs * h), rec.scratch(4 * pairs), rec.scratch(2 * pairs));
+        let (out_gu, act, out_d) = (rec.scratch(2 * pairs * f), rec.scratch(pairs * f), rec.scratch(pairs * h));
         DeviceChain::upload(b, &x, &xs);
         up(&jgu, &jobs_gu);
         up(&jd, &jobs_d);

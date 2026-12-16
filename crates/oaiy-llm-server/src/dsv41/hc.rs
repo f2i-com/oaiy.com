@@ -176,23 +176,38 @@ fn normalize_cols(c: &mut [[f32; HC]; HC], eps: f32) {
 
 /// `hc_pre`: collapse the copies, `bf16(sum_i pre[i] * x[i])`. `x` is `[HC, dim]`.
 pub fn pre(x: &[f32], pre: &[f32; HC]) -> Vec<f32> {
-    let d = x.len() / HC;
-    (0..d)
-        .map(|k| to_bf16((0..HC).map(|i| pre[i] * x[i * d + k]).sum::<f32>()))
-        .collect()
+    let mut y = vec![0.0; x.len() / HC];
+    pre_into(x, pre, &mut y);
+    y
+}
+
+/// Collapse directly into one token's row of a batch.
+pub(super) fn pre_into(x: &[f32], pre: &[f32; HC], y: &mut [f32]) {
+    let d = y.len();
+    assert_eq!(x.len(), HC * d);
+    for (k, v) in y.iter_mut().enumerate() {
+        *v = to_bf16((0..HC).map(|i| pre[i] * x[i * d + k]).sum::<f32>());
+    }
 }
 
 /// `hc_post`: `bf16(post[j] * out + sum_i comb[i][j] * residual[i])` for each copy `j`.
 pub fn post(out: &[f32], residual: &[f32], mix: &Mix) -> Vec<f32> {
+    let mut y = vec![0.0; HC * out.len()];
+    post_into(out, residual, mix, &mut y);
+    y
+}
+
+/// Spread directly into one token's four rows of a batch.
+pub(super) fn post_into(out: &[f32], residual: &[f32], mix: &Mix, y: &mut [f32]) {
     let d = out.len();
-    let mut y = vec![0.0f32; HC * d];
+    assert_eq!(residual.len(), HC * d);
+    assert_eq!(y.len(), HC * d);
     for j in 0..HC {
         for k in 0..d {
             let r: f32 = (0..HC).map(|i| mix.comb[i][j] * residual[i * d + k]).sum();
             y[j * d + k] = to_bf16(mix.post[j] * out[k] + r);
         }
     }
-    y
 }
 
 #[cfg(test)]

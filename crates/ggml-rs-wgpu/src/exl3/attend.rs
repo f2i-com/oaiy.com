@@ -702,17 +702,14 @@ fn value(r: u32, at: u32) -> f32 {
 /// `Attend`'s first kernel, a workgroup a (head, chunk): its positions' scores, each the host's `dot` (sixteen running
 /// sums, a thread each, added as a tree; its products exact) times the scale (`p[1].x`'s bits), to the bit; `-inf`
 /// for none. Into the scratch's `[heads, 640]`.
-pub(super) const DS_ATTEND_SCORES: &str = concat!(
-    attend_rows!(),
-    r#"
+macro_rules! attend_scores {
+    ($entry:literal, $reduce:literal) => {
+        concat!(attend_rows!(), r#"
 @group(0) @binding(0) var<storage, read> q: array<f32>;
 @group(0) @binding(6) var<storage, read_write> scratch: array<f32>;
 
 var<workgroup> qs: array<f32, 512>;
-var<workgroup> part: array<f32, 256>;
-
-@compute @workgroup_size(256)
-fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t: u32) {
+"#, $entry, r#"
     let h = wg.x;
     let dim = p[0].x;
     for (var i = t; i < dim; i += 256u) { qs[i] = q[h * dim + i]; }
@@ -738,6 +735,21 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
                 for (var j = 0u; j < 8u; j++) { acc += qs[i0 + 16u * j] * v[j]; }
             }
         }
+"#, $reduce, r#"
+    }
+}
+"#)
+    };
+}
+
+const DS_ATTEND_SCORES: &str = attend_scores!(
+    r#"
+var<workgroup> part: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t: u32) {
+"#,
+    r#"
         part[t] = acc;
         workgroupBarrier();
         if (lane == 0u) {
@@ -751,31 +763,41 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
             scratch[h * MOST + e] = s;
         }
         workgroupBarrier();
-    }
-}
 "#
 );
 
-/// `Attend`'s second kernel, a workgroup a (head, chunk): the head's largest score (every chunk's, at least -1e30),
-/// its positions' weights `exp(s - max)` (the device's own) and their sum in order, and the rows' sum by the weights
-/// rounded to bf16, in order: the host's softmax a chunk at a time, into the scratch's sums (`[heads, 10]` after the
-/// scores) and parts (`[heads, 10, dim]` after those).
-pub(super) const DS_ATTEND_PARTS: &str = concat!(
-    exact_fns!(),
-    attend_rows!(),
+/// Each half of a 32-lane subgroup scores its own position. The shuffles stop at bit 3 so
+/// neither half reads the other. Keep the shared-memory tree's order and execute the shuffles
+/// even for empty positions. This removes two workgroup barriers per group of 16 positions.
+const DS_ATTEND_SCORES_32: &str = attend_scores!(
     r#"
-@group(0) @binding(6) var<storage, read_write> scratch: array<f32>;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(subgroup_id) sg: u32, @builtin(subgroup_invocation_id) id: u32) {
+    let t = sg * 32u + id;
+"#,
+    r#"
+        acc += subgroupShuffleXor(acc, 8u);
+        acc += subgroupShuffleXor(acc, 4u);
+        acc += subgroupShuffleXor(acc, 2u);
+        acc += subgroupShuffleXor(acc, 1u);
+        if (lane == 0u) {
+            var s = bitcast<f32>(0xff800000u);
+            if (r != NONE) { s = acc * bitcast<f32>(p[1].x); }
+            scratch[h * MOST + e] = s;
+        }
+"#
+);
 
+/// The same head maximum for both softmax passes. With 32-lane subgroups, publish eight
+/// maxima and let each subgroup reduce those independently after a single barrier.
+macro_rules! attend_max {
+    (shared) => {
+        r#"
 var<workgroup> red: array<f32, 256>;
-var<workgroup> wt: array<f32, 64>;
-var<workgroup> rows: array<u32, 64>;
 
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t: u32) {
     let h = wg.x;
-    let c = wg.y;
-    let dim = p[0].x;
-    let heads = p[1].y;
     var m = -1e30;
     for (var e = t; e < MOST; e += 256u) { m = max(m, scratch[h * MOST + e]); }
     red[t] = m;
@@ -785,6 +807,41 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
         workgroupBarrier();
     }
     let mx = red[0];
+"#
+    };
+    (subgroups) => {
+        r#"
+var<workgroup> red: array<f32, 8>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(subgroup_id) sg: u32, @builtin(subgroup_invocation_id) id: u32) {
+    let t = sg * 32u + id;
+    let h = wg.x;
+    var m = -1e30;
+    for (var e = t; e < MOST; e += 256u) { m = max(m, scratch[h * MOST + e]); }
+    let largest = subgroupMax(m);
+    if (id == 0u) { red[sg] = largest; }
+    workgroupBarrier();
+    let mx = subgroupMax(red[id % 8u]);
+"#
+    };
+}
+
+/// `Attend`'s second kernel, a workgroup a (head, chunk): the head's largest score (every chunk's, at least -1e30),
+/// its positions' weights `exp(s - max)` (the device's own) and their sum in order, and the rows' sum by the weights
+/// rounded to bf16, in order: the host's softmax a chunk at a time, into the scratch's sums (`[heads, 10]` after the
+/// scores) and parts (`[heads, 10, dim]` after those).
+macro_rules! attend_parts {
+    ($mode:ident, $skip_empty:literal) => {
+        concat!(exact_fns!(), attend_rows!(), r#"
+@group(0) @binding(6) var<storage, read_write> scratch: array<f32>;
+
+var<workgroup> wt: array<f32, 64>;
+var<workgroup> rows: array<u32, 64>;
+"#, attend_max!($mode), r#"
+    let c = wg.y;
+    let dim = p[0].x;
+    let heads = p[1].y;
     if (t < CHUNK) {
         let e = c * CHUNK + t;
         let r = row_of(e);
@@ -795,6 +852,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
     }
     workgroupBarrier();
     let sums = heads * MOST;
+    let parts = sums + heads * CHUNKS + (h * CHUNKS + c) * dim;
+"#, $skip_empty, r#"
     if (t == 0u) {
         var s = 0.0;
         for (var j = 0u; j < CHUNK; j++) {
@@ -802,7 +861,6 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
         }
         scratch[sums + h * CHUNKS + c] = s;
     }
-    let parts = sums + heads * CHUNKS + (h * CHUNKS + c) * dim;
     for (var d = t; d < dim; d += 256u) {
         var o = 0.0;
         // (eight positions' values read before their adds, the adds in order)
@@ -820,15 +878,28 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
         scratch[parts + d] = o;
     }
 }
+"#)
+    };
+}
+
+const DS_ATTEND_PARTS: &str = attend_parts!(shared, "");
+// Every subgroup tests all 64 rows after their existing barrier. Empty chunks must clear
+// both outputs because the scratch is reused even when a shorter sequence is replayed.
+const DS_ATTEND_PARTS_32: &str = attend_parts!(subgroups, r#"
+    if (!subgroupAny(rows[id] != NONE || rows[id + 32u] != NONE)) {
+        if (t == 0u) { scratch[sums + h * CHUNKS + c] = 0.0; }
+        for (var d = t; d < dim; d += 256u) { scratch[parts + d] = 0.0; }
+        return;
+    }
 "#
 );
 
 /// `Attend`'s last kernel, a workgroup a head: its chunks' sums and parts added in order, the sink's weight in the
 /// denominator, each output over it correctly rounded and rounded to bf16 (the host's sums are one after another
 /// across every position: these the same weights and rows, added a chunk at a time).
-pub(super) const DS_ATTEND_JOIN: &str = concat!(
-    exact_fns!(),
-    r#"
+macro_rules! attend_join {
+    ($mode:ident) => {
+        concat!(exact_fns!(), r#"
 @group(0) @binding(5) var<storage, read> sink: array<f32>;
 @group(0) @binding(6) var<storage, read_write> scratch: array<f32>;
 @group(0) @binding(7) var<storage, read_write> out: array<f32>;
@@ -837,27 +908,15 @@ pub(super) const DS_ATTEND_JOIN: &str = concat!(
 const MOST: u32 = 640u;
 const CHUNKS: u32 = 10u;
 
-var<workgroup> red: array<f32, 256>;
 var<workgroup> den: f32;
-
-@compute @workgroup_size(256)
-fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t: u32) {
-    let h = wg.x;
+"#, attend_max!($mode), r#"
     let dim = p[0].x;
     let heads = p[1].y;
-    var m = -1e30;
-    for (var e = t; e < MOST; e += 256u) { m = max(m, scratch[h * MOST + e]); }
-    red[t] = m;
-    workgroupBarrier();
-    for (var width = 128u; width > 0u; width = width / 2u) {
-        if (t < width) { red[t] = max(red[t], red[t + width]); }
-        workgroupBarrier();
-    }
     let sums = heads * MOST;
     if (t == 0u) {
         var s = 0.0;
         for (var c = 0u; c < CHUNKS; c++) { s += scratch[sums + h * CHUNKS + c]; }
-        den = s + exp(sink[h] - red[0]);
+        den = s + exp(sink[h] - mx);
     }
     workgroupBarrier();
     let dn = den;
@@ -868,8 +927,25 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
         out[h * dim + d] = bf16(div_signed(o, dn));
     }
 }
-"#
-);
+"#)
+    };
+}
+
+pub(super) fn attend_kernels(subgroups32: bool) -> [(&'static str, &'static str); 3] {
+    if subgroups32 {
+        [
+            ("ds-attend-scores-32", DS_ATTEND_SCORES_32),
+            ("ds-attend-parts-32", DS_ATTEND_PARTS_32),
+            ("ds-attend-join-32", attend_join!(subgroups)),
+        ]
+    } else {
+        [
+            ("ds-attend-scores", DS_ATTEND_SCORES),
+            ("ds-attend-parts", DS_ATTEND_PARTS),
+            ("ds-attend-join", attend_join!(shared)),
+        ]
+    }
+}
 
 /// Heads a workgroup of `AttendRows` takes, their queries and scores in its memory.
 pub(super) const ATTEND_ROWS_HEADS: usize = 8;

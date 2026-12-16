@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use oaiy_engine::ecache::Ecache;
 use oaiy_engine::{CachePolicy, Error, Result};
+use rayon::prelude::*;
 
 use crate::dsv41::attention::{AttnState, Attention, DeviceCaches, Newer, Shared};
 use crate::dsv41::config::Config;
@@ -525,7 +526,10 @@ impl Model {
         let tok = |i: usize| i * HC * d..(i + 1) * HC * d;
         // Each token's mixing on its own, so spread over the threads: the same results. One by one, a 2,000-token
         // prompt's dot products alone took 29 s (24 of HC * dim a token, twice a layer; `hc`'s timing test).
-        let mixes = |x: &[f32], p: &HcParams| -> Vec<Mix> { per_token(t, |i| hc::mixes(&x[tok(i)], p, eps, cfg.hc_sinkhorn_iters, cfg.hc_eps)) };
+        let mixes = |x: &[f32], p: &HcParams| -> Vec<Mix> {
+            let mix = |i| hc::mixes(&x[tok(i)], p, eps, cfg.hc_sinkhorn_iters, cfg.hc_eps);
+            if t == 1 { vec![mix(0)] } else { (0..t).into_par_iter().map(mix).collect() }
+        };
 
         // A long prompt's experts of this layer are read while its attention runs, until its router has chosen.
         let experts: &Experts = experts;
@@ -546,19 +550,11 @@ impl Model {
             let (side_attn, side_ffn) = if t == 1 && *device_mixing { (ly.hc_attn.on_device(), ly.hc_ffn.on_device()) } else { (None, None) };
             let mixing = std::time::Instant::now();
             let attn_mix_here = side_attn.is_none().then(|| mixes(h, &ly.hc_attn));
-            let collapsed: Vec<f32> = per_token(t, |i| hc::pre(&h[tok(i)], &pre_mix[i])).concat();
+            let collapsed = token_rows(t, d, |i, row| hc::pre_into(&h[tok(i)], &pre_mix[i], row));
             crate::dsv41::profile::add(crate::dsv41::profile::Part::Mixing, mixing);
             let x = rmsnorm(&collapsed, &ly.attn_norm, eps);
-            // The split program returns the shared expert with the held experts. The single
-            // submission returns it alongside the other five vectors.
-            type Made<'k> = (Vec<f32>, Vec<f32>, Vec<f32>, Option<(Vec<f32>, Option<Vec<f32>>, Vec<f32>, Option<crate::dsv41::moe::FusedLater<'k>>)>);
-            let taken = |mut p: Vec<Vec<f32>>, fused: Option<_>| -> Made<'_> {
-                let shared = fused.is_none().then(|| p.pop().expect("shared expert").into_iter().map(crate::dsv41::formats::to_bf16).collect());
-                let [a, h1, x, logits, proj]: [Vec<f32>; 5] = p.try_into().expect("five vectors read back");
-                (a, h1, x, Some((logits, shared, proj, fused)))
-            };
             let mut foretold = None;
-            let (a, h1, x, made) = match (attend, side_attn, side_ffn) {
+            let tail = match (attend, side_attn, side_ffn) {
                 // A decode step's attention on the device: there, with its mixing, its output and the router's call, in
                 // one program (the queries' call before the host's attention, and the round trip between, gone).
                 (Some(dc), Some(aw), Some(fw)) if !check => {
@@ -570,8 +566,7 @@ impl Model {
                         run_tail(cfg, ly, experts, l, fw, steps, a, 1, mi)
                     });
                     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                    let (p, fused) = program.ok_or_else(|| Error::Format(format!("layer {l}: a decode step's attention could not be made on the device")))?;
-                    taken(p, fused)
+                    program.ok_or_else(|| Error::Format(format!("layer {l}: a decode step's attention could not be made on the device")))?
                 }
                 _ => {
                     // (a check: the device's attention of the step, from the host's caches as the step finds them)
@@ -627,28 +622,46 @@ impl Model {
                         run_tail(cfg, ly, experts, l, fw, steps, a, hi, mi)
                     });
                     match program {
-                        Some((p, fused)) => taken(p, fused),
+                        Some(tail) => tail,
                         None => {
                             let a = if projected { o } else { ly.attn.output(cfg, &o, t) };
                             let mixing = std::time::Instant::now();
-                            let h1: Vec<f32> = per_token(t, |i| hc::post(&a[i * d..(i + 1) * d], &h[tok(i)], &attn_mix[i])).concat();
-                            let x: Vec<f32> = per_token(t, |i| hc::pre(&h1[tok(i)], &attn_mix[i].pre)).concat();
+                            let h1 = token_rows(t, HC * d, |i, row| hc::post_into(&a[i * d..(i + 1) * d], &h[tok(i)], &attn_mix[i], row));
+                            let x = token_rows(t, d, |i, row| hc::pre_into(&h1[tok(i)], &attn_mix[i].pre, row));
                             crate::dsv41::profile::add(crate::dsv41::profile::Part::Mixing, mixing);
                             let x = rmsnorm(&x, &ly.ffn_norm, eps);
-                            (a, h1, x, None)
+                            LayerTail::Host { a, h1, x }
                         }
                     }
                 }
             };
+            let (a, h1, m, routes, ffn_proj) = match tail {
+                LayerTail::Host { a, h1, x } => {
+                    let (m, routes, proj) = ly.moe.forward_side(cfg, &x, t, experts, side_ffn.map(|w| (w, &h1[..])), image)?;
+                    (a, h1, m, routes, proj)
+                }
+                LayerTail::Whole([a, h1, x, logits, proj, shared]) => {
+                    let shared = shared.into_iter().map(crate::dsv41::formats::to_bf16).collect();
+                    let (m, routes) = ly.moe.forward_from(cfg, &x, t, experts, logits, None, Some(shared), None, image)?;
+                    (a, h1, m, routes, Some(proj))
+                }
+                LayerTail::Split { x, logits, later } => {
+                    // The residual stream is only used after the expert outputs are in.
+                    // Collect it with the held experts while the host uploads the misses.
+                    let mut rest = None;
+                    let finish = || {
+                        let [a, h1, proj, shared, ids, outs]: [Vec<f32>; 6] = later().try_into().expect("six deferred reads");
+                        rest = Some((a, h1, proj));
+                        let shared = shared.into_iter().map(crate::dsv41::formats::to_bf16).collect();
+                        (crate::dsv41::moe::Fused::from_read(&ids, &outs, crate::dsv41::moe::FUSED_CANDIDATES, d), shared)
+                    };
+                    let (m, routes) = ly.moe.forward_from(cfg, &x, t, experts, logits, None, None, Some(Box::new(finish)), image)?;
+                    let (a, h1, proj) = rest.expect("the router's held experts were collected");
+                    (a, h1, m, routes, Some(proj))
+                }
+            };
             trace(&format!("layer{l:02}.attn_out"), &a);
             let ffn_mix_here = side_ffn.is_none().then(|| mixes(&h1, &ly.hc_ffn));
-            let (m, routes, ffn_proj) = match made {
-                Some((logits, shared, proj, fused)) => {
-                    let (m, routes) = ly.moe.forward_from(cfg, &x, t, experts, logits, None, shared, fused, image)?;
-                    (m, routes, Some(proj))
-                }
-                None => ly.moe.forward_side(cfg, &x, t, experts, side_ffn.map(|w| (w, &h1[..])), image)?,
-            };
             let ffn_mix = match (ffn_mix_here, ffn_proj) {
                 (Some(m), _) => m,
                 (None, proj) => vec![hc::mixes_of(&proj.expect("the router's mixing projection"), &h1, &ly.hc_ffn, eps, cfg.hc_sinkhorn_iters, cfg.hc_eps)],
@@ -660,7 +673,7 @@ impl Model {
             trace(&format!("layer{l:02}.route_ids"), &routes.iter().flat_map(|r| r.experts.iter().map(|&e| e as f32)).collect::<Vec<_>>());
             trace(&format!("layer{l:02}.route_w"), &routes.iter().flat_map(|r| r.weights.iter().copied()).collect::<Vec<_>>());
             let mixing = std::time::Instant::now();
-            let h2: Vec<f32> = per_token(t, |i| hc::post(&m[i * d..(i + 1) * d], &h1[tok(i)], &ffn_mix[i])).concat();
+            let h2 = token_rows(t, HC * d, |i, row| hc::post_into(&m[i * d..(i + 1) * d], &h1[tok(i)], &ffn_mix[i], row));
             crate::dsv41::profile::add(crate::dsv41::profile::Part::Mixing, mixing);
             Ok((h2, ffn_mix.iter().map(|m| m.pre).collect(), routes))
         })
@@ -680,6 +693,14 @@ fn mix_steps<'a>(cfg: &Config, p: &'a HcParams, w: &'a Weight, hi: usize, words:
     proj + 1
 }
 
+/// A layer's attention followed by a host router, a whole device program, or a device
+/// program that releases the router's input and logits ahead of the other reads.
+enum LayerTail<'a> {
+    Host { a: Vec<f32>, h1: Vec<f32>, x: Vec<f32> },
+    Whole([Vec<f32>; 6]),
+    Split { x: Vec<f32>, logits: Vec<f32>, later: crate::dsv41::linear::Later<'a> },
+}
+
 /// What follows a decode step's attention output (the step `a` of `steps`; `hi` the stream's, `mi` the attention's
 /// mixing coefficients'): the hyper-connection's spread and the FFN's input (its collapse and norm), the router's, the
 /// shared expert's (whole: its activation the host's to the bit) and the FFN mixing's projections (`fw`), run with the
@@ -687,7 +708,7 @@ fn mix_steps<'a>(cfg: &Config, p: &'a HcParams, w: &'a Weight, hi: usize, words:
 /// holds them beside the layer's weights, made behind it in a recording submitted after it, the host routing and making
 /// the rest meanwhile. The six vectors read (the output, the stream after it, the FFN's input, the router's logits, the
 /// mixing's projections, the shared expert's sums) and what gives the held experts'.
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
 fn run_tail<'a, 'k: 'a>(
     cfg: &Config,
     ly: &'k Layer,
@@ -698,7 +719,7 @@ fn run_tail<'a, 'k: 'a>(
     a: usize,
     hi: usize,
     mi: usize,
-) -> Option<(Vec<Vec<f32>>, Option<crate::dsv41::moe::FusedLater<'k>>)> {
+) -> Option<LayerTail<'k>> {
     use crate::dsv41::linear::Step;
     let d = cfg.dim;
     let h1 = steps.len();
@@ -709,15 +730,15 @@ fn run_tail<'a, 'k: 'a>(
     let [router, w1, w3, w2] = ly.moe.router_and_shared();
     let made = steps.len();
     steps.push(Step::Mul { w: router, x: xn, rows: 1 });
-    steps.push(Step::Mul { w: fw, x: h1, rows: 1 });
-    // The router can release the host to start expert uploads before the shared
-    // expert's three projections. Keep them together in the second submission.
+    // The host can route as soon as the logits and normalized input arrive.
     let split = steps.len();
+    steps.push(Step::Mul { w: fw, x: h1, rows: 1 });
+    let gate = steps.len();
     steps.push(Step::Mul { w: w1, x: xn, rows: 1 });
     steps.push(Step::Mul { w: w3, x: xn, rows: 1 });
     let act = steps.len();
     let limit = cfg.swiglu_limit;
-    steps.push(Step::SwigluBf16 { gate: split, up: split + 1, len: w1.n(), silu: crate::dsv41::moe::silu_bf16_table(limit), limit });
+    steps.push(Step::SwigluBf16 { gate, up: gate + 1, len: w1.n(), silu: crate::dsv41::moe::silu_bf16_table(limit), limit });
     steps.push(Step::Mul { w: w2, x: act, rows: 1 });
     let reads = [(a, 0, d), (h1, 0, HC * d), (xn, 0, d), (made, 0, router.n()), (made + 1, 0, fw.n()), (act + 1, 0, w2.n())];
     let k = crate::dsv41::moe::FUSED_CANDIDATES;
@@ -726,16 +747,12 @@ fn run_tail<'a, 'k: 'a>(
             let cands = steps.len();
             steps.push(Step::Candidates { logits: made, bias: ly.moe.bias(), held, layer: l as u32, k });
             steps.push(Step::Held { held, layer: l as u32, x: xn, cands, limit });
-            let tail = [reads[5], (cands, 2 * k, 2 * k), (cands + 1, 0, k * d)];
-            let (now, later) = crate::dsv41::linear::run_program_parts(router, &steps, &reads[..5], split, &tail)?;
-            let later: crate::dsv41::moe::FusedLater<'k> = Box::new(move || {
-                let [shared, ids, outs]: [Vec<f32>; 3] = later().try_into().expect("three deferred reads");
-                let shared = shared.into_iter().map(crate::dsv41::formats::to_bf16).collect();
-                (crate::dsv41::moe::Fused::from_read(&ids, &outs, k, d), shared)
-            });
-            Some((now, Some(later)))
+            let tail = [reads[0], reads[1], reads[4], reads[5], (cands, 2 * k, 2 * k), (cands + 1, 0, k * d)];
+            let (now, later) = crate::dsv41::linear::run_program_parts(router, &steps, &reads[2..4], split, &tail)?;
+            let [x, logits] = now.try_into().ok()?;
+            Some(LayerTail::Split { x, logits, later })
         }
-        None => crate::dsv41::linear::run_program(&steps, &reads).map(|now| (now, None)),
+        None => Some(LayerTail::Whole(crate::dsv41::linear::run_program(&steps, &reads)?.try_into().ok()?)),
     }
 }
 
@@ -789,17 +806,44 @@ fn compare_check(found: &mut AttendCheck, cfg: &Config, ly: &Layer, dc: &DeviceC
     }
 }
 
-/// `f(i)` for each of `t` tokens, in order, spread over the threads (each token's on its own, so the same results as
-/// one by one).
-fn per_token<T: Send>(t: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let parts: std::sync::Mutex<Vec<(usize, Vec<T>)>> = std::sync::Mutex::new(Vec::new());
-    oaiy_engine::backend::parallel_rows(t, 8, &|b, e| {
-        let part: Vec<T> = (b..e).map(&f).collect();
-        parts.lock().unwrap_or_else(|p| p.into_inner()).push((b, part));
-    });
-    let mut parts = parts.into_inner().unwrap_or_else(|p| p.into_inner());
-    parts.sort_by_key(|(b, _)| *b);
-    parts.into_iter().flat_map(|(_, part)| part).collect()
+/// Write the residual stream in token order. Each worker owns complete rows,
+/// so it can fill the result in place without a gather or a second copy.
+fn token_rows(t: usize, width: usize, fill: impl Fn(usize, &mut [f32]) + Sync) -> Vec<f32> {
+    let mut rows = vec![0.0; t * width];
+    if t == 1 {
+        fill(0, &mut rows);
+    } else {
+        rows.par_chunks_mut(width).enumerate().for_each(|(i, row)| fill(i, row));
+    }
+    rows
+}
+
+#[test]
+fn residual_rows_keep_the_token_order_and_rounding() {
+    use crate::dsv41::formats::to_bf16;
+    let d = 37;
+    let mix = Mix {
+        pre: [0.1, -0.25, 0.4, 0.9],
+        post: [0.125, 0.7, 1.25, -0.4],
+        comb: std::array::from_fn(|i| std::array::from_fn(|j| (i * HC + j) as f32 / 17.0)),
+    };
+    for t in [1, 2, 9, 32] {
+        let h: Vec<_> = (0..t * HC * d).map(|i| to_bf16((i % 139) as f32 / 23.0 - 3.0)).collect();
+        let token = |i| &h[i * HC * d..(i + 1) * HC * d];
+        let x = token_rows(t, d, |i, row| hc::pre_into(token(i), &mix.pre, row));
+        let y = token_rows(t, HC * d, |i, row| hc::post_into(&x[i * d..(i + 1) * d], token(i), &mix, row));
+        for i in 0..t {
+            for k in 0..d {
+                let v = |r: usize| token(i)[r * d + k];
+                let a = to_bf16((0..HC).map(|r| mix.pre[r] * v(r)).sum());
+                assert_eq!(x[i * d + k].to_bits(), a.to_bits());
+                for j in 0..HC {
+                    let b = (0..HC).map(|r| mix.comb[r][j] * v(r)).sum::<f32>();
+                    assert_eq!(y[(i * HC + j) * d + k].to_bits(), to_bf16(mix.post[j] * a + b).to_bits());
+                }
+            }
+        }
+    }
 }
 
 /// What the model's state holds after some tokens, to come back to with [`Model::restore`]: a conversation's next turn

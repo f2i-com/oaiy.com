@@ -477,15 +477,17 @@ fn select_route(scores: &[f32], bias: &[f32], order: &mut [usize], k: usize, sca
 }
 
 /// An expert's tokens, their rows of x and their weights in token order.
-type ExpertRows = (Vec<usize>, Vec<f32>, Vec<f32>);
+type ExpertRows<'a> = (Vec<usize>, std::borrow::Cow<'a, [f32]>, Vec<f32>);
 
 /// Count each expert's rows before copying them. A long prompt gathers
 /// hundreds of MB a layer, so avoid growing the matrices as each row arrives.
-fn gather_rows(routes: &[Route], used: &[u32], x: &[f32], d: usize) -> Vec<ExpertRows> {
+fn gather_rows<'a>(routes: &[Route], used: &[u32], x: &'a [f32], d: usize) -> Vec<ExpertRows<'a>> {
     if let [route] = routes {
+        // Every expert sees the same input during decode. Sharing the slice also
+        // lets the device upload that row once for a whole group of experts.
         return used.iter().map(|e| {
             let i = route.experts.iter().position(|id| id == e).expect("a used expert is routed");
-            (vec![0], x[..d].to_vec(), vec![route.weights[i]])
+            (vec![0], std::borrow::Cow::Borrowed(&x[..d]), vec![route.weights[i]])
         }).collect();
     }
     // The used ids are in ascending order. Reuse the histogram to look up
@@ -494,16 +496,16 @@ fn gather_rows(routes: &[Route], used: &[u32], x: &[f32], d: usize) -> Vec<Exper
     for &e in routes.iter().flat_map(|r| &r.experts) {
         indices[e as usize] += 1;
     }
-    let mut gathered = Vec::with_capacity(used.len());
+    let mut gathered: Vec<ExpertRows<'_>> = Vec::with_capacity(used.len());
     for (j, &e) in used.iter().enumerate() {
         let rows = std::mem::replace(&mut indices[e as usize], j);
-        gathered.push((Vec::with_capacity(rows), Vec::with_capacity(rows * d), Vec::with_capacity(rows)));
+        gathered.push((Vec::with_capacity(rows), std::borrow::Cow::Owned(Vec::with_capacity(rows * d)), Vec::with_capacity(rows)));
     }
     for (i, route) in routes.iter().enumerate() {
         for (&e, &weight) in route.experts.iter().zip(&route.weights) {
             let (toks, xs, ws) = &mut gathered[indices[e as usize]];
             toks.push(i);
-            xs.extend_from_slice(&x[i * d..(i + 1) * d]);
+            xs.to_mut().extend_from_slice(&x[i * d..(i + 1) * d]);
             ws.push(weight);
         }
     }
@@ -891,7 +893,7 @@ impl Moe {
         cfg: &Config,
         experts: &Experts,
         used: &[u32],
-        gathered: &[ExpertRows],
+        gathered: &[ExpertRows<'_>],
         acquire: &(dyn Fn(u32) -> Result<HostLease> + Sync),
     ) -> Result<Vec<Vec<f32>>> {
         /// What has been read and nobody has taken (fewest tokens first), how many records are still to land, and
@@ -1148,7 +1150,10 @@ mod routing_tests {
                         want.2.push(r.weights[j]);
                     }
                 }
-                assert_eq!(got, want);
+                if rows == 1 {
+                    assert!(std::ptr::eq(got.1.as_ref(), &x[..2]));
+                }
+                assert_eq!((got.0, got.1.into_owned(), got.2), want);
             }
         }
     }

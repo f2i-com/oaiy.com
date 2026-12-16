@@ -310,7 +310,7 @@ struct Placement {
     recent: Option<Recent>,
 }
 
-/// The tail of each dedicated card's pools can turn over quickly if RAM has room
+/// The tail of each card's pools can turn over quickly if RAM has room
 /// to retain those records. Track which slots actually have a copy. Growing
 /// the budget mid-session can make a slot eligible after it has been filled.
 struct Recent {
@@ -323,25 +323,29 @@ struct Recent {
 }
 
 impl Recent {
-    /// Allocate no more than two fifths of each eligible pool. Reserve the largest
-    /// record's size for every copy, irrespective of which layers win the slots.
-    fn new(widths: &[usize], spare: usize, layers: usize, per_layer: usize) -> Option<Self> {
-        let total: usize = widths.iter().sum();
-        let count = spare.min(total * 2 / 5);
+    /// Each (width, trunk card) pool can retain two fifths of its records on
+    /// dedicated cards. Leave most of the trunk card to the router's favourites,
+    /// allowing just one in sixteen slots for its share of the uploads.
+    fn new(widths: &[(usize, bool)], spare: usize, layers: usize, per_layer: usize) -> Option<Self> {
+        let caps: Vec<_> = widths.iter().map(|&(n, trunk)| if trunk { n / 16 } else { n * 2 / 5 }).collect();
+        let total: usize = caps.iter().sum();
+        let count = spare.min(total);
         if count == 0 {
             return None;
         }
-        let retained: Vec<_> = widths.iter().map(|&n| vec![false; n * count / total]).collect();
-        // Zero widths also stand for real pools on the trunk card. No slot in
-        // those pools may compete for a retained record.
-        let start = widths.iter().zip(&retained).map(|(&n, tail)| if tail.is_empty() { usize::MAX } else { n - tail.len() }).collect();
+        let retained: Vec<_> = caps.iter().map(|&cap| vec![false; cap * count / total]).collect();
+        let start = widths.iter().zip(&retained).map(|(&(n, _), tail)| if tail.is_empty() { usize::MAX } else { n - tail.len() }).collect();
         Some(Self { start, retained, last: vec![0; layers * per_layer], now: 0, interval: 16 * layers as u64, decode: false })
     }
 
-    /// Discount idle residents only during decode. A long prompt can touch most
-    /// of a layer in one pass, so it still competes on frequency alone.
+    /// Give a recently routed record a full interval before it competes for
+    /// eviction, then discount it for each idle interval. An unused slot from
+    /// the startup profile (last = 0) competes immediately.
     fn score(&self, key: usize, uses: u32) -> u32 {
         let periods = (self.now - self.last[key]) / self.interval;
+        if periods == 0 && self.last[key] != 0 {
+            return u32::MAX;
+        }
         uses.checked_shr(periods.min(32) as u32).unwrap_or(0)
     }
 
@@ -356,7 +360,7 @@ impl Recent {
 
 #[test]
 fn recent_experts_only_use_spare_capacity_on_eligible_cards() {
-    let widths = [0, 10, 20, 1];
+    let widths = [(15, true), (10, false), (20, false), (1, false)];
     assert!(Recent::new(&widths, 0, 40, 384).is_none());
     let mut r = Recent::new(&widths, 7, 40, 384).unwrap();
     assert_eq!(r.start, [usize::MAX, 8, 16, usize::MAX]);
@@ -367,11 +371,17 @@ fn recent_experts_only_use_spare_capacity_on_eligible_cards() {
     assert_eq!(r.replace((1, 9)), (false, true));
     assert_eq!(r.replace((3, 0)), (false, false));
     let mut r = Recent::new(&widths, 100, 40, 384).unwrap();
-    assert_eq!(r.retained.iter().map(Vec::len).sum::<usize>(), 10);
+    assert_eq!(r.retained.iter().map(Vec::len).sum::<usize>(), 12);
+    let both = Recent::new(&[(160, true), (100, false)], 100, 40, 384).unwrap();
+    assert_eq!(both.start, [150, 60]);
+    r.now = 1;
+    assert_eq!(r.score(1, 10), 10);
     r.now = 16 * 40;
     r.last[2] = 1;
     assert_eq!(r.score(1, 10), 5);
-    assert_eq!(r.score(2, 10), 10);
+    assert_eq!(r.score(2, 10), u32::MAX);
+    r.now += 1;
+    assert_eq!(r.score(2, 10), 5);
     r.now *= 32;
     assert_eq!(r.score(1, u32::MAX), 0);
 }
@@ -748,7 +758,7 @@ impl WgpuExl3Experts {
         marks
     }
 
-    /// Give each dedicated card's recent slots a share of spare host memory.
+    /// Give each card's recent slots a share of spare host memory.
     /// Include slots yet to fill, using the smallest record of each class to
     /// bound how much space the card will save even before routing is known.
     fn plan_recent(&self, cache: &oaiy_engine::ecache::Ecache) {
@@ -777,7 +787,7 @@ impl WgpuExl3Experts {
         for (p, keys) in self.pools.iter().zip(&placed.keys) {
             let smallest = self.layouts.iter().enumerate().filter(|(_, l)| l.class() == p.class).map(|(l, _)| cache.record_bytes(l as u32)).min().unwrap_or(0);
             on_cards += keys.len() * smallest;
-            widths.push(if p.card > 0 { keys.len() } else { 0 });
+            widths.push((keys.len(), p.card == 0));
         }
         let spare = budget.saturating_sub(all.saturating_sub(on_cards)) / cache.rec_bytes().max(1);
         placed.recent = Recent::new(&widths, spare, self.layouts.len(), self.per_layer);
