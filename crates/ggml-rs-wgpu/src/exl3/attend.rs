@@ -958,7 +958,7 @@ pub(super) const ATTEND_ROWS_HEADS: usize = 8;
 /// sum correctly rounded and rounded to bf16. `p[0]` = (dim, heads, len, tokens), `p[1]` = (the scale's bits). Up to 640
 /// positions a token and 512 a row (the host's window and picks: 128 and 512).
 macro_rules! prompt_attention {
-    ($entry:literal, $queries:literal, $scores:literal, $output:literal) => {
+    ($entry:literal, $queries:literal, $scan:literal, $scores:literal, $output:literal) => {
         concat!(exact_fns!(), r#"
 @group(0) @binding(0) var<storage, read> q: array<f32>;
 @group(0) @binding(1) var<storage, read> kv: array<f32>;
@@ -992,16 +992,7 @@ var<workgroup> stat: array<f32, 16>;
         let e = t * per + k;
         if (e < len && idxs[tok * len + e] != NONE) { n++; }
     }
-    cnt[t] = n;
-    workgroupBarrier();
-    for (var off = 1u; off < 256u; off = off * 2u) {
-        var v = 0u;
-        if (t >= off) { v = cnt[t - off]; }
-        workgroupBarrier();
-        cnt[t] = cnt[t] + v;
-        workgroupBarrier();
-    }
-    var at = cnt[t] - n;
+"#, $scan, r#"
     for (var k = 0u; k < per; k++) {
         let e = t * per + k;
         if (e < len) {
@@ -1051,6 +1042,18 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
     for (var e = t; e < HG * dim; e += 256u) {
         qs[e] = q[(tok * heads + g * HG + e / dim) * dim + e % dim];
     }
+"#,
+    r#"
+    cnt[t] = n;
+    workgroupBarrier();
+    for (var off = 1u; off < 256u; off = off * 2u) {
+        var v = 0u;
+        if (t >= off) { v = cnt[t - off]; }
+        workgroupBarrier();
+        cnt[t] = cnt[t] + v;
+        workgroupBarrier();
+    }
+    var at = cnt[t] - n;
 "#,
     r#"
     // the scores: sixteen lanes a position, sixteen positions a pass, each lane's values eight at a time for every head
@@ -1156,6 +1159,17 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(subgroup_id) sg: u32, @bu
         let base = (tok * heads + g * HG) * dim + e % dim + (e / dim) * 4u * dim;
         tile[e] = bitcast<vec4<u32>>(vec4<f32>(q[base], q[base + dim], q[base + 2u * dim], q[base + 3u * dim]));
     }
+"#,
+    r#"
+    // t = sg * 32 + id, so preceding subgroups then preceding lanes
+    // count exactly the positions that precede this thread's run.
+    var at = subgroupExclusiveAdd(n);
+    let count = subgroupAdd(n);
+    if (id == 0u) { cnt[sg] = count; }
+    workgroupBarrier();
+    for (var i = 0u; i < sg; i++) { at += cnt[i]; }
+    // Publish the total even when the last lane has no valid positions.
+    if (t == 255u) { cnt[255] = at + n; }
 "#,
     r#"
     // The same sixteen ordered partial sums as the scalar kernel. Unroll

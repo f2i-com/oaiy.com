@@ -289,9 +289,70 @@ impl AttnState {
     }
 }
 
+/// One earlier sliding window per layer, attached to the prompt's checkpoint.
+/// Compressed keys and index rows already live in that checkpoint by position.
+/// At a complete window and compression boundary there is no partial group to save.
+pub(crate) struct PrefixWindow {
+    pos: usize,
+    windows: Vec<Vec<f32>>,
+}
+
+impl PrefixWindow {
+    pub(crate) fn position(&self) -> usize {
+        self.pos
+    }
+
+    pub(super) fn new(cfg: &Config, pos: usize, start: usize, n: usize) -> Option<Self> {
+        let w = cfg.window_size;
+        let words = cfg.n_layers.checked_mul(w)?.checked_mul(cfg.head_dim)?;
+        if w == 0 || words > (32 << 20) / std::mem::size_of::<f32>() || pos % w != 0
+            || pos < start + w || pos > start + n || (0..cfg.n_layers).any(|l| pos % cfg.ratio(l).max(1) != 0)
+        {
+            return None;
+        }
+        Some(Self { pos, windows: Vec::with_capacity(cfg.n_layers) })
+    }
+
+    pub(super) fn complete(&self, layers: usize) -> bool {
+        self.windows.len() == layers
+    }
+
+    // pos is a multiple of the ring length. The oldest key belongs in slot zero.
+    fn capture(&mut self, layer: usize, start: usize, hd: usize, win: usize, keys: &[f32]) {
+        assert_eq!(layer, self.windows.len());
+        let end = (self.pos - start) * hd;
+        self.windows.push(keys[end - win * hd..end].to_vec());
+    }
+
+    pub(super) fn restore(&self, cfg: &Config, states: &mut [AttnState], checkpoint: &[AttnState]) {
+        assert_eq!(states.len(), self.windows.len());
+        assert_eq!(states.len(), checkpoint.len());
+        for (l, (dst, src)) in states.iter_mut().zip(checkpoint).enumerate() {
+            dst.window.copy_from_slice(&self.windows[l]);
+            let rows = self.pos / cfg.ratio(l).max(1);
+            // Never carry a discarded suffix into a later saved system turn.
+            for (to, from, width) in [
+                (&mut dst.compress_kv, &src.compress_kv, cfg.head_dim),
+                (&mut dst.index_k, &src.index_k, cfg.index_head_dim),
+            ] {
+                if !to.is_empty() {
+                    let n = rows * width;
+                    to[..n].copy_from_slice(&from[..n]);
+                    to[n..].fill(0.0);
+                }
+            }
+            dst.kv_state.fill(0.0);
+            dst.score_state.fill(f32::NEG_INFINITY);
+            dst.recent_kv.fill(0.0);
+            dst.recent_score.fill(f32::NEG_INFINITY);
+        }
+    }
+}
+
 /// What attention layers hand down the stack (reference `SharedAttentionRuntime`).
 #[derive(Default)]
 pub struct Shared {
+    pub(super) prefix: Option<PrefixWindow>,
     compress_src: Option<usize>,
     index_k_src: Option<usize>,
     /// Per query: compressed positions to attend (offset applied, -1 = none).
@@ -835,6 +896,23 @@ impl Attention {
         sides: &[(&Weight, &[f32])],
         card: Option<&DeviceCaches>,
     ) -> Result<(Vec<f32>, Vec<Vec<f32>>, bool)> {
+        self.forward_core_into(cfg, x, t, start_pos, states, shared, sides, card, Vec::new())
+    }
+
+    /// Refill the previous layer's MoE buffer when the GPU returns a projected prompt.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(super) fn forward_core_into(
+        &self,
+        cfg: &Config,
+        x: &[f32],
+        t: usize,
+        start_pos: usize,
+        states: &mut [AttnState],
+        shared: &mut Shared,
+        sides: &[(&Weight, &[f32])],
+        card: Option<&DeviceCaches>,
+        spare: Vec<f32>,
+    ) -> Result<(Vec<f32>, Vec<Vec<f32>>, bool)> {
         let (hd, nh, rd, win) = (cfg.head_dim, cfg.n_heads, cfg.rope_head_dim, cfg.window_size);
         if t == 0 {
             return Err(Error::Arg("no tokens".into()));
@@ -890,6 +968,9 @@ impl Attention {
         // sliding-window KV: normalize, rotate, fp8 round trip
         let mut kv = kva;
         prepare_window_keys(&mut kv, &self.rope, start_pos, &self.kv_norm, cfg.norm_eps, rd);
+        if let Some(prefix) = &mut shared.prefix {
+            prefix.capture(self.layer, start_pos, hd, win, &kv);
+        }
         let state = &mut states[self.layer];
         let (window_kv, mut idxs): (Vec<f32>, Vec<Vec<i32>>) = if start_pos == 0 {
             if t <= win {
@@ -997,7 +1078,7 @@ impl Attention {
         let q = match (card, qr, q) {
             (_, _, Some(q)) => q,
             (Some(dc), Some(qr), None) => {
-                if let Some(out) = self.attend_on_card(cfg, dc, &qr, &kv_all, &idxs, t, start_pos) {
+                if let Some(out) = self.attend_on_card(cfg, dc, &qr, &kv_all, &idxs, t, start_pos, spare) {
                     return Ok((out, side_out, true));
                 }
                 rotated(self.wq_b.forward(&qr.into_host(&*dc.dev), t, Out::Bf16))
@@ -1187,14 +1268,15 @@ impl Attention {
     /// tokens a program: `[t, dim]`. Only the output comes back, where the queries and the heads' outputs (half a GB each
     /// at 4,096 rows) went to the host and back. None where the device takes no such program.
     #[allow(clippy::too_many_arguments)]
-    fn attend_on_card(&self, cfg: &Config, dc: &DeviceCaches, qr: &PromptQueries, kv: &[f32], idxs: &[Vec<i32>], t: usize, start_pos: usize) -> Option<Vec<f32>> {
+    fn attend_on_card(&self, cfg: &Config, dc: &DeviceCaches, qr: &PromptQueries, kv: &[f32], idxs: &[Vec<i32>], t: usize, start_pos: usize, mut out: Vec<f32>) -> Option<Vec<f32>> {
         use crate::dsv41::linear::Step;
         let (hd, nh, rd) = (cfg.head_dim, cfg.n_heads, cfg.rope_head_dim);
         let qd = self.q_norm.len();
         let len = idxs.iter().map(Vec::len).max()?.max(1);
         let (cos, sin) = &dc.rope[dc.layers[self.layer].rope];
         let scale = (hd as f32).powf(-0.5);
-        let mut out = Vec::with_capacity(t * cfg.dim);
+        out.clear();
+        out.reserve_exact(t * cfg.dim);
         // Every piece reads the same window and compressed rows. These one-shot programs
         // borrow a single upload and release it when this layer's chunk is done.
         let uploaded = (t > CARD_ROWS).then(|| {
@@ -2011,6 +2093,80 @@ mod tests {
         }
     }
 
+    fn indexed_attention(cfg: &Config) -> Attention {
+        let (d, hd, ihd, q) = (cfg.dim, cfg.head_dim, cfg.index_head_dim, cfg.q_lora_rank);
+        let weight = |n: usize, k: usize| Weight::F32 { w: (0..n * k).map(|i| ((i * 7) % 31) as f32 / 31.0 - 0.5).collect(), n, k };
+        Attention {
+            layer: 0,
+            ratio: cfg.ratio(0),
+            wq_a: weight(q, d),
+            q_norm: vec![1.0; q],
+            wq_b: weight(hd, q),
+            wkv: weight(hd, d),
+            kv_norm: vec![1.0; hd],
+            wo_a: weight(cfg.o_lora_rank, hd),
+            wo_b: weight(d, cfg.o_lora_rank),
+            attn_sink: vec![0.0],
+            compressor: Some(Compressor { ratio: cfg.ratio(0), wkv: weight(hd, d), wgate: (cfg.ratio(0) > 1).then(|| weight(hd, d)), norm: vec![1.0; hd] }),
+            indexer: Some(Indexer {
+                owns_k: true,
+                wq_b: weight(ihd, q),
+                weights_proj: weight(1, d),
+                wk: Some(weight(ihd, hd)),
+                k_norm: Some(vec![1.0; ihd]),
+                is_candidate_source: true,
+                uses_candidates: false,
+            }),
+            rope: Arc::new(Rope::new(cfg.rope_head_dim, 32, 0, 10000.0, 1.0, 32.0, 1.0)),
+        }
+    }
+
+    #[test]
+    fn edited_suffix_matches_prefilling_to_the_saved_window() {
+        for ratio in [1, 2] {
+            let mut cfg = selection_cfg();
+            cfg.head_dim = 128;
+            cfg.index_head_dim = 32;
+            cfg.compress_ratios[0] = ratio;
+            let a = indexed_attention(&cfg);
+            let (d, at, n) = (cfg.dim, 16, 23);
+            let original: Vec<f32> = (0..n * d).map(|i| (i as f32 * 0.37).sin()).collect();
+            let changed: Vec<f32> = (0..5 * d).map(|i| (i as f32 * 0.13).cos()).collect();
+            let mut parent = [a.new_state(&cfg, 32)];
+            let mut shared = Shared::default();
+            a.forward_core(&cfg, &original[..3 * d], 3, 0, &mut parent, &mut shared, &[], None).unwrap();
+            shared.prefix = PrefixWindow::new(&cfg, at, 3, n - 3);
+            a.forward_core(&cfg, &original[3 * d..], n - 3, 3, &mut parent, &mut shared, &[], None).unwrap();
+            let prefix = shared.prefix.take().unwrap();
+            assert!(prefix.complete(1));
+            let mut restored = parent.clone();
+            prefix.restore(&cfg, &mut restored, &parent);
+
+            let mut reference = [a.new_state(&cfg, 32)];
+            let mut fresh = Shared::default();
+            a.forward_core(&cfg, &original[..at * d], at, 0, &mut reference, &mut fresh, &[], None).unwrap();
+            assert!(restored[0].same_as(&reference[0]));
+            let got = a.forward_core(&cfg, &changed, 5, at, &mut restored, &mut shared, &[], None).unwrap();
+            let want = a.forward_core(&cfg, &changed, 5, at, &mut reference, &mut fresh, &[], None).unwrap();
+            assert_eq!(got, want);
+            assert!(restored[0].same_as(&reference[0]));
+        }
+    }
+
+    #[test]
+    fn saved_window_needs_the_whole_ring_and_complete_compression_groups() {
+        let mut cfg = selection_cfg();
+        assert!(PrefixWindow::new(&cfg, 16, 9, 12).is_none());
+        assert!(PrefixWindow::new(&cfg, 16, 0, 15).is_none());
+        assert!(PrefixWindow::new(&cfg, 15, 0, 20).is_none());
+        cfg.compress_ratios[0] = 3;
+        assert!(PrefixWindow::new(&cfg, 16, 0, 20).is_none());
+        cfg.compress_ratios[0] = 0;
+        assert!(PrefixWindow::new(&cfg, 16, 0, 20).is_some());
+        cfg.head_dim = 1 << 21;
+        assert!(PrefixWindow::new(&cfg, 16, 0, 20).is_none());
+    }
+
     #[test]
     fn deepseek_prompt_without_ranking_keeps_keys_for_the_first_ranked_step() {
         let mut cfg = selection_cfg();
@@ -2022,31 +2178,8 @@ mod tests {
         let mut ranked = cfg.clone();
         ranked.candidate_topk_blocks = 1;
         ranked.candidate_block_size = 1;
-        let (d, hd, ihd, q) = (cfg.dim, cfg.head_dim, cfg.index_head_dim, cfg.q_lora_rank);
-        let weight = |n: usize, k: usize| Weight::F32 { w: (0..n * k).map(|i| ((i * 7) % 31) as f32 / 31.0 - 0.5).collect(), n, k };
-        let a = Attention {
-            layer: 0,
-            ratio: 1,
-            wq_a: weight(q, d),
-            q_norm: vec![1.0; q],
-            wq_b: weight(hd, q),
-            wkv: weight(hd, d),
-            kv_norm: vec![1.0; hd],
-            wo_a: weight(cfg.o_lora_rank, hd),
-            wo_b: weight(d, cfg.o_lora_rank),
-            attn_sink: vec![0.0],
-            compressor: Some(Compressor { ratio: 1, wkv: weight(hd, d), wgate: None, norm: vec![1.0; hd] }),
-            indexer: Some(Indexer {
-                owns_k: true,
-                wq_b: weight(ihd, q),
-                weights_proj: weight(1, d),
-                wk: Some(weight(ihd, hd)),
-                k_norm: Some(vec![1.0; ihd]),
-                is_candidate_source: true,
-                uses_candidates: false,
-            }),
-            rope: Arc::new(Rope::new(cfg.rope_head_dim, 16, 0, 10000.0, 1.0, 32.0, 1.0)),
-        };
+        let (d, ihd) = (cfg.dim, cfg.index_head_dim);
+        let a = indexed_attention(&cfg);
         let (mut fast, mut full) = ([a.new_state(&cfg, 16)], [a.new_state(&cfg, 16)]);
         let (mut lhs, mut rhs) = (Shared::default(), Shared::default());
         for (start, t) in [(0, 3), (3, 2), (5, 1)] {

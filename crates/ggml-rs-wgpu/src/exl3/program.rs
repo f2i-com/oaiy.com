@@ -827,6 +827,39 @@ fn arena(b: &WgpuBackend, steps: &[ProgramStep<'_>], lens: &[usize]) -> Arc<Mute
     made
 }
 
+/// Reuse the large vectors a one-shot prompt program overwrites in full.
+/// Besides powers of two, keep just a full DeepSeek-V4.1 tile's output
+/// projection and picks. Variable tails would crowd the pool with idle sizes.
+pub(super) fn pool_prompt_vector(steps: &[ProgramStep<'_>], i: usize, len: usize) -> bool {
+    if len < 1 << 18 || !(len.is_power_of_two() || len == 512 * 5120 || len == 512 * attend::ATTEND_MOST) {
+        return false;
+    }
+    match steps[i] {
+        ProgramStep::Input(_) | ProgramStep::Mul { .. } | ProgramStep::AttendRows { .. } => return true,
+        ProgramStep::Scratch(_) => {}
+        _ => return false,
+    }
+    // wo_a joins groups in adjacent column ranges. No reader can see stale
+    // data if those copies fill every row before any other step runs.
+    let copies = &steps[i + 1..];
+    let Some(&ProgramStep::CopyColsBf16 { dst_stride: stride, rows, .. }) = copies.first() else { return false };
+    if rows.checked_mul(stride) != Some(len) {
+        return false;
+    }
+    let mut at = 0;
+    for step in copies {
+        let ProgramStep::CopyColsBf16 { src, dst, dst_stride, dst_at, width, rows: n, .. } = *step else { return false };
+        if src >= i || dst != i || dst_stride != stride || n != rows || dst_at != at || width > stride - at {
+            return false;
+        }
+        at += width;
+        if at == stride {
+            return true;
+        }
+    }
+    false
+}
+
 /// `steps`' vectors on `b` (`lens` long), their norms' weights and groups' and passes' scratch, as an arena holds them.
 fn make_arena(b: &WgpuBackend, steps: &[ProgramStep<'_>], lens: &[usize], mut rec: Option<&mut crate::chain::Recorder<'_>>) -> ProgramArena {
     let up = |values: &[f32]| {
@@ -835,24 +868,12 @@ fn make_arena(b: &WgpuBackend, steps: &[ProgramStep<'_>], lens: &[usize], mut re
         v
     };
     ProgramArena {
-        // Reuse the large, fully overwritten vectors of a prompt tile (64 MiB
-        // each for queries and attended rows). Never expose spare data through
-        // partially written scratch, or round a binding up beyond its shape.
         vecs: steps.iter().zip(lens).enumerate().map(|(i, (s, &len))| {
             if len == 0 || matches!(s, ProgramStep::State(_)) {
                 return None;
             }
-            if let Some(r) = rec.as_deref_mut().filter(|_| len >= 1 << 18 && len.is_power_of_two()) {
-                let full = match s {
-                    ProgramStep::Input(_) | ProgramStep::Mul { .. } | ProgramStep::AttendRows { .. } => true,
-                    ProgramStep::Scratch(_) => matches!(steps.get(i + 1),
-                        Some(ProgramStep::CopyColsBf16 { dst, dst_stride, dst_at: 0, width, rows, .. })
-                            if *dst == i && dst_stride == width && rows * width == len),
-                    _ => false,
-                };
-                if full {
-                    return Some(r.scratch(len));
-                }
+            if let Some(r) = rec.as_deref_mut().filter(|_| pool_prompt_vector(steps, i, len)) {
+                return Some(r.scratch_exact(len));
             }
             Some(b.vec(len))
         }).collect(),

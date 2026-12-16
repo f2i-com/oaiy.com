@@ -412,6 +412,16 @@ impl Recorder<'_> {
     /// recording has run, so nothing may keep it. Its values are whatever it last held.
     pub(crate) fn scratch(&mut self, len: usize) -> DeviceVec {
         let bytes = ((len.max(1) * 4) as u64).next_power_of_two().max(256);
+        self.scratch_bytes(len, bytes)
+    }
+
+    /// Like [`Self::scratch`], with a binding exactly as long as the vector.
+    /// Reserve this for recurring sizes so the pool keeps few distinct lengths.
+    pub(crate) fn scratch_exact(&mut self, len: usize) -> DeviceVec {
+        self.scratch_bytes(len, (len.max(1) * 4) as u64)
+    }
+
+    fn scratch_bytes(&mut self, len: usize, bytes: u64) -> DeviceVec {
         if let Some(i) = self.spare.iter().position(|(b, _)| *b == bytes) {
             let (_, b) = self.spare.swap_remove(i);
             return DeviceVec { len, inner: Arc::new(b) };

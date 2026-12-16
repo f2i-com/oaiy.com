@@ -1,6 +1,7 @@
 //! The server's DeepSeek worker: requests, the state they continue, and what it does while idle.
 
 use super::*;
+use crate::dsv41::attention::PrefixWindow;
 
 /// The tokens one forward pass reads of a prompt. A pass reads each layer's experts once for all its tokens, so a
 /// prompt is read whole when it fits: in pieces it would read them once a piece.
@@ -9,6 +10,24 @@ const PREFILL_CHUNK: usize = 4096;
 /// The fewest tokens a prompt's system turn has for its state to be kept at its end ([`Engine`]'s `system`): a state
 /// is every layer's caches whole (some 1 GB at a 65,536-token context), and a shorter turn is read again in seconds.
 const SYSTEM_KEPT_FROM: usize = 256;
+
+/// A complete checkpoint and, for long text, one earlier window that
+/// belongs to exactly the same token sequence. Neither survives forget_state.
+struct PromptCheckpoint {
+    tokens: Vec<u32>,
+    state: crate::dsv41::model::Checkpoint,
+    prefix: Option<PrefixWindow>,
+}
+
+/// Leave at least 128 tokens for an edited question. Save only a complete
+/// ring from a single prefill chunk. Never split an otherwise larger batch.
+fn prefix_position(last: usize, window: usize) -> Option<usize> {
+    if last < 1024 || window == 0 {
+        return None;
+    }
+    let pos = (last - 128) / window * window;
+    (pos >= 512).then_some(pos)
+}
 
 /// The portable server's DeepSeek worker: jobs in, events out, the contract of the CUDA engine (`crate::engines::job`) and
 /// GLM's (`crate::engines::glm`). A request that extends what the model's state covers reads only the new tail, in one chunk
@@ -25,7 +44,7 @@ pub(crate) struct Engine {
     /// The token ids the model's state covers, in order.
     covered: Vec<u32>,
     /// The state after the last prompt's tokens but its last one, and those tokens.
-    checkpoint: Option<(Vec<u32>, crate::dsv41::model::Checkpoint)>,
+    checkpoint: Option<PromptCheckpoint>,
     /// The state at the end of a prompt's system turn ([`system_end`]), those tokens, and the drafter's keys then.
     system: Option<(Vec<u32>, Arc<crate::dsv41::model::Checkpoint>, Option<Vec<crate::dsv41::attention::AttnState>>)>,
     /// Prompt states kept on disk (`--prompt-cache`): each system turn's state, so a later process reads on from it
@@ -170,6 +189,16 @@ fn reusable(tokens: &[u32], prompt: &[u32]) -> usize {
     } else {
         0
     }
+}
+
+/// Prefer the full checkpoint. The earlier window is usable only when
+/// every key up to it matches, with at least one token left to read.
+fn reusable_checkpoint(tokens: &[u32], prompt: &[u32], prefix: Option<usize>) -> usize {
+    let full = reusable(tokens, prompt);
+    if full > 0 {
+        return full;
+    }
+    prefix.and_then(|pos| tokens.get(..pos)).map_or(0, |before| reusable(before, prompt))
 }
 
 /// Where `prompt`'s system turn ends (its first `user` token), when its state is worth keeping there: a conversation's
@@ -618,7 +647,11 @@ impl Engine {
         // The live state, the last prompt's checkpoint or the state at the end of a system turn: whichever serves more
         // of this prompt.
         let live = reusable(&self.covered, keys);
-        let kept = self.checkpoint.as_ref().map_or(0, |(tokens, _)| reusable(tokens, keys));
+        let allow_prefix = self.drafter.is_none() && !job.forget && job.images.is_empty();
+        let kept = self.checkpoint.as_ref().map_or(0, |c| {
+            let prefix = c.prefix.as_ref().filter(|_| allow_prefix).map(PrefixWindow::position);
+            reusable_checkpoint(&c.tokens, keys, prefix)
+        });
         // (a state on disk that serves more of it than these, a system turn's an earlier process kept: read in as the
         // system turn's)
         let mut from_disk = false;
@@ -631,10 +664,16 @@ impl Engine {
             }
         }
         let system = self.system.as_ref().map_or(0, |(tokens, ..)| reusable(tokens, keys));
-        let (start, source) = if kept > live && kept >= system {
-            let (tokens, state) = self.checkpoint.as_ref().expect("a checkpoint serves it");
-            self.model.restore(state);
-            self.covered.clone_from(tokens);
+        let use_kept = kept > live && kept >= system;
+        let (start, source) = if use_kept {
+            let c = self.checkpoint.as_ref().expect("a checkpoint serves it");
+            if kept == c.tokens.len() {
+                self.model.restore(&c.state);
+            } else {
+                self.model.restore_prefix(&c.state, c.prefix.as_ref().expect("an earlier window serves it"));
+            }
+            self.covered.clear();
+            self.covered.extend_from_slice(&c.tokens[..kept]);
             if let (Some(d), Some(keys)) = (self.drafter.as_mut(), &self.drafter_keys) {
                 d.set_keys(keys);
             }
@@ -674,6 +713,8 @@ impl Engine {
         // (a conversation's first long system turn read up to its end first, its state kept there: incognito, in memory
         // alone, as its other states are)
         let system_end = system_end(prompt, self.user, self.assistant, start, last);
+        let save_at = prefix_position(last, self.model.cfg.window_size).filter(|_| allow_prefix);
+        let mut prefix = None;
         let mut pos = start;
         while pos < last {
             if job.cancel.load(Ordering::Relaxed) {
@@ -681,7 +722,11 @@ impl Engine {
                 return Ok(());
             }
             let take = PREFILL_CHUNK.min(last - pos).min(system_end.filter(|&end| end > pos).map_or(usize::MAX, |end| end - pos));
-            self.read(&prompt[pos..pos + take], pos, &targets)?;
+            if let Some(at) = save_at.filter(|&at| pos < at && at <= pos + take) {
+                prefix = self.model.forward_with_prefix(&prompt[pos..pos + take], pos, at)?;
+            } else {
+                self.read(&prompt[pos..pos + take], pos, &targets)?;
+            }
             self.covered.extend_from_slice(&keys[pos..pos + take]);
             pos += take;
             let _ = job.events.send(Event::Progress { done: pos - start, total });
@@ -700,7 +745,18 @@ impl Engine {
             }
         }
         // (an incognito request's too: in memory alone, wiped as its state is)
-        self.checkpoint = Some((self.covered.clone(), self.model.checkpoint()));
+        // A short follow-up or another edit can still use the earlier window.
+        // Only carry it across an exact continuation of its parent state.
+        if prefix.is_none() && allow_prefix {
+            if let Some(c) = &mut self.checkpoint {
+                if use_kept
+                    || (live == start && live >= c.tokens.len() && keys.starts_with(&c.tokens))
+                {
+                    prefix = c.prefix.take();
+                }
+            }
+        }
+        self.checkpoint = Some(PromptCheckpoint { tokens: self.covered.clone(), state: self.model.checkpoint(), prefix });
         self.drafter_keys = self.drafter.as_ref().map(|d| d.keys());
         let mut logits = self.read(&prompt[last..], last, &targets)?;
         self.covered.push(keys[last]);
@@ -960,6 +1016,20 @@ mod tests {
         assert_eq!(reusable(&kept, &second), 20000);
         // (the last prompt's checkpoint, a conversation of its own, serves none of it)
         assert_eq!(reusable(&first[..first.len() - 1], &second), 0);
+    }
+
+    #[test]
+    fn edited_prompts_require_a_matching_prefix_and_an_unread_token() {
+        assert_eq!(prefix_position(1023, 128), None);
+        assert_eq!(prefix_position(8040, 128), Some(7808));
+        assert_eq!(prefix_position(4096, 0), None);
+        let tokens = [3, 4, 1, 2, 5];
+        let kept = |q: &[u32]| reusable_checkpoint(&tokens, q, Some(3));
+        assert_eq!(kept(&[3, 4, 1, 2, 5, 9]), 5);
+        assert_eq!(kept(&[3, 4, 1, 0]), 3);
+        assert_eq!(kept(&[3, 4, 1]), 0);
+        assert_eq!(kept(&[3, 0, 1, 2, 5, 9]), 0);
+        assert_eq!(reusable_checkpoint(&tokens, &[3, 4, 1, 0], None), 0);
     }
 
     #[test]

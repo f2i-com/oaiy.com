@@ -1524,6 +1524,85 @@ to first text fell from 49.59 s to 40.41 s. Throughput rose from 162.1 to
 A follow-up reused 8,053 of 8,065 tokens and answered in 0.77 s. These
 live runs retained the server's evolving expert usage history.
 
+### Reusing long text after an edit (2026-12-17)
+
+The server can now reuse most of a long text prompt when the final
+question or a late detail changes. It keeps one earlier attention window
+alongside the last prompt checkpoint. This model needs about 10 MiB for
+the extra window. The server skips the optimization above 32 MiB.
+It keeps the window in memory only, and skips it for incognito requests,
+prompts containing images and speculative decoding.
+
+For a prompt of at least 1,025 tokens, the server reserves the final
+token for generation and leaves at least 128 more tokens for edits.
+It rounds the saved position down to a complete window boundary. The
+entire window must be in a single prompt batch with every compression
+group complete at that boundary. The server copies the rounded keys
+during the existing forward pass.
+
+Every token through that point must match and at least one must remain
+unread. The server prefers a longer match from any of its existing caches.
+When restoring the earlier window, it takes only the matching compressed
+keys, index rows and Engram history from the parent checkpoint. It clears
+the discarded suffix and marks the GPU caches for refresh. A second edit
+can reuse the same window. Changing an earlier token invalidates that match.
+
+With 4,096 prompt tokens, the CPU can reuse the same 80 MiB buffer for
+attention output, the shared expert, the routed sum and the next layer's
+attention output. Workers round the shared expert's tiles directly into
+that buffer. The router keeps its full precision. Engram now updates the
+320 MiB residual stream in place and processes independent rows in
+parallel, preserving the order of the sums within each row.
+
+On GPUs with 32-lane subgroups, the attention kernel finds the offsets
+for visible positions by counting within each subgroup and adding the
+preceding groups' counts. This cuts the scan from 17 workgroup barriers
+to one. A GPU test compares the resulting attention values bit for bit
+against the original workgroup implementation. The GPU also reuses
+buffers for common tile sizes, including scratch vectors that consecutive
+column copies completely overwrite before any read.
+
+The comparison with `305f33d5` used Q2_K-Fast with vision enabled,
+a 65,536-token context, 27 GiB per RTX 5090 and a 153 GiB host ceiling
+on the Ryzen 9 9950X3D. Independent prompts used the same initial expert
+history, warm expert tiers and empty prompt caches. Each time measures
+one run to first streamed text. Desktop load and shader caching can
+affect these timings.
+
+| New tokens | Previous wait | Updated wait | Previous tok/s | Updated tok/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 147 | 2.65 s | 2.74 s | 55.4 | 53.7 |
+| 491 | 4.44 s | 4.71 s | 110.7 | 104.2 |
+| 1,507 | 8.97 s | 8.93 s | 167.9 | 168.7 |
+| 3,583 | 18.23 s | 17.99 s | 196.5 | 199.2 |
+| **5,728 combined** | **34.30 s** | **34.37 s** | **167.0** | **166.7** |
+
+The four independent prompts took about the same time overall. On the
+3,583-token request, Engram took 0.69 s, down from 0.95 s. All 18 replies
+matched byte for byte. Generation on the 14 shorter requests measured
+19.01 tok/s for 608 output tokens, down from 20.47 tok/s previously.
+
+After the 3,583-token prompt, two edits to the last amount reused
+3,328 tokens each. The first text arrived after 2.93 s and 2.87 s.
+Changing the first line as well forced a full reread in 17.37 s.
+All three replies contained the new amount.
+
+Through the OAIY gateway, three turns reached 7,132 tokens. All answers
+matched, with 3,595 and 6,180 tokens reused on the second and third turns.
+The combined wait fell from 38.46 s to 38.04 s. Counting only the 7,108
+new tokens, throughput rose from 184.8 to 186.9 tok/s.
+
+A fresh 8,041-token prompt took 39.02 s to first text (206.1 tok/s),
+compared with 40.41 s (199.0 tok/s) on the previous build. A follow-up
+reused 8,053 of 8,065 tokens and answered in 0.79 s. The live tests kept
+the server's evolving expert usage history.
+
+After the follow-up, changing the last shipment amount from $826 to
+$742 in the original prompt reused 7,808 tokens. The server read 233
+new tokens and began the correct answer after 2.59 s. An intermediate
+build with the buffer and GPU changes but without the earlier window
+reread all 8,041 tokens in 43.07 s for that edit. Both answers matched.
+
 ## GGUF checkpoints (2026-10-25)
 
 A GGUF of llama.cpp's `deepseek41` layout loads as the checkpoint does (`dsv41::gguf_file`): its

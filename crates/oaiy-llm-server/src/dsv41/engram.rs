@@ -22,6 +22,7 @@ use std::path::Path;
 use std::sync::mpsc;
 
 use oaiy_engine::{Error, Result};
+use rayon::prelude::*;
 
 use crate::dsv41::config::Config;
 use crate::dsv41::formats::{e8m0_to_f32, fp8_e4m3_to_f32, to_bf16};
@@ -64,6 +65,12 @@ impl NgramHasher {
     /// Put back a history taken by [`history`](Self::history).
     pub(crate) fn set_cache(&mut self, cache: &[i64]) {
         self.cache.copy_from_slice(cache);
+    }
+
+    /// Keep only the matched history when a prompt's ending changes.
+    pub(super) fn set_prefix(&mut self, history: &[i64]) {
+        self.cache[..history.len()].copy_from_slice(history);
+        self.cache[history.len()..].fill(0);
     }
 
     /// Load the precompute written by `oracle.py`.
@@ -372,13 +379,20 @@ impl Engram {
     /// none: their rows made zero, whose key and value are zero, so the gate adds exactly nothing to their stream (the
     /// reference shuts their gate).
     pub fn forward_begun(&self, cfg: &Config, h: &[f32], t: usize, begun: Begun, skip: Option<&[bool]>) -> Result<Vec<f32>> {
+        let mut out = h.to_vec();
+        self.forward_begun_in_place(cfg, &mut out, t, begun, skip)?;
+        Ok(out)
+    }
+
+    /// The model owns the stream and can update it after the table lookup succeeds.
+    /// At 4,096 tokens this avoids replacing a 320 MiB buffer at every Engram layer.
+    pub(super) fn forward_begun_in_place(&self, cfg: &Config, h: &mut [f32], t: usize, begun: Begun, skip: Option<&[bool]>) -> Result<()> {
         let head_dim = cfg.engram_head_dim;
         if head_dim != self.table.dim {
             return Err(Error::Arg(format!("engram rows are {} wide, not {head_dim}", self.table.dim)));
         }
         let Begun { hashes, uniq, asked } = begun;
-        let got = asked.rows()?;
-        let mut emb = spread(&hashes, &uniq, &got, head_dim);
+        let mut emb = spread(&hashes, &uniq, &asked.rows()?, head_dim);
         if let Some(skip) = skip {
             let w = emb.len() / t.max(1);
             for (row, _) in emb.chunks_exact_mut(w).zip(skip).filter(|(_, &s)| s) {
@@ -386,7 +400,8 @@ impl Engram {
             }
         }
         let kv = self.wkv.forward(&emb, t, Out::Bf16);
-        Ok(gate(h, &kv, &self.qk, cfg.dim, cfg.norm_eps))
+        gate_in_place(h, &kv, &self.qk, cfg.dim, cfg.norm_eps);
+        Ok(())
     }
 
     /// The table rows for `hashes`, dequantized to bf16 values, `[len][head_dim]`.
@@ -421,9 +436,14 @@ impl Engram {
 /// Each hash's row of `got` (the rows of `uniq`, sorted, `[len][head_dim]`), `[hashes][head_dim]`.
 fn spread(hashes: &[i64], uniq: &[i64], got: &[f32], head_dim: usize) -> Vec<f32> {
     let mut emb = vec![0.0f32; hashes.len() * head_dim];
-    for (h, dst) in hashes.iter().zip(emb.chunks_exact_mut(head_dim)) {
+    let copy = |(dst, h): (&mut [f32], &i64)| {
         let i = uniq.binary_search(h).expect("every hash has its row");
         dst.copy_from_slice(&got[i * head_dim..(i + 1) * head_dim]);
+    };
+    if emb.len() >= 1 << 18 {
+        emb.par_chunks_exact_mut(head_dim).zip_eq(hashes.par_iter()).with_min_len(32).for_each(copy);
+    } else {
+        emb.chunks_exact_mut(head_dim).zip(hashes).for_each(copy);
     }
     emb
 }
@@ -433,25 +453,103 @@ fn spread(hashes: &[i64], uniq: &[i64], got: &[f32], head_dim: usize) -> Vec<f32
 /// is added: `bf16(h + gate * value)`. `h` is `[t, HC, d]`, `kv` is
 /// `[t][HC keys + 1 value][d]`.
 pub fn gate(h: &[f32], kv: &[f32], qk: &[f32], d: usize, eps: f32) -> Vec<f32> {
-    let t = h.len() / (HC * d);
+    let mut out = h.to_vec();
+    gate_in_place(&mut out, kv, qk, d, eps);
+    out
+}
+
+fn gate_in_place(h: &mut [f32], kv: &[f32], qk: &[f32], d: usize, eps: f32) {
     let (clamp, scale) = (1e-6f32, (d as f32).powf(-0.5));
-    let mut out = vec![0.0f32; h.len()];
-    for i in 0..t {
+    // Preserve f32::sum's signed zero. In particular a negative zero dot
+    // product selects the negative side of the clamp below.
+    let zero = std::iter::empty::<f32>().sum::<f32>();
+    let token = |(i, stream): (usize, &mut [f32])| {
         let kvr = &kv[i * (HC + 1) * d..(i + 1) * (HC + 1) * d];
         let value = &kvr[HC * d..];
-        for c in 0..HC {
-            let hs = &h[(i * HC + c) * d..(i * HC + c + 1) * d];
+        for (c, hs) in stream.chunks_exact_mut(d).enumerate() {
             let key = &kvr[c * d..(c + 1) * d];
             let w = &qk[c * d..(c + 1) * d];
-            let ms = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>() / d as f32;
-            let rstd = 1.0 / (ms(hs) + eps).sqrt() * (1.0 / (ms(key) + eps).sqrt());
-            let dot = hs.iter().zip(w).zip(key).map(|((a, b), k)| a * b * k).sum::<f32>() * rstd * scale;
+            // All three sums consume columns in their original order. Only
+            // this copy of this token depends on them, so overwrite it last.
+            let (mut h2, mut k2, mut dot) = (zero, zero, zero);
+            for ((&a, &b), &k) in hs.iter().zip(w).zip(key) {
+                h2 += a * a;
+                k2 += k * k;
+                dot += a * b * k;
+            }
+            let rstd = 1.0 / (h2 / d as f32 + eps).sqrt() * (1.0 / (k2 / d as f32 + eps).sqrt());
+            let dot = dot * rstd * scale;
             let g = crate::dsv41::ops::sigmoid(dot.abs().max(clamp).sqrt().copysign(dot));
-            let o = &mut out[(i * HC + c) * d..(i * HC + c + 1) * d];
-            for ((ov, hv), vv) in o.iter_mut().zip(hs).zip(value) {
-                *ov = to_bf16(hv + g * vv);
+            for (v, &add) in hs.iter_mut().zip(value) {
+                *v = to_bf16(*v + g * add);
+            }
+        }
+    };
+    if h.len() >= 1 << 18 && h.len() / (HC * d) >= 16 {
+        h.par_chunks_exact_mut(HC * d).enumerate().for_each(token);
+    } else {
+        h.chunks_exact_mut(HC * d).enumerate().for_each(token);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_hashes_keep_their_rows_across_parallel_chunks() {
+        let head = 256;
+        let uniq: Vec<i64> = (0..53).map(|i| i * 137).collect();
+        let got: Vec<_> = (0..uniq.len() * head).map(|i| (i as f32 - 300.0) / 17.0).collect();
+        for count in [1, 24, 1023, 1024, 1031] {
+            let hashes: Vec<_> = (0..count).map(|i| uniq[(i * 7) % uniq.len()]).collect();
+            let out = spread(&hashes, &uniq, &got, head);
+            assert_eq!(out.len(), count * head);
+            for (i, row) in out.chunks_exact(head).enumerate() {
+                let start = ((i * 7) % uniq.len()) * head;
+                assert_eq!(row, &got[start..start + head]);
             }
         }
     }
-    out
+
+    #[test]
+    fn in_place_gate_matches_separate_sums_and_stream() {
+        let eps = 1e-6f32;
+        for (tokens, d) in [(1, 37), (15, 5120), (16, 5120), (133, 512)] {
+            let values = |n: usize, step: usize| -> Vec<f32> {
+                (0..n).map(|i| to_bf16(((i * step % 197) as f32 - 98.0) / 19.0)).collect()
+            };
+            let (stride, kstride) = (HC * d, (HC + 1) * d);
+            let mut h = values(tokens * stride, 7);
+            let mut kv = values(tokens * kstride, 11);
+            let mut w = values(stride, 29);
+            // The sign of a zero dot product reaches the signed clamp.
+            h[..d].fill(-0.0);
+            kv[..d].fill(1.0);
+            w[..d].fill(1.0);
+            // Image tokens have zero keys and values.
+            if tokens > 1 {
+                kv[kstride..2 * kstride].fill(0.0);
+            }
+            let mut actual = h.clone();
+            gate_in_place(&mut actual, &kv, &w, d, eps);
+            let ms = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>() / d as f32;
+            let scale = (d as f32).powf(-0.5);
+            for i in 0..tokens {
+                let value = &kv[i * kstride + stride..(i + 1) * kstride];
+                for c in 0..HC {
+                    let start = i * stride + c * d;
+                    let row = &h[start..start + d];
+                    let key = &kv[i * kstride + c * d..i * kstride + (c + 1) * d];
+                    let qk = &w[c * d..(c + 1) * d];
+                    let rstd = 1.0 / (ms(row) + eps).sqrt() * (1.0 / (ms(key) + eps).sqrt());
+                    let dot = row.iter().zip(qk).zip(key).map(|((a, b), k)| a * b * k).sum::<f32>() * rstd * scale;
+                    let g = crate::dsv41::ops::sigmoid(dot.abs().max(1e-6).sqrt().copysign(dot));
+                    for j in 0..d {
+                        assert_eq!(actual[start + j].to_bits(), to_bf16(row[j] + g * value[j]).to_bits());
+                    }
+                }
+            }
+        }
+    }
 }

@@ -379,6 +379,16 @@ impl Model {
         self.forward_impl(ids, start_pos, None, trace, &mut Rows::last())
     }
 
+    /// Read one ordinary prompt chunk, retaining an earlier window without
+    /// splitting the forward pass or recomputing any expert projections.
+    pub(crate) fn forward_with_prefix(&mut self, ids: &[u32], start: usize, at: usize) -> Result<Option<crate::dsv41::attention::PrefixWindow>> {
+        self.shared.prefix = crate::dsv41::attention::PrefixWindow::new(&self.cfg, at, start, ids.len());
+        let result = self.forward(ids, start, &mut |_, _| {});
+        let prefix = self.shared.prefix.take();
+        result?;
+        Ok(prefix.filter(|p| p.complete(self.cfg.n_layers)))
+    }
+
     /// [`forward`](Self::forward) with every row's logits where `all` (`[t, vocab]`: a draft's check, each row's choice
     /// of the next token), and the rows' from `from` on mean of the four streams entering each of the layers `targets`
     /// (after their Engram), rounded to bf16 and laid end to end (`[t - from, targets.len() * dim]`: what DSpark's
@@ -452,6 +462,9 @@ impl Model {
         // The six routed inputs can occupy 480 MiB at 4,096 rows. Reuse their
         // pages between layers, releasing them when the prompt chunk ends.
         let mut routed = Vec::new();
+        // One [t, dim] buffer passes from attention to the shared expert,
+        // then through the routed sum to the next layer's attention.
+        let mut projection = Vec::new();
         // Teacher forcing can replace both the stream and the coefficients
         // between layers. Only prepare the next input across unchanged boundaries.
         let chain_inputs = t >= 128 && teacher.is_none() && !on_device;
@@ -466,7 +479,7 @@ impl Model {
             }
             if let (Some(eg), Some(rows)) = (&self.layers[l].engram, begun[l].take()) {
                 let looking_up = std::time::Instant::now();
-                h = eg.forward_begun(&self.cfg, &h, t, rows, (!self.image_mask.is_empty()).then_some(&self.image_mask[..]))?;
+                eg.forward_begun_in_place(&self.cfg, &mut h, t, rows, (!self.image_mask.is_empty()).then_some(&self.image_mask[..]))?;
                 crate::dsv41::profile::add(crate::dsv41::profile::Part::Engram, looking_up);
             }
             if let Some(at) = rows.targets.iter().position(|&target| target == l) {
@@ -480,7 +493,7 @@ impl Model {
                     }
                 }
             }
-            let next_pre = self.block(l, &mut h, &mut intermediate, &mut input, &mut routed, t, start_pos, &pre_mix, on_device, chain_inputs, trace)?;
+            let next_pre = self.block(l, &mut h, &mut intermediate, &mut input, &mut routed, &mut projection, t, start_pos, &pre_mix, on_device, chain_inputs, trace)?;
             // Let the refill thread finish transfers as subsequent layers run. Waiting for
             // a whole pass would exhaust the small pool of device readback buffers.
             if matches!(self.experts.format, ExpertFormat::Gguf { .. }) {
@@ -528,6 +541,7 @@ impl Model {
         intermediate: &mut Vec<f32>,
         x: &mut [f32],
         routed: &mut Vec<f32>,
+        projection: &mut Vec<f32>,
         t: usize,
         start_pos: usize,
         pre_mix: &[[f32; HC]],
@@ -623,7 +637,7 @@ impl Model {
                         sides.push((router, &seen[..]));
                     }
                     // (a prompt's chunk attending on the card, where the decode steps' caches are: its output made there)
-                    let o = ly.attn.forward_core(cfg, x, t, start_pos, states, shared, &sides, caches);
+                    let o = ly.attn.forward_core_into(cfg, x, t, start_pos, states, shared, &sides, caches, std::mem::take(projection));
                     stop.store(true, std::sync::atomic::Ordering::Relaxed);
                     let (o, mut made_sides, projected) = o?;
                     foretold = foretell.then(|| made_sides.pop().expect("the foretelling router's logits"));
@@ -672,20 +686,22 @@ impl Model {
                 }
             };
             let mut ffn_mix_here = None;
-            let (a, h1, m, routes, ffn_proj) = match tail {
+            let (h1, m, routes, ffn_proj) = match tail {
                 LayerTail::Host { a, h1 } => {
+                    trace(&format!("layer{l:02}.attn_out"), &a);
                     let (m, routes, proj) = std::thread::scope(|scope| {
                         let pending = overlap.then(|| scope.spawn(|| mixes(&h1, &ly.hc_ffn)));
-                        let result = ly.moe.forward_side_in(cfg, x, t, experts, side_ffn.map(|w| (w, &h1[..])), image, routed);
+                        let result = ly.moe.forward_side_in(cfg, x, t, experts, side_ffn.map(|w| (w, &h1[..])), image, routed, a);
                         ffn_mix_here = pending.map(|job| job.join().expect("FFN mixing"));
                         result
                     })?;
-                    (a, h1, m, routes, proj)
+                    (h1, m, routes, proj)
                 }
                 LayerTail::Whole([a, h1, x, logits, proj, shared]) => {
                     let shared = shared.into_iter().map(crate::dsv41::formats::to_bf16).collect();
                     let (m, routes) = ly.moe.forward_from(cfg, &x, t, experts, logits, None, Some(shared), None, image, routed)?;
-                    (a, h1, m, routes, Some(proj))
+                    trace(&format!("layer{l:02}.attn_out"), &a);
+                    (h1, m, routes, Some(proj))
                 }
                 LayerTail::Split { x, logits, later } => {
                     // The residual stream is only used after the expert outputs are in.
@@ -699,10 +715,10 @@ impl Model {
                     };
                     let (m, routes) = ly.moe.forward_from(cfg, &x, t, experts, logits, None, None, Some(Box::new(finish)), image, routed)?;
                     let (a, h1, proj) = rest.expect("the router's held experts were collected");
-                    (a, h1, m, routes, Some(proj))
+                    trace(&format!("layer{l:02}.attn_out"), &a);
+                    (h1, m, routes, Some(proj))
                 }
             };
-            trace(&format!("layer{l:02}.attn_out"), &a);
             let ffn_mix = match (ffn_mix_here, ffn_proj) {
                 (Some(m), _) => m,
                 (None, Some(proj)) => vec![hc::mixes_of(&proj, &h1, &ly.hc_ffn, eps, iters, hc_eps)],
@@ -725,6 +741,7 @@ impl Model {
             fill_rows(stream, HC * d, |i, row| hc::post_into(&m[i * d..(i + 1) * d], &h1[tok(i)], &ffn_mix[i], row));
         }
         *intermediate = h1;
+        *projection = m;
         crate::dsv41::profile::add(crate::dsv41::profile::Part::Mixing, mixing);
         Ok(ffn_mix.iter().map(|m| m.pre).collect())
     }
@@ -1035,6 +1052,15 @@ impl Model {
     pub fn restore(&mut self, c: &Checkpoint) {
         self.states.clone_from(&c.states);
         self.hasher.set_cache(&c.history);
+        if let Some(dc) = &mut self.attend {
+            dc.newer = Newer::Host;
+        }
+    }
+
+    /// Restore an aligned prefix using only the matching rows in its parent checkpoint.
+    pub(crate) fn restore_prefix(&mut self, c: &Checkpoint, prefix: &crate::dsv41::attention::PrefixWindow) {
+        prefix.restore(&self.cfg, &mut self.states, &c.states);
+        self.hasher.set_prefix(&c.history[..prefix.position()]);
         if let Some(dc) = &mut self.attend {
             dc.newer = Newer::Host;
         }

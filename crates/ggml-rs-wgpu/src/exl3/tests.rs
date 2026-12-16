@@ -440,23 +440,50 @@ fn deepseek_prompt_uploads_preserve_all_bits_across_inputs() {
     }
 }
 
+#[test]
+fn deepseek_prompt_pool_requires_recurring_sizes_and_complete_writes() {
+    let joined = |rows, stride| {
+        let n = rows * stride;
+        let copy = |dst_at| ProgramStep::CopyColsBf16 { src: 0, src_stride: stride, src_at: dst_at, dst: 1, dst_stride: stride, dst_at, width: stride / 2, rows };
+        [ProgramStep::Scratch(n), ProgramStep::Scratch(n), copy(0), copy(stride / 2)]
+    };
+    let pooled = |steps: &[ProgramStep<'_>]| {
+        let ProgramStep::Scratch(n) = steps[1] else { unreachable!() };
+        program::pool_prompt_vector(steps, 1, n)
+    };
+    assert!(pooled(&joined(512, 8192)));
+    assert!(pooled(&joined(512, 5120)));
+    assert!(pooled(&joined(512, attend::ATTEND_MOST)));
+    assert!(!pooled(&joined(510, 5120)));
+    let mut steps = joined(512, 8192);
+    assert!(!pooled(&steps[..3]));
+    if let ProgramStep::CopyColsBf16 { dst_at, .. } = &mut steps[3] {
+        *dst_at -= 1;
+    }
+    assert!(!pooled(&steps));
+    let mut steps = joined(512, 8192);
+    steps[2] = ProgramStep::CopyColsBf16 { src: 1, src_stride: 8192, src_at: 0, dst: 0, dst_stride: 8192, dst_at: 0, width: 4096, rows: 512 };
+    assert!(!pooled(&steps));
+}
+
 /// A fully written prompt tile can reuse previous storage. A partly written tile
 /// must still start with zeroes everywhere outside the columns copied into it.
 #[test]
 fn deepseek_prompt_tiles_keep_unused_columns_clear() {
     let Some(b) = backend() else { return };
-    let (rows, width) = (512, 512);
-    let n = rows * width;
-    for value in [1.5, -2.25, 0.75] {
+    let rows = 512;
+    for (width, value) in [(512, 1.5), (640, -2.25), (640, 0.75)] {
+        let n = rows * width;
         let x = vec![value; n];
         let steps = [
             ProgramStep::Input(&x),
             ProgramStep::Scratch(n),
-            ProgramStep::CopyColsBf16 { src: 0, src_stride: width, src_at: 0, dst: 1, dst_stride: width, dst_at: 0, width, rows },
+            ProgramStep::CopyColsBf16 { src: 0, src_stride: width, src_at: 0, dst: 1, dst_stride: width, dst_at: 0, width: width / 2, rows },
+            ProgramStep::CopyColsBf16 { src: 0, src_stride: width, src_at: width / 2, dst: 1, dst_stride: width, dst_at: width / 2, width: width / 2, rows },
             ProgramStep::Scratch(n),
-            ProgramStep::CopyColsBf16 { src: 1, src_stride: width, src_at: 0, dst: 3, dst_stride: width, dst_at: 1, width: width - 1, rows },
+            ProgramStep::CopyColsBf16 { src: 1, src_stride: width, src_at: 0, dst: 4, dst_stride: width, dst_at: 1, width: width - 1, rows },
         ];
-        let y = run_program_once(&b, &steps, &[(1, 0, n), (3, 0, n)]).unwrap();
+        let y = run_program_once(&b, &steps, &[(1, 0, n), (4, 0, n)]).unwrap();
         assert_eq!(y[0], x);
         for row in y[1].chunks_exact(width) {
             assert_eq!(row[0], 0.0);

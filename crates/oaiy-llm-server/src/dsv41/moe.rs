@@ -629,17 +629,20 @@ impl Moe {
     /// `image`: which rows are an image's tokens (they choose their experts by the image bias), where any is.
     #[allow(clippy::type_complexity)]
     pub fn forward_side(&self, cfg: &Config, x: &[f32], t: usize, experts: &Experts, side: Option<(&Weight, &[f32])>, image: Option<&[bool]>) -> Result<(Vec<f32>, Vec<Route>, Option<Vec<f32>>)> {
-        self.forward_side_in(cfg, x, t, experts, side, image, &mut Vec::new())
+        self.forward_side_in(cfg, x, t, experts, side, image, &mut Vec::new(), Vec::new())
     }
 
     /// As [`Self::forward_side`], reusing the scratch for routed inputs across a prompt's layers.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(super) fn forward_side_in(
         &self, cfg: &Config, x: &[f32], t: usize, experts: &Experts, side: Option<(&Weight, &[f32])>, image: Option<&[bool]>, scratch: &mut Vec<f32>,
+        spare: Vec<f32>,
     ) -> Result<(Vec<f32>, Vec<Route>, Option<Vec<f32>>)> {
+        #[cfg(not(feature = "webgpu"))]
+        drop(spare);
         #[cfg(feature = "webgpu")]
         if t >= PARALLEL_ROWS && side.is_none() && matches!(experts.format, crate::dsv41::expert::ExpertFormat::Gguf { .. }) {
-            if let Some((logits, shared)) = self.prompt_shared(x, t, cfg.swiglu_limit) {
+            if let Some((logits, shared)) = self.prompt_shared(x, t, cfg.swiglu_limit, spare) {
                 let (y, routes) = self.forward_from(cfg, x, t, experts, logits, None, Some(shared), None, image, scratch)?;
                 return Ok((y, routes, None));
             }
@@ -678,7 +681,7 @@ impl Moe {
     /// stay on the card through SwiGLU and the down projection. Each matrix keeps the
     /// row counts of `chained` since changing them can change its reduction order.
     #[cfg(feature = "webgpu")]
-    fn prompt_shared(&self, x: &[f32], t: usize, limit: f32) -> Option<(Vec<f32>, Vec<f32>)> {
+    fn prompt_shared(&self, x: &[f32], t: usize, limit: f32, mut shared: Vec<f32>) -> Option<(Vec<f32>, Vec<f32>)> {
         use crate::dsv41::linear::{run_program_once, Step};
         use ggml_rs_wgpu::exl3::chained_rows;
 
@@ -739,14 +742,17 @@ impl Moe {
         }
         let mut outputs = run_program_once(&steps, &reads)?.into_iter();
         let logits = outputs.next()?;
-        let mut shared = outputs.next()?;
-        shared.reserve_exact(t * d - shared.len());
-        for part in outputs {
-            shared.extend_from_slice(&part);
+        // The residual update has consumed attention's output. Round each
+        // down tile directly into that same buffer, leaving logits untouched.
+        // Each tile can span several workers, even when there is only one.
+        shared.resize(t * d, 0.0);
+        let mut rest = &mut shared[..];
+        for tile in outputs {
+            let (dst, next) = rest.split_at_mut(tile.len());
+            dst.par_iter_mut().zip_eq(tile.par_iter()).with_min_len(16384).for_each(|(v, &sum)| *v = to_bf16(sum));
+            rest = next;
         }
-        for v in &mut shared {
-            *v = to_bf16(*v);
-        }
+        assert!(rest.is_empty());
         Some((logits, shared))
     }
 
@@ -1346,7 +1352,10 @@ mod routing_tests {
         };
         for t in [147, 3585] {
             let x: Vec<_> = (0..t * d).map(|i| to_bf16(((i * 17 % 101) as f32 - 50.0) / 32.0)).collect();
-            let (logits, result) = moe.prompt_shared(&x, t, limit).unwrap();
+            let spare = vec![f32::NAN; x.len()];
+            let ptr = spare.as_ptr();
+            let (logits, result) = moe.prompt_shared(&x, t, limit, spare).unwrap();
+            assert_eq!(result.as_ptr(), ptr);
             let [router, gate, up, down] = moe.router_and_shared();
             let expected = router.forward(&x, t, Out::F32);
             assert!(logits == expected, "router at {t} rows");
@@ -1397,11 +1406,11 @@ mod routing_tests {
         };
         let rows = ggml_rs_wgpu::exl3::chained_rows(WIDTH) + 1;
         let x = vec![0.5; rows * 2];
-        let (logits, shared) = moe.prompt_shared(&x, rows, 10.0).unwrap();
+        let (logits, shared) = moe.prompt_shared(&x, rows, 10.0, vec![f32::NAN; rows * 2 + 1]).unwrap();
         assert_eq!(logits, vec![1.001; rows]);
         assert_eq!(shared, vec![to_bf16(1.007); rows * 2]);
         moe.gate = Weight::F32 { w: vec![0.5; 2], n: 1, k: 2 };
-        assert!(moe.prompt_shared(&x, rows, 10.0).is_none());
+        assert!(moe.prompt_shared(&x, rows, 10.0, Vec::new()).is_none());
     }
 
     #[test]
