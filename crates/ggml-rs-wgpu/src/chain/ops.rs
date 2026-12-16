@@ -2073,6 +2073,16 @@ impl Launched<'_> {
 
     /// [`ChainRecorder::finish`]'s second half: the reads waited for, each one's values.
     pub(crate) fn wait(self) -> Vec<Vec<f32>> {
+        self.wait_reads(None)
+    }
+
+    /// Each read holds adjacent jobs of packed bf16 pairs. Return one vector
+    /// per job, in read order, without copying the packed words to the heap.
+    pub(crate) fn wait_bf16(self, groups: &[(&[usize], usize)]) -> Vec<Vec<f32>> {
+        self.wait_reads(Some(groups))
+    }
+
+    fn wait_reads(self, bf16: Option<&[(&[usize], usize)]>) -> Vec<Vec<f32>> {
         let Launched { mut rec, index, mapped, count, pieces, start, submitted } = self;
         // this recording's work waited for, not what was submitted after it (the next chunk's, as this one's rows
         // are read). Its reads are polled for 20 ms first (OAIY_CHAIN_SPIN_MS another time, 0 none): a step, a check
@@ -2141,6 +2151,29 @@ impl Launched<'_> {
                 e.1 += 1;
             }
         }
+        let mut out = match bf16 {
+            Some(groups) => Self::read_bf16(&rec, groups),
+            None => Self::read_f32(&rec, count),
+        };
+        let mut staged: Vec<(u64, wgpu::Buffer)> = std::mem::take(&mut rec.reads)
+            .into_iter()
+            .filter_map(|(_, _, staging, _)| staging.map(|s| (s.size(), s)))
+            .collect();
+        staged.extend(std::mem::take(&mut rec.joined).into_iter().map(|(staging, _)| (staging.size(), staging)));
+        rec.places.clear();
+        rec.gpu().unstage(staged);
+        // (the layers' experts' use, read for what a card holds of them: not the caller's reads; the last first, each
+        // from its place)
+        let mut settles = std::mem::take(&mut rec.settles);
+        settles.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
+        for (cache, at) in settles {
+            cache.settle(&out.remove(at));
+        }
+        crate::profile::add(&crate::profile::LINEAR_WAIT, start);
+        out
+    }
+
+    fn read_f32(rec: &Recorder<'_>, count: usize) -> Vec<Vec<f32>> {
         // copied as bytes (a 512-row chunk's cache rows, 64 MB: a value at a time some 15 ms), 8 MB or more of them on
         // every core, the host's pages first touched there (a checkpoint's 96 recurrent states, 149 MB: 34 ms on one)
         let copied = |staging: &wgpu::Buffer, len: usize| {
@@ -2182,22 +2215,76 @@ impl Launched<'_> {
             drop(view);
             staging.unmap();
         }
-        let mut staged: Vec<(u64, wgpu::Buffer)> = std::mem::take(&mut rec.reads)
-            .into_iter()
-            .filter_map(|(_, _, staging, _)| staging.map(|s| (s.size(), s)))
-            .collect();
-        staged.extend(std::mem::take(&mut rec.joined).into_iter().map(|(staging, _)| (staging.size(), staging)));
-        rec.places.clear();
-        rec.gpu().unstage(staged);
-        // (the layers' experts' use, read for what a card holds of them: not the caller's reads; the last first, each
-        // from its place)
-        let mut settles = std::mem::take(&mut rec.settles);
-        settles.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
-        for (cache, at) in settles {
-            cache.settle(&out.remove(at));
-        }
-        crate::profile::add(&crate::profile::LINEAR_WAIT, start);
         out
+    }
+
+    fn read_bf16(rec: &Recorder<'_>, groups: &[(&[usize], usize)]) -> Vec<Vec<f32>> {
+        use rayon::prelude::*;
+        assert!(rec.settles.is_empty());
+        assert_eq!(groups.len(), rec.reads.len());
+        // Small reads can share a buffer. Map each buffer only once and keep
+        // its view alive until all workers have finished reading their slices.
+        let map = |b: &wgpu::Buffer, len: u64| b.slice(..len).get_mapped_range().expect("webgpu: mapping bf16 outputs");
+        let joined: Vec<_> = rec.joined.iter().map(|(b, len)| map(b, *len)).collect();
+        let own: Vec<_> = rec.reads.iter().map(|(_, _, b, len)| b.as_ref().map(|b| map(b, (*len * 4) as u64))).collect();
+        let mut jobs = Vec::with_capacity(groups.iter().map(|(rows, _)| rows.len()).sum());
+        let mut total = 0;
+        for (i, &(rows, width)) in groups.iter().enumerate() {
+            let len = rec.reads[i].3 * 4;
+            let bytes: &[u8] = match rec.places[i] {
+                Some((g, at)) => &joined[g][at as usize..at as usize + len],
+                None => own[i].as_ref().expect("individual bf16 staging buffer"),
+            };
+            let mut at = 0;
+            for &n in rows {
+                let end = at + n * width * 4;
+                jobs.push(&bytes[at..end]);
+                at = end;
+            }
+            assert_eq!(at, len);
+            total += len;
+        }
+        let out = if total >= 1 << 20 && jobs.len() > 1 {
+            jobs.into_par_iter().map(expand_bf16).collect()
+        } else {
+            jobs.into_iter().map(expand_bf16).collect()
+        };
+        drop((joined, own));
+        for (_, _, b, _) in &rec.reads {
+            if let Some(b) = b {
+                b.unmap();
+            }
+        }
+        for (b, _) in &rec.joined {
+            b.unmap();
+        }
+        out
+    }
+}
+
+fn expand_bf16(src: &[u8]) -> Vec<f32> {
+    use rayon::prelude::*;
+    let expand = |v: &[u8]| f32::from_le_bytes([0, 0, v[0], v[1]]);
+    if src.len() >= 8 << 20 {
+        let mut out = vec![0.0; src.len() / 2];
+        out.par_chunks_mut(1 << 17).zip(src.par_chunks(1 << 18)).for_each(|(dst, bytes)| {
+            for (v, pair) in dst.iter_mut().zip(bytes.chunks_exact(2)) {
+                *v = expand(pair);
+            }
+        });
+        out
+    } else {
+        src.chunks_exact(2).map(expand).collect()
+    }
+}
+
+#[test]
+fn deepseek_bf16_readback_preserves_every_bit() {
+    let bytes: Vec<u8> = (0..=u16::MAX).flat_map(u16::to_le_bytes).collect();
+    for src in [bytes.clone(), bytes.repeat(65)] {
+        let values = expand_bf16(&src);
+        assert_eq!(values.len() * 2, src.len());
+        assert!(values.iter().enumerate().all(|(i, v)| v.to_bits() == (i as u32) << 16));
     }
 }
 

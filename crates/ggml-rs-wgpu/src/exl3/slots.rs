@@ -62,6 +62,18 @@ impl SlotsBegun<'_> {
         let SlotsBegun { launched, held, subs, jobs, weighted } = self;
         let mut outs: Vec<Vec<Vec<f32>>> = jobs.iter().map(|&n| vec![Vec::new(); n]).collect();
         let Some(launched) = launched else { return outs };
+        if weighted {
+            // Each read's width counts packed words. Unpack the mapped data
+            // directly into one full-width result per job, in submission order.
+            let groups: Vec<_> = subs.iter().map(|(_, _, rows, width)| (rows.as_slice(), *width)).collect();
+            let ys = launched.wait_bf16(&groups);
+            drop(held);
+            let places = subs.into_iter().flat_map(|(i, mine, _, _)| mine.into_iter().map(move |j| (i, j)));
+            for ((i, j), y) in places.zip(ys) {
+                outs[i][j] = y;
+            }
+            return outs;
+        }
         let ys = launched.wait();
         drop(held);
         for ((i, mine, rows, hidden), y) in subs.into_iter().zip(ys) {
@@ -74,26 +86,6 @@ impl SlotsBegun<'_> {
             for (j, n) in mine.into_iter().zip(rows) {
                 outs[i][j] = y[at..at + n * hidden].to_vec();
                 at += n * hidden;
-            }
-        }
-        if weighted {
-            use rayon::prelude::*;
-            // Expand after splitting. Each job ends up in its own allocation,
-            // with no second copy of the full-width result.
-            let expand = |job: &mut Vec<f32>| {
-                let mut values = vec![0.0; 2 * job.len()];
-                for (&word, dst) in job.iter().zip(values.chunks_exact_mut(2)) {
-                    dst[0] = f32::from_bits(word.to_bits() << 16);
-                    dst[1] = f32::from_bits(word.to_bits() & 0xffff0000);
-                }
-                *job = values;
-            };
-            for set in &mut outs {
-                if set.iter().map(Vec::len).sum::<usize>() >= 1 << 18 {
-                    set.par_iter_mut().for_each(expand);
-                } else {
-                    set.iter_mut().for_each(expand);
-                }
             }
         }
         outs

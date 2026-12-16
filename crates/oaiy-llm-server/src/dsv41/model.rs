@@ -449,6 +449,9 @@ impl Model {
         }
         // Keep both residual buffers across the layers. At 4,096 rows each is 320 MiB.
         let mut intermediate = Vec::new();
+        // The six routed inputs can occupy 480 MiB at 4,096 rows. Reuse their
+        // pages between layers, releasing them when the prompt chunk ends.
+        let mut routed = Vec::new();
         for l in 0..self.cfg.n_layers {
             if let (Some(teach), true) = (teacher, l > 0) {
                 let (th, tp) = teach(l)?;
@@ -474,7 +477,7 @@ impl Model {
                     }
                 }
             }
-            let next_pre = self.block(l, &mut h, &mut intermediate, &mut input, t, start_pos, &pre_mix, on_device, trace)?;
+            let next_pre = self.block(l, &mut h, &mut intermediate, &mut input, &mut routed, t, start_pos, &pre_mix, on_device, trace)?;
             // Let the refill thread finish transfers as subsequent layers run. Waiting for
             // a whole pass would exhaust the small pool of device readback buffers.
             if matches!(self.experts.format, ExpertFormat::Gguf { .. }) {
@@ -521,6 +524,7 @@ impl Model {
         stream: &mut [f32],
         intermediate: &mut Vec<f32>,
         x: &mut [f32],
+        routed: &mut Vec<f32>,
         t: usize,
         start_pos: usize,
         pre_mix: &[[f32; HC]],
@@ -663,7 +667,7 @@ impl Model {
                 LayerTail::Host { a, h1 } => {
                     let (m, routes, proj) = std::thread::scope(|scope| {
                         let pending = overlap.then(|| scope.spawn(|| mixes(&h1, &ly.hc_ffn)));
-                        let result = ly.moe.forward_side(cfg, x, t, experts, side_ffn.map(|w| (w, &h1[..])), image);
+                        let result = ly.moe.forward_side_in(cfg, x, t, experts, side_ffn.map(|w| (w, &h1[..])), image, routed);
                         ffn_mix_here = pending.map(|job| job.join().expect("FFN mixing"));
                         result
                     })?;
@@ -671,7 +675,7 @@ impl Model {
                 }
                 LayerTail::Whole([a, h1, x, logits, proj, shared]) => {
                     let shared = shared.into_iter().map(crate::dsv41::formats::to_bf16).collect();
-                    let (m, routes) = ly.moe.forward_from(cfg, &x, t, experts, logits, None, Some(shared), None, image)?;
+                    let (m, routes) = ly.moe.forward_from(cfg, &x, t, experts, logits, None, Some(shared), None, image, routed)?;
                     (a, h1, m, routes, Some(proj))
                 }
                 LayerTail::Split { x, logits, later } => {
@@ -684,7 +688,7 @@ impl Model {
                         let shared = shared.into_iter().map(crate::dsv41::formats::to_bf16).collect();
                         (crate::dsv41::moe::Fused::from_read(&ids, &outs, crate::dsv41::moe::FUSED_CANDIDATES, d), shared)
                     };
-                    let (m, routes) = ly.moe.forward_from(cfg, &x, t, experts, logits, None, None, Some(Box::new(finish)), image)?;
+                    let (m, routes) = ly.moe.forward_from(cfg, &x, t, experts, logits, None, None, Some(Box::new(finish)), image, routed)?;
                     let (a, h1, proj) = rest.expect("the router's held experts were collected");
                     (a, h1, m, routes, Some(proj))
                 }

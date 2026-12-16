@@ -444,22 +444,30 @@ pub fn route(cfg: &Config, logits: &[f32], bias: &[f32], t: usize) -> Vec<Route>
 /// the vision correction bias `image_bias.0` (the checkpoint's `bias_vl`,
 /// the reference `Gate`'s `image_mask` path).
 pub fn route_mixed(cfg: &Config, logits: &[f32], bias: &[f32], image_bias: Option<(&[f32], &[bool])>, t: usize) -> Vec<Route> {
+    route_rows(logits, bias, image_bias, t, cfg.n_activated_experts, cfg.route_scale)
+}
+
+fn route_rows(logits: &[f32], bias: &[f32], image_bias: Option<(&[f32], &[bool])>, t: usize, k: usize, scale: f32) -> Vec<Route> {
     let n = bias.len();
-    // Reuse the score buffers and the permutation across all rows of a prompt.
-    let mut scores = vec![0.0; n];
-    let mut order: Vec<usize> = (0..n).collect();
-    (0..t)
-        .map(|i| {
-            let bias = match image_bias {
-                Some((vl, mask)) if mask[i] => vl,
-                _ => bias,
-            };
-            for (score, &logit) in scores.iter_mut().zip(&logits[i * n..(i + 1) * n]) {
-                *score = softplus(logit).sqrt();
-            }
-            select_route(&scores, bias, &mut order, cfg.n_activated_experts, cfg.route_scale)
-        })
-        .collect()
+    // Each worker can reuse its score buffer and permutation. Ties are broken
+    // by id, so the permutation left by its preceding row cannot change a pick.
+    let scratch = || (vec![0.0f32; n], (0..n).collect::<Vec<_>>());
+    let select = |(scores, order): &mut (Vec<f32>, Vec<usize>), i: usize| {
+        let bias = match image_bias {
+            Some((vl, mask)) if mask[i] => vl,
+            _ => bias,
+        };
+        for (score, &logit) in scores.iter_mut().zip(&logits[i * n..(i + 1) * n]) {
+            *score = softplus(logit).sqrt();
+        }
+        select_route(scores, bias, order, k, scale)
+    };
+    if t >= PARALLEL_ROWS {
+        (0..t).into_par_iter().with_min_len(8).map_init(scratch, select).collect()
+    } else {
+        let mut work = scratch();
+        (0..t).map(|i| select(&mut work, i)).collect()
+    }
 }
 
 /// Only the top six of 384 scores need sorting. The id breaks ties at the
@@ -482,7 +490,7 @@ type ExpertRows<'a> = (Vec<usize>, std::borrow::Cow<'a, [f32]>, Vec<f32>);
 
 /// Count each expert's rows before copying them. A long prompt gathers
 /// hundreds of MB a layer, so avoid growing the matrices as each row arrives.
-fn gather_rows<'a>(routes: &[Route], used: &[u32], x: &'a [f32], d: usize) -> Vec<ExpertRows<'a>> {
+fn gather_rows<'a>(routes: &[Route], used: &[u32], x: &'a [f32], d: usize, scratch: &'a mut Vec<f32>) -> Vec<ExpertRows<'a>> {
     if let [route] = routes {
         // Every expert sees the same input during decode. Sharing the slice also
         // lets the device upload that row once for a whole group of experts.
@@ -500,7 +508,8 @@ fn gather_rows<'a>(routes: &[Route], used: &[u32], x: &'a [f32], d: usize) -> Ve
     let mut gathered: Vec<ExpertRows<'_>> = Vec::with_capacity(used.len());
     for (j, &e) in used.iter().enumerate() {
         let rows = std::mem::replace(&mut indices[e as usize], j);
-        gathered.push((Vec::with_capacity(rows), std::borrow::Cow::Owned(Vec::with_capacity(rows * d)), Vec::with_capacity(rows)));
+        let capacity = if routes.len() < PARALLEL_ROWS { rows * d } else { 0 };
+        gathered.push((Vec::with_capacity(rows), std::borrow::Cow::Owned(Vec::with_capacity(capacity)), Vec::with_capacity(rows)));
     }
     for (i, route) in routes.iter().enumerate() {
         for (&e, &weight) in route.experts.iter().zip(&route.weights) {
@@ -513,12 +522,19 @@ fn gather_rows<'a>(routes: &[Route], used: &[u32], x: &'a [f32], d: usize) -> Ve
         }
     }
     if routes.len() >= PARALLEL_ROWS {
-        gathered.par_iter_mut().for_each(|(toks, xs, _)| {
-            let xs = xs.to_mut();
-            for &i in toks.iter() {
-                xs.extend_from_slice(&x[i * d..(i + 1) * d]);
-            }
+        // All layers route the same number of rows. Reuse the storage across
+        // layers, and split the copy by row even if a few experts dominate.
+        let order: Vec<_> = gathered.iter().flat_map(|g| g.0.iter().copied()).collect();
+        scratch.resize(order.len() * d, 0.0);
+        scratch.par_chunks_exact_mut(d).zip_eq(order.par_iter()).for_each(|(dst, &i)| {
+            dst.copy_from_slice(&x[i * d..(i + 1) * d]);
         });
+        let mut rest = &scratch[..];
+        for (toks, xs, _) in &mut gathered {
+            let (here, tail) = rest.split_at(toks.len() * d);
+            *xs = std::borrow::Cow::Borrowed(here);
+            rest = tail;
+        }
     }
     gathered
 }
@@ -527,23 +543,27 @@ fn gather_rows<'a>(routes: &[Route], used: &[u32], x: &'a [f32], d: usize) -> Ve
 // Keep the small path free of worker dispatch and per-row bookkeeping.
 const PARALLEL_ROWS: usize = 128;
 
-/// Group references, not copies, to the routed outputs. Each token still sums its
-/// experts in ascending id order and rounds just once after the shared expert.
-fn combine_rows(y: &mut [f32], outs: &[(Vec<usize>, Vec<f32>)], shared: &[f32], d: usize, k: usize) {
-    let mut rows: Vec<_> = (0..y.len() / d).map(|_| Vec::with_capacity(k)).collect();
+/// Group references to the routed outputs in ascending expert id order. Use
+/// the shared expert's buffer for the result, adding its value last as before.
+fn combine_rows(shared: &mut [f32], outs: &[(Vec<usize>, Vec<f32>)], d: usize, k: usize) {
+    let mut rows: Vec<_> = (0..shared.len() / d).map(|_| Vec::with_capacity(k)).collect();
     for (toks, out) in outs {
         for (j, &i) in toks.iter().enumerate() {
             rows[i].push(&out[j * d..(j + 1) * d]);
         }
     }
-    y.par_chunks_mut(d).zip(rows.par_iter()).zip(shared.par_chunks(d)).for_each(|((dst, row), extra)| {
-        for &src in row {
-            for (acc, v) in dst.iter_mut().zip(src) {
-                *acc += v;
+    shared.par_chunks_exact_mut(d).zip_eq(rows.par_iter()).for_each(|(dst, row)| {
+        // Keep the six-term sum in registers. The initial +0 preserves the
+        // sign of a sum of negative zeroes in the original accumulation.
+        if let [a, b, c, d, e, f] = row.as_slice() {
+            for (j, v) in dst.iter_mut().enumerate() {
+                *v = to_bf16(0.0 + a[j] + b[j] + c[j] + d[j] + e[j] + f[j] + *v);
             }
-        }
-        for (acc, v) in dst.iter_mut().zip(extra) {
-            *acc = to_bf16(*acc + v);
+        } else {
+            for (j, v) in dst.iter_mut().enumerate() {
+                let sum = row.iter().fold(0.0, |acc, src| acc + src[j]);
+                *v = to_bf16(sum + *v);
+            }
         }
     });
 }
@@ -561,10 +581,18 @@ impl Moe {
     /// `image`: which rows are an image's tokens (they choose their experts by the image bias), where any is.
     #[allow(clippy::type_complexity)]
     pub fn forward_side(&self, cfg: &Config, x: &[f32], t: usize, experts: &Experts, side: Option<(&Weight, &[f32])>, image: Option<&[bool]>) -> Result<(Vec<f32>, Vec<Route>, Option<Vec<f32>>)> {
+        self.forward_side_in(cfg, x, t, experts, side, image, &mut Vec::new())
+    }
+
+    /// As [`Self::forward_side`], reusing the scratch for routed inputs across a prompt's layers.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(super) fn forward_side_in(
+        &self, cfg: &Config, x: &[f32], t: usize, experts: &Experts, side: Option<(&Weight, &[f32])>, image: Option<&[bool]>, scratch: &mut Vec<f32>,
+    ) -> Result<(Vec<f32>, Vec<Route>, Option<Vec<f32>>)> {
         #[cfg(feature = "webgpu")]
         if t >= PARALLEL_ROWS && side.is_none() && matches!(experts.format, crate::dsv41::expert::ExpertFormat::Gguf { .. }) {
             if let Some((logits, shared)) = self.prompt_shared(x, t, cfg.swiglu_limit) {
-                let (y, routes) = self.forward_from(cfg, x, t, experts, logits, None, Some(shared), None, image)?;
+                let (y, routes) = self.forward_from(cfg, x, t, experts, logits, None, Some(shared), None, image, scratch)?;
                 return Ok((y, routes, None));
             }
         }
@@ -594,7 +622,7 @@ impl Moe {
                 (logits, Some((gate, up)), None, side_out)
             }
         };
-        let (y, routes) = self.forward_from(cfg, x, t, experts, logits, shared_parts, shared_whole, None, image)?;
+        let (y, routes) = self.forward_from(cfg, x, t, experts, logits, shared_parts, shared_whole, None, image, scratch)?;
         Ok((y, routes, side_out))
     }
 
@@ -690,6 +718,7 @@ impl Moe {
         shared_whole: Option<Vec<f32>>,
         fused: Option<FusedLater<'_>>,
         image: Option<&[bool]>,
+        scratch: &mut Vec<f32>,
     ) -> Result<(Vec<f32>, Vec<Route>)> {
         // (held experts made behind the router's call come from a GPU's kernel alone)
         #[cfg(not(feature = "webgpu"))]
@@ -700,7 +729,7 @@ impl Moe {
             (None, Some(_)) => return Err(Error::Arg(format!("layer {}: an image's tokens, and no image bias to route them by", self.layer))),
             _ => route(cfg, &logits, &self.bias, t),
         };
-        let mut y = vec![0.0f32; t * d];
+        let mut y = if t < PARALLEL_ROWS { vec![0.0f32; t * d] } else { Vec::new() };
         let mut used: Vec<u32> = routes.iter().flat_map(|r| r.experts.iter().copied()).collect();
         used.sort_unstable();
         used.dedup();
@@ -724,7 +753,7 @@ impl Moe {
             && (experts.gpu.is_some() || matches!(experts.format, crate::dsv41::expert::ExpertFormat::Exl3 { .. }))
         {
             // every row routed to each expert, in row order: its rows of x and their weights
-            let gathered = gather_rows(&routes, &used, x, d);
+            let gathered = gather_rows(&routes, &used, x, d, scratch);
             let gpu = experts.gpu.as_ref();
             let held = gpu.map_or_else(|| vec![false; used.len()], |g| g.holds(self.layer, &used, &gathered.iter().map(|g| g.0.len()).collect::<Vec<_>>()));
             // (those the router's call is making behind it, where the kernel makes the layer's held experts there: the
@@ -974,7 +1003,7 @@ impl Moe {
             // after another, the reads were a third of a prompt's MoE and the experts' matmuls the rest.
             _ => {
                 // every token routed to each expert, in token order
-                let gathered = gather_rows(&routes, &used, x, d);
+                let gathered = gather_rows(&routes, &used, x, d, scratch);
                 let done = self.prompt_experts(cfg, experts, &used, &gathered, &acquire)?;
                 gathered.into_iter().zip(done).map(|((toks, _, _), out)| (toks, out)).collect()
             }
@@ -985,7 +1014,8 @@ impl Moe {
             (None, None) => unreachable!("the shared expert is made one way or the other"),
         };
         if t >= PARALLEL_ROWS {
-            combine_rows(&mut y, &outs, &shared, d, routes[0].experts.len());
+            y = shared;
+            combine_rows(&mut y, &outs, d, routes[0].experts.len());
         } else {
             for (toks, out) in outs {
                 for (j, &i) in toks.iter().enumerate() {
@@ -1327,11 +1357,67 @@ mod routing_tests {
     }
 
     #[test]
+    fn parallel_routes_match_sequential_mixed_rows() {
+        let (t, n) = (2 * PARALLEL_ROWS + 1, 384);
+        let logits: Vec<_> = (0..t * n).map(|i| (i % 137) as f32 * 0.125 - 8.0).collect();
+        let bias: Vec<_> = (0..n).map(|i| (i % 13) as f32 / 32.0).collect();
+        let image_bias: Vec<_> = bias.iter().rev().copied().collect();
+        let mask: Vec<_> = (0..t).map(|i| i % 3 == 1).collect();
+        let got = route_rows(&logits, &bias, Some((&image_bias, &mask)), t, 6, 1.5);
+        assert_eq!(got.len(), t);
+        let mut order: Vec<_> = (0..n).collect();
+        for (i, row) in logits.chunks_exact(n).enumerate() {
+            let scores: Vec<_> = row.iter().map(|&v| softplus(v).sqrt()).collect();
+            let expected = select_route(&scores, if mask[i] { &image_bias } else { &bias }, &mut order, 6, 1.5);
+            assert_eq!(got[i].experts, expected.experts);
+            assert!(got[i].weights.iter().zip(&expected.weights).all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+    }
+
+    #[test]
+    fn six_routes_reuse_the_gather_buffer_and_sum_in_id_order() {
+        let (t, d) = (PARALLEL_ROWS + 3, 37);
+        let x: Vec<_> = (0..t * d).map(|i| i as f32).collect();
+        let mut scratch = vec![f32::NAN; t * d * 6];
+        let base = scratch.as_ptr();
+        for shift in [0, 4] {
+            let routes: Vec<_> = (0..t).map(|i| Route {
+                experts: (0..6).rev().map(|e| ((e + i + shift) % 9) as u32).collect(),
+                weights: vec![1.0; 6],
+            }).collect();
+            let rows = gather_rows(&routes, &[0, 1, 2, 3, 4, 5, 6, 7, 8], &x, d, &mut scratch);
+            assert_eq!(rows[0].1.as_ptr(), base);
+            let mut outs = Vec::new();
+            let mut expected = vec![0.0; t * d];
+            for (e, (toks, xs, _)) in rows.into_iter().enumerate() {
+                let mut out = Vec::with_capacity(xs.len());
+                for (&i, row) in toks.iter().zip(xs.chunks_exact(d)) {
+                    assert!(routes[i].experts.contains(&(e as u32)));
+                    assert_eq!(row, &x[i * d..(i + 1) * d]);
+                    for j in 0..d {
+                        let v = if j == 0 { -0.0 } else { [1e16, -1e16, 1.0, -0.75, 0.125, 1e-5][(j + e) % 6] };
+                        out.push(v);
+                        expected[i * d + j] += v;
+                    }
+                }
+                outs.push((toks, out));
+            }
+            let mut shared: Vec<_> = x.iter().map(|v| -v / 137.0).collect();
+            for (dst, &v) in expected.iter_mut().zip(&shared) {
+                *dst = to_bf16(*dst + v);
+            }
+            combine_rows(&mut shared, &outs, d, 6);
+            assert!(shared.iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+    }
+
+    #[test]
     fn prompt_rows_keep_expert_order_and_add_shared_last() {
         let n = PARALLEL_ROWS + 1;
         let x: Vec<_> = (0..n * 3).map(|i| i as f32).collect();
         let routes: Vec<_> = (0..n).map(|i| Route { experts: vec![7, 4, (i % 2) as u32], weights: vec![1.0; 3] }).collect();
-        let rows = gather_rows(&routes, &[0, 1, 4, 7], &x, 3);
+        let mut scratch = Vec::new();
+        let rows = gather_rows(&routes, &[0, 1, 4, 7], &x, 3, &mut scratch);
         let mut outs = Vec::new();
         for ((toks, xs, _), v) in rows.into_iter().zip([1e16, 1e16, -1e16, 1.0]) {
             for (row, &i) in xs.chunks_exact(3).zip(&toks) {
@@ -1339,8 +1425,8 @@ mod routing_tests {
             }
             outs.push((toks, vec![v; xs.len()]));
         }
-        let mut y = vec![0.0; x.len()];
-        combine_rows(&mut y, &outs, &x, 3, 3);
+        let mut y = x.clone();
+        combine_rows(&mut y, &outs, 3, 3);
         assert_eq!(y, x.iter().map(|v| to_bf16(1.0 + v)).collect::<Vec<_>>());
     }
 
@@ -1356,7 +1442,8 @@ mod routing_tests {
             let mut used: Vec<_> = routes[..rows].iter().flat_map(|r| r.experts.iter().copied()).collect();
             used.sort_unstable();
             used.dedup();
-            let gathered = gather_rows(&routes[..rows], &used, &x, 2);
+            let mut scratch = Vec::new();
+            let gathered = gather_rows(&routes[..rows], &used, &x, 2, &mut scratch);
             for (&e, got) in used.iter().zip(gathered) {
                 let mut want = (Vec::new(), Vec::new(), Vec::new());
                 for (i, r) in routes[..rows].iter().enumerate() {

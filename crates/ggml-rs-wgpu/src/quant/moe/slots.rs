@@ -437,7 +437,9 @@ fn example_slots() -> Option<QuantSlots> {
 fn deepseek_weighted_readback_is_the_hosts_bf16_product() {
     let Some(slots) = example_slots() else { return };
     let h = slots.hidden;
-    for count in [37, 4210] {
+    // One packed row is 1 KiB. Cross the 8 MiB threshold in the
+    // multi-row group so both shared and individual mappings run.
+    for count in [37, 4210, 8220] {
         let x: Vec<_> = (0..count * h).map(|i| ((i % 37) as f32 - 15.0) / 32.0).collect();
         let jobs = [(1, &x[..h]), (2, &x[h..17 * h]), (0, &x[17 * h..18 * h]), (3, &x[18 * h..])];
         let weights: Vec<_> = (0..count).map(|i| (i % 17) as f32 / 13.0 - 0.25).collect();
@@ -575,7 +577,7 @@ fn pack_bf16_inputs(jobs: &[(usize, &[f32])], from: usize, mut dst: &mut [u8]) -
 /// DeepSeek's prompt router sends bf16 values in f32 vectors. Keep half the transfer
 /// and storage only if every bit is recoverable. A quick sample avoids a speculative
 /// upload for callers that supply full precision rows.
-fn packed_inputs(rec: &mut crate::chain::Recorder<'_>, jobs: &[(usize, &[f32])], len: usize) -> Option<DeviceVec> {
+pub(crate) fn packed_inputs(rec: &mut crate::chain::Recorder<'_>, jobs: &[(usize, &[f32])], len: usize) -> Option<DeviceVec> {
     if len < 256 << 10 || len % 2 != 0 || jobs.iter().any(|(_, x)| x.first().is_some_and(|v| v.to_bits() & 0xffff != 0)) {
         return None;
     }

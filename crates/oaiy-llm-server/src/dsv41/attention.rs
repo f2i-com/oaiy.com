@@ -81,6 +81,116 @@ const CHAINED_ROWS: usize = 8;
 /// some 300 MB of the card's memory a program, let go of after it.
 const CARD_ROWS: usize = 512;
 
+/// Normalized low-rank queries. Keep one device vector per attention tile so
+/// the query projection can consume it directly, including the final short tile.
+enum PromptQueries {
+    Host(Vec<f32>),
+    #[cfg(feature = "webgpu")]
+    Tiles(Vec<ggml_rs::chain::DeviceVec>),
+}
+
+impl PromptQueries {
+    fn tile(&self, first: usize, rows: usize, width: usize) -> crate::dsv41::linear::Step<'_> {
+        use crate::dsv41::linear::Step;
+        match self {
+            Self::Host(v) => Step::Input(&v[first * width..(first + rows) * width]),
+            #[cfg(feature = "webgpu")]
+            Self::Tiles(tiles) => Step::State(&tiles[first / CARD_ROWS]),
+        }
+    }
+
+    // A device that accepted the projections may decline the attention program.
+    fn into_host(self, _dev: &dyn ggml_rs::chain::DeviceChain) -> Vec<f32> {
+        match self {
+            Self::Host(v) => v,
+            #[cfg(feature = "webgpu")]
+            Self::Tiles(tiles) => {
+                let mut rec = _dev.begin();
+                for tile in &tiles {
+                    rec.read(tile);
+                }
+                rec.finish().concat()
+            }
+        }
+    }
+}
+
+/// Project a prompt's input once and keep the normalized query rows on the card.
+/// The indexer's second projection shares these rows. Preserve chained_rows for
+/// every multiply, since a different batch size may change its reduction order.
+#[cfg(feature = "webgpu")]
+#[allow(clippy::type_complexity)]
+fn prompt_queries(
+    dev: &dyn ggml_rs::chain::DeviceChain,
+    first: &[(&Weight, &[f32], usize, std::ops::Range<usize>, Out)],
+    also: Option<&Weight>,
+    norm: &[f32],
+    eps: f32,
+    t: usize,
+) -> Option<(Vec<Vec<f32>>, Vec<Vec<f32>>, PromptQueries)> {
+    use crate::dsv41::linear::{run_program_once, Step};
+    use ggml_rs_wgpu::exl3::chained_rows;
+
+    let &(qa, x, ..) = first.first()?;
+    let d = norm.len();
+    let supported = |w: &Weight| matches!(w, Weight::Device { fp8: false, .. }) && w.n() > 0;
+    if !(128..=4096).contains(&t) || qa.n() != d || also.is_some_and(|w| !supported(w) || w.k() != d)
+        || first.iter().any(|(w, input, rows, range, _)| {
+            !supported(w) || *rows != t || !std::ptr::eq(x, *input) || x.len() != t * w.k() || *range != (0..w.n()) || t > chained_rows(w.n())
+        })
+    {
+        return None;
+    }
+    let tiles: Vec<_> = (0..t).step_by(CARD_ROWS).map(|i| dev.vec(CARD_ROWS.min(t - i) * d)).collect();
+    let mut steps = vec![Step::Input(x), Step::Mul { w: qa, x: 0, rows: t }, Step::Norm { x: 1, weight: norm, eps, rows: t, width: d }];
+    let mut reads = Vec::new();
+    for (w, ..) in &first[1..] {
+        reads.push((steps.len(), 0, t * w.n()));
+        steps.push(Step::Mul { w, x: 0, rows: t });
+    }
+    let copy_rows = |dst, start, len| Step::CopyColsBf16 {
+        src: 2, src_stride: t * d, src_at: start, dst, dst_stride: len, dst_at: 0, width: len, rows: 1,
+    };
+    for (i, tile) in tiles.iter().enumerate() {
+        let dst = steps.len();
+        steps.push(Step::State(tile));
+        steps.push(copy_rows(dst, i * CARD_ROWS * d, tile.len));
+    }
+    if let Some(w) = also {
+        let chunk = chained_rows(w.n());
+        for start in (0..t).step_by(chunk) {
+            let rows = chunk.min(t - start);
+            let input = if start == 0 {
+                2
+            } else {
+                let dst = steps.len();
+                steps.push(Step::Scratch(rows * d));
+                steps.push(copy_rows(dst, start * d, rows * d));
+                dst
+            };
+            reads.push((steps.len(), 0, rows * w.n()));
+            steps.push(Step::Mul { w, x: input, rows });
+        }
+    }
+    let mut made = run_program_once(&steps, &reads)?;
+    let mut after = made.split_off(first.len() - 1);
+    // The first projection was consumed by Norm. Preserve the other projections' indices.
+    made.insert(0, Vec::new());
+    let round = |v: &mut f32| *v = to_bf16(*v);
+    for (v, (.., out)) in made.iter_mut().zip(first) {
+        if *out == Out::Bf16 {
+            v.par_iter_mut().with_min_len(16384).for_each(round);
+        }
+    }
+    for v in &mut after {
+        v.par_iter_mut().with_min_len(16384).for_each(round);
+    }
+    if after.len() > 1 {
+        after = vec![after.concat()];
+    }
+    Some((made, after, PromptQueries::Tiles(tiles)))
+}
+
 /// Work on whole tokens so the order within each norm, rotation and quantization
 /// block stays unchanged. Keep decode and short checks on the calling thread.
 fn prepare_rows(x: &mut [f32], width: usize, prepare: impl Fn(usize, &mut [f32]) + Sync) {
@@ -603,7 +713,7 @@ impl Attention {
         if t == 0 || self.ratio != 0 {
             return Err(Error::Arg(format!("layer {}: a draft of {t} rows on a layer of ratio {}", self.layer, self.ratio)));
         }
-        let (made_x, made_q, _) = self.queries(cfg, &[(&self.wq_a, x, t, 0..self.wq_a.n(), Out::Bf16), (&self.wkv, x, t, 0..self.wkv.n(), Out::Bf16)], None, t, true);
+        let (made_x, made_q, _) = self.queries(cfg, &[(&self.wq_a, x, t, 0..self.wq_a.n(), Out::Bf16), (&self.wkv, x, t, 0..self.wkv.n(), Out::Bf16)], None, t, None);
         let kva = made_x.into_iter().nth(1).expect("the window's projection");
         let mut q = made_q.into_iter().next().expect("the queries");
         for i in 0..t {
@@ -759,7 +869,7 @@ impl Attention {
         // and the queries (the indexer's too, of the same row); a prompt's chunk attending on the card makes its own
         // queries there
         let card = card.filter(|_| t > CHAINED_ROWS && prompt_on_card());
-        let (mut made_x, made_q, qr) = self.queries(cfg, &of_x, rank.map(|ix| &ix.wq_b), t, card.is_none());
+        let (mut made_x, made_q, qr) = self.queries(cfg, &of_x, rank.map(|ix| &ix.wq_b), t, card);
         let side_out = made_x.split_off(made_x.len() - sides.len());
         let mut made = made_x.into_iter().skip(1);
         let kva = made.next().expect("the window's projection");
@@ -884,13 +994,13 @@ impl Attention {
 
         // A prompt's chunk's attention and output projection on the card; else (or where the device took no such
         // program) here, its queries made now.
-        let q = match (card, &qr, q) {
+        let q = match (card, qr, q) {
             (_, _, Some(q)) => q,
             (Some(dc), Some(qr), None) => {
-                if let Some(out) = self.attend_on_card(cfg, dc, qr, &kv_all, &idxs, t, start_pos) {
+                if let Some(out) = self.attend_on_card(cfg, dc, &qr, &kv_all, &idxs, t, start_pos) {
                     return Ok((out, side_out, true));
                 }
-                rotated(self.wq_b.forward(qr, t, Out::Bf16))
+                rotated(self.wq_b.forward(&qr.into_host(&*dc.dev), t, Out::Bf16))
             }
             _ => unreachable!("a chunk attending on the card has its queries' row"),
         };
@@ -1075,10 +1185,10 @@ impl Attention {
     /// tokens a program: `[t, dim]`. Only the output comes back, where the queries and the heads' outputs (half a GB each
     /// at 4,096 rows) went to the host and back. None where the device takes no such program.
     #[allow(clippy::too_many_arguments)]
-    fn attend_on_card(&self, cfg: &Config, dc: &DeviceCaches, qr: &[f32], kv: &[f32], idxs: &[Vec<i32>], t: usize, start_pos: usize) -> Option<Vec<f32>> {
+    fn attend_on_card(&self, cfg: &Config, dc: &DeviceCaches, qr: &PromptQueries, kv: &[f32], idxs: &[Vec<i32>], t: usize, start_pos: usize) -> Option<Vec<f32>> {
         use crate::dsv41::linear::Step;
         let (hd, nh, rd) = (cfg.head_dim, cfg.n_heads, cfg.rope_head_dim);
-        let qd = qr.len() / t;
+        let qd = self.q_norm.len();
         let len = idxs.iter().map(Vec::len).max()?.max(1);
         let (cos, sin) = &dc.rope[dc.layers[self.layer].rope];
         let scale = (hd as f32).powf(-0.5);
@@ -1096,7 +1206,7 @@ impl Attention {
             let picks: Vec<f32> = idxs[r0..r0 + n].iter().flat_map(|row| (0..len).map(move |e| f32::from_bits(row.get(e).filter(|&&j| j >= 0).map_or(u32::MAX, |&j| j as u32)))).collect();
             let rotate = |x: usize, inverse: bool| Step::RopeRows { x, rows: n * nh, stride: hd, at: hd - rd, half: rd / 2, cos: 4, sin: 5, pos: 6, group: nh, inverse };
             let mut steps: Vec<Step<'_>> = vec![
-                Step::Input(&qr[r0 * qd..(r0 + n) * qd]),
+                qr.tile(r0, n, qd),
                 Step::Mul { w: &self.wq_b, x: 0, rows: n },
                 Step::Scratch(n * nh * hd),
                 Step::CopyColsBf16 { src: 1, src_stride: nh * hd, src_at: 0, dst: 2, dst_stride: nh * hd, dst_at: 0, width: nh * hd, rows: n },
@@ -1142,10 +1252,15 @@ impl Attention {
     /// The queries (`wq_b`, and `also`'s: the indexer's, of the same row) of `t` rows' low-rank row (`wq_a` of x, the
     /// first of `of_x`, normed), and every projection of x in `of_x`: a step's or a check's in one call where a device
     /// takes both stages, the norm made there (a round trip fewer a layer); else a call each, the norm here.
-    /// `(of_x's outputs, the queries and also's, the normed row where made here)`; without `with_q` (a prompt's chunk
+    /// `(of_x's outputs, the queries and also's, the normed row where made here)`; with `card` (a prompt's chunk
     /// whose queries its attention's program makes on the device, [`Self::attend_on_card`]) no queries, `also`'s alone.
     #[allow(clippy::type_complexity)]
-    fn queries(&self, cfg: &Config, of_x: &[(&Weight, &[f32], usize, std::ops::Range<usize>, Out)], also: Option<&Weight>, t: usize, with_q: bool) -> (Vec<Vec<f32>>, Vec<Vec<f32>>, Option<Vec<f32>>) {
+    fn queries(&self, cfg: &Config, of_x: &[(&Weight, &[f32], usize, std::ops::Range<usize>, Out)], also: Option<&Weight>, t: usize, card: Option<&DeviceCaches>) -> (Vec<Vec<f32>>, Vec<Vec<f32>>, Option<PromptQueries>) {
+        #[cfg(feature = "webgpu")]
+        if let Some((made, q, qr)) = card.and_then(|dc| prompt_queries(&*dc.dev, of_x, also, &self.q_norm, cfg.norm_eps, t)) {
+            return (made, q, Some(qr));
+        }
+        let with_q = card.is_none();
         let of_qr: Vec<(&Weight, std::ops::Range<usize>, Out)> = std::iter::once(&self.wq_b).filter(|_| with_q).chain(also).map(|w| (w, 0..w.n(), Out::Bf16)).collect();
         if let Some((x, q)) = (t <= CHAINED_ROWS && with_q).then(|| crate::dsv41::linear::normed_together(of_x, 0, &self.q_norm, cfg.norm_eps, &of_qr)).flatten() {
             return (x, q, None);
@@ -1154,7 +1269,7 @@ impl Attention {
         let qr = rmsnorm(&made_x[0], &self.q_norm, cfg.norm_eps);
         let with: Vec<(&Weight, &[f32], usize, std::ops::Range<usize>, Out)> = of_qr.iter().map(|(w, rows, out)| (*w, &qr[..], t, rows.clone(), *out)).collect();
         let made_q = if with.is_empty() { Vec::new() } else { crate::dsv41::linear::forward_together(&with) };
-        (made_x, made_q, Some(qr))
+        (made_x, made_q, Some(PromptQueries::Host(qr)))
     }
 
     /// The indexer's choice of compressed positions for each token, from its queries (`wq_b` of the queries' row) and
@@ -1998,6 +2113,34 @@ mod tests {
                 at += n;
             }
             assert_eq!((&a.window, &a.kv_state, &a.score_state), (&b.window, &b.kv_state, &b.score_state), "a check from {start} of {read} rows keeping {keep}: the caches");
+        }
+    }
+
+    #[cfg(feature = "webgpu")]
+    #[test]
+    #[ignore = "requires a WebGPU adapter"]
+    fn prompt_queries_gpu_matches_host_norm_and_separate_indexer_tiles() {
+        let b = ggml_rs_wgpu::WgpuBackend::new(Some(1 << 30)).expect("a WebGPU adapter");
+        let mut place = crate::engines::dsv41_portable::test_placer(&b);
+        let mut matrix = |n, k| {
+            let w = (0..n * k).map(|i| (to_bf16((i as f32 % 109.0 - 53.0) / 1024.0).to_bits() >> 16) as u16).collect();
+            place("w", &Weight::Bf16 { w, n, k }).unwrap()
+        };
+        let (d, width, eps) = (256, 512, 1e-6);
+        let (qa, kv, index) = (matrix(width, d), matrix(128, d), matrix(4096, width));
+        let norm: Vec<_> = (0..width).map(|i| to_bf16((i + 1) as f32 / width as f32)).collect();
+        for (t, also) in [(147, None), (2049, Some(&index))] {
+            let x: Vec<_> = (0..t * d).map(|i| to_bf16(((i * 17 % 101) as f32 - 50.0) / 37.0)).collect();
+            let first = [(&qa, &x[..], t, 0..width, Out::Bf16), (&kv, &x[..], t, 0..128, Out::Bf16), (&kv, &x[..], t, 0..128, Out::F32)];
+            let (made, q, qr) = prompt_queries(&b, &first, also, &norm, eps, t).unwrap();
+            let expected = crate::dsv41::linear::forward_together(&first);
+            assert!(made[1..] == expected[1..]);
+            let want = rmsnorm(&expected[0], &norm, eps);
+            assert!(qr.into_host(&b).iter().map(|v| v.to_bits()).eq(want.iter().map(|v| v.to_bits())));
+            assert_eq!(q.len(), usize::from(also.is_some()));
+            if let Some(w) = also {
+                assert!(q[0] == w.forward(&want, t, Out::Bf16));
+            }
         }
     }
 

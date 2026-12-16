@@ -1385,6 +1385,50 @@ The server started streaming the correct last shipment amount after 72.03 s
 (111.6 tok/s). A follow-up reused 8,053 of 8,065 input tokens
 and gave the same amount in 1.21 s. Only the updated build ran this test.
 
+### Keeping prompt queries on the GPU (2026-12-17)
+
+DeepSeek can now leave its normalized queries in GPU memory for attention
+and index scoring. Large prompt uploads share the expert kernels' check for
+lossless bf16 packing. The GPU restores the original f32 bits before the
+projections. The upload never caches the temporary buffers. On the way back,
+the CPU expands weighted expert outputs directly from mapped memory into the
+final vectors for each expert.
+
+Workers route independent tokens in parallel. Layers reuse one buffer for
+routed inputs, and the CPU combines the six expert results in expert ID order
+before adding the shared output. The rounding points are unchanged.
+
+The previous release (`de0f291b`) and this build ran the same four prompts on
+two RTX 5090s with the same initial expert usage profile and a separate empty
+prompt cache for each build. Both used Q2_K-Fast with vision enabled, a 65,536
+token context, 27 GiB per GPU and a 153 GiB host ceiling. Each run waited for
+the expert tiers to finish loading and sent the same 14 shorter requests first.
+
+| New tokens | Previous wait | Updated wait | Previous tok/s | Updated tok/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 147 | 3.14 s | 2.82 s | 46.8 | 52.1 |
+| 491 | 5.65 s | 4.75 s | 86.9 | 103.5 |
+| 1,507 | 14.02 s | 11.71 s | 107.5 | 128.7 |
+| 3,583 | 29.86 s | 25.34 s | 120.0 | 141.4 |
+| **5,728 combined** | **52.67 s** | **44.61 s** | **108.8** | **128.4** |
+
+Waiting for the first streamed text took 15.3% less time overall. All 18
+replies matched byte for byte. Generation over the shorter requests' 608
+output tokens measured 18.29 tok/s on the previous build and 20.31 tok/s on
+this one. The previous build had reached 20.19 tok/s the day before. Each test
+ran once per build, and shader caching and desktop load can affect timings.
+
+Through the local OAIY gateway, the same three turns reached 7,132 tokens.
+The combined wait fell from 62.27 s to 53.26 s. Counting only the 7,108 new
+tokens, throughput rose from 114.2 to 133.5 tok/s. All three replies matched.
+
+A separate 8,041-token prompt with no cache reuse took 58.32 s to reach the
+first text (137.9 tok/s), down from 72.03 s (111.6 tok/s). The answer matched.
+The follow-up reused 8,053 of 8,065 input tokens and answered in 0.83 s.
+These live comparisons use the previous build's December 16 results. The
+new run used a separate Studio configuration and a copy of the existing
+expert usage history.
+
 ## GGUF checkpoints (2026-10-25)
 
 A GGUF of llama.cpp's `deepseek41` layout loads as the checkpoint does (`dsv41::gguf_file`): its

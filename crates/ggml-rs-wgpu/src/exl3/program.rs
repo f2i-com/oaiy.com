@@ -387,6 +387,45 @@ pub fn make_attention_kernels(b: &WgpuBackend) {
     }
 }
 
+// Each little-endian word contains the upper halves of two f32 values.
+// Restore their exact bits without converting via a floating-point type.
+const EXPAND_INPUT: &str = r#"
+@group(0) @binding(0) var<storage, read> src: array<u32>;
+@group(0) @binding(6) var<storage, read_write> dst: array<vec2<u32>>;
+@group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.y * (65535u * 256u) + id.x;
+    if (i >= p[0].x) { return; }
+    let word = src[i];
+    dst[i] = vec2<u32>(word << 16u, word & 0xffff0000u);
+}
+"#;
+
+/// A prompt's activations often already have bf16 precision. Share the expert
+/// upload's lossless packing check, then restore the original f32 vectors before
+/// any program step can read them. Decode recipes keep their original bindings.
+fn upload_prompt(rec: &mut crate::chain::Recorder<'_>, v: &DeviceVec, x: &[f32]) {
+    let buf = |v: &DeviceVec| v.inner.downcast_ref::<wgpu::Buffer>().expect("a WebGPU vector").clone();
+    if let Some(packed) = crate::quant::moe::packed_inputs(rec, &[(0, x)], x.len()) {
+        let (d, drw) = (rec.gpu().dummy().clone(), rec.gpu().dummy_rw().clone());
+        let count = packed.len as u32;
+        let groups = count.div_ceil(256);
+        let grid = (groups.min(65535), groups.div_ceil(65535), 1);
+        // The recorder has not yet selected the program's cache mode. Never
+        // retain bindings here, as they own the full prompt's temporary vectors.
+        rec.dispatch_wide_uncached("ds-expand-input", EXPAND_INPUT, [&buf(&packed), &d, &d, &d, &d, &d, &buf(v), &drw], &[count], grid);
+        // All queue writes precede dispatches. Keep this scratch until submission
+        // so another input of the same size cannot overwrite it during upload.
+    } else {
+        let bytes: &[u8] = bytemuck::cast_slice(x);
+        if !rec.gpu().write_with(&buf(v), 0, bytes.len(), &|at, part| part.copy_from_slice(&bytes[at..at + part.len()])) {
+            DeviceChain::upload(rec.backend(), v, x);
+        }
+    }
+}
+
 /// Run `steps` on `b` as one recording and one read back: the vectors `reads` names (`(step, first value, values)`),
 /// in order. None where a matrix is not one this device's chained recordings take, or a step names a vector it cannot
 /// (a later step's, or one of another shape).
@@ -532,7 +571,11 @@ fn run_parts<'a>(b: &'a WgpuBackend, steps: &[ProgramStep<'_>], reads: &[(usize,
     let replay = arena.recipe.as_ref().filter(|(s, ..)| cacheable && *s == split);
     for (step, v) in steps.iter().zip(&arena.vecs) {
         if let (ProgramStep::Input(x), Some(v)) = (step, v) {
-            DeviceChain::upload(b, v, x);
+            if !keep && x.len() >= 1 << 18 {
+                upload_prompt(&mut first_rec, v, x);
+            } else {
+                DeviceChain::upload(b, v, x);
+            }
         }
     }
     let (vecs, norm_weights, groups, tables, fused) = (&arena.vecs, &arena.norms, &arena.groups, &arena.tables, &arena.fused);

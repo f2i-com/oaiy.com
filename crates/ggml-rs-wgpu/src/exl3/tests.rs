@@ -415,6 +415,29 @@ fn a_program_run_again_reads_each_runs_inputs() {
     }
 }
 
+/// Several inputs of one size share a recording. Writes to later staging
+/// buffers must leave earlier ones intact, even if a raw upload is needed.
+#[test]
+fn deepseek_prompt_uploads_preserve_all_bits_across_inputs() {
+    let Some(b) = backend() else { return };
+    let cached = || b.gpu.chain_groups_wide.lock().unwrap().len();
+    let before = cached();
+    for n in [262144, 262146, 262147] {
+        let a: Vec<_> = (0..n).map(|i| f32::from_bits((i as u32) << 16)).collect();
+        let mut c = a.clone();
+        c[n - 1] = f32::from_bits(0x3f80_0001);
+        let d: Vec<_> = a.iter().rev().copied().collect();
+        let steps = [ProgramStep::Input(&a), ProgramStep::Input(&c), ProgramStep::Input(&d)];
+        let out = run_program_once(&b, &steps, &[(0, 0, n), (1, 0, n), (2, 0, n)]).unwrap();
+        assert_eq!(out.len(), 3);
+        assert_eq!(cached(), before, "temporary uploads must not retain their buffers");
+        for (got, want) in out.iter().zip([&a, &c, &d]) {
+            assert_eq!(got.len(), n);
+            assert!(got.iter().zip(want).all(|(x, y)| x.to_bits() == y.to_bits()));
+        }
+    }
+}
+
 /// A fully written prompt tile can reuse previous storage. A partly written tile
 /// must still start with zeroes everywhere outside the columns copied into it.
 #[test]
