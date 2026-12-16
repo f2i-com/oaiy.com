@@ -708,7 +708,11 @@ impl Attention {
         // a compressing layer's that had an indexer.
         let compress_len = if self.ratio > 0 { (start_pos + t) / self.ratio } else { 0 };
         let compressor = self.compressor.as_ref().filter(|_| self.ratio > 0);
-        let indexer = self.indexer.as_ref().filter(|_| self.ratio > 0 && compress_len > 0);
+        // The last row sees the largest set. When every row fits, we still need the
+        // index keys for later chunks but neither projection used only for scoring.
+        let rank = self.indexer.as_ref().filter(|ix| {
+            compress_len > 0 && index_work(cfg, start_pos + t - 1, self.ratio, ix.is_candidate_source || ix.uses_candidates).0
+        });
         let mut of_x: Vec<(&Weight, &[f32], usize, std::ops::Range<usize>, Out)> = vec![(&self.wq_a, x, t, 0..self.wq_a.n(), Out::Bf16), (&self.wkv, x, t, 0..self.wkv.n(), Out::Bf16)];
         if let Some(c) = compressor {
             of_x.push((&c.wkv, x, t, 0..c.wkv.n(), if c.ratio == 1 { Out::Bf16 } else { Out::F32 }));
@@ -716,7 +720,7 @@ impl Attention {
                 of_x.push((g, x, t, 0..g.n(), Out::F32));
             }
         }
-        if let Some(ix) = indexer {
+        if let Some(ix) = rank {
             of_x.push((&ix.weights_proj, x, t, 0..ix.weights_proj.n(), Out::Bf16));
         }
         for &(w, input) in sides {
@@ -725,12 +729,12 @@ impl Attention {
         // and the queries (the indexer's too, of the same row); a prompt's chunk attending on the card makes its own
         // queries there
         let card = card.filter(|_| t > CHAINED_ROWS && prompt_on_card());
-        let (mut made_x, made_q, qr) = self.queries(cfg, &of_x, indexer.map(|ix| &ix.wq_b), t, card.is_none());
+        let (mut made_x, made_q, qr) = self.queries(cfg, &of_x, rank.map(|ix| &ix.wq_b), t, card.is_none());
         let side_out = made_x.split_off(made_x.len() - sides.len());
         let mut made = made_x.into_iter().skip(1);
         let kva = made.next().expect("the window's projection");
         let compressed = compressor.map(|c| (made.next().expect("the compressor's keys"), (c.ratio > 1).then(|| made.next().expect("the compressor's gate"))));
-        let index_weights = indexer.map(|_| made.next().expect("the indexer's weights"));
+        let index_weights = rank.map(|_| made.next().expect("the indexer's weights"));
         let mut made = made_q.into_iter();
         let rotated = |mut q: Vec<f32>| {
             for i in 0..t {
@@ -742,7 +746,7 @@ impl Attention {
             q
         };
         let q = card.is_none().then(|| rotated(made.next().expect("the queries")));
-        let index_q = indexer.map(|_| made.next().expect("the indexer's queries"));
+        let index_q = rank.map(|_| made.next().expect("the indexer's queries"));
 
         // sliding-window KV: normalize, rotate, fp8 round trip
         let mut kv = rmsnorm(&kva, &self.kv_norm, cfg.norm_eps);
@@ -825,23 +829,16 @@ impl Attention {
                 }
                 _ => None,
             };
-            let comp_idxs = match &self.indexer {
-                Some(ix) => {
-                    let got = match (index_q, index_weights) {
-                        (Some(q), Some(weights)) => {
-                            let indexing = std::time::Instant::now();
-                            let got = self.indexer_forward(ix, cfg, q, &weights, latent.as_deref(), t, start_pos, offset, states, shared)?;
-                            crate::dsv41::profile::add(crate::dsv41::profile::Part::Indexer, indexing);
-                            got
-                        }
-                        // (nothing compressed yet)
-                        _ => vec![Vec::new(); t],
-                    };
-                    shared.topk = got.clone();
+            if let Some(ix) = &self.indexer {
+                shared.topk = if compress_len == 0 {
+                    vec![Vec::new(); t]
+                } else {
+                    let indexing = std::time::Instant::now();
+                    let got = self.indexer_forward(ix, cfg, index_q.zip(index_weights), latent.as_deref(), t, start_pos, offset, states, shared)?;
+                    crate::dsv41::profile::add(crate::dsv41::profile::Part::Indexer, indexing);
                     got
-                }
-                None => shared.topk.clone(),
-            };
+                };
+            }
             if let Some(mut lat) = latent {
                 let n_c = lat.len() / hd;
                 for j in 0..n_c {
@@ -854,11 +851,11 @@ impl Attention {
             }
             let src = shared.compress_src.ok_or_else(|| Error::Format(format!("layer {}: no compressed-KV source", self.layer)))?;
             kv_all.extend_from_slice(&states[src].compress_kv[..compress_len * hd]);
-            if comp_idxs.len() != t {
-                return Err(Error::Format(format!("layer {}: index hand-off has {} queries, need {t}", self.layer, comp_idxs.len())));
+            if shared.topk.len() != t {
+                return Err(Error::Format(format!("layer {}: index hand-off has {} queries, need {t}", self.layer, shared.topk.len())));
             }
-            for (w, c) in idxs.iter_mut().zip(comp_idxs) {
-                w.extend(c);
+            for (w, c) in idxs.iter_mut().zip(&shared.topk) {
+                w.extend_from_slice(c);
             }
         }
 
@@ -1063,6 +1060,13 @@ impl Attention {
         let (cos, sin) = &dc.rope[dc.layers[self.layer].rope];
         let scale = (hd as f32).powf(-0.5);
         let mut out = Vec::with_capacity(t * cfg.dim);
+        // Every piece reads the same window and compressed rows. These one-shot programs
+        // borrow a single upload and release it when this layer's chunk is done.
+        let uploaded = (t > CARD_ROWS).then(|| {
+            let v = dc.dev.vec(kv.len());
+            dc.dev.upload(&v, kv);
+            v
+        });
         for r0 in (0..t).step_by(CARD_ROWS) {
             let n = CARD_ROWS.min(t - r0);
             let pos: Vec<f32> = (r0..r0 + n).map(|i| f32::from_bits((start_pos + i) as u32)).collect();
@@ -1077,7 +1081,7 @@ impl Attention {
                 Step::State(sin),
                 Step::Input(&pos),
                 rotate(2, false),
-                Step::Input(kv),
+                uploaded.as_ref().map_or(Step::Input(kv), Step::State),
                 Step::Input(&picks),
                 Step::AttendRows { q: 2, kv: 8, idxs: 9, tokens: n, heads: nh, dim: hd, len, sink: &self.attn_sink, scale },
                 rotate(10, true),
@@ -1130,16 +1134,14 @@ impl Attention {
         (made_x, made_q, Some(qr))
     }
 
-    #[allow(clippy::too_many_arguments)]
     /// The indexer's choice of compressed positions for each token, from its queries (`wq_b` of the queries' row) and
-    /// its weights' projection of x (`weights_proj`, rounded to bf16), made with the layer's other projections.
+    /// its weights' projection of x (`weights_proj`, rounded to bf16), omitted if no ranking is needed.
     #[allow(clippy::too_many_arguments)]
     fn indexer_forward(
         &self,
         ix: &Indexer,
         cfg: &Config,
-        mut q: Vec<f32>,
-        weights: &[f32],
+        projections: Option<(Vec<f32>, Vec<f32>)>,
         latent: Option<&[f32]>,
         t: usize,
         start_pos: usize,
@@ -1174,6 +1176,13 @@ impl Attention {
             shared.index_k_src = Some(self.layer);
         }
 
+        let src = shared.index_k_src.ok_or_else(|| Error::Format(format!("layer {}: no index-key source", self.layer)))?;
+        let Some((mut q, weights)) = projections else {
+            if ix.is_candidate_source {
+                shared.candidates.clear();
+            }
+            return Ok(all_compressed_rows(start_pos, t, ratio, offset));
+        };
         for i in 0..t {
             for h in 0..inh {
                 let row = &mut q[(i * inh + h) * ihd..(i * inh + h + 1) * ihd];
@@ -1181,7 +1190,6 @@ impl Attention {
                 fake_quant_fp4_inplace(row, 32, Fp4Scale::E8M0);
             }
         }
-        let src = shared.index_k_src.ok_or_else(|| Error::Format(format!("layer {}: no index-key source", self.layer)))?;
         let n_t = end_pos / ratio;
         let keys = &states[src].index_k[..n_t * ihd];
         let wscale = (ihd as f32).powf(-0.5) * (inh as f32).powf(-0.5);
@@ -1380,7 +1388,19 @@ impl Attention {
     }
 }
 
-/// Whether a decode step needs index scores and the candidate mask. The count is the same as
+/// All compressed positions in the same chronological order and with the same causal
+/// padding as `select_compressed` when there is room for every position.
+fn all_compressed_rows(start: usize, t: usize, ratio: usize, offset: usize) -> Vec<Vec<i32>> {
+    let n = (start + t) / ratio;
+    (0..t)
+        .map(|i| {
+            let visible = (start + i + 1) / ratio;
+            (0..n).map(|p| if p < visible { (offset + p) as i32 } else { -1 }).collect()
+        })
+        .collect()
+}
+
+/// Whether a step or a chunk ending at `pos` needs index scores and the candidate mask. The count is the same as
 /// W_COUNT. A ratio-1 candidate source covers every user's rows. For a compressed source
 /// some users could have more rows than it flags, so retain the explicit mask on all of them.
 fn index_work(cfg: &Config, pos: usize, ratio: usize, candidates: bool) -> (bool, bool) {
@@ -1792,6 +1812,77 @@ mod tests {
             assert_eq!(index_work(&cfg, 16_383, ratio, true), (true, false));
             assert_eq!(index_work(&cfg, 16_384, ratio, true), (true, true));
             assert_eq!(index_work(&cfg, 16_384, ratio, false), (true, false));
+        }
+    }
+
+    #[test]
+    fn deepseek_all_compressed_rows_preserve_causal_padding_and_chunk_offsets() {
+        let mut cfg = selection_cfg();
+        cfg.compress_ratios[0] = 1;
+        cfg.index_topk = 512;
+        cfg.candidate_topk_blocks = 2048;
+        for (start, t, ratio) in [(0, 1, 2), (0, 17, 2), (7, 20, 1), (488, 24, 1), (997, 28, 2)] {
+            let n = (start + t) / ratio;
+            let offset = if start == 0 { t } else { cfg.window_size + t };
+            let scores: Vec<f32> = (0..t * n).map(|i| ((i * 19) % 31) as f32).collect();
+            let mut shared = Shared::default();
+            for role in [CandidateRole::None, CandidateRole::Source, CandidateRole::User] {
+                assert!(!index_work(&cfg, start + t - 1, ratio, !matches!(role, CandidateRole::None)).0);
+                let ranked = select_compressed(&cfg, &scores, t, n, start, ratio, offset, role, &mut shared).unwrap();
+                assert_eq!(all_compressed_rows(start, t, ratio, offset), ranked);
+            }
+        }
+    }
+
+    #[test]
+    fn deepseek_prompt_without_ranking_keeps_keys_for_the_first_ranked_step() {
+        let mut cfg = selection_cfg();
+        cfg.compress_ratios[0] = 1;
+        cfg.head_dim = 128;
+        cfg.index_head_dim = 32;
+        // A smaller candidate budget forces real scoring at this source, without changing
+        // the source's own picks. Only layers after it apply the mask.
+        let mut ranked = cfg.clone();
+        ranked.candidate_topk_blocks = 1;
+        ranked.candidate_block_size = 1;
+        let (d, hd, ihd, q) = (cfg.dim, cfg.head_dim, cfg.index_head_dim, cfg.q_lora_rank);
+        let weight = |n: usize, k: usize| Weight::F32 { w: (0..n * k).map(|i| ((i * 7) % 31) as f32 / 31.0 - 0.5).collect(), n, k };
+        let a = Attention {
+            layer: 0,
+            ratio: 1,
+            wq_a: weight(q, d),
+            q_norm: vec![1.0; q],
+            wq_b: weight(hd, q),
+            wkv: weight(hd, d),
+            kv_norm: vec![1.0; hd],
+            wo_a: weight(cfg.o_lora_rank, hd),
+            wo_b: weight(d, cfg.o_lora_rank),
+            attn_sink: vec![0.0],
+            compressor: Some(Compressor { ratio: 1, wkv: weight(hd, d), wgate: None, norm: vec![1.0; hd] }),
+            indexer: Some(Indexer {
+                owns_k: true,
+                wq_b: weight(ihd, q),
+                weights_proj: weight(1, d),
+                wk: Some(weight(ihd, hd)),
+                k_norm: Some(vec![1.0; ihd]),
+                is_candidate_source: true,
+                uses_candidates: false,
+            }),
+            rope: Arc::new(Rope::new(cfg.rope_head_dim, 16, 0, 10000.0, 1.0, 32.0, 1.0)),
+        };
+        let (mut fast, mut full) = ([a.new_state(&cfg, 16)], [a.new_state(&cfg, 16)]);
+        let (mut lhs, mut rhs) = (Shared::default(), Shared::default());
+        for (start, t) in [(0, 3), (3, 2), (5, 1)] {
+            let x: Vec<_> = (start * d..(start + t) * d).map(|i| (i as f32 * 0.37).sin()).collect();
+            let got = a.forward_core(&cfg, &x, t, start, &mut fast, &mut lhs, &[], None).unwrap();
+            let want = a.forward_core(&ranked, &x, t, start, &mut full, &mut rhs, &[], None).unwrap();
+            assert_eq!(got, want);
+            assert_eq!(lhs.topk, rhs.topk);
+            assert_eq!(lhs.index_k_src, Some(0));
+            assert!(fast[0].same_as(&full[0]));
+            assert!(fast[0].index_k[..(start + t) * ihd].chunks_exact(ihd).all(|key| key.iter().any(|&v| v != 0.0)));
+            assert_eq!(lhs.candidates.is_empty(), start + t <= cfg.index_topk);
+            assert!(!rhs.candidates.is_empty());
         }
     }
 

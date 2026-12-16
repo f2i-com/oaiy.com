@@ -1252,6 +1252,41 @@ with short prompts, zero prompt tokens reused and both tiers warm.
 | Two new prompts, 112 tokens each | 18.46 tok/s | 19.72 tok/s | 14.30 s | 13.53 s |
 | All 608 generated tokens | 19.08 tok/s | 20.29 tok/s | 44.78 s | 43.02 s |
 
+### Reading longer prompts on the 1214 GGUF
+
+Prompt attention now skips ranking when every visible compressed position
+fits and no candidate block can be excluded. It still produces the keys that
+later tokens will need. For more than 512 rows, all pieces of a layer share
+one upload of the window and compressed keys. On GPUs with 32-lane subgroups,
+each half of a subgroup sums one score in the original reduction order.
+
+The cooperative GGUF kernels can process 32 rows per weight tile when doing
+so saves at least a quarter of the tile decodes. The host groups rows by
+expert in parallel for batches of 128 tokens or more and sums them in
+ascending expert order. It also reuses both residual buffers across layers,
+normalizes each row as it is produced and overlaps the mixing projections
+with device work on batches of at least 32 tokens.
+
+On two RTX 5090s with Q2_K-Fast and the vision projector loaded, the same
+four synthetic ledgers followed the 14 requests above. Both builds used
+the same usage profile and memory budgets, with warm expert tiers and
+no prompt tokens reused. The table measures time to first streamed content,
+including local HTTP overhead. Each build ran once. Compilation overlapped
+part of the reference run, including its longest prompt.
+
+| Input tokens | Previous | Updated | Time saved | Previous input tok/s | Updated input tok/s |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 147 | 3.666 s | 3.334 s | +9.1% | 40.1 | 44.1 |
+| 491 | 8.425 s | 6.928 s | +17.8% | 58.3 | 70.9 |
+| 1,507 | 24.363 s | 21.737 s | +10.8% | 61.9 | 69.3 |
+| 3,583 | 75.314 s | 52.786 s | +29.9% | 47.6 | 67.9 |
+| 5,728 total | 111.768 s | 84.785 s | +24.1% | 51.2 | 67.6 |
+
+All 18 replies matched `1c9fa408` byte for byte at temperature zero. Across
+the 608 tokens generated for the shorter prompts, throughput was 19.92 tok/s,
+compared with 18.94 tok/s for the reference in this run and 20.29 tok/s in
+the earlier run. The idle expert load took 113.4 s, compared with 113.8 s.
+
 ## GGUF checkpoints (2026-10-25)
 
 A GGUF of llama.cpp's `deepseek41` layout loads as the checkpoint does (`dsv41::gguf_file`): its

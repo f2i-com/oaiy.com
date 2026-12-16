@@ -484,6 +484,76 @@ pub(super) fn pass(rec: &mut crate::chain::Recorder<'_>, g: &Group, x: &DeviceVe
     rec.weigh(2.0 * count as f64 * (g.n * g.k) as f64);
 }
 
+/// As `many_order` for both passes, sorting the jobs once instead of sorting every row twice.
+/// Count padded tiles per slot, including repeated jobs for a slot. A 32-row tile decodes
+/// the weights once for two independent 16-row products, but a sparse second half still
+/// costs a full product. Use it when at least a quarter of the weight decodes go away.
+fn prompt_orders(jobs: impl Iterator<Item = (usize, usize)>, max_block: usize) -> (usize, Vec<u32>, Vec<u32>) {
+    let mut start = 0usize;
+    let mut runs: Vec<_> = jobs.map(|(slot, rows)| {
+        let range = start..start + rows;
+        start += rows;
+        (slot, range)
+    }).collect();
+    runs.sort_by_key(|r| r.0);
+    let slots = || runs.chunk_by(|a, b| a.0 == b.0);
+    let mut block = max_block;
+    if max_block == 32 {
+        let (mut small, mut large) = (0usize, 0usize);
+        for same in slots() {
+            let n = same.iter().map(|r| r.1.len()).sum::<usize>();
+            small += n.div_ceil(16);
+            large += n.div_ceil(32);
+        }
+        if 4 * large > 3 * small {
+            block = 16;
+        }
+    }
+    let mut down = Vec::with_capacity(start + runs.len() * (block - 1));
+    let mut gu = Vec::with_capacity(2 * down.capacity());
+    for same in slots() {
+        let at = down.len();
+        for (_, rows) in same {
+            down.extend(rows.clone().map(|i| i as u32));
+        }
+        let end = down.len();
+        down.resize(end.next_multiple_of(block), u32::MAX);
+        for mat in [0, 1] {
+            gu.extend(down[at..end].iter().map(|&r| 2 * r + mat));
+            gu.resize(gu.len().next_multiple_of(block), u32::MAX);
+        }
+    }
+    (block, gu, down)
+}
+
+#[test]
+fn deepseek_slot_prompt_orders_count_tiles_after_grouping() {
+    for (jobs, wide) in [
+        (vec![(2, 2), (0, 16), (3, 3)], 16),
+        (vec![(2, 17), (0, 4), (3, 3), (1, 6)], 16),
+        (vec![(2, 17), (0, 4), (3, 3)], 32),
+        (vec![(2, 80), (0, 4), (3, 3), (1, 6)], 32),
+        (vec![(2, 9), (0, 2), (2, 9)], 32),
+        (vec![(0, 64), (1, 95), (2, 32)], 32),
+    ] {
+        for cap in [FEW_MAX, 16, 32] {
+            let (block, gu, down) = prompt_orders(jobs.iter().copied(), cap);
+            assert_eq!(block, cap.min(wide), "{jobs:?}");
+            let (mut jgu, mut jd) = (Vec::new(), Vec::new());
+            for &(slot, count) in &jobs {
+                let s = slot as u32;
+                for _ in 0..count {
+                    let r = (jd.len() / 2) as u32;
+                    jgu.extend([2 * s, r, 2 * s + 1, r]);
+                    jd.extend([s, r]);
+                }
+            }
+            assert_eq!(gu, many_order(&jgu, block));
+            assert_eq!(down, many_order(&jd, block));
+        }
+    }
+}
+
 impl QuantSlots {
     pub fn slots(&self) -> usize {
         self.slots
@@ -784,7 +854,7 @@ impl QuantSlots {
         }
         let one = rows.iter().all(|&n| n == 1);
         let b = &self.b;
-        let up = |v: &DeviceVec, data: &[u32]| DeviceChain::upload(b, v, &data.iter().map(|&u| f32::from_bits(u)).collect::<Vec<_>>());
+        let up = |v: &DeviceVec, data: &[u32]| DeviceChain::upload(b, v, bytemuck::cast_slice(data));
         let (x, jgu, jd) = (rec.scratch(pairs * h), rec.scratch(4 * pairs), rec.scratch(2 * pairs));
         let (out_gu, act, out_d) = (rec.scratch(2 * pairs * f), rec.scratch(pairs * f), rec.scratch(pairs * h));
         DeviceChain::upload(b, &x, &xs);
@@ -796,9 +866,15 @@ impl QuantSlots {
             swiglu(rec);
             pass(rec, &self.down, &act, &jd, pairs, Order::Jobs, &out_d, self.slots, false);
         } else {
-            // a prompt's rows: each expert's in blocks, its weights decoded once a block (16 rows on the tensor cores)
-            let block = if coop_on(&b.gpu) && std::env::var_os("OAIY_QUANT_MOE_NO_COOP").is_none() { 16 } else { FEW_MAX };
-            let (ogu, od) = (many_order(&jobs_gu, block), many_order(&jobs_d, block));
+            // The 32-row cooperative kernel needs 23,808 bytes of workgroup memory.
+            let cap = if !coop_on(&b.gpu) || std::env::var_os("OAIY_QUANT_MOE_NO_COOP").is_some() {
+                FEW_MAX
+            } else if b.gpu.limits.max_compute_workgroup_storage_size >= 23_808 {
+                32
+            } else {
+                16
+            };
+            let (block, ogu, od) = prompt_orders(jobs.iter().zip(&rows).map(|(&(slot, _), &n)| (slot, n)), cap);
             let (ogv, odv) = (rec.scratch(ogu.len()), rec.scratch(od.len()));
             up(&ogv, &ogu);
             up(&odv, &od);

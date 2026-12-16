@@ -376,7 +376,7 @@ pub fn make_attention_kernels(b: &WgpuBackend) {
         scores,
         parts,
         join,
-        ("ds-attend-rows", attend::DS_ATTEND_ROWS),
+        attend::attend_rows_kernel(b.gpu.subgroups32()),
         ("ds-hc-mix", attend::DS_HC_MIX),
         ("exl3-rmsnorm-host", NORM_AS_HOST),
     ];
@@ -648,7 +648,8 @@ fn run_parts<'a>(b: &'a WgpuBackend, steps: &[ProgramStep<'_>], reads: &[(usize,
                 let sink = norm_weights[i].as_ref().expect("its sink");
                 let words = [*dim as u32, *heads as u32, *len as u32, *tokens as u32, scale.to_bits()];
                 let grid = ((heads / attend::ATTEND_ROWS_HEADS) as u32, (*tokens as u32).min(65535), (*tokens as u32).div_ceil(65535));
-                rec.dispatch_wide("ds-attend-rows", attend::DS_ATTEND_ROWS, [&buf(v(*q)), &buf(v(*kv)), &buf(v(*idxs)), &dummy, &dummy, &buf(sink), &buf(v(i)), &drw], &words, grid);
+                let (name, source) = attend::attend_rows_kernel(b.gpu.subgroups32());
+                rec.dispatch_wide(name, source, [&buf(v(*q)), &buf(v(*kv)), &buf(v(*idxs)), &dummy, &dummy, &buf(sink), &buf(v(i)), &drw], &words, grid);
             }
         }
     };

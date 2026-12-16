@@ -3,13 +3,27 @@
 
 use crate::dsv41::formats::to_bf16;
 
+/// The same reduction order for a single row and a batch.
+fn rms_scale(row: &[f32], eps: f32) -> f32 {
+    let var = row.iter().map(|v| v * v).sum::<f32>() / row.len() as f32;
+    1.0 / (var + eps).sqrt()
+}
+
+/// Normalize a collapsed residual while the row is still local to its worker.
+pub(super) fn rmsnorm_row(row: &mut [f32], w: &[f32], eps: f32) {
+    assert_eq!(row.len(), w.len());
+    let r = rms_scale(row, eps);
+    for (v, g) in row.iter_mut().zip(w) {
+        *v = to_bf16(g * (*v * r));
+    }
+}
+
 /// Reference `RMSNorm`: `bf16(w * (x * rsqrt(mean(x^2) + eps)))` per row of `d`.
 pub fn rmsnorm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
     let d = w.len();
     let mut out = Vec::with_capacity(x.len());
     for row in x.chunks_exact(d) {
-        let var = row.iter().map(|v| v * v).sum::<f32>() / d as f32;
-        let r = 1.0 / (var + eps).sqrt();
+        let r = rms_scale(row, eps);
         out.extend(row.iter().zip(w).map(|(v, g)| to_bf16(g * (v * r))));
     }
     out

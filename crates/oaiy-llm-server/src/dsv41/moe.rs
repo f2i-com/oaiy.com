@@ -12,6 +12,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use oaiy_engine::ecache::{Ecache, HostLease};
 use oaiy_engine::store::WeightStore;
 use oaiy_engine::{Error, Result};
+use rayon::prelude::*;
 
 use crate::dsv41::config::Config;
 use crate::dsv41::expert::Evicted;
@@ -505,11 +506,46 @@ fn gather_rows<'a>(routes: &[Route], used: &[u32], x: &'a [f32], d: usize) -> Ve
         for (&e, &weight) in route.experts.iter().zip(&route.weights) {
             let (toks, xs, ws) = &mut gathered[indices[e as usize]];
             toks.push(i);
-            xs.to_mut().extend_from_slice(&x[i * d..(i + 1) * d]);
+            if routes.len() < PARALLEL_ROWS {
+                xs.to_mut().extend_from_slice(&x[i * d..(i + 1) * d]);
+            }
             ws.push(weight);
         }
     }
+    if routes.len() >= PARALLEL_ROWS {
+        gathered.par_iter_mut().for_each(|(toks, xs, _)| {
+            let xs = xs.to_mut();
+            for &i in toks.iter() {
+                xs.extend_from_slice(&x[i * d..(i + 1) * d]);
+            }
+        });
+    }
     gathered
+}
+
+// Six routes at 5,120 floats each are 15 MiB of copies either way at 128 rows.
+// Keep the small path free of worker dispatch and per-row bookkeeping.
+const PARALLEL_ROWS: usize = 128;
+
+/// Group references, not copies, to the routed outputs. Each token still sums its
+/// experts in ascending id order and rounds just once after the shared expert.
+fn combine_rows(y: &mut [f32], outs: &[(Vec<usize>, Vec<f32>)], shared: &[f32], d: usize, k: usize) {
+    let mut rows: Vec<_> = (0..y.len() / d).map(|_| Vec::with_capacity(k)).collect();
+    for (toks, out) in outs {
+        for (j, &i) in toks.iter().enumerate() {
+            rows[i].push(&out[j * d..(j + 1) * d]);
+        }
+    }
+    y.par_chunks_mut(d).zip(rows.par_iter()).zip(shared.par_chunks(d)).for_each(|((dst, row), extra)| {
+        for &src in row {
+            for (acc, v) in dst.iter_mut().zip(src) {
+                *acc += v;
+            }
+        }
+        for (acc, v) in dst.iter_mut().zip(extra) {
+            *acc = to_bf16(*acc + v);
+        }
+    });
 }
 
 impl Moe {
@@ -860,20 +896,24 @@ impl Moe {
                 gathered.into_iter().zip(done).map(|((toks, _, _), out)| (toks, out)).collect()
             }
         };
-        for (toks, out) in outs {
-            for (j, &i) in toks.iter().enumerate() {
-                for (acc, v) in y[i * d..(i + 1) * d].iter_mut().zip(&out[j * d..(j + 1) * d]) {
-                    *acc += v;
-                }
-            }
-        }
         let shared = match (shared_whole, shared_parts) {
             (Some(shared), _) => shared,
             (None, Some((gate, up))) => self.shared_forward(cfg, &gate, &up, t),
             (None, None) => unreachable!("the shared expert is made one way or the other"),
         };
-        for (acc, v) in y.iter_mut().zip(shared) {
-            *acc = to_bf16(*acc + v);
+        if t >= PARALLEL_ROWS {
+            combine_rows(&mut y, &outs, &shared, d, routes[0].experts.len());
+        } else {
+            for (toks, out) in outs {
+                for (j, &i) in toks.iter().enumerate() {
+                    for (acc, v) in y[i * d..(i + 1) * d].iter_mut().zip(&out[j * d..(j + 1) * d]) {
+                        *acc += v;
+                    }
+                }
+            }
+            for (acc, v) in y.iter_mut().zip(shared) {
+                *acc = to_bf16(*acc + v);
+            }
         }
         Ok((y, routes))
     }
@@ -1126,6 +1166,24 @@ mod routing_tests {
                 assert_eq!(got.weights, expected);
             }
         }
+    }
+
+    #[test]
+    fn prompt_rows_keep_expert_order_and_add_shared_last() {
+        let n = PARALLEL_ROWS + 1;
+        let x: Vec<_> = (0..n * 3).map(|i| i as f32).collect();
+        let routes: Vec<_> = (0..n).map(|i| Route { experts: vec![7, 4, (i % 2) as u32], weights: vec![1.0; 3] }).collect();
+        let rows = gather_rows(&routes, &[0, 1, 4, 7], &x, 3);
+        let mut outs = Vec::new();
+        for ((toks, xs, _), v) in rows.into_iter().zip([1e16, 1e16, -1e16, 1.0]) {
+            for (row, &i) in xs.chunks_exact(3).zip(&toks) {
+                assert_eq!(row, &x[i * 3..i * 3 + 3]);
+            }
+            outs.push((toks, vec![v; xs.len()]));
+        }
+        let mut y = vec![0.0; x.len()];
+        combine_rows(&mut y, &outs, &x, 3, 3);
+        assert_eq!(y, x.iter().map(|v| to_bf16(1.0 + v)).collect::<Vec<_>>());
     }
 
     #[test]

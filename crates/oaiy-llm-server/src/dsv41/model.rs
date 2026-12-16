@@ -17,8 +17,8 @@ use crate::dsv41::engram::{Engram, NgramHasher};
 use crate::dsv41::expert::{ExpertFormat, SafetensorsExpertStore};
 use crate::dsv41::hc::{self, HcParams, Mix, HC};
 use crate::dsv41::linear::{load_vec, Out, Weight};
-use crate::dsv41::moe::{Experts, Moe, Route};
-use crate::dsv41::ops::{rmsnorm, Rope};
+use crate::dsv41::moe::{Experts, Moe};
+use crate::dsv41::ops::{rmsnorm, rmsnorm_row, Rope};
 use crate::dsv41::safetensors::StIndex;
 
 pub struct ModelOptions {
@@ -440,6 +440,8 @@ impl Model {
                 None => None,
             });
         }
+        // Keep both residual buffers across the layers. At 4,096 rows each is 320 MiB.
+        let mut intermediate = Vec::new();
         for l in 0..self.cfg.n_layers {
             if let (Some(teach), true) = (teacher, l > 0) {
                 let (th, tp) = teach(l)?;
@@ -465,13 +467,12 @@ impl Model {
                     }
                 }
             }
-            let (out, next_pre, _routes) = self.block(l, &h, t, start_pos, &pre_mix, on_device, trace)?;
+            let next_pre = self.block(l, &mut h, &mut intermediate, t, start_pos, &pre_mix, on_device, trace)?;
             // Let the refill thread finish transfers as subsequent layers run. Waiting for
             // a whole pass would exhaust the small pool of device readback buffers.
             if matches!(self.experts.format, ExpertFormat::Gguf { .. }) {
                 self.experts.settle_tiers();
             }
-            h = out;
             pre_mix = next_pre;
             trace(&format!("layer{l:02}.out"), &h);
             trace(&format!("layer{l:02}.pre_mix"), &pre_mix.iter().flatten().copied().collect::<Vec<_>>());
@@ -506,17 +507,18 @@ impl Model {
     /// One `Block`: attention and MoE, each between `hc_pre` and `hc_post`.
     /// The mix a sublayer computes is used by the next one, so this returns
     /// the FFN's `pre` for the next block's attention.
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments)]
     fn block(
         &mut self,
         l: usize,
-        h: &[f32],
+        stream: &mut [f32],
+        intermediate: &mut Vec<f32>,
         t: usize,
         start_pos: usize,
         pre_mix: &[[f32; HC]],
         on_device: bool,
         trace: Trace<'_>,
-    ) -> Result<(Vec<f32>, Vec<[f32; HC]>, Vec<Route>)> {
+    ) -> Result<Vec<[f32; HC]>> {
         use crate::dsv41::linear::Step;
         let Model { cfg, layers, states, shared, experts, device_mixing, attend, attend_check, attend_found, image_mask, .. } = self;
         let image = (!image_mask.is_empty()).then_some(&image_mask[..]);
@@ -526,8 +528,9 @@ impl Model {
         let tok = |i: usize| i * HC * d..(i + 1) * HC * d;
         // Each token's mixing on its own, so spread over the threads: the same results. One by one, a 2,000-token
         // prompt's dot products alone took 29 s (24 of HC * dim a token, twice a layer; `hc`'s timing test).
+        let (iters, hc_eps) = (cfg.hc_sinkhorn_iters, cfg.hc_eps);
         let mixes = |x: &[f32], p: &HcParams| -> Vec<Mix> {
-            let mix = |i| hc::mixes(&x[tok(i)], p, eps, cfg.hc_sinkhorn_iters, cfg.hc_eps);
+            let mix = |i| hc::mixes(&x[tok(i)], p, eps, iters, hc_eps);
             if t == 1 { vec![mix(0)] } else { (0..t).into_par_iter().map(mix).collect() }
         };
 
@@ -540,7 +543,8 @@ impl Model {
         let caches = attend.as_ref().filter(|_| t > 1);
         let attend = attend.as_ref().filter(|_| on_device);
         let check = *attend_check;
-        std::thread::scope(|scope| {
+        let (h1, m, ffn_mix) = std::thread::scope(|scope| -> Result<_> {
+            let h = &*stream;
             if t >= crate::dsv41::moe::PREFETCH_TOKENS {
                 let stop = &stop;
                 scope.spawn(move || experts.prefetch(l as u32, n_experts, stop));
@@ -549,10 +553,15 @@ impl Model {
             // attention's projections of x, the router's), the host making only their cheap tail; else all of it here.
             let (side_attn, side_ffn) = if t == 1 && *device_mixing { (ly.hc_attn.on_device(), ly.hc_ffn.on_device()) } else { (None, None) };
             let mixing = std::time::Instant::now();
-            let attn_mix_here = side_attn.is_none().then(|| mixes(h, &ly.hc_attn));
-            let collapsed = token_rows(t, d, |i, row| hc::pre_into(&h[tok(i)], &pre_mix[i], row));
+            // The coefficients only take effect *after* attention or MoE. For a batch
+            // let the CPU compute them while the device works on the same sublayer.
+            let overlap = t >= 32 && caches.is_some();
+            let pending = overlap.then(|| scope.spawn(|| mixes(h, &ly.hc_attn)));
+            let x = token_rows(t, d, |i, row| {
+                hc::pre_into(&h[tok(i)], &pre_mix[i], row);
+                rmsnorm_row(row, &ly.attn_norm, eps);
+            });
             crate::dsv41::profile::add(crate::dsv41::profile::Part::Mixing, mixing);
-            let x = rmsnorm(&collapsed, &ly.attn_norm, eps);
             let mut foretold = None;
             let tail = match (attend, side_attn, side_ffn) {
                 // A decode step's attention on the device: there, with its mixing, its output and the router's call, in
@@ -582,7 +591,10 @@ impl Model {
                     let foretell = t == 1 && matches!(router, crate::dsv41::linear::Weight::Device { .. }) && *FORETELL.get_or_init(|| std::env::var("OAIY_DSV41_FORETELL").as_deref() == Ok("1"));
                     // (the stream as the attention takes it, normed as the FFN norms its own input: the router's way of
                     // seeing it)
-                    let ffn_seen = foretell.then(|| rmsnorm(&collapsed, &ly.ffn_norm, eps));
+                    let ffn_seen = foretell.then(|| {
+                        let collapsed = hc::pre(h, &pre_mix[0]);
+                        rmsnorm(&collapsed, &ly.ffn_norm, eps)
+                    });
                     let mut sides: Vec<(&crate::dsv41::linear::Weight, &[f32])> = side_attn.map(|w| (w, h)).into_iter().collect();
                     if let Some(seen) = &ffn_seen {
                         sides.push((router, &seen[..]));
@@ -594,9 +606,10 @@ impl Model {
                     foretold = foretell.then(|| made_sides.pop().expect("the foretelling router's logits"));
                     let attn_proj = made_sides.pop();
                     let mixing = std::time::Instant::now();
-                    let attn_mix = match (attn_mix_here, attn_proj) {
-                        (Some(m), _) => m,
-                        (None, proj) => vec![hc::mixes_of(&proj.expect("the attention's mixing projection"), h, &ly.hc_attn, eps, cfg.hc_sinkhorn_iters, cfg.hc_eps)],
+                    let attn_mix = match (pending, attn_proj) {
+                        (Some(job), _) => job.join().expect("attention mixing"),
+                        (None, Some(proj)) => vec![hc::mixes_of(&proj, h, &ly.hc_attn, eps, iters, hc_eps)],
+                        (None, None) => mixes(h, &ly.hc_attn),
                     };
                     crate::dsv41::profile::add(crate::dsv41::profile::Part::Mixing, mixing);
                     if let Some((dc, got)) = checked {
@@ -626,18 +639,28 @@ impl Model {
                         None => {
                             let a = if projected { o } else { ly.attn.output(cfg, &o, t) };
                             let mixing = std::time::Instant::now();
-                            let h1 = token_rows(t, HC * d, |i, row| hc::post_into(&a[i * d..(i + 1) * d], &h[tok(i)], &attn_mix[i], row));
-                            let x = token_rows(t, d, |i, row| hc::pre_into(&h1[tok(i)], &attn_mix[i].pre, row));
+                            let mut h1 = std::mem::take(intermediate);
+                            h1.resize(t * HC * d, 0.0);
+                            fill_rows(&mut h1, HC * d, |i, row| hc::post_into(&a[i * d..(i + 1) * d], &h[tok(i)], &attn_mix[i], row));
+                            let x = token_rows(t, d, |i, row| {
+                                hc::pre_into(&h1[tok(i)], &attn_mix[i].pre, row);
+                                rmsnorm_row(row, &ly.ffn_norm, eps);
+                            });
                             crate::dsv41::profile::add(crate::dsv41::profile::Part::Mixing, mixing);
-                            let x = rmsnorm(&x, &ly.ffn_norm, eps);
                             LayerTail::Host { a, h1, x }
                         }
                     }
                 }
             };
+            let mut ffn_mix_here = None;
             let (a, h1, m, routes, ffn_proj) = match tail {
                 LayerTail::Host { a, h1, x } => {
-                    let (m, routes, proj) = ly.moe.forward_side(cfg, &x, t, experts, side_ffn.map(|w| (w, &h1[..])), image)?;
+                    let (m, routes, proj) = std::thread::scope(|scope| {
+                        let pending = overlap.then(|| scope.spawn(|| mixes(&h1, &ly.hc_ffn)));
+                        let result = ly.moe.forward_side(cfg, &x, t, experts, side_ffn.map(|w| (w, &h1[..])), image);
+                        ffn_mix_here = pending.map(|job| job.join().expect("FFN mixing"));
+                        result
+                    })?;
                     (a, h1, m, routes, proj)
                 }
                 LayerTail::Whole([a, h1, x, logits, proj, shared]) => {
@@ -661,10 +684,10 @@ impl Model {
                 }
             };
             trace(&format!("layer{l:02}.attn_out"), &a);
-            let ffn_mix_here = side_ffn.is_none().then(|| mixes(&h1, &ly.hc_ffn));
             let ffn_mix = match (ffn_mix_here, ffn_proj) {
                 (Some(m), _) => m,
-                (None, proj) => vec![hc::mixes_of(&proj.expect("the router's mixing projection"), &h1, &ly.hc_ffn, eps, cfg.hc_sinkhorn_iters, cfg.hc_eps)],
+                (None, Some(proj)) => vec![hc::mixes_of(&proj, &h1, &ly.hc_ffn, eps, iters, hc_eps)],
+                (None, None) => mixes(&h1, &ly.hc_ffn),
             };
             if let (Some(logits), Some(r)) = (&foretold, routes.first()) {
                 crate::dsv41::profile::foretold(&r.experts, &ly.moe.ranked(logits, 8));
@@ -672,11 +695,13 @@ impl Model {
             trace(&format!("layer{l:02}.moe_out"), &m);
             trace(&format!("layer{l:02}.route_ids"), &routes.iter().flat_map(|r| r.experts.iter().map(|&e| e as f32)).collect::<Vec<_>>());
             trace(&format!("layer{l:02}.route_w"), &routes.iter().flat_map(|r| r.weights.iter().copied()).collect::<Vec<_>>());
-            let mixing = std::time::Instant::now();
-            let h2 = token_rows(t, HC * d, |i, row| hc::post_into(&m[i * d..(i + 1) * d], &h1[tok(i)], &ffn_mix[i], row));
-            crate::dsv41::profile::add(crate::dsv41::profile::Part::Mixing, mixing);
-            Ok((h2, ffn_mix.iter().map(|m| m.pre).collect(), routes))
-        })
+            Ok((h1, m, ffn_mix))
+        })?;
+        let mixing = std::time::Instant::now();
+        fill_rows(stream, HC * d, |i, row| hc::post_into(&m[i * d..(i + 1) * d], &h1[tok(i)], &ffn_mix[i], row));
+        *intermediate = h1;
+        crate::dsv41::profile::add(crate::dsv41::profile::Part::Mixing, mixing);
+        Ok(ffn_mix.iter().map(|m| m.pre).collect())
     }
 }
 
@@ -810,12 +835,16 @@ fn compare_check(found: &mut AttendCheck, cfg: &Config, ly: &Layer, dc: &DeviceC
 /// so it can fill the result in place without a gather or a second copy.
 fn token_rows(t: usize, width: usize, fill: impl Fn(usize, &mut [f32]) + Sync) -> Vec<f32> {
     let mut rows = vec![0.0; t * width];
-    if t == 1 {
-        fill(0, &mut rows);
+    fill_rows(&mut rows, width, fill);
+    rows
+}
+
+fn fill_rows(rows: &mut [f32], width: usize, fill: impl Fn(usize, &mut [f32]) + Sync) {
+    if rows.len() == width {
+        fill(0, rows);
     } else {
         rows.par_chunks_mut(width).enumerate().for_each(|(i, row)| fill(i, row));
     }
-    rows
 }
 
 #[test]
@@ -831,7 +860,14 @@ fn residual_rows_keep_the_token_order_and_rounding() {
         let h: Vec<_> = (0..t * HC * d).map(|i| to_bf16((i % 139) as f32 / 23.0 - 3.0)).collect();
         let token = |i| &h[i * HC * d..(i + 1) * HC * d];
         let x = token_rows(t, d, |i, row| hc::pre_into(token(i), &mix.pre, row));
-        let y = token_rows(t, HC * d, |i, row| hc::post_into(&x[i * d..(i + 1) * d], token(i), &mix, row));
+        let mut y = vec![f32::NAN; t * HC * d];
+        fill_rows(&mut y, HC * d, |i, row| hc::post_into(&x[i * d..(i + 1) * d], token(i), &mix, row));
+        let w: Vec<_> = (0..d).map(|i| (i as f32 - 7.0) / 17.0).collect();
+        let normalized = token_rows(t, d, |i, row| {
+            hc::pre_into(token(i), &mix.pre, row);
+            rmsnorm_row(row, &w, 1e-6);
+        });
+        assert_eq!(normalized, rmsnorm(&x, &w, 1e-6));
         for i in 0..t {
             for k in 0..d {
                 let v = |r: usize| token(i)[r * d + k];

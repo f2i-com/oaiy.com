@@ -957,9 +957,9 @@ pub(super) const ATTEND_ROWS_HEADS: usize = 8;
 /// device's own) and their sum in order with the sink's, the rows' sum by the weights rounded to bf16 in order, over the
 /// sum correctly rounded and rounded to bf16. `p[0]` = (dim, heads, len, tokens), `p[1]` = (the scale's bits). Up to 640
 /// positions a token and 512 a row (the host's window and picks: 128 and 512).
-pub(super) const DS_ATTEND_ROWS: &str = concat!(
-    exact_fns!(),
-    r#"
+macro_rules! prompt_attention {
+    ($entry:literal, $reduce:literal, $sync:literal) => {
+        concat!(exact_fns!(), r#"
 @group(0) @binding(0) var<storage, read> q: array<f32>;
 @group(0) @binding(1) var<storage, read> kv: array<f32>;
 @group(0) @binding(2) var<storage, read> idxs: array<u32>;
@@ -978,8 +978,7 @@ var<workgroup> cnt: array<u32, 256>;
 var<workgroup> part: array<f32, 256>;
 var<workgroup> stat: array<f32, 16>;
 
-@compute @workgroup_size(256)
-fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t: u32) {
+"#, $entry, r#"
     let dim = p[0].x;
     let heads = p[0].y;
     let len = p[0].z;
@@ -1034,19 +1033,10 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
             }
         }
         for (var h = 0u; h < HG; h++) {
-            part[t] = acc[h];
-            workgroupBarrier();
-            if (lane == 0u && e < total) {
-                var l = array<f32, 16>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-                for (var i = 0u; i < 16u; i++) { l[i] = part[t + i]; }
-                for (var width = 8u; width > 0u; width = width / 2u) {
-                    for (var i = 0u; i < width; i++) { l[i] += l[i + width]; }
-                }
-                sc[h * MOST + e] = l[0] * bitcast<f32>(p[1].x);
-            }
-            workgroupBarrier();
+"#, $reduce, r#"
         }
     }
+"#, $sync, r#"
     // each head's largest score (32 threads a head), its weights, and their sum in order with the sink's
     let hh = t / 32u;
     let tl = t % 32u;
@@ -1083,8 +1073,62 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
         }
     }
 }
+"#)
+    };
+}
+
+const DS_ATTEND_ROWS: &str = prompt_attention!(
+    r#"
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t: u32) {
+"#,
+    r#"
+            part[t] = acc[h];
+            workgroupBarrier();
+            if (lane == 0u && e < total) {
+                var l = array<f32, 16>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+                for (var i = 0u; i < 16u; i++) { l[i] = part[t + i]; }
+                for (var width = 8u; width > 0u; width = width / 2u) {
+                    for (var i = 0u; i < width; i++) { l[i] += l[i + width]; }
+                }
+                sc[h * MOST + e] = l[0] * bitcast<f32>(p[1].x);
+            }
+            workgroupBarrier();
+"#,
+    ""
+);
+
+// Each half of the subgroup scores its own position. Match the shared tree's addition
+// order, including when only one half has a valid row. No other subgroup consumes the
+// scores until softmax, so a single barrier after the entire score loop suffices.
+const DS_ATTEND_ROWS_32: &str = prompt_attention!(
+    r#"
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(subgroup_id) sg: u32, @builtin(subgroup_invocation_id) id: u32) {
+    let t = sg * 32u + id;
+"#,
+    r#"
+            var sum = acc[h];
+            sum += subgroupShuffleXor(sum, 8u);
+            sum += subgroupShuffleXor(sum, 4u);
+            sum += subgroupShuffleXor(sum, 2u);
+            sum += subgroupShuffleXor(sum, 1u);
+            if (lane == 0u && e < total) {
+                sc[h * MOST + e] = sum * bitcast<f32>(p[1].x);
+            }
+"#,
+    r#"
+    workgroupBarrier();
 "#
 );
+
+pub(super) fn attend_rows_kernel(subgroups32: bool) -> (&'static str, &'static str) {
+    if subgroups32 {
+        ("ds-attend-rows-32", DS_ATTEND_ROWS_32)
+    } else {
+        ("ds-attend-rows", DS_ATTEND_ROWS)
+    }
+}
 
 /// `HcMix`'s kernel, one thread: the host's `mixes_of` of one token's stream from its 24 projections and its sum of
 /// squares (the host's, the word `p[1].x` of the step's words): the scale the reciprocal square root of its mean

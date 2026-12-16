@@ -254,6 +254,22 @@ fn deepseek_rope_runs_after_attention_warmup() {
     assert_eq!(got[0], [-2.0, 1.0, 3.0, 4.0]);
 }
 
+fn attention_values(b: &WgpuBackend) -> impl FnMut(usize) -> DeviceVec + '_ {
+    let mut seed = 0x354a_75b9u32;
+    move |len: usize| {
+        let bits: Vec<u32> = (0..len)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                // Signed bf16 values spanning 16 binades, so the order of the adds matters.
+                (seed & 0x807f_0000) | ((114 + seed % 16) << 23)
+            })
+            .collect();
+        b.vec_of_bytes(bytemuck::cast_slice(&bits))
+    }
+}
+
 /// Compare raw scores, chunk sums, weighted values and the rounded output, bit for bit.
 /// Include empty rows within a subgroup, a wrapped window, and every supported head dimension.
 #[test]
@@ -265,19 +281,7 @@ fn deepseek_attention_subgroup_scores_match_the_workgroup_tree_bit_for_bit() {
         return;
     }
     let (heads, win, rows) = (5usize, 128usize, 512usize);
-    let mut seed = 0x354a_75b9u32;
-    let mut values = |len: usize| {
-        let bits: Vec<u32> = (0..len)
-            .map(|_| {
-                seed ^= seed << 13;
-                seed ^= seed >> 17;
-                seed ^= seed << 5;
-                // Signed bf16 values spanning 16 binades, so the order of the adds matters.
-                (seed & 0x807f_0000) | ((114 + seed % 16) << 23)
-            })
-            .collect();
-        b.vec_of_bytes(bytemuck::cast_slice(&bits))
-    };
+    let mut values = attention_values(&b);
     let picks: Vec<u32> = (0..rows as u32).map(|i| if i % 7 == 0 { u32::MAX } else { i * 73 % rows as u32 }).collect();
     let idx = b.vec_of_bytes(bytemuck::cast_slice(&picks));
     let sink = b.vec_of_bytes(bytemuck::cast_slice(&[0.0f32, 0.125, -1.0, 2.0, -0.5]));
@@ -311,6 +315,55 @@ fn deepseek_attention_subgroup_scores_match_the_workgroup_tree_bit_for_bit() {
             }
             assert!(got[2][..heads * attend::ATTEND_MOST].contains(&f32::NEG_INFINITY));
             assert!(got[3].iter().any(|v| v.is_finite() && *v != 0.0));
+        }
+    }
+}
+
+/// Prompt attention scores two positions per subgroup, including partial pairs and
+/// partial workgroups. Compare the rounded output of both kernels for every head.
+#[test]
+fn deepseek_prompt_attention_subgroups_match_the_workgroup_tree_bit_for_bit() {
+    use ggml_rs::ChainRecorder;
+    let Some(b) = backend() else { return };
+    if !b.gpu.subgroups32() {
+        eprintln!("skipping the 32-lane prompt comparison on a device without 32-lane subgroups");
+        return;
+    }
+    let (heads, tokens, rows) = (16usize, 8usize, attend::ATTEND_MOST);
+    let mut values = attention_values(&b);
+    let sinks: Vec<f32> = (0..heads).map(|h| h as f32 * 0.1 - 0.75).collect();
+    let sink = b.vec_of_bytes(bytemuck::cast_slice(&sinks));
+    let buf = |v: &DeviceVec| v.inner.downcast_ref::<wgpu::Buffer>().unwrap().clone();
+    let (dummy, drw) = (b.gpu.dummy().clone(), b.gpu.dummy_rw().clone());
+    let grid = ((heads / attend::ATTEND_ROWS_HEADS) as u32, tokens as u32, 1);
+    for dim in [128, 256, 384, 512] {
+        let (q, kv) = (values(tokens * heads * dim), values(rows * dim));
+        for len in [17, rows] {
+            let mut picks = vec![u32::MAX; tokens * len];
+            for (tok, row) in picks.chunks_exact_mut(len).enumerate() {
+                let visible = [1, 2, 15, 16, 17, 127, len, len][tok];
+                for (e, r) in row.iter_mut().take(visible).enumerate() {
+                    if tok != 6 || e % 7 != 0 {
+                        *r = ((e * 73 + tok * 19) % rows) as u32;
+                    }
+                }
+            }
+            let idx = b.vec_of_bytes(bytemuck::cast_slice(&picks));
+            let params = [dim as u32, heads as u32, len as u32, tokens as u32, (dim as f32).powf(-0.5).to_bits()];
+            let mut rec = crate::chain::Recorder::new(&b);
+            for subgroup in [false, true] {
+                let out = b.vec_of_bytes(bytemuck::cast_slice(&vec![f32::NAN; tokens * heads * dim]));
+                let (name, source) = attend::attend_rows_kernel(subgroup);
+                let bindings = [&buf(&q), &buf(&kv), &buf(&idx), &dummy, &dummy, &buf(&sink), &buf(&out), &drw];
+                rec.dispatch_wide(name, source, bindings, &params, grid);
+                rec.read(&out);
+            }
+            let got = Box::new(rec).finish();
+            for (i, (&a, &s)) in got[0].iter().zip(&got[1]).enumerate() {
+                assert!(s.is_finite(), "unwritten or invalid value at {i}");
+                assert_eq!(a.to_bits(), s.to_bits(), "dim {dim}, len {len}, offset {i}");
+            }
+            assert!(got[1].iter().any(|v| *v != 0.0));
         }
     }
 }
