@@ -46,7 +46,10 @@ pub(crate) fn write_with(queue: &wgpu::Queue, buffer: &wgpu::Buffer, offset: u64
     if each >= len {
         write(0);
     } else {
-        rayon::scope(|s| {
+        // Keep the scope on the submitting thread. A Rayon worker running
+        // the scope could steal an unrelated card job while waiting for its
+        // children, even one blocked on a lock held by this caller.
+        rayon::in_place_scope(|s| {
             for at in (0..len).step_by(each) {
                 s.spawn(move |_| write(at));
             }

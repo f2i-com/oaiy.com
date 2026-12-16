@@ -185,17 +185,25 @@ impl Slots {
         }
     }
 
-    fn begin(&self, jobs: &[(usize, &[f32])], limit: f32) -> SlotsBegun<'_> {
-        match self {
-            Slots::Exl3(s) => Exl3Slots::begin_many(&[(s, jobs)], limit),
-            Slots::Quant(s) => QuantSlots::begin_many(&[(s, jobs)], limit),
-        }
-    }
-
     /// `parts` (sets of slots on one card, all of one kind) begun in one recording.
-    fn begin_many<'a>(parts: &[(&'a Slots, &[(usize, &[f32])])], limit: f32) -> SlotsBegun<'a> {
+    fn begin_many<'a, 'w>(parts: &[(&'a Slots, &[(usize, &[f32])])], limit: f32, weights: impl FnOnce() -> Vec<Vec<&'w [f32]>>) -> SlotsBegun<'a> {
+        if let [(s, jobs)] = parts {
+            match s {
+                Slots::Exl3(s) => return Exl3Slots::begin_many(&[(s, jobs)], limit),
+                Slots::Quant(s) if jobs.len() <= 8 && jobs.iter().all(|(_, x)| x.len() == crate::dsv41::expert::DIM) => {
+                    return QuantSlots::begin_many(&[(s, jobs)], limit);
+                }
+                _ => {}
+            }
+        }
         if parts.iter().all(|(s, _)| matches!(s, Slots::Quant(_))) {
             let these: Vec<(&'a QuantSlots, &[(usize, &[f32])])> = parts.iter().map(|&(s, j)| (if let Slots::Quant(s) = s { s } else { unreachable!("matched") }, j)).collect();
+            // A prompt sends each row through six experts. For large batches
+            // apply its route weights before readback to halve the transfer.
+            // Keep the small calls on their original one-row recipes.
+            if these.iter().flat_map(|(_, jobs)| jobs.iter()).map(|(_, x)| x.len()).sum::<usize>() >= 1 << 18 {
+                return QuantSlots::begin_many_weighted(&these, limit, &weights());
+            }
             return QuantSlots::begin_many(&these, limit);
         }
         let these: Vec<(&'a Exl3Slots, &[(usize, &[f32])])> = parts.iter().map(|&(s, j)| (if let Slots::Exl3(s) = s { s } else { unreachable!("a card's slots are of one kind") }, j)).collect();
@@ -305,6 +313,7 @@ struct Placement {
     /// A GGUF's current layer's routed experts. A prompt may still be submitting their held jobs while its
     /// scratch jobs finish. Empty on EXL3, whose host promoter runs across layers.
     routed: Vec<bool>,
+    routed_layer: Option<u32>,
     /// Reconsider the number of duplicate records only when the host budget changes.
     planned_bytes: usize,
     recent: Option<Recent>,
@@ -623,7 +632,7 @@ impl WgpuExl3Experts {
         let keys: Vec<Vec<Option<(u32, u32)>>> = pools.iter().map(|p| if p.scratch { Vec::new() } else { vec![None; p.slots.slots()] }).collect();
         let free = keys.iter().map(Vec::len).collect();
         let routed = if gguf { vec![false; per_layer] } else { Vec::new() };
-        let placed = RwLock::new(Placement { at: HashMap::new(), keys, free, routed, planned_bytes: 0, recent: None });
+        let placed = RwLock::new(Placement { at: HashMap::new(), keys, free, routed, routed_layer: None, planned_bytes: 0, recent: None });
         let uses = (0..layouts.len() * per_layer).map(|_| AtomicU32::new(0)).collect();
         let rates = cards.iter().map(|_| AtomicU64::new(RATE_GUESS.to_bits())).collect();
         let peaks = cards.iter().map(|_| AtomicU64::new(RATE_GUESS.to_bits())).collect();
@@ -675,6 +684,22 @@ impl WgpuExl3Experts {
 
     fn placement(&self) -> std::sync::RwLockReadGuard<'_, Placement> {
         self.placed.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// GGUF's holds() pins routed experts until the next layer. Snapshot their
+    /// locations and unlock before any uploads can wait on Rayon. Otherwise a
+    /// worker waiting for the upload may steal a scratch job that needs the
+    /// write lock in keep(), blocking the upload it was meant to finish.
+    /// Unpinned jobs and EXL3's background promotions still need the guard
+    /// until submission so the queue reads each slot before its replacement.
+    fn held_places(&self, layer: u32, experts: impl Iterator<Item = u32>) -> (Vec<(usize, usize)>, Option<std::sync::RwLockReadGuard<'_, Placement>>) {
+        let placed = self.placement();
+        let mut pinned = placed.routed_layer == Some(layer);
+        let places = experts.map(|e| {
+            pinned &= placed.routed.get(e as usize).copied().unwrap_or(false);
+            *placed.at.get(&(layer, e)).expect("a held expert")
+        }).collect();
+        (places, (!pinned).then_some(placed))
     }
 
     pub(crate) fn is_gguf(&self) -> bool {
@@ -1149,7 +1174,7 @@ impl WgpuExl3Experts {
             let these: Vec<(usize, &[f32])> = group.iter().zip(&at).map(|(&i, &s)| (s, jobs[i].x)).collect();
             // The queue reads these slots before any copies submitted by keep. Do the host
             // bookkeeping while the card computes, still holding the scratch lock throughout.
-            let call = pool.slots.begin(&these, limit);
+            let call = Slots::begin_many(&[(&pool.slots, &these)], limit, || vec![group.iter().map(|&i| jobs[i].weights).collect()]);
             for (&i, &s) in group.iter().zip(&at) {
                 if self.keep(layer, jobs[i].expert, (p, s)) && self.is_gguf() {
                     // Reclaim a duplicate before evicting a scratch-only expert. Its bytes
@@ -1157,9 +1182,10 @@ impl WgpuExl3Experts {
                     held.used[s] = 0;
                 }
             }
+            let weighted = call.weighted();
             let ys = call.finish().pop().expect("one set of scratch slots");
             for (y, &i) in ys.into_iter().zip(group) {
-                out.push((i, weighed(y, jobs[i].weights)));
+                out.push((i, if weighted { y } else { weighed(y, jobs[i].weights) }));
             }
         }
         out
@@ -1273,6 +1299,7 @@ impl ExpertsKernel for WgpuExl3Experts {
                     r.last[layer as usize * self.per_layer + e as usize] = now;
                 }
             }
+            placed.routed_layer = Some(layer);
             placed.routed.fill(false);
             for &e in experts {
                 if let Some(mark) = placed.routed.get_mut(e as usize) {
@@ -1297,10 +1324,7 @@ impl ExpertsKernel for WgpuExl3Experts {
     fn begin_held<'a>(&'a self, layer: u32, jobs: &[(u32, &[f32], &[f32])], swiglu_limit: f32) -> Box<dyn FnOnce() -> Vec<Vec<f32>> + 'a> {
         let beginning = std::time::Instant::now();
         self.counts.held.fetch_add(jobs.len() as u64, Ordering::Relaxed);
-        // (the placement held until the cards' calls are submitted: a slot the promoter gives another expert is copied
-        // into in the queue's order, so a call submitted before the copy reads the expert it found there)
-        let placed = self.placement();
-        let places: Vec<(usize, usize)> = jobs.iter().map(|(e, ..)| *placed.at.get(&(layer, *e)).expect("a held expert")).collect();
+        let (places, placed) = self.held_places(layer, jobs.iter().map(|j| j.0));
         self.counts.held_past_first.fetch_add(places.iter().filter(|(p, _)| self.pools[*p].card > 0).count() as u64, Ordering::Relaxed);
         // each card's jobs, by pool: (card, [(pool, [job])])
         let mut by_card: Vec<(usize, Vec<(usize, Vec<usize>)>)> = Vec::new();
@@ -1321,7 +1345,9 @@ impl ExpertsKernel for WgpuExl3Experts {
             .map(|(card, pools)| {
                 let these: Vec<Vec<(usize, &[f32])>> = pools.iter().map(|(_, list)| list.iter().map(|&i| (places[i].1, jobs[i].1)).collect()).collect();
                 let parts: Vec<(&'a Slots, &[(usize, &[f32])])> = pools.iter().zip(&these).map(|((p, _), t)| (&self.pools[*p].slots, &t[..])).collect();
-                let call = Slots::begin_many(&parts, swiglu_limit);
+                let call = Slots::begin_many(&parts, swiglu_limit, || {
+                    pools.iter().map(|(_, list)| list.iter().map(|&i| jobs[i].2).collect()).collect()
+                });
                 (card, pools.into_iter().map(|(_, list)| list).collect(), call)
             })
             .collect();
@@ -1335,6 +1361,7 @@ impl ExpertsKernel for WgpuExl3Experts {
             // here to its outputs)
             let running: Vec<bool> = begun.iter().map(|(_, _, call)| !call.done()).collect();
             for ((card, lists, call), late) in begun.into_iter().zip(running) {
+                let weighted = call.weighted();
                 let ys = call.finish();
                 if let Some([ns, n, l]) = self.counts.held_wait.get(card) {
                     ns.fetch_add(finishing.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1343,7 +1370,7 @@ impl ExpertsKernel for WgpuExl3Experts {
                 }
                 for (list, ys) in lists.into_iter().zip(ys) {
                     for (i, y) in list.into_iter().zip(ys) {
-                        out[i] = weighed(y, &weights[i]);
+                        out[i] = if weighted { y } else { weighed(y, &weights[i]) };
                     }
                 }
             }
@@ -1530,7 +1557,16 @@ fn gguf_idle_fill_and_single_layer_replacement() {
     assert!(!kernel.keep(0, 2, (scratch, 0)));
     assert!(!kernel.elsewhere(0, 2));
     assert_eq!(kernel.holds(0, &[0, 2], &[1; 2]), [true, false]);
+    // An unpinned expert still needs the guard. A pinned one must allow the
+    // scratch worker to take the write lock before its GPU call is submitted.
+    assert!(kernel.held_places(1, [0].into_iter()).1.is_some());
+    let (_, guard) = kernel.held_places(0, [0, 1].into_iter());
+    assert!(guard.is_some() && kernel.placed.try_write().is_err());
+    drop(guard);
+    let (places, guard) = kernel.held_places(0, [0].into_iter());
+    assert!(guard.is_none() && kernel.placed.try_write().is_ok());
     assert!(kernel.keep(0, 2, (scratch, 0)));
+    assert_eq!(kernel.placement().at[&(0, 0)], places[0]);
     assert_eq!(kernel.taken(), [(0, 2)]);
     let evicted = kernel.evicted();
     assert_eq!(evicted.iter().map(|x| (x.layer, x.expert)).collect::<Vec<_>>(), [(0, 1)]);

@@ -407,12 +407,10 @@ fn deepseek_slot_returns_are_bounded_and_capture_before_replacement() {
     }
 }
 
-/// The generic recording has separate down jobs. Use it as a bitwise reference while a
-/// step varies its dispatch count and clamp, reorders slots and shares or changes its input.
-#[test]
-fn deepseek_slot_step_replays_with_new_inputs_and_slots() {
+#[cfg(test)]
+fn example_slots() -> Option<QuantSlots> {
     use GgmlType::{Q2_K, Q3_K};
-    let Ok(b) = WgpuBackend::new(Some(1 << 30)) else { return };
+    let b = WgpuBackend::new(Some(1 << 30)).ok()?;
     let (h, f) = (512, 256);
     let g = row_bytes(Q2_K, h) * f;
     let layout = QuantLayout {
@@ -430,6 +428,44 @@ fn deepseek_slot_step_replays_with_new_inputs_and_slots() {
         }
     }
     slots.put_many(0, &bytes.chunks_exact(layout.bytes).collect::<Vec<_>>(), &layout);
+    Some(slots)
+}
+
+/// Exercise interleaved one-row and multi-row jobs, including both sides of
+/// the per-expert readback threshold, with arbitrary f32 routing weights.
+#[test]
+fn deepseek_weighted_readback_is_the_hosts_bf16_product() {
+    let Some(slots) = example_slots() else { return };
+    let h = slots.hidden;
+    for count in [37, 4210] {
+        let x: Vec<_> = (0..count * h).map(|i| ((i % 37) as f32 - 15.0) / 32.0).collect();
+        let jobs = [(1, &x[..h]), (2, &x[h..17 * h]), (0, &x[17 * h..18 * h]), (3, &x[18 * h..])];
+        let weights: Vec<_> = (0..count).map(|i| (i % 17) as f32 / 13.0 - 0.25).collect();
+        let parts = [(&slots, &jobs[..])];
+        let w = [vec![&weights[..1], &weights[1..17], &weights[17..18], &weights[18..]]];
+        let call = QuantSlots::begin_many_weighted(&parts, 1.5, &w);
+        assert!(call.weighted());
+        let got = call.finish().pop().unwrap();
+        let raw = QuantSlots::forward_many(&parts, 1.5).pop().unwrap();
+        assert_eq!(got.len(), jobs.len());
+        for ((job, y), ws) in got.iter().zip(raw).zip(&w[0]) {
+            assert_eq!(job.len(), ws.len() * h);
+            assert_eq!(y.len(), job.len());
+            assert!(job.iter().zip(y).enumerate().all(|(i, (v, sum))| {
+                let b = (sum * ws[i / h]).to_bits();
+                let expected = b.wrapping_add(0x7fff + ((b >> 16) & 1)) & 0xffff_0000;
+                v.is_finite() && v.to_bits() == expected
+            }));
+        }
+    }
+}
+
+/// The generic recording has separate down jobs. Use it as a bitwise reference while a
+/// step varies its dispatch count and clamp, reorders slots and shares or changes its input.
+#[test]
+fn deepseek_slot_step_replays_with_new_inputs_and_slots() {
+    let Some(slots) = example_slots() else { return };
+    let h = slots.hidden;
     let x: Vec<f32> = (0..4 * h).map(|i| (i % 37) as f32 / 37.0 - 0.25).collect();
     let rows: Vec<_> = x.chunks_exact(h).collect();
     let shared = [(3, rows[1]), (0, rows[1]), (2, rows[1])];
@@ -460,6 +496,11 @@ fn deepseek_slot_step_replays_with_new_inputs_and_slots() {
 /// runs a layer the card holds whole; `skip`: a job whose matrix is `u32::MAX` skipped, its row left as it was.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pass(rec: &mut crate::chain::Recorder<'_>, g: &Group, x: &DeviceVec, jobs: &DeviceVec, count: usize, order: Order<'_>, y: &DeviceVec, slots: usize, skip: bool) {
+    pass_with_input(rec, g, x, jobs, count, order, y, slots, skip, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pass_with_input(rec: &mut crate::chain::Recorder<'_>, g: &Group, x: &DeviceVec, jobs: &DeviceVec, count: usize, order: Order<'_>, y: &DeviceVec, slots: usize, skip: bool, bf16_input: bool) {
     let d = rec.gpu().dummy().clone();
     let drw = rec.gpu().dummy_rw().clone();
     let buf = |v: &DeviceVec| v.inner.downcast_ref::<wgpu::Buffer>().expect("a WebGPU chain's vector").clone();
@@ -473,7 +514,7 @@ pub(super) fn pass(rec: &mut crate::chain::Recorder<'_>, g: &Group, x: &DeviceVe
     };
     let coop = rows > FEW_MAX;
     let lanes = few_lanes(g.kind, g.k);
-    let (name, source) = kernel(g.kind, coop, rows, g.k, 0, false, lanes, skip, rec.gpu().subgroups32());
+    let (name, source) = kernel_with_input(g.kind, coop, rows, g.k, 0, false, lanes, skip, rec.gpu().subgroups32(), bf16_input);
     for first in (0..blocks).step_by(65535) {
         let these = 65535.min(blocks - first) as u32;
         let words = [g.n as u32, g.k as u32, g.rw as u32, identity, g.mwords as u32, first as u32, 0, slots as u32];
@@ -504,6 +545,56 @@ fn copy_inputs(jobs: &[(usize, &[f32])], mut from: usize, mut dst: &mut [u8]) {
     assert!(dst.is_empty(), "quant slots: short input for a prompt");
 }
 
+/// Write the high halves of f32 inputs to a worker's share of the upload. Check the
+/// omitted bits during the copy so arbitrary f32 inputs can use the original path.
+fn pack_bf16_inputs(jobs: &[(usize, &[f32])], from: usize, mut dst: &mut [u8]) -> bool {
+    debug_assert_eq!((from | dst.len()) % 2, 0);
+    let mut start = from / 2;
+    let mut bits = 0;
+    for &(_, x) in jobs {
+        if start >= x.len() {
+            start -= x.len();
+            continue;
+        }
+        let n = (dst.len() / 2).min(x.len() - start);
+        let (part, rest) = dst.split_at_mut(n * 2);
+        for (&v, out) in x[start..start + n].iter().zip(part.chunks_exact_mut(2)) {
+            let b = v.to_bits();
+            bits |= b;
+            out.copy_from_slice(&((b >> 16) as u16).to_le_bytes());
+        }
+        dst = rest;
+        if dst.is_empty() {
+            break;
+        }
+        start = 0;
+    }
+    dst.is_empty() && bits & 0xffff == 0
+}
+
+/// DeepSeek's prompt router sends bf16 values in f32 vectors. Keep half the transfer
+/// and storage only if every bit is recoverable. A quick sample avoids a speculative
+/// upload for callers that supply full precision rows.
+fn packed_inputs(rec: &mut crate::chain::Recorder<'_>, jobs: &[(usize, &[f32])], len: usize) -> Option<DeviceVec> {
+    if len < 256 << 10 || len % 2 != 0 || jobs.iter().any(|(_, x)| x.first().is_some_and(|v| v.to_bits() & 0xffff != 0)) {
+        return None;
+    }
+    let x = rec.scratch(len / 2);
+    let buffer = x.inner.downcast_ref::<wgpu::Buffer>().expect("a WebGPU chain's vector");
+    let exact = std::sync::atomic::AtomicBool::new(true);
+    let uploaded = rec.gpu().write_with(buffer, 0, len * 2, &|at, dst| {
+        if !pack_bf16_inputs(jobs, at, dst) {
+            exact.store(false, Ordering::Relaxed);
+        }
+    });
+    if uploaded && exact.into_inner() {
+        Some(x)
+    } else {
+        rec.done_with(&x);
+        None
+    }
+}
+
 /// Gather large inputs directly into the write's staging memory. If the queue has
 /// outstanding work on its feed or offers no staging view, use the normal ordered upload.
 fn upload_inputs(b: &WgpuBackend, x: &DeviceVec, jobs: &[(usize, &[f32])]) {
@@ -522,6 +613,25 @@ fn upload_inputs(b: &WgpuBackend, x: &DeviceVec, jobs: &[(usize, &[f32])]) {
             xs.extend_from_slice(input);
         }
         DeviceChain::upload(b, x, &xs);
+    }
+}
+
+#[test]
+fn deepseek_slot_prompt_bf16_requires_all_bits_to_round_trip() {
+    // Every bf16 pattern, including both zeroes and NaN payloads. Split one job
+    // inside a worker's range and one exactly on its boundary.
+    let mut xs: Vec<_> = (0..65536u32).map(|i| f32::from_bits(i << 16)).collect();
+    let jobs = [(1, &xs[..1854]), (0, &xs[1854..4096]), (2, &xs[4096..])];
+    let mut packed = vec![0u8; xs.len() * 2];
+    for (i, part) in packed.chunks_mut(4096).enumerate() {
+        assert!(pack_bf16_inputs(&jobs, i * 4096, part));
+    }
+    for (pair, x) in packed.chunks_exact(2).zip(&xs) {
+        assert_eq!(u32::from(u16::from_le_bytes([pair[0], pair[1]])) << 16, x.to_bits());
+    }
+    for bit in 0..16 {
+        xs[65535] = f32::from_bits(0x3f80_0000 | (1 << bit));
+        assert!(!pack_bf16_inputs(&[(0, &xs)], 0, &mut packed));
     }
 }
 
@@ -791,8 +901,25 @@ impl QuantSlots {
     /// row is recorded as a decode step's and a job of more as a prompt's whatever it is called with (a set's jobs of
     /// each kind recorded apart), so its output is the same bits whichever jobs share its call.
     pub fn begin_many<'a>(parts: &[(&'a QuantSlots, &[(usize, &[f32])])], limit: f32) -> SlotsBegun<'a> {
+        Self::begin_parts(parts, limit, None)
+    }
+
+    /// Like [`Self::begin_many`], applying one routing weight per row and rounding
+    /// the product to bf16 before readback. Weights follow the sets and jobs in
+    /// `parts`. The host still adds the experts in its original order.
+    pub fn begin_many_weighted<'a>(parts: &[(&'a QuantSlots, &[(usize, &[f32])])], limit: f32, weights: &[Vec<&[f32]>]) -> SlotsBegun<'a> {
+        assert_eq!(parts.len(), weights.len());
+        for ((s, jobs), rows) in parts.iter().zip(weights) {
+            assert_eq!(s.hidden % 2, 0);
+            assert_eq!(jobs.len(), rows.len());
+            assert!(jobs.iter().zip(rows).all(|((_, x), w)| x.len() == w.len() * s.hidden));
+        }
+        Self::begin_parts(parts, limit, Some(weights))
+    }
+
+    fn begin_parts<'a>(parts: &[(&'a QuantSlots, &[(usize, &[f32])])], limit: f32, weights: Option<&[Vec<&[f32]>]>) -> SlotsBegun<'a> {
         let jobs: Vec<usize> = parts.iter().map(|(_, jobs)| jobs.len()).collect();
-        let Some(&(first, _)) = parts.first() else { return SlotsBegun { launched: None, held: Vec::new(), subs: Vec::new(), jobs } };
+        let Some(&(first, _)) = parts.first() else { return SlotsBegun { launched: None, held: Vec::new(), subs: Vec::new(), jobs, weighted: false } };
         assert!(parts.iter().all(|(s, _)| Arc::ptr_eq(&s.b.gpu, &first.b.gpu)), "quant slots: sets on more than one GPU in one call");
         // (set, its jobs' places in its list, the jobs): each set's jobs of one row, then of more
         let mut subs: Vec<(usize, Vec<usize>, Vec<(usize, &[f32])>)> = Vec::new();
@@ -806,7 +933,7 @@ impl QuantSlots {
             }
         }
         if subs.is_empty() {
-            return SlotsBegun { launched: None, held: Vec::new(), subs: Vec::new(), jobs };
+            return SlotsBegun { launched: None, held: Vec::new(), subs: Vec::new(), jobs, weighted: false };
         }
         let mut rec = crate::chain::Recorder::new(&first.b);
         // (a step's jobs through each set's kept vectors, their bind groups kept with them, where every part has its
@@ -818,10 +945,11 @@ impl QuantSlots {
                 (these.len() <= STEP_JOBS && these.iter().all(|(_, x)| x.len() == s.hidden)).then(|| s.step.try_lock().ok()).flatten()
             })
             .collect();
-        rec.keep_groups(steps.iter().all(Option::is_some));
+        let weighted = weights.is_some();
+        rec.keep_groups(!weighted && steps.iter().all(Option::is_some));
         // A recipe replaces the entire recording, before its reads. Several pools in one
         // recording still use their own stable vectors but record their dispatches together.
-        let replay = subs.len() == 1 && !crate::profile::chain_on() && !crate::profile::pieces_on();
+        let replay = !weighted && subs.len() == 1 && !crate::profile::chain_on() && !crate::profile::pieces_on();
         let recorded: Vec<(DeviceVec, Vec<usize>)> = subs
             .iter()
             .zip(&mut steps)
@@ -836,6 +964,14 @@ impl QuantSlots {
         let mut reads = Vec::with_capacity(subs.len());
         for ((i, mine, _), (out, rows)) in subs.into_iter().zip(recorded) {
             let h = parts[i].0.hidden;
+            let (out, h) = if let Some(weights) = weights {
+                // The one-row and multi-row groups may be interleaved in the
+                // caller's list. Gather weights in the recording's row order.
+                let w: Vec<u32> = mine.iter().flat_map(|&j| weights[i][j].iter().map(|v| v.to_bits())).collect();
+                (pack_weighted(&mut rec, &out, &w, h), h / 2)
+            } else {
+                (out, h)
+            };
             // Read large prompt batches directly into the final per-expert vectors.
             // Recorder copies these in parallel. A single read remains cheaper for
             // small inputs and stays compatible with the one-row recipe.
@@ -855,7 +991,7 @@ impl QuantSlots {
         let launched = Some(Box::new(rec).launch());
         let subs = reads;
         let held = steps.into_iter().flatten().map(|g| Box::new(g) as Box<dyn crate::exl3::Held + 'a>).collect();
-        SlotsBegun { launched, held, subs, jobs }
+        SlotsBegun { launched, held, subs, jobs, weighted }
     }
 
     /// A step's kept vectors for these slots ([`StepScratch`]).
@@ -926,9 +1062,23 @@ impl QuantSlots {
         let one = rows.iter().all(|&n| n == 1);
         let b = &self.b;
         let up = |v: &DeviceVec, data: &[u32]| DeviceChain::upload(b, v, bytemuck::cast_slice(data));
-        let (x, jgu, jd) = (rec.scratch(pairs * h), rec.scratch(4 * pairs), rec.scratch(2 * pairs));
+        // The 32-row cooperative kernel needs 23,808 bytes of workgroup memory.
+        let cap = if one || !coop_on(&b.gpu) || std::env::var_os("OAIY_QUANT_MOE_NO_COOP").is_some() {
+            FEW_MAX
+        } else if b.gpu.limits.max_compute_workgroup_storage_size >= 23_808 {
+            32
+        } else {
+            16
+        };
+        let packed = if cap > FEW_MAX { packed_inputs(rec, jobs, pairs * h) } else { None };
+        let bf16_input = packed.is_some();
+        let x = packed.unwrap_or_else(|| {
+            let x = rec.scratch(pairs * h);
+            upload_inputs(b, &x, jobs);
+            x
+        });
+        let (jgu, jd) = (rec.scratch(4 * pairs), rec.scratch(2 * pairs));
         let (out_gu, act, out_d) = (rec.scratch(2 * pairs * f), rec.scratch(pairs * f), rec.scratch(pairs * h));
-        upload_inputs(b, &x, jobs);
         up(&jgu, &jobs_gu);
         up(&jd, &jobs_d);
         let swiglu = |rec: &mut crate::chain::Recorder| swiglu_pairs(rec, &out_gu, &act, f, pairs, limit);
@@ -937,19 +1087,11 @@ impl QuantSlots {
             swiglu(rec);
             pass(rec, &self.down, &act, &jd, pairs, Order::Jobs, &out_d, self.slots, false);
         } else {
-            // The 32-row cooperative kernel needs 23,808 bytes of workgroup memory.
-            let cap = if !coop_on(&b.gpu) || std::env::var_os("OAIY_QUANT_MOE_NO_COOP").is_some() {
-                FEW_MAX
-            } else if b.gpu.limits.max_compute_workgroup_storage_size >= 23_808 {
-                32
-            } else {
-                16
-            };
             let (block, ogu, od) = prompt_orders(jobs.iter().zip(&rows).map(|(&(slot, _), &n)| (slot, n)), cap);
             let (ogv, odv) = (rec.scratch(ogu.len()), rec.scratch(od.len()));
             up(&ogv, &ogu);
             up(&odv, &od);
-            pass(rec, &self.gu, &x, &jgu, 2 * pairs, Order::Blocks(&ogv, ogu.len() / block, block), &out_gu, self.slots, false);
+            pass_with_input(rec, &self.gu, &x, &jgu, 2 * pairs, Order::Blocks(&ogv, ogu.len() / block, block), &out_gu, self.slots, false, bf16_input);
             swiglu(rec);
             pass(rec, &self.down, &act, &jd, pairs, Order::Blocks(&odv, od.len() / block, block), &out_d, self.slots, false);
         }
@@ -992,6 +1134,42 @@ impl QuantSlots {
 pub(crate) struct QuantFused {
     out_gu: DeviceVec,
     act: DeviceVec,
+}
+
+/// Match the host's f32 product followed by round-to-nearest-even bf16.
+/// The two products are independent. No reduction or change of summation order.
+const PACK_WEIGHTED: &str = r#"
+@group(0) @binding(0) var<storage, read> x: array<vec2<f32>>;
+@group(0) @binding(1) var<storage, read> weights: array<f32>;
+@group(0) @binding(6) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
+
+fn rounded(v: f32) -> u32 {
+    let b = bitcast<u32>(v);
+    if ((b & 0x7fffffffu) > 0x7f800000u) { return (b >> 16u) | 0x40u; }
+    return (b + 0x7fffu + ((b >> 16u) & 1u)) >> 16u;
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let row = id.y + id.z * 65535u;
+    if (id.x >= p[0].x || row >= p[0].y) { return; }
+    let i = row * p[0].x + id.x;
+    let v = x[i] * weights[row];
+    dst[i] = rounded(v.x) | (rounded(v.y) << 16u);
+}
+"#;
+
+fn pack_weighted(rec: &mut crate::chain::Recorder<'_>, out: &DeviceVec, weights: &[u32], hidden: usize) -> DeviceVec {
+    debug_assert_eq!(out.len, weights.len() * hidden);
+    let route = rec.host_table(weights);
+    let packed = rec.scratch(out.len / 2);
+    let (d, drw) = (rec.gpu().dummy().clone(), rec.gpu().dummy_rw().clone());
+    let buf = |v: &DeviceVec| v.inner.downcast_ref::<wgpu::Buffer>().expect("a WebGPU chain's vector").clone();
+    let (cols, rows) = ((hidden / 2) as u32, weights.len() as u32);
+    let grid = (cols.div_ceil(256), rows.min(65535), rows.div_ceil(65535));
+    rec.dispatch_wide("quant-slots-pack-weighted", PACK_WEIGHTED, [&buf(out), &buf(&route), &d, &d, &d, &d, &buf(&packed), &drw], &[cols, rows], grid);
+    packed
 }
 
 /// [`SWIGLU_BF16`] of `pairs` pairs of `ff` (`gu`, as the gate and up pass leaves them) into `act`.

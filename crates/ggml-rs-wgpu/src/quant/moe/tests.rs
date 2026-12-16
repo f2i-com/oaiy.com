@@ -509,6 +509,46 @@ fn deepseek_slot_prompt_matches_sixteen_row_tiles_bit_for_bit() {
     }
 }
 
+/// Four 16-row jobs reach the packed input threshold. Compare each against small, always
+/// f32 calls both before and after using the wider shader and rejecting a partial match.
+#[test]
+fn deepseek_slot_prompt_bf16_matches_f32_for_both_tile_sizes() {
+    use GgmlType::{Q2_K, Q3_K};
+    let Ok(b) = WgpuBackend::new(Some(1 << 30)) else { return };
+    if !coop_on(&b.gpu) || std::env::var_os("OAIY_QUANT_MOE_NO_COOP").is_some() {
+        eprintln!("skipping the packed input comparison without cooperative kernels");
+        return;
+    }
+    let (h, f, limit) = (4096usize, 256usize, 1.5f32);
+    let mut next = rng(0xb16);
+    for [gu, down] in [[Q2_K, Q3_K], [Q3_K, Q2_K]] {
+        let (g, d) = (row_bytes(gu, h) * f, row_bytes(down, f) * h);
+        let layout = QuantLayout {
+            bytes: 2 * g + d,
+            proj: [QuantProj { at: 0, dtype: gu, k: h, n: f }, QuantProj { at: g, dtype: gu, k: h, n: f }, QuantProj { at: 2 * g, dtype: down, k: f, n: h }],
+        };
+        let slots = b.quant_slots(4, h, f, [gu, down]).unwrap();
+        let record = [random_k(&mut next, gu, 2, f, h), random_k(&mut next, down, 1, h, f)].concat();
+        slots.put_many(0, &[record.as_slice(); 4], &layout);
+        let mut x: Vec<_> = (0..128 * h).map(|_| half::bf16::from_f32(next()).to_f32()).collect();
+        let last = x.len() - 1;
+        let saved = x[last];
+        for (rows, exact) in [(16, true), (32, true), (32, false), (32, true)] {
+            // Only the very last value needs the normal upload. A rounded or truncated
+            // upload here would change the f16 operand in the cooperative multiply.
+            x[last] = if exact { saved } else { 0.99902344 };
+            let jobs: Vec<_> = x.chunks_exact(rows * h).take(4).enumerate().collect();
+            let got = slots.forward(&jobs, limit);
+            assert_eq!(got.len(), jobs.len());
+            for ((slot, input), out) in jobs.into_iter().zip(got) {
+                let reference = slots.forward(&[(slot, input)], limit);
+                assert_eq!(out.len(), input.len());
+                assert!(out.iter().zip(&reference[0]).all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()), "{gu:?}, {rows} rows, exact {exact}, slot {slot}");
+            }
+        }
+    }
+}
+
 /// What a decode step's experts in slots ([`QuantSlots`]) take at DeepSeek-V4.1's shape (5120 to 2304), each pair of
 /// types its 2-bit GGUF has most: six experts' one-row jobs in one call, against their bytes.
 #[test]

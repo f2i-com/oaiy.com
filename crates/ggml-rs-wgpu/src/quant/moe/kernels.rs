@@ -1348,7 +1348,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
 /// are in, and a group is one load of the grid (it read the fields a group, bytes off words' edges, and a grid entry
 /// of two words: seven loads where Q2_0 takes two, and a Flash-Next layer's IQ2_S experts were 4.9 ms of a prompt's
 /// 512 rows; they are 1.8).
-fn coop_source(kind: Kind, rows: usize) -> String {
+fn coop_source(kind: Kind, rows: usize, bf16_input: bool) -> String {
     assert!(matches!(rows, 16 | 32 | 64 | 128), "a block of 16, 32, 64 or 128 rows");
     // the decoder's state, the first step's eight weights and a later step `kn`'s
     let (state, first, next) = if kind.block().is_some() {
@@ -1368,10 +1368,17 @@ fn coop_source(kind: Kind, rows: usize) -> String {
         )
     });
     // the inputs a thread loads a step: pairs `t + 256 i` of the block's rows by 16 of k
+    // A packed input only omits zero low halves. Recover the exact f32 pair before the
+    // same conversion to f16 as the ordinary cooperative kernel.
+    let (input, load) = if bf16_input {
+        ("u32", "bitcast<vec2<f32>>(vec2<u32>(xpair << 16u, xpair & 0xffff0000u))")
+    } else {
+        ("vec2<f32>", "xpair")
+    };
     let per = pairs.div_ceil(256);
     let xdecl: String = (0..per).map(|i| format!("    var xp{i} = vec2<f32>(0.0);\n")).collect();
     let xload: String = (0..per)
-        .map(|i| format!("        {{\n            let q = t + {}u;\n            if (q < {pairs}u) {{\n                xp{i} = vec2<f32>(0.0);\n                if (ids[q / 8u] != 0xffffffffu) {{ xp{i} = x2[(xb[q / 8u] + kn * 16u) / 2u + q % 8u]; }}\n            }}\n        }}\n", 256 * i))
+        .map(|i| format!("        {{\n            let q = t + {}u;\n            if (q < {pairs}u) {{\n                xp{i} = vec2<f32>(0.0);\n                if (ids[q / 8u] != 0xffffffffu) {{ let xpair = x2[(xb[q / 8u] + kn * 16u) / 2u + q % 8u]; xp{i} = {load}; }}\n            }}\n        }}\n", 256 * i))
         .collect();
     let xstore: String = (0..per).map(|i| format!("        {{\n            let q = t + {}u;\n            if (q < {pairs}u) {{ xt[nbx + (q / 8u) * S2 + q % 8u] = vec2<f16>(xp{i}); }}\n        }}\n", 256 * i)).collect();
     let wstore = "        wt[nbw + wo] = vec2<f16>(f16(v[0]), f16(v[1]));\n        wt[nbw + wo + 1u] = vec2<f16>(f16(v[2]), f16(v[3]));\n        wt[nbw + wo + 2u] = vec2<f16>(f16(v[4]), f16(v[5]));\n        wt[nbw + wo + 3u] = vec2<f16>(f16(v[6]), f16(v[7]));\n";
@@ -1379,7 +1386,7 @@ fn coop_source(kind: Kind, rows: usize) -> String {
         r#"enable f16;
 enable wgpu_cooperative_matrix;
 @group(0) @binding(0) var<storage, read> words: array<u32>;
-@group(0) @binding(1) var<storage, read> x2: array<vec2<f32>>;
+@group(0) @binding(1) var<storage, read> x2: array<{input}>;
 @group(0) @binding(2) var<storage, read> jobs: array<u32>;
 @group(0) @binding(3) var<storage, read> order: array<u32>;
 @group(0) @binding(6) var<storage, read_write> y: array<f32>;
@@ -1658,22 +1665,29 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 /// program's candidates the slots do not hold ([`QuantSlots::record_fused`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn kernel(kind: Kind, coop: bool, rows: usize, k: usize, mats: usize, staged: bool, lanes: usize, skip: bool, subgroups: bool) -> (&'static str, &'static str) {
-    type Made = ((Kind, bool, usize, usize, usize, bool, bool, bool), (&'static str, &'static str));
+    kernel_with_input(kind, coop, rows, k, mats, staged, lanes, skip, subgroups, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn kernel_with_input(kind: Kind, coop: bool, rows: usize, k: usize, mats: usize, staged: bool, lanes: usize, skip: bool, subgroups: bool, bf16_input: bool) -> (&'static str, &'static str) {
+    debug_assert!(!bf16_input || coop);
+    type Made = ((Kind, bool, usize, usize, usize, bool, bool, bool, bool), (&'static str, &'static str));
     static MADE: Mutex<Vec<Made>> = Mutex::new(Vec::new());
     let mut made = MADE.lock().unwrap_or_else(|p| p.into_inner());
     // (the tensor cores' kernel is one for every width; the few-row one is written for its lanes a row)
     let lanes = if coop { 0 } else if lanes > 0 { lanes } else { few_lanes(kind, k) };
     let skip = skip && !coop;
     let use_sg = !coop && rows == 1 && subgroups;
-    let key = (kind, coop, rows, lanes, mats, staged, skip, use_sg);
+    let key = (kind, coop, rows, lanes, mats, staged, skip, use_sg, bf16_input);
     if let Some((_, k)) = made.iter().find(|(k, _)| *k == key) {
         return *k;
     }
     let part = if mats > 0 { format!("-{}{mats}", if staged { "staged" } else { "part" }) } else { String::new() };
     let skipping = if skip { "-skipping" } else { "" };
     let sg = if use_sg { "-sg" } else { "" };
-    let name: &'static str = Box::leak(if coop { format!("quant-moe-{}-coop-{rows}{part}", kind.tag()) } else { format!("quant-moe-{}-few-{rows}-{lanes}{part}{skipping}{sg}", kind.tag()) }.into_boxed_str());
-    let source = if coop { coop_source(kind, rows) } else { few_source(kind, rows, lanes, skip, use_sg) };
+    let input = if bf16_input { "-bf16-input" } else { "" };
+    let name: &'static str = Box::leak(if coop { format!("quant-moe-{}-coop-{rows}{part}{input}", kind.tag()) } else { format!("quant-moe-{}-few-{rows}-{lanes}{part}{skipping}{sg}", kind.tag()) }.into_boxed_str());
+    let source = if coop { coop_source(kind, rows, bf16_input) } else { few_source(kind, rows, lanes, skip, use_sg) };
     let source: &'static str = Box::leak(if mats > 0 { cached_source(source, mats, staged) } else { source }.into_boxed_str());
     made.push((key, (name, source)));
     (name, source)

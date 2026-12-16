@@ -1330,6 +1330,61 @@ usage history across runs.
 | 6,168 | 2,573 | 39.30 s | 28.91 s |
 | 7,132 | 952 | 14.76 s | 12.36 s |
 
+### Smaller expert transfers and parallel attention preparation
+
+For large batches, the GGUF expert kernels can transfer two bf16 activations
+per 32-bit word. On upload, the cooperative kernel recovers the original f32
+values before its usual f16 conversion. If any input needs the low 16 bits,
+the batch uses the original f32 upload. On return, the GPU multiplies by the
+routing weight and rounds once to bf16, as the CPU did. The host still sums
+the experts in the same order. Small decode calls keep their existing path.
+
+CPU workers prepare attention rows and select compressed keys in parallel.
+The indexer publishes masks in query order. The residual update now feeds the
+next projection in the same pass, reusing the input buffer across layers.
+
+During a GGUF prompt, the router protects each selected expert from eviction
+until the next layer. For those experts the server copies the slot locations
+and releases the placement lock before scheduling uploads. A scratch worker
+can then update an unrelated slot without blocking its own upload. Calls
+outside that protected set keep the lock through submission.
+
+The same four independent prompts as above ran with warm expert tiers, the
+same initial usage profile and no prompt token reuse. Both builds used two
+RTX 5090s and a Ryzen 9 9950X3D with Q2_K-Fast, vision enabled and a context
+of 65,536 tokens. Times measure the wait for first streamed text. The previous
+build was `1f25bbed`. Each build ran this comparison once, so small differences
+may be noise.
+
+| New tokens | Previous wait | Updated wait | Previous tok/s | Updated tok/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 147 | 3.01 s | 2.96 s | 48.9 | 49.6 |
+| 491 | 5.92 s | 5.23 s | 83.0 | 93.9 |
+| 1,507 | 16.94 s | 13.48 s | 89.0 | 111.8 |
+| 3,583 | 41.84 s | 31.06 s | 85.6 | 115.4 |
+| **5,728 combined** | **67.71 s** | **52.73 s** | **84.6** | **108.6** |
+
+On the 3,583-token request, the indexer took 0.43 s, down from 2.55 s.
+GPU expert processing fell from 15.12 s to 9.34 s. These timers can overlap.
+All 18 standalone replies matched byte for byte. Generation across 608 output
+tokens in the 14 shorter requests went from 20.58 to 20.19 tok/s.
+
+The live conversation through OAIY retained its normal expert usage history.
+The three replies matched exactly. OAIY reused 3,595 tokens on the second
+turn and 6,180 on the third. Counting only new tokens, throughput rose from
+86.8 to 114.2 tok/s and the combined wait fell from 81.92 s to 62.27 s.
+
+| Total input | New tokens | Previous wait | Updated wait |
+| ---: | ---: | ---: | ---: |
+| 3,583 | 3,583 | 40.66 s | 30.32 s |
+| 6,168 | 2,573 | 28.91 s | 22.20 s |
+| 7,132 | 952 | 12.36 s | 9.75 s |
+
+A separate live test sent 8,041 new tokens across two prompt batches.
+The server started streaming the correct last shipment amount after 72.03 s
+(111.6 tok/s). A follow-up reused 8,053 of 8,065 input tokens
+and gave the same amount in 1.21 s. Only the updated build ran this test.
+
 ## GGUF checkpoints (2026-10-25)
 
 A GGUF of llama.cpp's `deepseek41` layout loads as the checkpoint does (`dsv41::gguf_file`): its

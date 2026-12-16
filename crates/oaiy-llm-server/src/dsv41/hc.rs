@@ -183,11 +183,23 @@ pub fn pre(x: &[f32], pre: &[f32; HC]) -> Vec<f32> {
 
 /// Collapse directly into one token's row of a batch.
 pub(super) fn pre_into(x: &[f32], pre: &[f32; HC], y: &mut [f32]) {
-    let d = y.len();
-    assert_eq!(x.len(), HC * d);
+    let [x0, x1, x2, x3] = copies(x, y.len());
     for (k, v) in y.iter_mut().enumerate() {
-        *v = to_bf16((0..HC).map(|i| pre[i] * x[i * d + k]).sum::<f32>());
+        *v = collapse([x0[k], x1[k], x2[k], x3[k]], pre);
     }
+}
+
+fn copies(x: &[f32], d: usize) -> [&[f32]; HC] {
+    let (x0, rest) = x.split_at(d);
+    let (x1, rest) = rest.split_at(d);
+    let (x2, x3) = rest.split_at(d);
+    assert_eq!(x3.len(), d);
+    [x0, x1, x2, x3]
+}
+
+#[inline]
+fn collapse(x: [f32; HC], pre: &[f32; HC]) -> f32 {
+    to_bf16((0..HC).map(|i| pre[i] * x[i]).sum::<f32>())
 }
 
 /// `hc_post`: `bf16(post[j] * out + sum_i comb[i][j] * residual[i])` for each copy `j`.
@@ -199,20 +211,67 @@ pub fn post(out: &[f32], residual: &[f32], mix: &Mix) -> Vec<f32> {
 
 /// Spread directly into one token's four rows of a batch.
 pub(super) fn post_into(out: &[f32], residual: &[f32], mix: &Mix, y: &mut [f32]) {
+    spread(out, residual, mix, y, |_, _| {});
+}
+
+/// Spread and immediately collapse for the FFN. The collapse uses the rounded
+/// copies, exactly as if it had read them back from the residual stream.
+pub(super) fn post_pre_into(out: &[f32], residual: &[f32], mix: &Mix, y: &mut [f32], x: &mut [f32]) {
+    assert_eq!(out.len(), x.len());
+    spread(out, residual, mix, y, |k, values| x[k] = collapse(values, &mix.pre));
+}
+
+/// Read each column of the residual once for all four destinations. Keep
+/// the sum over input copies in its original order for each destination.
+fn spread(out: &[f32], residual: &[f32], mix: &Mix, y: &mut [f32], mut next: impl FnMut(usize, [f32; HC])) {
     let d = out.len();
-    assert_eq!(residual.len(), HC * d);
-    assert_eq!(y.len(), HC * d);
-    for j in 0..HC {
-        for k in 0..d {
-            let r: f32 = (0..HC).map(|i| mix.comb[i][j] * residual[i * d + k]).sum();
-            y[j * d + k] = to_bf16(mix.post[j] * out[k] + r);
-        }
+    let [r0, r1, r2, r3] = copies(residual, d);
+    let (y0, rest) = y.split_at_mut(d);
+    let (y1, rest) = rest.split_at_mut(d);
+    let (y2, y3) = rest.split_at_mut(d);
+    assert_eq!(y3.len(), d);
+    for (k, &v) in out.iter().enumerate() {
+        let column = [r0[k], r1[k], r2[k], r3[k]];
+        let values = std::array::from_fn(|j| {
+            let r: f32 = (0..HC).map(|i| mix.comb[i][j] * column[i]).sum();
+            to_bf16(mix.post[j] * v + r)
+        });
+        y0[k] = values[0];
+        y1[k] = values[1];
+        y2[k] = values[2];
+        y3[k] = values[3];
+        next(k, values);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collapsed_spread_matches_the_two_bf16_rounds() {
+        let d = 5120;
+        let mix = Mix {
+            pre: [0.45, -0.2, 0.3, 0.75],
+            post: [0.125, 0.55, -1.5, 0.95],
+            comb: std::array::from_fn(|i| std::array::from_fn(|j| (i * HC + j) as f32 / 19.0 - 0.5)),
+        };
+        let out: Vec<_> = (0..d).map(|k| to_bf16((k % 101) as f32 / 17.0 - 3.0)).collect();
+        let h: Vec<_> = (0..HC * d).map(|k| to_bf16((k % 97) as f32 / 12.0 - 4.0)).collect();
+        let mut stream = vec![f32::NAN; HC * d];
+        let mut input = vec![f32::NAN; d];
+        post_pre_into(&out, &h, &mix, &mut stream, &mut input);
+        for k in 0..d {
+            let row: [f32; HC] = std::array::from_fn(|j| {
+                let r = (0..HC).map(|i| mix.comb[i][j] * h[i * d + k]).sum::<f32>();
+                let v = to_bf16(mix.post[j] * out[k] + r);
+                assert_eq!(stream[j * d + k].to_bits(), v.to_bits());
+                v
+            });
+            let want = to_bf16((0..HC).map(|j| mix.pre[j] * row[j]).sum());
+            assert_eq!(input[k].to_bits(), want.to_bits());
+        }
+    }
 
     #[test]
     fn sinkhorn_comb_is_doubly_stochastic() {

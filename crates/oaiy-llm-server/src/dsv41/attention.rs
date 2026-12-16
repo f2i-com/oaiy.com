@@ -32,11 +32,12 @@ use std::sync::{Arc, Mutex};
 
 use oaiy_engine::backend::parallel_rows;
 use oaiy_engine::{Error, Result};
+use rayon::prelude::*;
 
 use crate::dsv41::config::Config;
 use crate::dsv41::formats::{fake_quant_fp4_inplace, fake_quant_fp8_inplace, to_bf16, Fp4Scale};
 use crate::dsv41::linear::{load_vec, Out, Weight};
-use crate::dsv41::ops::{rmsnorm, Rope};
+use crate::dsv41::ops::{rmsnorm, rmsnorm_row, Rope};
 use crate::dsv41::safetensors::StIndex;
 
 /// Per-layer caches.
@@ -79,6 +80,35 @@ const CHAINED_ROWS: usize = 8;
 /// A prompt's chunk's tokens a program of its attention on the card takes ([`Attention::attend_on_card`]): its vectors
 /// some 300 MB of the card's memory a program, let go of after it.
 const CARD_ROWS: usize = 512;
+
+/// Work on whole tokens so the order within each norm, rotation and quantization
+/// block stays unchanged. Keep decode and short checks on the calling thread.
+fn prepare_rows(x: &mut [f32], width: usize, prepare: impl Fn(usize, &mut [f32]) + Sync) {
+    if x.len() >= 32 * 1024 && x.len() / width >= 16 {
+        x.par_chunks_exact_mut(width).enumerate().with_min_len(4).for_each(|(i, row)| prepare(i, row));
+    } else {
+        for (i, row) in x.chunks_exact_mut(width).enumerate() {
+            prepare(i, row);
+        }
+    }
+}
+
+fn prepare_index_queries(q: &mut [f32], rope: &Rope, start_pos: usize, heads: usize, dim: usize, rd: usize) {
+    prepare_rows(q, heads * dim, |i, token| {
+        for row in token.chunks_exact_mut(dim) {
+            rope.apply(&mut row[dim - rd..], start_pos + i, false);
+            fake_quant_fp4_inplace(row, 32, Fp4Scale::E8M0);
+        }
+    });
+}
+
+fn prepare_window_keys(kv: &mut [f32], rope: &Rope, start_pos: usize, norm: &[f32], eps: f32, rd: usize) {
+    prepare_rows(kv, norm.len(), |i, row| {
+        rmsnorm_row(row, norm, eps);
+        rope.apply(&mut row[norm.len() - rd..], start_pos + i, false);
+        fake_quant_fp8_inplace(row);
+    });
+}
 
 /// Whether a prompt's chunks attend on the card where the decode steps' caches are there (OAIY_DSV41_PROMPT_ATTENTION=0:
 /// on the host, as before).
@@ -737,24 +767,19 @@ impl Attention {
         let index_weights = rank.map(|_| made.next().expect("the indexer's weights"));
         let mut made = made_q.into_iter();
         let rotated = |mut q: Vec<f32>| {
-            for i in 0..t {
-                for h in 0..nh {
-                    let base = (i * nh + h) * hd;
-                    self.rope.apply(&mut q[base + hd - rd..base + hd], start_pos + i, false);
+            prepare_rows(&mut q, nh * hd, |i, token| {
+                for row in token.chunks_exact_mut(hd) {
+                    self.rope.apply(&mut row[hd - rd..], start_pos + i, false);
                 }
-            }
+            });
             q
         };
         let q = card.is_none().then(|| rotated(made.next().expect("the queries")));
         let index_q = rank.map(|_| made.next().expect("the indexer's queries"));
 
         // sliding-window KV: normalize, rotate, fp8 round trip
-        let mut kv = rmsnorm(&kva, &self.kv_norm, cfg.norm_eps);
-        for i in 0..t {
-            let row = &mut kv[i * hd..(i + 1) * hd];
-            self.rope.apply(&mut row[hd - rd..], start_pos + i, false);
-            fake_quant_fp8_inplace(row);
-        }
+        let mut kv = kva;
+        prepare_window_keys(&mut kv, &self.rope, start_pos, &self.kv_norm, cfg.norm_eps, rd);
         let state = &mut states[self.layer];
         let (window_kv, mut idxs): (Vec<f32>, Vec<Vec<i32>>) = if start_pos == 0 {
             if t <= win {
@@ -840,12 +865,10 @@ impl Attention {
                 };
             }
             if let Some(mut lat) = latent {
-                let n_c = lat.len() / hd;
-                for j in 0..n_c {
-                    let row = &mut lat[j * hd..(j + 1) * hd];
+                prepare_rows(&mut lat, hd, |j, row| {
                     self.rope.apply(&mut row[hd - rd..], compressed_pos(start_pos, j, ratio), false);
                     fake_quant_fp4_inplace(row, 16, Fp4Scale::E4M3);
-                }
+                });
                 let at = start_pos / ratio * hd;
                 states[self.layer].compress_kv[at..at + lat.len()].copy_from_slice(&lat);
             }
@@ -1157,12 +1180,13 @@ impl Attention {
             if let Some(lat) = latent {
                 let n_c = lat.len() / cfg.head_dim;
                 let wk = ix.wk.as_ref().expect("owns_k implies wk");
-                let mut k = rmsnorm(&wk.forward(lat, n_c, Out::Bf16), ix.k_norm.as_ref().expect("owns_k implies k_norm"), cfg.norm_eps);
-                for j in 0..n_c {
-                    let row = &mut k[j * ihd..(j + 1) * ihd];
+                let mut k = wk.forward(lat, n_c, Out::Bf16);
+                let norm = ix.k_norm.as_ref().expect("owns_k implies k_norm");
+                prepare_rows(&mut k, ihd, |j, row| {
+                    rmsnorm_row(row, norm, cfg.norm_eps);
                     self.rope.apply(&mut row[ihd - rd..], compressed_pos(start_pos, j, ratio), false);
                     fake_quant_fp4_inplace(row, 32, Fp4Scale::E8M0);
-                }
+                });
                 let at = start_pos / ratio * ihd;
                 states[self.layer].index_k[at..at + k.len()].copy_from_slice(&k);
             }
@@ -1184,13 +1208,7 @@ impl Attention {
             }
             return Ok(all_compressed_rows(start_pos, t, ratio, offset));
         };
-        for i in 0..t {
-            for h in 0..inh {
-                let row = &mut q[(i * inh + h) * ihd..(i * inh + h + 1) * ihd];
-                self.rope.apply(&mut row[ihd - rd..], start_pos + i, false);
-                fake_quant_fp4_inplace(row, 32, Fp4Scale::E8M0);
-            }
-        }
+        prepare_index_queries(&mut q, &self.rope, start_pos, inh, ihd, rd);
         let n_t = end_pos / ratio;
         let keys = &states[src].index_k[..n_t * ihd];
         let wscale = (ihd as f32).powf(-0.5) * (inh as f32).powf(-0.5);
@@ -1495,40 +1513,67 @@ fn select_compressed_tiles<S: AsRef<[f32]>>(
             "candidate mask missing or wrong shape".into(),
         ));
     }
-    if matches!(role, CandidateRole::Source) {
-        shared.candidates.clear();
-        shared.candidates.reserve(t);
-    }
-    // The visible prefix only grows, so its untouched suffix stays masked.
-    let mut row = vec![f32::NEG_INFINITY; n_t];
-    let mut order = Vec::with_capacity(n_t);
+    let mut published = if role == CandidateRole::Source {
+        let mut masks = std::mem::take(&mut shared.candidates);
+        masks.clear();
+        masks.reserve(t);
+        masks
+    } else {
+        Vec::new()
+    };
     let mut out = Vec::with_capacity(t);
+    let mut append = |(picks, mask)| {
+        out.push(picks);
+        if let Some(mask) = mask {
+            published.push(mask);
+        }
+    };
+    let scratch = || (Vec::with_capacity(n_t), Vec::with_capacity(n_t));
     for first in (0..t).step_by(CARD_ROWS) {
         let end = (first + CARD_ROWS).min(t);
         let n = ((start_pos + end) / ratio).min(n_t);
         let tile = scores(first..end, n);
-        let stride = tile.as_ref().len() / (end - first);
-        for i in first..end {
+        let tile = tile.as_ref();
+        let stride = tile.len() / (end - first);
+        let select = |(row, order): &mut (Vec<f32>, Vec<usize>), i: usize| {
             let cl = ((start_pos + i + 1) / ratio).min(n_t);
             let base = (i - first) * stride;
-            row[..cl].copy_from_slice(&tile.as_ref()[base..base + cl]);
-            match role {
-                CandidateRole::Source => shared.candidates.push(candidate_mask(&row, cl, cfg.candidate_topk_blocks, cfg.candidate_block_size)),
+            row.clear();
+            row.extend_from_slice(&tile[base..base + cl]);
+            row.resize(n_t, f32::NEG_INFINITY);
+            let mask = match role {
+                CandidateRole::Source => Some(candidate_mask(row, cl, cfg.candidate_topk_blocks, cfg.candidate_block_size)),
                 CandidateRole::User => {
                     for (s, &keep) in row[..cl].iter_mut().zip(&shared.candidates[i]) {
                         if !keep {
                             *s = f32::NEG_INFINITY;
                         }
                     }
+                    None
                 }
-                CandidateRole::None => {}
-            }
+                CandidateRole::None => None,
+            };
             // Keep masked entries in the selection for the reference's tie rule.
             // Attention consumes the selected positions in position order.
-            partition_topk(&row, cfg.index_topk, &mut order);
+            partition_topk(row, cfg.index_topk, order);
             order.sort_unstable();
-            out.push(order.iter().map(|&p| if p < cl { (p + offset) as i32 } else { -1 }).collect());
+            let picks = order.iter().map(|&p| if p < cl { (p + offset) as i32 } else { -1 }).collect();
+            (picks, mask)
+        };
+        if end - first >= 32 && (end - first) * n_t >= 32 * 1024 {
+            // Each worker reuses its scratch. Collect in query order before publishing
+            // masks for subsequent index sources, including across tile boundaries.
+            let selected: Vec<_> = (first..end).into_par_iter().with_min_len(8).map_init(scratch, select).collect();
+            selected.into_iter().for_each(&mut append);
+        } else {
+            let mut work = scratch();
+            for i in first..end {
+                append(select(&mut work, i));
+            }
         }
+    }
+    if role == CandidateRole::Source {
+        shared.candidates = published;
     }
     Ok(out)
 }
@@ -1957,9 +2002,37 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_prompt_query_and_key_rounding_matches_sequential_rows() {
+        let (heads, dim, rd, start) = (4, 128, 64, 53);
+        let rope = Rope::new(rd, start + 257, 0, 10000.0, 1.0, 32.0, 1.0);
+        let norm: Vec<_> = (0..dim).map(|i| to_bf16((i + 1) as f32 / 65.0)).collect();
+        let values = |n: usize| (0..n).map(|i| to_bf16(((i * 23) % 317) as f32 / 31.0 - 5.0)).collect::<Vec<_>>();
+        let bits = |x: &[f32]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        for t in [1, 7, 257] {
+            let mut q = values(t * heads * dim);
+            let mut expected = q.clone();
+            for (i, row) in expected.chunks_exact_mut(dim).enumerate() {
+                rope.apply(&mut row[dim - rd..], start + i / heads, false);
+                fake_quant_fp4_inplace(row, 32, Fp4Scale::E8M0);
+            }
+            prepare_index_queries(&mut q, &rope, start, heads, dim, rd);
+            assert_eq!(bits(&q), bits(&expected));
+
+            let mut kv = values(t * dim);
+            let mut expected = rmsnorm(&kv, &norm, 1e-6);
+            for (i, row) in expected.chunks_exact_mut(dim).enumerate() {
+                rope.apply(&mut row[dim - rd..], start + i, false);
+                fake_quant_fp8_inplace(row);
+            }
+            prepare_window_keys(&mut kv, &rope, start, &norm, 1e-6, rd);
+            assert_eq!(bits(&kv), bits(&expected));
+        }
+    }
+
+    #[test]
     fn streamed_selection_matches_full_table_reference_and_masks() {
         let mut cfg = selection_cfg();
-        for (t, start, ratio) in [(1, 0, 2), (7, 0, 2), (7, 50, 2), (8, 63, 1)] {
+        for (t, start, ratio) in [(1, 0, 2), (7, 0, 2), (7, 50, 2), (8, 63, 1), (129, 487, 2)] {
             let n = (start + t) / ratio;
             let scores: Vec<_> = (0..t * n)
                 .map(|i| {

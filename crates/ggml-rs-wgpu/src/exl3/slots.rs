@@ -42,6 +42,8 @@ pub struct SlotsBegun<'a> {
     pub(crate) subs: Vec<(usize, Vec<usize>, Vec<usize>, usize)>,
     /// Each set's jobs.
     pub(crate) jobs: Vec<usize>,
+    /// The GPU applied the route weight and wrote two rounded bf16 values per word.
+    pub(crate) weighted: bool,
 }
 
 impl SlotsBegun<'_> {
@@ -50,9 +52,14 @@ impl SlotsBegun<'_> {
         self.launched.as_ref().is_none_or(|l| l.done())
     }
 
-    /// Each set's jobs' outputs (`[rows, hidden]` each, unweighted), once the call is done.
+    /// Whether the route weights have already been applied on the device.
+    pub fn weighted(&self) -> bool {
+        self.weighted
+    }
+
+    /// Each set's jobs' outputs (`[rows, hidden]` each), once the call is done.
     pub fn finish(self) -> Vec<Vec<Vec<f32>>> {
-        let SlotsBegun { launched, held, subs, jobs } = self;
+        let SlotsBegun { launched, held, subs, jobs, weighted } = self;
         let mut outs: Vec<Vec<Vec<f32>>> = jobs.iter().map(|&n| vec![Vec::new(); n]).collect();
         let Some(launched) = launched else { return outs };
         let ys = launched.wait();
@@ -67,6 +74,26 @@ impl SlotsBegun<'_> {
             for (j, n) in mine.into_iter().zip(rows) {
                 outs[i][j] = y[at..at + n * hidden].to_vec();
                 at += n * hidden;
+            }
+        }
+        if weighted {
+            use rayon::prelude::*;
+            // Expand after splitting. Each job ends up in its own allocation,
+            // with no second copy of the full-width result.
+            let expand = |job: &mut Vec<f32>| {
+                let mut values = vec![0.0; 2 * job.len()];
+                for (&word, dst) in job.iter().zip(values.chunks_exact_mut(2)) {
+                    dst[0] = f32::from_bits(word.to_bits() << 16);
+                    dst[1] = f32::from_bits(word.to_bits() & 0xffff0000);
+                }
+                *job = values;
+            };
+            for set in &mut outs {
+                if set.iter().map(Vec::len).sum::<usize>() >= 1 << 18 {
+                    set.par_iter_mut().for_each(expand);
+                } else {
+                    set.iter_mut().for_each(expand);
+                }
             }
         }
         outs
@@ -325,7 +352,7 @@ impl Exl3Slots {
     /// the rest, with no thread started for either: a thread a card a layer before).
     pub fn begin_many<'a>(parts: &[(&'a Exl3Slots, &[(usize, &[f32])])], limit: f32) -> SlotsBegun<'a> {
         let jobs: Vec<usize> = parts.iter().map(|(_, jobs)| jobs.len()).collect();
-        let Some(&(first, _)) = parts.first() else { return SlotsBegun { launched: None, held: Vec::new(), subs: Vec::new(), jobs } };
+        let Some(&(first, _)) = parts.first() else { return SlotsBegun { launched: None, held: Vec::new(), subs: Vec::new(), jobs, weighted: false } };
         assert!(parts.iter().all(|(s, _)| Arc::ptr_eq(&s.b.gpu, &first.b.gpu)), "exl3 slots: sets on more than one GPU in one call");
         // (set, its jobs' places in its list, the jobs): each set's jobs of one row, then of more
         let mut subs: Vec<(usize, Vec<usize>, Vec<(usize, &[f32])>)> = Vec::new();
@@ -339,7 +366,7 @@ impl Exl3Slots {
             }
         }
         if subs.is_empty() {
-            return SlotsBegun { launched: None, held: Vec::new(), subs: Vec::new(), jobs };
+            return SlotsBegun { launched: None, held: Vec::new(), subs: Vec::new(), jobs, weighted: false };
         }
         let mut rec = crate::chain::Recorder::new(&first.b);
         // A step's jobs (one row each, a few to a set of slots) through each set's kept vectors, their bind groups kept
@@ -370,7 +397,7 @@ impl Exl3Slots {
         let launched = Some(Box::new(rec).launch());
         let subs = subs.into_iter().zip(recorded).map(|((i, mine, _), (_, rows))| (i, mine, rows, parts[i].0.hidden)).collect();
         let held = steps.into_iter().flatten().map(|g| Box::new(g) as Box<dyn Held + 'a>).collect();
-        SlotsBegun { launched, held, subs, jobs }
+        SlotsBegun { launched, held, subs, jobs, weighted: false }
     }
     /// [`silu_table`]'s for `limit` on this card, uploaded when first asked for (again for another limit).
     fn silu(&self, limit: f32) -> DeviceVec {
