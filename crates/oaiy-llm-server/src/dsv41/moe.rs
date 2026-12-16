@@ -59,7 +59,7 @@ impl Refill {
             let spawned = std::thread::Builder::new().name("oaiy-expert-refill".into()).spawn(move || {
                 while let Ok(picks) = rx.recv() {
                     for (layer, e) in picks {
-                        if cache.probe(layer, e) || gpu.keeps(layer, e) || cache.len() >= cache.n_slots() {
+                        if !cache.can_fit(layer) || cache.probe(layer, e) || gpu.keeps(layer, e) {
                             continue;
                         }
                         // the lease dropped at once: a leased record is never evicted

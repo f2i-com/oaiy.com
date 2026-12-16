@@ -337,7 +337,7 @@ impl Engine {
         self.fitted = Some(std::time::Instant::now());
         let Some((free, _)) = ggml_rs_wgpu::host_memory() else { return };
         let cache = self.model.expert_cache();
-        let (now, held) = (cache.budget_bytes() as u64, (cache.len() * cache.rec_bytes()) as u64);
+        let (now, held) = (cache.budget_bytes() as u64, cache.held_bytes() as u64);
         let want = crate::host_cache_budget(self.ram_gb, Some(free as u64 + held));
         if want <= now + now / 50 && want >= now - now / 10 {
             return;
@@ -345,7 +345,7 @@ impl Engine {
         let slots = cache.set_budget(want as usize);
         if self.log {
             eprintln!(
-                "  the experts' RAM tier is {:.1} GiB now ({slots} experts; {:.1} GiB before): {:.1} GiB of memory are free beside what it holds",
+                "  the experts' RAM tier is {:.1} GiB now (up to {slots} experts; {:.1} GiB before): {:.1} GiB of memory are free beside what it holds",
                 want as f64 / (1u64 << 30) as f64,
                 now as f64 / (1u64 << 30) as f64,
                 free as f64 / (1u64 << 30) as f64
@@ -377,7 +377,7 @@ impl Engine {
             w.started = Some(std::time::Instant::now());
             if self.log {
                 let c = self.model.expert_cache();
-                eprintln!("  reading the experts into RAM while idle ({} of the {} the cache holds are there)", c.len(), c.n_slots());
+                eprintln!("  reading the experts into RAM while idle ({} already there, {:.1} GiB budget)", c.len(), c.budget_bytes() as f64 / (1u64 << 30) as f64);
             }
         }
         let slice = std::time::Instant::now();
@@ -391,7 +391,8 @@ impl Engine {
         // quarter of what a step asks for by chance, and for good; without one, a decode step's reads fill them)
         let exl3 = self.exl3.as_deref();
         let order = self.order.as_deref();
-        if order.is_some() && exl3.is_some_and(|k| k.fill_some(self.model.expert_store().as_ref(), self.model.expert_cache(), order, WARM_SLICE)) {
+        // GGUF pools can replace a cold pick as usage accumulates, even on the first start.
+        if exl3.is_some_and(|k| (order.is_some() || k.is_gguf()) && k.fill_some(self.model.expert_store().as_ref(), self.model.expert_cache(), order, WARM_SLICE)) {
             w.reading += slice.elapsed();
             return;
         }
@@ -407,9 +408,9 @@ impl Engine {
                 let read = c.stats().bytes_read.saturating_sub(w.bytes_before);
                 let pinned = kernel.map_or(0, |k| k.pinned()) + exl3.map_or(0, |k| k.tier().1);
                 eprintln!(
-                    "  the experts' RAM tier holds {} of its {}{}: {:.1} s of idle reading ({:.1} GB read into RAM since the model loaded)",
+                    "  the experts' RAM tier holds {} ({:.1} GiB){}: {:.1} s of idle reading ({:.1} GB read into RAM since the model loaded)",
                     c.len(),
-                    c.n_slots(),
+                    c.held_bytes() as f64 / (1u64 << 30) as f64,
                     if pinned > 0 { format!(", the {}GPUs {pinned} more for good", if exl3.is_some() { "" } else { "other " }) } else { String::new() },
                     w.reading.as_secs_f64(),
                     read as f64 / 1e9

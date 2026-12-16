@@ -13,7 +13,7 @@ use oaiy_engine::{CachePolicy, Error, Result};
 use crate::dsv41::attention::{AttnState, Attention, DeviceCaches, Newer, Shared};
 use crate::dsv41::config::Config;
 use crate::dsv41::engram::{Engram, NgramHasher};
-use crate::dsv41::expert::SafetensorsExpertStore;
+use crate::dsv41::expert::{ExpertFormat, SafetensorsExpertStore};
 use crate::dsv41::hc::{self, HcParams, Mix, HC};
 use crate::dsv41::linear::{load_vec, Out, Weight};
 use crate::dsv41::moe::{Experts, Moe, Route};
@@ -240,8 +240,16 @@ impl Model {
         }
         let states = layers.iter().map(|ly| ly.attn.new_state(&cfg, opts.max_seq)).collect();
         let store = SafetensorsExpertStore::open(&idx, cfg.n_layers as u32, cfg.n_routed_experts as u32, opts.direct_io)?;
-        // (an EXL3 checkpoint's records hold its projections as stored, the largest layer's size each)
         let format = store.format().clone();
+        // A mixed-quant GGUF can have many more small layers than large ones. Paying the largest
+        // record's size for all of them would leave tens of GiB of padding in the RAM tier.
+        let cache = match &format {
+            ExpertFormat::Gguf { layers, .. } => {
+                let sizes = layers.iter().map(ExpertFormat::gguf_record_bytes).collect();
+                Ecache::with_layer_sizes(opts.expert_cache_bytes, sizes, CachePolicy::Lfru)
+            }
+            _ => Ecache::new(opts.expert_cache_bytes, format.record_bytes(), CachePolicy::Lfru),
+        };
         Ok(Model {
             embed: Weight::load(&idx, "embed")?,
             norm: load_vec(&idx, "norm.weight")?,
@@ -262,7 +270,7 @@ impl Model {
                 tokens: crate::dsv41::cpu_experts::fp4_tokens,
                 gpu: None,
                 store: Arc::new(store),
-                cache: Arc::new(Ecache::new(opts.expert_cache_bytes, format.record_bytes(), CachePolicy::Lfru)),
+                cache: Arc::new(cache),
                 refill: crate::dsv41::moe::Refill::default(),
                 uses: crate::dsv41::moe::Uses::new(cfg.n_layers, cfg.n_routed_experts),
                 format,
@@ -883,15 +891,16 @@ impl Model {
     fn warm_by(&self, at: &dyn Fn(usize) -> (u32, u32), cursor: &mut usize, count: usize, elsewhere: &dyn Fn(u32, u32) -> bool) -> bool {
         let cache = &self.experts.cache;
         let total = self.cfg.n_layers * self.cfg.n_routed_experts;
-        let room = cache.n_slots().saturating_sub(cache.len());
-        if room == 0 {
-            return false;
-        }
-        let mut picks = Vec::with_capacity(count.min(room));
-        while *cursor < total && picks.len() < count.min(room) {
+        let mut room = cache.budget_bytes().saturating_sub(cache.held_bytes());
+        let mut picks = Vec::with_capacity(count.min(total));
+        while *cursor < total && picks.len() < count {
             let (l, e) = at(*cursor);
             *cursor += 1;
-            if !cache.probe(l, e) && !elsewhere(l, e) {
+            // Account for the entire batch before spawning readers. Later layers may have
+            // smaller records, so a large one that would evict something can be skipped.
+            let bytes = cache.record_bytes(l);
+            if bytes <= room && !cache.probe(l, e) && !elsewhere(l, e) {
+                room -= bytes;
                 picks.push((l, e));
             }
         }

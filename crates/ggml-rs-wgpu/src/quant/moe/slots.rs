@@ -165,17 +165,58 @@ impl WgpuBackend {
     }
 }
 
-/// The bytes of slots' matrices from byte `from` of a group's (`g`, `mats` matrices a slot, the first of them slot
+/// A mapped write is divided at page boundaries. Copy each worker's share directly from the records,
+/// splitting only at matrix boundaries since the projections need not be adjacent in a record.
+fn copy_matrices(mbytes: usize, projs: &[QuantProj], records: &[&[u8]], from: usize, part: &mut [u8]) {
+    let mut at = 0;
+    while at < part.len() {
+        let (matrix, offset) = ((from + at) / mbytes, (from + at) % mbytes);
+        let record = records[matrix / projs.len()];
+        let start = projs[matrix % projs.len()].at + offset;
+        let take = (mbytes - offset).min(part.len() - at);
+        part[at..at + take].copy_from_slice(&record[start..start + take]);
+        at += take;
+    }
+}
+
+#[test]
+fn deepseek_slot_copies_cross_record_and_matrix_boundaries() {
+    let p = QuantProj { at: 13, dtype: GgmlType::Q2_K, k: 5120, n: 3 };
+    let matrix = p.n * row_bytes_of(&p);
+    // Reverse the projections and leave a gap to catch any assumption of adjacent matrices.
+    let projs = [QuantProj { at: p.at + matrix + 19, ..p }, p];
+    let len = projs[0].at + matrix + 32;
+    let data: Vec<u8> = (0..3 * len).map(|i| (i % 251) as u8).collect();
+    let records: Vec<_> = data.chunks_exact(len).collect();
+    let mut expected = Vec::new();
+    for record in &records {
+        for proj in projs {
+            expected.extend_from_slice(&record[proj.at..proj.at + matrix]);
+        }
+    }
+    for chunk in [4096, matrix, 3 * matrix + 1] {
+        let mut packed = vec![0; expected.len()];
+        for (i, part) in packed.chunks_mut(chunk).enumerate() {
+            copy_matrices(matrix, &projs, &records, i * chunk, part);
+        }
+        assert_eq!(packed, expected);
+    }
+}
+
+/// The bytes of slots' matrices from byte `from` of a group's (`g`, `projs.len()` matrices a slot, the first of them slot
 /// `first`'s) into `part`: each row the record's blocks as the kernels read them ([`Kind::pack_row`]), from `records[j]`
 /// (slot `first + j`'s) at `projs[m]` (its matrix `m` of the slot's).
-fn pack_part(g: &Group, mats: usize, projs: &[QuantProj], records: &[&[u8]], from: usize, part: &mut [u8]) {
+fn pack_part(g: &Group, projs: &[QuantProj], records: &[&[u8]], from: usize, part: &mut [u8]) {
     let (row_bytes, mbytes) = (g.rw * 4, g.mwords * 4);
+    if g.kind.verbatim() {
+        return copy_matrices(mbytes, projs, records, from, part);
+    }
     let mut row = vec![0u32; g.rw];
     let mut at = 0;
     while at < part.len() {
         let byte = from + at;
         let (matrix, o) = (byte / mbytes, byte % mbytes);
-        let (j, m) = (matrix / mats, matrix % mats);
+        let (j, m) = (matrix / projs.len(), matrix % projs.len());
         let (r, ro) = (o / row_bytes, o % row_bytes);
         let p = &projs[m];
         let src = row_bytes_of(p);
@@ -195,7 +236,12 @@ fn pack_part(g: &Group, mats: usize, projs: &[QuantProj], records: &[&[u8]], fro
 fn measure_a_records_packing_and_write() {
     let Ok(b) = WgpuBackend::new(Some(4 << 30)) else { return };
     let (hidden, ff) = (5120usize, 2304usize);
-    for types in [[GgmlType::IQ1_M, GgmlType::IQ1_M], [GgmlType::IQ2_XXS, GgmlType::IQ2_XS]] {
+    for types in [
+        [GgmlType::Q2_K, GgmlType::Q2_K],
+        [GgmlType::Q3_K, GgmlType::Q2_K],
+        [GgmlType::IQ1_M, GgmlType::IQ1_M],
+        [GgmlType::IQ2_XXS, GgmlType::IQ2_XS],
+    ] {
         let gb = ff * hidden / 256 * types[0].type_size();
         let db = hidden * ff / 256 * types[1].type_size();
         let layout = QuantLayout {
@@ -209,12 +255,12 @@ fn measure_a_records_packing_and_write() {
         let reps = 20;
         let t = std::time::Instant::now();
         for _ in 0..reps {
-            pack_part(&slots.gu, 2, &[layout.proj[0], layout.proj[1]], &[&record[..]], 0, &mut packed);
+            pack_part(&slots.gu, &layout.proj[..2], &[&record[..]], 0, &mut packed);
         }
         let one = t.elapsed().as_secs_f64() / reps as f64;
         let t = std::time::Instant::now();
         for _ in 0..reps {
-            packed.par_chunks_mut(gw / 8).enumerate().for_each(|(i, part)| pack_part(&slots.gu, 2, &[layout.proj[0], layout.proj[1]], &[&record[..]], i * (gw / 8), part));
+            packed.par_chunks_mut(gw / 8).enumerate().for_each(|(i, part)| pack_part(&slots.gu, &layout.proj[..2], &[&record[..]], i * (gw / 8), part));
         }
         let many = t.elapsed().as_secs_f64() / reps as f64;
         let copy = |from: usize, part: &mut [u8]| part.copy_from_slice(&packed[from..from + part.len()]);
@@ -311,8 +357,8 @@ impl QuantSlots {
         }
         let [pg, pu, pd] = layout.proj;
         let (gw, dw) = (self.gu.mwords * 4, self.down.mwords * 4);
-        let gu_fill = |from: usize, part: &mut [u8]| pack_part(&self.gu, 2, &[pg, pu], records, from, part);
-        let d_fill = |from: usize, part: &mut [u8]| pack_part(&self.down, 1, &[pd], records, from, part);
+        let gu_fill = |from: usize, part: &mut [u8]| pack_part(&self.gu, &[pg, pu], records, from, part);
+        let d_fill = |from: usize, part: &mut [u8]| pack_part(&self.down, &[pd], records, from, part);
         let gpu = &self.b.gpu;
         if self.mapped {
             gpu.write_mapped(&[
@@ -321,12 +367,26 @@ impl QuantSlots {
             ]);
             return;
         }
-        let mut gu = vec![0u8; 2 * n * gw];
-        gu.par_chunks_mut(gw).enumerate().for_each(|(i, part)| gu_fill(i * gw, part));
-        let mut down = vec![0u8; n * dw];
-        down.par_chunks_mut(dw).enumerate().for_each(|(i, part)| d_fill(i * dw, part));
-        gpu.write(&self.gu.words, (2 * first * gw) as u64, &gu);
-        gpu.write(&self.down.words, (first * dw) as u64, &down);
+        let write = |g: &Group, proj: &[QuantProj], fill: &(dyn Fn(usize, &mut [u8]) + Sync)| {
+            let matrix = g.mwords * 4;
+            let bytes = proj.len() * matrix;
+            let offset = (first * bytes) as u64;
+            // A single expert's contiguous matrices can go straight to the queue. For a large batch
+            // fill the queue's staging memory in place when available, avoiding a second full copy.
+            if n == 1 && g.kind.verbatim() && proj.windows(2).all(|p| p[0].at + matrix == p[1].at) {
+                let start = proj[0].at;
+                gpu.write(&g.words, offset, &records[0][start..start + bytes]);
+                return;
+            }
+            if n * bytes >= 8 << 20 && gpu.write_with(&g.words, offset, n * bytes, fill) {
+                return;
+            }
+            let mut packed = vec![0u8; n * bytes];
+            packed.par_chunks_mut(matrix).enumerate().for_each(|(i, part)| fill(i * matrix, part));
+            gpu.write(&g.words, offset, &packed);
+        };
+        write(&self.gu, &[pg, pu], &gu_fill);
+        write(&self.down, &[pd], &d_fill);
         // (the writes sent, and their staging let go)
         gpu.queue().submit([]);
         gpu.wait(None);

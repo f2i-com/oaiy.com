@@ -109,8 +109,29 @@ impl Kind {
         }
     }
 
+    /// These blocks are already GPU words in GGUF order. Slot uploads can copy whole matrix ranges, even
+    /// when a worker's share starts in the middle of a row. Keep the word conversion on big-endian hosts.
+    pub(super) fn verbatim(self) -> bool {
+        cfg!(target_endian = "little")
+            && matches!(self, Kind::F16 | Kind::BF16 | Kind::IQ1_M | Kind::IQ4_XS | Kind::Q2_K | Kind::Q4_K | Kind::Q5_K)
+    }
+
     /// A row's blocks (`src`, `k` weights as the GGUF has them) as the GPU holds it (`dst`, [`Self::row_words`] long).
     pub(super) fn pack_row(self, src: &[u8], k: usize, dst: &mut [u32]) {
+        if self.verbatim() {
+            bytemuck::cast_slice_mut(dst).copy_from_slice(src);
+            return;
+        }
+        // Q3_K only needs two bytes of padding after its f16 scale. Fixed-width copies avoid rebuilding
+        // each of a DeepSeek projection's 46,080 blocks a word at a time.
+        if cfg!(target_endian = "little") && self == Kind::Q3_K {
+            let bytes: &mut [u8] = bytemuck::cast_slice_mut(dst);
+            for (block, out) in src.chunks_exact(110).zip(bytes.chunks_exact_mut(112)) {
+                out[..110].copy_from_slice(block);
+                out[110..].fill(0);
+            }
+            return;
+        }
         let le = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
         match self {
             Kind::F16 | Kind::BF16 => {

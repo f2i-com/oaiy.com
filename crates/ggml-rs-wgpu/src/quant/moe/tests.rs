@@ -334,6 +334,28 @@ fn the_grids_are_two_bits_a_weight() {
     }
 }
 
+/// All the direct-copy formats retain their original little-endian words. The final word of each
+/// Q3_K block holds just its f16 scale, including when the destination contained previous weights.
+#[test]
+fn expert_uploads_preserve_words_and_zero_padding() {
+    use GgmlType::{BF16, F16, IQ1_M, IQ4_XS, Q2_K, Q3_K, Q4_K, Q5_K};
+    for dtype in [BF16, F16, IQ1_M, IQ4_XS, Q2_K, Q3_K, Q4_K, Q5_K] {
+        let kind = Kind::of(dtype).unwrap();
+        let k = 512;
+        let src: Vec<u8> = (0..row_bytes(dtype, k)).map(|i| (i % 251) as u8).collect();
+        let mut packed = vec![u32::MAX; kind.row_words(k)];
+        kind.pack_row(&src, k, &mut packed);
+        let mut want = Vec::new();
+        for block in src.chunks_exact(if dtype == Q3_K { 110 } else { src.len() }) {
+            want.extend_from_slice(block);
+            if dtype == Q3_K {
+                want.extend_from_slice(&[0, 0]);
+            }
+        }
+        assert_eq!(packed.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>(), want, "{dtype:?}");
+    }
+}
+
 /// The five pairs of gate/up and down types in the DeepSeek-V4.1-1214 Q2_K-Fast GGUF fit the slot layout.
 /// Each Q3_K block occupies 112 bytes on the device, including its two bytes of padding.
 #[test]

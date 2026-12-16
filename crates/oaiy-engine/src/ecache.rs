@@ -3,7 +3,9 @@
 //!
 //! A big MoE model does not fit in RAM (DeepSeek-V4.1-Flash is 510 GB), so
 //! its experts live on the NVMe and this cache decides how often a token
-//! pays for a read. It holds at most `budget / record_size` records.
+//! pays for a read. It holds at most `budget / record_size` records for a
+//! uniform store. Where the quantization varies by layer, each record
+//! takes only its layer's bytes, charged as soon as the read begins.
 //!
 //! **Policy.** Which record to drop is chosen from a random draw of
 //! [`SAMPLES`] resident records: the one used least often, and of equals the
@@ -107,6 +109,8 @@ pub struct CacheStats {
 struct Entry {
     /// `None` while the record is being read.
     bytes: Option<Arc<Vec<u8>>>,
+    /// Bytes reserved even while the read is in flight.
+    size: usize,
     /// Accesses since the record was read.
     uses: u64,
     /// Tick of the latest access.
@@ -137,6 +141,8 @@ fn record_buffer(len: usize) -> Option<Vec<u8>> {
 /// Everything the mutex guards.
 struct Book {
     entries: HashMap<Key, Entry>,
+    /// Sum of the entries' sizes, including the ones still being read.
+    held: usize,
     /// Keys whose bytes are in, for picking eviction candidates.
     resident: Vec<Key>,
     tick: u64,
@@ -199,9 +205,20 @@ impl Book {
         self.stats.evictions += 1;
     }
 
+    fn reserve(&mut self, k: Key, size: usize, now: u64) {
+        self.entries.insert(k, Entry { bytes: None, size, uses: 1, last: now, slot: usize::MAX });
+        self.held += size;
+    }
+
+    fn release(&mut self, k: Key) -> Entry {
+        let e = self.entries.remove(&k).expect("record is cached");
+        self.held -= e.size;
+        e
+    }
+
     /// Take a resident record out, keeping its buffer for reuse.
     fn drop_entry(&mut self, k: Key) {
-        let e = self.entries.remove(&k).expect("resident key is cached");
+        let e = self.release(k);
         self.resident.swap_remove(e.slot);
         if let Some(&moved) = self.resident.get(e.slot) {
             self.entries.get_mut(&moved).expect("resident key is cached").slot = e.slot;
@@ -213,17 +230,30 @@ impl Book {
         }
     }
 
-    /// Free a place for one more record; false when every record is leased
-    /// or still being read (or capacity is 0). Loops so a shrunk budget
-    /// converges back within `capacity` once previously leased entries clear.
-    fn make_room(&mut self, capacity: usize, policy: CachePolicy) -> bool {
-        if capacity == 0 {
+    /// The last eviction need not match the next read's size. Discard any
+    /// unused buffers that would take us past the budget after this read.
+    fn trim_spares(&mut self, budget: usize) {
+        let mut left = budget.saturating_sub(self.held);
+        self.spare.retain(|buf| {
+            let Some(rest) = left.checked_sub(buf.capacity()) else { return false };
+            left = rest;
+            true
+        });
+    }
+
+    /// Free room for a record. A large one can displace several small ones.
+    /// Leases and pending reads can keep us above a newly reduced budget.
+    fn make_room(&mut self, budget: usize, size: usize, policy: CachePolicy) -> bool {
+        if size == 0 || size > budget {
             return false;
         }
-        while self.entries.len() >= capacity {
+        while self.held > budget - size {
             match self.victim(policy) {
                 Some(k) => self.evict(k),
-                None => return false,
+                None => {
+                    self.trim_spares(budget);
+                    return false;
+                }
             }
         }
         true
@@ -250,9 +280,10 @@ pub struct Ecache {
     /// Signalled whenever a read finishes, successfully or not.
     read_done: Condvar,
     rec_bytes: usize,
-    /// The budget and the records it holds: set when the cache is made, and again by [`Ecache::set_budget`].
+    min_bytes: usize,
+    layer_sizes: Vec<usize>,
+    /// Set when the cache is made, and again by [`Ecache::set_budget`].
     budget_bytes: std::sync::atomic::AtomicUsize,
-    capacity: std::sync::atomic::AtomicUsize,
     policy: CachePolicy,
 }
 
@@ -260,10 +291,11 @@ impl Ecache {
     /// A cache of `budget_bytes / rec_bytes` records. A budget below one
     /// record disables caching: every access reads from the store.
     pub fn new(budget_bytes: usize, rec_bytes: usize, policy: CachePolicy) -> Ecache {
-        let capacity = if rec_bytes == 0 { 0 } else { budget_bytes / rec_bytes };
+        let capacity = budget_bytes.checked_div(rec_bytes).unwrap_or(0);
         Ecache {
             book: Mutex::new(Book {
                 entries: HashMap::with_capacity(capacity),
+                held: 0,
                 resident: Vec::with_capacity(capacity),
                 tick: 0,
                 rng: 0x9E37_79B9_7F4A_7C15,
@@ -273,27 +305,37 @@ impl Ecache {
             }),
             read_done: Condvar::new(),
             rec_bytes,
+            min_bytes: rec_bytes,
+            layer_sizes: Vec::new(),
             budget_bytes: std::sync::atomic::AtomicUsize::new(budget_bytes),
-            capacity: std::sync::atomic::AtomicUsize::new(capacity),
             policy,
         }
+    }
+
+    /// For a store that accepts each layer's exact record size at fetch time.
+    /// A missing size uses the largest. Without any nonzero sizes, caching is off.
+    pub fn with_layer_sizes(budget_bytes: usize, layer_sizes: Vec<usize>, policy: CachePolicy) -> Self {
+        let min = layer_sizes.iter().copied().filter(|&n| n != 0).min().unwrap_or(0);
+        let mut cache = Self::new(budget_bytes, min, policy);
+        cache.rec_bytes = layer_sizes.iter().copied().max().unwrap_or(0);
+        cache.layer_sizes = layer_sizes;
+        cache
     }
 
     /// Change the budget to `budget_bytes`: more records may then be held, or, where it is less than what is held,
     /// records are let go (as a miss lets them go: the least used first) until what is left fits or every record
     /// left is leased. A cache is sized from the memory free when its model loads; this is for when that changes
-    /// (another program's memory come free, or wanted). The records it holds now.
+    /// (another program's memory come free, or wanted). Returns the new [`Self::n_slots`].
     pub fn set_budget(&self, budget_bytes: usize) -> usize {
         use std::sync::atomic::Ordering;
-        let capacity = if self.rec_bytes == 0 { 0 } else { budget_bytes / self.rec_bytes };
         let mut g = self.book();
         self.budget_bytes.store(budget_bytes, Ordering::Relaxed);
-        self.capacity.store(capacity, Ordering::Relaxed);
-        while g.entries.len() > capacity {
+        while g.held > budget_bytes {
             let Some(k) = g.victim(self.policy) else { break };
             g.evict(k);
         }
-        capacity
+        g.trim_spares(budget_bytes);
+        self.n_slots()
     }
 
     fn book(&self) -> MutexGuard<'_, Book> {
@@ -306,14 +348,32 @@ impl Ecache {
         self.read_done.wait(g).unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Records the budget holds.
+    /// Most records the budget can hold, if each takes the smallest layer's size.
     pub fn n_slots(&self) -> usize {
-        self.capacity.load(std::sync::atomic::Ordering::Relaxed)
+        self.budget_bytes().checked_div(self.min_bytes).unwrap_or(0)
     }
 
-    /// Bytes per record.
+    /// Bytes in the largest record.
     pub fn rec_bytes(&self) -> usize {
         self.rec_bytes
+    }
+
+    /// Bytes in one record of this layer, the largest where unknown.
+    pub fn record_bytes(&self, layer: u32) -> usize {
+        self.layer_sizes.get(layer as usize).copied().filter(|&n| n != 0).unwrap_or(self.rec_bytes)
+    }
+
+    /// Bytes reserved for resident records and pending reads. Reusable spare
+    /// buffers are available to the next read and do not occupy a reservation.
+    pub fn held_bytes(&self) -> usize {
+        self.book().held
+    }
+
+    /// Whether a further record of this layer can be read without eviction.
+    pub fn can_fit(&self, layer: u32) -> bool {
+        let size = self.record_bytes(layer);
+        let g = self.book();
+        size > 0 && size <= self.budget_bytes().saturating_sub(g.held)
     }
 
     /// The budget the cache was sized from.
@@ -370,21 +430,23 @@ impl Ecache {
             return false;
         }
         g.drop_entry(key);
+        g.trim_spares(self.budget_bytes());
         true
     }
 
-    /// Copy the record into `dst` (at least [`rec_bytes`](Self::rec_bytes)
+    /// Copy the record into `dst` (at least [`record_bytes(layer)`](Self::record_bytes)
     /// long), reading it through `store` on a miss.
     pub fn get(&self, layer: u32, expert: u32, store: &dyn WeightStore, dst: &mut [u8]) -> Result<()> {
-        if dst.len() < self.rec_bytes {
+        let size = self.record_bytes(layer);
+        if dst.len() < size {
             return Err(Error::Arg(format!(
                 "expert cache: {}-byte buffer for a {}-byte record",
                 dst.len(),
-                self.rec_bytes
+                size
             )));
         }
         let lease = self.acquire(layer, expert, store)?;
-        dst[..self.rec_bytes].copy_from_slice(&lease);
+        dst[..size].copy_from_slice(&lease);
         Ok(())
     }
 
@@ -399,6 +461,7 @@ impl Ecache {
     /// The record for `(layer, expert)`, read through `store` on a miss.
     pub fn acquire(&self, layer: u32, expert: u32, store: &dyn WeightStore) -> Result<HostLease> {
         let key = (layer, expert);
+        let size = self.record_bytes(layer);
         let mut g = self.book();
         g.tick += 1;
         let now = g.tick;
@@ -409,7 +472,7 @@ impl Ecache {
                     e.last = now;
                     let lease = HostLease(Arc::clone(e.bytes.as_ref().expect("loaded")));
                     g.stats.hits += 1;
-                    g.stats.bytes_hit += self.rec_bytes as u64;
+                    g.stats.bytes_hit += size as u64;
                     return Ok(lease);
                 }
                 // another thread is reading it: wait, then look again (the
@@ -419,22 +482,15 @@ impl Ecache {
             }
         }
 
-        g.count_miss(self.rec_bytes);
-        if !self.is_enabled() || !g.make_room(self.n_slots(), self.policy) {
+        g.count_miss(size);
+        let budget = self.budget_bytes();
+        if !g.make_room(budget, size, self.policy) {
             drop(g);
             return self.read_around(layer, expert, store);
         }
-        let Some(mut buf) = g.spare.pop().or_else(|| record_buffer(self.rec_bytes)) else {
-            // Out of memory (the commit limit reached: another program took what the budget counted on): the cache
-            // holds what it has and no more, and this record is read around it. An allocation that failed here ended
-            // the process.
-            let held = g.entries.len();
-            self.capacity.store(held, std::sync::atomic::Ordering::Relaxed);
-            self.budget_bytes.store(held * self.rec_bytes, std::sync::atomic::Ordering::Relaxed);
-            drop(g);
-            return self.read_around(layer, expert, store);
-        };
-        g.entries.insert(key, Entry { bytes: None, uses: 1, last: now, slot: usize::MAX });
+        let spare = g.spare.iter().rposition(|b| b.len() == size).map(|i| g.spare.swap_remove(i));
+        g.reserve(key, size, now);
+        g.trim_spares(budget);
         drop(g);
 
         // Guard removes the in-flight placeholder and wakes waiters if `store.fetch` panics.
@@ -448,7 +504,7 @@ impl Ecache {
                 if self.active {
                     let mut g = self.cache.book();
                     if g.entries.get(&self.key).is_some_and(|e| !e.loaded()) {
-                        g.entries.remove(&self.key);
+                        g.release(self.key);
                     }
                     drop(g);
                     self.cache.read_done.notify_all();
@@ -457,6 +513,18 @@ impl Ecache {
         }
         let mut inflight = InFlightGuard { cache: self, key, active: true };
 
+        // The reservation lets parallel readers fault in new pages outside
+        // the lock. On allocation failure, stop growing and try a direct read.
+        let Some(mut buf) = spare.or_else(|| record_buffer(size)) else {
+            let mut g = self.book();
+            inflight.active = false;
+            g.release(key);
+            g.spare.clear();
+            self.budget_bytes.fetch_min(g.held, std::sync::atomic::Ordering::Relaxed);
+            drop(g);
+            self.read_done.notify_all();
+            return self.read_around(layer, expert, store);
+        };
         let read = store.fetch(layer, expert, &mut buf);
 
         let mut g = self.book();
@@ -468,9 +536,10 @@ impl Ecache {
                 Ok(HostLease(bytes))
             }
             Err(e) => {
-                g.entries.remove(&key);
+                g.release(key);
                 if g.spare.len() < SPARE_BUFFERS {
                     g.spare.push(buf);
+                    g.trim_spares(self.budget_bytes());
                 }
                 Err(e)
             }
@@ -482,7 +551,7 @@ impl Ecache {
 
     /// A read that bypasses the cache (already counted as a miss).
     fn read_around(&self, layer: u32, expert: u32, store: &dyn WeightStore) -> Result<HostLease> {
-        let mut buf = record_buffer(self.rec_bytes).ok_or_else(|| Error::Io(std::io::Error::new(std::io::ErrorKind::OutOfMemory, format!("no memory for expert ({layer}, {expert})'s record"))))?;
+        let mut buf = record_buffer(self.record_bytes(layer)).ok_or_else(|| Error::Io(std::io::Error::new(std::io::ErrorKind::OutOfMemory, format!("no memory for expert ({layer}, {expert})'s record"))))?;
         store.fetch(layer, expert, &mut buf)?;
         Ok(HostLease(Arc::new(buf)))
     }
@@ -513,18 +582,19 @@ impl Ecache {
     /// same). A disabled or fully leased cache counts the read and keeps
     /// nothing.
     pub fn admit_owned(&self, layer: u32, expert: u32, record: Vec<u8>) -> Result<()> {
-        if record.len() != self.rec_bytes {
+        let size = self.record_bytes(layer);
+        if record.len() != size {
             return Err(Error::Arg(format!(
                 "expert cache: admitted record is {} bytes, records are {}",
                 record.len(),
-                self.rec_bytes
+                size
             )));
         }
         let key = (layer, expert);
         let mut g = self.book();
         g.tick += 1;
         let now = g.tick;
-        g.count_miss(self.rec_bytes);
+        g.count_miss(size);
         if !self.is_enabled() {
             return Ok(());
         }
@@ -538,9 +608,12 @@ impl Ecache {
                 None => break,
             }
         }
-        if g.make_room(self.n_slots(), self.policy) {
-            g.entries.insert(key, Entry { bytes: None, uses: 1, last: now, slot: usize::MAX });
-            g.publish(key, Arc::new(record));
+        let budget = self.budget_bytes();
+        if g.make_room(budget, size, self.policy) {
+            g.reserve(key, size, now);
+            g.trim_spares(budget);
+            // A caller may have reused an allocation for a larger record.
+            g.publish(key, Arc::new(record.into_boxed_slice().into_vec()));
         }
         Ok(())
     }
@@ -637,6 +710,83 @@ mod tests {
             dst.copy_from_slice(&self.record(l, e));
             Ok(())
         }
+    }
+
+    /// A mixed-quantization cache keeps exact-size leases and charges each
+    /// layer's own bytes, even across eviction, handoff and budget changes.
+    #[test]
+    fn mixed_records_share_one_byte_budget() {
+        let (small, large) = (Store::new(4), Store::new(9));
+        let c = Ecache::with_layer_sizes(13, vec![4, 9], CachePolicy::Lru);
+        assert_eq!((c.rec_bytes(), c.record_bytes(0), c.record_bytes(7), c.n_slots()), (9, 4, 9, 3));
+        let check = |held| {
+            assert_eq!(c.held_bytes(), held);
+            let g = c.book();
+            let spare = g.spare.iter().map(Vec::capacity).sum::<usize>();
+            assert!(held + spare <= c.budget_bytes(), "{held} active bytes plus {spare} spare bytes");
+        };
+        let mut dst = [0; 4];
+        c.get(0, 0, &small, &mut dst).unwrap();
+        assert_eq!(dst.as_slice(), small.record(0, 0));
+        assert!(c.get(1, 0, &large, &mut dst).is_err());
+        assert!(c.can_fit(1));
+        c.acquire(0, 1, &small).unwrap();
+        c.acquire(0, 2, &small).unwrap();
+        check(12);
+        assert!(!c.can_fit(0));
+        // The largest record displaces two of the small ones.
+        assert_eq!(&*c.acquire(1, 0, &large).unwrap(), large.record(1, 0));
+        assert_eq!(c.stats().evictions, 2);
+        assert!(c.probe(0, 2));
+        check(13);
+        c.acquire(0, 2, &small).unwrap();
+        c.acquire(1, 0, &large).unwrap();
+        assert_eq!((c.stats().bytes_read, c.stats().bytes_hit), (21, 13));
+        assert!(c.remove(1, 0));
+        check(4);
+        assert!(c.admit_owned(0, 3, vec![1; 9]).is_err());
+        let mut oversized = Vec::with_capacity(32);
+        oversized.extend_from_slice(&small.record(0, 3));
+        c.admit_owned(0, 3, oversized).unwrap();
+        check(8);
+        assert_eq!(c.acquire(0, 3, &small).unwrap().to_arc().capacity(), 4);
+        assert_eq!(c.set_budget(6), 1);
+        check(4);
+        // A record too large to cache is read directly without eviction.
+        assert_eq!(c.acquire(1, 1, &large).unwrap().len(), 9);
+        assert!(!c.probe(1, 1));
+        check(4);
+        c.set_budget(0);
+        check(0);
+    }
+
+    #[test]
+    fn pending_records_count_and_failed_reads_release_their_bytes() {
+        let c = Ecache::with_layer_sizes(12, vec![4, 8], CachePolicy::Lfru);
+        struct Pending<'a>(&'a Ecache);
+        impl WeightStore for Pending<'_> {
+            fn record_bytes(&self) -> usize { 8 }
+            fn shape(&self) -> (u32, u32) { (2, 3) }
+            fn fetch(&self, _: u32, expert: u32, dst: &mut [u8]) -> Result<()> {
+                assert_eq!((dst.len(), self.0.len(), self.0.held_bytes()), (8, 0, 8));
+                assert!(self.0.can_fit(0));
+                assert!(!self.0.can_fit(1));
+                let other = self.0.acquire(1, 2, &Store::new(8))?;
+                assert_eq!(other.len(), 8);
+                assert!(!self.0.probe(1, 2));
+                if expert == 1 {
+                    panic!("interrupted read");
+                }
+                Err(Error::Format("test read failed".into()))
+            }
+        }
+        assert!(c.acquire(1, 0, &Pending(&c)).is_err());
+        assert_eq!(c.held_bytes(), 0);
+        let failed = std::panic::catch_unwind(|| c.acquire(1, 1, &Pending(&c))).unwrap_err();
+        assert_eq!(failed.downcast_ref::<&str>(), Some(&"interrupted read"));
+        assert_eq!(c.held_bytes(), 0);
+        c.acquire(1, 1, &Store::new(8)).unwrap();
+        assert_eq!(c.held_bytes(), 8);
     }
 
     /// A budget set anew: a cache of two holds a third record once its budget is three records', and lets go of its

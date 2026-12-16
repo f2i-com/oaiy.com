@@ -218,6 +218,33 @@ pub fn open(path: &Path) -> Result<Opened> {
 mod tests {
     use super::*;
 
+    /// Exercise every layer's offsets and both reader modes against the actual checkpoint, including
+    /// narrower records read into a scratch buffer that can also hold the widest layer.
+    #[test]
+    #[ignore = "needs a DeepSeek-V4.1 GGUF directory (DSV41_GGUF)"]
+    fn compact_gguf_experts_match_full_scratch_reads() {
+        use crate::dsv41::expert::{ExpertFormat, SafetensorsExpertStore};
+        use oaiy_engine::store::WeightStore;
+
+        let dir = std::env::var_os("DSV41_GGUF").expect("DSV41_GGUF");
+        let model = open(Path::new(&dir)).unwrap();
+        let store = |direct| {
+            SafetensorsExpertStore::open(&model.index, model.config.n_layers as u32, model.config.n_routed_experts as u32, direct).unwrap()
+        };
+        let (direct, buffered) = (store(true), store(false));
+        let ExpertFormat::Gguf { layers, bytes } = direct.format() else { panic!("expected GGUF experts") };
+        let mut scratch = vec![0; *bytes];
+        for (i, layout) in layers.iter().enumerate() {
+            let (l, e) = (i as u32, (i * 37 % model.config.n_routed_experts) as u32);
+            let size = ExpertFormat::gguf_record_bytes(layout);
+            let mut compact = vec![0; size];
+            direct.fetch(l, e, &mut compact).unwrap();
+            buffered.fetch(l, e, &mut scratch).unwrap();
+            assert!(compact == scratch[..size], "layer {l}, expert {e}");
+            assert!(direct.fetch(l, e, &mut compact[1..]).is_err());
+        }
+    }
+
     #[test]
     fn shared_ple_offsets_never_restart_between_layers() {
         assert!(check_ple_ranges(&[0, 2, 5, 10], &[2, 3, 5, 7], 17).is_ok());

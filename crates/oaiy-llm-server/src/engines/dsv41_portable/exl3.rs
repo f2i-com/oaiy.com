@@ -9,7 +9,7 @@
 //! [`crate::dsv41::moe::USES_AGE_STEPS`] decode steps, as the model's own counts are), and an expert that went through
 //! a scratch slot is kept in a free slot of its card, or in place of the least used expert there when it is used more,
 //! by a copy of the card's own memory (`Exl3Slots::copy_slot`), its upload already made. A usage profile fills the
-//! slots while the server idles, the most used first.
+//! slots while the server idles, the most used first. A GGUF without a profile fills them in layer rotation.
 //!
 //! A GGUF checkpoint's experts are held so too, in `ggml_rs_wgpu::quant::moe::QuantSlots` (a pool for each pair of
 //! types its layers have: a layer's gate's and up's, its down's), each slot an expert's blocks as the quantized
@@ -77,8 +77,7 @@ enum Layout {
 }
 
 impl Layout {
-    /// The bytes of a record its layer's expert takes (a GGUF's: its own three matrices', where a record is the
-    /// largest layer's).
+    /// The bytes of a record its layer's expert takes (a GGUF's own three matrices).
     fn bytes(&self) -> usize {
         match self {
             Layout::Exl3(l) => l.bytes,
@@ -229,6 +228,9 @@ struct Placement {
     at: HashMap<(u32, u32), (usize, usize)>,
     keys: Vec<Vec<Option<(u32, u32)>>>,
     free: Vec<usize>,
+    /// A GGUF's current layer's routed experts. A prompt may still be submitting their held jobs while its
+    /// scratch jobs finish. Empty on EXL3, whose host promoter runs across layers.
+    routed: Vec<bool>,
 }
 
 /// What the tier has done since the model loaded: experts computed from their slots, experts put through the scratch
@@ -274,7 +276,8 @@ pub(crate) struct WgpuExl3Experts {
     /// Where the idle fill ([`WgpuExl3Experts::fill_some`]) is in its order.
     cursor: Mutex<usize>,
     counts: Counts,
-    /// Experts kept from a scratch slot since the caller last asked ([`ExpertsKernel::offer`]): RAM may let them go.
+    /// Experts kept from scratch since the caller last asked ([`ExpertsKernel::offer`] during a step,
+    /// [`ExpertsKernel::taken`] after a pass, including a prompt or the promoter's work).
     kept: Mutex<Vec<(u32, u32)>>,
     /// Experts let go of to keep others since the caller last asked ([`ExpertsKernel::evicted`]): RAM let them go when
     /// they came here, so it reads them back.
@@ -284,8 +287,6 @@ pub(crate) struct WgpuExl3Experts {
     promoter: Mutex<Option<std::sync::mpsc::Sender<Promotion>>>,
     /// Promotions handed over and not yet made: past [`PROMOTIONS_PENDING`], more are not handed over.
     pending: std::sync::atomic::AtomicUsize,
-    /// Experts the promoter kept since the caller last asked ([`ExpertsKernel::taken`]): RAM lets them go.
-    promoted: Mutex<Vec<(u32, u32)>>,
     /// Each layer's card, where the trunk is split over the cards ([`super::trunk::offload_split`]): a layer's held
     /// experts are on its card alone, beside its weights. None: anywhere.
     home: Option<Vec<usize>>,
@@ -315,10 +316,10 @@ fn record_layout(l: &[Exl3Proj; 3], bytes: usize) -> RecordLayout {
     RecordLayout { bytes, proj: [at(&l[0]), at(&l[1]), at(&l[2])] }
 }
 
-/// A GGUF layer's record layout as its slots take it: its own three matrices' bytes (a record is the largest layer's).
+/// A GGUF layer's record layout as its slots take it: its own three matrices' bytes.
 fn quant_layout(l: &[GgufProj; 3]) -> QuantLayout {
     let at = |p: &GgufProj| QuantProj { at: p.at, dtype: p.ggml(), k: p.k, n: p.n };
-    QuantLayout { bytes: l.iter().map(|p| p.at + p.bytes()).max().unwrap_or(0), proj: [at(&l[0]), at(&l[1]), at(&l[2])] }
+    QuantLayout { bytes: ExpertFormat::gguf_record_bytes(l), proj: [at(&l[0]), at(&l[1]), at(&l[2])] }
 }
 
 /// A slot's bytes on a card for `hidden -> ff` experts at `tw` words a tile (as `Exl3Slots` counts them).
@@ -384,12 +385,6 @@ impl WgpuExl3Experts {
                 None => classes.push((class, 1, li)),
             }
         }
-        let on_card = |c: usize, class: [usize; 2]| -> (usize, usize) {
-            match &home {
-                Some(h) => (layouts.iter().zip(h).filter(|(l, &hc)| hc == c && l.class() == class).count(), h.iter().filter(|&&hc| hc == c).count()),
-                None => (classes.iter().find(|(t, ..)| *t == class).map_or(0, |c| c.1), layouts.len()),
-            }
-        };
         let mut pools = Vec::new();
         // (a tier that holds all of its experts puts few through scratch slots: a few of them)
         let scratch = if most.is_some() { 4 } else if gguf { GGUF_SCRATCH } else { SCRATCH };
@@ -401,21 +396,30 @@ impl WgpuExl3Experts {
                 }
             }
         }
+        // A class with few layers can run out of distinct experts before the cards run out of memory.
+        // Without a split the cards draw on the same experts, so count each slot against the class once.
+        let mut remaining: Vec<usize> = classes.iter().map(|&(_, n, _)| n * per_layer).collect();
         for (c, card) in cards.iter().enumerate() {
             let (used, budget) = card.usage();
-            let room = budget.saturating_sub(used).saturating_sub(MARGIN);
-            for &(class, _, li) in &classes {
-                let (n, of) = on_card(c, class);
+            let mut room = budget.saturating_sub(used).saturating_sub(MARGIN);
+            let mut layers_left = home.as_ref().map_or(layouts.len(), |h| h.iter().filter(|&&hc| hc == c).count());
+            for (i, &(class, layers, li)) in classes.iter().enumerate() {
+                let n = home.as_ref().map_or(layers, |h| layouts.iter().zip(h).filter(|(l, &hc)| hc == c && l.class() == class).count());
                 if n == 0 {
                     continue;
                 }
                 let per = layouts[li].slot_bytes();
                 let share = most.map_or(usize::MAX, |most| most * n / layouts.len());
-                let mut want = ((room as f64 * n as f64 / of as f64 / per as f64) as usize).min(share).min(left);
+                let available = if home.is_some() { n * per_layer } else { remaining[i] };
+                // Reuse rounding remainders and any unused share of a class that is already full.
+                let mut want = ((room as f64 * n as f64 / layers_left as f64 / per as f64) as usize).min(share).min(left).min(available);
+                layers_left -= n;
                 while want > 0 {
                     let Some(slots) = layouts[li].slots_on(card, want, false) else { break };
                     want = want.saturating_sub(slots.slots());
                     left = left.saturating_sub(slots.slots());
+                    remaining[i] -= slots.slots();
+                    room = room.saturating_sub(slots.slots() as u64 * per);
                     pools.push(Pool { slots, class, scratch: false, card: c, busy: Mutex::new(Scratch::default()) });
                 }
             }
@@ -449,7 +453,8 @@ impl WgpuExl3Experts {
         };
         let keys: Vec<Vec<Option<(u32, u32)>>> = pools.iter().map(|p| if p.scratch { Vec::new() } else { vec![None; p.slots.slots()] }).collect();
         let free = keys.iter().map(Vec::len).collect();
-        let placed = RwLock::new(Placement { at: HashMap::new(), keys, free });
+        let routed = if gguf { vec![false; per_layer] } else { Vec::new() };
+        let placed = RwLock::new(Placement { at: HashMap::new(), keys, free, routed });
         let uses = (0..layouts.len() * per_layer).map(|_| AtomicU32::new(0)).collect();
         let rates = cards.iter().map(|_| AtomicU64::new(RATE_GUESS.to_bits())).collect();
         let peaks = cards.iter().map(|_| AtomicU64::new(RATE_GUESS.to_bits())).collect();
@@ -458,7 +463,6 @@ impl WgpuExl3Experts {
             evicted: Mutex::new(Vec::new()),
             promoter: Mutex::new(None),
             pending: std::sync::atomic::AtomicUsize::new(0),
-            promoted: Mutex::new(Vec::new()),
             home,
             cards: cards.to_vec(),
             fused,
@@ -501,6 +505,10 @@ impl WgpuExl3Experts {
 
     fn placement(&self) -> std::sync::RwLockReadGuard<'_, Placement> {
         self.placed.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn is_gguf(&self) -> bool {
+        matches!(self.layouts.first(), Some(Layout::Quant(_)))
     }
 
     /// Slots for held experts, and those filled so far.
@@ -551,13 +559,17 @@ impl WgpuExl3Experts {
         self.uses.get(layer as usize * self.per_layer + expert as usize).map_or(0, |n| n.load(Ordering::Relaxed))
     }
 
-    /// A free slot of `layer`'s bitrate (on `card`, where one is named; on the layer's own card, where it has one, and
-    /// none on another): `(pool, slot)`.
-    fn free_slot(&self, placed: &Placement, layer: u32, card: Option<usize>) -> Option<(usize, usize)> {
+    /// A pool with room for `layer` (on `card`, where one is named, and respecting a split trunk).
+    fn free_pool(&self, free: &[usize], layer: u32, card: Option<usize>) -> Option<usize> {
         // (the layer's own pool first, where the router's call makes its experts)
-        let fits = |p: usize| self.may_hold(p, layer) && card.is_none_or(|c| self.pools[p].card == c) && placed.free[p] > 0;
-        let p = self.own_pool(layer).filter(|&p| fits(p)).or_else(|| (0..self.pools.len()).find(|&p| fits(p)))?;
-        Some((p, placed.keys[p].iter().position(Option::is_none).expect("a pool with a free slot has one")))
+        let fits = |p: usize| free[p] > 0 && self.may_hold(p, layer) && card.is_none_or(|c| self.pools[p].card == c);
+        self.own_pool(layer).filter(|&p| fits(p)).or_else(|| (0..self.pools.len()).find(|&p| fits(p)))
+    }
+
+    fn free_slot(&self, placed: &Placement, layer: u32, card: Option<usize>) -> Option<(usize, usize)> {
+        let p = self.free_pool(&placed.free, layer, card)?;
+        // Slots fill in order. Replacements overwrite a slot in place and never open a gap.
+        Some((p, placed.keys[p].len() - placed.free[p]))
     }
 
     /// The slot tables' marks of `expert` of `layer` coming into slot `at` of pool `pool` in place of `gone` (where
@@ -586,9 +598,11 @@ impl WgpuExl3Experts {
         // Written into a scratch slot of its card in place and copied from there by the card: the queue's writes went
         // through staging memory at some 3 GB/s, where the host's threads write a card's memory at 11 to 22.
         let (card, class, layout) = (self.pools[p].card, self.pools[p].class, &self.layouts[layer as usize]);
-        match self.pools.iter().find(|q| q.scratch && q.card == card && q.class == class) {
-            Some(q) => {
-                let mut held = q.busy.lock().unwrap_or_else(|e| e.into_inner());
+        // The host promoter can still be finishing a job. It takes the scratch lock before the placement
+        // lock, so use the queue directly if that scratch pool is busy.
+        let scratch = self.pools.iter().find(|q| q.scratch && q.card == card && q.class == class);
+        match scratch.and_then(|q| q.busy.try_lock().ok().map(|held| (q, held))) {
+            Some((q, mut held)) => {
                 let at = held.oldest();
                 q.slots.put_many(at, &[record], layout);
                 held.mark(at, (layer, expert));
@@ -609,8 +623,8 @@ impl WgpuExl3Experts {
     }
 
     /// Keep `layer`'s `expert`, in slot `slot` of scratch pool `from` now, on that card: in a free slot of its bitrate
-    /// there, or in place of the least used of another layer's experts there (this layer's may be being computed) when
-    /// it is used more and [`KEEP_USES`] times or more. By a copy of the card's memory.
+    /// there, or in place of the least used expert that is not in flight when it is used more and [`KEEP_USES`]
+    /// times or more. By a copy of the card's memory.
     fn keep(&self, layer: u32, expert: u32, from: (usize, usize)) {
         let uses = self.uses_of(layer, expert);
         let card = self.pools[from.0].card;
@@ -627,12 +641,21 @@ impl WgpuExl3Experts {
             None if uses < KEEP_USES => return,
             None => {
                 let mut least: Option<(usize, usize, u32)> = None;
-                for p in (0..self.pools.len()).filter(|&p| self.may_hold(p, layer) && self.pools[p].card == card) {
+                'pools: for p in (0..self.pools.len()).filter(|&p| self.may_hold(p, layer) && self.pools[p].card == card) {
                     for (s, key) in placed.keys[p].iter().enumerate() {
                         let Some((l, e)) = *key else { continue };
+                        // Some GGUF type pairs occur in just one layer. Allow its idle experts to be replaced,
+                        // protecting all routed jobs (including prompt chunks not submitted yet). EXL3 still
+                        // protects the whole layer while the host promoter runs in the background.
+                        if l == layer && placed.routed.get(e as usize).copied().unwrap_or(true) {
+                            continue;
+                        }
                         let n = self.uses_of(l, e);
-                        if l != layer && least.is_none_or(|(.., m)| n < m) {
+                        if least.is_none_or(|(.., m)| n < m) {
                             least = Some((p, s, n));
+                            if n == 0 {
+                                break 'pools;
+                            }
                         }
                     }
                 }
@@ -716,9 +739,6 @@ impl WgpuExl3Experts {
         self.pools[q].slots.put_many(at, &[record], &self.layouts[layer as usize]);
         held.mark(at, (layer, expert));
         self.keep(layer, expert, (q, at));
-        if self.elsewhere(layer, expert) {
-            self.promoted.lock().unwrap_or_else(|p| p.into_inner()).push((layer, expert));
-        }
     }
 
     /// Whether the cards hold `layer`'s `expert`: the idle reading's question, which leaves those out of RAM (an expert
@@ -737,10 +757,20 @@ impl WgpuExl3Experts {
         let mut picks = Vec::with_capacity(count);
         {
             let mut cursor = self.cursor.lock().unwrap_or_else(|p| p.into_inner());
-            while *cursor < total && picks.len() < count {
+            // Plan against a snapshot. A batch must not send the drive more reads of a type than the
+            // cards have slots for, especially when the last few slots belong to one rare type.
+            let placed = self.placement();
+            let mut free = placed.free.clone();
+            let mut left = free.iter().sum::<usize>().min(count);
+            while *cursor < total && left > 0 {
                 let (l, e) = order.and_then(|o| o.get(*cursor).copied()).unwrap_or(((*cursor % layers as usize) as u32, (*cursor / layers as usize) as u32));
                 *cursor += 1;
-                if !self.elsewhere(l, e) && self.has_room(l) {
+                if placed.at.contains_key(&(l, e)) {
+                    continue;
+                }
+                if let Some(p) = self.free_pool(&free, l, None) {
+                    free[p] -= 1;
+                    left -= 1;
                     picks.push((l, e));
                 }
             }
@@ -946,6 +976,18 @@ impl ExpertsKernel for WgpuExl3Experts {
                 n.store(n.load(Ordering::Relaxed) / 2, Ordering::Relaxed);
             }
         }
+        // GGUF has no background host promotions. Layers run in order, so this set stays valid through
+        // the held jobs and the scratch jobs of all the prompt's chunks, up to the next layer's call.
+        if self.is_gguf() {
+            let mut placed = self.placed.write().unwrap_or_else(|p| p.into_inner());
+            placed.routed.fill(false);
+            for &e in experts {
+                if let Some(mark) = placed.routed.get_mut(e as usize) {
+                    *mark = true;
+                }
+            }
+            return experts.iter().map(|&e| placed.at.contains_key(&(layer, e))).collect();
+        }
         let placed = self.placement();
         experts.iter().map(|&e| placed.at.contains_key(&(layer, e))).collect()
     }
@@ -1032,10 +1074,6 @@ impl ExpertsKernel for WgpuExl3Experts {
         let mut kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
         let mine: Vec<u32> = records.iter().map(|&(e, _)| e).filter(|&e| kept.contains(&(layer, e))).collect();
         kept.retain(|&(l, e)| l != layer || !mine.contains(&e));
-        // (what a prompt kept is not asked for: let go of what has waited past a few layers' worth)
-        if kept.len() > 4 * SCRATCH {
-            kept.clear();
-        }
         mine
     }
 
@@ -1105,8 +1143,15 @@ impl ExpertsKernel for WgpuExl3Experts {
         }
     }
 
+    /// Prompts have no per-layer `offer`. Release their duplicate RAM records at the end of the pass, together
+    /// with any host promotions. A later layer may already have displaced an earlier layer's expert.
     fn taken(&self) -> Vec<(u32, u32)> {
-        std::mem::take(&mut *self.promoted.lock().unwrap_or_else(|p| p.into_inner()))
+        let mut taken = std::mem::take(&mut *self.kept.lock().unwrap_or_else(|p| p.into_inner()));
+        if !taken.is_empty() {
+            let placed = self.placement();
+            taken.retain(|k| placed.at.contains_key(k));
+        }
+        taken
     }
 
     fn keeps(&self, layer: u32, expert: u32) -> bool {
@@ -1128,4 +1173,56 @@ impl ExpertsKernel for WgpuExl3Experts {
             self.counts.held_past_first.fetch_add(n as u64, Ordering::Relaxed);
         }
     }
+}
+
+/// Two types, each confined to one layer, with two slots each. An idle fill with no profile must stop
+/// reading when those slots are full. A prompt may replace a cold expert but must keep every routed one.
+#[test]
+fn gguf_idle_fill_and_single_layer_replacement() {
+    use ggml_quants::GgmlType;
+
+    struct Records(usize, AtomicU32);
+    impl oaiy_engine::store::WeightStore for Records {
+        fn record_bytes(&self) -> usize {
+            self.0
+        }
+        fn shape(&self) -> (u32, u32) {
+            (2, 4)
+        }
+        fn fetch(&self, _: u32, _: u32, dst: &mut [u8]) -> oaiy_engine::Result<()> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            dst.fill(0);
+            Ok(())
+        }
+    }
+
+    let Ok(card) = WgpuBackend::new(Some(2 << 30)) else { return };
+    let layer = |dtype: GgmlType| {
+        let p = GgufProj { dtype: dtype as u32, at: 0, k: 256, n: 256 };
+        [p, GgufProj { at: p.bytes(), ..p }, GgufProj { at: 2 * p.bytes(), ..p }]
+    };
+    let layers = vec![layer(GgmlType::Q2_K), layer(GgmlType::Q3_K)];
+    let bytes = quant_layout(&layers[1]).bytes;
+    let format = ExpertFormat::Gguf { layers, bytes };
+    let kernel = WgpuExl3Experts::new_within(&format, &[Arc::new(card)], 4, Some(4), None).unwrap();
+    let store = Records(bytes, AtomicU32::new(0));
+    let cache = oaiy_engine::ecache::Ecache::new(8 * bytes, bytes, oaiy_engine::CachePolicy::Lfru);
+    assert!(!kernel.fill_some(&store, &cache, None, 16));
+    assert_eq!(kernel.tier(), (4, 4));
+    assert_eq!(store.1.load(Ordering::Relaxed), 4);
+    assert_eq!(kernel.holds(1, &[0, 1, 2], &[1; 3]), [true, true, false]);
+
+    // Both slots are needed by this pass. Expert 2 is hotter, but must wait for the next pass.
+    let scratch = kernel.pools.iter().position(|p| p.scratch && p.class == kernel.class(0)).unwrap();
+    let record = vec![0; kernel.layouts[0].bytes()];
+    kernel.pools[scratch].slots.put_many(0, &[&record], &kernel.layouts[0]);
+    kernel.holds(0, &[2], &[1]);
+    assert_eq!(kernel.holds(0, &[0, 1, 2], &[1; 3]), [true, true, false]);
+    kernel.keep(0, 2, (scratch, 0));
+    assert!(!kernel.elsewhere(0, 2));
+    assert_eq!(kernel.holds(0, &[0, 2], &[1; 2]), [true, false]);
+    kernel.keep(0, 2, (scratch, 0));
+    assert_eq!(kernel.taken(), [(0, 2)]);
+    assert_eq!(kernel.evicted(), [(0, 1)]);
+    assert_eq!(kernel.holds(0, &[0, 1, 2], &[1; 3]), [true, false, true]);
 }

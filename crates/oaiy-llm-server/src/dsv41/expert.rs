@@ -3,8 +3,8 @@
 //!
 //! # Record
 //!
-//! OAIY's cache layer ([`oaiy_engine::ecache::Ecache`]) deals in uniform byte
-//! records addressed by `(layer, expert)`. One DeepSeek-V4.1 expert record
+//! OAIY's cache layer ([`oaiy_engine::ecache::Ecache`]) deals in byte
+//! records addressed by `(layer, expert)`. One original DeepSeek-V4.1 expert record
 //! is the six checkpoint tensors in a fixed order:
 //!
 //! ```text
@@ -20,7 +20,6 @@
 //! reads. Runs are discovered at open rather than assumed: a checkpoint
 //! written in another order still works, one read per tensor.
 
-use std::fs::File;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -28,7 +27,7 @@ use oaiy_engine::store::WeightStore;
 use oaiy_engine::{Error, Result};
 
 use crate::dsv41::formats::{e8m0_to_f32, fake_quant_fp8, to_bf16, FP4_VALUES};
-use crate::dsv41::io::{open_read, read_direct, read_exact_at, AlignedScratch};
+use crate::dsv41::io::{read_direct, read_exact_at, AlignedScratch, ReadHandles};
 use crate::dsv41::safetensors::{Dtype, StIndex};
 
 pub const DIM: usize = 5120;
@@ -109,11 +108,16 @@ pub enum ExpertFormat {
     Exl3 { layers: Vec<[Exl3Proj; 3]>, bytes: usize },
     /// A GGUF's (llama.cpp's `deepseek41` layout): each layer's gate (`w1`), up (`w3`) and down (`w2`) one tensor of every
     /// expert's blocks, a record an expert's slice of each, in that order. A layer's types its own, a projection's
-    /// another's (1-bit beside 2-bit). A record is `bytes`, the largest layer's.
+    /// another's (1-bit beside 2-bit). `bytes` sizes a scratch buffer for any layer. RAM holds just the three slices.
     Gguf { layers: Vec<[GgufProj; 3]>, bytes: usize },
 }
 
 impl ExpertFormat {
+    /// The last projection ends exactly at the end of this layer's packed record.
+    pub fn gguf_record_bytes([_, _, down]: &[GgufProj; 3]) -> usize {
+        down.at + down.bytes()
+    }
+
     pub fn record_bytes(&self) -> usize {
         match self {
             ExpertFormat::Fp4 => RECORD_BYTES,
@@ -204,7 +208,7 @@ struct Run {
 
 /// `WeightStore` over the routed experts of a safetensors checkpoint.
 pub struct SafetensorsExpertStore {
-    files: Vec<File>,
+    files: Vec<ReadHandles>,
     direct: bool,
     layers: u32,
     experts: u32,
@@ -243,7 +247,7 @@ impl SafetensorsExpertStore {
                 layouts.push(layout);
             }
             starts.push(runs.len() as u32);
-            let bytes = layouts.iter().map(|ps| ps.iter().map(|p| p.at + p.bytes()).max().unwrap_or(0)).max().unwrap_or(0);
+            let bytes = layouts.iter().map(ExpertFormat::gguf_record_bytes).max().unwrap_or(0);
             return Self::with_runs(idx, layers, experts, direct, runs, starts, ExpertFormat::Gguf { layers: layouts, bytes });
         }
         // An EXL3 checkpoint stores each projection as its trellis and transforms (`ExpertFormat::Exl3`).
@@ -301,8 +305,11 @@ impl SafetensorsExpertStore {
     fn with_runs(idx: &StIndex, layers: u32, experts: u32, direct: bool, runs: Vec<Run>, starts: Vec<u32>, format: ExpertFormat) -> Result<Self> {
         let mut files = Vec::with_capacity(idx.shard_count());
         let mut all_direct = direct;
+        // Each GGUF layer keeps hundreds of experts in the same shard. Four independent
+        // handles let the warm-up and prompt readers overlap their reads on Windows.
+        let readers = if matches!(format, ExpertFormat::Gguf { .. }) { 4 } else { 1 };
         for i in 0..idx.shard_count() {
-            let (f, d) = open_read(idx.shard_path(i), direct)?;
+            let (f, d) = ReadHandles::open(idx.shard_path(i), direct, readers)?;
             all_direct &= d;
             files.push(f);
         }
@@ -348,23 +355,26 @@ impl WeightStore for SafetensorsExpertStore {
         if layer >= self.layers || expert >= self.experts {
             return Err(Error::Arg(format!("expert ({layer}, {expert}) out of range")));
         }
-        let need = self.format.record_bytes();
-        if dst.len() != need {
-            return Err(Error::Arg(format!("record buffer is {} bytes, need {need}", dst.len())));
-        }
         let i = (layer * self.experts + expert) as usize;
         let runs = &self.runs[self.starts[i] as usize..self.starts[i + 1] as usize];
+        let need = match &self.format {
+            ExpertFormat::Gguf { layers, .. } => ExpertFormat::gguf_record_bytes(&layers[layer as usize]),
+            other => other.record_bytes(),
+        };
+        if dst.len() != need && dst.len() != self.format.record_bytes() {
+            return Err(Error::Arg(format!("record buffer is {} bytes, need {need}", dst.len())));
+        }
         let ctx = |e: std::io::Error| Error::Io(std::io::Error::new(e.kind(), format!("expert ({layer}, {expert}): {e}")));
         if self.direct {
             let mut scratch = self.scratch.lock().unwrap_or_else(|p| p.into_inner()).pop().unwrap_or_default();
             let res = runs.iter().try_for_each(|r| {
-                read_direct(&self.files[r.shard as usize], &mut dst[r.dst_off..r.dst_off + r.len], r.file_off, &mut scratch)
+                read_direct(self.files[r.shard as usize].reader(), &mut dst[r.dst_off..r.dst_off + r.len], r.file_off, &mut scratch)
             });
             self.scratch.lock().unwrap_or_else(|p| p.into_inner()).push(scratch);
             res.map_err(ctx)
         } else {
             runs.iter()
-                .try_for_each(|r| read_exact_at(&self.files[r.shard as usize], &mut dst[r.dst_off..r.dst_off + r.len], r.file_off))
+                .try_for_each(|r| read_exact_at(self.files[r.shard as usize].reader(), &mut dst[r.dst_off..r.dst_off + r.len], r.file_off))
                 .map_err(ctx)
         }
     }

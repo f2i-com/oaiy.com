@@ -59,6 +59,38 @@ pub fn open_read(path: &Path, direct: bool) -> io::Result<(File, bool)> {
     Ok((File::open(path)?, false))
 }
 
+/// Independent handles for concurrent reads of a shard. Windows serializes
+/// synchronous reads through one handle, including its duplicates. Unix
+/// positioned reads already run concurrently through a single file.
+pub struct ReadHandles {
+    files: Vec<File>,
+    next: std::sync::atomic::AtomicUsize,
+}
+
+impl ReadHandles {
+    /// Extra handles are an optimization. If unavailable, share the first.
+    pub fn open(path: &Path, direct: bool, readers: usize) -> io::Result<(Self, bool)> {
+        let (first, bypass) = open_read(path, direct)?;
+        let mut files = vec![first];
+        if cfg!(windows) {
+            for _ in 1..readers {
+                let Ok((file, mode)) = open_read(path, bypass) else { break };
+                if mode != bypass {
+                    break;
+                }
+                files.push(file);
+            }
+        }
+        Ok((Self { files, next: std::sync::atomic::AtomicUsize::new(0) }, bypass))
+    }
+
+    pub fn reader(&self) -> &File {
+        let n = self.files.len();
+        let i = if n == 1 { 0 } else { self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % n };
+        &self.files[i]
+    }
+}
+
 #[cfg(windows)]
 fn open_direct(path: &Path) -> io::Result<Option<File>> {
     use std::os::windows::fs::OpenOptionsExt;
