@@ -1163,9 +1163,11 @@ impl Attention {
         }
         let orank = *orank;
         let mut made = Vec::with_capacity(g);
+        // Every group's copy overwrites the whole tile. Its projection has
+        // consumed it before the next copy in the same recording.
+        let input = steps.len();
+        steps.push(Step::Scratch(rows * gd));
         for (grp, part) in parts.iter().enumerate() {
-            let input = steps.len();
-            steps.push(Step::Scratch(rows * gd));
             steps.push(Step::CopyColsBf16 { src: o, src_stride: g * gd, src_at: grp * gd, dst: input, dst_stride: gd, dst_at: 0, width: gd, rows });
             made.push(steps.len());
             steps.push(Step::Mul { w: part, x: input, rows });

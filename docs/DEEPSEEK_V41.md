@@ -1429,6 +1429,53 @@ These live comparisons use the previous build's December 16 results. The
 new run used a separate Studio configuration and a copy of the existing
 expert usage history.
 
+### Sharing prompt rows across experts (2026-12-17)
+
+Each token in this model goes to six routed experts. For GGUF batches of
+512 tokens or more, the server can now upload the original input once per
+GPU per layer. The gate and up projections look up their tokens by index.
+The down projection still reads the results in job order, and the host
+adds them in expert ID order. A job with just one row keeps its host slice.
+
+This requires every card to support the cooperative kernels and every
+input to round-trip through bf16 exactly. Otherwise the server gathers
+each expert's rows as before. A 3,583-token batch with 5,120 floats per
+row avoids copying about 440 MB of activations per layer on the host,
+or 17.6 GB across 40 layers. Attention also reuses one temporary buffer
+across output projection groups.
+
+The same four independent prompts ran on this build and `bf8d8d05` using
+Q2_K-Fast, two RTX 5090s and a Ryzen 9 9950X3D. Both used the settings
+above, the same initial expert usage profile, warm expert tiers and
+empty prompt caches. No prompt tokens were reused. Each measurement is
+one run to first streamed text, so small differences can be noise.
+
+| New tokens | Previous wait | Updated wait | Previous tok/s | Updated tok/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 147 | 2.82 s | 2.71 s | 52.1 | 54.2 |
+| 491 | 4.75 s | 4.80 s | 103.5 | 102.2 |
+| 1,507 | 11.71 s | 10.75 s | 128.7 | 140.1 |
+| 3,583 | 25.34 s | 22.31 s | 141.4 | 160.6 |
+| **5,728 combined** | **44.61 s** | **40.58 s** | **128.4** | **141.2** |
+
+On the 3,583-token prompt, the time spent on GPU expert calls for
+nonresident experts fell from 8.09 s to 5.53 s. Resident expert calls
+fell from 6.44 s to 3.92 s. The two overlap. All 18 replies matched
+byte for byte. Generation across the 14 shorter requests measured
+20.43 tok/s over 608 output tokens, up from 20.31 tok/s.
+
+In the three-turn OAIY gateway test, the conversation grew to 7,132
+tokens. The second turn reused 3,595 tokens and the third reused 6,180.
+Counting the 7,108 new tokens across all turns, throughput rose from
+133.5 to 151.5 tok/s. Combined time to first text fell from 53.26 s
+to 46.90 s. All three replies matched. The live server kept its evolving
+expert usage history between builds.
+
+With 8,041 new tokens and no prompt reuse, the live server returned
+the same correct shipment total in both runs. The wait for first text
+fell from 58.32 s to 49.59 s, raising throughput from 137.9 to 162.1
+tok/s. The follow-up reused 8,053 of 8,065 tokens and answered in 0.79 s.
+
 ## GGUF checkpoints (2026-10-25)
 
 A GGUF of llama.cpp's `deepseek41` layout loads as the checkpoint does (`dsv41::gguf_file`): its

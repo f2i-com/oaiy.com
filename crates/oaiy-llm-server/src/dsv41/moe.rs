@@ -490,7 +490,7 @@ type ExpertRows<'a> = (Vec<usize>, std::borrow::Cow<'a, [f32]>, Vec<f32>);
 
 /// Count each expert's rows before copying them. A long prompt gathers
 /// hundreds of MB a layer, so avoid growing the matrices as each row arrives.
-fn gather_rows<'a>(routes: &[Route], used: &[u32], x: &'a [f32], d: usize, scratch: &'a mut Vec<f32>) -> Vec<ExpertRows<'a>> {
+fn gather_rows<'a>(routes: &[Route], used: &[u32], x: &'a [f32], d: usize, scratch: Option<&'a mut Vec<f32>>) -> Vec<ExpertRows<'a>> {
     if let [route] = routes {
         // Every expert sees the same input during decode. Sharing the slice also
         // lets the device upload that row once for a whole group of experts.
@@ -522,6 +522,16 @@ fn gather_rows<'a>(routes: &[Route], used: &[u32], x: &'a [f32], d: usize, scrat
         }
     }
     if routes.len() >= PARALLEL_ROWS {
+        let Some(scratch) = scratch else {
+            // Multi-row kernels select original tokens on the card. A batch
+            // of one-row jobs can still take its usual decode kernel.
+            for (toks, xs, _) in &mut gathered {
+                if let &[i] = toks.as_slice() {
+                    *xs = std::borrow::Cow::Borrowed(&x[i * d..(i + 1) * d]);
+                }
+            }
+            return gathered;
+        };
         // All layers route the same number of rows. Reuse the storage across
         // layers, and split the copy by row even if a few experts dominate.
         let order: Vec<_> = gathered.iter().flat_map(|g| g.0.iter().copied()).collect();
@@ -556,6 +566,9 @@ fn combine_rows(shared: &mut [f32], outs: &[(Vec<usize>, Vec<f32>)], d: usize, k
         // Keep the six-term sum in registers. The initial +0 preserves the
         // sign of a sum of negative zeroes in the original accumulation.
         if let [a, b, c, d, e, f] = row.as_slice() {
+            // Prove all six bounds once so the inner loop can vectorize.
+            assert!(a.len() == dst.len() && b.len() == dst.len() && c.len() == dst.len());
+            assert!(d.len() == dst.len() && e.len() == dst.len() && f.len() == dst.len());
             for (j, v) in dst.iter_mut().enumerate() {
                 *v = to_bf16(0.0 + a[j] + b[j] + c[j] + d[j] + e[j] + f[j] + *v);
             }
@@ -753,7 +766,7 @@ impl Moe {
             && (experts.gpu.is_some() || matches!(experts.format, crate::dsv41::expert::ExpertFormat::Exl3 { .. }))
         {
             // every row routed to each expert, in row order: its rows of x and their weights
-            let gathered = gather_rows(&routes, &used, x, d, scratch);
+            let gathered = gather_rows(&routes, &used, x, d, Some(scratch));
             let gpu = experts.gpu.as_ref();
             let held = gpu.map_or_else(|| vec![false; used.len()], |g| g.holds(self.layer, &used, &gathered.iter().map(|g| g.0.len()).collect::<Vec<_>>()));
             // (those the router's call is making behind it, where the kernel makes the layer's held experts there: the
@@ -1003,8 +1016,13 @@ impl Moe {
             // after another, the reads were a third of a prompt's MoE and the experts' matmuls the rest.
             _ => {
                 // every token routed to each expert, in token order
-                let gathered = gather_rows(&routes, &used, x, d, scratch);
-                let done = self.prompt_experts(cfg, experts, &used, &gathered, &acquire)?;
+                let indexed = if t >= 512 && matches!(experts.format, crate::dsv41::expert::ExpertFormat::Gguf { .. }) {
+                    experts.gpu.as_ref().and_then(|g| g.indexed_prompt(self.layer, x))
+                } else {
+                    None
+                };
+                let gathered = gather_rows(&routes, &used, x, d, indexed.is_none().then_some(scratch));
+                let done = self.prompt_experts(cfg, experts, &used, &gathered, indexed.as_deref(), &acquire)?;
                 gathered.into_iter().zip(done).map(|((toks, _, _), out)| (toks, out)).collect()
             }
         };
@@ -1047,6 +1065,7 @@ impl Moe {
         experts: &Experts,
         used: &[u32],
         gathered: &[ExpertRows<'_>],
+        indexed: Option<&dyn crate::dsv41::expert::IndexedExperts>,
         acquire: &(dyn Fn(u32) -> Result<HostLease> + Sync),
     ) -> Result<Vec<Vec<f32>>> {
         /// What has been read and nobody has taken (fewest tokens first), how many records are still to land, and
@@ -1184,7 +1203,14 @@ impl Moe {
                     // (timed by the kernel itself as its held experts, beside this thread's other work)
                     for part in there.chunks(GPU_GROUP) {
                         let jobs: Vec<(u32, &[f32], &[f32])> = part.iter().map(|&j| (used[j], &gathered[j].1[..], &gathered[j].2[..])).collect();
-                        made.extend(part.iter().copied().zip(gpu.forward_held(layer, &jobs, cfg.swiglu_limit)));
+                        let outputs = match indexed {
+                            Some(input) => {
+                                let rows: Vec<_> = part.iter().map(|&j| gathered[j].0.as_slice()).collect();
+                                input.forward_held(&jobs, &rows, cfg.swiglu_limit)
+                            }
+                            None => gpu.forward_held(layer, &jobs, cfg.swiglu_limit),
+                        };
+                        made.extend(part.iter().copied().zip(outputs));
                     }
                     made
                 });
@@ -1212,7 +1238,13 @@ impl Moe {
                     let jobs: Vec<crate::dsv41::expert::ExpertJob<'_>> =
                         group.iter().map(|(j, record)| crate::dsv41::expert::ExpertJob { expert: used[*j], record, x: &gathered[*j].1, weights: &gathered[*j].2 }).collect();
                     let computing = std::time::Instant::now();
-                    let got = gpu.forward(self.layer, &jobs, cfg.swiglu_limit);
+                    let got = match indexed {
+                        Some(input) => {
+                            let rows: Vec<_> = group.iter().map(|(j, _)| gathered[*j].0.as_slice()).collect();
+                            input.forward(&jobs, &rows, cfg.swiglu_limit)
+                        }
+                        None => gpu.forward(self.layer, &jobs, cfg.swiglu_limit),
+                    };
                     crate::dsv41::profile::add(crate::dsv41::profile::Part::ExpertGpu, computing);
                     for ((j, _), out) in group.iter().zip(got) {
                         done[*j] = Some(out);
@@ -1385,7 +1417,7 @@ mod routing_tests {
                 experts: (0..6).rev().map(|e| ((e + i + shift) % 9) as u32).collect(),
                 weights: vec![1.0; 6],
             }).collect();
-            let rows = gather_rows(&routes, &[0, 1, 2, 3, 4, 5, 6, 7, 8], &x, d, &mut scratch);
+            let rows = gather_rows(&routes, &[0, 1, 2, 3, 4, 5, 6, 7, 8], &x, d, Some(&mut scratch));
             assert_eq!(rows[0].1.as_ptr(), base);
             let mut outs = Vec::new();
             let mut expected = vec![0.0; t * d];
@@ -1417,7 +1449,7 @@ mod routing_tests {
         let x: Vec<_> = (0..n * 3).map(|i| i as f32).collect();
         let routes: Vec<_> = (0..n).map(|i| Route { experts: vec![7, 4, (i % 2) as u32], weights: vec![1.0; 3] }).collect();
         let mut scratch = Vec::new();
-        let rows = gather_rows(&routes, &[0, 1, 4, 7], &x, 3, &mut scratch);
+        let rows = gather_rows(&routes, &[0, 1, 4, 7], &x, 3, Some(&mut scratch));
         let mut outs = Vec::new();
         for ((toks, xs, _), v) in rows.into_iter().zip([1e16, 1e16, -1e16, 1.0]) {
             for (row, &i) in xs.chunks_exact(3).zip(&toks) {
@@ -1443,7 +1475,7 @@ mod routing_tests {
             used.sort_unstable();
             used.dedup();
             let mut scratch = Vec::new();
-            let gathered = gather_rows(&routes[..rows], &used, &x, 2, &mut scratch);
+            let gathered = gather_rows(&routes[..rows], &used, &x, 2, Some(&mut scratch));
             for (&e, got) in used.iter().zip(gathered) {
                 let mut want = (Vec::new(), Vec::new(), Vec::new());
                 for (i, r) in routes[..rows].iter().enumerate() {

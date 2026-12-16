@@ -186,7 +186,7 @@ impl Slots {
     }
 
     /// `parts` (sets of slots on one card, all of one kind) begun in one recording.
-    fn begin_many<'a, 'w>(parts: &[(&'a Slots, &[(usize, &[f32])])], limit: f32, weights: impl FnOnce() -> Vec<Vec<&'w [f32]>>) -> SlotsBegun<'a> {
+    fn begin_many<'a, 'w>(parts: &[(&'a Slots, &[(usize, &[f32])])], limit: f32, indexed: Option<(&ggml_rs::DeviceVec, Vec<Vec<&[usize]>>)>, weights: impl FnOnce() -> Vec<Vec<&'w [f32]>>) -> SlotsBegun<'a> {
         if let [(s, jobs)] = parts {
             match s {
                 Slots::Exl3(s) => return Exl3Slots::begin_many(&[(s, jobs)], limit),
@@ -198,6 +198,9 @@ impl Slots {
         }
         if parts.iter().all(|(s, _)| matches!(s, Slots::Quant(_))) {
             let these: Vec<(&'a QuantSlots, &[(usize, &[f32])])> = parts.iter().map(|&(s, j)| (if let Slots::Quant(s) = s { s } else { unreachable!("matched") }, j)).collect();
+            if let Some((input, rows)) = indexed {
+                return QuantSlots::begin_many_indexed(&these, limit, &weights(), input, &rows);
+            }
             // A prompt sends each row through six experts. For large batches
             // apply its route weights before readback to halve the transfer.
             // Keep the small calls on their original one-row recipes.
@@ -1131,7 +1134,7 @@ impl WgpuExl3Experts {
     /// expert the pool's slots hold still (a recent pass put it there) is made from its slot as it is, the rest put into
     /// the slots used longest ago (runs of slots side by side in one put). Each expert is then kept on the card where
     /// it is used enough ([`Self::keep`]).
-    fn through_scratch(&self, layer: u32, p: usize, jobs: &[ExpertJob<'_>], list: &[usize], limit: f32, workers: usize) -> Vec<(usize, Vec<f32>)> {
+    fn through_scratch(&self, indexed: Option<IndexedJobs<'_>>, layer: u32, p: usize, jobs: &[ExpertJob<'_>], list: &[usize], limit: f32, workers: usize) -> Vec<(usize, Vec<f32>)> {
         let (pool, layout) = (&self.pools[p], &self.layouts[layer as usize]);
         let mut held = pool.busy.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::with_capacity(list.len());
@@ -1174,7 +1177,8 @@ impl WgpuExl3Experts {
             let these: Vec<(usize, &[f32])> = group.iter().zip(&at).map(|(&i, &s)| (s, jobs[i].x)).collect();
             // The queue reads these slots before any copies submitted by keep. Do the host
             // bookkeeping while the card computes, still holding the scratch lock throughout.
-            let call = Slots::begin_many(&[(&pool.slots, &these)], limit, || vec![group.iter().map(|&i| jobs[i].weights).collect()]);
+            let from = indexed.map(|input| (&input.cards[pool.card], vec![group.iter().map(|&i| input.rows[i]).collect()]));
+            let call = Slots::begin_many(&[(&pool.slots, &these)], limit, from, || vec![group.iter().map(|&i| jobs[i].weights).collect()]);
             for (&i, &s) in group.iter().zip(&at) {
                 if self.keep(layer, jobs[i].expert, (p, s)) && self.is_gguf() {
                     // Reclaim a duplicate before evicting a scratch-only expert. Its bytes
@@ -1197,10 +1201,34 @@ impl WgpuExl3Experts {
     }
 }
 
-impl ExpertsKernel for WgpuExl3Experts {
+/// Each card owns one copy of a prompt layer's input, shared by the
+/// scratch and resident workers until both have returned all their results.
+struct PromptLayer<'a> {
+    gpu: &'a WgpuExl3Experts,
+    layer: u32,
+    cards: Vec<ggml_rs::DeviceVec>,
+}
+
+#[derive(Clone, Copy)]
+struct IndexedJobs<'a> {
+    cards: &'a [ggml_rs::DeviceVec],
+    rows: &'a [&'a [usize]],
+}
+
+impl crate::dsv41::expert::IndexedExperts for PromptLayer<'_> {
+    fn forward(&self, jobs: &[ExpertJob<'_>], rows: &[&[usize]], limit: f32) -> Vec<Vec<f32>> {
+        self.gpu.scratch_calls(Some(IndexedJobs { cards: &self.cards, rows }), self.layer, jobs, limit)
+    }
+
+    fn forward_held(&self, jobs: &[(u32, &[f32], &[f32])], rows: &[&[usize]], limit: f32) -> Vec<Vec<f32>> {
+        self.gpu.held_calls(Some(IndexedJobs { cards: &self.cards, rows }), self.layer, jobs, limit)()
+    }
+}
+
+impl WgpuExl3Experts {
     /// Experts the cards do not hold: their records through the scratch slots of every card, each card given them by
     /// its rate of putting them in (each job to the card that would be done with it first), the cards at once.
-    fn forward(&self, layer: u32, jobs: &[ExpertJob<'_>], swiglu_limit: f32) -> Vec<Vec<f32>> {
+    fn scratch_calls(&self, indexed: Option<IndexedJobs<'_>>, layer: u32, jobs: &[ExpertJob<'_>], swiglu_limit: f32) -> Vec<Vec<f32>> {
         let class = self.class(layer);
         let layout = &self.layouts[layer as usize];
         let scratch: Vec<usize> = (0..self.pools.len()).filter(|&p| self.pools[p].scratch && self.pools[p].class == class).collect();
@@ -1238,7 +1266,7 @@ impl ExpertsKernel for WgpuExl3Experts {
         let busy: Vec<(usize, &Vec<usize>)> = scratch.iter().copied().zip(&lists).filter(|(_, l)| !l.is_empty()).collect();
         let made: Vec<(usize, Vec<f32>)> = match busy.as_slice() {
             [] => Vec::new(),
-            [(p, list)] => self.through_scratch(layer, *p, jobs, list, swiglu_limit, 16),
+            [(p, list)] => self.through_scratch(indexed, layer, *p, jobs, list, swiglu_limit, 16),
             // Both cards already share the workers used to fill their mapped buffers. Reuse them
             // for the two independent calls as well, instead of starting a thread at each layer.
             [(p, first), (q, second)] if self.is_gguf() => {
@@ -1251,15 +1279,15 @@ impl ExpertsKernel for WgpuExl3Experts {
                     if bytes == total { 16 } else { (18.0 * bytes / total).round().clamp(4.0, 16.0) as usize }
                 };
                 let (mut a, b) = rayon::join(
-                    || self.through_scratch(layer, *p, jobs, first, swiglu_limit, workers(*p)),
-                    || self.through_scratch(layer, *q, jobs, second, swiglu_limit, workers(*q)),
+                    || self.through_scratch(indexed, layer, *p, jobs, first, swiglu_limit, workers(*p)),
+                    || self.through_scratch(indexed, layer, *q, jobs, second, swiglu_limit, workers(*q)),
                 );
                 a.extend(b);
                 a
             }
             [(p, list), rest @ ..] => std::thread::scope(|scope| {
-                let handles: Vec<_> = rest.iter().map(|&(q, l)| scope.spawn(move || self.through_scratch(layer, q, jobs, l, swiglu_limit, 16))).collect();
-                let mut made = self.through_scratch(layer, *p, jobs, list, swiglu_limit, 16);
+                let handles: Vec<_> = rest.iter().map(|&(q, l)| scope.spawn(move || self.through_scratch(indexed, layer, q, jobs, l, swiglu_limit, 16))).collect();
+                let mut made = self.through_scratch(indexed, layer, *p, jobs, list, swiglu_limit, 16);
                 for h in handles {
                     made.extend(h.join().expect("an EXL3 experts' card panicked"));
                 }
@@ -1271,6 +1299,89 @@ impl ExpertsKernel for WgpuExl3Experts {
             out[i] = y;
         }
         out
+    }
+
+    fn held_calls<'a>(&'a self, indexed: Option<IndexedJobs<'_>>, layer: u32, jobs: &[(u32, &[f32], &[f32])], swiglu_limit: f32) -> Box<dyn FnOnce() -> Vec<Vec<f32>> + 'a> {
+        let beginning = std::time::Instant::now();
+        self.counts.held.fetch_add(jobs.len() as u64, Ordering::Relaxed);
+        let (places, placed) = self.held_places(layer, jobs.iter().map(|j| j.0));
+        self.counts.held_past_first.fetch_add(places.iter().filter(|(p, _)| self.pools[*p].card > 0).count() as u64, Ordering::Relaxed);
+        // each card's jobs, by pool: (card, [(pool, [job])])
+        let mut by_card: Vec<(usize, Vec<(usize, Vec<usize>)>)> = Vec::new();
+        for (i, &(p, _)) in places.iter().enumerate() {
+            let card = self.pools[p].card;
+            let at = by_card.iter().position(|(c, _)| *c == card).unwrap_or_else(|| {
+                by_card.push((card, Vec::new()));
+                by_card.len() - 1
+            });
+            let pools = &mut by_card[at].1;
+            match pools.iter_mut().find(|(q, _)| *q == p) {
+                Some((_, list)) => list.push(i),
+                None => pools.push((p, vec![i])),
+            }
+        }
+        let begun: Vec<(usize, Vec<Vec<usize>>, SlotsBegun<'a>)> = by_card
+            .into_iter()
+            .map(|(card, pools)| {
+                let these: Vec<Vec<(usize, &[f32])>> = pools.iter().map(|(_, list)| list.iter().map(|&i| (places[i].1, jobs[i].1)).collect()).collect();
+                let parts: Vec<(&'a Slots, &[(usize, &[f32])])> = pools.iter().zip(&these).map(|((p, _), t)| (&self.pools[*p].slots, &t[..])).collect();
+                let from = indexed.map(|input| {
+                    let rows = pools.iter().map(|(_, list)| list.iter().map(|&i| input.rows[i]).collect()).collect();
+                    (&input.cards[card], rows)
+                });
+                let call = Slots::begin_many(&parts, swiglu_limit, from, || {
+                    pools.iter().map(|(_, list)| list.iter().map(|&i| jobs[i].2).collect()).collect()
+                });
+                (card, pools.into_iter().map(|(_, list)| list).collect(), call)
+            })
+            .collect();
+        drop(placed);
+        let weights: Vec<Vec<f32>> = jobs.iter().map(|j| j.2.to_vec()).collect();
+        let begun_in = beginning.elapsed();
+        Box::new(move || {
+            let finishing = std::time::Instant::now();
+            let mut out: Vec<Vec<f32>> = vec![Vec::new(); weights.len()];
+            // (which cards the host waits for, now that it has made the rest: each found running, and the wait from
+            // here to its outputs)
+            let running: Vec<bool> = begun.iter().map(|(_, _, call)| !call.done()).collect();
+            for ((card, lists, call), late) in begun.into_iter().zip(running) {
+                let weighted = call.weighted();
+                let ys = call.finish();
+                if let Some([ns, n, l]) = self.counts.held_wait.get(card) {
+                    ns.fetch_add(finishing.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    n.fetch_add(1, Ordering::Relaxed);
+                    l.fetch_add(late as u64, Ordering::Relaxed);
+                }
+                for (list, ys) in lists.into_iter().zip(ys) {
+                    for (i, y) in list.into_iter().zip(ys) {
+                        out[i] = if weighted { y } else { weighed(y, &weights[i]) };
+                    }
+                }
+            }
+            crate::dsv41::profile::add_spent(crate::dsv41::profile::Part::ExpertHeld, begun_in + finishing.elapsed());
+            out
+        })
+    }
+}
+
+impl ExpertsKernel for WgpuExl3Experts {
+    fn indexed_prompt(&self, layer: u32, x: &[f32]) -> Option<Box<dyn crate::dsv41::expert::IndexedExperts + '_>> {
+        if !self.is_gguf() || self.rates.is_empty() {
+            return None;
+        }
+        let class = self.class(layer);
+        let cards = (0..self.rates.len()).map(|card| {
+            // Require a scratch pool on every card. Otherwise some jobs
+            // could fall back to a CPU kernel that needs gathered rows.
+            let pool = self.pools.iter().find(|p| p.scratch && p.card == card && p.class == class)?;
+            let Slots::Quant(q) = &pool.slots else { return None };
+            q.prompt_input(x)
+        }).collect::<Option<Vec<_>>>()?;
+        Some(Box::new(PromptLayer { gpu: self, layer, cards }))
+    }
+
+    fn forward(&self, layer: u32, jobs: &[ExpertJob<'_>], swiglu_limit: f32) -> Vec<Vec<f32>> {
+        self.scratch_calls(None, layer, jobs, swiglu_limit)
     }
 
     /// Which of `experts` the cards hold; each counted as used (the counts halved every
@@ -1322,61 +1433,7 @@ impl ExpertsKernel for WgpuExl3Experts {
     /// their calls) run at once with no thread started (a thread for the held experts and one for each card past the
     /// first, a layer).
     fn begin_held<'a>(&'a self, layer: u32, jobs: &[(u32, &[f32], &[f32])], swiglu_limit: f32) -> Box<dyn FnOnce() -> Vec<Vec<f32>> + 'a> {
-        let beginning = std::time::Instant::now();
-        self.counts.held.fetch_add(jobs.len() as u64, Ordering::Relaxed);
-        let (places, placed) = self.held_places(layer, jobs.iter().map(|j| j.0));
-        self.counts.held_past_first.fetch_add(places.iter().filter(|(p, _)| self.pools[*p].card > 0).count() as u64, Ordering::Relaxed);
-        // each card's jobs, by pool: (card, [(pool, [job])])
-        let mut by_card: Vec<(usize, Vec<(usize, Vec<usize>)>)> = Vec::new();
-        for (i, &(p, _)) in places.iter().enumerate() {
-            let card = self.pools[p].card;
-            let at = by_card.iter().position(|(c, _)| *c == card).unwrap_or_else(|| {
-                by_card.push((card, Vec::new()));
-                by_card.len() - 1
-            });
-            let pools = &mut by_card[at].1;
-            match pools.iter_mut().find(|(q, _)| *q == p) {
-                Some((_, list)) => list.push(i),
-                None => pools.push((p, vec![i])),
-            }
-        }
-        let begun: Vec<(usize, Vec<Vec<usize>>, SlotsBegun<'a>)> = by_card
-            .into_iter()
-            .map(|(card, pools)| {
-                let these: Vec<Vec<(usize, &[f32])>> = pools.iter().map(|(_, list)| list.iter().map(|&i| (places[i].1, jobs[i].1)).collect()).collect();
-                let parts: Vec<(&'a Slots, &[(usize, &[f32])])> = pools.iter().zip(&these).map(|((p, _), t)| (&self.pools[*p].slots, &t[..])).collect();
-                let call = Slots::begin_many(&parts, swiglu_limit, || {
-                    pools.iter().map(|(_, list)| list.iter().map(|&i| jobs[i].2).collect()).collect()
-                });
-                (card, pools.into_iter().map(|(_, list)| list).collect(), call)
-            })
-            .collect();
-        drop(placed);
-        let weights: Vec<Vec<f32>> = jobs.iter().map(|j| j.2.to_vec()).collect();
-        let begun_in = beginning.elapsed();
-        Box::new(move || {
-            let finishing = std::time::Instant::now();
-            let mut out: Vec<Vec<f32>> = vec![Vec::new(); weights.len()];
-            // (which cards the host waits for, now that it has made the rest: each found running, and the wait from
-            // here to its outputs)
-            let running: Vec<bool> = begun.iter().map(|(_, _, call)| !call.done()).collect();
-            for ((card, lists, call), late) in begun.into_iter().zip(running) {
-                let weighted = call.weighted();
-                let ys = call.finish();
-                if let Some([ns, n, l]) = self.counts.held_wait.get(card) {
-                    ns.fetch_add(finishing.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    n.fetch_add(1, Ordering::Relaxed);
-                    l.fetch_add(late as u64, Ordering::Relaxed);
-                }
-                for (list, ys) in lists.into_iter().zip(ys) {
-                    for (i, y) in list.into_iter().zip(ys) {
-                        out[i] = if weighted { y } else { weighed(y, &weights[i]) };
-                    }
-                }
-            }
-            crate::dsv41::profile::add_spent(crate::dsv41::profile::Part::ExpertHeld, begun_in + finishing.elapsed());
-            out
-        })
+        self.held_calls(None, layer, jobs, swiglu_limit)
     }
 
     fn prefetch_order(&self, layer: u32, experts: u32) -> Vec<u32> {
@@ -1504,6 +1561,50 @@ impl ExpertsKernel for WgpuExl3Experts {
             self.counts.held_past_first.fetch_add(n as u64, Ordering::Relaxed);
         }
     }
+}
+
+/// Interleave a singleton and multi-row jobs across two sets of resident
+/// pools. The scratch pool must select the same original rows as well.
+#[test]
+fn indexed_gguf_preserves_job_order_and_weights() {
+    let Ok(card) = WgpuBackend::new(Some(2 << 30)) else { return };
+    let card = Arc::new(card);
+    let cards = [Arc::clone(&card), card];
+    let p = GgufProj { dtype: ggml_quants::GgmlType::Q2_K as u32, at: 0, k: 256, n: 256 };
+    let layout = [p, GgufProj { at: p.bytes(), ..p }, GgufProj { at: 2 * p.bytes(), ..p }];
+    let bytes = quant_layout(&layout).bytes;
+    let format = ExpertFormat::Gguf { layers: vec![layout; 2], bytes };
+    let mut experts = WgpuExl3Experts::new_within(&format, &cards, 4, Some(4), Some(vec![0, 1])).unwrap();
+    experts.home = None;
+    for (e, (card, slot)) in [(0, 0), (1, 0), (0, 1)].into_iter().enumerate() {
+        let pool = experts.pools.iter().position(|p| p.card == card && !p.scratch).unwrap();
+        experts.pools[pool].slots.put(slot, &vec![0x29 + e as u8; bytes], &experts.layouts[0]);
+        let placed = experts.placed.get_mut().unwrap();
+        placed.at.insert((0, e as u32), (pool, slot));
+        placed.keys[pool][slot] = Some((0, e as u32));
+        placed.free[pool] -= 1;
+    }
+    assert_eq!(experts.holds(0, &[0, 1, 2], &[1, 1024, 1023]), [true; 3]);
+    let x: Vec<f32> = (0..1024 * 256).map(|i| ((i * 71 % 241) as f32 - 120.0) / 4096.0).collect();
+    let Some(prompt) = experts.indexed_prompt(0, &x) else { return };
+    let w: Vec<f32> = (0..1024).map(|i| ((i % 11) + 1) as f32 / 16.0).collect();
+    let ids: Vec<_> = (0..1024).map(|i| i * 31 % 1024).collect();
+    let gathered: Vec<_> = ids.iter().flat_map(|&i| x[i * 256..(i + 1) * 256].iter().copied()).collect();
+    let jobs: [(u32, &[f32], &[f32]); 3] = [(0, &x[..256], &[0.5]), (1, &gathered, &w), (2, &gathered[256..], &w[1..])];
+    let expected = experts.forward_held(0, &jobs, 1.5);
+    let rows: [&[usize]; 3] = [&[0], &ids, &ids[1..]];
+    let got = prompt.forward_held(&[jobs[0], (1, &[], &w), (2, &[], &w[1..])], &rows, 1.5);
+    let check = |got: &[Vec<f32>], want: &[Vec<f32>]| {
+        assert_eq!(got.len(), want.len());
+        for (y, reference) in got.iter().zip(want) {
+            assert_eq!(y.len(), reference.len());
+            assert!(y.iter().zip(reference).all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+        }
+    };
+    check(&got, &expected);
+    let record = vec![0x2a; bytes];
+    let scratch = prompt.forward(&[ExpertJob { expert: 3, record: &record, x: &[], weights: &w }], &[&ids], 1.5);
+    check(&scratch, &expected[1..2]);
 }
 
 /// Two types, each confined to one layer, with two slots each. An idle fill with no profile must stop

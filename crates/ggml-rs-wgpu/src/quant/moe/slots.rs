@@ -431,6 +431,41 @@ fn example_slots() -> Option<QuantSlots> {
     Some(slots)
 }
 
+/// Reuse a single input across calls of different shapes. Include a repeated
+/// slot, out-of-order and repeated source rows, and both decode recording paths.
+#[test]
+fn deepseek_indexed_prompt_matches_gathered_expert_rows() {
+    let Some(slots) = example_slots() else { return };
+    let h = slots.hidden;
+    let tokens = 69;
+    let mut x: Vec<_> = (0..tokens * h).map(|i| ((i % 113) as f32 - 50.0) / 64.0).collect();
+    assert!(slots.prompt_input(&x[1..]).is_none());
+    if slots.prompt_cap() <= FEW_MAX {
+        assert!(slots.prompt_input(&x).is_none());
+        return;
+    }
+    let input = slots.prompt_input(&x).expect("a bf16 prompt");
+    for sizes in [&[1, 2, 0, 1][..], &[32, 1, 17, 33, 3], &[1; 12], &[1, 517, 2, 1]] {
+        let ids: Vec<Vec<usize>> = sizes.iter().enumerate().map(|(j, &n)| (0..n).map(|i| (17 * i + j + 3) % tokens).collect()).collect();
+        let gathered: Vec<Vec<f32>> = ids.iter().map(|rows| rows.iter().flat_map(|&i| x[i * h..(i + 1) * h].iter().copied()).collect()).collect();
+        let jobs: Vec<_> = gathered.iter().enumerate().map(|(j, row)| (j % 4, row.as_slice())).collect();
+        let sparse: Vec<_> = jobs.iter().map(|&(slot, row)| (slot, if row.len() == h { row } else { &[] })).collect();
+        let weights: Vec<_> = (0..*sizes.iter().max().unwrap()).map(|i| (i % 13) as f32 / 11.0 - 0.25).collect();
+        let ws = [sizes.iter().map(|&n| &weights[..n]).collect()];
+        let indices = [ids.iter().map(Vec::as_slice).collect()];
+        let got = QuantSlots::begin_many_indexed(&[(&slots, &sparse)], 1.5, &ws, &input, &indices).finish().pop().unwrap();
+        let want = QuantSlots::begin_many_weighted(&[(&slots, &jobs)], 1.5, &ws).finish().pop().unwrap();
+        assert_eq!(got.len(), sizes.len());
+        for ((y, reference), &n) in got.iter().zip(&want).zip(sizes) {
+            assert_eq!(y.len(), n * h);
+            assert_eq!(y.len(), reference.len());
+            assert!(y.iter().zip(reference).all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+        }
+    }
+    x[h + 23] = f32::from_bits(0x3f80_0001);
+    assert!(slots.prompt_input(&x).is_none());
+}
+
 /// Exercise interleaved one-row and multi-row jobs, including both sides of
 /// the per-expert readback threshold, with arbitrary f32 routing weights.
 #[test]
@@ -574,6 +609,26 @@ fn pack_bf16_inputs(jobs: &[(usize, &[f32])], from: usize, mut dst: &mut [u8]) -
     dst.is_empty() && bits & 0xffff == 0
 }
 
+/// Keep the upload out of the recorder's scratch pool: several overlapping
+/// recordings on this GPU may still be using it. Retain its owner and width so
+/// a job cannot accidentally bind a different card's or layer's input.
+struct PromptInput {
+    gpu: Arc<crate::Gpu>,
+    hidden: usize,
+    packed: DeviceVec,
+}
+
+fn write_packed(gpu: &crate::Gpu, x: &DeviceVec, jobs: &[(usize, &[f32])]) -> bool {
+    let buffer = x.inner.downcast_ref::<wgpu::Buffer>().expect("a WebGPU chain's vector");
+    let exact = std::sync::atomic::AtomicBool::new(true);
+    let uploaded = gpu.write_with(buffer, 0, x.len * 4, &|at, dst| {
+        if !pack_bf16_inputs(jobs, at, dst) {
+            exact.store(false, Ordering::Relaxed);
+        }
+    });
+    uploaded && exact.into_inner()
+}
+
 /// DeepSeek's prompt router sends bf16 values in f32 vectors. Keep half the transfer
 /// and storage only if every bit is recoverable. A quick sample avoids a speculative
 /// upload for callers that supply full precision rows.
@@ -582,14 +637,7 @@ pub(crate) fn packed_inputs(rec: &mut crate::chain::Recorder<'_>, jobs: &[(usize
         return None;
     }
     let x = rec.scratch(len / 2);
-    let buffer = x.inner.downcast_ref::<wgpu::Buffer>().expect("a WebGPU chain's vector");
-    let exact = std::sync::atomic::AtomicBool::new(true);
-    let uploaded = rec.gpu().write_with(buffer, 0, len * 2, &|at, dst| {
-        if !pack_bf16_inputs(jobs, at, dst) {
-            exact.store(false, Ordering::Relaxed);
-        }
-    });
-    if uploaded && exact.into_inner() {
+    if write_packed(rec.gpu(), &x, jobs) {
         Some(x)
     } else {
         rec.done_with(&x);
@@ -903,7 +951,7 @@ impl QuantSlots {
     /// row is recorded as a decode step's and a job of more as a prompt's whatever it is called with (a set's jobs of
     /// each kind recorded apart), so its output is the same bits whichever jobs share its call.
     pub fn begin_many<'a>(parts: &[(&'a QuantSlots, &[(usize, &[f32])])], limit: f32) -> SlotsBegun<'a> {
-        Self::begin_parts(parts, limit, None)
+        Self::begin_parts(parts, limit, None, None)
     }
 
     /// Like [`Self::begin_many`], applying one routing weight per row and rounding
@@ -916,10 +964,74 @@ impl QuantSlots {
             assert_eq!(jobs.len(), rows.len());
             assert!(jobs.iter().zip(rows).all(|((_, x), w)| x.len() == w.len() * s.hidden));
         }
-        Self::begin_parts(parts, limit, Some(weights))
+        Self::begin_parts(parts, limit, Some(weights), None)
     }
 
-    fn begin_parts<'a>(parts: &[(&'a QuantSlots, &[(usize, &[f32])])], limit: f32, weights: Option<&[Vec<&[f32]>]>) -> SlotsBegun<'a> {
+    // A 32-row cooperative kernel needs 23,808 bytes of workgroup memory.
+    fn prompt_cap(&self) -> usize {
+        if !coop_on(&self.b.gpu) || std::env::var_os("OAIY_QUANT_MOE_NO_COOP").is_some() {
+            FEW_MAX
+        } else if self.b.gpu.limits.max_compute_workgroup_storage_size >= 23_808 {
+            32
+        } else {
+            16
+        }
+    }
+
+    /// Upload a layer's original prompt rows once for all its expert calls
+    /// on this card. The vector is an opaque handle for [`Self::begin_many_indexed`].
+    /// None if the card cannot use cooperative kernels, staging is unavailable,
+    /// or even one input would lose precision when stored as bf16.
+    pub fn prompt_input(&self, x: &[f32]) -> Option<DeviceVec> {
+        if self.prompt_cap() <= FEW_MAX || x.is_empty() || self.hidden % 2 != 0 || x.len() % self.hidden != 0 || x.len() > u32::MAX as usize {
+            return None;
+        }
+        let bytes = x.len() as u64 * 2;
+        let limits = &self.b.gpu.limits;
+        if bytes > limits.max_buffer_size || bytes > u64::from(limits.max_storage_buffer_binding_size) {
+            return None;
+        }
+        let packed = self.b.vec(x.len() / 2);
+        if !write_packed(&self.b.gpu, &packed, &[(0, x)]) {
+            return None;
+        }
+        let prompt = PromptInput { gpu: Arc::clone(&self.b.gpu), hidden: self.hidden, packed };
+        Some(DeviceVec { len: prompt.packed.len, inner: Arc::new(prompt) })
+    }
+
+    /// Like [`Self::begin_many_weighted`] with indices into [`Self::prompt_input`].
+    /// The index lists follow the sets, jobs and rows in `weights`. A one-row
+    /// job still uses the ordinary input slice in `parts` to preserve its
+    /// decode arithmetic. A multi-row job may pass an empty slice instead.
+    pub fn begin_many_indexed<'a>(
+        parts: &[(&'a QuantSlots, &[(usize, &[f32])])],
+        limit: f32,
+        weights: &[Vec<&[f32]>],
+        input: &DeviceVec,
+        indices: &[Vec<&[usize]>],
+    ) -> SlotsBegun<'a> {
+        let prompt = input.inner.downcast_ref::<PromptInput>().expect("quant slots: expected a prompt input");
+        assert_eq!(parts.len(), weights.len());
+        assert_eq!(parts.len(), indices.len());
+        let tokens = prompt.packed.len * 2 / prompt.hidden;
+        for (((s, jobs), ws), ids) in parts.iter().zip(weights).zip(indices) {
+            assert!(Arc::ptr_eq(&s.b.gpu, &prompt.gpu) && s.hidden == prompt.hidden, "quant slots: wrong prompt input device or width");
+            assert_eq!(jobs.len(), ws.len());
+            assert_eq!(jobs.len(), ids.len());
+            for (((slot, x), w), rows) in jobs.iter().zip(ws).zip(ids) {
+                assert!(*slot < s.slots && rows.len() == w.len() && rows.iter().all(|&i| i < tokens), "quant slots: invalid prompt job");
+                assert!(x.len() == rows.len() * s.hidden || (rows.len() > 1 && x.is_empty()), "quant slots: invalid prompt row count");
+            }
+        }
+        Self::begin_parts(parts, limit, Some(weights), Some((prompt, indices)))
+    }
+
+    fn begin_parts<'a>(
+        parts: &[(&'a QuantSlots, &[(usize, &[f32])])],
+        limit: f32,
+        weights: Option<&[Vec<&[f32]>]>,
+        indexed: Option<(&PromptInput, &[Vec<&[usize]>])>,
+    ) -> SlotsBegun<'a> {
         let jobs: Vec<usize> = parts.iter().map(|(_, jobs)| jobs.len()).collect();
         let Some(&(first, _)) = parts.first() else { return SlotsBegun { launched: None, held: Vec::new(), subs: Vec::new(), jobs, weighted: false } };
         assert!(parts.iter().all(|(s, _)| Arc::ptr_eq(&s.b.gpu, &first.b.gpu)), "quant slots: sets on more than one GPU in one call");
@@ -927,7 +1039,14 @@ impl QuantSlots {
         let mut subs: Vec<(usize, Vec<usize>, Vec<(usize, &[f32])>)> = Vec::new();
         for (i, (s, jobs)) in parts.iter().enumerate() {
             for one in [true, false] {
-                let mine: Vec<usize> = (0..jobs.len()).filter(|&j| !jobs[j].1.is_empty() && (jobs[j].1.len() == s.hidden) == one).collect();
+                let mine: Vec<usize> = (0..jobs.len()).filter(|&j| {
+                    if let Some((_, ids)) = indexed {
+                        let rows = ids[i][j].len();
+                        rows > 0 && (rows == 1) == one
+                    } else {
+                        !jobs[j].1.is_empty() && (jobs[j].1.len() == s.hidden) == one
+                    }
+                }).collect();
                 if !mine.is_empty() {
                     let these = mine.iter().map(|&j| jobs[j]).collect();
                     subs.push((i, mine, these));
@@ -955,11 +1074,14 @@ impl QuantSlots {
         let recorded: Vec<(DeviceVec, Vec<usize>)> = subs
             .iter()
             .zip(&mut steps)
-            .map(|((i, _, these), step)| {
+            .map(|((i, mine, these), step)| {
                 let s = parts[*i].0;
                 match step {
                     Some(g) => s.record_step(&mut rec, these, limit, g.get_or_insert_with(|| s.step_scratch()), replay),
-                    None => s.record(&mut rec, these, limit).expect("jobs with rows"),
+                    None => {
+                        let prompt = indexed.map(|(input, ids)| (input, mine.as_slice(), ids[*i].as_slice()));
+                        s.record(&mut rec, these, limit, prompt).expect("jobs with rows")
+                    }
                 }
             })
             .collect();
@@ -1043,38 +1165,50 @@ impl QuantSlots {
     /// `jobs` recorded into `rec` as [`Self::forward`] runs them, through the recording's scratch.
     /// The vector their outputs will be in (`[rows, hidden]` each, in order) and each
     /// job's rows; None where they have no rows.
-    fn record(&self, rec: &mut crate::chain::Recorder, jobs: &[(usize, &[f32])], limit: f32) -> Option<(DeviceVec, Vec<usize>)> {
+    fn record(
+        &self,
+        rec: &mut crate::chain::Recorder,
+        jobs: &[(usize, &[f32])],
+        limit: f32,
+        indexed: Option<(&PromptInput, &[usize], &[&[usize]])>,
+    ) -> Option<(DeviceVec, Vec<usize>)> {
         let (h, f) = (self.hidden, self.ff);
-        let rows: Vec<usize> = jobs.iter().map(|(_, x)| x.len() / h).collect();
+        let rows: Vec<usize> = match indexed {
+            Some((_, mine, ids)) => mine.iter().map(|&j| ids[j].len()).collect(),
+            None => jobs.iter().map(|(_, x)| x.len() / h).collect(),
+        };
         let pairs: usize = rows.iter().sum();
         if pairs == 0 {
             return None;
         }
         assert!(jobs.iter().all(|&(s, x)| s < self.slots && x.len() % h == 0), "quant slots: a job's slot or rows");
-        // the jobs: gate and up of each row on its row of x, then down of each on its SwiGLU's row
+        let one = rows.iter().all(|&n| n == 1);
+        let cap = if one { FEW_MAX } else { self.prompt_cap() };
+        let indexed = indexed.filter(|_| cap > FEW_MAX);
+        // Only gate/up read the original prompt. Down reads the corresponding
+        // SwiGLU result in submission order, just as for gathered inputs.
         let (mut jobs_gu, mut jobs_d) = (Vec::with_capacity(4 * pairs), Vec::with_capacity(2 * pairs));
         let mut r = 0u32;
-        for (&(slot, _), &n) in jobs.iter().zip(&rows) {
-            for _ in 0..n {
-                jobs_gu.extend([2 * slot as u32, r, 2 * slot as u32 + 1, r]);
+        for (j, (&(slot, _), &n)) in jobs.iter().zip(&rows).enumerate() {
+            for k in 0..n {
+                let src = indexed.map_or(r, |(_, mine, ids)| ids[mine[j]][k] as u32);
+                jobs_gu.extend([2 * slot as u32, src, 2 * slot as u32 + 1, src]);
                 jobs_d.extend([slot as u32, r]);
                 r += 1;
             }
         }
-        let one = rows.iter().all(|&n| n == 1);
         let b = &self.b;
         let up = |v: &DeviceVec, data: &[u32]| DeviceChain::upload(b, v, bytemuck::cast_slice(data));
-        // The 32-row cooperative kernel needs 23,808 bytes of workgroup memory.
-        let cap = if one || !coop_on(&b.gpu) || std::env::var_os("OAIY_QUANT_MOE_NO_COOP").is_some() {
-            FEW_MAX
-        } else if b.gpu.limits.max_compute_workgroup_storage_size >= 23_808 {
-            32
+        let packed = if let Some((prompt, _, _)) = indexed {
+            Some(prompt.packed.clone())
+        } else if cap > FEW_MAX {
+            packed_inputs(rec, jobs, pairs * h)
         } else {
-            16
+            None
         };
-        let packed = if cap > FEW_MAX { packed_inputs(rec, jobs, pairs * h) } else { None };
         let bf16_input = packed.is_some();
         let x = packed.unwrap_or_else(|| {
+            assert!(jobs.iter().zip(&rows).all(|((_, x), &n)| x.len() == n * h), "quant slots: missing ordinary input");
             let x = rec.scratch(pairs * h);
             upload_inputs(b, &x, jobs);
             x

@@ -551,10 +551,24 @@ pub struct Evicted {
     pub restore: Option<Box<dyn FnOnce(&mut [u8]) -> bool + Send>>,
 }
 
+/// A prompt's input already uploaded for all the experts of one layer.
+/// Each list of indices names the original tokens for a job, in order.
+/// Only singleton jobs still carry their host row for the decode kernels.
+pub trait IndexedExperts: Sync {
+    fn forward(&self, jobs: &[ExpertJob<'_>], rows: &[&[usize]], limit: f32) -> Vec<Vec<f32>>;
+    fn forward_held(&self, jobs: &[(u32, &[f32], &[f32])], rows: &[&[usize]], limit: f32) -> Vec<Vec<f32>>;
+}
+
 /// [`expert_forward_batch`] for several experts at once, their matmuls made elsewhere (a GPU's): each job's output,
 /// `[rows, DIM]`, in order. It quantizes the activations and takes the SwiGLU as [`expert_forward_batch`] does (with
 /// `fake_quant_fp8` and [`swiglu`]), so only the sums are made there.
 pub trait ExpertsKernel: Send + Sync {
+    /// Share an activation matrix across the layer's batches where every
+    /// eligible device can use it. Otherwise gather each job on the host.
+    fn indexed_prompt(&self, _layer: u32, _x: &[f32]) -> Option<Box<dyn IndexedExperts + '_>> {
+        None
+    }
+
     /// `layer`'s experts `jobs` (an EXL3 checkpoint's records are laid out a layer's way).
     fn forward(&self, layer: u32, jobs: &[ExpertJob<'_>], swiglu_limit: f32) -> Vec<Vec<f32>>;
 
