@@ -561,6 +561,13 @@ impl Moe {
     /// `image`: which rows are an image's tokens (they choose their experts by the image bias), where any is.
     #[allow(clippy::type_complexity)]
     pub fn forward_side(&self, cfg: &Config, x: &[f32], t: usize, experts: &Experts, side: Option<(&Weight, &[f32])>, image: Option<&[bool]>) -> Result<(Vec<f32>, Vec<Route>, Option<Vec<f32>>)> {
+        #[cfg(feature = "webgpu")]
+        if t >= PARALLEL_ROWS && side.is_none() && matches!(experts.format, crate::dsv41::expert::ExpertFormat::Gguf { .. }) {
+            if let Some((logits, shared)) = self.prompt_shared(x, t, cfg.swiglu_limit) {
+                let (y, routes) = self.forward_from(cfg, x, t, experts, logits, None, Some(shared), None, image)?;
+                return Ok((y, routes, None));
+            }
+        }
         let [w1, w2, w3] = &self.shared;
         // A decode step's shared expert whole and the router's logits in one call, where a device holds them (its
         // down projection was a round trip of its own, a layer); else the router's and the shared expert's
@@ -589,6 +596,82 @@ impl Moe {
         };
         let (y, routes) = self.forward_from(cfg, x, t, experts, logits, shared_parts, shared_whole, None, image)?;
         Ok((y, routes, side_out))
+    }
+
+    /// One recording for a GGUF prompt's router and shared expert. The gate and up sums
+    /// stay on the card through SwiGLU and the down projection. Each matrix keeps the
+    /// row counts of `chained` since changing them can change its reduction order.
+    #[cfg(feature = "webgpu")]
+    fn prompt_shared(&self, x: &[f32], t: usize, limit: f32) -> Option<(Vec<f32>, Vec<f32>)> {
+        use crate::dsv41::linear::{run_program_once, Step};
+        use ggml_rs_wgpu::exl3::chained_rows;
+
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("OAIY_DSV41_PROMPT_SHARED").as_deref() != Ok("0")) {
+            return None;
+        }
+        let [router, gate, up, down] = self.router_and_shared();
+        let (d, width) = (router.k(), gate.n());
+        // Bound the lifetime and size of the temporary vectors to one prefill chunk.
+        if t == 0 || t > 4096 || [router, gate, up, down].iter().any(|w| !matches!(w, Weight::Device { fp8: false, .. }) || w.n() == 0)
+            || t > chained_rows(router.n()) || x.len() != t * d || gate.k() != d || up.k() != d || up.n() != width || down.k() != width || down.n() != d
+        {
+            return None;
+        }
+
+        let mut steps = vec![Step::Input(x), Step::Mul { w: router, x: 0, rows: t }];
+        let mut reads = vec![(1, 0, t * router.n())];
+        let silu = silu_bf16_table(limit);
+        let mut activations = Vec::new();
+        for first in (0..t).step_by(chained_rows(width)) {
+            let rows = (t - first).min(chained_rows(width));
+            let input = if first == 0 {
+                0
+            } else {
+                steps.push(Step::Input(&x[first * d..(first + rows) * d]));
+                steps.len() - 1
+            };
+            let g = steps.len();
+            steps.push(Step::Mul { w: gate, x: input, rows });
+            steps.push(Step::Mul { w: up, x: input, rows });
+            steps.push(Step::SwigluBf16 { gate: g, up: g + 1, len: rows * width, silu, limit });
+            activations.push((first, first + rows, g + 2));
+        }
+        for first in (0..t).step_by(chained_rows(d)) {
+            let rows = (t - first).min(chained_rows(d));
+            let input = if rows == t && activations.len() == 1 {
+                activations[0].2
+            } else {
+                // A down tile can span two gate tiles. Copy their intersections as
+                // flat ranges. The activation is already bf16, so this copy is exact.
+                let dst = steps.len();
+                steps.push(Step::Scratch(rows * width));
+                for &(lo, hi, src) in &activations {
+                    let (start, end) = (first.max(lo), (first + rows).min(hi));
+                    if start < end {
+                        steps.push(Step::CopyColsBf16 {
+                            src, src_stride: (hi - lo) * width, src_at: (start - lo) * width,
+                            dst, dst_stride: rows * width, dst_at: (start - first) * width,
+                            width: (end - start) * width, rows: 1,
+                        });
+                    }
+                }
+                dst
+            };
+            reads.push((steps.len(), 0, rows * d));
+            steps.push(Step::Mul { w: down, x: input, rows });
+        }
+        let mut outputs = run_program_once(&steps, &reads)?.into_iter();
+        let logits = outputs.next()?;
+        let mut shared = outputs.next()?;
+        shared.reserve_exact(t * d - shared.len());
+        for part in outputs {
+            shared.extend_from_slice(&part);
+        }
+        for v in &mut shared {
+            *v = to_bf16(*v);
+        }
+        Some((logits, shared))
     }
 
     /// [`Self::forward`] from the router's logits and the shared expert's projections made already (`shared_parts`: its
@@ -1146,6 +1229,81 @@ impl Moe {
 #[cfg(test)]
 mod routing_tests {
     use super::*;
+
+    #[cfg(feature = "webgpu")]
+    #[test]
+    #[ignore = "requires a WebGPU adapter"]
+    fn prompt_shared_gpu_matches_separate_projections_across_tile_boundaries() {
+        let b = ggml_rs_wgpu::WgpuBackend::new(Some(1 << 30)).expect("a WebGPU adapter");
+        let mut place = crate::engines::dsv41_portable::test_placer(&b);
+        let (d, width, limit) = (2560, 2304, 1.5f32);
+        let mut matrix = |n, k| {
+            let w = (0..n * k).map(|i| to_bf16(((i * 31 % 79) as f32 - 39.0) / 1024.0).to_bits().wrapping_shr(16) as u16).collect();
+            place("w", &Weight::Bf16 { w, n, k }).unwrap()
+        };
+        let moe = Moe {
+            layer: 0, gate: matrix(32, d), bias: vec![0.0; 32], bias_vl: None,
+            shared: [matrix(width, d), matrix(d, width), matrix(width, d)],
+        };
+        for t in [147, 3585] {
+            let x: Vec<_> = (0..t * d).map(|i| to_bf16(((i * 17 % 101) as f32 - 50.0) / 32.0)).collect();
+            let (logits, result) = moe.prompt_shared(&x, t, limit).unwrap();
+            let [router, gate, up, down] = moe.router_and_shared();
+            let expected = router.forward(&x, t, Out::F32);
+            assert!(logits == expected, "router at {t} rows");
+            let g = gate.forward(&x, t, Out::Bf16);
+            let u = up.forward(&x, t, Out::Bf16);
+            let a: Vec<_> = g.into_iter().zip(u).map(|(g, u)| to_bf16(silu(g.min(limit)) * u.clamp(-limit, limit))).collect();
+            let expected = down.forward(&a, t, Out::Bf16);
+            assert!(result == expected, "shared expert at {t} rows");
+        }
+    }
+
+    #[cfg(feature = "webgpu")]
+    #[test]
+    fn prompt_shared_joins_uneven_gate_tiles_and_rounds_only_the_shared_output() {
+        use crate::dsv41::linear::{DenseKernel, Step};
+        if std::env::var("OAIY_DSV41_PROMPT_SHARED").as_deref() == Ok("0") {
+            return;
+        }
+        // Two input columns keep this test small. The gate has the real model's
+        // width, so the last row comes from a second gate tile.
+        const WIDTH: usize = 2304;
+        struct Check;
+        impl DenseKernel for Check {
+            fn forward_rows(&self, _: &[f32], _: usize, _: std::ops::Range<usize>) -> Vec<f32> {
+                unreachable!("the projections must be submitted together")
+            }
+
+            fn run_program_once(&self, steps: &[Step<'_>], reads: &[(usize, usize, usize)]) -> Option<Vec<Vec<f32>>> {
+                let tile = ggml_rs_wgpu::exl3::chained_rows(WIDTH);
+                let rows = tile + 1;
+                let mut copies = Vec::new();
+                for step in steps {
+                    if let Step::CopyColsBf16 { src, src_stride, src_at, dst, dst_stride, dst_at, width, rows: count } = *step {
+                        assert!(matches!(steps[src], Step::SwigluBf16 { len, .. } if len == src_stride));
+                        assert!(matches!(steps[dst], Step::Scratch(len) if len == rows * WIDTH && len == dst_stride));
+                        copies.push((src_at, dst_at, width, count));
+                    }
+                }
+                assert_eq!(copies, [(0, 0, tile * WIDTH, 1), (0, tile * WIDTH, WIDTH, 1)]);
+                assert_eq!(reads, [(1, 0, rows), (steps.len() - 1, 0, rows * 2)]);
+                Some(vec![vec![1.001; rows], vec![1.007; rows * 2]])
+            }
+        }
+        let device = |n, k| Weight::Device { kernel: Arc::new(Check), n, k, fp8: false };
+        let mut moe = Moe {
+            layer: 0, gate: device(1, 2), bias: vec![0.0], bias_vl: None,
+            shared: [device(WIDTH, 2), device(2, WIDTH), device(WIDTH, 2)],
+        };
+        let rows = ggml_rs_wgpu::exl3::chained_rows(WIDTH) + 1;
+        let x = vec![0.5; rows * 2];
+        let (logits, shared) = moe.prompt_shared(&x, rows, 10.0).unwrap();
+        assert_eq!(logits, vec![1.001; rows]);
+        assert_eq!(shared, vec![to_bf16(1.007); rows * 2]);
+        moe.gate = Weight::F32 { w: vec![0.5; 2], n: 1, k: 2 };
+        assert!(moe.prompt_shared(&x, rows, 10.0).is_none());
+    }
 
     #[test]
     fn partial_selection_matches_sorting_every_score() {

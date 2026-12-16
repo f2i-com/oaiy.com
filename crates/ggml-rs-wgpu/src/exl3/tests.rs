@@ -415,6 +415,31 @@ fn a_program_run_again_reads_each_runs_inputs() {
     }
 }
 
+/// A fully written prompt tile can reuse previous storage. A partly written tile
+/// must still start with zeroes everywhere outside the columns copied into it.
+#[test]
+fn deepseek_prompt_tiles_keep_unused_columns_clear() {
+    let Some(b) = backend() else { return };
+    let (rows, width) = (512, 512);
+    let n = rows * width;
+    for value in [1.5, -2.25, 0.75] {
+        let x = vec![value; n];
+        let steps = [
+            ProgramStep::Input(&x),
+            ProgramStep::Scratch(n),
+            ProgramStep::CopyColsBf16 { src: 0, src_stride: width, src_at: 0, dst: 1, dst_stride: width, dst_at: 0, width, rows },
+            ProgramStep::Scratch(n),
+            ProgramStep::CopyColsBf16 { src: 1, src_stride: width, src_at: 0, dst: 3, dst_stride: width, dst_at: 1, width: width - 1, rows },
+        ];
+        let y = run_program_once(&b, &steps, &[(1, 0, n), (3, 0, n)]).unwrap();
+        assert_eq!(y[0], x);
+        for row in y[1].chunks_exact(width) {
+            assert_eq!(row[0], 0.0);
+            assert!(row[1..].iter().all(|&x| x == value));
+        }
+    }
+}
+
 /// A program's held experts ([`ProgramStep::Candidates`], then [`ProgramStep::Held`]) are the `k` best of the router's
 /// scores, those the table holds made as the slots make them alone (to the bit) and those it does not skipped, the
 /// experts and their slots read back as the table has them; at DeepSeek-V4.1's shape, 3 bits a weight.

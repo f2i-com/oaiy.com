@@ -484,6 +484,62 @@ pub(super) fn pass(rec: &mut crate::chain::Recorder<'_>, g: &Group, x: &DeviceVe
     rec.weigh(2.0 * count as f64 * (g.n * g.k) as f64);
 }
 
+/// A range of the prompt's input rows in job order. Queue staging pieces and worker
+/// boundaries can fall inside a row, and one worker can span several experts.
+fn copy_inputs(jobs: &[(usize, &[f32])], mut from: usize, mut dst: &mut [u8]) {
+    for &(_, x) in jobs {
+        let bytes: &[u8] = bytemuck::cast_slice(x);
+        if from >= bytes.len() {
+            from -= bytes.len();
+            continue;
+        }
+        let n = dst.len().min(bytes.len() - from);
+        dst[..n].copy_from_slice(&bytes[from..from + n]);
+        dst = &mut dst[n..];
+        if dst.is_empty() {
+            return;
+        }
+        from = 0;
+    }
+    assert!(dst.is_empty(), "quant slots: short input for a prompt");
+}
+
+/// Gather large inputs directly into the write's staging memory. If the queue has
+/// outstanding work on its feed or offers no staging view, use the normal ordered upload.
+fn upload_inputs(b: &WgpuBackend, x: &DeviceVec, jobs: &[(usize, &[f32])]) {
+    let bytes = x.len * 4;
+    if bytes >= 128 << 10 {
+        let buf = x.inner.downcast_ref::<wgpu::Buffer>().expect("a WebGPU chain's vector");
+        if b.gpu.write_with(buf, 0, bytes, &|at, dst| copy_inputs(jobs, at, dst)) {
+            return;
+        }
+    }
+    if let [(_, input)] = jobs {
+        DeviceChain::upload(b, x, input);
+    } else {
+        let mut xs = Vec::with_capacity(x.len);
+        for &(_, input) in jobs {
+            xs.extend_from_slice(input);
+        }
+        DeviceChain::upload(b, x, &xs);
+    }
+}
+
+#[test]
+fn deepseek_slot_prompt_inputs_cross_job_and_worker_boundaries() {
+    let xs: Vec<_> = (0..32789u32).map(|i| f32::from_bits(i.wrapping_mul(2654435761))).collect();
+    let jobs = [(4, &xs[17000..]), (0, &xs[..0]), (2, &xs[..300]), (4, &xs[300..17000])];
+    let flat: Vec<f32> = jobs.iter().flat_map(|&(_, input)| input.iter().copied()).collect();
+    let expected: &[u8] = bytemuck::cast_slice(&flat);
+    for size in [113, 4096, 15789 * 4, expected.len()] {
+        let mut got = vec![0u8; expected.len()];
+        for (i, dst) in got.chunks_mut(size).enumerate() {
+            copy_inputs(&jobs, i * size, dst);
+        }
+        assert_eq!(got, expected);
+    }
+}
+
 /// As `many_order` for both passes, sorting the jobs once instead of sorting every row twice.
 /// Count padded tiles per slot, including repeated jobs for a slot. A 32-row tile decodes
 /// the weights once for two independent 16-row products, but a sparse second half still
@@ -777,11 +833,27 @@ impl QuantSlots {
                 }
             })
             .collect();
-        for (out, _) in &recorded {
-            rec.read(out);
+        let mut reads = Vec::with_capacity(subs.len());
+        for ((i, mine, _), (out, rows)) in subs.into_iter().zip(recorded) {
+            let h = parts[i].0.hidden;
+            // Read large prompt batches directly into the final per-expert vectors.
+            // Recorder copies these in parallel. A single read remains cheaper for
+            // small inputs and stays compatible with the one-row recipe.
+            if out.len >= 2 << 20 && mine.len() > 1 {
+                let mut offset = 0;
+                for (job, n) in mine.into_iter().zip(rows) {
+                    rec.read_range(&out, offset, n * h);
+                    reads.push((i, vec![job], vec![n], h));
+                    offset += n * h;
+                }
+                debug_assert_eq!(offset, out.len);
+            } else {
+                rec.read(&out);
+                reads.push((i, mine, rows, h));
+            }
         }
         let launched = Some(Box::new(rec).launch());
-        let subs = subs.into_iter().zip(recorded).map(|((i, mine, _), (_, rows))| (i, mine, rows, parts[i].0.hidden)).collect();
+        let subs = reads;
         let held = steps.into_iter().flatten().map(|g| Box::new(g) as Box<dyn crate::exl3::Held + 'a>).collect();
         SlotsBegun { launched, held, subs, jobs }
     }
@@ -842,13 +914,12 @@ impl QuantSlots {
         }
         assert!(jobs.iter().all(|&(s, x)| s < self.slots && x.len() % h == 0), "quant slots: a job's slot or rows");
         // the jobs: gate and up of each row on its row of x, then down of each on its SwiGLU's row
-        let (mut jobs_gu, mut jobs_d, mut xs) = (Vec::with_capacity(4 * pairs), Vec::with_capacity(2 * pairs), Vec::with_capacity(pairs * h));
+        let (mut jobs_gu, mut jobs_d) = (Vec::with_capacity(4 * pairs), Vec::with_capacity(2 * pairs));
         let mut r = 0u32;
-        for &(slot, x) in jobs {
-            for row in x.chunks_exact(h) {
+        for (&(slot, _), &n) in jobs.iter().zip(&rows) {
+            for _ in 0..n {
                 jobs_gu.extend([2 * slot as u32, r, 2 * slot as u32 + 1, r]);
                 jobs_d.extend([slot as u32, r]);
-                xs.extend_from_slice(row);
                 r += 1;
             }
         }
@@ -857,7 +928,7 @@ impl QuantSlots {
         let up = |v: &DeviceVec, data: &[u32]| DeviceChain::upload(b, v, bytemuck::cast_slice(data));
         let (x, jgu, jd) = (rec.scratch(pairs * h), rec.scratch(4 * pairs), rec.scratch(2 * pairs));
         let (out_gu, act, out_d) = (rec.scratch(2 * pairs * f), rec.scratch(pairs * f), rec.scratch(pairs * h));
-        DeviceChain::upload(b, &x, &xs);
+        upload_inputs(b, &x, jobs);
         up(&jgu, &jobs_gu);
         up(&jd, &jobs_d);
         let swiglu = |rec: &mut crate::chain::Recorder| swiglu_pairs(rec, &out_gu, &act, f, pairs, limit);

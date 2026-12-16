@@ -31,18 +31,27 @@ pub(crate) fn write_bytes(queue: &wgpu::Queue, buffer: &wgpu::Buffer, offset: u6
 pub(crate) fn write_with(queue: &wgpu::Queue, buffer: &wgpu::Buffer, offset: u64, len: usize, fill: &(dyn Fn(usize, &mut [u8]) + Sync)) -> bool {
     let Some(size) = wgpu::BufferSize::new(len as u64) else { return false };
     let Some(mut view) = queue.write_buffer_with(buffer, offset, size) else { return false };
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
+    // A prompt can fill hundreds of these views. Reuse the workers that upload expert
+    // records. On a small pool the two cards' callers can already occupy every worker.
+    let threads = rayon::current_num_threads().saturating_sub(2).clamp(1, 16).min(len.div_ceil(128 << 10));
     let each = len.div_ceil(threads).div_ceil(4096) * 4096;
     let mut whole = view.slice(..);
     let base = whole.as_raw_ptr().cast::<u8>().as_ptr() as usize;
-    std::thread::scope(|s| {
-        for at in (0..len).step_by(each) {
-            let n = each.min(len - at);
-            // SAFETY: each thread is given its own bytes of the staging memory, mapped for writing until the view
-            // (which outlives this scope) is dropped; nothing else reads or writes them
-            s.spawn(move || fill(at, unsafe { std::slice::from_raw_parts_mut((base + at) as *mut u8, n) }));
-        }
-    });
+    let write = |at: usize| {
+        let n = each.min(len - at);
+        // SAFETY: the ranges are disjoint and the view stays mapped for writing until
+        // the scope completes. Nothing else reads or writes these bytes.
+        fill(at, unsafe { std::slice::from_raw_parts_mut((base + at) as *mut u8, n) });
+    };
+    if each >= len {
+        write(0);
+    } else {
+        rayon::scope(|s| {
+            for at in (0..len).step_by(each) {
+                s.spawn(move |_| write(at));
+            }
+        });
+    }
     true
 }
 

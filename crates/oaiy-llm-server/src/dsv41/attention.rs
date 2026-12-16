@@ -834,7 +834,7 @@ impl Attention {
                     vec![Vec::new(); t]
                 } else {
                     let indexing = std::time::Instant::now();
-                    let got = self.indexer_forward(ix, cfg, index_q.zip(index_weights), latent.as_deref(), t, start_pos, offset, states, shared)?;
+                    let got = self.indexer_forward(ix, cfg, index_q.zip(index_weights), latent.as_deref(), t, start_pos, offset, states, shared, card)?;
                     crate::dsv41::profile::add(crate::dsv41::profile::Part::Indexer, indexing);
                     got
                 };
@@ -1148,6 +1148,7 @@ impl Attention {
         offset: usize,
         states: &mut [AttnState],
         shared: &mut Shared,
+        card: Option<&DeviceCaches>,
     ) -> Result<Vec<Vec<i32>>> {
         let (ihd, inh, rd, ratio) = (cfg.index_head_dim, cfg.index_n_heads, cfg.rope_head_dim, self.ratio);
         let end_pos = start_pos + t;
@@ -1195,10 +1196,6 @@ impl Attention {
         let wscale = (ihd as f32).powf(-0.5) * (inh as f32).powf(-0.5);
         let weights: Vec<f32> = weights.iter().map(|w| to_bf16(w * wscale)).collect();
 
-        let scores = match (t > 1 && t * n_t >= 1 << 18).then(|| self.index_scores_on_card(&q, &states[src].index_k, n_t, &weights, t, inh, ihd)).flatten() {
-            Some(scores) => scores,
-            None => index_scores(&q, keys, &weights, inh, ihd),
-        };
         let role = if ix.is_candidate_source {
             CandidateRole::Source
         } else if ix.uses_candidates {
@@ -1206,53 +1203,21 @@ impl Attention {
         } else {
             CandidateRole::None
         };
-        select_compressed(cfg, &scores, t, n_t, start_pos, ratio, offset, role, shared)
-            .map_err(|e| Error::Format(format!("layer {}: {e}", self.layer)))
-    }
-
-    /// [`index_scores`] of a prompt's `t` rows against the first `n` of `keys` (the layer's whole cache, `[.., ihd]`) on
-    /// the card the layer's queries' projection is on (`wq_b`'s), in pieces of [`CARD_ROWS`] rows, the same bits: the
-    /// host's took 114 s of a 22,692-token prompt's 662, as the square of its length. Each piece the same program
-    /// whatever the count (the last one padded, the cache whole, the count a word), so the device keeps its vectors
-    /// from one to the next: a new program's at each count left the card's memory to its allocator, which took 2 GB
-    /// more through that prompt and ran out. None where the card does not take it (the host's then;
-    /// OAIY_DSV41_PROMPT_INDEX=0: always the host's).
-    #[allow(clippy::too_many_arguments)]
-    fn index_scores_on_card(&self, q: &[f32], keys: &[f32], n: usize, weights: &[f32], t: usize, inh: usize, ihd: usize) -> Option<Vec<f32>> {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("OAIY_DSV41_PROMPT_INDEX").as_deref() != Ok("0")) {
-            return None;
-        }
-        let scoring = std::time::Instant::now();
-        let (cap, count) = (keys.len() / ihd, [f32::from_bits(n as u32)]);
-        let mut out = Vec::with_capacity(t * n);
-        let (mut qp, mut wp) = (Vec::new(), Vec::new());
-        for r0 in (0..t).step_by(CARD_ROWS) {
-            let rows = CARD_ROWS.min(t - r0);
-            let (qs, ws) = (&q[r0 * inh * ihd..(r0 + rows) * inh * ihd], &weights[r0 * inh..(r0 + rows) * inh]);
-            // (a last piece padded to the others' rows: its own count of them was a program of its own)
-            let (qs, ws) = if rows < CARD_ROWS {
-                qp.clear();
-                qp.extend_from_slice(qs);
-                qp.resize(CARD_ROWS * inh * ihd, 0.0);
-                wp.clear();
-                wp.extend_from_slice(ws);
-                wp.resize(CARD_ROWS * inh, 0.0);
-                (&qp[..], &wp[..])
-            } else {
-                (qs, ws)
-            };
-            let steps = [
-                crate::dsv41::linear::Step::Input(qs),
-                crate::dsv41::linear::Step::Input(keys),
-                crate::dsv41::linear::Step::Input(ws),
-                crate::dsv41::linear::Step::Input(&count),
-                crate::dsv41::linear::Step::IndexScoresRows { q: 0, keys: 1, weights: 2, rows: CARD_ROWS, heads: inh, dim: ihd, n: cap, pos: 3, word: 0 },
-            ];
-            out.extend(crate::dsv41::linear::run_program_on(&self.wq_b, &steps, &[(4, 0, rows * n)])?.pop()?);
-        }
-        crate::dsv41::profile::add(crate::dsv41::profile::Part::IndexScores, scoring);
-        Some(out)
+        let kernel = match &self.wq_b {
+            Weight::Device { kernel, .. } if t > 1 && t * n_t >= 1 << 18 && *ON.get_or_init(|| std::env::var("OAIY_DSV41_PROMPT_INDEX").as_deref() != Ok("0")) => Some(&**kernel),
+            _ => None,
+        };
+        // Only a co-located trunk has a shared device cache. Upload the live prefix once,
+        // even for a continuation or a device whose decode cache stops short of this prompt.
+        let uploaded = card.filter(|_| kernel.is_some() && t > CARD_ROWS).map(|dc| {
+            let k = dc.layers[src].index_k.as_ref().filter(|k| k.len >= keys.len()).cloned().unwrap_or_else(|| dc.dev.vec(keys.len()));
+            dc.dev.upload_at(&k, 0, keys);
+            k
+        });
+        let input = IndexRows { q: &q, weights: &weights, keys, heads: inh, dim: ihd, kernel, uploaded: uploaded.as_ref() };
+        select_compressed_tiles(cfg, t, n_t, start_pos, ratio, offset, role, shared, |rows, n| input.scores(rows, n))
+            .map_err(|e| Error::Format(format!("layer {}: {e}", self.layer)))
     }
 
     /// Whether this layer's attention needs its own compressed-KV / indexer
@@ -1420,6 +1385,45 @@ pub enum CandidateRole {
     User,
 }
 
+/// Read one tile of index scores, packed to the last query's visible key count.
+/// A split trunk has no shared device vector, so its own kernel takes the host prefix.
+struct IndexRows<'a> {
+    q: &'a [f32],
+    weights: &'a [f32],
+    keys: &'a [f32],
+    heads: usize,
+    dim: usize,
+    kernel: Option<&'a dyn crate::dsv41::linear::DenseKernel>,
+    uploaded: Option<&'a ggml_rs::chain::DeviceVec>,
+}
+
+impl IndexRows<'_> {
+    fn scores(&self, range: std::ops::Range<usize>, n: usize) -> Vec<f32> {
+        use crate::dsv41::linear::Step;
+        let (rows, heads, dim) = (range.len(), self.heads, self.dim);
+        let q = &self.q[range.start * heads * dim..range.end * heads * dim];
+        let weights = &self.weights[range.start * heads..range.end * heads];
+        let keys = &self.keys[..n * dim];
+        if let Some(kernel) = self.kernel.filter(|_| n > 0) {
+            let scoring = std::time::Instant::now();
+            let count = [f32::from_bits(n as u32)];
+            let steps = [
+                Step::Input(q),
+                self.uploaded.map_or(Step::Input(keys), Step::State),
+                Step::Input(weights),
+                Step::Input(&count),
+                Step::IndexScoresRows { q: 0, keys: 1, weights: 2, rows, heads, dim, n, pos: 3, word: 0 },
+            ];
+            // The row and key counts both vary. Never keep an arena for each shape.
+            if let Some(tile) = kernel.run_program_once(&steps, &[(4, 0, rows * n)]).and_then(|mut r| r.pop()) {
+                crate::dsv41::profile::add(crate::dsv41::profile::Part::IndexScores, scoring);
+                return tile;
+            }
+        }
+        index_scores(q, keys, weights, heads, dim)
+    }
+}
+
 /// Indexer scores, `[t][n_t]` flattened, without the causal mask:
 /// `bf16(sum_h bf16(relu(bf16(q_h . k)) * w_h))` per (query, key).
 pub fn index_scores(q: &[f32], keys: &[f32], weights: &[f32], inh: usize, ihd: usize) -> Vec<f32> {
@@ -1461,7 +1465,27 @@ pub fn select_compressed(
     role: CandidateRole,
     shared: &mut Shared,
 ) -> Result<Vec<Vec<i32>>> {
-    if ratio == 0 || t.checked_mul(n_t) != Some(scores.len()) {
+    if t.checked_mul(n_t) != Some(scores.len()) {
+        return Err(Error::Format("invalid compressed score geometry".into()));
+    }
+    select_compressed_tiles(cfg, t, n_t, start_pos, ratio, offset, role, shared, |range, _| &scores[range.start * n_t..range.end * n_t])
+}
+
+/// Select while each tile is live. Its physical row may stop at the tile's causal
+/// horizon, but candidate masks and top-k ties always use the full logical width.
+#[allow(clippy::too_many_arguments)]
+fn select_compressed_tiles<S: AsRef<[f32]>>(
+    cfg: &Config,
+    t: usize,
+    n_t: usize,
+    start_pos: usize,
+    ratio: usize,
+    offset: usize,
+    role: CandidateRole,
+    shared: &mut Shared,
+    mut scores: impl FnMut(std::ops::Range<usize>, usize) -> S,
+) -> Result<Vec<Vec<i32>>> {
+    if ratio == 0 {
         return Err(Error::Format("invalid compressed score geometry".into()));
     }
     if matches!(role, CandidateRole::User)
@@ -1475,45 +1499,36 @@ pub fn select_compressed(
         shared.candidates.clear();
         shared.candidates.reserve(t);
     }
-    // A prefill score table is large. Reuse one masked row and index workspace
-    // instead of cloning the complete table before selecting its sparse rows.
-    // Keep masked -infinity entries in the selection: the reference tie rule
-    // can select them when fewer than k valid positions exist.
-    let mut row = Vec::with_capacity(n_t);
+    // The visible prefix only grows, so its untouched suffix stays masked.
+    let mut row = vec![f32::NEG_INFINITY; n_t];
     let mut order = Vec::with_capacity(n_t);
     let mut out = Vec::with_capacity(t);
-    for i in 0..t {
-        let cl = (start_pos + i + 1) / ratio;
-        row.clear();
-        row.extend_from_slice(&scores[i * n_t..(i + 1) * n_t]);
-        row.iter_mut().skip(cl).for_each(|s| *s = f32::NEG_INFINITY);
-        match role {
-            CandidateRole::Source => shared.candidates.push(candidate_mask(
-                &row,
-                cl,
-                cfg.candidate_topk_blocks,
-                cfg.candidate_block_size,
-            )),
-            CandidateRole::User => {
-                for (s, &keep) in row.iter_mut().zip(&shared.candidates[i]) {
-                    if !keep {
-                        *s = f32::NEG_INFINITY;
+    for first in (0..t).step_by(CARD_ROWS) {
+        let end = (first + CARD_ROWS).min(t);
+        let n = ((start_pos + end) / ratio).min(n_t);
+        let tile = scores(first..end, n);
+        let stride = tile.as_ref().len() / (end - first);
+        for i in first..end {
+            let cl = ((start_pos + i + 1) / ratio).min(n_t);
+            let base = (i - first) * stride;
+            row[..cl].copy_from_slice(&tile.as_ref()[base..base + cl]);
+            match role {
+                CandidateRole::Source => shared.candidates.push(candidate_mask(&row, cl, cfg.candidate_topk_blocks, cfg.candidate_block_size)),
+                CandidateRole::User => {
+                    for (s, &keep) in row[..cl].iter_mut().zip(&shared.candidates[i]) {
+                        if !keep {
+                            *s = f32::NEG_INFINITY;
+                        }
                     }
                 }
+                CandidateRole::None => {}
             }
-            CandidateRole::None => {}
+            // Keep masked entries in the selection for the reference's tie rule.
+            // Attention consumes the selected positions in position order.
+            partition_topk(&row, cfg.index_topk, &mut order);
+            order.sort_unstable();
+            out.push(order.iter().map(|&p| if p < cl { (p + offset) as i32 } else { -1 }).collect());
         }
-        partition_topk(&row, cfg.index_topk, &mut order);
-        // Attention consumes position order, not score order. Sort only the
-        // selected k positions, avoiding both a full sort and a redundant
-        // score-order sort of those k entries.
-        order.sort_unstable();
-        out.push(
-            order
-                .iter()
-                .map(|&p| if p < cl { (p + offset) as i32 } else { -1 })
-                .collect(),
-        );
     }
     Ok(out)
 }
@@ -2008,6 +2023,73 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn deepseek_index_tiles_keep_full_width_picks_and_candidate_masks() {
+        let cfg = selection_cfg();
+        let t = CARD_ROWS + 3;
+        for (start, ratio) in [(0, 1), (0, 2), (37, 2)] {
+            let n = (start + t) / ratio;
+            let scores: Vec<f32> = (0..t * n).map(|i| if i % 17 == 0 { f32::NEG_INFINITY } else { (i % 11) as f32 }).collect();
+            let (mut full, mut tiled) = (Shared::default(), Shared::default());
+            for role in [CandidateRole::None, CandidateRole::Source, CandidateRole::User] {
+                let reference = select_compressed(&cfg, &scores, t, n, start, ratio, 23, role, &mut full).unwrap();
+                let mut reads = Vec::new();
+                let got = select_compressed_tiles(&cfg, t, n, start, ratio, 23, role, &mut tiled, |range, visible| {
+                    reads.push((range.len(), visible));
+                    range.flat_map(|i| scores[i * n..i * n + visible].iter().copied()).collect::<Vec<_>>()
+                }).unwrap();
+                assert_eq!(reads, [(CARD_ROWS, (start + CARD_ROWS) / ratio), (3, n)]);
+                assert_eq!(got, reference);
+                assert_eq!(tiled.candidates, full.candidates);
+            }
+        }
+    }
+
+    #[test]
+    fn deepseek_index_tiles_bind_the_live_keys_and_fall_back_per_tile() {
+        use crate::dsv41::linear::{DenseKernel, Step};
+        struct Probe;
+        impl DenseKernel for Probe {
+            fn forward_rows(&self, _: &[f32], _: usize, _: std::ops::Range<usize>) -> Vec<f32> {
+                unreachable!()
+            }
+
+            fn run_program_once(&self, steps: &[Step<'_>], reads: &[(usize, usize, usize)]) -> Option<Vec<Vec<f32>>> {
+                let [Step::Input(q), keys, Step::Input(w), Step::Input(count), Step::IndexScoresRows { rows, heads, dim, n, .. }] = steps else { panic!("index program") };
+                let (rows, heads, dim, n) = (*rows, *heads, *dim, *n);
+                assert_eq!(q.len(), rows * heads * dim);
+                assert_eq!(w.len(), rows * heads);
+                assert_eq!(count[0].to_bits() as usize, n);
+                assert_eq!(reads, &[(4, 0, rows * n)]);
+                let k = match keys {
+                    Step::State(v) => &v.inner.downcast_ref::<Vec<f32>>().unwrap()[..n * dim],
+                    Step::Input(k) => {
+                        assert_eq!(k.len(), n * dim);
+                        *k
+                    }
+                    _ => panic!("missing keys"),
+                };
+                if rows == 1 {
+                    return None;
+                }
+                Some(vec![index_scores(q, k, w, heads, dim)])
+            }
+        }
+        let (heads, dim, t, n) = (2, 8, 4, 13);
+        let values = |len| (0..len).map(|i| (i % 17) as f32 - 8.0).collect::<Vec<_>>();
+        let (q, weights, keys) = (values(t * heads * dim), values(t * heads), values(n * dim));
+        let device = ggml_rs::chain::DeviceVec { len: keys.len(), inner: Arc::new(keys.clone()) };
+        let full = index_scores(&q, &keys, &weights, heads, dim);
+        for uploaded in [Some(&device), None] {
+            let input = IndexRows { q: &q, weights: &weights, keys: &keys, heads, dim, kernel: Some(&Probe), uploaded };
+            let prefix = input.scores(0..3, n - 1);
+            for (i, row) in prefix.chunks_exact(n - 1).enumerate() {
+                assert_eq!(row, &full[i * n..(i + 1) * n - 1]);
+            }
+            assert_eq!(input.scores(3..4, n), full[3 * n..]);
         }
     }
 

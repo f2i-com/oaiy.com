@@ -23,6 +23,10 @@ mod saved;
 #[cfg(test)]
 mod tests;
 mod trunk;
+#[cfg(test)]
+pub(crate) fn test_placer(gpu: &ggml_rs_wgpu::WgpuBackend) -> impl FnMut(&str, &crate::dsv41::linear::Weight) -> Option<crate::dsv41::linear::Weight> + '_ {
+    trunk::placer(gpu, true)
+}
 mod usage;
 pub(crate) mod vision;
 

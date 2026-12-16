@@ -1287,6 +1287,49 @@ the 608 tokens generated for the shorter prompts, throughput was 19.92 tok/s,
 compared with 18.94 tok/s for the reference in this run and 20.29 tok/s in
 the earlier run. The idle expert load took 113.4 s, compared with 113.8 s.
 
+### Fewer transfers while processing long prompts
+
+For GGUF prompts of 128 or more tokens, the WebGPU backend can run the router
+and shared expert in one recording. Intermediate activations stay on the GPU.
+Each projection keeps its original batch sizes, including the final partial
+batch, so matrix reductions and bf16 rounding follow the same order. The
+original path remains available when a device cannot run the whole program
+or `OAIY_DSV41_PROMPT_SHARED=0` is set.
+
+The indexer now scores only the keys visible by the end of each 512-row tile.
+When the keys and queries share a GPU, tiles share one upload of the live keys.
+Selection still applies each row's causal mask and the full-width tie rule.
+Large expert batches can copy their inputs directly into staging and read
+outputs back by expert. Full projections no longer need a second host copy.
+
+The four synthetic inputs above were run again after the same 14 shorter
+requests. Compared with `208aa142`, waiting for the first streamed text across
+all four prompts fell from 84.8 s to 67.7 s. Input throughput was 84.6 tok/s,
+up from 67.6 tok/s. The server generated the 608 tokens in the shorter tests
+at 20.58 tok/s, compared with 19.92 tok/s. All 18 replies matched byte for
+byte. Both runs used two RTX 5090s, Q2_K-Fast, vision enabled, the same
+expert usage profile, warm expert tiers and no prompt token reuse. These
+are single runs, so timings can vary.
+
+| Input tokens | Previous wait | Updated wait | Time saved |
+| ---: | ---: | ---: | ---: |
+| 147 | 3.33 s | 3.01 s | 9.8% |
+| 491 | 6.93 s | 5.92 s | 14.6% |
+| 1,507 | 21.74 s | 16.94 s | 22.1% |
+| 3,583 | 52.79 s | 41.84 s | 20.7% |
+
+A separate conversation through the local OAIY gateway reached 7,132 input
+tokens over three turns. The second turn reused 3,595 tokens and the third
+reused 6,180. With the same token counts and identical replies, the combined
+wait for first text fell from 109.1 s to 81.9 s. The gateway kept its normal expert
+usage history across runs.
+
+| Total input | New tokens | Previous wait | Updated wait |
+| ---: | ---: | ---: | ---: |
+| 3,583 | 3,583 | 55.03 s | 40.66 s |
+| 6,168 | 2,573 | 39.30 s | 28.91 s |
+| 7,132 | 952 | 14.76 s | 12.36 s |
+
 ## GGUF checkpoints (2026-10-25)
 
 A GGUF of llama.cpp's `deepseek41` layout loads as the checkpoint does (`dsv41::gguf_file`): its

@@ -481,6 +481,20 @@ fn deepseek_slot_prompt_matches_sixteen_row_tiles_bit_for_bit() {
         let slots = b.quant_slots(4, h, f, [gu, down]).unwrap();
         let records: Vec<_> = (0..4).map(|_| [random_k(&mut next, gu, 2, f, h), random_k(&mut next, down, 1, h, f)].concat()).collect();
         slots.put_many(0, &records.iter().map(Vec::as_slice).collect::<Vec<_>>(), &layout);
+        if gu == Q2_K && down == Q2_K {
+            // Cross the 8 MiB readback boundary with uneven job lengths. Check
+            // the mixed one-row path as well as every chunk of the large jobs.
+            let small: Vec<f32> = (0..16 * h).map(|_| next()).collect();
+            let long = small.repeat(200);
+            let jobs = [(1, long.as_slice()), (0, &small[..h]), (2, &long[..1024 * h])];
+            let outputs = slots.forward(&jobs, limit);
+            assert_eq!(outputs.len(), jobs.len());
+            for ((slot, x), out) in jobs.into_iter().zip(outputs) {
+                let reference = slots.forward(&[(slot, &x[..small.len().min(x.len())])], limit);
+                assert_eq!(out.len(), x.len());
+                assert!(out.chunks(small.len()).all(|chunk| chunk == reference[0]));
+            }
+        }
         let inputs = [(2, 25), (0, 2), (2, 23), (1, 64), (3, 1)].map(|(slot, n)| (slot, (0..n * h).map(|_| next()).collect::<Vec<_>>()));
         let jobs: Vec<_> = inputs.iter().map(|(s, x)| (*s, x.as_slice())).collect();
         let got = slots.forward(&jobs, limit);

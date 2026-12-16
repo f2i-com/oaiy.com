@@ -23,6 +23,7 @@
 //! [`crate::dsv41::model::Model::offload`]): the activation is still quantized here and the
 //! result rounded here, so only the sums are made there.
 
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
 use oaiy_engine::backend::parallel_rows;
@@ -322,7 +323,7 @@ pub fn chained_together(first: &[(&Weight, &[f32], std::ops::Range<usize>)], the
     if width != then.k() || width % FP8_BLOCK != 0 {
         return None;
     }
-    let prepared: Vec<Vec<f32>> = first
+    let prepared: Vec<Cow<'_, [f32]>> = first
         .iter()
         .map(|(w, x, rows)| {
             assert_eq!(x.len(), t * w.k(), "linear: input is not [t, k]");
@@ -330,7 +331,7 @@ pub fn chained_together(first: &[(&Weight, &[f32], std::ops::Range<usize>)], the
             w.prepare(x, Out::Bf16).0
         })
         .collect();
-    let with: Vec<(&dyn DenseKernel, &[f32], std::ops::Range<usize>)> = kernels.iter().zip(first).zip(&prepared).map(|((k, (_, _, rows)), x)| (*k, x.as_slice(), rows.clone())).collect();
+    let with: Vec<(&dyn DenseKernel, &[f32], std::ops::Range<usize>)> = kernels.iter().zip(first).zip(&prepared).map(|((k, (_, _, rows)), x)| (*k, x.as_ref(), rows.clone())).collect();
     let start = std::time::Instant::now();
     let mut y = last.forward_after(&with, t, then.quantizes())?;
     crate::dsv41::profile::add(crate::dsv41::profile::Part::DeviceDense, start);
@@ -361,7 +362,7 @@ pub fn gated_together(gate: &Weight, up: &Weight, down: &Weight, x: &[f32], limi
     assert_eq!(x.len(), gate.k(), "linear: input is not [1, k]");
     assert!(gate.k() == up.k() && gate.n() == up.n() && gate.n() == down.k(), "linear: a gated unit's projections do not fit each other");
     let (xq, _) = gate.prepare(x, Out::Bf16);
-    let prepared: Vec<(Vec<f32>, Out)> = others
+    let prepared: Vec<(Cow<'_, [f32]>, Out)> = others
         .iter()
         .map(|(w, x, rows, out)| {
             assert_eq!(x.len(), w.k(), "linear: input is not [1, k]");
@@ -369,7 +370,7 @@ pub fn gated_together(gate: &Weight, up: &Weight, down: &Weight, x: &[f32], limi
             w.prepare(x, *out)
         })
         .collect();
-    let with: Vec<(&dyn DenseKernel, &[f32], std::ops::Range<usize>)> = kernels.iter().zip(others).zip(&prepared).map(|((k, (_, _, rows, _)), (x, _))| (*k, x.as_slice(), rows.clone())).collect();
+    let with: Vec<(&dyn DenseKernel, &[f32], std::ops::Range<usize>)> = kernels.iter().zip(others).zip(&prepared).map(|((k, (_, _, rows, _)), (x, _))| (*k, x.as_ref(), rows.clone())).collect();
     let start = std::time::Instant::now();
     let (mut y, mut ys) = g.forward_gated(u, d, &xq, limit, &with)?;
     crate::dsv41::profile::add(crate::dsv41::profile::Part::DeviceDense, start);
@@ -430,7 +431,7 @@ pub fn forward_together(items: &[(&Weight, &[f32], usize, std::ops::Range<usize>
         // Each input as its weights take it, made once for the weights that take it the same way (the queries' and the
         // window's projections both quantize a layer's x, the shared expert's gate and up likewise: quantized for each,
         // it was a tenth of a millisecond a layer, and each copy an upload of its own).
-        let mut made: Vec<((*const f32, usize, bool), Vec<f32>)> = Vec::new();
+        let mut made: Vec<((*const f32, usize, bool), Cow<'_, [f32]>)> = Vec::new();
         let prepared: Vec<(usize, Out)> = items
             .iter()
             .map(|(w, x, t, rows, out)| {
@@ -445,7 +446,7 @@ pub fn forward_together(items: &[(&Weight, &[f32], usize, std::ops::Range<usize>
             })
             .collect();
         let many: Vec<(&dyn DenseKernel, &[f32], usize, std::ops::Range<usize>)> =
-            kernels.iter().zip(items).zip(&prepared).map(|((k, (_, _, t, rows, _)), (at, _))| (*k, made[*at].1.as_slice(), *t, rows.clone())).collect();
+            kernels.iter().zip(items).zip(&prepared).map(|((k, (_, _, t, rows, _)), (at, _))| (*k, made[*at].1.as_ref(), *t, rows.clone())).collect();
         let start = std::time::Instant::now();
         if let Some(mut ys) = kernels[0].forward_many(&many) {
             crate::dsv41::profile::add(crate::dsv41::profile::Part::DeviceDense, start);
@@ -700,11 +701,11 @@ impl Weight {
 
     /// The activation as this weight takes it, and the rounding of its result: an fp8 weight's quantized and its
     /// result bf16, as the reference does.
-    fn prepare(&self, x: &[f32], out: Out) -> (Vec<f32>, Out) {
+    fn prepare<'a>(&self, x: &'a [f32], out: Out) -> (Cow<'a, [f32]>, Out) {
         if self.quantizes() {
-            (fake_quant_fp8(x, FP8_BLOCK), Out::Bf16)
+            (Cow::Owned(fake_quant_fp8(x, FP8_BLOCK)), Out::Bf16)
         } else {
-            (x.to_vec(), out)
+            (Cow::Borrowed(x), out)
         }
     }
 
@@ -736,7 +737,7 @@ impl Weight {
         if let Weight::Exl3 { data, host, k, .. } = self {
             // The decoder gives every row; those asked for are taken from them.
             let lin = host.get_or_init(|| exl3_host(data));
-            let all = lin.linear(&ggml_rs::Tensor::from_vec(xin, vec![t, *k])).to_host();
+            let all = lin.linear(&ggml_rs::Tensor::from_vec(xin.into_owned(), vec![t, *k])).to_host();
             let (all, whole) = (all.data(), self.n());
             let mut y = Vec::with_capacity(t * n);
             for tt in 0..t {
@@ -810,6 +811,7 @@ mod tests {
         let one = crate::dsv41::formats::f32_to_bf16(1.0);
         let w = Weight::Bf16 { w: vec![one; 3], n: 1, k: 3 };
         let x = [1.0, 2f32.powi(-9), 2f32.powi(-10)];
+        assert!(std::ptr::eq(w.prepare(&x, Out::F32).0.as_ptr(), x.as_ptr()));
         assert_eq!(w.forward(&x, 1, Out::F32)[0], 1.0 + 2f32.powi(-9) + 2f32.powi(-10));
         assert_eq!(w.forward(&x, 1, Out::Bf16)[0], 1.0);
     }

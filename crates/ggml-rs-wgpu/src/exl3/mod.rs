@@ -239,6 +239,12 @@ pub fn exl3_many(items: &[(&dyn PackedLinear, &[f32])]) -> Option<Vec<Vec<f32>>>
 /// Partial sums a recording of [`exl3_chained`] holds at most (bytes): a prompt's rows past them go in more recordings.
 const CHAINED_BYTES: usize = 256 << 20;
 
+/// Rows per projection in a batch of width `n`. Keep this partition when fusing
+/// projections, because the matrix kernel and reduction order can depend on it.
+pub fn chained_rows(n: usize) -> usize {
+    (CHAINED_BYTES / (8 * n * 4) / 128 * 128).max(128)
+}
+
 /// [`exl3_many`] through a chained recording on `b`, the device every projection is on: each projection's transforms on
 /// the device beside its matmul (a step's row through the projection's own kept buffers and bind groups; a prompt's rows
 /// on the tensor cores in blocks of 128 where the device has them), the inputs uploaded and the outputs read back in one
@@ -292,7 +298,7 @@ pub fn chained(b: &WgpuBackend, items: &[(ChainMat<'_>, &[f32])]) -> Option<Vec<
     for (i, (&(k, n), (_, x))) in shapes.iter().zip(items).enumerate() {
         let rows = x.len() / k;
         let per_row = 8 * n * 4;
-        let chunk = (CHAINED_BYTES / per_row / 128 * 128).max(128);
+        let chunk = chained_rows(n);
         for first in (0..rows).step_by(chunk) {
             let take = chunk.min(rows - first);
             if held > 0 && held + take * per_row > CHAINED_BYTES {
@@ -303,7 +309,7 @@ pub fn chained(b: &WgpuBackend, items: &[(ChainMat<'_>, &[f32])]) -> Option<Vec<
             held += take * per_row;
         }
     }
-    let mut outs: Vec<Vec<f32>> = shapes.iter().zip(items).map(|(&(k, n), (_, x))| Vec::with_capacity(x.len() / k * n)).collect();
+    let mut outs: Vec<Vec<f32>> = vec![Vec::new(); items.len()];
     for pieces in recordings {
         let mut rec = crate::chain::Recorder::new(b);
         rec.keep_groups(one);
@@ -323,8 +329,17 @@ pub fn chained(b: &WgpuBackend, items: &[(ChainMat<'_>, &[f32])]) -> Option<Vec<
             chain_mul(&mut rec, items[i].0, shapes[i], xv, yv, rows);
             rec.read_range(yv, 0, rows * shapes[i].1);
         }
-        for (&(i, ..), y) in pieces.iter().zip(Box::new(rec).finish()) {
-            outs[i].extend_from_slice(&y);
+        for (&(i, first, rows), y) in pieces.iter().zip(Box::new(rec).finish()) {
+            let (k, n) = shapes[i];
+            let total = items[i].1.len() / k;
+            if rows == total {
+                outs[i] = y;
+            } else {
+                if first == 0 {
+                    outs[i].reserve_exact(total * n);
+                }
+                outs[i].extend_from_slice(&y);
+            }
         }
     }
     Some(outs)

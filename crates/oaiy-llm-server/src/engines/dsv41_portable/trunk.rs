@@ -98,6 +98,12 @@ impl WgpuChained {
         y
     }
 
+    /// Full projections already have their final layout. A long prompt can produce
+    /// tens of MiB per projection, so move the readback directly into the result.
+    fn take_rows(&self, all: Vec<f32>, t: usize, rows: std::ops::Range<usize>) -> Vec<f32> {
+        if rows == (0..self.n) { all } else { self.rows_of(&all, t, rows) }
+    }
+
     fn chain_mat(&self) -> ggml_rs_wgpu::exl3::ChainMat<'_> {
         match &self.mat {
             Mat::Exl3(lin) => ggml_rs_wgpu::exl3::ChainMat::Exl3(&**lin),
@@ -111,7 +117,7 @@ impl WgpuChained {
 impl DenseKernel for WgpuChained {
     fn forward_rows(&self, x: &[f32], t: usize, rows: std::ops::Range<usize>) -> Vec<f32> {
         if let Some(all) = ggml_rs_wgpu::exl3::chained(&self.b, &[(self.chain_mat(), x)]).and_then(|mut v| v.pop()) {
-            return self.rows_of(&all, t, rows);
+            return self.take_rows(all, t, rows);
         }
         let Mat::Exl3(lin) = &self.mat else { panic!("a matrix of floats of {} rows the device would not multiply", t) };
         let all = lin.linear(&ggml_rs::Tensor::from_vec(x.to_vec(), vec![t, self.k])).to_host();
@@ -128,7 +134,7 @@ impl DenseKernel for WgpuChained {
                 mine.iter().zip(items).map(|(w, (_, x, ..))| match &w.mat { Mat::Exl3(l) => Some((&**l, *x)), Mat::Bf16(_) | Mat::F32(_) | Mat::Group(_) | Mat::QuantGroup(_) => None }).collect::<Option<_>>()?;
             ggml_rs_wgpu::exl3::exl3_many(&lins)
         })?;
-        Some(all.iter().zip(&mine).zip(items).map(|((all, w), (_, _, t, rows))| w.rows_of(all, *t, rows.clone())).collect())
+        Some(all.into_iter().zip(&mine).zip(items).map(|((all, w), (_, _, t, rows))| w.take_rows(all, *t, rows.clone())).collect())
     }
 
     /// The first matrices and this one in one chained recording, the rows between them rounded on the device

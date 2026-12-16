@@ -518,7 +518,14 @@ fn run_parts<'a>(b: &'a WgpuBackend, steps: &[ProgramStep<'_>], reads: &[(usize,
     // once. Taken from the recording's pooled scratch, every dispatch made its bind group (and a parameters' buffer)
     // again at every step, some 95 us of the host's work a call, and the kept groups' store started over every few
     // tokens.
-    let kept = if keep { arena(b, steps, &lens) } else { Arc::new(Mutex::new(make_arena(b, steps, &lens))) };
+    let mut first_rec = crate::chain::Recorder::new(b);
+    // Only one-shot programs can borrow recording scratch: all their reads finish here.
+    let kept = if keep {
+        arena(b, steps, &lens)
+    } else {
+        debug_assert_eq!(split, steps.len());
+        Arc::new(Mutex::new(make_arena(b, steps, &lens, Some(&mut first_rec))))
+    };
     let mut arena = kept.lock().unwrap_or_else(|p| p.into_inner());
     // (its dispatches as its first run recorded them, where that was all it made: not recorded again)
     let cacheable = keep && !crate::profile::chain_on() && !crate::profile::pieces_on();
@@ -654,9 +661,9 @@ fn run_parts<'a>(b: &'a WgpuBackend, steps: &[ProgramStep<'_>], reads: &[(usize,
         }
     };
     // (each part a recording of its own, submitted as it is made: the second follows the first on the queue)
-    let part = |range: std::ops::Range<usize>, reads: &[(usize, usize, usize)], recipe: Option<Vec<crate::Dispatch>>| {
-        let mut rec = crate::chain::Recorder::new(b);
-        rec.keep_groups(rows_one);
+    let part = |mut rec: crate::chain::Recorder<'a>, range: std::ops::Range<usize>, reads: &[(usize, usize, usize)], recipe: Option<Vec<crate::Dispatch>>| {
+        // Even a program with no Mul (e.g. index scores) may have temporary buffers.
+        rec.keep_groups(keep && rows_one);
         match recipe {
             Some(dispatches) => rec.replay(dispatches),
             None => {
@@ -684,9 +691,9 @@ fn run_parts<'a>(b: &'a WgpuBackend, steps: &[ProgramStep<'_>], reads: &[(usize,
         }
         (Box::new(rec).launch(), made)
     };
-    let (first, made_first) = part(0..split, reads, replay.map(|r| r.1.clone()));
+    let (first, made_first) = part(first_rec, 0..split, reads, replay.map(|r| r.1.clone()));
     crate::profile::add(&crate::profile::PROGRAM_PREP, entered);
-    let (then, made_then) = match (split < steps.len()).then(|| part(split..steps.len(), later, replay.map(|r| r.2.clone()))) {
+    let (then, made_then) = match (split < steps.len()).then(|| part(crate::chain::Recorder::new(b), split..steps.len(), later, replay.map(|r| r.2.clone()))) {
         Some((launched, made)) => (Some(launched), made),
         None => (None, Some(Vec::new())),
     };
@@ -772,21 +779,40 @@ fn arena(b: &WgpuBackend, steps: &[ProgramStep<'_>], lens: &[usize]) -> Arc<Mute
     if kept.len() >= ARENAS {
         kept.clear();
     }
-    let made = Arc::new(Mutex::new(make_arena(b, steps, lens)));
+    let made = Arc::new(Mutex::new(make_arena(b, steps, lens, None)));
     kept.insert(key, Arc::clone(&made));
     made
 }
 
 /// `steps`' vectors on `b` (`lens` long), their norms' weights and groups' and passes' scratch, as an arena holds them.
-fn make_arena(b: &WgpuBackend, steps: &[ProgramStep<'_>], lens: &[usize]) -> ProgramArena {
+fn make_arena(b: &WgpuBackend, steps: &[ProgramStep<'_>], lens: &[usize], mut rec: Option<&mut crate::chain::Recorder<'_>>) -> ProgramArena {
     let up = |values: &[f32]| {
         let v = b.vec(values.len());
         DeviceChain::upload(b, &v, values);
         v
     };
     ProgramArena {
-        // (a kept vector is the caller's own)
-        vecs: steps.iter().zip(lens).map(|(s, &len)| (len > 0 && !matches!(s, ProgramStep::State(_))).then(|| b.vec(len))).collect(),
+        // Reuse the large, fully overwritten vectors of a prompt tile (64 MiB
+        // each for queries and attended rows). Never expose spare data through
+        // partially written scratch, or round a binding up beyond its shape.
+        vecs: steps.iter().zip(lens).enumerate().map(|(i, (s, &len))| {
+            if len == 0 || matches!(s, ProgramStep::State(_)) {
+                return None;
+            }
+            if let Some(r) = rec.as_deref_mut().filter(|_| len >= 1 << 18 && len.is_power_of_two()) {
+                let full = match s {
+                    ProgramStep::Input(_) | ProgramStep::Mul { .. } | ProgramStep::AttendRows { .. } => true,
+                    ProgramStep::Scratch(_) => matches!(steps.get(i + 1),
+                        Some(ProgramStep::CopyColsBf16 { dst, dst_stride, dst_at: 0, width, rows, .. })
+                            if *dst == i && dst_stride == width && rows * width == len),
+                    _ => false,
+                };
+                if full {
+                    return Some(r.scratch(len));
+                }
+            }
+            Some(b.vec(len))
+        }).collect(),
         norms: steps
             .iter()
             .map(|s| match s {
