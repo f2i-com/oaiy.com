@@ -70,6 +70,8 @@ pub enum ProgramStep<'a> {
     /// position), their positions in order into `dst` (u32 bits), `u32::MAX` past them; every one where there are no
     /// more than `k`.
     TopK { scores: usize, dst: usize, k: usize, pos: usize, word: u32 },
+    /// Every position in order, padded to `k` with u32::MAX, when the count (word `word` of `pos`) fits.
+    AllPicks { dst: usize, k: usize, pos: usize, word: u32 },
     /// A candidate source's blocks (DeepSeek-V4.1's `candidate_mask` of a decode step): of the first `scores` the word
     /// `word` of `pos` counts, each block of `bs`'s best, the newest block's taken as the best of all, and the `k` best
     /// blocks by the host's order (a [`ProgramStep::TopK`] of them) flagged in `blocks` (a [`ProgramStep::State`] of u32
@@ -343,7 +345,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 /// Every kernel of a decode step's attention on the device ([`ProgramStep::Rope`] to [`ProgramStep::HcMix`]) made now,
 /// on `b`: made as a model's first reply needed them, they were some seconds of it.
 pub fn make_attention_kernels(b: &WgpuBackend) {
-    let kernels: [(&'static str, &'static str); 17] = [
+    let kernels: [(&'static str, &'static str); 18] = [
         ("ds-rope", attend::DS_ROPE),
         ("ds-fp8", attend::DS_FP8),
         ("ds-fp4", attend::DS_FP4),
@@ -352,6 +354,7 @@ pub fn make_attention_kernels(b: &WgpuBackend) {
         ("ds-index-scores", attend::DS_INDEX_SCORES),
         ("ds-index-scores-rows", attend::DS_INDEX_SCORES_ROWS),
         ("ds-topk", attend::DS_TOPK),
+        ("ds-all-picks", attend::DS_ALL_PICKS),
         ("ds-block-best", attend::DS_BLOCK_BEST),
         ("ds-block-flags", attend::DS_BLOCK_FLAGS),
         ("ds-mask-blocks", attend::DS_MASK_BLOCKS),
@@ -460,6 +463,7 @@ fn run_parts<'a>(b: &'a WgpuBackend, steps: &[ProgramStep<'_>], reads: &[(usize,
                 (ok && before(*keys)? >= *dim).then_some(before(*keys)? / dim)?
             }
             ProgramStep::TopK { scores, dst, k, pos, word } => (*k > 0 && before(*scores)? > 0 && before(*dst)? >= *k && before(*pos)? > *word as usize).then_some(0)?,
+            ProgramStep::AllPicks { dst, k, pos, word } => (*k > 0 && before(*dst)? >= *k && before(*pos)? > *word as usize).then_some(0)?,
             ProgramStep::IndexScoresRows { q, keys, weights, rows, heads, dim, n, pos, word } => {
                 let ok = (1..=65535).contains(rows) && (1..=64).contains(heads) && 256 % heads == 0 && *dim > 0 && dim % 8 == 0 && heads * dim <= 4096 && *n > 0;
                 (ok && before(*q)? >= rows * heads * dim && before(*weights)? >= rows * heads && before(*keys)? >= n * dim && before(*pos)? > *word as usize).then_some(rows * n)?
@@ -502,7 +506,8 @@ fn run_parts<'a>(b: &'a WgpuBackend, steps: &[ProgramStep<'_>], reads: &[(usize,
     let kept = if keep { arena(b, steps, &lens) } else { Arc::new(Mutex::new(make_arena(b, steps, &lens))) };
     let mut arena = kept.lock().unwrap_or_else(|p| p.into_inner());
     // (its dispatches as its first run recorded them, where that was all it made: not recorded again)
-    let replay = (keep && !crate::profile::chain_on() && !crate::profile::pieces_on()).then(|| arena.recipe.as_ref().filter(|(s, ..)| *s == split).cloned()).flatten();
+    let cacheable = keep && !crate::profile::chain_on() && !crate::profile::pieces_on();
+    let replay = arena.recipe.as_ref().filter(|(s, ..)| cacheable && *s == split);
     for (step, v) in steps.iter().zip(&arena.vecs) {
         if let (ProgramStep::Input(x), Some(v)) = (step, v) {
             DeviceChain::upload(b, v, x);
@@ -577,6 +582,9 @@ fn run_parts<'a>(b: &'a WgpuBackend, steps: &[ProgramStep<'_>], reads: &[(usize,
             ProgramStep::TopK { scores, dst, k, pos, word } => {
                 rec.dispatch_wide("ds-topk", attend::DS_TOPK, [&buf(v(*scores)), &dummy, &dummy, &buf(v(*pos)), &dummy, &dummy, &buf(v(*dst)), &drw], &[*k as u32, *word, 0], (1, 1, 1));
             }
+            ProgramStep::AllPicks { dst, k, pos, word } => {
+                rec.dispatch_wide("ds-all-picks", attend::DS_ALL_PICKS, [&dummy, &dummy, &dummy, &buf(v(*pos)), &dummy, &dummy, &buf(v(*dst)), &drw], &[*k as u32, *word], (1, 1, 1));
+            }
             ProgramStep::IndexScoresRows { q, keys, weights, rows, heads, dim, n, pos, word } => {
                 // (the workgroups over the keys there is room for, `256 / heads` a pass each, up to 256; a row each along y)
                 let groups = (*n as u32).div_ceil((256 / heads) as u32).clamp(1, 256);
@@ -640,19 +648,20 @@ fn run_parts<'a>(b: &'a WgpuBackend, steps: &[ProgramStep<'_>], reads: &[(usize,
                 }
             }
         }
-        let made = rec.recipe();
+        // The arena already holds a recipe on replay. Only copy the dispatches to save a new one.
+        let made = if cacheable && replay.is_none() { rec.recipe() } else { None };
         for &(s, at, len) in reads {
             rec.read_range(v(s), at, len);
         }
         (Box::new(rec).launch(), made)
     };
-    let (first, made_first) = part(0..split, reads, replay.as_ref().map(|r| r.1.clone()));
+    let (first, made_first) = part(0..split, reads, replay.map(|r| r.1.clone()));
     crate::profile::add(&crate::profile::PROGRAM_PREP, entered);
-    let (then, made_then) = match (split < steps.len()).then(|| part(split..steps.len(), later, replay.as_ref().map(|r| r.2.clone()))) {
+    let (then, made_then) = match (split < steps.len()).then(|| part(split..steps.len(), later, replay.map(|r| r.2.clone()))) {
         Some((launched, made)) => (Some(launched), made),
         None => (None, Some(Vec::new())),
     };
-    if let (None, Some(a), Some(c)) = (&replay, made_first, made_then) {
+    if let (Some(a), Some(c)) = (made_first, made_then) {
         arena.recipe = Some((split, a, c));
     }
     drop(arena);
@@ -716,6 +725,7 @@ fn arena(b: &WgpuBackend, steps: &[ProgramStep<'_>], lens: &[usize]) -> Arc<Mute
             ProgramStep::Pool { kv, score, ratio, width } => (16u8, [*kv, *score, *ratio, *width]).hash(&mut h),
             ProgramStep::IndexScores { q, keys, weights, heads, dim, scale, pos, word } => (17u8, [*q, *keys, *weights, *heads, *dim, *pos], scale.to_bits(), *word).hash(&mut h),
             ProgramStep::TopK { scores, dst, k, pos, word } => (18u8, [*scores, *dst, *k, *pos], *word).hash(&mut h),
+            ProgramStep::AllPicks { dst, k, pos, word } => (26u8, [*dst, *k, *pos], *word).hash(&mut h),
             ProgramStep::IndexScoresRows { q, keys, weights, rows, heads, dim, n, pos, word } => (25u8, [*q, *keys, *weights, *rows, *heads, *dim, *n, *pos], *word).hash(&mut h),
             ProgramStep::BlockKeep { scores, blocks, k, bs, pos, word } => (23u8, [*scores, *blocks, *k, *bs, *pos], *word).hash(&mut h),
             ProgramStep::MaskBlocks { scores, blocks, bs, pos, word } => (24u8, [*scores, *blocks, *bs, *pos], *word).hash(&mut h),

@@ -616,21 +616,34 @@ impl Moe {
             let ids: Vec<u32> = (0..used.len()).filter(|&j| !held[j]).map(|j| used[j]).collect();
             let mut shared = shared_whole;
             let outs: Vec<Vec<f32>> = match gpu {
-                // the held experts begun on their cards before anything is read, which they need not wait for, and the
-                // shared expert's down projection beside the routed ones (its own round trip after them before)
+                // Run the held experts beside the rest, including the shared expert's down projection
+                // where that still needs its own call.
                 Some(gpu) => {
                     let there: Vec<usize> = (0..used.len()).filter(|&j| held[j] && !by_call[j]).collect();
                     let mut outs: Vec<Vec<f32>> = vec![Vec::new(); used.len()];
-                    // (begun: each card's call submitted here, and waited for once the rest are made)
-                    let jobs: Vec<(u32, &[f32], &[f32])> = there.iter().map(|&j| (used[j], &gathered[j].1[..], &gathered[j].2[..])).collect();
-                    let cards = (!there.is_empty()).then(|| gpu.begin_held(self.layer, &jobs, cfg.swiglu_limit));
+                    let held_jobs: Vec<(u32, &[f32], &[f32])> = there.iter().map(|&j| (used[j], &gathered[j].1[..], &gathered[j].2[..])).collect();
+                    // GGUF protects every routed slot until the next layer. With all missing records
+                    // in RAM, overlap even the host's work submitting the held jobs with the uploads.
+                    // On a cold read, start the held jobs first to hide them behind the disk access.
+                    static OVERLAP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let overlap = t == 1
+                        && !ids.is_empty()
+                        && !held_jobs.is_empty()
+                        && matches!(experts.format, crate::dsv41::expert::ExpertFormat::Gguf { .. })
+                        && *OVERLAP.get_or_init(|| std::env::var("OAIY_DSV41_OVERLAP_HELD").as_deref() != Ok("0"))
+                        && ids.iter().all(|&e| experts.cache.probe(self.layer, e));
+                    let cards = (!overlap && !held_jobs.is_empty()).then(|| gpu.begin_held(self.layer, &held_jobs, cfg.swiglu_limit));
                     std::thread::scope(|scope| -> Result<()> {
                         let down = match (&shared, &shared_parts) {
                             (None, Some((gate, up))) => Some(scope.spawn(move || self.shared_forward(cfg, gate, up, t))),
                             _ => None,
                         };
                         let reading = std::time::Instant::now();
-                        let leases = read_all(&ids, &|e| experts.cache.probe(self.layer, e), &acquire)?;
+                        let leases = if overlap {
+                            ids.iter().copied().map(&acquire).collect::<Result<Vec<_>>>()?
+                        } else {
+                            read_all(&ids, &|e| experts.cache.probe(self.layer, e), &acquire)?
+                        };
                         crate::dsv41::profile::add(crate::dsv41::profile::Part::ExpertRead, reading);
                         let computing = std::time::Instant::now();
                         // What was read: a step's made on the host's cores where the kernel makes them there as it
@@ -644,11 +657,23 @@ impl Moe {
                         if !read.is_empty() {
                             let jobs: Vec<crate::dsv41::expert::ExpertJob<'_>> =
                                 read.iter().map(|&(e, record)| crate::dsv41::expert::ExpertJob { expert: e, record, x: &gathered[at(e)].1, weights: &gathered[at(e)].2 }).collect();
-                            let made = match (t == 1).then(|| gpu.forward_here(self.layer, &jobs, cfg.swiglu_limit)).flatten() {
+                            let made = match (t == 1 && !overlap).then(|| gpu.forward_here(self.layer, &jobs, cfg.swiglu_limit)).flatten() {
                                 Some(made) => {
                                     here = true;
                                     crate::dsv41::profile::add(crate::dsv41::profile::Part::ExpertCpu, computing);
                                     made
+                                }
+                                None if overlap => {
+                                    // Neither branch takes a lock into the join. The held call submits and
+                                    // finishes on one worker and never takes the mapped scratch pool's lock.
+                                    let (scratch, resident) = rayon::join(
+                                        || gpu.forward(self.layer, &jobs, cfg.swiglu_limit),
+                                        || gpu.forward_held(self.layer, &held_jobs, cfg.swiglu_limit),
+                                    );
+                                    for (&j, out) in there.iter().zip(resident) {
+                                        outs[j] = out;
+                                    }
+                                    scratch
                                 }
                                 None => gpu.forward(self.layer, &jobs, cfg.swiglu_limit),
                             };

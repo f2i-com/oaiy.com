@@ -1121,10 +1121,10 @@ the mixture of Q2_K, Q3_K and Q4_K projections in this quantization.
 
 ### Expert transfers on the 1214 GGUF
 
-RAM holds each layer's packed records at their actual size. With 27 GiB of weights
-per GPU on two RTX 5090s, 3,708 routed experts fit on the cards and the other
-11,652 take 132.2 GiB in RAM. This excludes the server's other allocations. The
-server can answer during background loading. For comparable timings, wait for
+RAM holds each layer's packed records at their actual size. In the first test
+below, with 27 GiB of weights per GPU on two RTX 5090s, 3,708 routed experts fit
+on the cards and the other 11,652 took 132.2 GiB in RAM. This excludes the
+server's other allocations. It can answer during background loading. For comparable timings, wait for
 the log line reporting how many experts the RAM tier and the GPUs hold.
 
 Even with every expert in memory, a change of topic can cause disk reads. Moving
@@ -1152,7 +1152,34 @@ The earlier build was `ff5553e6`. All outputs matched byte for byte.
 
 During generation of the first six replies, the store supplied about 0.05 GB
 of expert weights, down from 27.49 GB. Wall time includes prompt processing.
-The workspace tests ran alongside part of the final run, so expect some variation.
+The workspace tests ran alongside part of the `e8201a78` run, so expect some variation.
+
+### Reusing recent uploads on the 1214 GGUF
+
+Of the 40 layers, 27 share one pair of expert quantization types. With equal
+scratch space for every pair, those 27 layers often overwrote each other's
+uploads before the next token. Scratch space now scales with the number of
+layers using the pair. A dedicated expert card also devotes more of its weight
+budget to recent uploads. This leaves 3,637 long-term slots across the same
+two cards and 11,723 records (133.0 GiB) in RAM.
+
+During single-token generation, when every missing expert is in RAM, the
+server can submit and collect the resident experts while it uploads the rest.
+Set `OAIY_DSV41_OVERLAP_HELD=0` to disable this overlap for comparison.
+The attention program skips ranking when all compressed positions fit, while
+continuing to store the keys that longer conversations will need.
+
+The same 14 requests produced byte-identical replies to `e8201a78`. The server
+uploaded 25,767 expert records during generation, down from 30,512. Average
+time to first streamed content rose from 1.00 s to 1.06 s. The repeated short
+prompts finished in essentially the same total time.
+
+| Workload | Previous decode | New decode | Previous wall time | New wall time |
+| --- | ---: | ---: | ---: | ---: |
+| Six new prompts, 32 tokens each | 13.90 tok/s | 15.65 tok/s | 20.22 s | 18.96 s |
+| The same six again | 16.94 tok/s | 17.81 tok/s | 16.45 s | 16.46 s |
+| Two new prompts, 112 tokens each | 13.77 tok/s | 15.27 tok/s | 18.69 s | 17.18 s |
+| All 608 generated tokens | 14.68 tok/s | 16.12 tok/s | 55.36 s | 52.60 s |
 
 ## GGUF checkpoints (2026-10-25)
 

@@ -1295,10 +1295,14 @@ impl Attention {
         let ckv = source.map(|c| push(steps, Step::Mul { w: &c.wkv, x, rows: 1 }));
         let cgate = source.and_then(|c| c.wgate.as_ref().filter(|_| c.ratio > 1)).map(|g| push(steps, Step::Mul { w: g, x, rows: 1 }));
         let indexer = self.indexer.as_ref().filter(|_| self.ratio > 0);
-        let iw = indexer.map(|ix| push(steps, Step::Mul { w: &ix.weights_proj, x, rows: 1 }));
+        // When every row is picked the ranking cannot affect their chronological order. Still write
+        // every index key below, since the first step beyond top-k needs the entire preceding cache.
+        let (score, mask) = index_work(cfg, pos, self.ratio, indexer.is_some_and(|ix| ix.is_candidate_source || ix.uses_candidates));
+        let rank = indexer.filter(|_| score);
+        let iw = rank.map(|ix| push(steps, Step::Mul { w: &ix.weights_proj, x, rows: 1 }));
         let qr = push(steps, Step::Norm { x: qa, weight: &self.q_norm, eps: cfg.norm_eps, rows: 1, width: self.wq_a.n() });
         let qs = push(steps, Step::Mul { w: &self.wq_b, x: qr, rows: 1 });
-        let iqs = indexer.map(|ix| push(steps, Step::Mul { w: &ix.wq_b, x: qr, rows: 1 }));
+        let iqs = rank.map(|ix| push(steps, Step::Mul { w: &ix.wq_b, x: qr, rows: 1 }));
         let bf16 = |steps: &mut Vec<Step<'a>>, src: usize, len: usize| {
             let dst = push(steps, Step::Scratch(len));
             steps.push(Step::CopyColsBf16 { src, src_stride: len, src_at: 0, dst, dst_stride: len, dst_at: 0, width: len, rows: 1 });
@@ -1354,14 +1358,16 @@ impl Attention {
             let scale = (ihd as f32).powf(-0.5) * (inh as f32).powf(-0.5);
             let scores = push(steps, Step::IndexScores { q: iq, keys, weights, heads: inh, dim: ihd, scale, pos: words, word: W_COUNT });
             let bs = cfg.candidate_block_size;
-            if ix.is_candidate_source {
+            if mask && ix.is_candidate_source {
                 let blocks = push(steps, Step::State(&dc.blocks));
                 push(steps, Step::BlockKeep { scores, blocks, k: cfg.candidate_topk_blocks, bs, pos: words, word: W_COUNT });
-            } else if ix.uses_candidates {
+            } else if mask && ix.uses_candidates {
                 let blocks = push(steps, Step::State(&dc.blocks));
                 steps.push(Step::MaskBlocks { scores, blocks, bs, pos: words, word: W_COUNT });
             }
             steps.push(Step::TopK { scores, dst: picks, k: cfg.index_topk, pos: words, word: W_COUNT });
+        } else if let (Some(_), Some(picks)) = (indexer, picks) {
+            steps.push(Step::AllPicks { dst: picks, k: cfg.index_topk, pos: words, word: W_COUNT });
         }
         // the heads over the window and the picks, rotated back
         let compressed = match picks {
@@ -1372,6 +1378,16 @@ impl Attention {
         rotate(steps, o, nh, hd, W_POS, true);
         Some(o)
     }
+}
+
+/// Whether a decode step needs index scores and the candidate mask. The count is the same as
+/// W_COUNT. A ratio-1 candidate source covers every user's rows. For a compressed source
+/// some users could have more rows than it flags, so retain the explicit mask on all of them.
+fn index_work(cfg: &Config, pos: usize, ratio: usize, candidates: bool) -> (bool, bool) {
+    let source = cfg.candidate_source_layer.and_then(|i| cfg.compress_ratios.get(i));
+    let mask = candidates && (source != Some(&1) || pos + 1 > cfg.candidate_topk_blocks.saturating_mul(cfg.candidate_block_size));
+    let score = ratio > 0 && (pos + 1) / ratio > cfg.index_topk;
+    (score || mask, mask)
 }
 
 /// An index source's part in the two-level top-k (candidate blocks).
@@ -1757,6 +1773,25 @@ mod tests {
             image_token_id: 2,
             vision: None,
             dspark: None,
+        }
+    }
+
+    #[test]
+    fn deepseek_index_work_changes_only_past_the_last_pick_or_block() {
+        let mut cfg = selection_cfg();
+        assert_eq!(index_work(&cfg, 0, 1, true), (true, true));
+        cfg.compress_ratios[0] = 1;
+        cfg.index_topk = 512;
+        cfg.candidate_topk_blocks = 2048;
+        cfg.candidate_block_size = 8;
+        for ratio in [1, 2] {
+            let first_ranked = (cfg.index_topk + 1) * ratio - 1;
+            assert_eq!(index_work(&cfg, 0, ratio, true), (false, false));
+            assert_eq!(index_work(&cfg, first_ranked - 1, ratio, true), (false, false));
+            assert_eq!(index_work(&cfg, first_ranked, ratio, true), (true, false));
+            assert_eq!(index_work(&cfg, 16_383, ratio, true), (true, false));
+            assert_eq!(index_work(&cfg, 16_384, ratio, true), (true, true));
+            assert_eq!(index_work(&cfg, 16_384, ratio, false), (true, false));
         }
     }
 

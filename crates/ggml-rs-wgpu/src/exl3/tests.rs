@@ -254,6 +254,32 @@ fn deepseek_rope_runs_after_attention_warmup() {
     assert_eq!(got[0], [-2.0, 1.0, 3.0, 4.0]);
 }
 
+/// The shortlist switches between all positions and the ranked kernel on the same picks buffer.
+/// Replay after crossing back must overwrite the whole buffer, including previously valid positions.
+#[test]
+fn deepseek_all_picks_replay_across_the_ranking_threshold() {
+    let Some(b) = backend() else { return };
+    let k = 512usize;
+    let picked = b.vec(k);
+    let scores: Vec<f32> = (0..=k).map(|i| i as f32).collect();
+    for n in [0, 1, 511, 512, 513, 512, 33, 513, 0] {
+        let words = [0.0, 0.0, f32::from_bits(n as u32)];
+        let read = |step| {
+            let steps = [ProgramStep::Input(&scores), ProgramStep::Input(&words), ProgramStep::State(&picked), step];
+            run_program(&b, &steps, &[(2, 0, k)]).unwrap()[0].iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        };
+        let all = ProgramStep::AllPicks { dst: 2, k, pos: 1, word: 2 };
+        let ranked = || ProgramStep::TopK { scores: 0, dst: 2, k, pos: 1, word: 2 };
+        let got = read(if n <= k { all } else { ranked() });
+        let mut want: Vec<u32> = (n.saturating_sub(k)..n).map(|i| i as u32).collect();
+        want.resize(k, u32::MAX);
+        assert_eq!(got, want, "{n} positions");
+        if n <= k {
+            assert_eq!(got, read(ranked()), "{n} positions against top-k");
+        }
+    }
+}
+
 /// A program run again and again (its later runs replayed from its first's recording)
 /// reads each run's own inputs: each run's two parts the definitions of that run's values, the second read after the
 /// first.

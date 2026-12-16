@@ -207,6 +207,7 @@ impl WgpuChained {
                     S::Pool { kv, score, ratio, width } => G::Pool { kv, score, ratio, width },
                     S::IndexScores { q, keys, weights, heads, dim, scale, pos, word } => G::IndexScores { q, keys, weights, heads, dim, scale, pos, word },
                     S::TopK { scores, dst, k, pos, word } => G::TopK { scores, dst, k, pos, word },
+                    S::AllPicks { dst, k, pos, word } => G::AllPicks { dst, k, pos, word },
                     S::BlockKeep { scores, blocks, k, bs, pos, word } => G::BlockKeep { scores, blocks, k, bs, pos, word },
                     S::MaskBlocks { scores, blocks, bs, pos, word } => G::MaskBlocks { scores, blocks, bs, pos, word },
                     S::IndexScoresRows { q, keys, weights, rows, heads, dim, n, pos, word } => G::IndexScoresRows { q, keys, weights, rows, heads, dim, n, pos, word },

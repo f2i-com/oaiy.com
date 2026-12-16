@@ -31,11 +31,37 @@ use crate::dsv41::formats::to_bf16;
 /// ([`crate::dsv41::moe::GPU_GROUP`]) at a time.
 const SCRATCH: usize = crate::dsv41::moe::GPU_GROUP;
 
-/// Scratch slots a GGUF's pair of types has on each card: a decode step's misses of a layer (six experts at most) at
-/// once, a prompt's sixteen at a time. Its layers have several pairs (eight in a 2-bit file), each its own scratch. (An
+/// Average scratch slots per GGUF type pair on each card. Its layers have several pairs, each its own scratch. (An
 /// agent's step of some 470 new tokens at 24,000 of context read in 17.3, 13.5, 12.8, 11.8 s with sixteen where 18.9,
 /// 14.2, 13.1, 13.9 with eight, its uploads' calls half as many; 24: 16.2, 12.2, 12.3, 11.7, the cards' memory twice.)
 const GGUF_SCRATCH: usize = 16;
+
+/// A pair shared by many layers needs room for a whole step's uploads to see any of them again
+/// on the next step. Allocate the smallest shares first, reserving a full decode group even for
+/// a pair that appears just once. A dedicated expert card can spend up to a tenth of its slots
+/// on recent uploads, capped at five per layer. Trunk cards favour the router's fused pools.
+fn gguf_scratch(layers: &[usize], dedicated_slots: usize) -> Vec<usize> {
+    let mut order: Vec<_> = (0..layers.len()).collect();
+    order.sort_by_key(|&i| layers[i]);
+    let mut total: usize = layers.iter().sum();
+    let mut left = (GGUF_SCRATCH * layers.len()).max((dedicated_slots / 10).min(5 * total));
+    let mut widths = vec![0; layers.len()];
+    for i in order {
+        let width = (left * layers[i] / total).max(6);
+        widths[i] = width;
+        left -= width;
+        total -= layers[i];
+    }
+    widths
+}
+
+#[test]
+fn gguf_scratch_tracks_the_layers_sharing_a_pair() {
+    assert_eq!(gguf_scratch(&[27, 9, 2, 1, 1], 0), [47, 15, 6, 6, 6]);
+    assert_eq!(gguf_scratch(&[27, 9, 2, 1, 1], 2100), [135, 44, 9, 6, 6]);
+    assert_eq!(gguf_scratch(&[1, 1, 1], 0), [16, 16, 16]);
+    assert_eq!(gguf_scratch(&[40], 0), [16]);
+}
 
 /// What the weight budget keeps free on a card beyond the slots: a prompt's passes' own buffers.
 const MARGIN: u64 = 1 << 30;
@@ -155,10 +181,10 @@ impl Slots {
         }
     }
 
-    fn forward(&self, jobs: &[(usize, &[f32])], limit: f32) -> Vec<Vec<f32>> {
+    fn begin(&self, jobs: &[(usize, &[f32])], limit: f32) -> SlotsBegun<'_> {
         match self {
-            Slots::Exl3(s) => s.forward(jobs, limit),
-            Slots::Quant(s) => s.forward(jobs, limit),
+            Slots::Exl3(s) => Exl3Slots::begin_many(&[(s, jobs)], limit),
+            Slots::Quant(s) => QuantSlots::begin_many(&[(s, jobs)], limit),
         }
     }
 
@@ -432,11 +458,25 @@ impl WgpuExl3Experts {
             }
         }
         let mut pools = Vec::new();
-        // (a tier that holds all of its experts puts few through scratch slots: a few of them)
-        let scratch = if most.is_some() { 4 } else if gguf { GGUF_SCRATCH } else { SCRATCH };
         for (c, card) in cards.iter().enumerate() {
-            for &(class, _, li) in &classes {
-                if let Some(slots) = layouts[li].slots_on(card, scratch, true) {
+            let scratch = if most.is_some() {
+                // A drafter holds all its experts.
+                vec![4; classes.len()]
+            } else if gguf {
+                let dedicated = if c > 0 && home.is_none() {
+                    let (used, budget) = card.usage();
+                    let room = budget.saturating_sub(used).saturating_sub(MARGIN);
+                    let largest = layouts.iter().map(Layout::slot_bytes).max()?;
+                    (room / largest.max(1)) as usize
+                } else {
+                    0
+                };
+                gguf_scratch(&classes.iter().map(|c| c.1).collect::<Vec<_>>(), dedicated)
+            } else {
+                vec![SCRATCH; classes.len()]
+            };
+            for (&(class, _, li), &width) in classes.iter().zip(&scratch) {
+                if let Some(slots) = layouts[li].slots_on(card, width, true) {
                     let held = Scratch::new(slots.slots());
                     pools.push(Pool { slots, class, scratch: true, card: c, busy: Mutex::new(held) });
                 }
@@ -670,28 +710,33 @@ impl WgpuExl3Experts {
     }
 
     /// Keep `layer`'s `expert`, in slot `slot` of scratch pool `from` now, on that card: in a free slot of its bitrate
-    /// there, or in place of the least used expert that is not in flight when it is used more and [`KEEP_USES`]
-    /// times or more. By a copy of the card's memory.
-    fn keep(&self, layer: u32, expert: u32, from: (usize, usize)) {
+    /// there, or in place of the least used expert that is not in flight once it is used more often
+    /// and meets the promotion threshold. Returns whether the card now holds a copy outside scratch.
+    fn keep(&self, layer: u32, expert: u32, from: (usize, usize)) -> bool {
         let uses = self.uses_of(layer, expert);
         let card = self.pools[from.0].card;
         // (a layer with a card of its own keeps its experts there alone)
         if self.home_of(layer).is_some_and(|h| h != card) {
-            return;
+            return false;
         }
         let mut placed = self.placed.write().unwrap_or_else(|p| p.into_inner());
         if placed.at.contains_key(&(layer, expert)) {
-            return;
+            return true;
         }
         let at = match self.free_slot(&placed, layer, Some(card)) {
             Some(at) => at,
-            None if uses < KEEP_USES => return,
+            // A GGUF's recent uploads already cover short bursts in scratch. Wait for one
+            // more use before paying for the return trip of a displaced record.
+            None if uses < KEEP_USES + u32::from(self.is_gguf()) => return false,
             None => {
                 let mut least: Option<(usize, usize, u32)> = None;
                 // Idle fill installs the profile's favourites first. Break ties from the other
                 // end so the first new subject doesn't immediately discard those favourites.
                 let order = |len: usize| (0..len).map(move |i| if self.is_gguf() { len - i - 1 } else { i });
-                'pools: for p in order(self.pools.len()).filter(|&p| self.may_hold(p, layer) && self.pools[p].card == card) {
+                // On a tie, use a slot the router can compute in its own submission.
+                let own = self.own_pool(layer).filter(|&p| self.is_gguf() && self.pools[p].card == card);
+                let others = order(self.pools.len()).filter(|&p| Some(p) != own && self.may_hold(p, layer) && self.pools[p].card == card);
+                'pools: for p in own.into_iter().chain(others) {
                     for s in order(placed.keys[p].len()) {
                         let Some((l, e)) = placed.keys[p][s] else { continue };
                         // Some GGUF type pairs occur in just one layer. Allow its idle experts to be replaced,
@@ -711,7 +756,7 @@ impl WgpuExl3Experts {
                 }
                 match least {
                     Some((p, s, n)) if n < uses => (p, s),
-                    _ => return,
+                    _ => return false,
                 }
             }
         };
@@ -740,6 +785,7 @@ impl WgpuExl3Experts {
         placed.at.insert((layer, expert), at);
         self.counts.kept.fetch_add(1, Ordering::Relaxed);
         self.kept.lock().unwrap_or_else(|p| p.into_inner()).push((layer, expert));
+        true
     }
 
     /// Whether a free slot is left for `layer`'s bitrate.
@@ -945,12 +991,19 @@ impl WgpuExl3Experts {
                 held.mark(s, (layer, jobs[i].expert));
             }
             let these: Vec<(usize, &[f32])> = group.iter().zip(&at).map(|(&i, &s)| (s, jobs[i].x)).collect();
-            let ys = pool.slots.forward(&these, limit);
+            // The queue reads these slots before any copies submitted by keep. Do the host
+            // bookkeeping while the card computes, still holding the scratch lock throughout.
+            let call = pool.slots.begin(&these, limit);
+            for (&i, &s) in group.iter().zip(&at) {
+                if self.keep(layer, jobs[i].expert, (p, s)) && self.is_gguf() {
+                    // Reclaim a duplicate before evicting a scratch-only expert. Its bytes
+                    // are still valid if the held copy is displaced before the next upload.
+                    held.used[s] = 0;
+                }
+            }
+            let ys = call.finish().pop().expect("one set of scratch slots");
             for (y, &i) in ys.into_iter().zip(group) {
                 out.push((i, weighed(y, jobs[i].weights)));
-            }
-            for (&i, &s) in group.iter().zip(&at) {
-                self.keep(layer, jobs[i].expert, (p, s));
             }
         }
         out
@@ -1293,16 +1346,19 @@ fn gguf_idle_fill_and_single_layer_replacement() {
     assert_eq!(store.1.load(Ordering::Relaxed), 4);
     assert_eq!(kernel.holds(1, &[0, 1, 2], &[1; 3]), [true, true, false]);
 
-    // Both slots are needed by this pass. Expert 2 is hotter, but must wait for the next pass.
+    // Two uses can stay in scratch, even when both held slots are available for replacement.
     let scratch = kernel.pools.iter().position(|p| p.scratch && p.class == kernel.class(0)).unwrap();
     let record = vec![0x7b; kernel.layouts[0].bytes()];
     kernel.pools[scratch].slots.put_many(0, &[&record], &kernel.layouts[0]);
     kernel.holds(0, &[2], &[1]);
+    kernel.holds(0, &[2], &[1]);
+    assert!(!kernel.keep(0, 2, (scratch, 0)));
+    // Both slots are needed by this pass. Expert 2 is hotter, but must wait for the next pass.
     assert_eq!(kernel.holds(0, &[0, 1, 2], &[1; 3]), [true, true, false]);
-    kernel.keep(0, 2, (scratch, 0));
+    assert!(!kernel.keep(0, 2, (scratch, 0)));
     assert!(!kernel.elsewhere(0, 2));
     assert_eq!(kernel.holds(0, &[0, 2], &[1; 2]), [true, false]);
-    kernel.keep(0, 2, (scratch, 0));
+    assert!(kernel.keep(0, 2, (scratch, 0)));
     assert_eq!(kernel.taken(), [(0, 2)]);
     let evicted = kernel.evicted();
     assert_eq!(evicted.iter().map(|x| (x.layer, x.expert)).collect::<Vec<_>>(), [(0, 1)]);

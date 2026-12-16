@@ -182,6 +182,8 @@ pub enum Step<'a> {
     /// The `k` best of the first `scores` the word `word` of `pos` counts, by the host's order, their positions in
     /// order into `dst` (u32 bits, `u32::MAX` past them), as a decode step's `select_compressed` picks them.
     TopK { scores: usize, dst: usize, k: usize, pos: usize, word: u32 },
+    /// All compressed positions in order, padded to `k` with u32::MAX. The count is word `word` of `pos`.
+    AllPicks { dst: usize, k: usize, pos: usize, word: u32 },
     /// A decode step's [`crate::dsv41::attention::candidate_mask`] of the first `scores` the word `word` of `pos` counts:
     /// the `k` best blocks of `bs` (the newest always) flagged in `blocks` (u32 words: their count, then a flag a block),
     /// as the host keeps them: `[blocks' most]`, each block's best.

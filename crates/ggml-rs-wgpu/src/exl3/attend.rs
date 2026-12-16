@@ -442,6 +442,21 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
 "#
 );
 
+/// When the first n positions all fit, write them directly and clear every unused pick on replay.
+pub(super) const DS_ALL_PICKS: &str = r#"
+@group(0) @binding(3) var<storage, read> words: array<u32>;
+@group(0) @binding(6) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_index) t: u32) {
+    let n = words[p[0].y];
+    for (var j = t; j < p[0].x; j += 256u) {
+        dst[j] = select(0xffffffffu, j, j < n);
+    }
+}
+"#;
+
 /// `TopK`'s kernel, one workgroup: the `k` best of the first `n` scores (`n` its word's), by the host's order (a score's
 /// total order, ties to the lower position: bf16 values, so their upper 16 bits), into `dst` in position order (`+
 /// offset`), `0xffffffff` past them; all of them where there are no more than `k`. The `k`-th best's key by its upper
