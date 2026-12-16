@@ -454,6 +454,15 @@ fn deepseek_indexed_prompt_matches_gathered_expert_rows() {
         let ws = [sizes.iter().map(|&n| &weights[..n]).collect()];
         let indices = [ids.iter().map(Vec::as_slice).collect()];
         let got = QuantSlots::begin_many_indexed(&[(&slots, &sparse)], 1.5, &ws, &input, &indices).finish().pop().unwrap();
+        let call = QuantSlots::begin_many_indexed(&[(&slots, &sparse)], 1.5, &ws, &input, &indices);
+        let packed = QuantSlots::finish_indexed_packed(call).pop().unwrap();
+        assert_eq!(packed.len(), sizes.len());
+        for (words, values) in packed.iter().zip(&got) {
+            assert_eq!(2 * words.len(), values.len());
+            assert!(words.iter().zip(values.chunks_exact(2)).all(|(word, pair)| {
+                word.to_bits() << 16 == pair[0].to_bits() && word.to_bits() & 0xffff_0000 == pair[1].to_bits()
+            }));
+        }
         let want = QuantSlots::begin_many_weighted(&[(&slots, &jobs)], 1.5, &ws).finish().pop().unwrap();
         assert_eq!(got.len(), sizes.len());
         for ((y, reference), &n) in got.iter().zip(&want).zip(sizes) {
@@ -1026,6 +1035,18 @@ impl QuantSlots {
         Self::begin_parts(parts, limit, Some(weights), Some((prompt, indices)))
     }
 
+    /// Finish an indexed call without expanding its weighted bf16 results.
+    /// Every returned f32 is an opaque word, with the earlier value's bits
+    /// in its low half. Each indexed job has its own read, so the ordinary
+    /// word readback already gives the final allocation for that job.
+    pub fn finish_indexed_packed(mut call: SlotsBegun<'_>) -> Vec<Vec<Vec<f32>>> {
+        assert!(call.weighted || call.launched.is_none(), "quant slots: packed output requires weighted jobs");
+        // The recorded widths count packed words. Select the plain word
+        // readback in SlotsBegun::finish instead of expanding them there.
+        call.weighted = false;
+        call.finish()
+    }
+
     fn begin_parts<'a>(
         parts: &[(&'a QuantSlots, &[(usize, &[f32])])],
         limit: f32,
@@ -1096,10 +1117,10 @@ impl QuantSlots {
             } else {
                 (out, h)
             };
-            // Read large prompt batches directly into the final per-expert vectors.
-            // Recorder copies these in parallel. A single read remains cheaper for
-            // small inputs and stays compatible with the one-row recipe.
-            if out.len >= 2 << 20 && mine.len() > 1 {
+            // Indexed calls can keep the packed words through the final sum.
+            // Read straight into per-expert vectors even for small sets in
+            // these calls. The recorder shares staging for small reads.
+            if (indexed.is_some() || out.len >= 2 << 20) && mine.len() > 1 {
                 let mut offset = 0;
                 for (job, n) in mine.into_iter().zip(rows) {
                     rec.read_range(&out, offset, n * h);

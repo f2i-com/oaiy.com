@@ -190,7 +190,9 @@ impl Slots {
         if let [(s, jobs)] = parts {
             match s {
                 Slots::Exl3(s) => return Exl3Slots::begin_many(&[(s, jobs)], limit),
-                Slots::Quant(s) if jobs.len() <= 8 && jobs.iter().all(|(_, x)| x.len() == crate::dsv41::expert::DIM) => {
+                // Indexed singletons also need weighted pairs when the prompt
+                // is combined in packed form. The decode kernels stay the same.
+                Slots::Quant(s) if (indexed.is_none() || !packed_outputs()) && jobs.len() <= 8 && jobs.iter().all(|(_, x)| x.len() == crate::dsv41::expert::DIM) => {
                     return QuantSlots::begin_many(&[(s, jobs)], limit);
                 }
                 _ => {}
@@ -1187,7 +1189,8 @@ impl WgpuExl3Experts {
                 }
             }
             let weighted = call.weighted();
-            let ys = call.finish().pop().expect("one set of scratch slots");
+            let mut sets = if indexed.is_some() && packed_outputs() { QuantSlots::finish_indexed_packed(call) } else { call.finish() };
+            let ys = sets.pop().expect("one set of scratch slots");
             for (y, &i) in ys.into_iter().zip(group) {
                 out.push((i, if weighted { y } else { weighed(y, jobs[i].weights) }));
             }
@@ -1215,7 +1218,16 @@ struct IndexedJobs<'a> {
     rows: &'a [&'a [usize]],
 }
 
+fn packed_outputs() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("OAIY_DSV41_PACKED_OUTPUTS").as_deref() != Ok("0"))
+}
+
 impl crate::dsv41::expert::IndexedExperts for PromptLayer<'_> {
+    fn packed_outputs(&self) -> bool {
+        packed_outputs()
+    }
+
     fn forward(&self, jobs: &[ExpertJob<'_>], rows: &[&[usize]], limit: f32) -> Vec<Vec<f32>> {
         self.gpu.scratch_calls(Some(IndexedJobs { cards: &self.cards, rows }), self.layer, jobs, limit)
     }
@@ -1336,17 +1348,19 @@ impl WgpuExl3Experts {
             })
             .collect();
         drop(placed);
-        let weights: Vec<Vec<f32>> = jobs.iter().map(|j| j.2.to_vec()).collect();
+        let packed = indexed.is_some() && packed_outputs();
+        let job_count = jobs.len();
+        let weights: Vec<Vec<f32>> = if packed { Vec::new() } else { jobs.iter().map(|j| j.2.to_vec()).collect() };
         let begun_in = beginning.elapsed();
         Box::new(move || {
             let finishing = std::time::Instant::now();
-            let mut out: Vec<Vec<f32>> = vec![Vec::new(); weights.len()];
+            let mut out: Vec<Vec<f32>> = vec![Vec::new(); job_count];
             // (which cards the host waits for, now that it has made the rest: each found running, and the wait from
             // here to its outputs)
             let running: Vec<bool> = begun.iter().map(|(_, _, call)| !call.done()).collect();
             for ((card, lists, call), late) in begun.into_iter().zip(running) {
                 let weighted = call.weighted();
-                let ys = call.finish();
+                let ys = if packed { QuantSlots::finish_indexed_packed(call) } else { call.finish() };
                 if let Some([ns, n, l]) = self.counts.held_wait.get(card) {
                     ns.fetch_add(finishing.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     n.fetch_add(1, Ordering::Relaxed);
@@ -1354,7 +1368,7 @@ impl WgpuExl3Experts {
                 }
                 for (list, ys) in lists.into_iter().zip(ys) {
                     for (i, y) in list.into_iter().zip(ys) {
-                        out[i] = if weighted { y } else { weighed(y, &weights[i]) };
+                        out[i] = if packed || weighted { y } else { weighed(y, &weights[i]) };
                     }
                 }
             }
@@ -1597,14 +1611,27 @@ fn indexed_gguf_preserves_job_order_and_weights() {
     let check = |got: &[Vec<f32>], want: &[Vec<f32>]| {
         assert_eq!(got.len(), want.len());
         for (y, reference) in got.iter().zip(want) {
-            assert_eq!(y.len(), reference.len());
-            assert!(y.iter().zip(reference).all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            if prompt.packed_outputs() {
+                assert_eq!(2 * y.len(), reference.len());
+                assert!(y.iter().zip(reference.chunks_exact(2)).all(|(word, pair)| {
+                    word.to_bits() << 16 == pair[0].to_bits() && word.to_bits() & 0xffff_0000 == pair[1].to_bits()
+                }));
+            } else {
+                assert_eq!(y.len(), reference.len());
+                assert!(y.iter().zip(reference).all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            }
         }
     };
     check(&got, &expected);
+    check(&prompt.forward_held(&jobs[..1], &rows[..1], 1.5), &expected[..1]);
     let record = vec![0x2a; bytes];
     let scratch = prompt.forward(&[ExpertJob { expert: 3, record: &record, x: &[], weights: &w }], &[&ids], 1.5);
     check(&scratch, &expected[1..2]);
+    let single = prompt.forward(&[ExpertJob { expert: 3, record: &record, x: &x[..256], weights: &w[..1] }], &[&[0]], 1.5);
+    // Compare the singleton with the same decode kernel on the held
+    // copy. It does not use the multi-row kernel's reduction order.
+    let reference = experts.forward_held(0, &[(1, &x[..256], &w[..1]), jobs[1]], 1.5);
+    check(&single, &reference[..1]);
 }
 
 /// Two types, each confined to one layer, with two slots each. An idle fill with no profile must stop

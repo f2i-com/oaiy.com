@@ -452,6 +452,9 @@ impl Model {
         // The six routed inputs can occupy 480 MiB at 4,096 rows. Reuse their
         // pages between layers, releasing them when the prompt chunk ends.
         let mut routed = Vec::new();
+        // Teacher forcing can replace both the stream and the coefficients
+        // between layers. Only prepare the next input across unchanged boundaries.
+        let chain_inputs = t >= 128 && teacher.is_none() && !on_device;
         for l in 0..self.cfg.n_layers {
             if let (Some(teach), true) = (teacher, l > 0) {
                 let (th, tp) = teach(l)?;
@@ -477,7 +480,7 @@ impl Model {
                     }
                 }
             }
-            let next_pre = self.block(l, &mut h, &mut intermediate, &mut input, &mut routed, t, start_pos, &pre_mix, on_device, trace)?;
+            let next_pre = self.block(l, &mut h, &mut intermediate, &mut input, &mut routed, t, start_pos, &pre_mix, on_device, chain_inputs, trace)?;
             // Let the refill thread finish transfers as subsequent layers run. Waiting for
             // a whole pass would exhaust the small pool of device readback buffers.
             if matches!(self.experts.format, ExpertFormat::Gguf { .. }) {
@@ -529,12 +532,16 @@ impl Model {
         start_pos: usize,
         pre_mix: &[[f32; HC]],
         on_device: bool,
+        chain_inputs: bool,
         trace: Trace<'_>,
     ) -> Result<Vec<[f32; HC]>> {
         use crate::dsv41::linear::Step;
         let Model { cfg, layers, states, shared, experts, device_mixing, attend, attend_check, attend_found, image_mask, .. } = self;
         let image = (!image_mask.is_empty()).then_some(&image_mask[..]);
         let ly = &layers[l];
+        // Use one rule at both ends of a boundary. Engram changes the stream
+        // before attention, so its layer must collapse the updated rows itself.
+        let prepared = |i: usize| chain_inputs && i > 0 && i < cfg.n_layers && layers[i].engram.is_none();
         let (d, eps) = (cfg.dim, cfg.norm_eps);
         // token i's [HC, dim] stream inside a [t, HC, dim] buffer
         let tok = |i: usize| i * HC * d..(i + 1) * HC * d;
@@ -568,10 +575,12 @@ impl Model {
             // The coefficients only take effect *after* attention or MoE. For a batch
             // let the CPU compute them while the device works on the same sublayer.
             let overlap = t >= 32 && caches.is_some();
-            fill_rows(x, d, |i, row| {
-                hc::pre_into(&h[tok(i)], &pre_mix[i], row);
-                rmsnorm_row(row, &ly.attn_norm, eps);
-            });
+            if !prepared(l) {
+                fill_rows(x, d, |i, row| {
+                    hc::pre_into(&h[tok(i)], &pre_mix[i], row);
+                    rmsnorm_row(row, &ly.attn_norm, eps);
+                });
+            }
             // Get the attention input ready before the much longer mixing
             // projections compete for the same CPU workers.
             let pending = overlap.then(|| scope.spawn(|| mixes(h, &ly.hc_attn)));
@@ -655,7 +664,7 @@ impl Model {
                             let mixing = std::time::Instant::now();
                             let mut h1 = std::mem::take(intermediate);
                             h1.resize(t * HC * d, 0.0);
-                            ffn_input(&a, h, &attn_mix, &ly.ffn_norm, eps, &mut h1, x);
+                            sublayer_input(&a, h, &attn_mix, &ly.ffn_norm, eps, &mut h1, x);
                             crate::dsv41::profile::add(crate::dsv41::profile::Part::Mixing, mixing);
                             LayerTail::Host { a, h1 }
                         }
@@ -708,7 +717,13 @@ impl Model {
             Ok((h1, m, ffn_mix))
         })?;
         let mixing = std::time::Instant::now();
-        fill_rows(stream, HC * d, |i, row| hc::post_into(&m[i * d..(i + 1) * d], &h1[tok(i)], &ffn_mix[i], row));
+        if prepared(l + 1) {
+            // The FFN is finished with x. Refill it while the four rounded
+            // copies are still local, saving a full stream read next layer.
+            sublayer_input(&m, &h1, &ffn_mix, &layers[l + 1].attn_norm, eps, stream, x);
+        } else {
+            fill_rows(stream, HC * d, |i, row| hc::post_into(&m[i * d..(i + 1) * d], &h1[tok(i)], &ffn_mix[i], row));
+        }
         *intermediate = h1;
         crate::dsv41::profile::add(crate::dsv41::profile::Part::Mixing, mixing);
         Ok(ffn_mix.iter().map(|m| m.pre).collect())
@@ -841,9 +856,9 @@ fn compare_check(found: &mut AttendCheck, cfg: &Config, ly: &Layer, dc: &DeviceC
     }
 }
 
-/// The attention's output updates the stream and gives the FFN its normalized
-/// input in one pass. Both writes for a token belong to the same worker.
-fn ffn_input(a: &[f32], h: &[f32], mix: &[Mix], norm: &[f32], eps: f32, h1: &mut [f32], x: &mut [f32]) {
+/// Update the stream and prepare the next sublayer's normalized input in one
+/// pass. Both writes for a token belong to the same worker.
+fn sublayer_input(a: &[f32], h: &[f32], mix: &[Mix], norm: &[f32], eps: f32, h1: &mut [f32], x: &mut [f32]) {
     let d = norm.len();
     let fill = |i: usize, stream: &mut [f32], row: &mut [f32]| {
         hc::post_pre_into(&a[i * d..(i + 1) * d], &h[i * HC * d..(i + 1) * HC * d], &mix[i], stream, row);
@@ -869,6 +884,47 @@ fn fill_rows(rows: &mut [f32], width: usize, fill: impl Fn(usize, &mut [f32]) + 
         fill(0, rows);
     } else {
         rows.par_chunks_mut(width).enumerate().for_each(|(i, row)| fill(i, row));
+    }
+}
+
+#[test]
+fn prepared_attention_input_matches_separate_block_boundaries() {
+    use crate::dsv41::formats::to_bf16;
+    for (t, d) in [(128, 37), (131, 128), (3, 5120)] {
+        let values = |n: usize, step: usize| -> Vec<f32> {
+            (0..n).map(|i| to_bf16(((i * step % 257) as f32 - 128.0) / 31.0)).collect()
+        };
+        let mixes = |offset: usize| -> Vec<Mix> {
+            (0..t).map(|i| {
+                let coeff = |j: usize| ((i * 17 + j * 13 + offset) % 41) as f32 / 29.0 - 0.7;
+                Mix {
+                    pre: std::array::from_fn(coeff),
+                    post: std::array::from_fn(|j| coeff(HC + j)),
+                    comb: std::array::from_fn(|r| std::array::from_fn(|j| coeff(2 * HC + r * HC + j))),
+                }
+            }).collect()
+        };
+        let (attn_mix, ffn_mix) = (mixes(5), mixes(31));
+        let (attn_out, ffn_out) = (values(t * d, 7), values(t * d, 19));
+        let (ffn_norm, next_norm) = (values(d, 23), values(d, 3));
+        let mut stream = values(t * HC * d, 37);
+        let initial = stream.clone();
+        let mut intermediate = vec![f32::NAN; stream.len()];
+        let mut x = vec![f32::NAN; t * d];
+
+        // The second half overwrites both the original stream and the FFN
+        // input. Use different coefficients and norms for the two boundaries.
+        sublayer_input(&attn_out, &stream, &attn_mix, &ffn_norm, 1e-6, &mut intermediate, &mut x);
+        sublayer_input(&ffn_out, &intermediate, &ffn_mix, &next_norm, 1e-6, &mut stream, &mut x);
+        for i in 0..t {
+            let row = i * d..(i + 1) * d;
+            let copies = i * HC * d..(i + 1) * HC * d;
+            let first = hc::post(&attn_out[row.clone()], &initial[copies.clone()], &attn_mix[i]);
+            let second = hc::post(&ffn_out[row.clone()], &first, &ffn_mix[i]);
+            let expected = rmsnorm(&hc::pre(&second, &ffn_mix[i].pre), &next_norm, 1e-6);
+            assert!(stream[copies].iter().zip(second).all(|(a, b)| a.to_bits() == b.to_bits()));
+            assert!(x[row].iter().zip(expected).all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
     }
 }
 
@@ -903,7 +959,7 @@ fn residual_rows_keep_the_token_order_and_rounding() {
         }).collect();
         let mut stream = vec![f32::NAN; h.len()];
         let mut input = normalized;
-        ffn_input(&x, &h, &mixes, &w, 1e-6, &mut stream, &mut input);
+        sublayer_input(&x, &h, &mixes, &w, 1e-6, &mut stream, &mut input);
         for i in 0..t {
             let post = hc::post(&x[i * d..(i + 1) * d], token(i), &mixes[i]);
             let expected = rmsnorm(&hc::pre(&post, &mixes[i].pre), &w, 1e-6);

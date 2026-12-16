@@ -555,6 +555,12 @@ pub struct Evicted {
 /// Each list of indices names the original tokens for a job, in order.
 /// Only singleton jobs still carry their host row for the decode kernels.
 pub trait IndexedExperts: Sync {
+    /// When true, both methods return two already-weighted bf16 values per
+    /// f32 word (low half first). Only the final expert sum interprets them.
+    fn packed_outputs(&self) -> bool {
+        false
+    }
+
     fn forward(&self, jobs: &[ExpertJob<'_>], rows: &[&[usize]], limit: f32) -> Vec<Vec<f32>>;
     fn forward_held(&self, jobs: &[(u32, &[f32], &[f32])], rows: &[&[usize]], limit: f32) -> Vec<Vec<f32>>;
 }

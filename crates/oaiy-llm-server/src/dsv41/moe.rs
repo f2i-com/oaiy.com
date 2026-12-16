@@ -553,16 +553,51 @@ fn gather_rows<'a>(routes: &[Route], used: &[u32], x: &'a [f32], d: usize, scrat
 // Keep the small path free of worker dispatch and per-row bookkeeping.
 const PARALLEL_ROWS: usize = 128;
 
+/// Decode each pair only as it is added to the result. Preserve the exact
+/// f32 accumulation order for both lanes, including the leading +0 and
+/// the shared expert last. Round to bf16 only after the full sum.
+fn combine_packed_row(dst: &mut [f32], row: &[&[f32]]) {
+    let low = |x: u32| f32::from_bits(x << 16);
+    let high = |x: u32| f32::from_bits(x & 0xffff_0000);
+    if let [a, b, c, d, e, f] = row {
+        let n = dst.len() / 2;
+        assert!(a.len() == n && b.len() == n && c.len() == n);
+        assert!(d.len() == n && e.len() == n && f.len() == n);
+        for (j, pair) in dst.chunks_exact_mut(2).enumerate() {
+            let [a, b, c, d, e, f] = [a[j], b[j], c[j], d[j], e[j], f[j]].map(f32::to_bits);
+            pair[0] = to_bf16(0.0 + low(a) + low(b) + low(c) + low(d) + low(e) + low(f) + pair[0]);
+            pair[1] = to_bf16(0.0 + high(a) + high(b) + high(c) + high(d) + high(e) + high(f) + pair[1]);
+        }
+    } else {
+        for (j, pair) in dst.chunks_exact_mut(2).enumerate() {
+            let (mut lo, mut hi) = (0.0, 0.0);
+            for src in row {
+                let word = src[j].to_bits();
+                lo += low(word);
+                hi += high(word);
+            }
+            pair[0] = to_bf16(lo + pair[0]);
+            pair[1] = to_bf16(hi + pair[1]);
+        }
+    }
+}
+
 /// Group references to the routed outputs in ascending expert id order. Use
 /// the shared expert's buffer for the result, adding its value last as before.
-fn combine_rows(shared: &mut [f32], outs: &[(Vec<usize>, Vec<f32>)], d: usize, k: usize) {
+fn combine_rows(shared: &mut [f32], outs: &[(Vec<usize>, Vec<f32>)], d: usize, k: usize, packed: bool) {
+    assert!(!packed || d % 2 == 0);
+    let stride = if packed { d / 2 } else { d };
     let mut rows: Vec<_> = (0..shared.len() / d).map(|_| Vec::with_capacity(k)).collect();
     for (toks, out) in outs {
+        assert_eq!(out.len(), toks.len() * stride);
         for (j, &i) in toks.iter().enumerate() {
-            rows[i].push(&out[j * d..(j + 1) * d]);
+            rows[i].push(&out[j * stride..(j + 1) * stride]);
         }
     }
     shared.par_chunks_exact_mut(d).zip_eq(rows.par_iter()).for_each(|(dst, row)| {
+        if packed {
+            return combine_packed_row(dst, row);
+        }
         // Keep the six-term sum in registers. The initial +0 preserves the
         // sign of a sum of negative zeroes in the original accumulation.
         if let [a, b, c, d, e, f] = row.as_slice() {
@@ -928,6 +963,7 @@ impl Moe {
             }
             return Ok((y, routes));
         }
+        let mut packed = false;
         let outs: Vec<(Vec<usize>, Vec<f32>)> = match (&experts.pool, t) {
             // A GGUF checkpoint's decode step: every expert read (RAM, else the drive), then all of them on the host's
             // cores at once through their blocks' decoders (the pool's workers run the fp4 kernels alone).
@@ -1021,6 +1057,7 @@ impl Moe {
                 } else {
                     None
                 };
+                packed = indexed.as_ref().is_some_and(|prompt| prompt.packed_outputs());
                 let gathered = gather_rows(&routes, &used, x, d, indexed.is_none().then_some(scratch));
                 let done = self.prompt_experts(cfg, experts, &used, &gathered, indexed.as_deref(), &acquire)?;
                 gathered.into_iter().zip(done).map(|((toks, _, _), out)| (toks, out)).collect()
@@ -1033,7 +1070,7 @@ impl Moe {
         };
         if t >= PARALLEL_ROWS {
             y = shared;
-            combine_rows(&mut y, &outs, d, routes[0].experts.len());
+            combine_rows(&mut y, &outs, d, routes[0].experts.len(), packed);
         } else {
             for (toks, out) in outs {
                 for (j, &i) in toks.iter().enumerate() {
@@ -1438,8 +1475,39 @@ mod routing_tests {
             for (dst, &v) in expected.iter_mut().zip(&shared) {
                 *dst = to_bf16(*dst + v);
             }
-            combine_rows(&mut shared, &outs, d, 6);
+            combine_rows(&mut shared, &outs, d, 6, false);
             assert!(shared.iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+    }
+
+    #[test]
+    fn packed_prompt_rows_match_expanded_bit_for_bit() {
+        let (n, d) = (PARALLEL_ROWS + 1, 514);
+        for k in [3, 6] {
+            let mut expanded = Vec::new();
+            let mut packed = Vec::new();
+            for e in 0..k + 1 {
+                let toks: Vec<_> = (0..n).filter(|i| i % (k + 1) != e).collect();
+                let values: Vec<_> = (0..toks.len() * d).map(|i| {
+                    if i % d == 0 {
+                        -0.0
+                    } else if i % d == 1 {
+                        // The high lane turns the packed word into a NaN as
+                        // f32. Its bits must still pass through untouched.
+                        f32::INFINITY
+                    } else {
+                        to_bf16([1e16, -1e16, 0.125, -0.25, 1.0, 1e-5, -0.0][(i + e) % 7])
+                    }
+                }).collect();
+                let words = values.chunks_exact(2).map(|v| f32::from_bits((v[0].to_bits() >> 16) | v[1].to_bits())).collect();
+                packed.push((toks.clone(), words));
+                expanded.push((toks, values));
+            }
+            let mut a: Vec<_> = (0..n * d).map(|i| if i % d == 0 { -0.0 } else { i as f32 / 137.0 }).collect();
+            let mut b = a.clone();
+            combine_rows(&mut a, &expanded, d, k, false);
+            combine_rows(&mut b, &packed, d, k, true);
+            assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()));
         }
     }
 
@@ -1458,7 +1526,7 @@ mod routing_tests {
             outs.push((toks, vec![v; xs.len()]));
         }
         let mut y = x.clone();
-        combine_rows(&mut y, &outs, 3, 3);
+        combine_rows(&mut y, &outs, 3, 3, false);
         assert_eq!(y, x.iter().map(|v| to_bf16(1.0 + v)).collect::<Vec<_>>());
     }
 

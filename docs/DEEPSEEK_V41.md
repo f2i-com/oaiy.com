@@ -1476,6 +1476,54 @@ the same correct shipment total in both runs. The wait for first text
 fell from 58.32 s to 49.59 s, raising throughput from 137.9 to 162.1
 tok/s. The follow-up reused 8,053 of 8,065 tokens and answered in 0.79 s.
 
+### Four attention heads at a time (2026-12-17)
+
+On GPUs with 32-lane subgroups, prompt attention reads four heads
+together. Each head keeps its original accumulation order and reduction
+tree. After softmax, the same shared memory holds the rounded weights.
+A thread uses each weight for up to two output columns. This fits the
+original memory budget. The GPU test checks all supported head widths
+against the scalar workgroup kernel, including empty and sparse selections.
+
+For large GGUF batches that share input rows, the CPU keeps pairs of bf16
+expert results packed until it adds them. The six contributions and the
+shared expert still enter the sum in the same order. Set
+`OAIY_DSV41_PACKED_OUTPUTS=0` to expand the pairs during readback instead.
+When the residual stream passes unchanged between layers, the CPU prepares
+the next attention input while updating the stream. It skips that shortcut
+for teacher forcing and when the next layer applies Engram.
+
+Both builds used Q2_K-Fast with vision enabled, a 65,536-token context,
+27 GiB per RTX 5090 and a 153 GiB host ceiling on the Ryzen 9 9950X3D.
+The previous build was `fa270ee2`. Both started the independent test with
+the same expert usage profile and empty prompt caches. The expert tiers
+were warm and none of the input tokens came from the prompt cache.
+Times measure one run per build to first streamed text.
+
+| New tokens | Previous wait | Updated wait | Previous tok/s | Updated tok/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 147 | 2.71 s | 2.65 s | 54.2 | 55.4 |
+| 491 | 4.80 s | 4.44 s | 102.2 | 110.7 |
+| 1,507 | 10.75 s | 8.97 s | 140.1 | 167.9 |
+| 3,583 | 22.31 s | 18.23 s | 160.6 | 196.5 |
+| **5,728 combined** | **40.58 s** | **34.30 s** | **141.2** | **167.0** |
+
+The 3,583-token request spent 6.45 s in dense GPU calls, down from
+9.29 s. Mixing took 2.23 s, down from 2.56 s. All 18 replies matched
+byte for byte. Generation on the 14 shorter requests measured 20.47
+tok/s for 608 output tokens, close to the previous 20.43 tok/s.
+
+Through the local OAIY gateway, three turns reached 7,132 input tokens.
+The second and third reused 3,595 and 6,180 tokens respectively. Counting
+only the 7,108 new tokens, throughput rose from 151.5 to 184.8 tok/s.
+The combined wait fell from 46.90 s to 38.46 s. All three replies matched.
+
+With 8,041 new tokens across two prompt batches and no cache reuse, time
+to first text fell from 49.59 s to 40.41 s. Throughput rose from 162.1 to
+199.0 tok/s. Both builds retrieved the correct final shipment amount.
+A follow-up reused 8,053 of 8,065 tokens and answered in 0.77 s. These
+live runs retained the server's evolving expert usage history.
+
 ## GGUF checkpoints (2026-10-25)
 
 A GGUF of llama.cpp's `deepseek41` layout loads as the checkpoint does (`dsv41::gguf_file`): its

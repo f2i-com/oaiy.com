@@ -958,7 +958,7 @@ pub(super) const ATTEND_ROWS_HEADS: usize = 8;
 /// sum correctly rounded and rounded to bf16. `p[0]` = (dim, heads, len, tokens), `p[1]` = (the scale's bits). Up to 640
 /// positions a token and 512 a row (the host's window and picks: 128 and 512).
 macro_rules! prompt_attention {
-    ($entry:literal, $reduce:literal, $sync:literal) => {
+    ($entry:literal, $queries:literal, $scores:literal, $output:literal) => {
         concat!(exact_fns!(), r#"
 @group(0) @binding(0) var<storage, read> q: array<f32>;
 @group(0) @binding(1) var<storage, read> kv: array<f32>;
@@ -971,7 +971,6 @@ const NONE: u32 = 0xffffffffu;
 const HG: u32 = 8u;
 const MOST: u32 = 640u;
 
-var<workgroup> qs: array<f32, 4096>;
 var<workgroup> sc: array<f32, 5120>;
 var<workgroup> rows: array<u32, 640>;
 var<workgroup> cnt: array<u32, 256>;
@@ -985,9 +984,7 @@ var<workgroup> stat: array<f32, 16>;
     let g = wg.x;
     let tok = wg.y + wg.z * 65535u;
     if (tok >= p[0].w) { return; }
-    for (var e = t; e < HG * dim; e += 256u) {
-        qs[e] = q[(tok * heads + g * HG + e / dim) * dim + e % dim];
-    }
+"#, $queries, r#"
     // the token's positions in order: each thread's run of the list counted, the counts scanned, each written at its place
     let per = (len + 255u) / 256u;
     var n = 0u;
@@ -1016,27 +1013,7 @@ var<workgroup> stat: array<f32, 16>;
         }
     }
     let total = workgroupUniformLoad(&cnt[255]);
-    // the scores: sixteen lanes a position, sixteen positions a pass, each lane's values eight at a time for every head
-    let lane = t % 16u;
-    let slot = t / 16u;
-    for (var e0 = 0u; e0 < total; e0 += 16u) {
-        let e = e0 + slot;
-        var acc = array<f32, 8>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-        if (e < total) {
-            let row = rows[e] * dim;
-            for (var i0 = lane; i0 < dim; i0 += 128u) {
-                var v: array<f32, 8>;
-                for (var j = 0u; j < 8u; j++) { v[j] = kv[row + i0 + 16u * j]; }
-                for (var h = 0u; h < HG; h++) {
-                    for (var j = 0u; j < 8u; j++) { acc[h] += qs[h * dim + i0 + 16u * j] * v[j]; }
-                }
-            }
-        }
-        for (var h = 0u; h < HG; h++) {
-"#, $reduce, r#"
-        }
-    }
-"#, $sync, r#"
+"#, $scores, r#"
     // each head's largest score (32 threads a head), its weights, and their sum in order with the sink's
     let hh = t / 32u;
     let tl = t % 32u;
@@ -1059,6 +1036,57 @@ var<workgroup> stat: array<f32, 16>;
         stat[8u + hh] = s + exp(sink[g * HG + hh] - mx);
     }
     workgroupBarrier();
+"#, $output)
+    };
+}
+
+const DS_ATTEND_ROWS: &str = prompt_attention!(
+    r#"
+var<workgroup> qs: array<f32, 4096>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t: u32) {
+"#,
+    r#"
+    for (var e = t; e < HG * dim; e += 256u) {
+        qs[e] = q[(tok * heads + g * HG + e / dim) * dim + e % dim];
+    }
+"#,
+    r#"
+    // the scores: sixteen lanes a position, sixteen positions a pass, each lane's values eight at a time for every head
+    let lane = t % 16u;
+    let slot = t / 16u;
+    for (var e0 = 0u; e0 < total; e0 += 16u) {
+        let e = e0 + slot;
+        var acc = array<f32, 8>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        if (e < total) {
+            let row = rows[e] * dim;
+            for (var i0 = lane; i0 < dim; i0 += 128u) {
+                var v: array<f32, 8>;
+                for (var j = 0u; j < 8u; j++) { v[j] = kv[row + i0 + 16u * j]; }
+                for (var h = 0u; h < HG; h++) {
+                    for (var j = 0u; j < 8u; j++) { acc[h] += qs[h * dim + i0 + 16u * j] * v[j]; }
+                }
+            }
+        }
+        for (var h = 0u; h < HG; h++) {
+
+            part[t] = acc[h];
+            workgroupBarrier();
+            if (lane == 0u && e < total) {
+                var l = array<f32, 16>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+                for (var i = 0u; i < 16u; i++) { l[i] = part[t + i]; }
+                for (var width = 8u; width > 0u; width = width / 2u) {
+                    for (var i = 0u; i < width; i++) { l[i] += l[i + width]; }
+                }
+                sc[h * MOST + e] = l[0] * bitcast<f32>(p[1].x);
+            }
+            workgroupBarrier();
+
+        }
+    }
+"#,
+    r#"
     for (var e = tl; e < total; e += 32u) { sc[hh * MOST + e] = bf16(sc[hh * MOST + e]); }
     workgroupBarrier();
     // the rows' sums by the weights, in order: a thread an output column of every head
@@ -1073,29 +1101,7 @@ var<workgroup> stat: array<f32, 16>;
         }
     }
 }
-"#)
-    };
-}
-
-const DS_ATTEND_ROWS: &str = prompt_attention!(
-    r#"
-@compute @workgroup_size(256)
-fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t: u32) {
-"#,
-    r#"
-            part[t] = acc[h];
-            workgroupBarrier();
-            if (lane == 0u && e < total) {
-                var l = array<f32, 16>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-                for (var i = 0u; i < 16u; i++) { l[i] = part[t + i]; }
-                for (var width = 8u; width > 0u; width = width / 2u) {
-                    for (var i = 0u; i < width; i++) { l[i] += l[i + width]; }
-                }
-                sc[h * MOST + e] = l[0] * bitcast<f32>(p[1].x);
-            }
-            workgroupBarrier();
-"#,
-    ""
+"#
 );
 
 // Each half of the subgroup scores its own position. Match the shared tree's addition
@@ -1103,12 +1109,77 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
 // scores until softmax, so a single barrier after the entire score loop suffices.
 const DS_ATTEND_ROWS_32: &str = prompt_attention!(
     r#"
+// During scoring a vector holds a column from four heads. After softmax
+// the same 16 KiB holds all eight bf16 weights for each visible position.
+var<workgroup> tile: array<vec4<u32>, 1024>;
+
+struct Heads {
+    lo: vec4<f32>,
+    hi: vec4<f32>,
+}
+
+fn add_column(acc: Heads, row: u32, i: u32, dim: u32) -> Heads {
+    let x = kv[row + i];
+    let a = bitcast<vec4<f32>>(tile[i]);
+    let b = bitcast<vec4<f32>>(tile[dim + i]);
+    return Heads(acc.lo + a * x, acc.hi + b * x);
+}
+
+struct Columns {
+    first: Heads,
+    second: Heads,
+}
+
+fn add_row(acc: Columns, e: u32, col: u32, dim: u32) -> Columns {
+    let base = rows[e] * dim + col;
+    let v0 = kv[base];
+    var v1 = 0.0;
+    if (col + 256u < dim) { v1 = kv[base + 256u]; }
+    let bits = tile[e];
+    let lo = bitcast<vec4<f32>>(bits << vec4<u32>(16u));
+    let hi = bitcast<vec4<f32>>(bits & vec4<u32>(0xffff0000u));
+    let a = Heads(acc.first.lo + lo * v0, acc.first.hi + hi * v0);
+    let b = Heads(acc.second.lo + lo * v1, acc.second.hi + hi * v1);
+    return Columns(a, b);
+}
+
+fn component(x: Heads, h: u32) -> f32 {
+    return select(x.lo, x.hi, h >= 4u)[h % 4u];
+}
+
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(subgroup_id) sg: u32, @builtin(subgroup_invocation_id) id: u32) {
     let t = sg * 32u + id;
 "#,
     r#"
-            var sum = acc[h];
+    for (var e = t; e < dim * 2u; e += 256u) {
+        let base = (tok * heads + g * HG) * dim + e % dim + (e / dim) * 4u * dim;
+        tile[e] = bitcast<vec4<u32>>(vec4<f32>(q[base], q[base + dim], q[base + 2u * dim], q[base + 3u * dim]));
+    }
+"#,
+    r#"
+    // The same sixteen ordered partial sums as the scalar kernel. Unroll
+    // eight columns so their loads can overlap. Widths are multiples of 128.
+    let lane = t % 16u;
+    let slot = t / 16u;
+    for (var e0 = 0u; e0 < total; e0 += 16u) {
+        let e = e0 + slot;
+        var scores: Heads;
+        if (e < total) {
+            let row = rows[e] * dim;
+            for (var i = lane; i < dim; i += 128u) {
+                scores = add_column(scores, row, i, dim);
+                scores = add_column(scores, row, i + 16u, dim);
+                scores = add_column(scores, row, i + 32u, dim);
+                scores = add_column(scores, row, i + 48u, dim);
+                scores = add_column(scores, row, i + 64u, dim);
+                scores = add_column(scores, row, i + 80u, dim);
+                scores = add_column(scores, row, i + 96u, dim);
+                scores = add_column(scores, row, i + 112u, dim);
+            }
+        }
+        for (var h = 0u; h < HG; h++) {
+            var sum = component(scores, h);
             sum += subgroupShuffleXor(sum, 8u);
             sum += subgroupShuffleXor(sum, 4u);
             sum += subgroupShuffleXor(sum, 2u);
@@ -1116,9 +1187,41 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(subgroup_id) sg: u32, @bu
             if (lane == 0u && e < total) {
                 sc[h * MOST + e] = sum * bitcast<f32>(p[1].x);
             }
+        }
+    }
+
+    workgroupBarrier();
 "#,
     r#"
+    // All subgroups have finished reading queries and summing unrounded
+    // weights. Pack the rounded weights once, then share across columns.
+    for (var e = t; e < total; e += 256u) {
+        let lo = vec4<f32>(bf16(sc[e]), bf16(sc[e + MOST]), bf16(sc[e + MOST * 2u]), bf16(sc[e + MOST * 3u]));
+        let hi = vec4<f32>(bf16(sc[e + MOST * 4u]), bf16(sc[e + MOST * 5u]), bf16(sc[e + MOST * 6u]), bf16(sc[e + MOST * 7u]));
+        tile[e] = (bitcast<vec4<u32>>(lo) >> vec4<u32>(16u)) | bitcast<vec4<u32>>(hi);
+    }
     workgroupBarrier();
+    if (t >= dim) { return; }
+    // One thread handles columns t and t + 256. Keep the order, even
+    // through a short final group of positions.
+    var acc: Columns;
+    var e = 0u;
+    for (; e + 4u <= total; e += 4u) {
+        acc = add_row(acc, e, t, dim);
+        acc = add_row(acc, e + 1u, t, dim);
+        acc = add_row(acc, e + 2u, t, dim);
+        acc = add_row(acc, e + 3u, t, dim);
+    }
+    for (; e < total; e++) { acc = add_row(acc, e, t, dim); }
+    for (var h = 0u; h < HG; h++) {
+        let y = (tok * heads + g * HG + h) * dim + t;
+        let denom = stat[8u + h];
+        out[y] = bf16(div_signed(component(acc.first, h), denom));
+        if (t + 256u < dim) {
+            out[y + 256u] = bf16(div_signed(component(acc.second, h), denom));
+        }
+    }
+}
 "#
 );
 

@@ -338,10 +338,12 @@ fn deepseek_prompt_attention_subgroups_match_the_workgroup_tree_bit_for_bit() {
     let grid = ((heads / attend::ATTEND_ROWS_HEADS) as u32, tokens as u32, 1);
     for dim in [128, 256, 384, 512] {
         let (q, kv) = (values(tokens * heads * dim), values(rows * dim));
-        for len in [17, rows] {
+        // Include an empty selection, short tails on either side of the
+        // four-position loop boundary, and the largest legal packed tile.
+        for len in [3, 4, 5, 17, 128, rows - 1, rows] {
             let mut picks = vec![u32::MAX; tokens * len];
             for (tok, row) in picks.chunks_exact_mut(len).enumerate() {
-                let visible = [1, 2, 15, 16, 17, 127, len, len][tok];
+                let visible = [0, 1, 2, 15, 16, 127, len, len][tok];
                 for (e, r) in row.iter_mut().take(visible).enumerate() {
                     if tok != 6 || e % 7 != 0 {
                         *r = ((e * 73 + tok * 19) % rows) as u32;
