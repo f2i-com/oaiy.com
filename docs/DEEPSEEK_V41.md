@@ -1099,6 +1099,26 @@ setting for the second); measured again, unpinned then pinned in one session, th
 set fell to 115 GiB unpinned and 102 pinned (Windows did not hold the minimum), the replies 16.7,
 10.9, 15.7, 11.6 tok/s unpinned and 15.7, 11.0, 15.2, 10.3 pinned. It stays off unless asked for.
 
+## DeepSeek-V4.1-Flash-1214 GGUF
+
+In Studio, add the folder containing all seven Q2_K-Fast shards as a language model.
+The first shard contains the metadata and tokenizer. Keep the shards together so the
+loader can find the weights and the shared Engram table. For image input, select the
+matching `mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf` as the vision projector.
+The language model supplies the image router biases. The separate DSpark GGUF
+is optional and the GGUF engine leaves drafting off.
+
+For a standalone server with two GPUs, run
+
+```sh
+oaiy-llm-server --name deepseek-v4.1-flash-1214 --model ./model --devices 0,1 --vision-projector deepseek-v4.1-flash-1214=./model/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf
+```
+
+The 1214 layout stores the n-gram hash parameters in GGUF metadata. Both Engram
+layers use the same `per_layer_token_embd.weight` tensor with global row offsets.
+OAIY reads the selected rows directly from disk. The WebGPU expert kernels handle
+the mixture of Q2_K, Q3_K and Q4_K projections in this quantization.
+
 ## GGUF checkpoints (2026-10-25)
 
 A GGUF of llama.cpp's `deepseek41` layout loads as the checkpoint does (`dsv41::gguf_file`): its

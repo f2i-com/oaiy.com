@@ -1,6 +1,7 @@
 //! DeepSeek-V4.1 from a GGUF: llama.cpp's `deepseek41` layout (as the GSQ-RCO quantizations ship it: their routed
 //! experts in 1- and 2-bit grid types, the trunk in K-quants and Q8_0, the rest BF16 and F32), its Engram tables a GGUF
-//! of their own beside the backbone's shards (`deepseek41-engram`). The tensors are the checkpoint's (its floats the
+//! of their own beside the backbone's shards (`deepseek41-engram`) or a single PLE tensor in the backbone.
+//! The tensors are the checkpoint's (its floats the
 //! safetensors checkpoint's to the bit, its dimensions reversed), so they are served under the names the safetensors
 //! loader asks for ([`open`]: an index of where each lies in the files, nothing read): the trunk's quantized matrices as
 //! GGML blocks ([`crate::dsv41::linear::Weight::Ggml`]), each layer's routed experts as one tensor a projection
@@ -13,7 +14,8 @@ use gguf::GgufFile;
 use oaiy_engine::safetensors::{Dtype, StIndex, TensorInfo};
 use oaiy_engine::{Error, Result};
 
-use crate::dsv41::config::Config;
+use crate::dsv41::config::{gguf_ints, Config};
+use crate::dsv41::engram::HashParams;
 use crate::dsv41::tokenizer::Tokenizer;
 
 /// The backbone's architecture, and the Engram tables' file's.
@@ -57,6 +59,7 @@ pub struct Opened {
     pub config: Config,
     pub tokenizer: Tokenizer,
     pub engram_pad: i64,
+    pub(super) hashes: Option<HashParams>,
 }
 
 /// The name the safetensors loader gives a GGUF tensor of `deepseek41`'s (llama.cpp's names), or None for one it does
@@ -101,6 +104,7 @@ fn renamed(name: &str) -> Option<String> {
         "indexer.k_norm.weight" => "attn.indexer.k_norm.weight",
         "ffn_gate_inp.weight" => "ffn.gate.weight",
         "exp_probs_b.bias" => "ffn.gate.bias",
+        "exp_probs_b_vl.bias" => "ffn.gate.bias_vl",
         "ffn_gate_shexp.weight" => "ffn.shared_experts.w1.weight",
         "ffn_up_shexp.weight" => "ffn.shared_experts.w3.weight",
         "ffn_down_shexp.weight" => "ffn.shared_experts.w2.weight",
@@ -109,7 +113,8 @@ fn renamed(name: &str) -> Option<String> {
         "ffn_down_exps.weight" => "ffn.experts.w2",
         "engram_q.weight" => "engram.q_weight",
         "engram_k.weight" => "engram.k_weight",
-        "engram_wkv.weight" => "engram.wkv.weight",
+        "engram_gate.weight" => "engram.gate.weight",
+        "engram_wkv.weight" | "engram_kv.weight" => "engram.wkv.weight",
         "engram_embd.weight" => "engram.embed.weight",
         _ => return None,
     };
@@ -129,7 +134,23 @@ fn dtype(t: gguf::GgmlType) -> Dtype {
     }
 }
 
-/// The DeepSeek-V4.1 GGUF at `path` (its first shard, or a directory holding its shards and its Engram tables' file).
+/// Offsets in the shared PLE tensor are global, including for the second layer.
+/// Each head owns a consecutive range and their union must cover the table.
+fn check_ple_ranges(offsets: &[i64], sizes: &[i64], rows: u64) -> Result<()> {
+    let mut next = 0i64;
+    for (&offset, &size) in offsets.iter().zip(sizes) {
+        if offset != next || size <= 0 {
+            return Err(Error::Format("invalid DeepSeek PLE head range".into()));
+        }
+        next = next.checked_add(size).ok_or_else(|| Error::Format("PLE row count overflows".into()))?;
+    }
+    if offsets.len() != sizes.len() || next as u64 != rows {
+        return Err(Error::Format("PLE head ranges do not cover the embedding table".into()));
+    }
+    Ok(())
+}
+
+/// The DeepSeek-V4.1 GGUF at `path` (its first shard, or a directory holding its shards).
 pub fn open(path: &Path) -> Result<Opened> {
     let bad = |m: String| Error::Format(format!("{}: {m}", path.display()));
     let first = backbone(path).ok_or_else(|| bad("no DeepSeek-V4.1 GGUF (architecture deepseek41)".into()))?;
@@ -137,22 +158,48 @@ pub fn open(path: &Path) -> Result<Opened> {
     let shards = gguf::reader::split_shard_paths(&first, g.n_shards()).filter(|_| g.n_shards() > 1).unwrap_or_else(|| vec![first.clone()]);
     let tokenizer = Tokenizer::from_gguf(&g)?;
     let config = Config::from_gguf(&g, tokenizer.vocab_size())?;
+    let ple = g.metadata().contains_key("deepseek41.ple.layers");
+    let pad_key = if ple { "deepseek41.engram.pad_token_id" } else { "deepseek41.engram_pad_token_id" };
+    let engram_pad = g.metadata().get(pad_key).map_or(Ok(2), |v| v.as_i64().ok_or_else(|| bad(format!("invalid {pad_key}"))))?;
+    let hashes = if ple {
+        let table = g.tensor_by_name("per_layer_token_embd.weight").ok_or_else(|| bad("missing PLE embedding table".into()))?;
+        if table.shape.len() != 2 || table.shape[0] != config.engram_head_dim as u64 || config.engram_head_dim == 0 {
+            return Err(bad("invalid PLE embedding dimensions".into()));
+        }
+        let offsets = gguf_ints(&g, "ple.head_offsets")?;
+        let primes = gguf_ints(&g, "ple.head_vocab_sizes")?;
+        check_ple_ranges(&offsets, &primes, table.shape[1])?;
+        Some(HashParams {
+            token_map: gguf_ints(&g, "engram.token_map")?,
+            pad: engram_pad,
+            multipliers: gguf_ints(&g, "ple.layer_multipliers")?,
+            primes,
+            offsets,
+        })
+    } else {
+        None
+    };
     let mut tensors = Vec::with_capacity(g.tensors().len() + 2);
     let mut unknown = Vec::new();
     let mut add = |g: &GgufFile, shard_base: usize, tensors: &mut Vec<(String, TensorInfo)>| {
         for t in g.tensors() {
-            let Some(name) = renamed(&t.name) else {
-                unknown.push(t.name.clone());
-                continue;
-            };
             let shape: Vec<usize> = t.shape.iter().rev().map(|&d| d as usize).collect();
             let info = TensorInfo { shard: shard_base + g.shard_of(t), dtype: dtype(t.dtype), shape, start: g.tensor_data_offset(t) as u64, nbytes: t.nbytes() };
-            tensors.push((name, info));
+            if ple && t.name == "per_layer_token_embd.weight" {
+                // Each reader addresses the same file range using the global head offsets.
+                for l in &config.engram_layer_ids {
+                    tensors.push((format!("layers.{l}.engram.embed.weight"), info.clone()));
+                }
+            } else if let Some(name) = renamed(&t.name) {
+                tensors.push((name, info));
+            } else {
+                unknown.push(t.name.clone());
+            }
         }
     };
     add(&g, 0, &mut tensors);
     let mut files = shards;
-    if let Some(tables) = engram_tables(&first) {
+    if let Some(tables) = (!ple).then(|| engram_tables(&first)).flatten() {
         let e = GgufFile::open_streaming(&tables).map_err(|e| bad(format!("its Engram tables: {e}")))?;
         let base = files.len();
         add(&e, base, &mut tensors);
@@ -164,13 +211,22 @@ pub fn open(path: &Path) -> Result<Opened> {
     if !config.engram_layer_ids.is_empty() && !tensors.iter().any(|(n, _)| n.ends_with("engram.embed.weight")) {
         return Err(bad("its Engram tables' GGUF (architecture deepseek41-engram) is not beside it".into()));
     }
-    let engram_pad = g.get_u64(&format!("{ARCH}.engram_pad_token_id")).map_or(2, |v| v as i64);
-    Ok(Opened { index: StIndex::from_parts(files, tensors, Vec::new()), config, tokenizer, engram_pad })
+    Ok(Opened { index: StIndex::from_parts(files, tensors, Vec::new()), config, tokenizer, engram_pad, hashes })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_ple_offsets_never_restart_between_layers() {
+        assert!(check_ple_ranges(&[0, 2, 5, 10], &[2, 3, 5, 7], 17).is_ok());
+        assert!(check_ple_ranges(&[0, 2, 0, 5], &[2, 3, 5, 7], 17).is_err());
+        assert!(check_ple_ranges(&[0, 2], &[2, 3], 4).is_err());
+        assert!(check_ple_ranges(&[0], &[2, 3], 2).is_err());
+        assert!(check_ple_ranges(&[0], &[0], 0).is_err());
+        assert!(check_ple_ranges(&[0, i64::MAX], &[i64::MAX, 1], 1).is_err());
+    }
 
     /// A DeepSeek-V4.1 GGUF (DSV41_GGUF: its directory), its tokenizer against the safetensors checkpoint's
     /// (DSV41_MODEL: a directory with its `tokenizer.json`): the same ids for the tests' long text and for every special
@@ -197,8 +253,21 @@ mod tests {
         }
         // its n-gram hashing the one `oracle.py` wrote for the checkpoint (where its file is beside the tokenizer)
         if let Ok(meta) = StIndex::open_file(&Path::new(&model).join("engram_meta.safetensors")) {
-            for part in ["token_map", "multipliers", "primes", "offsets"] {
-                assert_eq!(opened.index.read_i64(&format!("engram.{part}")).unwrap(), meta.read_i64(part).unwrap(), "the n-gram hashing's {part}");
+            if let Some(h) = opened.hashes {
+                assert_eq!(h.token_map, meta.read_i64("token_map").unwrap());
+                assert_eq!(h.multipliers, meta.read_i64("multipliers").unwrap());
+                assert_eq!(h.primes, meta.read_i64("primes").unwrap());
+                let mut expected = meta.read_i64("offsets").unwrap();
+                let mut base = 0;
+                for (layer, &rows) in expected.chunks_mut(cfg.engram_cols()).zip(&cfg.engram_num_embeddings) {
+                    for offset in layer { *offset += base; }
+                    base += rows as i64;
+                }
+                assert_eq!(h.offsets, expected);
+            } else {
+                for part in ["token_map", "multipliers", "primes", "offsets"] {
+                    assert_eq!(opened.index.read_i64(&format!("engram.{part}")).unwrap(), meta.read_i64(part).unwrap(), "the n-gram hashing's {part}");
+                }
             }
             assert_eq!(meta.read_i64("pad_id").unwrap(), vec![opened.engram_pad]);
         }

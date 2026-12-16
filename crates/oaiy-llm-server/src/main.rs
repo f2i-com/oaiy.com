@@ -92,8 +92,8 @@ const HELP: &str = "Observer: --observer-model FILE.gguf --observer-device auto|
                               it to stack several, each at strength X (default 1)
   --lora-strength NAME=X      strength of NAME's adapters that give none (default 1; -4..4)
   --vision-projector NAME=PATH  GGUF projector, or original Qwen vision directory for Orca;
-                       for DeepSeek-V4.1 a safetensors checkpoint's folder (its own, or
-                       for a GGUF the same model's) whose vision tower it takes
+                       for DeepSeek-V4.1 a matching safetensors checkpoint folder or a
+                       deepseek41v GGUF projector if the model carries image router biases
   --devices-for NAME=0,1  the GPUs for NAME, instead of --devices (a model too big for one)
   --mtp NAME           NAME (a Qwen3.5 GGUF with a multi-token-prediction layer, or
                        Qwen3.8-Flash-Next, on WebGPU) drafts tokens with that layer

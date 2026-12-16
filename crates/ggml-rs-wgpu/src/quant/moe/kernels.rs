@@ -17,6 +17,8 @@ pub(super) enum Kind {
     IQ2_XXS,
     IQ2_XS,
     IQ1_M,
+    Q2_K,
+    Q3_K,
     Q4_K,
     Q5_K,
     Q6_K,
@@ -35,6 +37,8 @@ impl Kind {
             GgmlType::IQ2_XXS => Some(Kind::IQ2_XXS),
             GgmlType::IQ2_XS => Some(Kind::IQ2_XS),
             GgmlType::IQ1_M => Some(Kind::IQ1_M),
+            GgmlType::Q2_K => Some(Kind::Q2_K),
+            GgmlType::Q3_K => Some(Kind::Q3_K),
             GgmlType::Q4_K => Some(Kind::Q4_K),
             GgmlType::Q5_K => Some(Kind::Q5_K),
             GgmlType::Q6_K => Some(Kind::Q6_K),
@@ -54,6 +58,8 @@ impl Kind {
             Kind::IQ2_XXS => "iq2_xxs",
             Kind::IQ2_XS => "iq2_xs",
             Kind::IQ1_M => "iq1_m",
+            Kind::Q2_K => "q2_k",
+            Kind::Q3_K => "q3_k",
             Kind::Q4_K => "q4_k",
             Kind::Q5_K => "q5_k",
             Kind::Q6_K => "q6_k",
@@ -70,6 +76,8 @@ impl Kind {
             Kind::IQ2_XXS => Some((66, 17)),
             Kind::IQ2_XS => Some((74, 19)),
             Kind::IQ1_M => Some((56, 14)),
+            Kind::Q2_K => Some((84, 21)),
+            Kind::Q3_K => Some((110, 28)),
             Kind::Q4_K => Some((144, 36)),
             Kind::Q5_K => Some((176, 44)),
             Kind::Q6_K => Some((210, 53)),
@@ -169,8 +177,8 @@ impl Kind {
                             }
                             out[18] = u16::from_le_bytes([block[0], block[1]]) as u32;
                         }
-                        // (IQ1_M's, Q4_K's and Q5_K's fields lie on words' edges as they are, and Q6_K's but its scale,
-                        // the last two bytes: its bytes, little-endian, the last word padded)
+                        // IQ1_M and the K-quants keep their little-endian layout. Only Q3_K and Q6_K need padding
+                        // after their trailing f16 scale to start the next block on a word boundary.
                         _ => {
                             for (o, c) in out.iter_mut().zip(block.chunks(4)) {
                                 let mut w = [0u8; 4];
@@ -188,7 +196,8 @@ impl Kind {
     pub(super) fn grid(self) -> Option<(&'static [u64], bool)> {
         use ggml_quants::iq_tables as t;
         match self {
-            Kind::F16 | Kind::BF16 | Kind::Q2_0 | Kind::IQ4_NL | Kind::IQ4_XS | Kind::Q8_0 | Kind::Q4_K | Kind::Q5_K | Kind::Q6_K => None,
+            Kind::F16 | Kind::BF16 | Kind::Q2_0 | Kind::IQ4_NL | Kind::IQ4_XS | Kind::Q8_0
+            | Kind::Q2_K | Kind::Q3_K | Kind::Q4_K | Kind::Q5_K | Kind::Q6_K => None,
             Kind::IQ2_S => Some((&t::IQ2S_GRID, false)),
             Kind::IQ2_XXS => Some((&t::IQ2XXS_GRID, false)),
             Kind::IQ2_XS => Some((&t::IQ2XS_GRID, false)),
@@ -213,6 +222,8 @@ impl Kind {
             Kind::IQ4_NL => return W8_IQ4_NL.to_string(),
             Kind::IQ4_XS => return format!("{I8_AND_IQ4_HELPERS}{SUB_IQ4_XS}"),
             Kind::Q8_0 => return W8_Q8_0.to_string(),
+            Kind::Q2_K => return SUB_Q2_K.to_string(),
+            Kind::Q3_K => return SUB_Q3_K.to_string(),
             Kind::Q4_K => return SUB_Q4_K.to_string(),
             Kind::Q5_K => return SUB_Q5_K.to_string(),
             Kind::Q6_K => return SUB_Q6_K.to_string(),
@@ -368,6 +379,67 @@ fn grp(h: Sub, l: u32) -> array<f32, 8> {
     let dl = select(h.s0, h.s1, l >= 2u);
     let v0 = dl * (levels(e, vec4<u32>(0u, 2u, 4u, 6u)) + delta);
     let v1 = dl * (levels(e, vec4<u32>(8u, 10u, 12u, 14u)) + delta);
+    return array<f32, 8>(v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w);
+}
+"#;
+
+const SUB_Q2_K: &str = r#"
+// Q2_K stores one scale/min byte per 16 weights, then two groups of 32 bytes with four 2-bit codes
+// per byte. The last word holds the f16 multipliers for the scales and mins.
+const BLOCK_WORDS: u32 = 21u;
+struct Sub {
+    q: u32,
+    sh: u32,
+    sm0: vec2<f32>,
+    sm1: vec2<f32>,
+}
+fn sub_of(bw: u32, sub: u32) -> Sub {
+    let sc = words[bw + sub / 2u] >> (16u * (sub % 2u));
+    let dm = unpack2x16float(words[bw + 20u]);
+    let sm0 = dm * vec2<f32>(f32(sc & 15u), f32((sc >> 4u) & 15u));
+    let sm1 = dm * vec2<f32>(f32((sc >> 8u) & 15u), f32((sc >> 12u) & 15u));
+    return Sub(bw + 4u + 8u * (sub / 4u), 2u * (sub % 4u), sm0, sm1);
+}
+fn grp(h: Sub, l: u32) -> array<f32, 8> {
+    let sm = select(h.sm0, h.sm1, l >= 2u);
+    let sh = vec4<u32>(0u, 8u, 16u, 24u);
+    let q0 = vec4<f32>((vec4<u32>(words[h.q + 2u * l] >> h.sh) >> sh) & vec4<u32>(3u));
+    let q1 = vec4<f32>((vec4<u32>(words[h.q + 2u * l + 1u] >> h.sh) >> sh) & vec4<u32>(3u));
+    let v0 = sm.x * q0 - sm.y;
+    let v1 = sm.x * q1 - sm.y;
+    return array<f32, 8>(v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w);
+}
+"#;
+
+const SUB_Q3_K: &str = r#"
+// Q3_K prefixes the two-bit codes with a 32-byte high-bit mask. The sixteen scales are six-bit
+// integers biased by 32, with their low nibbles in words 24 and 25 and the high bits in word 26.
+const BLOCK_WORDS: u32 = 28u;
+struct Sub {
+    q: u32,
+    mask: u32,
+    sub: u32,
+    s0: f32,
+    s1: f32,
+}
+fn sub_of(bw: u32, sub: u32) -> Sub {
+    let shift = 16u * (sub % 2u);
+    let lo = words[bw + 24u + (sub / 2u) % 2u] >> (shift + 4u * (sub / 4u));
+    let hi = words[bw + 26u] >> (shift + 2u * (sub / 2u));
+    let sc = (lo & 0x0f0fu) | ((hi & 0x0303u) << 4u);
+    let d = unpack2x16float(words[bw + 27u]).x;
+    return Sub(bw + 8u + 8u * (sub / 4u), bw, sub, d * (f32(sc & 255u) - 32.0), d * (f32(sc >> 8u) - 32.0));
+}
+fn q3_codes(h: Sub, i: u32) -> vec4<f32> {
+    let lo = (words[h.q + i] >> (2u * (h.sub % 4u))) & 0x03030303u;
+    let hi = (words[h.mask + i] >> h.sub) & 0x01010101u;
+    let q = lo | (hi << 2u);
+    return vec4<f32>((vec4<u32>(q) >> vec4<u32>(0u, 8u, 16u, 24u)) & vec4<u32>(7u)) - 4.0;
+}
+fn grp(h: Sub, l: u32) -> array<f32, 8> {
+    let s = select(h.s0, h.s1, l >= 2u);
+    let v0 = s * q3_codes(h, 2u * l);
+    let v1 = s * q3_codes(h, 2u * l + 1u);
     return array<f32, 8>(v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w);
 }
 "#;

@@ -1,7 +1,7 @@
 //! DeepSeek-V4.1's pictures: its vision tower (the ViT and its aligner, [`crate::dsv41::vision::VisionTower`]) and the
 //! spans it makes of a prompt's images, each its delimiters' learned rows around the aligner's rows, in reading order
-//! ([`crate::dsv41::vision::span_rows`]). A checkpoint's tower is its own; a GGUF, which carries none, is given the
-//! folder of the same model's safetensors checkpoint (`--vision-projector`), whose tower and image bias it takes.
+//! ([`crate::dsv41::vision::span_rows`]). A GGUF backbone can use its matching `deepseek41v` projector or take
+//! the tower of the same model's safetensors checkpoint (`--vision-projector`).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -28,9 +28,18 @@ pub(crate) struct Vision {
 }
 
 impl Vision {
-    /// The tower of the checkpoint at `dir` (its `config.json`'s `vision_config`, its `vision.*`, `aligner.*` and
-    /// `image_*` tensors), for a model of `model`'s width.
-    pub(crate) fn load(dir: &Path, model: &Config) -> oaiy_engine::Result<Vision> {
+    /// A GGUF vision projector or a safetensors checkpoint folder, checked against the language model.
+    pub(crate) fn load(path: &Path, model: &Config) -> oaiy_engine::Result<Vision> {
+        let tower = if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gguf")) {
+            VisionTower::load_gguf(path, model.dim)?
+        } else {
+            Self::checkpoint_tower(path, model)?
+        };
+        let delimiters = [tower.start.clone(), tower.newline.clone(), tower.end.clone()];
+        Ok(Vision { cfg: tower.cfg.clone(), host: Some(tower), card: None, delimiters, seen: Vec::new() })
+    }
+
+    fn checkpoint_tower(dir: &Path, model: &Config) -> oaiy_engine::Result<VisionTower> {
         let cfg = Config::load(dir)?;
         if cfg.dim != model.dim || cfg.vocab_size != model.vocab_size || cfg.image_token_id != model.image_token_id {
             return Err(oaiy_engine::Error::Arg(format!(
@@ -44,9 +53,7 @@ impl Vision {
                 model.image_token_id
             )));
         }
-        let tower = VisionTower::load(dir, &cfg)?;
-        let delimiters = [tower.start.clone(), tower.newline.clone(), tower.end.clone()];
-        Ok(Vision { cfg: tower.cfg.clone(), host: Some(tower), card: None, delimiters, seen: Vec::new() })
+        VisionTower::load(dir, &cfg)
     }
 
     /// How its pictures are sized: at most `max_tokens` tokens a picture where that is given and fewer than the

@@ -44,8 +44,7 @@ fn random_grid(next: &mut impl FnMut() -> f32, t: GgmlType, matrices: usize, row
     bytes
 }
 
-/// `matrices` of `rows` by `cols` in a K-quant (Q4_K, Q5_K or Q6_K): every nibble, high bit and scale at random, each
-/// block's own scales small f16s (Q6_K's sixteen int8 ones, some negative).
+/// `matrices` of `rows` by `cols` in a K-quant: every code and sub-block scale at random, with small f16 block scales.
 fn random_k(next: &mut impl FnMut() -> f32, t: GgmlType, matrices: usize, rows: usize, cols: usize) -> Vec<u8> {
     let blocks = matrices * rows * cols / 256;
     let mut bytes = Vec::with_capacity(blocks * t.type_size());
@@ -55,8 +54,13 @@ fn random_k(next: &mut impl FnMut() -> f32, t: GgmlType, matrices: usize, rows: 
             bytes.extend(half::f16::from_f32(0.0004 + 0.0002 * next()).to_bits().to_le_bytes());
             bytes.extend(half::f16::from_f32(0.0004 + 0.0002 * next()).to_bits().to_le_bytes());
             bytes.extend((0..t.type_size() - 4).map(|_| byte(&mut *next)));
+        } else if t == GgmlType::Q2_K {
+            bytes.extend((0..80).map(|_| byte(&mut *next)));
+            bytes.extend(half::f16::from_f32(0.002 + 0.001 * next()).to_bits().to_le_bytes());
+            bytes.extend(half::f16::from_f32(0.003 + 0.001 * next()).to_bits().to_le_bytes());
         } else {
-            bytes.extend((0..208).map(|_| byte(&mut *next)));
+            // Q3_K and Q6_K have a single trailing scale.
+            bytes.extend((0..t.type_size() - 2).map(|_| byte(&mut *next)));
             bytes.extend(half::f16::from_f32(0.0004 + 0.0002 * next()).to_bits().to_le_bytes());
         }
     }
@@ -330,8 +334,25 @@ fn the_grids_are_two_bits_a_weight() {
     }
 }
 
+/// The five pairs of gate/up and down types in the DeepSeek-V4.1-1214 Q2_K-Fast GGUF fit the slot layout.
+/// Each Q3_K block occupies 112 bytes on the device, including its two bytes of padding.
+#[test]
+fn deepseek_k_quant_slot_sizes() {
+    use GgmlType::{Q2_K, Q3_K, Q4_K};
+    let blocks = 5120 * 2304 / 256;
+    for (types, bytes) in [
+        ([Q2_K, Q2_K], 3 * 84),
+        ([Q2_K, Q3_K], 2 * 84 + 112),
+        ([Q2_K, Q4_K], 2 * 84 + 144),
+        ([Q3_K, Q2_K], 2 * 112 + 84),
+        ([Q3_K, Q3_K], 3 * 112),
+    ] {
+        assert_eq!(WgpuBackend::quant_slot_bytes(5120, 2304, types), Some(blocks * bytes), "{types:?}");
+    }
+}
+
 /// Experts in slots ([`QuantSlots`]) are the host's, for layers of DeepSeek-V4.1's GGUF's mixed types (its gate's and
-/// up's type, its down's: 1-bit beside 2-bit grid types), slots written by the queue and in place: three experts'
+/// up's type, its down's: grid types or K-quants), slots written by the queue and in place: three experts'
 /// records (each its three matrices' blocks one after another, as a GGUF's expert record holds them) put in, a step's
 /// jobs of one row and a prompt's of 40 rows made, each against the definition (each matrix decoded whole by
 /// `ggml_quants`; the gate's and up's sums rounded to bf16, clamped at the limit, `silu(gate) * up` rounded to bf16,
@@ -341,7 +362,13 @@ fn experts_in_slots_are_the_hosts() {
     let Ok(b) = WgpuBackend::new(Some(1 << 30)) else { return };
     let (hidden, ff, limit) = (512usize, 256usize, 1.5f32);
     let bf16 = |v: f64| half::bf16::from_f32(v as f32).to_f32() as f64;
-    for (types, mapped) in [([GgmlType::IQ2_XS, GgmlType::IQ1_M], true), ([GgmlType::IQ2_XXS, GgmlType::IQ2_XS], false), ([GgmlType::IQ1_M, GgmlType::IQ2_XXS], true)] {
+    for (types, mapped) in [
+        ([GgmlType::IQ2_XS, GgmlType::IQ1_M], true),
+        ([GgmlType::IQ2_XXS, GgmlType::IQ2_XS], false),
+        ([GgmlType::IQ1_M, GgmlType::IQ2_XXS], true),
+        ([GgmlType::Q2_K, GgmlType::Q3_K], true),
+        ([GgmlType::Q3_K, GgmlType::Q2_K], false),
+    ] {
         let mut next = rng(5 + types[0] as u64);
         let experts = 3usize;
         let bytes = |t: GgmlType, n: usize, k: usize| n * k / 256 * t.type_size();
@@ -354,7 +381,11 @@ fn experts_in_slots_are_the_hosts() {
                 QuantProj { at: 2 * gb, dtype: types[1], k: ff, n: hidden },
             ],
         };
-        let records: Vec<Vec<u8>> = (0..experts).map(|_| [random_grid(&mut next, types[0], 2, ff, hidden), random_grid(&mut next, types[1], 1, hidden, ff)].concat()).collect();
+        let mut matrix = |ty, count, n, k| match ty {
+            GgmlType::Q2_K | GgmlType::Q3_K => random_k(&mut next, ty, count, n, k),
+            _ => random_grid(&mut next, ty, count, n, k),
+        };
+        let records: Vec<Vec<u8>> = (0..experts).map(|_| [matrix(types[0], 2, ff, hidden), matrix(types[1], 1, hidden, ff)].concat()).collect();
         let slots = if mapped { b.quant_slots_mapped(4, hidden, ff, types) } else { b.quant_slots(4, hidden, ff, types) }.expect("room for four slots");
         assert!(slots.fits(&layout));
         let refs: Vec<&[u8]> = records.iter().map(|r| &r[..]).collect();
@@ -577,13 +608,20 @@ fn the_gpus_grid_experts_are_the_hosts() {
     }
 }
 
-/// Q4_K and Q6_K experts (a Q4_K_M GGUF's: Qwen3.5-MoE's and MiniCPM-V 4.7 35B-A3B's) on the GPU are the host's:
+/// K-quant experts (including DeepSeek's Q2_K-Fast and Qwen3.5-MoE's Q4_K_M) on the GPU are the host's:
 /// the f32 kernel's sums and the tensor cores', routed on the host and on the GPU.
 #[test]
 fn the_gpus_k_quant_experts_are_the_hosts() {
     let Ok(b) = WgpuBackend::new(Some(1 << 30)) else { return };
     let (hidden, ff, count, top_k) = (512, 256, 12, 3);
-    for (gu, down) in [(GgmlType::Q4_K, GgmlType::Q4_K), (GgmlType::Q4_K, GgmlType::Q6_K), (GgmlType::Q6_K, GgmlType::Q6_K), (GgmlType::Q5_K, GgmlType::Q5_K)] {
+    for (gu, down) in [
+        (GgmlType::Q2_K, GgmlType::Q3_K),
+        (GgmlType::Q3_K, GgmlType::Q2_K),
+        (GgmlType::Q4_K, GgmlType::Q4_K),
+        (GgmlType::Q4_K, GgmlType::Q6_K),
+        (GgmlType::Q6_K, GgmlType::Q6_K),
+        (GgmlType::Q5_K, GgmlType::Q5_K),
+    ] {
         let data = k_experts(91, hidden, ff, count, gu, down);
         let host = quant_experts_cpu(copy(&data)).unwrap();
         let mut f32s = QuantMoe::try_new(&b, copy(&data), 0).ok().expect("K-quant experts on the GPU");

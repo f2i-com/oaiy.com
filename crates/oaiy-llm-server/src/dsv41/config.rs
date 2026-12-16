@@ -103,6 +103,30 @@ pub struct VisionConfig {
     pub max_wh_ratio: Option<usize>,
 }
 
+/// Both generations of GGUF store counts in integer arrays. The combined
+/// Engram table also uses 64-bit arrays for its hashes and row offsets.
+pub(super) fn gguf_ints(g: &gguf::GgufFile, k: &str) -> Result<Vec<i64>> {
+    use gguf::{Array, Value};
+    let bad = || Error::Format(format!("deepseek41.{k} is not a list of integers in i64 range"));
+    match g.get(&format!("deepseek41.{k}")) {
+        Ok(Value::Array(Array::U32(v))) => Ok(v.iter().map(|&x| i64::from(x)).collect()),
+        Ok(Value::Array(Array::I32(v))) => Ok(v.iter().map(|&x| i64::from(x)).collect()),
+        Ok(Value::Array(Array::U64(v))) => v.iter().map(|&x| i64::try_from(x).map_err(|_| bad())).collect(),
+        Ok(Value::Array(Array::I64(v))) => Ok(v.clone()),
+        _ => Err(bad()),
+    }
+}
+
+/// The PLE layout stores a row count per hash head, in layer order.
+fn ple_rows(layers: usize, ngram: usize, heads: usize, sizes: &[usize]) -> Result<Vec<usize>> {
+    let bad = || Error::Format("invalid DeepSeek PLE head counts or vocabulary sizes".into());
+    let cols = ngram.checked_sub(1).and_then(|n| n.checked_mul(heads)).filter(|&n| n > 0).ok_or_else(bad)?;
+    if layers == 0 || layers.checked_mul(cols) != Some(sizes.len()) || sizes.contains(&0) {
+        return Err(bad());
+    }
+    sizes.chunks_exact(cols).map(|row| row.iter().copied().try_fold(0usize, usize::checked_add).ok_or_else(bad)).collect()
+}
+
 impl Config {
     /// Parse `<model_dir>/config.json`.
     pub fn load(model_dir: &Path) -> Result<Config> {
@@ -213,14 +237,7 @@ impl Config {
         let int = |k: &str| -> Result<usize> { g.get_u64(&key(k)).map(|v| v as usize).map_err(|e| bad(format!("{k}: {e}"))) };
         let num = |k: &str| -> Result<f32> { g.get_f32(&key(k)).map_err(|e| bad(format!("{k}: {e}"))) };
         let list = |k: &str| -> Result<Vec<usize>> {
-            let ints = |v: Vec<i64>| v.into_iter().map(|x| usize::try_from(x).map_err(|_| bad(format!("{k}: a negative count")))).collect::<Result<Vec<_>>>();
-            match g.get(&key(k)) {
-                Ok(Value::Array(Array::U32(v))) => Ok(v.iter().map(|&x| x as usize).collect()),
-                Ok(Value::Array(Array::I32(v))) => ints(v.iter().map(|&x| x as i64).collect()),
-                Ok(Value::Array(Array::U64(v))) => Ok(v.iter().map(|&x| x as usize).collect()),
-                Ok(Value::Array(Array::I64(v))) => ints(v.clone()),
-                _ => Err(bad(format!("{k} is not a list of counts"))),
-            }
+            gguf_ints(g, k)?.into_iter().map(|x| usize::try_from(x).map_err(|_| bad(format!("{k}: invalid count")))).collect()
         };
         let floats = |k: &str| -> Result<Vec<f32>> {
             match g.get(&key(k)) {
@@ -229,7 +246,13 @@ impl Config {
             }
         };
         // numerics the forward pass implements, and nothing else
-        if g.get_str(&key("expert_scoring_func")).ok() != Some("sqrtsoftplus") {
+        // New GGUFs use llama.cpp's numeric SQRT_SOFTPLUS enum. Reject conflicting declarations too.
+        let score = g.metadata().get(&key("expert_scoring_func"));
+        let gate = g.metadata().get(&key("expert_gating_func"));
+        if (score.is_none() && gate.is_none())
+            || score.is_some_and(|s| s.as_str() != Some("sqrtsoftplus"))
+            || gate.is_some_and(|v| v.as_u64() != Some(4))
+        {
             return Err(Error::Unsupported("the GGUF's experts are scored other than by sqrtsoftplus".into()));
         }
         if !g.get_bool(&key("expert_weights_norm")).unwrap_or(false) {
@@ -241,7 +264,17 @@ impl Config {
         if limits.iter().any(|&l| l != swiglu_limit) {
             return Err(Error::Unsupported("the GGUF's layers clamp their SwiGLUs at different limits".into()));
         }
-        let candidate = g.get_u64(&key("attention.candidate_source_layer_id")).ok().map(|v| v as usize);
+        let ple = g.metadata().contains_key(&key("ple.layers"));
+        let engram_layer_ids = list(if ple { "ple.layers" } else { "engram.layer_ids" })?;
+        let engram_max_ngram_size = int(if ple { "ple.ngram_size" } else { "engram_max_ngram_size" })?;
+        let engram_n_heads = int(if ple { "ple.heads_per_ngram" } else { "engram_n_heads" })?;
+        let engram_num_embeddings = if ple {
+            ple_rows(engram_layer_ids.len(), engram_max_ngram_size, engram_n_heads, &list("ple.head_vocab_sizes")?)?
+        } else {
+            list("engram.num_embeddings")?
+        };
+        let source = if ple { "attention.indexer.candidate_source_layer" } else { "attention.candidate_source_layer_id" };
+        let candidate = g.metadata().get(&key(source)).map(|_| int(source)).transpose()?;
         let token = |k: &str, dflt: u32| g.get_u64(&format!("tokenizer.ggml.{k}")).map_or(dflt, |v| v as u32);
         let cfg = Config {
             vocab_size,
@@ -267,22 +300,22 @@ impl Config {
             route_scale: num("expert_weights_scale")?,
             window_size: int("attention.sliding_window")?,
             compress_ratios: list("attention.compress_ratios")?,
-            kv_source_layers: list("kv_source_layer_ids")?,
-            index_source_layers: list("index_source_layer_ids")?,
+            kv_source_layers: list(if ple { "attention.kv_source_layers" } else { "kv_source_layer_ids" })?,
+            index_source_layers: list(if ple { "attention.indexer.source_layers" } else { "index_source_layer_ids" })?,
             index_n_heads: int("attention.indexer.head_count")?,
             index_head_dim: int("attention.indexer.key_length")?,
             index_topk: int("attention.indexer.top_k")?,
             candidate_source_layer: candidate,
-            candidate_topk_blocks: int("attention.candidate_topk_blocks")?,
-            candidate_block_size: int("attention.candidate_block_size")?,
+            candidate_topk_blocks: int(if ple { "attention.indexer.candidate_top_k_blocks" } else { "attention.candidate_topk_blocks" })?,
+            candidate_block_size: int(if ple { "attention.indexer.candidate_block_size" } else { "attention.candidate_block_size" })?,
             hc_mult: int("hyper_connection.count")?,
             hc_sinkhorn_iters: int("hyper_connection.sinkhorn_iterations")?,
             hc_eps: num("hyper_connection.epsilon")?,
-            engram_layer_ids: list("engram.layer_ids")?,
-            engram_num_embeddings: list("engram.num_embeddings")?,
-            engram_max_ngram_size: int("engram_max_ngram_size")?,
-            engram_n_heads: int("engram_n_heads")?,
-            engram_head_dim: int("engram_head_dim")?,
+            engram_layer_ids,
+            engram_num_embeddings,
+            engram_max_ngram_size,
+            engram_n_heads,
+            engram_head_dim: int(if ple { "embedding_length_per_layer_input" } else { "engram_head_dim" })?,
             bos_token_id: token("bos_token_id", 0),
             eos_token_id: token("eos_token_id", 1),
             image_token_id: 129264,
@@ -304,7 +337,7 @@ impl Config {
         if self.compress_ratios.len() < self.n_layers {
             return bad(format!("{} compress_ratios for {} layers", self.compress_ratios.len(), self.n_layers));
         }
-        if !(self.n_heads * self.head_dim).is_multiple_of(self.o_groups) || self.rope_head_dim > self.head_dim {
+        if self.o_groups == 0 || !self.n_heads.checked_mul(self.head_dim).is_some_and(|n| n.is_multiple_of(self.o_groups)) || self.rope_head_dim > self.head_dim {
             return bad("head geometry does not divide".into());
         }
         if self.engram_layer_ids.len() != self.engram_num_embeddings.len() {
@@ -392,5 +425,14 @@ mod tests {
     fn rejects_unimplemented_scoring() {
         let src = br#"{"text_config": {"scoring_func": "softmax", "topk_method": "noaux_tc", "hidden_act": "silu"}}"#;
         assert!(matches!(Config::parse(src), Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn ple_sizes_are_grouped_by_layer_and_checked() {
+        assert_eq!(ple_rows(2, 3, 2, &[2, 3, 5, 7, 11, 13, 17, 19]).unwrap(), [17, 60]);
+        assert!(ple_rows(2, 3, 2, &[2, 3, 5, 7]).is_err());
+        assert!(ple_rows(1, 2, 1, &[0]).is_err());
+        assert!(ple_rows(1, 1, 8, &[]).is_err());
+        assert!(ple_rows(1, 3, 1, &[usize::MAX, 1]).is_err());
     }
 }

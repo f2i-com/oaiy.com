@@ -199,12 +199,12 @@ impl Model {
     /// Engram precompute from `engram_meta`.
     pub fn load(model_dir: &Path, engram_meta: &Path, opts: &ModelOptions) -> Result<Model> {
         // (a GGUF of the checkpoint: its tensors under the same names, its hyperparameters its metadata's)
-        let (cfg, idx, engram_pad) = match crate::dsv41::gguf_file::backbone(model_dir) {
+        let (cfg, idx, engram_pad, hashes) = match crate::dsv41::gguf_file::backbone(model_dir) {
             Some(_) => {
                 let opened = crate::dsv41::gguf_file::open(model_dir)?;
-                (opened.config, opened.index, Some(opened.engram_pad))
+                (opened.config, opened.index, Some(opened.engram_pad), opened.hashes)
             }
-            None => (Config::load(model_dir)?, StIndex::open(model_dir)?, None),
+            None => (Config::load(model_dir)?, StIndex::open(model_dir)?, None, None),
         };
         if opts.max_seq == 0 || !opts.max_seq.is_multiple_of(2) {
             return Err(Error::Arg("max_seq must be a positive even number".into()));
@@ -223,9 +223,14 @@ impl Model {
         for l in 0..cfg.n_layers {
             let rope = if cfg.ratio(l) > 0 { rope_compress.clone() } else { rope_window.clone() };
             let p = format!("layers.{l}");
+            let mut moe = Moe::load(&idx, l)?;
+            let image_bias = format!("{p}.ffn.gate.bias_vl");
+            if engram_pad.is_some() && idx.get(&image_bias).is_some() {
+                moe.set_image_bias(load_vec(&idx, &image_bias)?)?;
+            }
             layers.push(Layer {
                 attn: Attention::load(&idx, &cfg, l, rope)?,
-                moe: Moe::load(&idx, l)?,
+                moe,
                 attn_norm: load_vec(&idx, &format!("{p}.attn_norm.weight"))?,
                 ffn_norm: load_vec(&idx, &format!("{p}.ffn_norm.weight"))?,
                 hc_attn: HcParams::load(&idx, &p, "attn")?,
@@ -242,8 +247,9 @@ impl Model {
             norm: load_vec(&idx, "norm.weight")?,
             head: Weight::load(&idx, "head")?,
             // (a GGUF carries its n-gram hashing beside its weights)
-            hasher: match engram_pad {
-                Some(pad) if idx.get("engram.token_map").is_some() => NgramHasher::from_index(&idx, "engram.", pad, &cfg, opts.max_seq)?,
+            hasher: match (hashes, engram_pad) {
+                (Some(params), _) => NgramHasher::new(params, &cfg, opts.max_seq)?,
+                (_, Some(pad)) if idx.get("engram.token_map").is_some() => NgramHasher::from_index(&idx, "engram.", pad, &cfg, opts.max_seq)?,
                 _ => NgramHasher::load(engram_meta, &cfg, opts.max_seq)?,
             },
             layers,
@@ -824,7 +830,7 @@ impl Model {
     }
 
     /// Each layer's correction bias for an image's tokens (`layers.<l>.ffn.gate.bias_vl`) from `idx`: the checkpoint's
-    /// own, or (a GGUF's, which carries none) the folder its vision tower is read from.
+    /// own, or for older GGUFs the folder their vision tower is read from.
     pub fn load_image_bias(&mut self, idx: &StIndex) -> Result<()> {
         for (l, ly) in self.layers.iter_mut().enumerate() {
             ly.moe.set_image_bias(load_vec(idx, &format!("layers.{l}.ffn.gate.bias_vl"))?)?;

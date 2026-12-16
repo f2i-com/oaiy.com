@@ -535,7 +535,7 @@ impl Engine {
         // The prompt as states know it: its pictures' tokens told apart by their bytes (`super::vision::keyed`), so a
         // state is read on from only for the same pictures (their spans made once that is known, below).
         if !job.images.is_empty() && self.vision.is_none() {
-            return Err(oaiy_engine::Error::Arg("this DeepSeek-V4.1 reads no pictures here: no vision tower is loaded for it (--vision-projector NAME=DIR, its checkpoint's folder or, for a GGUF, the same model's)".into()));
+            return Err(oaiy_engine::Error::Arg("DeepSeek-V4.1 has no vision tower loaded. Use --vision-projector NAME=PATH with the matching deepseek41v GGUF or safetensors checkpoint folder.".into()));
         }
         self.model.set_images(Vec::new());
         let keyed = (!job.images.is_empty()).then(|| super::vision::keyed(&job.prompt, &job.images));

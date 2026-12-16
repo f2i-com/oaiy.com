@@ -363,7 +363,9 @@ pub fn make_attention_kernels(b: &WgpuBackend) {
         ("exl3-rmsnorm-host", NORM_AS_HOST),
     ];
     for (name, source) in kernels {
-        b.gpu.named_pipeline_wide(name, || source.to_string());
+        // Warm the exact layout dispatch_wide selects. The named pipeline cache
+        // otherwise returns a writable binding 7 even for a read-only dispatch.
+        b.gpu.wide_pipeline_auto(name, source);
     }
 }
 

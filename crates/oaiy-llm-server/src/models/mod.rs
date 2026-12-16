@@ -1560,8 +1560,8 @@ impl Models {
                 Err(why) => self.say(format!("the expert cache could not be kept resident: {why}")),
             }
         }
-        // Its vision tower and the router's image bias, where it is given a folder to take them from
-        // (`--vision-projector`): its own checkpoint's, or for a GGUF the same model's safetensors checkpoint. Asked
+        // A GGUF projector relies on the backbone's image biases. A safetensors
+        // checkpoint can also supply them for older backbones. Asked
         // for, not by default: the tower takes 1.9 GB of a card's room the held experts would have. One that does not
         // load is said, and the model reads text alone.
         let vision_dir = o.vision.then(|| o.vision_projectors.get(&spec.name).cloned()).flatten();
@@ -1569,7 +1569,12 @@ impl Models {
             Some(dir) => {
                 let loading = std::time::Instant::now();
                 let loaded = crate::engines::dsv41_portable::vision::Vision::load(dir, &model.cfg).and_then(|vision| {
-                    model.load_image_bias(&crate::dsv41::safetensors::StIndex::open(dir)?)?;
+                    if !model.reads_images() {
+                        if dir.is_file() {
+                            return Err(oaiy_engine::Error::Format("a GGUF vision projector needs image router biases in the backbone".into()));
+                        }
+                        model.load_image_bias(&crate::dsv41::safetensors::StIndex::open(dir)?)?;
+                    }
                     Ok(vision)
                 });
                 match loaded {

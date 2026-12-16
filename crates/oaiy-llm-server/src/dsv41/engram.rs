@@ -33,16 +33,22 @@ use crate::dsv41::safetensors::{Dtype, StIndex};
 /// Marks a position that takes no part in an n-gram (image tokens).
 const DEAD: i64 = -1;
 
+/// The same precompute comes from tensors in older checkpoints and metadata
+/// arrays in GGUFs with per-layer embeddings (PLE).
+pub(super) struct HashParams {
+    pub token_map: Vec<i64>,
+    pub pad: i64,
+    /// `[engram layer][max_ngram]`
+    pub multipliers: Vec<i64>,
+    /// `[engram layer][max_ngram - 1][heads]`
+    pub primes: Vec<i64>,
+    /// `[engram layer][cols]`
+    pub offsets: Vec<i64>,
+}
+
 /// Rolling n-gram hasher with the token history of the current sequence.
 pub struct NgramHasher {
-    token_map: Vec<i64>,
-    pad: i64,
-    /// `[engram layer][max_ngram]`
-    multipliers: Vec<i64>,
-    /// `[engram layer][max_ngram - 1][heads]`
-    primes: Vec<i64>,
-    /// `[engram layer][cols]`
-    offsets: Vec<i64>,
+    params: HashParams,
     n_layers: usize,
     max_ngram: usize,
     heads: usize,
@@ -70,27 +76,28 @@ impl NgramHasher {
     /// The precompute as `m` serves it (`{prefix}token_map`, `{prefix}multipliers`, `{prefix}primes`,
     /// `{prefix}offsets`), the pad token `pad`: `oracle.py`'s file's, or a GGUF's (which carries it beside the weights).
     pub fn from_index(m: &StIndex, prefix: &str, pad: i64, cfg: &Config, max_seq: usize) -> Result<NgramHasher> {
-        let (n_layers, max_ngram, heads) = (cfg.engram_layer_ids.len(), cfg.engram_max_ngram_size, cfg.engram_n_heads);
-        let h = NgramHasher {
+        let params = HashParams {
             token_map: m.read_i64(&format!("{prefix}token_map"))?,
             pad,
             multipliers: m.read_i64(&format!("{prefix}multipliers"))?,
             primes: m.read_i64(&format!("{prefix}primes"))?,
             offsets: m.read_i64(&format!("{prefix}offsets"))?,
-            n_layers,
-            max_ngram,
-            heads,
-            cache: vec![0; max_seq],
         };
-        let cols = (max_ngram - 1) * heads;
-        if h.multipliers.len() != n_layers * max_ngram
-            || h.primes.len() != n_layers * cols
-            || h.offsets.len() != n_layers * cols
-            || h.token_map.len() < cfg.vocab_size
+        Self::new(params, cfg, max_seq)
+    }
+
+    pub(super) fn new(params: HashParams, cfg: &Config, max_seq: usize) -> Result<NgramHasher> {
+        let (n_layers, max_ngram, heads) = (cfg.engram_layer_ids.len(), cfg.engram_max_ngram_size, cfg.engram_n_heads);
+        let cols = max_ngram.checked_sub(1).and_then(|n| n.checked_mul(heads));
+        if !cols.is_some_and(|n| n > 0 && n.checked_mul(n_layers) == Some(params.primes.len()))
+            || n_layers.checked_mul(max_ngram) != Some(params.multipliers.len())
+            || params.offsets.len() != params.primes.len()
+            || params.token_map.len() < cfg.vocab_size
+            || params.primes.iter().zip(&params.offsets).any(|(&p, &o)| p <= 0 || o < 0 || p.checked_add(o).is_none())
         {
-            return Err(Error::Format("engram_meta shapes do not match config.json".into()));
+            return Err(Error::Format("invalid Engram hash parameters for this model".into()));
         }
-        Ok(h)
+        Ok(NgramHasher { params, n_layers, max_ngram, heads, cache: vec![0; max_seq] })
     }
 
     pub fn cols(&self) -> usize {
@@ -113,7 +120,7 @@ impl NgramHasher {
             return Err(Error::Arg("sequence longer than the n-gram history".into()));
         }
         for (slot, &id) in self.cache.iter_mut().zip(ids) {
-            *slot = *self.token_map.get(id as usize).ok_or_else(|| Error::Arg(format!("token {id} outside the vocabulary")))?;
+            *slot = *self.params.token_map.get(id as usize).ok_or_else(|| Error::Arg(format!("token {id} outside the vocabulary")))?;
         }
         Ok(())
     }
@@ -126,7 +133,7 @@ impl NgramHasher {
             return Err(Error::Arg("image mask length differs from the tokens'".into()));
         }
         for (i, &id) in ids.iter().enumerate() {
-            let c = *self.token_map.get(id as usize).ok_or_else(|| Error::Arg(format!("token {id} outside the vocabulary")))?;
+            let c = *self.params.token_map.get(id as usize).ok_or_else(|| Error::Arg(format!("token {id} outside the vocabulary")))?;
             self.cache[start_pos + i] = if image.is_some_and(|m| m[i]) { DEAD } else { c };
         }
         let cols = self.cols();
@@ -138,17 +145,17 @@ impl NgramHasher {
             for (shift, tok) in tokens.iter_mut().enumerate() {
                 let src = self.cache[pos.saturating_sub(shift)];
                 blocked |= pos < shift || src == DEAD;
-                *tok = if blocked { self.pad } else { src };
+                *tok = if blocked { self.params.pad } else { src };
             }
             for l in 0..self.n_layers {
-                let mult = &self.multipliers[l * self.max_ngram..(l + 1) * self.max_ngram];
+                let mult = &self.params.multipliers[l * self.max_ngram..(l + 1) * self.max_ngram];
                 let mut rolling = tokens[0].wrapping_mul(mult[0]);
                 for n in 1..self.max_ngram {
                     rolling ^= tokens[n].wrapping_mul(mult[n]);
                     for h in 0..self.heads {
                         let c = (n - 1) * self.heads + h;
-                        let prime = self.primes[l * cols + c];
-                        out.push(rolling.rem_euclid(prime) + self.offsets[l * cols + c]);
+                        let prime = self.params.primes[l * cols + c];
+                        out.push(rolling.rem_euclid(prime) + self.params.offsets[l * cols + c]);
                     }
                 }
             }
@@ -327,13 +334,22 @@ impl Engram {
 
     pub fn load(idx: &StIndex, cfg: &Config, layer: usize) -> Result<Engram> {
         let p = format!("layers.{layer}.engram");
-        let q = idx.read_f32(&format!("{p}.q_weight"))?;
-        let k = idx.read_f32(&format!("{p}.k_weight"))?;
+        let gate = format!("{p}.gate.weight");
+        let qk = if idx.get(&gate).is_some() {
+            idx.read_f32(&gate)?
+        } else {
+            let q = idx.read_f32(&format!("{p}.q_weight"))?;
+            let k = idx.read_f32(&format!("{p}.k_weight"))?;
+            q.iter().zip(&k).map(|(a, b)| a * b).collect()
+        };
+        if cfg.dim.checked_mul(HC) != Some(qk.len()) {
+            return Err(Error::Format(format!("{p}: unexpected gate size")));
+        }
         Ok(Engram {
             hash_index: cfg.engram_layer_ids.iter().position(|&l| l == layer).ok_or_else(|| Error::Arg(format!("layer {layer} has no engram")))?,
             table: Table::open(idx, layer, cfg.engram_head_dim)?,
             wkv: Weight::load(idx, &format!("{p}.wkv"))?,
-            qk: q.iter().zip(&k).map(|(a, b)| a * b).collect(),
+            qk,
         })
     }
 

@@ -30,6 +30,9 @@ use crate::dsv41::linear::load_vec;
 use crate::dsv41::ops::{rmsnorm, silu};
 use crate::dsv41::safetensors::StIndex;
 
+#[cfg(feature = "webgpu")]
+mod gguf_projector;
+
 /// Token types, as the reference numbers them.
 pub const TEXT: i8 = -1;
 pub const IMAGE_START: i8 = 0;

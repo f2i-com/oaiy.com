@@ -239,6 +239,21 @@ fn measure_slots_decode_call() {
     time("6 experts in 3 pools, a call", &|| drop(Exl3Slots::forward_many(&parts, 10.0)));
 }
 
+#[test]
+fn deepseek_rope_runs_after_attention_warmup() {
+    let Some(b) = backend() else { return };
+    make_attention_kernels(&b);
+    let steps = [
+        ProgramStep::Input(&[1.0, 2.0, 3.0, 4.0]),
+        ProgramStep::Input(&[0.0, 1.0]),
+        ProgramStep::Input(&[1.0, 0.0]),
+        ProgramStep::Input(&[0.0]),
+        ProgramStep::Rope { x: 0, rows: 1, stride: 4, at: 0, half: 2, cos: 1, sin: 2, pos: 3, word: 0, inverse: false },
+    ];
+    let got = run_program(&b, &steps, &[(0, 0, 4)]).expect("the precompiled RoPE kernel runs");
+    assert_eq!(got[0], [-2.0, 1.0, 3.0, 4.0]);
+}
+
 /// A program run again and again (its later runs replayed from its first's recording)
 /// reads each run's own inputs: each run's two parts the definitions of that run's values, the second read after the
 /// first.
