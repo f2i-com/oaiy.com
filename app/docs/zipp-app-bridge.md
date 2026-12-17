@@ -29,7 +29,7 @@ given instead; from v0.0.35 it carries none, so the two pins move together). Sof
 v0.0.23, v0.0.21 with v0.0.24, v0.0.22 with v0.0.25, v0.0.23 with v0.0.26, v0.0.24 with v0.0.27, v0.0.25 and v0.0.26
 with v0.0.29, v0.0.27 to v0.0.31 with v0.0.32, and v0.0.32 to v0.0.38 with v0.0.33. SoftN v0.0.39 through
 v0.0.47 use ZIPP v0.0.35, v0.0.48 uses ZIPP v0.0.36, v0.0.49–v0.0.50 use ZIPP v0.0.37, v0.0.52 uses ZIPP v0.0.41, v0.0.53–v0.0.54 use ZIPP v0.0.42, v0.0.55 uses ZIPP v0.0.44, v0.0.56–v0.0.57 use ZIPP v0.0.45, and v0.0.58 uses ZIPP v0.0.48.
-[SoftN v0.0.61](https://github.com/f2i-com/softn.com/releases/tag/v0.0.61) and the OAIY Agent share the
+[SoftN v0.0.62](https://github.com/f2i-com/softn.com/releases/tag/v0.0.62) and the OAIY Agent share the
 `javascript-python-base` module from [ZIPP v0.0.50](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.50).
 
 ## The API (zipp-wasm)
