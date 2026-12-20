@@ -97,6 +97,47 @@ describe('speaking what the agent writes', () => {
     expect(said).toEqual(['Great!', 'Let me look that up.', 'We have Friday free.']);
   });
 
+  it('does not replay the entire callback after a tool, but can answer the caller again', async () => {
+    const said: string[] = [];
+    const speech = new Speech(async (text) => void said.push(text));
+    const callback = 'Your callback number is 0491570006.';
+    for (const afterTool of [false, true, false]) {
+      speech.begin(afterTool);
+      speech.push(callback);
+      speech.flush();
+    }
+    await speech.done;
+    expect(said).toEqual([callback, callback]);
+    const turns: Turn[] = [
+      { role: 'user', text: 'Caller: Yes.' },
+      { role: 'assistant', text: callback, calls: [{ id: 'r', name: 'remember', input: {} }] },
+      { role: 'tool', results: [{ id: 'r', name: 'remember', content: 'Done', isError: false }] },
+      { role: 'assistant', text: callback, calls: [] },
+      { role: 'user', text: 'Caller: Could you repeat that?' },
+      { role: 'assistant', text: callback, calls: [] },
+    ];
+    tidyReplies(turns);
+    expect(turns[3]).toMatchObject({ text: '' });
+    expect(turns[5]).toMatchObject({ text: callback });
+  });
+
+  it('thanks the caller once per reply, including in the history', async () => {
+    const said: string[] = [];
+    const speech = new Speech(async (text) => void said.push(text));
+    const turns: Turn[] = [];
+    for (const text of ['Thanks Joe. The team will check. Thanks, Joe!', 'Thanks Joe.']) {
+      turns.push({ role: 'user', text: 'Caller: Yes.' }, { role: 'assistant', text, calls: [] });
+      speech.begin();
+      speech.push(text);
+      speech.flush();
+    }
+    await speech.done;
+    expect(said).toEqual(['Thanks Joe.', 'The team will check.', 'Thanks Joe.']);
+    tidyReplies(turns);
+    expect(turns[1]).toMatchObject({ text: 'Thanks Joe. The team will check.' });
+    expect(turns[3]).toMatchObject({ text: 'Thanks Joe.' });
+  });
+
   it("the call's replies are read back as the caller heard them: no line twice, no run of fillers", () => {
     const turns: Turn[] = [
       { role: 'user', text: 'Caller: A lawn mowing appointment.' },
@@ -133,6 +174,16 @@ describe('speaking what the agent writes', () => {
     expect(promisesBooking('Let me get you in touch with the owner.')).toBe(false);
     expect(promisesBooking('Let me get that message down for the owner.')).toBe(false);
     expect(promisesBooking("I'll pass your message on to the owner.")).toBe(false);
+    expect(promisesBooking("I'll note your order for pickup at seven.")).toBe(false);
+    expect(promisesBooking("I'll book a table for Friday as well as noting the order.")).toBe(true);
+  });
+
+  it('a new booking or a new call ends the previous order context', () => {
+    const note = "I'll note that down for Friday.";
+    const turns: Turn[] = [{ role: 'user', text: 'Caller [Jo]: An order to go, please.\nCaller [Jo]: Three.' }];
+    expect(promisesBooking(note, turns)).toBe(false);
+    expect(promisesBooking(note, [...turns, { role: 'user', text: 'Caller: Can I also reserve a table?' }])).toBe(true);
+    expect(promisesBooking(note, [...turns, { role: 'user', text: '[OAIY] 📞 A call from Jo', automatic: true }])).toBe(true);
   });
 
   it('a reply in quotation marks is said without them', () => {
@@ -1051,6 +1102,37 @@ describe('a phone call answered by the agent', () => {
     }
   });
 
+  it('waits for a slow live check with one neutral line and never asks for the supplied time again', async () => {
+    const instructions = '[FormLogic Appointments v1: b6f3d456-ad38-4d5e-9137-108011118762]\n[Appointment service: Flooring consultation | 30]';
+    const slot = { date: '2026-12-21', time: '11:00' };
+    const callId = 'call_slow_check';
+    fakeProvider('openai', [{ calls: [{ name: 'check_appointment', input: slot }] }]);
+    const { sessions, calls, desktop } = setup();
+    let started!: () => void, release!: () => void;
+    const checking = new Promise<void>(resolve => { started = resolve; });
+    const waiting = new Promise<void>(resolve => { release = resolve; });
+    desktop.callTool = async () => {
+      started();
+      await waiting;
+      return { ok: true, output: { ...slot, service: 'Flooring consultation', minutes: 30, status: 'available' } } as never;
+    };
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const session = await sessions.callEvent({ type: 'call.started', callId, from: '+61491570006', instructions });
+      await sessions.callEvent({ type: 'call.caller', callId, text: 'A flooring consultation Monday at 11 AM please.' });
+      await checking;
+      await vi.advanceTimersByTimeAsync(4000);
+      await session!.speech!.done;
+      expect(calls).toEqual([['say', callId, 'One moment, please.']]);
+    } finally {
+      vi.useRealTimers();
+      release();
+    }
+    await settled(sessions);
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toEqual(['say', callId, expect.stringContaining('11 AM for 30 minutes is available')]);
+  });
+
   it('a call that failed says why in its record; one that just ended does not', async () => {
     fakeProvider('openai', []);
     const { sessions } = setup();
@@ -1134,6 +1216,293 @@ describe('a phone call answered by the agent', () => {
     await settled(sessions);
     expect(calls.filter((c) => c[0] === 'request_appointment')).toHaveLength(3);
     expect(fake.bodies).toHaveLength(6);
+  });
+
+  it.each(['available', 'unavailable'])('checks a missed tomorrow request before speaking any offer (%s)', async status => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(2026, 11, 20, 23, 58));
+    try {
+      const instructions = '[FormLogic Appointments v1: b6f3d456-ad38-4d5e-9137-108011118762]\n[Appointment service: Flooring consultation | 30]';
+      const slot = { date: '2026-12-21', time: '11:00', service: 'Flooring consultation', minutes: 30 };
+      const callId = 'call_missed_check';
+      const fake = fakeProvider('openai', [
+        { text: 'Tomorrow at noon is free. Would you like me to book that?' },
+        { calls: [{ name: 'book_appointment', input: { ...slot, callerName: 'Jane', agreementPhrase: 'yes' } }] },
+      ]);
+      const { sessions, calls, desktop } = setup();
+      desktop.callTool = async (id, name, input) => {
+        calls.push([name, id, input]);
+        return { ok: true, output: { ...slot, status: name === 'lookup_business_data' ? status : 'booked' } } as never;
+      };
+      const call = await sessions.callEvent({ type: 'call.started', callId, from: '+61491570006', instructions });
+      await sessions.callEvent({ type: 'call.caller', callId,
+        text: 'Hello my name is Jane and I would like to book a flooring consultation tomorrow at 11 in the morning.' });
+      await settled(sessions);
+      expect(calls).toEqual([
+        ['lookup_business_data', callId, { question: 'Appointment availability', appointment: slot }],
+        ['say', callId, status === 'available'
+          ? 'Monday the twenty first of December at 11 AM for 30 minutes is available for your Flooring consultation appointment. Would you like me to book that appointment?'
+          : 'That time is unavailable. What other day or time would suit?'],
+      ]);
+      expect(JSON.stringify(call!.agent.turns)).not.toContain('noon is free');
+      expect(fake.bodies).toHaveLength(1);
+      await sessions.callEvent({ type: 'call.caller', callId, text: 'Yes, please book it.' });
+      await settled(sessions);
+      expect(calls.filter(([name]) => name === 'request_appointment')).toHaveLength(status === 'available' ? 1 : 0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not pass on a stray confirmation question without a checked time', async () => {
+    const instructions = '[FormLogic Appointments v1: b6f3d456-ad38-4d5e-9137-108011118762]\n[Appointment service: Flooring consultation | 30]';
+    const callId = 'call_ambiguous';
+    fakeProvider('openai', [{ text: 'I need to check that with the team. Would you like me to book that?' }]);
+    const { sessions, calls } = setup();
+    const call = await sessions.callEvent({ type: 'call.started', callId, from: '+61491570006', instructions });
+    await sessions.callEvent({ type: 'call.caller', callId, text: 'Book a flooring consultation tomorrow at ten or eleven in the morning.' });
+    await settled(sessions);
+    expect(calls).toEqual([['say', callId, 'What day and start time would you like for your appointment?']]);
+    expect(JSON.stringify(call!.agent.turns)).not.toContain('Would you like me to book that?');
+  });
+
+  it('books only the fixed appointment service on its live desk and keeps generic and dog tools out', async () => {
+    const instructions = '[FormLogic Appointments v1: b6f3d456-ad38-4d5e-9137-108011118762]\n[Appointment service: Fitting | 25]';
+    const slot = { date: '2026-12-21', time: '11:00' };
+    const service = 'Fitting', minutes = 25;
+    const fake = fakeProvider('openai', [
+      { text: 'That time is free!', calls: [{ name: 'check_appointment', input: slot }] },
+      { text: 'Your hire is confirmed!', calls: [{ name: 'book_appointment', input: { ...slot, callerName: 'Anna', agreementPhrase: 'yes' } }] },
+      { text: 'Your vehicle is ready for pickup.' },
+    ]);
+    const { sessions, calls, desktop } = setup();
+    desktop.callTool = async (id, name, args) => {
+      calls.push([name, id, args]);
+      return { ok: true, output: { ...slot, service, minutes, status: name === 'lookup_business_data' ? 'available' : 'booked' } } as never;
+    };
+    const callId = 'call_service';
+    await sessions.callEvent({ type: 'call.started', callId, from: '+61491570006', instructions });
+    await sessions.callEvent({ type: 'call.caller', callId, text: 'Anna here, I need a fitting appointment on Monday at eleven.' });
+    await settled(sessions);
+    expect(JSON.stringify(fake.bodies[0].tools)).not.toMatch(/request_appointment|lookup_business_data|calendar|read_file|remember|dog_walk/);
+    expect(JSON.stringify(fake.bodies[0].tools)).toContain('book_appointment');
+    expect(JSON.stringify(fake.bodies[0].messages)).toContain('Fitting appointments lasting 25 minutes');
+    const readback = 'Monday the twenty first of December at 11 AM for 25 minutes';
+    expect(calls).toEqual([
+      ['lookup_business_data', callId, { question: 'Appointment availability', appointment: { ...slot, service, minutes } }],
+      ['say', callId, readback + ' is available for your Fitting appointment. Would you like me to book that appointment?'],
+    ]);
+    await sessions.callEvent({ type: 'call.caller', callId, text: 'Yes, please book it.' });
+    await settled(sessions);
+    expect(calls.slice(2)).toEqual([
+      ['request_appointment', callId, { callerName: 'Anna', service, ...slot, agreementPhrase: 'Yes, please book it.', appointment: { minutes, notes: '' } }],
+      ['say', callId, 'Your appointment for Fitting is booked for ' + readback + '.'],
+    ]);
+    await sessions.callEvent({ type: 'call.caller', callId, text: 'Can I pick it up then?' });
+    await settled(sessions);
+    expect(calls.at(-1)).toEqual(['say', callId, expect.stringContaining('only arrange an appointment')]);
+  });
+
+  it('checks and books a walk synchronously on the opted-in desk only, with a verified spoken readback', async () => {
+    const instructions = '[FormLogic Dog Walking v1: b6f3d456-ad38-4d5e-9137-108011118762]\nYou are the receptionist.';
+    const slot = { date: '2026-12-21', time: '11:00', minutes: 30 };
+    const check = { ...slot, dogName: 'Charlie' };
+    const details = { ...check, callerName: 'Joe', suburb: 'Newtown', agreementPhrase: 'Yes, please.', notes: 'Keep on lead' };
+    const fake = fakeProvider('openai', [
+      { text: 'That time is free. You are booked!', calls: [{ name: '"check_dog_walk"', input: check }] },
+      { text: 'Great! Let me book that.', calls: [{ name: 'book_dog_walk', input: details }] },
+      { text: 'Hello again.' },
+    ]);
+    const { sessions, calls, desktop } = setup();
+    desktop.callTool = async (id: string, name: string, args: unknown) => {
+      calls.push([name, id, args]);
+      return { ok: true, output: { ...slot, status: name === 'lookup_business_data' ? 'available' : 'booked' } } as never;
+    };
+    const from = '+61491570006';
+    const callId = 'call_auto_walk';
+    const session = await sessions.callEvent({ type: 'call.started', callId, from, instructions });
+    await sessions.callEvent({ type: 'call.caller', callId, text: 'Joe here in Newtown. A 30 minute walk for Charlie on Monday at eleven please. Keep on lead.' });
+    await settled(sessions);
+    const readback = 'Monday the twenty first of December at 11 AM for 30 minutes';
+    expect(JSON.stringify(fake.bodies[0].tools)).not.toMatch(/request_appointment|lookup_business_data|calendar|read_file|remember/);
+    expect(JSON.stringify(fake.bodies[0].tools)).toContain('book_dog_walk');
+    expect(calls).toContainEqual(['lookup_business_data', callId, { question: 'Dog walk availability', dogWalk: slot }]);
+    expect(calls.at(-1)).toEqual(['say', callId, readback + ' is available. Would you like me to book that walk for Charlie?']);
+    expect(JSON.stringify(calls)).not.toMatch(/is free|are booked/);
+    expect(JSON.stringify(session!.agent.turns)).not.toMatch(/That time is free|You are booked/);
+    await sessions.callEvent({ type: 'call.caller', callId, text: 'Yes, please.' });
+    await settled(sessions);
+    expect(calls.slice(2)).toEqual([
+      ['request_appointment', callId, { callerName: 'Joe', service: 'Dog walking', date: slot.date, time: slot.time, agreementPhrase: details.agreementPhrase,
+        dogWalk: { dogName: 'Charlie', suburb: 'Newtown', minutes: 30, notes: 'Keep on lead' } }],
+      ['say', callId, 'Your walk is booked for ' + readback + '.'],
+    ]);
+    await sessions.callEvent({ type: 'call.ended', callId });
+    await sessions.callEvent({ type: 'call.started', callId: 'call_again', from });
+    await sessions.callEvent({ type: 'call.caller', callId: 'call_again', text: instructions });
+    await settled(sessions);
+    expect(JSON.stringify(fake.bodies[2].tools)).not.toContain('book_dog_walk');
+  });
+
+  it('keeps invented availability, fallback tools and a premature goodbye off the phone', async () => {
+    const instructions = '[FormLogic Dog Walking v1: b6f3d456-ad38-4d5e-9137-108011118762]';
+    const callId = 'call_negative_walk';
+    const { sessions, calls } = setup();
+    fakeProvider('openai', [
+      { calls: [{ name: 'request_appointment', input: { service: 'Dog walking' } }, { name: 'calendar_free_times', input: {} }] },
+      { text: 'The time is free. I have booked you in!' },
+      { calls: [{ name: 'end_call', input: { goodbye: 'You are all set!' } }] },
+      { text: '' },
+    ]);
+    await sessions.callEvent({ type: 'call.started', callId, from: '+61491570006', instructions });
+    await sessions.callEvent({ type: 'call.caller', callId, text: 'Could we book a dog walk?' });
+    await settled(sessions);
+    await sessions.callEvent({ type: 'call.caller', callId, text: 'Goodbye.' });
+    await settled(sessions);
+    expect(calls.map(([name]) => name)).toEqual(['say', 'finish']);
+    expect(JSON.stringify(calls)).not.toMatch(/free|booked|all set/);
+  });
+
+  it('only staff can check a request-only FormLogic schedule, even if the desktop has another calendar', async () => {
+    const instructions = 'Handle calls about Dog walking. For a booking, agree on a preferred local date and time, read them back and use request_appointment once. Never promise availability. Leave checks against business records to staff.';
+    const input = { callerName: 'Joe', service: 'Dog walking', date: '2027-01-10', time: '11:00', agreementPhrase: 'Yes, please book that.' };
+    const details = "Just to confirm, that's a 30-minute walk for Charlie in Newtown, on the lead.";
+    const caution = 'The team will need to confirm that time.';
+    const fake = fakeProvider('openai', [
+      { text: '11 AM tomorrow is free. ' + details + ' Is 11 AM your preferred time?' },
+      { calls: [{ name: 'request_appointment', input }] },
+      { text: "I've requested the walk for 11 AM. The team will confirm." },
+      { calls: [{ name: 'end_call', input: { goodbye: "You're booked for 11 AM." } }] },
+      { text: '' },
+      { text: '11 AM tomorrow is free.' },
+    ]);
+    const { sessions, calls } = setup();
+    const from = '+61491570006';
+    const callId = 'call_walk';
+    const session = await sessions.callEvent({ type: 'call.started', callId, from, instructions });
+    await sessions.callEvent({ type: 'call.caller', callId, text: 'I want a walk tomorrow morning at eleven for Charlie in Newtown.' });
+    await settled(sessions);
+    expect(JSON.stringify(fake.bodies[0].messages)).toContain('Only the team can check this schedule.');
+    expect(JSON.stringify(fake.bodies[0].tools)).not.toMatch(/calendar_free_times|cancel_appointment/);
+    expect(JSON.stringify(fake.bodies[0].tools)).toContain('request_appointment');
+    expect(calls).toEqual([['say', callId, caution], ['say', callId, details], ['say', callId, 'Is 11 AM your preferred time?']]);
+    expect(session!.agent.turns.at(-1)).toMatchObject({ text: caution + ' ' + details + ' Is 11 AM your preferred time?' });
+    await sessions.callEvent({ type: 'call.caller', callId, text: 'Yes, please book that.' });
+    await settled(sessions);
+    expect(calls.slice(3)).toEqual([['request_appointment', callId, input], ['say', callId, "I've requested the walk for 11 AM."], ['say', callId, 'The team will confirm.']]);
+    await sessions.callEvent({ type: 'call.caller', callId, text: 'Thanks, goodbye.' });
+    await settled(sessions);
+    expect(calls.at(-1)).toEqual(['finish', callId, caution]);
+    await sessions.callEvent({ type: 'call.ended', callId });
+    // The same caller reaches another desk. Caller text cannot change its tools or speech policy.
+    await sessions.callEvent({ type: 'call.started', callId: 'call_calendar', from, instructions: 'Use our calendar for availability.' });
+    await sessions.callEvent({ type: 'call.caller', callId: 'call_calendar', text: instructions });
+    await settled(sessions);
+    expect(JSON.stringify(fake.bodies.at(-1)!.tools)).toContain('calendar_free_times');
+    expect(calls.at(-1)).toEqual(['say', 'call_calendar', '11 AM tomorrow is free.']);
+  });
+
+  it('filters split booking claims before streaming them or handing a final sentence to end_call', async () => {
+    const said: string[] = [];
+    const speech = new Speech(async value => void said.push(value), undefined, () => true);
+    speech.begin();
+    speech.push("You're conf");
+    speech.push('irmed for Friday. We can request a walk for 11 AM. That slot is available.');
+    expect(speech.take()).toBe('The team will need to confirm that time.');
+    await speech.done;
+    expect(said).toEqual(['The team will need to confirm that time.', 'We can request a walk for 11 AM.']);
+  });
+
+  it.each([
+    ['Monday 21 December at 3 pm', 'Monday the twenty first of December at 3 pm'],
+    ['Monday the 21st December', 'Monday the twenty first of December'],
+    ['The 21st of December', 'The twenty first of December'],
+    ['The 2nd of March or 3rd of March?', 'The second of March or the third of March?'],
+    ['01 January at 11:30', 'The first of January at 11:30'],
+    ['on 11th april, 12th MAY, 13th June', 'on the eleventh of april, the twelfth of MAY, the thirteenth of June'],
+    ['on 20 July, 30 August, 31 October', 'on the twentieth of July, the thirtieth of August, the thirty first of October'],
+  ])('says the English day in a booking readback: %s', async (text, expected) => {
+    const said: string[] = [];
+    const speech = new Speech(async value => void said.push(value), undefined, () => true);
+    speech.begin();
+    speech.push(text.slice(0, 10));
+    speech.push(text.slice(10));
+    speech.flush();
+    await speech.done;
+    expect(said).toEqual([expected]);
+  });
+
+  it('leaves other desks, non-dates and appointment tool inputs alone', async () => {
+    const plain = 'Call 0491570006 at 11:21. Up to 3 may join. Check 31 February or 31 April.';
+    const input = { callerName: 'Joe', service: 'Dog walking', date: '2026-12-21', time: '15:00', agreementPhrase: 'Monday 21 December at 3 pm' };
+    fakeProvider('openai', [
+      { calls: [{ name: 'request_appointment', input }] },
+      { text: plain },
+      { text: 'Monday 21 December at 3 pm.' },
+    ]);
+    const { sessions, calls } = setup();
+    const instructions = 'Use request_appointment once. Never promise availability. Leave checks against business records to staff.';
+    await sessions.callEvent({ type: 'call.started', callId: 'walk_date', from: '0491570006', instructions });
+    await sessions.callEvent({ type: 'call.caller', callId: 'walk_date', text: input.agreementPhrase });
+    await settled(sessions);
+    expect(calls[0]).toEqual(['request_appointment', 'walk_date', input]);
+    expect(calls.slice(1).map(c => c[2]).join(' ')).toBe(plain);
+    await sessions.callEvent({ type: 'call.ended', callId: 'walk_date' });
+    await sessions.callEvent({ type: 'call.started', callId: 'other_date', from: '0491570006', instructions: 'Take pickup orders.' });
+    await sessions.callEvent({ type: 'call.caller', callId: 'other_date', text: 'What is the pickup time?' });
+    await settled(sessions);
+    expect(calls.at(-1)).toEqual(['say', 'other_date', 'Monday 21 December at 3 pm.']);
+  });
+
+  it('an order with a pickup time and a correction never prompts the agent to make an appointment', async () => {
+    const fake = fakeProvider('openai', [
+      { text: 'Two veggie pizzas for pickup at seven. Is that right?' },
+      { text: "I'll note that down for the team to confirm." },
+      { calls: [{ name: 'end_call', input: { goodbye: 'Thanks, bye!' } }] },
+      { text: 'Done.' },
+    ]);
+    const { sessions, calls } = setup();
+    const callId = 'call_takeaway';
+    const call = await sessions.callEvent({
+      type: 'call.started', callId, from: '+61491570006', instructions: 'Take food order requests for staff review.',
+    });
+    await sessions.callEvent({ type: 'call.caller', callId, text: 'Can I order two veggie pizzas for pickup at 7 pm?' });
+    await settled(sessions);
+    await sessions.callEvent({ type: 'call.caller', callId, text: 'Actually make it three, please.' });
+    await settled(sessions);
+    expect(call!.bookingNudged).toBe(false);
+    expect(fake.bodies).toHaveLength(2);
+    await sessions.callEvent({ type: 'call.caller', callId, text: 'Thanks, bye.' });
+    await settled(sessions);
+    expect(calls.filter(([name]) => name !== 'say')).toEqual([['finish', callId, 'Thanks, bye!']]);
+    expect(JSON.stringify(fake.bodies[2].messages)).toContain('Actually make it three');
+  });
+
+  it('a brief forbidding appointments stops the tool and reminder only for that call', async () => {
+    const booking = { callerName: 'Jo', service: 'Pickup', date: '2027-02-20', time: '19:00', agreementPhrase: 'Seven please.' };
+    const fake = fakeProvider('openai', [
+      { calls: [{ name: 'request_appointment', input: booking }] },
+      { text: "I'll note that down for the team." },
+      { calls: [{ name: 'request_appointment', input: { ...booking, service: 'Dog walk' } }] },
+      { text: "I've requested the walk." },
+    ]);
+    const { sessions, calls } = setup();
+    const from = '+61491570006';
+    const instructions = 'Take pickup requests. Do not place orders, accept payment or create appointments.';
+    const call = await sessions.callEvent({ type: 'call.started', callId: 'call_pizza', from, instructions });
+    await sessions.callEvent({ type: 'call.caller', callId: 'call_pizza', text: 'Three pizzas for 7 pm. Seven please.' });
+    await settled(sessions);
+    expect(calls.filter(([name]) => name === 'request_appointment')).toHaveLength(0);
+    expect(call!.bookingNudged).toBe(false);
+    expect(fake.bodies).toHaveLength(2);
+    await sessions.callEvent({ type: 'call.ended', callId: 'call_pizza' });
+    const next = await sessions.callEvent({ type: 'call.started', callId: 'call_walk', from });
+    expect(next!.brief).toBeUndefined();
+    await sessions.callEvent({ type: 'call.caller', callId: 'call_walk', text: 'Book a dog walk at 7 pm. Seven please.' });
+    await settled(sessions);
+    expect(calls.filter(([name]) => name === 'request_appointment')).toEqual([
+      ['request_appointment', 'call_walk', { ...booking, service: 'Dog walk' }],
+    ]);
   });
 
   it('a booking promised but not requested: the agent is told once, and requests it', async () => {

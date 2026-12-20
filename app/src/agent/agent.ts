@@ -53,7 +53,7 @@ export type { AskUserHandler, UserQuestionAnswer, UserQuestionItem, UserQuestion
 export type { PlanReviewDecision, PlanReviewRequest } from './planMode';
 
 export type AgentEvent =
-  | { type: 'text'; delta: string }
+  | { type: 'text'; delta: string; readback?: true }
   | { type: 'thinking'; delta: string }
   /** Stream faulted mid-flight and fell back to a non-streaming request: clear partial streamed text/thought/draft. */
   | { type: 'stream_reset' }
@@ -709,6 +709,13 @@ export interface AgentOptions {
   instructions?: string | (() => string);
   /** Tools of this conversation only (a text-message thread's reply, flows made tools), each with what it does; a function when they change. */
   sessionTools?: SessionTool[] | (() => SessionTool[]);
+  /** A call with a dedicated booking service uses only its tools, with the service's exact readback when provided. */
+  callService?: () => {
+    tools: SessionTool[];
+    takeReply: () => string | undefined;
+    /** Replace an unsupported verbal offer with a safe question or an availability read. */
+    missedCheck: (text: string) => string | ToolCall | undefined;
+  } | undefined;
   /** Flows in front of the agent's tools (made so in the flow editor); a function when they change. */
   toolHooks?: ToolHook[] | (() => ToolHook[]);
   /**
@@ -1465,13 +1472,15 @@ export class Agent {
 
   /** This conversation's own tools, as they are now. */
   private get sessionToolList(): SessionTool[] {
+    const service = this.options.callService?.();
+    if (service) return service.tools;
     const t = this.options.sessionTools;
     return (typeof t === 'function' ? t() : t) ?? [];
   }
 
   /** The flows in front of a tool, as they are now. */
   private hooksFor(tool: string): { before?: ToolHook; instead?: ToolHook } {
-    if (UNHOOKED.has(tool)) return {};
+    if (UNHOOKED.has(tool) || this.options.callService?.()) return {};
     const h = this.options.toolHooks;
     const all = (typeof h === 'function' ? h() : h) ?? [];
     return { before: all.find((x) => x.tool === tool && x.mode === 'before'), instead: all.find((x) => x.tool === tool && x.mode === 'instead') };
@@ -1722,6 +1731,8 @@ export class Agent {
 
   /** Every tool this agent may use, listed or found. Memoized on VFS revision + session/media state to avoid repeated tree walks per step. */
   private get usable(): ToolSpec[] {
+    const service = this.options.callService?.();
+    if (service) return service.tools.map((t) => t.spec);
     // A sub-agent gets its list from its parent, media tools and the conversation's own tools included (a call, a short
     // list of its own). Its own session tools join only those the list lacks (one that came since): a task listed each of
     // them twice, and a provider that wants each name once (Anthropic) refuses that.
@@ -4386,6 +4397,18 @@ ${personInstructionsText(own)}` : ''}`;
         const reply = await this.request(provider, emit, signal);
         this.streamed = '';
         emit({ type: 'usage', usage: reply.usage });
+        const service = this.options.callService?.();
+        if (service && !reply.calls.length && !this.inbox.length && !signal?.aborted) {
+          // A model can describe a check without issuing one. Route a safe
+          // recovery through the normal tool path so its result is heard and
+          // recorded exactly like any other live availability check.
+          const recovery = service.missedCheck(reply.text);
+          if (recovery !== undefined) {
+            reply.anthropicContent = undefined;
+            if (typeof recovery === 'string') reply.text = recovery;
+            else reply.calls = [recovery];
+          }
+        }
         // Guarantee every tool call carries a unique ID across this reply and prior turns so colliding server IDs
         // (e.g. reused `call_0` or same-tick local IDs) cannot overwrite results in wellFormed(), repair, or compaction.
         if (reply.calls.length) {
@@ -4419,6 +4442,16 @@ ${personInstructionsText(own)}` : ''}`;
                 return b;
               });
             }
+          }
+        }
+        // Some local providers include the quotes around a function name.
+        // Normalize structured calls only, and only to the service's own names.
+        if (service && reply.calls.length) {
+          // The call service speaks its own outcome. No model preamble is played or kept as spoken.
+          reply.text = '';
+          for (const call of reply.calls) {
+            const name = /^(["'`])([a-z_]+)\1$/.exec(call.name.trim())?.[2];
+            if (name && service.tools.some((t) => t.spec.name === name)) call.name = name;
           }
         }
         if (reply.text.trim() || reply.calls.length > 0) emptyThinkNudged = false;
@@ -4828,6 +4861,14 @@ ${personInstructionsText(own)}` : ''}`;
           }
         }
         this.turns.push({ role: 'tool', results });
+        // Avoid another inference (and a guessed outcome) between a live result and the caller hearing it.
+        const readback = service?.takeReply();
+        if (readback) {
+          this.turns.push({ role: 'assistant', text: readback, calls: [] });
+          emit({ type: 'text', delta: readback, readback: true });
+          emit({ type: 'done', text: readback, steps: step });
+          return;
+        }
         if (stop) {
           emitDeliverables();
           emit({ type: 'error', message: stop });
