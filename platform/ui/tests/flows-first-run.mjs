@@ -26,6 +26,9 @@ try {
     await page.setViewportSize({ width: 320, height: 640 });
     await button('Toggle the flows rail').click();
     await button('Collapse the flows panel').waitFor();
+    // The accessible dialog moves focus on the next animation frame. Wait
+    // for it to actually receive keyboard input before sending Escape.
+    await editor.locator('[data-testid="flows-rail"]:focus-within').waitFor({ timeout: 5000 });
     await page.keyboard.press('Escape');
     await button('Collapse the flows panel').waitFor({ state: 'hidden' });
     await button('Open example flow').click();
