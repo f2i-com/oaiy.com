@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { AokieDownloads } from './AokieDownloads';
 import { Check, Download, FileArchive, FolderOpen, Link2, Loader2, Package, Plug, ShieldCheck, Sparkles } from 'lucide-react';
 import {
   agentPreferences,
@@ -573,6 +574,7 @@ function CatalogCard({
             {entry.needs && <span className="setup-chip is-need">Needs: {entry.needs}</span>}
           </div>
         )}
+        {!installed && chosen && entry.id === 'aokie' && !entry.source.path && <AokieDownloads />}
         {!installed && chosen && (
           <FolderInstall compact initial={entry.source.path ?? ''} hint={entry.source.path ? `Found on this computer.` : catalogNote(entry.source)} onInstalled={onInstalled} expectId={entry.id} />
         )}

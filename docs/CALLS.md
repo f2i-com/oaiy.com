@@ -15,9 +15,10 @@ phone ── Bluetooth ── Aokie ── formlogic.realtime (24 kHz PCM16) ─
                                                         Agent page → Front desk → the call's sub-agent
 ```
 
-**Services → OAIY Voice** lets you switch between Standard (GPU with a reference
-clip) and [Lightweight CPU](../platform/desktop/docs/lightweight-voice.md)
-(English recognition and a preset neural voice). The call protocol stays the same.
+**Services → OAIY Voice** offers Standard (GPU with a reference clip) and
+[lightweight speech](../platform/desktop/docs/lightweight-voice.md) (English recognition and Serena).
+Lightweight WebGPU falls back to CPU separately for recognition and synthesis.
+Choose Lightweight CPU to keep GPU memory free. The call protocol stays the same.
 
 ## Always listening
 

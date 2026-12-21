@@ -96,9 +96,9 @@ afterEach(() => {
 });
 
 describe('Voice engine selection', () => {
-  const voice = (voiceBackend: string, status = 'stopped') => ({
+  const voice = (voiceBackend: string, status = 'stopped', extra: Record<string, unknown> = {}) => ({
     ...SNAPSHOT,
-    services: [service({ id: 'oaiy-voice', name: 'OAIY Voice', category: 'Speech', voiceBackend, status, installable: true, installed: voiceBackend === 'standard' })],
+    services: [service({ id: 'oaiy-voice', name: 'OAIY Voice', category: 'Speech', voiceBackend, status, installable: true, installed: voiceBackend === 'standard', ...extra })],
   });
   const options = () => host.querySelectorAll<HTMLInputElement>('input[name="voice-backend"]');
 
@@ -115,6 +115,52 @@ describe('Voice engine selection', () => {
     expect(text()).toContain('Install');
     await act(async () => options()[0].click());
     expect(backendMock).toHaveBeenLastCalledWith('standard');
+  });
+
+  it('offers WebGPU independently of the CUDA picker and lets the user choose CPU instead', async () => {
+    listMock.mockResolvedValueOnce(voice('standard')).mockResolvedValue(voice('webgpu', 'stopped', { gpu: 1 }));
+    await mount();
+    expect(options()).toHaveLength(3);
+    await act(async () => options()[2].click());
+    expect(backendMock).toHaveBeenCalledWith('webgpu');
+    expect(options()[2].checked).toBe(true);
+    expect(host.querySelector('.service-gpu-select')).toBeNull();
+    expect(text()).toContain('Automatic CPU fallback');
+    expect(text()).toContain('WebGPU runtime');
+    expect(text()).toContain('Install');
+    await act(async () => options()[1].click());
+    expect(backendMock).toHaveBeenLastCalledWith('cpu');
+  });
+
+  it.each([
+    ['webgpu', 'webgpu', 'WebGPU', 'WebGPU'],
+    ['webgpu', 'cpu', 'WebGPU', 'CPU fallback'],
+    ['cpu', 'webgpu', 'CPU fallback', 'WebGPU'],
+    ['cpu', 'cpu', 'CPU fallback', 'CPU fallback'],
+  ])('reports recognition on %s and synthesis on %s from the running service', async (stt, tts, heard, spoken) => {
+    listMock.mockResolvedValue(voice('webgpu', 'running', { installed: true, voiceDevices: { stt, tts } }));
+    await mount();
+    expect(Array.from(host.querySelectorAll('.voice-devices span'), el => el.textContent))
+      .toEqual([`Speech to text ${heard}`, `Text to speech ${spoken}`]);
+    expect(text().includes('retry WebGPU')).toBe(stt === 'cpu' || tts === 'cpu');
+    await act(async () => options()[1].click());
+    expect(backendMock).not.toHaveBeenCalled();
+  });
+
+  it.each(['webgpu', 'cpu'])('protects %s from export and warns that uninstall removes shared models', async backend => {
+    listMock.mockResolvedValue(voice(backend, 'stopped', { installed: true, uninstallable: true }));
+    await mount();
+    await act(async () => host.querySelector<HTMLButtonElement>('.more-button')!.click());
+    const items = Array.from(document.querySelectorAll<HTMLButtonElement>('.more-menu [role="menuitem"]'));
+    expect(items.some(b => b.textContent?.startsWith('Export'))).toBe(false);
+    expect(items.some(b => b.textContent?.startsWith('Reinstall'))).toBe(backend === 'webgpu');
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    try {
+      await act(async () => items.find(b => b.textContent?.startsWith('Uninstall'))!.click());
+      expect(confirm).toHaveBeenCalledWith(expect.stringContaining('shared CPU and WebGPU files'));
+    } finally {
+      confirm.mockRestore();
+    }
   });
 
   it('keeps a running voice engine locked', async () => {

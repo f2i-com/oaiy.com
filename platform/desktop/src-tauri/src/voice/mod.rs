@@ -680,8 +680,9 @@ fn voice_error(status: StatusCode, code: &str, message: impl Into<String>) -> ax
 }
 
 async fn voices_list(State(hub): State<VoiceHub>) -> Json<Value> {
+    let engine = hub.inner.engines.call_voice_info();
     Json(json!({"voices": voices::list(), "chosen": voices::chosen(), "greetingDelayMs": voices::greeting_delay_ms(),
-        "cpuVoice": hub.inner.engines.uses_cpu_voice().then_some("Serena")}))
+        "cpuVoice": (engine["preset"] == true).then_some("Serena"), "engine": engine}))
 }
 
 async fn call_settings() -> Json<Value> {
@@ -752,7 +753,7 @@ struct TryLine {
 
 /// A line spoken in a voice, as a WAV, to hear it before choosing it.
 async fn voice_try(State(hub): State<VoiceHub>, Path(name): Path<String>, body: Option<Json<TryLine>>) -> axum::response::Response {
-    if !(name == "Serena" && hub.inner.engines.uses_cpu_voice()) && !voices::list().iter().any(|v| v.name.eq_ignore_ascii_case(&name)) {
+    if !(name == "Serena" && hub.inner.engines.call_voice_info()["preset"] == true) && !voices::list().iter().any(|v| v.name.eq_ignore_ascii_case(&name)) {
         return voice_error(StatusCode::NOT_FOUND, "no_voice", format!("no voice called {name:?}"));
     }
     let text = body.and_then(|b| b.0.text).map(|t| t.trim().to_string()).filter(|t| !t.is_empty());

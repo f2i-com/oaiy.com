@@ -1187,7 +1187,13 @@ export default function App() {
               />
             )}
             {view === 'calendar' && <CalendarPanel onOpenHours={() => setView('hours')} />}
-            {view === 'hours' && <HoursPanel onOpenCalendar={() => setView('calendar')} phonePage={phonePage && { where: phonePage.where, open: () => setView(phonePage.view as View) }} />}
+            {view === 'hours' && (
+              <HoursPanel
+                onOpenCalendar={() => setView('calendar')}
+                onOpenServices={() => setView('services')}
+                phonePage={phonePage && { where: phonePage.where, open: () => setView(phonePage.view as View) }}
+              />
+            )}
             {view === 'contacts' && <ContactsPanel open={contactToOpen} onOpened={() => setContactToOpen(null)} />}
             {view === 'messages' && (
               <MessagesPanel

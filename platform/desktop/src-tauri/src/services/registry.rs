@@ -90,8 +90,13 @@ const BUILTIN_TEMPLATES: &[(&str, &str)] = &[
 ];
 
 const BUILTIN_SCRIPTS: &[(&str, &str)] = &[
-    // Both the installer and the server for the optional CPU voice backend.
+    // Lightweight speech service and WebGPU hosts for the pinned releases.
+    // Reserve these names to prevent imported services from supplying code.
     ("voice-cpu.mjs", include_str!("../../resources/scripts/voice-cpu.mjs")),
+    ("voice-assets.mjs", include_str!("../../resources/scripts/voice-assets.mjs")),
+    ("voice-webgpu.mjs", include_str!("../../resources/scripts/voice-webgpu.mjs")),
+    ("voice-stt.mjs", include_str!("../../resources/scripts/voice-stt.mjs")),
+    ("voice-tts.mjs", include_str!("../../resources/scripts/voice-tts.mjs")),
     // (Python install is now native Rust — see Python::install_runtime in
     // services/python.rs — so there's no install-python.ps1 to seed.)
     (
@@ -212,8 +217,8 @@ const RESTART_QUIET_SECS: i64 = 60;
 #[derive(Clone)]
 pub struct ServiceRuntime {
     pub template: ServiceTemplate,
-    /// Keep the owner's template intact while its CPU alternative is selected.
-    standard_voice: Option<Box<ServiceTemplate>>,
+    /// Keep the owner's template intact while a lightweight engine is selected.
+    voice_override: Option<Box<voice_backend::VoiceOverride>>,
     pub status: ServiceStatus,
     pub error: Option<String>,
     pub runner: Option<Arc<Runner>>,
@@ -258,7 +263,7 @@ impl ServiceRuntime {
         let port = template.default_port;
         Self {
             template,
-            standard_voice: None,
+            voice_override: None,
             status: ServiceStatus::Stopped,
             error: None,
             runner: None,
@@ -275,6 +280,11 @@ impl ServiceRuntime {
         if self.status != s || self.error != error {
             self.last_status_change = Utc::now();
         }
+        if s != ServiceStatus::Running {
+            if let Some(voice) = &mut self.voice_override {
+                voice.devices = None;
+            }
+        }
         self.status = s;
         self.error = error;
     }
@@ -286,6 +296,8 @@ pub struct ServiceSnapshot {
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voice_backend: Option<VoiceBackend>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    voice_devices: Option<voice_backend::VoiceDevices>,
     pub name: String,
     pub description: String,
     pub category: String,
@@ -320,6 +332,33 @@ pub struct ServiceSnapshot {
     /// The user ticked "start this with the app". Drives the checkbox on the
     /// card; independent of whether it happens to be running right now.
     pub autostart: bool,
+}
+
+/// Probe outside the registry lock. Discard answers if a stop/start or
+/// engine switch changed the service while the request was in flight.
+pub struct HealthTarget {
+    id: String,
+    url: String,
+    timeout_secs: u64,
+    last_status_change: DateTime<Utc>,
+}
+
+pub struct HealthResult {
+    target: HealthTarget,
+    ok: bool,
+    devices: Option<voice_backend::VoiceDevices>,
+}
+
+impl HealthTarget {
+    pub async fn check(self, client: &reqwest::Client) -> HealthResult {
+        let response = client.get(&self.url)
+            .timeout(Duration::from_secs(self.timeout_secs.min(10)))
+            .send().await.ok().filter(|r| r.status().is_success());
+        let devices = response.as_ref()
+            .filter(|_| self.id == crate::voice::engines::STT_SERVICE)
+            .and_then(|r| voice_backend::VoiceDevices::from_headers(r.headers()));
+        HealthResult { target: self, ok: response.is_some(), devices }
+    }
 }
 
 /// Result of `ensure_by_port` — surfaced to oaiy-web so it can tell the
@@ -1625,7 +1664,7 @@ impl Registry {
         }
         for svc in self.services.values() {
             // Node can already be present without either of the speech models.
-            if svc.voice_backend() == Some(VoiceBackend::Cpu) {
+            if svc.lightweight_backend().is_some() {
                 continue;
             }
             let Some(marker) = self.install_marker_path(&svc.template, svc.port) else {
@@ -1930,6 +1969,7 @@ impl Registry {
             .map(|s| ServiceSnapshot {
                 id: s.template.id.clone(),
                 voice_backend: s.voice_backend(),
+                voice_devices: s.voice_override.as_ref().and_then(|v| v.devices),
                 name: s.template.name.clone(),
                 description: s.template.description.clone(),
                 category: s.template.category.clone(),
@@ -1983,6 +2023,7 @@ impl Registry {
             snap.pid = None;
             snap.started_at = None;
             snap.gpu = None;
+            snap.voice_devices = None;
             snap.node = service.template.node.as_ref().map(|n| {
                 let mut n = n.clone();
                 if let Some(bt) = &n.body_template {
@@ -2161,9 +2202,9 @@ impl Registry {
         // separator, try ${binDir} first, fall back to PATH lookup
         // (which Command::spawn does naturally).
         let raw_cmd = os_fix_path(substitute(&run_spec.command, &ctx));
-        let resolved_cmd = if self.is_cpu_voice(id) {
+        let resolved_cmd = if let Some(backend) = self.services[id].lightweight_backend() {
             if !self.run_installed(&self.services[id].template, port) {
-                return Err("Install Lightweight CPU under Services → OAIY Voice first.".into());
+                return Err(format!("Install {} under Services → OAIY Voice first.", backend.label()));
             }
             self.voice_node()?
         } else if raw_cmd.contains(std::path::is_separator) {
@@ -2383,6 +2424,11 @@ impl Registry {
                 if let Some(installer) = &svc.installer {
                     if let Some(code) = installer.check_exited() {
                         if code == 0 {
+                            // WebGPU also installed the CPU fallback. Run both markers
+                            // through the same path checks as all other installs.
+                            if let Some(marker) = svc.voice_override.as_ref().and_then(|v| v.cpu_marker.clone()) {
+                                mark_installed.push((svc.port, marker));
+                            }
                             if let Some(marker) = svc.template.installed_marker.clone() {
                                 mark_installed.push((svc.port, marker));
                             }
@@ -2512,14 +2558,14 @@ impl Registry {
         }
     }
 
-    /// Snapshot of (service id, resolved health URL) pairs for every
+    /// Snapshot of the health URL and service generation for every
     /// service that's currently Running AND has a health template. The
     /// background health ticker uses this — it walks the list outside
     /// the lock, hits each URL, then folds results back in via
     /// `apply_health_results`. Keeping the lock-time short matters
     /// because users hit /api/services constantly and we don't want a
     /// slow check blocking the UI.
-    pub fn health_targets(&self) -> Vec<(String, String, u64)> {
+    pub fn health_targets(&self) -> Vec<HealthTarget> {
         let mut out = Vec::new();
         for (id, svc) in &self.services {
             // Probe Running services (to catch a real failure) AND Errored ones
@@ -2535,7 +2581,10 @@ impl Registry {
             }
             let Some(spec) = &svc.template.health else { continue };
             let url = spec.url.replace("${port}", &svc.port.to_string());
-            out.push((id.clone(), url, spec.timeout_secs));
+            out.push(HealthTarget {
+                id: id.clone(), url, timeout_secs: spec.timeout_secs,
+                last_status_change: svc.last_status_change,
+            });
         }
         out
     }
@@ -2544,11 +2593,17 @@ impl Registry {
     /// previously (wrongly) Errored — e.g. faulted while its model was still
     /// loading. A failure only faults a Running service AFTER its startup grace
     /// window (the health timeout), so a slow model load isn't flagged.
-    pub fn apply_health_results(&mut self, results: &[(String, bool)]) {
+    pub fn apply_health_results(&mut self, results: &[HealthResult]) {
         let now = Utc::now();
-        for (id, ok) in results {
-            let Some(svc) = self.services.get_mut(id) else { continue };
-            if *ok {
+        for result in results {
+            let Some(svc) = self.services.get_mut(&result.target.id) else { continue };
+            if svc.last_status_change != result.target.last_status_change {
+                continue;
+            }
+            if let Some(voice) = &mut svc.voice_override {
+                voice.devices = result.devices;
+            }
+            if result.ok {
                 // Healthy probe: bring a service that was faulted while it was
                 // still coming up back to Running — but ONLY if its process is
                 // genuinely alive, so a dead service isn't resurrected by some
@@ -2681,8 +2736,8 @@ impl Registry {
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let (cmd_str, args_vec): (String, Vec<String>) = if self.is_cpu_voice(id) {
-            (self.voice_node()?, vec![script_str, "--install".into()])
+        let (cmd_str, args_vec): (String, Vec<String>) = if let Some(backend) = self.services[id].lightweight_backend() {
+            (self.voice_node()?, backend.install_args(script_str))
         } else if cfg!(windows) {
             match ext.as_str() {
                 "bat" | "cmd" => (system32_exe("cmd.exe"), vec!["/C".into(), script_str]),
@@ -2846,9 +2901,9 @@ impl Registry {
     /// text (so helper scripts the installer calls come along too).
     pub fn export_package(&self, id: &str) -> Result<ServiceTemplate, String> {
         let svc = self.services.get(id).ok_or("unknown service")?;
-        // The CPU override belongs to the desktop. Exporting its transient
+        // The lightweight override belongs to the desktop. Exporting its transient
         // runtime as a standalone package would lose the backend selector.
-        let mut t = svc.standard_voice.as_deref().unwrap_or(&svc.template).clone();
+        let mut t = svc.original_template().clone();
         // A self-contained template already declares its authoritative file set;
         // capture it so export round-trips those completely (re-read from disk to
         // pick up hand-edits), regardless of whether each name appears in `hay`.
@@ -4220,7 +4275,7 @@ http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
     }
 
     /// A service's runner, a real child of this test: `cmd /C <windows…>` on Windows, `sh -c <unix>` elsewhere.
-    fn runner_for(windows: &[&str], unix: &str) -> Arc<super::Runner> {
+    pub(super) fn runner_for(windows: &[&str], unix: &str) -> Arc<super::Runner> {
         let (command, args) = if cfg!(windows) {
             (super::system32_exe("cmd.exe"), std::iter::once("/C").chain(windows.iter().copied()).map(str::to_string).collect())
         } else {

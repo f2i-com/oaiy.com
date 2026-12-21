@@ -19,6 +19,7 @@
  */
 import { useEffect, useState } from 'react';
 import SiteNav from './SiteNav';
+import VoicePreview from './VoicePreview';
 import DownloadDesktop from '../components/DownloadDesktop';
 import { REPO_URL, RELEASES_URL, repoFolderUrl } from './repoLinks';
 import { loadServiceLibrary, type LibraryItem } from './serviceLibrary';
@@ -39,6 +40,7 @@ export default function DesktopPage() {
       <SiteNav
         page="desktop"
         sections={[
+          { id: 'voice', label: 'Voice' },
           { id: 'how', label: 'How it works' },
           { id: 'capabilities', label: 'Capabilities' },
           { id: 'install', label: 'Install' },
@@ -48,6 +50,7 @@ export default function DesktopPage() {
       />
       <main id="main-content">
         <Hero />
+        <VoicePreview />
         <HowItWorks />
         <Capabilities />
         <Install />
@@ -156,7 +159,8 @@ function Capabilities() {
     { title: 'The Agent', body: "Projects with a file tree, an editor, a terminal and a live preview for web pages, apps and 3D models. It plans the work, does it one step at a time and reviews each step. It thinks with a model chosen in OAIY's engines, or with your ChatGPT account." },
     { title: 'Flows', body: 'The flow editor in the same window, with the history of every run. A flow can be a tool for the Agent, and a flow can hand a task to the Agent. Flows also run without a window, through the oaiy command-line tool.' },
     { title: "OAIY's engines", body: 'Written in Rust: language models, and pictures, video, speech, music, sound effects, 3D models, background removal and upscaling. They run on a graphics card of any make, through WebGPU; language models also run on the CPU. The installer includes the engines. Models download on first use.' },
-    { title: 'The AI Receptionist', body: 'Calls, texts, a calendar, contacts and your opening hours for a business phone line. A booking is a request you confirm. It needs the Aokie plugin and your phone connected over Bluetooth; the Windows plugin is installed separately.' },
+    { title: 'The AI Receptionist', body: 'Use the Aokie plugin and a dedicated USB Bluetooth adapter to connect your phone. OAIY can take calls, answer texts and check your opening hours. You confirm each booking request.' },
+    { title: 'Lightweight voice', body: 'In Services, open OAIY Voice and choose Lightweight WebGPU or Lightweight CPU for English transcription and Serena. Recognition and speech can use different devices. Use Standard for a custom voice clip.' },
     { title: 'Plugins and connections', body: 'Plugins are programs OAIY runs and supervises, like Aokie for the phone. Connections pair apps such as FormLogic with this computer. The Agent can set them up with you.' },
     { title: 'Services and Python', body: "Install, start, stop and tail the logs of your own local servers and Python rigs, with a portable Python and reusable virtual environments. Download models from Hugging Face with pause and resume. A service is one JSON file (below)." },
   ];
@@ -229,7 +233,7 @@ function Install() {
 
       <div className="lp-note mt-10">
         <p>The installer includes the dashboard, Agent, Flows, the flow runner and the language, media and voice engines.</p>
-        <p>Models download on first use. The Aokie phone plugin is installed separately. You can also use ChatGPT or an API provider with Agent.</p>
+        <p>Models download on first use. For calls, choose Plugins → Install a plugin and select the <a href="https://github.com/f2i-com/aokie.com/releases">Aokie ZIP for your computer</a>. Check <a href="https://aokie.com/#faq">adapter compatibility</a> before pairing.</p>
       </div>
 
       <h3 className="lp-mini-h mt-12">On a Linux host: the headless server</h3>

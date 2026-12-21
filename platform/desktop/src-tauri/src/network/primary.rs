@@ -1032,7 +1032,8 @@ pub async fn chat_on_worker(node_id: &str, mut body: Value) -> Response {
 /// pinned), the worker's root (`https://<address>`), the service's routes there and the worker's name.
 #[derive(Clone)]
 pub struct ServiceTarget {
-    /// Latest heartbeat, for the UI. The live probe checks again before copying any clip.
+    /// The legacy "cpu" flag means the preset voice on either CPU or WebGPU.
+    /// The live probe checks again before copying any clip.
     pub cpu_voice: bool,
     pub client: reqwest::Client,
     pub root: String,

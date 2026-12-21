@@ -216,6 +216,29 @@ describe('plugin screen navigation and OAIY status', () => {
     vi.spyOn(voices, 'list').mockResolvedValue({ voices: [], chosen: 'receptionist', cpuVoice: 'Serena' });
     expect(await pluginOaiyStatus()).toEqual({ voice: { chosen: 'Serena' }, llm: null });
   });
+
+  it('reports the preset and actual speech devices without exposing private voice or hardware details', async () => {
+    vi.spyOn(engines, 'status').mockRejectedValue(new Error('offline'));
+    const list = vi.spyOn(voices, 'list');
+    const engine = {
+      backend: 'webgpu', status: 'running', installed: true, remote: false, preset: true,
+      devices: { stt: 'cpu', tts: 'webgpu', adapter: 'private hardware' }, pid: 123,
+    } as const;
+    const voice = { voices: [], chosen: 'private saved name', cpuVoice: 'Serena' };
+    list.mockResolvedValue({ ...voice, engine });
+    expect((await pluginOaiyStatus()).voice).toEqual({
+      chosen: 'Serena', backend: 'webgpu', status: 'running', installed: true, remote: false, preset: true,
+      devices: { stt: 'cpu', tts: 'webgpu' },
+    });
+    list.mockResolvedValue({ ...voice, engine: { ...engine, remote: true } });
+    expect((await pluginOaiyStatus()).voice).toEqual({ chosen: 'Serena', remote: true, preset: true });
+    list.mockResolvedValue({ ...voice, engine: { ...engine, status: 'stopped', installed: false } });
+    expect((await pluginOaiyStatus()).voice).toEqual({
+      chosen: 'Serena', backend: 'webgpu', status: 'stopped', installed: false, remote: false, preset: true,
+    });
+    list.mockResolvedValue({ voices: [], chosen: 'Serena', engine: { backend: 'standard', preset: false, remote: false } });
+    expect((await pluginOaiyStatus()).voice).toEqual({ chosen: 'Serena', backend: 'standard', remote: false, preset: false });
+  });
 });
 
 describe('plugin screen event feed', () => {

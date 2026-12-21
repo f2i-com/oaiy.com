@@ -42,7 +42,7 @@ config dir on first run; edit there to customise without rebuilding):
 
 | Template | What it installs / runs |
 |---|---|
-| **OAIY Voice** | Calls and transcription on `:8783`. Choose Standard for GPU speech with a reference clip or [Lightweight CPU](docs/lightweight-voice.md) for English recognition and a preset neural voice. |
+| **OAIY Voice** | Calls and transcription on `:8783`. Choose Standard for speech with a reference clip or [lightweight speech](docs/lightweight-voice.md) for English recognition and Serena on WebGPU with automatic CPU fallback or on CPU alone. |
 | **Aokie Speech-to-Text** / **Aokie Text-to-Speech** | The Aokie receptionist's ears and voice; their program lives in the Aokie plugin. Serve on `:8781` / `:8782`. |
 | **Playwright Browser** | Headless Chromium backend for the `browser_*` nodes (goto/extract/click/screenshot). Installs Playwright into a venv reusing OAIY Desktop's Python. Serves on `:17880`, and answers only its own `Host` and OAIY's own windows (the Agent and the Flows page, named in `OAIY_ALLOWED_ORIGINS`; on Windows, where their origins are `.localhost` names, only with the key OAIY gives the Flows page, `OAIY_BROWSER_KEY`) or programs that send no `Origin`; any other web page gets 403 or 421. |
 

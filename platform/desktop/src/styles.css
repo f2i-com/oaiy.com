@@ -1304,18 +1304,28 @@ code {
    opacity, under 4:1 on paper). */
 .service-autostart { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12.5px; cursor: pointer; }
 .service-autostart input { margin: 0; }
-.voice-backend { min-width: 0; border: 0; padding: 0; margin: 14px 0 10px; font-size: 12.5px; }
+.voice-backend { container-type: inline-size; min-width: 0; border: 0; padding: 0; margin: 14px 0 10px; font-size: 12.5px; }
 .voice-backend legend { padding: 0 0 6px; font-weight: 620; }
-.voice-backend > div { display: flex; gap: 8px; flex-wrap: wrap; max-width: 480px; }
+.voice-backend > div { display: grid; gap: 8px; max-width: 680px; }
 .voice-backend label {
-  display: flex; align-items: center; gap: 8px; flex: 1 1 175px; cursor: pointer;
+  display: flex; align-items: center; gap: 8px; min-width: 0; cursor: pointer;
   padding: 9px 10px; border: 1px solid var(--border); border-radius: 9px; font-weight: 580;
+}
+.voice-backend label span { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 10px; }
+@container (min-width: 564px) {
+  .voice-backend > div { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .voice-backend label span { display: block; }
 }
 .voice-backend input { accent-color: var(--primary); margin: 0; }
 .voice-backend label:has(:checked) { background: var(--primary-soft); border-color: var(--primary); color: var(--primary-text); }
 .voice-backend:disabled label { cursor: default; }
 .voice-backend small, .voice-backend p { display: block; font-size: 12px; line-height: 1.45; color: var(--muted); font-weight: 400; }
 .voice-backend p { margin: 6px 0 0; }
+.voice-devices { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 0; font-size: 12px; color: var(--muted); }
+.voice-backend .voice-devices { display: flex; margin-top: 10px; }
+.voice-devices span { display: inline-flex; align-items: center; gap: 6px; }
+.voice-devices strong { border-radius: 5px; background: var(--surface-soft); padding: 2px 6px; color: var(--text); }
+.voice-devices strong[data-device="webgpu"] { background: var(--primary-soft); color: var(--primary-text); }
 .service-meta a { color: var(--cyan); }
 /* Error and crash text is machine-generated: file paths, URLs and messages like
    "127.0.0.1:8781:" contain no spaces to break at, so the default

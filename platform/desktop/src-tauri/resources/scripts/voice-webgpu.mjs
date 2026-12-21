@@ -1,0 +1,65 @@
+// One private process per GPU model. The parent retains each pending
+// request until it succeeds and can retry on the original CPU-only build.
+import { createRequire } from 'node:module';
+import { resolve } from 'node:path';
+import { asset, assets, runtime } from './voice-assets.mjs';
+
+async function webgpu(dir) {
+  if (globalThis.navigator?.gpu) return globalThis.navigator.gpu;
+  // Resolve the exact verified native file, never search NODE_PATH or a
+  // local npm project. Both hosts unmap their buffers before destroying them.
+  const { create, globals } = createRequire(import.meta.url)(resolve(await runtime(dir)));
+  Object.assign(globalThis, globals);
+  // Dawn's native lifetime follows the GPU object. Keeping only the
+  // device can let GC destroy the native instance while it is in use.
+  const gpu = create([]);
+  Object.defineProperty(globalThis.navigator, 'gpu', { value: gpu });
+  return gpu;
+}
+
+let failed = false;
+function fallback(reason) {
+  if (failed) return;
+  failed = true;
+  process.send({ fallback: reason || 'WebGPU unavailable' }, () => process.exit(1));
+}
+
+async function serve(dir, kind) {
+  process.on('disconnect', () => process.exit(0));
+  if (kind !== 'stt' && kind !== 'tts') throw new Error('Invalid speech engine');
+  const gpu = await webgpu(dir);
+  const wasm = await asset(dir, assets[kind === 'stt' ? 0 : 1]);
+  const options = { gpu, onFallback: fallback };
+  const stt = kind === 'stt';
+  const model = stt
+    ? await (await import('./voice-stt.mjs')).createRecognizer(wasm, options)
+    : await (await import('./voice-tts.mjs')).createSynthesizer(wasm, await asset(dir, assets[2]), options);
+  if (model.backend !== 'webgpu') return fallback(model.fallbackReason);
+  process.on('message', async input => {
+    try {
+      let result;
+      if (stt) {
+        const { text } = await model.transcribeWav(input);
+        if (typeof text !== 'string') throw new Error('Invalid transcript');
+        result = text;
+      } else {
+        const wav = Buffer.from(await model.speakWav(input));
+        if (wav.length <= 44 || wav.readUInt32LE(24) !== 24000 || wav.toString('ascii', 36, 40) !== 'data') {
+          throw new Error('Invalid speech audio');
+        }
+        result = wav.subarray(44);
+      }
+      if (model.backend !== 'webgpu') return fallback(model.fallbackReason);
+      if (!failed) process.send(result);
+    } catch (error) {
+      // The hosts signal device and shader failures via onFallback.
+      // A bad recording must not switch every future call to CPU.
+      if (error instanceof WebAssembly.RuntimeError || model.backend !== 'webgpu') {
+        fallback('WebGPU inference failed');
+      } else if (!failed) process.send(null);
+    }
+  });
+  if (!failed) process.send('ready');
+}
+
+if (process.send) serve(process.argv[2], process.argv[3]).catch(error => fallback(error.message));

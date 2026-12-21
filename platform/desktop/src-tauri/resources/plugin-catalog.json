@@ -6,16 +6,16 @@
       "name": "AI Receptionist",
       "plugin": "Aokie Phone Bridge",
       "publisher": "Aokie",
-      "description": "Answers your business phone's calls and texts with OAIY's agent, through a Bluetooth adapter paired with the phone. Brings the phone and the Calendar to OAIY.",
+      "description": "Pair your business phone with OAIY to handle calls, texts and booking requests. Choose Standard voice or use lightweight English speech with WebGPU and automatic CPU fallback.",
       "provides": ["phone", "calendar"],
-      "needs": "A Bluetooth USB adapter, and the phone to pair with it.",
+      "needs": "A supported dedicated USB Bluetooth adapter and your phone.",
       "source": {
         "kind": "folder",
-        "note": "The AI Receptionist cannot be downloaded from here yet. If you have its plugin from Aokie, choose the .zip file directly (or unzip it and choose the folder).",
+        "note": "Select the signed Aokie beta ZIP for your computer, then review its permissions.",
         "notes": {
-          "macos": "The AI Receptionist cannot be downloaded from here yet. If you have its plugin for the Mac from Aokie (a .zip with \"macos\" in its name), choose the .zip file directly (or unzip it and choose the folder).",
-          "windows": "The AI Receptionist cannot be downloaded from here yet. If you have its plugin for Windows from Aokie (a .zip with \"windows\" in its name), choose the .zip file directly (or unzip it and choose the folder).",
-          "linux": "The AI Receptionist cannot be downloaded from here yet. If you have its plugin for Linux from Aokie (a .zip with \"linux\" in its name), choose the .zip file directly (or unzip it and choose the folder)."
+          "macos": "For Apple silicon Macs. Select the downloaded beta ZIP, then review its permissions.",
+          "windows": "For Windows 10 or 11 on x64. Select the downloaded beta ZIP, then review its permissions.",
+          "linux": "Linux hardware support is experimental. Select the downloaded x86_64 beta ZIP, then review its permissions."
         },
         "lookIn": [
           "{exeDir}/plugins/aokie",

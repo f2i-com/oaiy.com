@@ -6,22 +6,86 @@ use serde::{Deserialize, Serialize};
 
 const ID: &str = crate::voice::engines::STT_SERVICE;
 const PREFERENCE: &str = "voices/backend.json";
-const CPU: &str = include_str!("../../../resources/templates/oaiy-voice-cpu.json");
+const LIGHTWEIGHT: &str = include_str!("../../../resources/templates/oaiy-voice-cpu.json");
+const WEBGPU_FLAG: &str = "--webgpu";
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum VoiceBackend {
     Standard,
     Cpu,
+    Webgpu,
+}
+
+impl VoiceBackend {
+    pub(crate) fn is_lightweight(self) -> bool {
+        matches!(self, Self::Cpu | Self::Webgpu)
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::Cpu => "Lightweight CPU",
+            Self::Webgpu => "Lightweight WebGPU",
+        }
+    }
+
+    pub(super) fn install_args(self, script: String) -> Vec<String> {
+        let mut args = vec![script, "--install".into()];
+        if self == Self::Webgpu {
+            args.push(WEBGPU_FLAG.into());
+        }
+        args
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct VoiceOverride {
+    backend: VoiceBackend,
+    original: ServiceTemplate,
+    pub(super) cpu_marker: Option<String>,
+    pub(super) devices: Option<VoiceDevices>,
+}
+
+/// What the two models actually use, independent of the selected preference.
+/// Only the known device names can pass through from the local service.
+#[derive(Clone, Copy, Debug, Serialize, Eq, PartialEq)]
+pub(super) struct VoiceDevices {
+    stt: &'static str,
+    tts: &'static str,
+}
+
+impl VoiceDevices {
+    pub(super) fn from_headers(headers: &reqwest::header::HeaderMap) -> Option<Self> {
+        let device = |key: &'static str| match headers.get(key)?.as_bytes() {
+            b"cpu" => Some("cpu"),
+            b"webgpu" => Some("webgpu"),
+            _ => None,
+        };
+        Some(Self {
+            stt: device("x-oaiy-voice-stt")?,
+            tts: device("x-oaiy-voice-tts")?,
+        })
+    }
 }
 
 impl ServiceRuntime {
+    pub(super) fn original_template(&self) -> &ServiceTemplate {
+        self.voice_override
+            .as_ref()
+            .map_or(&self.template, |v| &v.original)
+    }
+
+    pub(super) fn lightweight_backend(&self) -> Option<VoiceBackend> {
+        self.voice_override.as_ref().map(|v| v.backend)
+    }
+
     pub(super) fn voice_backend(&self) -> Option<VoiceBackend> {
         if self.template.id != ID {
             return None;
         }
-        if self.standard_voice.is_some() {
-            Some(VoiceBackend::Cpu)
+        if let Some(backend) = self.lightweight_backend() {
+            Some(backend)
         } else if self.template.run.command == "oaiy-voice" {
             Some(VoiceBackend::Standard)
         } else {
@@ -30,15 +94,30 @@ impl ServiceRuntime {
     }
 
     fn with_backend(&self, choice: VoiceBackend) -> Result<Self, String> {
-        let original = self.standard_voice.as_deref().unwrap_or(&self.template);
+        let original = self.original_template();
         let mut next = match choice {
             VoiceBackend::Standard => Self::new(original.clone()),
-            VoiceBackend::Cpu => {
+            VoiceBackend::Cpu | VoiceBackend::Webgpu => {
                 let mut template: ServiceTemplate =
-                    serde_json::from_str(CPU).map_err(|e| e.to_string())?;
+                    serde_json::from_str(LIGHTWEIGHT).map_err(|e| e.to_string())?;
                 template.default_port = original.default_port;
+                let mut cpu_marker = None;
+                if choice == VoiceBackend::Webgpu {
+                    // The models are shared. A CPU-only installation hasn't installed
+                    // the WebGPU runtime, so it must still offer Install for WebGPU.
+                    cpu_marker = template
+                        .installed_marker
+                        .replace("${modelsDir}/oaiy-voice-cpu/.installed-webgpu-v1".into());
+                    template.run.args.push(WEBGPU_FLAG.into());
+                    template.description = "English speech with the small Conformer model and Serena. Speech recognition and synthesis each switch to the CPU if WebGPU is unavailable.".into();
+                }
                 let mut service = Self::new(template);
-                service.standard_voice = Some(Box::new(original.clone()));
+                service.voice_override = Some(Box::new(VoiceOverride {
+                    backend: choice,
+                    original: original.clone(),
+                    cpu_marker,
+                    devices: None,
+                }));
                 service
             }
         };
@@ -48,11 +127,26 @@ impl ServiceRuntime {
 }
 
 impl Registry {
-    pub fn is_cpu_voice(&self, id: &str) -> bool {
+    /// What a phone screen may show. Never send the service snapshot itself
+    /// to a plugin. It can include paths, crash details and process IDs.
+    pub(crate) fn call_voice_info(&self) -> Option<serde_json::Value> {
+        let svc = self.services.get(ID)?;
+        let backend = svc.voice_backend()?;
+        Some(serde_json::json!({
+            "remote": false,
+            "preset": backend.is_lightweight(),
+            "backend": backend,
+            "installed": self.run_installed(&svc.template, svc.port),
+            "status": svc.status,
+            "devices": svc.voice_override.as_ref().and_then(|v| v.devices),
+        }))
+    }
+
+    pub fn is_lightweight_voice(&self, id: &str) -> bool {
         self.services
             .get(id)
-            .and_then(ServiceRuntime::voice_backend)
-            == Some(VoiceBackend::Cpu)
+            .and_then(ServiceRuntime::lightweight_backend)
+            .is_some()
     }
 
     pub(super) fn restore_voice_backend(&mut self) {
@@ -64,11 +158,11 @@ impl Registry {
         }
         if let Ok(bytes) = std::fs::read(self.data_dir.join(PREFERENCE)) {
             match serde_json::from_slice::<VoiceBackend>(&bytes) {
-                Ok(VoiceBackend::Cpu) => match svc.with_backend(VoiceBackend::Cpu) {
-                    Ok(cpu) => *svc = cpu,
-                    Err(e) => log::warn!("Could not load Lightweight CPU voice: {e}"),
-                },
                 Ok(VoiceBackend::Standard) => {}
+                Ok(choice) => match svc.with_backend(choice) {
+                    Ok(next) => *svc = next,
+                    Err(e) => log::warn!("Could not load {} voice: {e}", choice.label()),
+                },
                 Err(e) => log::warn!("Invalid voice backend preference: {e}"),
             }
         }
@@ -103,7 +197,7 @@ impl Registry {
             .resolve()
             .map(|path| path.display().to_string())
             .ok_or_else(|| {
-                "Lightweight CPU needs Node. Install it from Overview, then try again.".into()
+                "Lightweight speech needs Node 22 or later. Install it from Overview, then try again.".into()
             })
     }
 }
@@ -117,18 +211,44 @@ mod tests {
     // folder with verified release assets, which the installer rechecks here.
     #[tokio::test]
     async fn desktop_installs_starts_and_speaks_through_the_cpu_service() {
-        let Some(source) = std::env::var_os("OAIY_CPU_TEST_MODELS") else {
+        exercise_service(VoiceBackend::Cpu, "OAIY_CPU_TEST_MODELS", "cpu").await;
+    }
+
+    // Use only on a WebGPU machine. A silent fallback must fail this test.
+    #[tokio::test]
+    async fn desktop_installs_starts_and_speaks_through_the_webgpu_service() {
+        exercise_service(VoiceBackend::Webgpu, "OAIY_WEBGPU_TEST_MODELS", "webgpu").await;
+    }
+
+    async fn exercise_service(backend: VoiceBackend, variable: &str, expected: &str) {
+        let Some(source) = std::env::var_os(variable) else {
             return;
         };
-        let data = std::env::temp_dir().join(format!("oaiy-cpu-test-{}", uuid::Uuid::new_v4()));
+        let data = std::env::temp_dir().join(format!("oaiy-voice-test-{}", uuid::Uuid::new_v4()));
         let models = data.join("models");
         let dest = models.join("oaiy-voice-cpu");
         fs::create_dir_all(&dest).unwrap();
         for file in ["stt-small.wasm", "tts.wasm", "neural-speech.ttsn"] {
             fs::copy(std::path::Path::new(&source).join(file), dest.join(file)).unwrap();
         }
+        if backend == VoiceBackend::Webgpu {
+            for entry in fs::read_dir(&source).unwrap().flatten() {
+                if !entry.file_name().to_string_lossy().starts_with("webgpu-")
+                    || !entry.file_type().unwrap().is_dir()
+                {
+                    continue;
+                }
+                let runtime = dest.join(entry.file_name());
+                fs::create_dir(&runtime).unwrap();
+                for file in fs::read_dir(entry.path()).unwrap().flatten() {
+                    if file.file_type().unwrap().is_file() {
+                        fs::copy(file.path(), runtime.join(file.file_name())).unwrap();
+                    }
+                }
+            }
+        }
         let mut reg = Registry::init(data.clone(), models, Vec::new()).unwrap();
-        reg.set_voice_backend(VoiceBackend::Cpu).unwrap();
+        reg.set_voice_backend(backend).unwrap();
         reg.services.get_mut(ID).unwrap().port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -146,6 +266,11 @@ mod tests {
             reg.logs(ID, Some(15))
         );
         assert!(!reg.snapshot().services[0].autostart);
+        assert!(dest.join(".installed-v1").exists());
+        assert_eq!(
+            dest.join(".installed-webgpu-v1").exists(),
+            backend == VoiceBackend::Webgpu
+        );
         let registry = std::sync::Arc::new(std::sync::Mutex::new(reg));
         let engines = crate::voice::engines::Engines::new(registry.clone()).for_call();
         let line = "And Henry might return to England at any moment.";
@@ -168,11 +293,170 @@ mod tests {
                 heard.to_lowercase().contains("return to england"),
                 "{heard}"
             );
+            let target = registry.lock().unwrap().health_targets().pop().unwrap();
+            let result = target
+                .check(&reqwest::Client::builder().no_proxy().build().unwrap())
+                .await;
+            let mut reg = registry.lock().unwrap();
+            reg.apply_health_results(&[result]);
+            let devices = reg.snapshot().services[0].voice_devices;
+            assert_eq!(
+                devices.map(|v| (v.stt, v.tts)),
+                Some((expected, expected)),
+                "{:?}",
+                reg.logs(ID, Some(20))
+            );
         })
         .await;
         registry.lock().unwrap().stop_all();
-        fs::remove_dir_all(data).unwrap();
+        let start = std::time::Instant::now();
+        while !registry.lock().unwrap().still_exiting().is_empty() && start.elapsed().as_secs() < 10
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        // On Windows, taskkill returns when the parent is gone. A GPU
+        // child can still have the Dawn DLL mapped while its driver exits.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match fs::remove_dir_all(&data) {
+                Ok(()) => break,
+                Err(e) if cfg!(windows)
+                    && e.kind() == std::io::ErrorKind::PermissionDenied
+                    && std::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                Err(e) => panic!("could not clean up voice test files: {e}"),
+            }
+        }
         check.unwrap();
+    }
+
+    #[tokio::test]
+    async fn webgpu_reports_each_device_and_discards_stale_health_results() {
+        let data = std::env::temp_dir().join(format!("oaiy-voice-health-{}", uuid::Uuid::new_v4()));
+        let mut registry = Registry::init(data.clone(), data.join("models"), Vec::new()).unwrap();
+        registry.set_voice_backend(VoiceBackend::Webgpu).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let svc = registry.services.get_mut(ID).unwrap();
+        svc.port = listener.local_addr().unwrap().port();
+        svc.set_status(ServiceStatus::Running, None);
+        let router = axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get(|| async {
+                (
+                    [("x-oaiy-voice-stt", "webgpu"), ("x-oaiy-voice-tts", "cpu")],
+                    "{}",
+                )
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let target = registry.health_targets().pop().unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let result = target.check(&client).await;
+        server.abort();
+        registry.apply_health_results(std::slice::from_ref(&result));
+        let snapshot = serde_json::to_value(registry.snapshot()).unwrap();
+        assert_eq!(snapshot["services"][0]["voiceBackend"], "webgpu");
+        let info = registry.call_voice_info().unwrap();
+        assert_eq!(info["devices"], snapshot["services"][0]["voiceDevices"]);
+        assert_eq!(info["status"], "running");
+        assert_eq!(info["preset"], true);
+        assert_eq!(info["remote"], false);
+        assert!(info.get("pid").is_none() && info.get("port").is_none());
+        assert_eq!(
+            snapshot["services"][0]["voiceDevices"],
+            serde_json::json!({"stt":"webgpu","tts":"cpu"})
+        );
+        assert!(registry.public_snapshot().services[0]
+            .voice_devices
+            .is_none());
+        registry.stop(ID).unwrap();
+        registry.apply_health_results(&[result]);
+        assert!(registry.snapshot().services[0].voice_devices.is_none());
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn webgpu_uses_the_shared_models_and_an_independent_install_marker() {
+        let data = std::env::temp_dir().join(format!("oaiy-voice-webgpu-{}", uuid::Uuid::new_v4()));
+        let models = data.join("models");
+        let open = || Registry::init(data.clone(), models.clone(), Vec::new()).unwrap();
+        let mut reg = open();
+        reg.set_voice_backend(VoiceBackend::Webgpu).unwrap();
+        assert_eq!(
+            fs::read_to_string(data.join(PREFERENCE)).unwrap(),
+            r#""webgpu""#
+        );
+        let mut reg = open();
+        assert!(reg.is_lightweight_voice(ID));
+        assert_eq!(
+            reg.snapshot().services[0].voice_backend,
+            Some(VoiceBackend::Webgpu)
+        );
+        assert_eq!(reg.export_package(ID).unwrap().run.command, "oaiy-voice");
+        let cpu = models.join("oaiy-voice-cpu/.installed-v1");
+        let gpu = models.join("oaiy-voice-cpu/.installed-webgpu-v1");
+        fs::create_dir_all(cpu.parent().unwrap()).unwrap();
+        fs::write(&cpu, b"ok").unwrap();
+        reg.backfill_install_markers();
+        assert!(!gpu.exists());
+        assert_eq!(reg.call_voice_info().unwrap()["installed"], false);
+        assert!(reg
+            .start(ID)
+            .unwrap_err()
+            .contains("Install Lightweight WebGPU"));
+        assert!(reg.services[ID]
+            .template
+            .run
+            .args
+            .iter()
+            .any(|a| a == "--webgpu"));
+        assert_eq!(
+            VoiceBackend::Webgpu.install_args("voice-cpu.mjs".into()),
+            ["voice-cpu.mjs", "--install", "--webgpu"]
+        );
+        // Exercise the real marker writer without downloading anything.
+        // Neither installation may be marked ready after a failed install.
+        fs::remove_file(&cpu).unwrap();
+        for (exit, installed) in [("1", false), ("0", true)] {
+            let svc = reg.services.get_mut(ID).unwrap();
+            svc.installer = Some(super::super::tests::runner_for(
+                &["exit", exit],
+                &format!("exit {exit}"),
+            ));
+            svc.set_status(ServiceStatus::Installing, None);
+            let start = std::time::Instant::now();
+            while !reg.installing_ids().is_empty() {
+                assert!(start.elapsed().as_secs() < 10);
+                reg.reap_exited();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert_eq!(cpu.exists(), installed);
+            assert_eq!(gpu.exists(), installed);
+        }
+        assert!(reg.snapshot().services[0].installed);
+        reg.set_voice_backend(VoiceBackend::Cpu).unwrap();
+        assert!(reg.snapshot().services[0].installed);
+        assert_eq!(reg.call_voice_info().unwrap()["installed"], true);
+        assert_eq!(reg.call_voice_info().unwrap()["backend"], "cpu");
+        assert!(!reg.services[ID]
+            .template
+            .run
+            .args
+            .iter()
+            .any(|a| a == "--webgpu"));
+        assert_eq!(
+            VoiceBackend::Cpu.install_args("voice-cpu.mjs".into()),
+            ["voice-cpu.mjs", "--install"]
+        );
+        reg.set_voice_backend(VoiceBackend::Webgpu).unwrap();
+        reg.uninstall(ID).unwrap();
+        assert!(!cpu.exists() && !gpu.exists());
+        reg.set_voice_backend(VoiceBackend::Standard).unwrap();
+        assert!(!reg.is_lightweight_voice(ID));
+        assert_eq!(reg.call_voice_info().unwrap()["preset"], false);
+        fs::remove_dir_all(data).unwrap();
     }
 
     #[test]
@@ -214,7 +498,7 @@ mod tests {
             original
         );
         let mut restored = open();
-        assert!(restored.is_cpu_voice(ID));
+        assert!(restored.is_lightweight_voice(ID));
         for status in [
             ServiceStatus::Running,
             ServiceStatus::Starting,

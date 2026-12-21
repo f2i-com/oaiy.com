@@ -2168,7 +2168,7 @@ pub fn run() {
                 };
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-                    let targets: Vec<(String, String, u64)> =
+                    let targets =
                         match registry_for_health.lock() {
                             Ok(r) => r.health_targets(),
                             Err(_) => continue,
@@ -2177,12 +2177,8 @@ pub fn run() {
                         continue;
                     }
                     let mut results = Vec::with_capacity(targets.len());
-                    for (id, url, timeout) in targets {
-                        let req = client
-                            .get(&url)
-                            .timeout(std::time::Duration::from_secs(timeout.min(10)));
-                        let ok = matches!(req.send().await, Ok(r) if r.status().is_success());
-                        results.push((id, ok));
+                    for target in targets {
+                        results.push(target.check(&client).await);
                     }
                     if let Ok(mut r) = registry_for_health.lock() {
                         r.apply_health_results(&results);

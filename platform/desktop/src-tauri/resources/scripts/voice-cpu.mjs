@@ -1,55 +1,22 @@
-// Lightweight OAIY Voice. The installer alone needs a network connection.
-// These are the projects' release builds, not the mutable contents of a checkout.
-// Use their zero-import WASM interfaces directly. No downloaded JS runs in Node.
-import { createHash } from 'node:crypto';
+// Lightweight OAIY Voice. Only the installer needs a network connection.
+// Keep the original CPU-only mode available independently of WebGPU.
+import { fork } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { isMainThread, parentPort, workerData, Worker } from 'node:worker_threads';
 import util from 'node:util';
+import { asset, assets, runtime } from './voice-assets.mjs';
 
-const assets = [
-  ['stt/v1.1.0', 'stt-small.wasm', 10481345, 'f8d037eb73a96d553529e965287f4c95eb11f83139012bf1ca23a4b06281707f'],
-  ['tts/v1.7.0', 'tts.wasm', 2341838, 'affb01cc88c5138fc75e63a95610b2a2b2f94ab9e4c39730ed77d3b2b8fa579e'],
-  ['tts/v1.7.0', 'neural-speech.ttsn', 4506483, '07c23404e72f83e9e80b2688d8ca1193081857bc75349d56e2723b27c5811710'],
-];
 const voice = 'Serena';
 const sttModel = 'conformer-small-en';
 const ttsModel = 'tts.computer-neural';
 const rate = 24000;
 
-async function asset(dir, spec, install = false) {
-  const [release, file, size, digest] = spec;
-  const path = join(dir, file);
-  const verified = bytes => bytes.length === size && createHash('sha256').update(bytes).digest('hex') === digest;
-  if ((await stat(path).catch(() => null))?.size === size) {
-    const bytes = await readFile(path);
-    if (verified(bytes)) return bytes;
-  }
-  if (!install) throw new Error(file + ' is missing or damaged. Reinstall Lightweight CPU in Services.');
-  console.log('Downloading ' + file + ' (' + size + ' bytes)…');
-  const [project, tag] = release.split('/');
-  const url = 'https://github.com/f2i-com/' + project + '/releases/download/' + tag + '/' + file;
-  const response = await fetch(url, { signal: AbortSignal.timeout(120000) });
-  if (!response.ok) throw new Error(file + ' download failed (HTTP ' + response.status + ')');
-  const bytes = Buffer.alloc(size);
-  let offset = 0;
-  for await (const chunk of response.body) {
-    if (offset + chunk.length > size) throw new Error(file + ' exceeds its expected size');
-    bytes.set(chunk, offset);
-    offset += chunk.length;
-  }
-  if (offset !== size || !verified(bytes)) throw new Error(file + ' failed verification. Try installing again.');
-  const temp = path + '.' + process.pid + '.part';
-  await writeFile(temp, bytes, { flag: 'wx' });
-  try { await rename(temp, path); } finally { await rm(temp, { force: true }); }
-  return bytes;
-}
-
 async function engine(dir, kind) {
   const stt = kind === 'stt';
-  const bytes = await asset(dir, assets[stt ? 0 : 1]);
+  const bytes = await asset(dir, assets[stt ? 0 : 1], false, true);
   const { instance: { exports: w } } = await WebAssembly.instantiate(bytes, {});
   const put = data => {
     const ptr = w[kind + '_alloc'](data.length);
@@ -82,24 +49,90 @@ async function engine(dir, kind) {
   };
 }
 
-// Long recordings must not block health probes, the stdin watchdog or speech.
-// One model instance per lane, reused across calls with a bounded backlog.
-async function lane(dir, kind) {
-  const worker = new Worker(new URL(import.meta.url), { workerData: { dir, kind } });
-  worker.on('error', err => { console.error(err.message); process.exit(1); });
-  worker.on('exit', () => process.exit(1));
-  await once(worker, 'message');
+// Serialize each model's requests. A GPU device loss, hung shader or even a
+// native driver crash must leave the HTTP service and the other model alive.
+// Keep the first input queued until we have a complete result so CPU can
+// replay it exactly once without repeating audio already sent to a caller.
+async function lane(dir, kind, webgpu) {
   const pending = [];
-  worker.on('message', result => {
-    const job = pending.shift();
-    if (result === null) job.reject(new Error('Inference failed'));
-    else job.resolve(result);
-  });
-  return input => new Promise((resolve, reject) => {
-    if (pending.length >= 4) return reject(failure(503, 'Speech engine busy'));
-    pending.push({ resolve, reject });
-    worker.postMessage(input);
-  });
+  let current, timer, ready = false, started;
+  const initialized = new Promise(resolve => { started = resolve; });
+  const state = {
+    device: webgpu ? 'webgpu' : 'cpu',
+    run(input) {
+      return new Promise((resolve, reject) => {
+        if (pending.length >= 4) return reject(failure(503, 'Speech engine busy'));
+        pending.push({ input, resolve, reject });
+        if (pending.length === 1) dispatch();
+      });
+    },
+  };
+
+  function dispatch() {
+    if (!ready || !pending.length) return;
+    if (state.device === 'cpu') {
+      current.postMessage(pending[0].input);
+      return;
+    }
+    const child = current;
+    timer = setTimeout(() => unavailable(child, 'GPU request timed out'), 60000);
+    try {
+      child.send(pending[0].input, error => { if (error) unavailable(child, 'GPU connection closed'); });
+    } catch {
+      unavailable(child, 'GPU connection closed');
+    }
+  }
+
+  function unavailable(worker, reason) {
+    if (worker !== current) return;
+    if (state.device === 'cpu') {
+      console.error(kind.toUpperCase() + ' CPU worker stopped:', reason);
+      process.exit(1);
+    }
+    clearTimeout(timer);
+    current = null;
+    worker?.kill();
+    console.warn(kind.toUpperCase() + ' switched to CPU:', reason);
+    ready = false;
+    state.device = 'cpu';
+    start();
+  }
+
+  function start() {
+    const gpu = state.device === 'webgpu';
+    try {
+      current = gpu
+        ? fork(new URL('./voice-webgpu.mjs', import.meta.url), [dir, kind], {
+          windowsHide: true, serialization: 'advanced', stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
+        })
+        : new Worker(new URL(import.meta.url), { workerData: { dir, kind } });
+    } catch (error) {
+      return unavailable(current, error.message);
+    }
+    const worker = current;
+    if (gpu) timer = setTimeout(() => unavailable(worker, 'GPU initialization timed out'), 15000);
+    worker.on('error', error => unavailable(worker, error.message));
+    worker.on('exit', code => unavailable(worker, 'worker exited (' + code + ')'));
+    worker.on('message', result => {
+      if (current !== worker) return;
+      clearTimeout(timer);
+      if (gpu && result?.fallback) return unavailable(worker, result.fallback);
+      if (!ready) {
+        if (result !== 'ready') return unavailable(worker, 'invalid startup response');
+        ready = true;
+        started();
+      } else {
+        const job = pending.shift();
+        if (result === null) job.reject(new Error('Inference failed'));
+        else job.resolve(result);
+      }
+      dispatch();
+    });
+  }
+
+  start();
+  await initialized;
+  return state;
 }
 
 function failure(status, message) {
@@ -126,15 +159,17 @@ function isRecording(wav) {
   if (wav.length <= 44 || wav.length > (8 << 20) || wav.toString('ascii', 0, 4) !== 'RIFF'
       || wav.toString('ascii', 8, 12) !== 'WAVE') return false;
   let at = 12;
+  let format = false;
   while (at + 8 <= wav.length) {
     const size = wav.readUInt32LE(at + 4);
     const start = at + 8;
     if (start + size > wav.length) return false;
     if (wav.toString('ascii', at, at + 4) === 'fmt ') {
-      return size >= 16 && [1, 65534].includes(wav.readUInt16LE(start))
+      format = size >= 16 && [1, 65534].includes(wav.readUInt16LE(start))
         && wav.readUInt16LE(start + 2) === 1 && wav.readUInt32LE(start + 4) === 16000
         && wav.readUInt16LE(start + 14) === 16;
     }
+    if (wav.toString('ascii', at, at + 4) === 'data') return format && size > 0 && size % 2 === 0;
     at = start + size + (size & 1);
   }
   return false;
@@ -172,8 +207,8 @@ function* phrases(text) {
   if (line) yield line;
 }
 
-async function serve(dir, port) {
-  const [transcribe, speak] = await Promise.all([lane(dir, 'stt'), lane(dir, 'tts')]);
+async function serve(dir, port, webgpu) {
+  const [stt, tts] = await Promise.all([lane(dir, 'stt', webgpu), lane(dir, 'tts', webgpu)]);
   let greeting;
   const server = createServer({ requestTimeout: 30000 }, async (req, res) => {
     function json(value, status = 200) {
@@ -187,10 +222,18 @@ async function serve(dir, port) {
       }
       switch (req.method + ' ' + req.url) {
         case 'GET /v1/models':
+          // Older peers use "cpu" to suppress uploads of reference clips.
+          // Both lightweight modes use Serena and must send that signal.
           res.setHeader('x-oaiy-voice-backend', 'cpu');
+          res.setHeader('x-oaiy-voice-stt', stt.device);
+          res.setHeader('x-oaiy-voice-tts', tts.device);
           return json({ object: 'list', data: [sttModel, ttsModel].map(id => ({ id, object: 'model', owned_by: 'f2i-com' })) });
         case 'GET /health':
-          return json({ status: 'ok', device: 'cpu', mode: 'both', stt: true, tts: true, model: sttModel, voice: ttsModel });
+          return json({
+            status: 'ok', device: stt.device === tts.device ? stt.device : 'mixed',
+            devices: { stt: stt.device, tts: tts.device }, mode: 'both',
+            stt: true, tts: true, model: sttModel, voice: ttsModel,
+          });
         case 'GET /v1/audio/voices':
           return json({ voices: [voice], default: voice });
         case 'POST /v1/audio/transcriptions': {
@@ -200,7 +243,7 @@ async function serve(dir, port) {
           if (!isRecording(wav)) {
             throw failure(400, 'Send a 16 kHz mono 16-bit WAV');
           }
-          const text = await transcribe(wav);
+          const text = await stt.run(wav);
           if (format === 'text') return res.end(text);
           return json({ text });
         }
@@ -215,7 +258,7 @@ async function serve(dir, port) {
           const cached = greeting?.input === input;
           for (const part of cached ? [input] : phrases(input)) {
             if (res.destroyed) return;
-            const pcm = cached ? greeting.pcm : await speak(part);
+            const pcm = cached ? greeting.pcm : await tts.run(part);
             if (res.destroyed) return;
             if (stream) {
               if (!res.headersSent) res.writeHead(200, { 'content-type': 'audio/pcm', 'x-sample-rate': rate });
@@ -246,15 +289,17 @@ async function serve(dir, port) {
   server.maxConnections = 16;
   server.listen(port, '127.0.0.1');
   await once(server, 'listening');
-  console.log('Lightweight CPU voice ready on 127.0.0.1:' + server.address().port);
+  const label = webgpu ? 'Lightweight voice (STT ' + stt.device + ', TTS ' + tts.device + ')' : 'Lightweight CPU voice';
+  console.log(label + ' ready on 127.0.0.1:' + server.address().port);
 }
 
 async function main() {
   if (Number(process.versions.node.split('.')[0]) < 22) {
-    throw new Error('Lightweight CPU needs Node 22 or newer. Update Node and restart OAIY, then try again.');
+    throw new Error('Lightweight voice needs Node 22 or newer. Update Node and restart OAIY, then try again.');
   }
   const { values: args } = util.parseArgs({ options: {
     install: { type: 'boolean' }, port: { type: 'string' }, models: { type: 'string' }, 'watch-stdin': { type: 'boolean' },
+    webgpu: { type: 'boolean', default: false },
   } });
   const dir = args.models ?? join(process.env.OAIY_MODELS_DIR, 'oaiy-voice-cpu');
   if (args.install) {
@@ -262,10 +307,18 @@ async function main() {
     for (const spec of assets) await asset(dir, spec, true);
     await Promise.all([engine(dir, 'stt'), engine(dir, 'tts')]);
     console.log('STT and TTS verified and loaded on CPU.');
+    if (args.webgpu && !globalThis.navigator?.gpu) {
+      try {
+        await runtime(dir, true);
+        console.log('WebGPU runtime verified. The service will check each engine at startup.');
+      } catch (error) {
+        console.warn('WebGPU runtime unavailable. Voice will use CPU. Reinstall to retry.', error.message);
+      }
+    }
     return;
   }
   if (args['watch-stdin']) process.stdin.resume().on('end', () => process.exit(0));
-  await serve(dir, Number(args.port ?? 8783));
+  await serve(dir, Number(args.port ?? 8783), args.webgpu);
 }
 
 if (isMainThread) {

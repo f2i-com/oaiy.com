@@ -455,7 +455,7 @@ async fn server_main() {
                 // Recover from poison (consistent with the reaper + shutdown
                 // handler) so a single panic that poisons the mutex doesn't silently
                 // stop health-probing for the rest of the process lifetime.
-                let targets: Vec<(String, String, u64)> = registry
+                let targets = registry
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .health_targets();
@@ -463,12 +463,8 @@ async fn server_main() {
                     continue;
                 }
                 let mut results = Vec::with_capacity(targets.len());
-                for (id, url, timeout) in targets {
-                    let req = client
-                        .get(&url)
-                        .timeout(std::time::Duration::from_secs(timeout.min(10)));
-                    let ok = matches!(req.send().await, Ok(r) if r.status().is_success());
-                    results.push((id, ok));
+                for target in targets {
+                    results.push(target.check(&client).await);
                 }
                 registry
                     .lock()

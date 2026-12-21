@@ -2,6 +2,7 @@ import { useRef, useState } from 'react';
 import { ArrowRight, ArrowUpRight, Bot, CalendarDays, Expand, MonitorDown, Phone, Workflow, X } from 'lucide-react';
 import SiteNav, { REPO_URL } from './SiteNav';
 import Signal from './Signal';
+import VoicePreview from './VoicePreview';
 import DownloadDesktop from '../components/DownloadDesktop';
 import { SCREENSHOTS, type Screenshot } from './screenshots';
 import { privacyCopy } from './privacy';
@@ -31,6 +32,7 @@ export default function LandingPage() {
           </div>
         </section>
         <Tour />
+        <VoicePreview />
         <HowItWorks />
         <Compare />
         <Privacy />
@@ -48,7 +50,7 @@ const examples = [
   { name: 'Flows', icon: Workflow, shot: SCREENSHOTS.flows, href: FLOWS, action: 'Open Flows',
     title: 'One workflow for every photo',
     text: 'Connect steps to remove a background, upscale the result and write a caption. Run the same flow on the next photo.' },
-  { name: 'Receptionist', icon: Phone, shot: SCREENSHOTS.call, href: 'desktop.html#capabilities', action: 'Explore Desktop',
+  { name: 'Receptionist', icon: Phone, shot: SCREENSHOTS.call, href: '#voice', action: 'Hear a greeting',
     title: 'Take a booking over the phone',
     text: 'With OAIY Desktop, Aokie and a paired phone, the receptionist can check opening hours and suggest a time while the caller is on the line.' },
   { name: 'Calendar', icon: CalendarDays, shot: SCREENSHOTS.calendar, href: 'desktop.html#capabilities', action: 'Explore Desktop',
@@ -338,7 +340,7 @@ const COMPARISON = [
   { what: 'Flows', browser: 'Build and run flows in this browser', desktop: 'Run history, command line and Agent tools' },
   { what: 'AI providers', browser: 'Local or cloud endpoints that accept browser requests', desktop: 'Local engines and external providers' },
   { what: 'Local models', browser: 'Connect to a running model server', desktop: 'Download and run language, image, video and speech models' },
-  { what: 'Phone and calendar', browser: 'Requires Desktop', desktop: 'Receptionist with Aokie and a paired phone on Windows' },
+  { what: 'Phone and calendar', browser: 'Requires Desktop', desktop: 'Receptionist with Aokie, a USB Bluetooth adapter and a paired phone' },
   { what: 'Storage', browser: 'This browser profile on this device', desktop: 'Desktop app data on your computer' },
 ];
 
@@ -420,7 +422,7 @@ function Desktop() {
         <p>For Windows, Linux and Macs with Apple silicon. The Linux packages are newer and less tested than the Windows installers.</p>
         <DownloadDesktop variant="primary" />
         <p>The installer includes the engines. Download models as you need them. WebGPU supports a graphics card of any make, and language models can also run on the CPU.</p>
-        <p>Connect apps like FormLogic or add the AI Receptionist on Windows with the separate Aokie plugin and a phone connected over Bluetooth.</p>
+        <p>Connect FormLogic or take calls with the <a href="https://aokie.com/">separate Aokie plugin</a> and a phone connected over Bluetooth. Windows has the most hardware testing. Apple silicon and Linux builds are in beta.</p>
         <a className="home-link" href="desktop.html">Installation and features <ArrowRight size={16} /></a>
       </div>
     </Section>

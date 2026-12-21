@@ -81,6 +81,40 @@ afterEach(() => {
 });
 
 describe('Greet after the call connects', () => {
+  it('keeps clip controls hidden when the selected service cannot be read and offers a retry', async () => {
+    routes['GET /api/voice/voices'] = () => ({ status: 500, body: { error: { message: 'Service unavailable' } } });
+    await mount();
+    expect(host.querySelector('input[type=file]')).toBeNull();
+    routes['GET /api/voice/voices'] = list({ cpuVoice: 'Serena', greetingDelayMs: 1250 });
+    await act(async () => [...host.querySelectorAll('button')].find(b => /retry|try again/i.test(b.textContent ?? ''))!.click());
+    expect(text()).toContain('Serena');
+    expect(text()).not.toContain('Front desk');
+  });
+  it('guides the owner to install WebGPU before preview and never shows a saved clip as the active preset', async () => {
+    const open = vi.fn();
+    routes['GET /api/voice/voices'] = list({
+      greetingDelayMs: 1000, cpuVoice: 'Serena',
+      engine: { preset: true, remote: false, status: 'stopped', installed: false, backend: 'webgpu' },
+    });
+    await act(async () => root.render(<ToastProvider><CallVoice onOpenServices={open} /></ToastProvider>));
+    expect(text()).toContain('Lightweight WebGPU');
+    expect(text()).toContain('Install OAIY Voice');
+    expect(text()).not.toContain('Front desk');
+    const buttons = [...host.querySelectorAll('button')];
+    expect(buttons.find(b => b.textContent?.includes('Hear the greeting'))?.disabled).toBe(true);
+    await act(async () => buttons.find(b => b.textContent === 'Open Services')!.click());
+    expect(open).toHaveBeenCalledOnce();
+    expect(slider()?.value).toBe('1000');
+  });
+
+  it('shows only the paired route when a worker supplies the preset', async () => {
+    routes['GET /api/voice/voices'] = list({ cpuVoice: 'Serena', engine: { remote: true, preset: true } });
+    await mount();
+    expect(text()).toContain('Paired computer');
+    expect(text()).not.toContain('Lightweight CPU');
+    expect(text()).not.toContain('Front desk');
+  });
+
   it('shows the preset and greeting controls for CPU voice while keeping clip controls out of the way', async () => {
     routes['GET /api/voice/voices'] = list({ greetingDelayMs: 1500, cpuVoice: 'Serena' });
     await mount();
@@ -228,6 +262,21 @@ describe('the greeting a voice says', () => {
     expect(text()).not.toContain('Could not speak');
     return JSON.parse(String(tried[0][1]?.body)).text;
   }
+
+  it('previews the Aokie greeting with Serena while recognition and speech use different devices', async () => {
+    routes['GET /api/voice/voices'] = list({
+      cpuVoice: 'Serena', greetingDelayMs: 1500,
+      engine: { remote: false, preset: true, backend: 'webgpu', installed: true, status: 'running', devices: { stt: 'webgpu', tts: 'cpu' } },
+    });
+    routes['POST /api/voice/voices/Serena/try'] = () => ({ body: {} });
+    await mount();
+    expect(text()).toContain('Speech to text WebGPU');
+    expect(text()).toContain('Text to speech CPU fallback');
+    await act(async () => [...host.querySelectorAll('button')].find(b => b.textContent?.includes('Hear the greeting'))!.click());
+    const tried = calls('POST', '/api/voice/voices/Serena/try');
+    expect(tried).toHaveLength(1);
+    expect(JSON.parse(String(tried[0][1]?.body)).text).toBe('Green Lawns, Aokie speaking.');
+  });
 
   it('is the phone’s greeting, and the page says where it is set', async () => {
     expect(await heard()).toBe('Green Lawns, Aokie speaking.');

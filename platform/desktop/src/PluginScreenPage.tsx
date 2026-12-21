@@ -7,6 +7,7 @@ import {
   engines,
   plugins,
   voices,
+  type CallVoiceInfo,
   type CompanionOfferRequest,
   type ModulesSnapshot,
   type PluginRecord,
@@ -59,14 +60,34 @@ export function pluginNavAllowed(value: unknown, modules: ModulesSnapshot | null
  *  chosen for calls and the engines' language model. Names and states only;
  *  a part that cannot be read comes back null rather than failing the rest. */
 export interface PluginOaiyStatus {
-  voice: { chosen: string | null } | null;
+  voice: ({ chosen: string | null } & Partial<CallVoiceInfo>) | null;
   llm: { running: boolean; state: string | null; resident: string | null } | null;
+}
+
+/** Keep paths, clip metadata and hardware identifiers out of the sandbox.
+ * Older desktops expose just the chosen voice and optional preset name. */
+function pluginCallVoice(list: Awaited<ReturnType<typeof voices.list>>): PluginOaiyStatus['voice'] {
+  const name = list.cpuVoice ?? list.chosen;
+  const result: NonNullable<PluginOaiyStatus['voice']> = { chosen: typeof name === 'string' ? name : null };
+  if (!list.engine) return result;
+  const { backend, devices, installed, status, remote, preset } = list.engine;
+  if (typeof remote === 'boolean') result.remote = remote;
+  if (typeof preset === 'boolean') result.preset = preset;
+  if (remote) return result;
+  if (backend === 'standard' || backend === 'cpu' || backend === 'webgpu') result.backend = backend;
+  if (typeof installed === 'boolean') result.installed = installed;
+  if (['running', 'starting', 'stopped', 'errored', 'installing'].includes(status ?? '')) result.status = status;
+  if (result.backend === 'webgpu' && result.status === 'running' && devices
+    && (devices.stt === 'webgpu' || devices.stt === 'cpu') && (devices.tts === 'webgpu' || devices.tts === 'cpu')) {
+    result.devices = { stt: devices.stt, tts: devices.tts };
+  }
+  return result;
 }
 
 export async function pluginOaiyStatus(): Promise<PluginOaiyStatus> {
   const [voice, engine] = await Promise.allSettled([voices.list(), engines.status()]);
   return {
-    voice: voice.status === 'fulfilled' ? { chosen: voice.value.cpuVoice ?? voice.value.chosen ?? null } : null,
+    voice: voice.status === 'fulfilled' ? pluginCallVoice(voice.value) : null,
     llm:
       engine.status === 'fulfilled'
         ? {

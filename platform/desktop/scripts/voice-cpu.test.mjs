@@ -2,16 +2,21 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const script = fileURLToPath(new URL('../src-tauri/resources/scripts/voice-cpu.mjs', import.meta.url));
 const models = process.env.OAIY_CPU_TEST_MODELS;
+const gpuModels = process.env.OAIY_WEBGPU_TEST_MODELS;
 
 function run(dir, ...args) {
-  const child = spawn(process.execPath, [script, '--models', dir, ...args], { windowsHide: true });
+  return launch(script, dir, ...args);
+}
+
+function launch(entry, dir, ...args) {
+  const child = spawn(process.execPath, [entry, '--models', dir, ...args], { windowsHide: true });
   let log = '';
   for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { log += chunk; });
   const done = once(child, 'close').then(([code]) => ({ code, log }));
@@ -28,64 +33,134 @@ test('CPU service refuses missing or damaged models without making a network req
   assert.doesNotMatch(log, /Downloading|ready/);
 });
 
-test('CPU voice runs the desktop endpoints with the real STT and neural TTS releases', {
-  skip: !models && 'Set OAIY_CPU_TEST_MODELS to a directory for the verified release files',
-  timeout: 180000,
-}, async t => {
-  const install = await run(models, '--install').done;
-  assert.equal(install.code, 0, install.log);
-  const { child, done } = run(models, '--port', '0', '--watch-stdin');
-  t.after(() => child.kill());
-  const line = await Promise.race([
-    once(child.stdout, 'data').then(([data]) => data.toString()),
+for (const [device, dir, flags] of [['cpu', models, []], ['webgpu', gpuModels, ['--webgpu']]]) {
+  test(device + ' voice runs the desktop endpoints with the real STT and neural TTS releases', {
+    skip: !dir && 'Set OAIY_' + device.toUpperCase() + '_TEST_MODELS to a directory for the verified release files',
+    timeout: 180000,
+  }, async t => {
+    const install = await run(dir, '--install', ...flags).done;
+    assert.equal(install.code, 0, install.log);
+    const { child, done } = run(dir, '--port', '0', '--watch-stdin', ...flags);
+    t.after(() => child.kill());
+    const line = await Promise.race([
+      once(child.stdout, 'data').then(([data]) => data.toString()),
+      done.then(({ log }) => log),
+    ]);
+    assert.match(line, /ready on 127\.0\.0\.1:\d+/);
+    const base = 'http://' + line.trim().split(' ').at(-1);
+    const post = (path, data, headers) => fetch(base + '/v1/audio/' + path, {
+      method: 'POST', body: JSON.stringify(data), headers: { 'content-type': 'application/json', ...headers },
+    });
+    const speech = { input: 'And Henry might return to England at any moment.', voice: 'receptionist', response_format: 'pcm' };
+
+    const discovery = await fetch(base + '/v1/models');
+    assert.equal(discovery.headers.get('x-oaiy-voice-backend'), 'cpu');
+    assert.equal(discovery.headers.get('x-oaiy-voice-stt'), device, line);
+    assert.equal(discovery.headers.get('x-oaiy-voice-tts'), device, line);
+    assert.equal((await discovery.json()).data.length, 2);
+    const health = await fetch(base + '/health').then(r => r.json());
+    assert.deepEqual([health.status, health.device, health.stt, health.tts], ['ok', device, true, true]);
+    assert.deepEqual(health.devices, { stt: device, tts: device });
+    const voices = await fetch(base + '/v1/audio/voices').then(r => r.json());
+    assert.ok(voices.voices.includes(voices.default));
+    assert.equal((await post('speech', speech, { origin: 'https://other.example' })).status, 403);
+    assert.equal((await post('speech', speech, { 'sec-fetch-site': 'cross-site' })).status, 403);
+    assert.equal((await post('speech', { ...speech, input: '' })).status, 400);
+    assert.equal((await post('transcriptions', { audio: 'bad' })).status, 400);
+    assert.equal((await post('speech', { ...speech, prepare: true }).then(r => r.json())).prepared, true);
+    const response = await post('speech', speech);
+    assert.equal(response.headers.get('x-sample-rate'), '24000');
+    assert.equal(response.headers.get('content-type'), 'audio/pcm');
+    const pcm = Buffer.from(await response.arrayBuffer());
+    assert.ok(pcm.length > 48000 && pcm.length % 2 === 0 && pcm.some(Boolean));
+    const wav = Buffer.from(await (await post('speech', { ...speech, response_format: 'wav' })).arrayBuffer());
+    assert.equal(wav.readUInt32LE(24), 24000);
+    assert.deepEqual(wav.subarray(44), pcm);
+    const long = await post('speech', { ...speech, input: speech.input.repeat(6) });
+    assert.ok((await long.arrayBuffer()).byteLength > pcm.length * 3);
+
+    // Use a human recording when supplied. The fallback exercises both engines
+    // together by converting the speech to the 16 kHz WAV used by OAIY.
+    const audio = Buffer.alloc(44 + Math.floor(pcm.length / 6) * 4);
+    wav.copy(audio, 0, 0, 44);
+    audio.writeUInt32LE(audio.length - 8, 4);
+    audio.writeUInt32LE(16000, 24);
+    audio.writeUInt32LE(32000, 28);
+    audio.writeUInt32LE(audio.length - 44, 40);
+    for (let i = 0; i < audio.length - 44; i += 2) audio.writeInt16LE(pcm.readInt16LE(2 * Math.floor(i * 0.75)), 44 + i);
+    const padded = Buffer.concat([audio.subarray(0, 12), Buffer.from('JUNK\x01\x00\x00\x00x\x00'), audio.subarray(12)]);
+    padded.writeUInt32LE(padded.length - 8, 4);
+    for (const clip of [audio, padded, ...(process.env.OAIY_CPU_TEST_HENRY ? [await readFile(process.env.OAIY_CPU_TEST_HENRY)] : [])]) {
+      const result = await post('transcriptions', { audio: clip.toString('base64'), response_format: 'json' }).then(r => r.json());
+      t.diagnostic('STT heard “' + result.text + '”');
+      assert.match(result.text, /return to england/i);
+    }
+    assert.equal((await fetch(base + '/health').then(r => r.json())).device, device);
+    child.stdin.end();
+    assert.equal((await done).code, 0);
+  });
+}
+
+async function temporaryModels(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'voice-fallback-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 3 }));
+  for (const name of ['stt-small.wasm', 'tts.wasm', 'neural-speech.ttsn']) {
+    await copyFile(join(models, name), join(dir, name));
+  }
+  return dir;
+}
+
+const fallback = { skip: !models && 'Set OAIY_CPU_TEST_MODELS to test fallback', timeout: 30000 };
+
+async function listen(t, dir, entry = script) {
+  const { child, done } = launch(entry, dir, '--port', '0', '--watch-stdin', '--webgpu');
+  t.after(async () => { child.stdin.end(); await done; });
+  const ready = await Promise.race([
+    once(child.stdout, 'data').then(([b]) => b.toString()),
     done.then(({ log }) => log),
   ]);
-  assert.match(line, /ready on 127\.0\.0\.1:\d+/);
-  const base = 'http://' + line.trim().split(' ').at(-1);
-  const post = (path, data, headers) => fetch(base + '/v1/audio/' + path, {
-    method: 'POST', body: JSON.stringify(data), headers: { 'content-type': 'application/json', ...headers },
-  });
-  const speech = { input: 'And Henry might return to England at any moment.', voice: 'receptionist', response_format: 'pcm' };
+  assert.match(ready, /ready on 127\.0\.0\.1:\d+/);
+  return 'http://' + ready.trim().split(' ').at(-1);
+}
 
-  const discovery = await fetch(base + '/v1/models');
-  assert.equal(discovery.headers.get('x-oaiy-voice-backend'), 'cpu');
-  assert.equal((await discovery.json()).data.length, 2);
+test('WebGPU mode starts offline on CPU without the optional runtime', fallback, async t => {
+  const base = await listen(t, await temporaryModels(t));
   const health = await fetch(base + '/health').then(r => r.json());
-  assert.deepEqual([health.status, health.device, health.stt, health.tts], ['ok', 'cpu', true, true]);
-  const voices = await fetch(base + '/v1/audio/voices').then(r => r.json());
-  assert.ok(voices.voices.includes(voices.default));
-  assert.equal((await post('speech', speech, { origin: 'https://other.example' })).status, 403);
-  assert.equal((await post('speech', speech, { 'sec-fetch-site': 'cross-site' })).status, 403);
-  assert.equal((await post('speech', { ...speech, input: '' })).status, 400);
-  assert.equal((await post('transcriptions', { audio: 'bad' })).status, 400);
-  assert.equal((await post('speech', { ...speech, prepare: true }).then(r => r.json())).prepared, true);
-  const response = await post('speech', speech);
-  assert.equal(response.headers.get('x-sample-rate'), '24000');
-  assert.equal(response.headers.get('content-type'), 'audio/pcm');
-  const pcm = Buffer.from(await response.arrayBuffer());
-  assert.ok(pcm.length > 48000 && pcm.length % 2 === 0 && pcm.some(Boolean));
-  const wav = Buffer.from(await (await post('speech', { ...speech, response_format: 'wav' })).arrayBuffer());
-  assert.equal(wav.readUInt32LE(24), 24000);
-  assert.deepEqual(wav.subarray(44), pcm);
-  const long = await post('speech', { ...speech, input: speech.input.repeat(6) });
-  assert.ok((await long.arrayBuffer()).byteLength > pcm.length * 3);
+  assert.deepEqual(health.devices, { stt: 'cpu', tts: 'cpu' });
+  const speech = await fetch(base + '/v1/audio/speech', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ input: 'No GPU required.' }),
+  });
+  assert.equal(speech.status, 200);
+  assert.ok((await speech.arrayBuffer()).byteLength > 10000);
+});
 
-  // Use a human recording when supplied. The fallback exercises both engines
-  // together by converting the speech to the 16 kHz WAV used by OAIY.
-  const audio = Buffer.alloc(44 + Math.floor(pcm.length / 6) * 4);
-  wav.copy(audio, 0, 0, 44);
-  audio.writeUInt32LE(audio.length - 8, 4);
-  audio.writeUInt32LE(16000, 24);
-  audio.writeUInt32LE(32000, 28);
-  audio.writeUInt32LE(audio.length - 44, 40);
-  for (let i = 0; i < audio.length - 44; i += 2) audio.writeInt16LE(pcm.readInt16LE(2 * Math.floor(i * 0.75)), 44 + i);
-  const padded = Buffer.concat([audio.subarray(0, 12), Buffer.from('JUNK\x01\x00\x00\x00x\x00'), audio.subarray(12)]);
-  padded.writeUInt32LE(padded.length - 8, 4);
-  for (const clip of [audio, padded, ...(process.env.OAIY_CPU_TEST_HENRY ? [await readFile(process.env.OAIY_CPU_TEST_HENRY)] : [])]) {
-    const result = await post('transcriptions', { audio: clip.toString('base64'), response_format: 'json' }).then(r => r.json());
-    t.diagnostic('STT heard “' + result.text + '”');
-    assert.match(result.text, /return to england/i);
+test('a lost GPU worker replays pending requests on CPU without restarting the other engine', fallback, async t => {
+  const dir = await temporaryModels(t);
+  for (const name of ['voice-cpu.mjs', 'voice-assets.mjs']) {
+    await copyFile(join(dirname(script), name), join(dir, name));
   }
-  child.stdin.end();
-  assert.equal((await done).code, 0);
+  // Simulate a native crash on the first synthesis, leaving STT healthy.
+  await writeFile(join(dir, 'voice-webgpu.mjs'), `
+    process.on('disconnect', () => process.exit(0));
+    process.on('message', () => setTimeout(() => process.exit(1), 100));
+    process.send('ready');
+  `);
+  const base = await listen(t, dir, join(dir, 'voice-cpu.mjs'));
+  const health = () => fetch(base + '/health').then(r => r.json());
+  assert.equal((await health()).device, 'webgpu');
+  const [short, long] = await Promise.all(['Hello.', 'Your booking has been confirmed for Friday morning.'].map(async input => {
+    const response = await fetch(base + '/v1/audio/speech', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ input }),
+    });
+    assert.equal(response.status, 200);
+    return (await response.arrayBuffer()).byteLength;
+  }));
+  assert.ok(short > 10000 && long > 2 * short);
+  assert.equal((await health()).device, 'mixed');
+  const headers = (await fetch(base + '/v1/models')).headers;
+  assert.equal(headers.get('x-oaiy-voice-stt'), 'webgpu');
+  assert.equal(headers.get('x-oaiy-voice-tts'), 'cpu');
+  assert.equal(headers.get('x-oaiy-voice-backend'), 'cpu');
 });

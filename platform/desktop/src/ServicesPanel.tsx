@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import RemoteServices from './RemoteServices';
+import VoiceDevices from './VoiceDevices';
 import { useVisiblePoll } from './useVisiblePoll';
 import {
   appConfig,
@@ -251,8 +252,8 @@ export default function ServicesPanel() {
               onUninstall={async () => {
                 if (
                   await ask(
-                    svc.voiceBackend === 'cpu'
-                      ? 'Uninstall Lightweight CPU? This removes its speech models. Standard models and saved voice clips stay on this computer.'
+                    isLightweight(svc.voiceBackend)
+                      ? 'Uninstall lightweight speech? This removes the shared CPU and WebGPU files. Standard models and saved voice clips stay on this computer.'
                       : `Uninstall "${svc.name}"? This removes its installed files (binaries) so you can reinstall cleanly. Your models and flows are not touched.`,
                   )
                 ) {
@@ -698,6 +699,29 @@ function GpuSelector({ serviceId, currentGpu }: { serviceId: string; currentGpu:
   );
 }
 
+function isLightweight(backend?: VoiceBackend) {
+  return backend === 'cpu' || backend === 'webgpu';
+}
+
+function voiceHelp({ status, voiceBackend, voiceDevices, installed }: ServiceSnapshot) {
+  if (status === 'installing') return 'Finish or cancel the install to change engines.';
+  if (status === 'running' && voiceBackend === 'webgpu' && (voiceDevices?.stt === 'cpu' || voiceDevices?.tts === 'cpu')) {
+    return 'Calls can continue. Check Logs for the reason, or restart OAIY Voice to retry WebGPU.';
+  }
+  if (status === 'starting' || status === 'running') return 'Stop OAIY Voice before changing engines.';
+  if (voiceBackend === 'webgpu') {
+    return installed
+      ? 'WebGPU runs automatically when available. Choose Lightweight CPU to keep GPU memory free.'
+      : 'Install adds the WebGPU runtime (about 20–40 MB) and any missing speech models. Requires Node 22 or later, available from Overview.';
+  }
+  if (voiceBackend === 'cpu') {
+    return installed
+      ? 'This mode keeps GPU memory free. Choose Standard to use saved clips again.'
+      : 'Install downloads verified models from stt.computer and tts.computer on GitHub. Requires Node 22 or later, available from Overview.';
+  }
+  return 'Both lightweight options use Serena for English speech. Switching keeps your saved clips and installed models.';
+}
+
 function ServiceCard({
   service,
   expanded,
@@ -722,12 +746,17 @@ function ServiceCard({
   // What a person presses every day stays on the row (Start or Stop, Repair, Install, Logs); the rest is under More.
   const more: MoreItem[] = [];
   if (!busy && service.installed) {
+    // A WebGPU install can succeed in CPU mode when the optional runtime is
+    // unavailable. Retry that download without removing the shared models.
+    if (service.installable && (!service.uninstallable || service.voiceBackend === 'webgpu')) {
+      more.push({ key: 'reinstall', label: 'Reinstall', icon: <RotateCw size={14} aria-hidden />, hint: 'Runs its installer again, to update or mend it', disabled: pending, onSelect: onInstall });
+    }
     if (service.uninstallable) more.push({ key: 'uninstall', label: 'Uninstall', icon: <PackageMinus size={14} aria-hidden />, hint: 'Removes its installed files, so it can be installed afresh', disabled: pending, onSelect: onUninstall });
-    else if (service.installable) more.push({ key: 'reinstall', label: 'Reinstall', icon: <RotateCw size={14} aria-hidden />, hint: 'Runs its installer again, to update or mend it', disabled: pending, onSelect: onInstall });
   }
-  // The CPU adapter is part of the desktop. Exporting its in-memory override
+  // The lightweight adapter is part of the desktop. Exporting its in-memory override
   // would replace the original template on import and lose the engine switch.
-  if (service.voiceBackend !== 'cpu') more.push({ key: 'export', label: 'Export', icon: <Upload size={14} aria-hidden />, hint: 'Saves it as a package file to share', onSelect: onExport });
+  const lightweight = isLightweight(service.voiceBackend);
+  if (!lightweight) more.push({ key: 'export', label: 'Export', icon: <Upload size={14} aria-hidden />, hint: 'Saves it as a package file to share', onSelect: onExport });
   more.push({
     key: 'remove',
     label: 'Remove',
@@ -792,24 +821,22 @@ function ServiceCard({
               <div>
                 <label>
                   <input type="radio" name="voice-backend" checked={service.voiceBackend === 'standard'} onChange={() => onVoiceBackend('standard')} />
-                  <span>Standard<small>GPU · Custom voice clips</small></span>
+                  <span>Standard<small>GPU · Custom clips</small></span>
                 </label>
                 <label>
                   <input type="radio" name="voice-backend" checked={service.voiceBackend === 'cpu'} onChange={() => onVoiceBackend('cpu')} />
-                  <span>Lightweight CPU<small>17 MB · English · Serena</small></span>
+                  <span>Lightweight CPU<small>17 MB · Serena</small></span>
+                </label>
+                <label>
+                  <input type="radio" name="voice-backend" checked={service.voiceBackend === 'webgpu'} onChange={() => onVoiceBackend('webgpu')} />
+                  <span>Lightweight WebGPU<small>Automatic CPU fallback</small></span>
                 </label>
               </div>
-              <p id="voice-backend-help">
-                {service.status === 'installing' ? 'Finish or cancel the install to change engines.'
-                  : busy ? 'Stop OAIY Voice before changing engines.'
-                  : service.voiceBackend === 'cpu'
-                    ? service.installed ? 'Choose Standard to use saved clips again.'
-                      : 'Install downloads verified models from stt.computer and tts.computer on GitHub. Requires Node 22 or later, available from Overview.'
-                    : 'Choose Lightweight CPU to keep GPU memory free. Switching preserves both installations.'}
-              </p>
+              {service.voiceBackend === 'webgpu' && service.status === 'running' && <VoiceDevices devices={service.voiceDevices} />}
+              <p id="voice-backend-help">{voiceHelp(service)}</p>
             </fieldset>
           )}
-          {service.voiceBackend !== 'cpu' && <GpuSelector serviceId={service.id} currentGpu={service.gpu} />}
+          {!lightweight && <GpuSelector serviceId={service.id} currentGpu={service.gpu} />}
           <AutostartToggle serviceId={service.id} autostart={service.autostart === true} />
         </div>
         <div className="service-actions">

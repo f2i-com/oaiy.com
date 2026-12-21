@@ -734,6 +734,27 @@
 .rules-switch { display: inline-flex; align-items: center; gap: 10px; cursor: pointer; }
 
 .hours-now { color: var(--faint); font-size: 12px; }
+.voice-preset {
+  container-type: inline-size;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-ctl);
+  background: var(--surface-solid);
+}
+.voice-preset-info { display: grid; gap: 8px; flex: 1 1 280px; min-width: 0; }
+.voice-preset-info .form-hint { margin: 0; }
+.voice-preset-name { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; font-size: 14px; }
+.voice-preset-name svg { color: var(--primary-text); }
+.voice-preset-name span { font-size: 12px; color: var(--muted); }
+.voice-preset-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 14px; font-size: 12px; }
+@container (max-width: 354px) {
+  .voice-preset-actions { flex-basis: 100%; justify-content: center; }
+  .voice-preset-actions .btn-ghost { flex-basis: 100%; justify-content: center; }
+}
 .voice-list { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .voice-list > li:not(.form-hint) {
   display: flex;

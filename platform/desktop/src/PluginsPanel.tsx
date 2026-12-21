@@ -42,6 +42,7 @@ import { capital } from './words';
 import LoadError from './LoadError';
 import { trustQuestion } from './PluginRunNote';
 import { catalogNote } from './setupFlow';
+import { AokieDownloads } from './AokieDownloads';
 
 /** An example of the path the install box takes, as this system writes one (it said C:\path\to\my-plugin on Linux too). */
 const PLUGIN_PATH_EXAMPLE = /Windows/.test(navigator.userAgent) ? 'C:\\path\\to\\my-plugin' : '/path/to/my-plugin';
@@ -349,6 +350,7 @@ export default function PluginsPanel() {
         <div className="section-title-row">
           <h3 className="section-title">Install a plugin</h3>
         </div>
+        {list.length > 0 && <AokieDownloads />}
         <form
           className="dl-form form-narrow"
           onSubmit={(e) => {
@@ -669,6 +671,7 @@ function PluginCatalog({ onInstall }: { onInstall: (path: string) => void }) {
               <strong>{c.name}</strong>
               {c.description && <span>{c.description}</span>}
               {c.needs && <small>Needs: {c.needs}</small>}
+              {c.id === 'aokie' && !c.source.path && <AokieDownloads />}
               {c.source.path ? (
                 <span className="plugin-catalog-found">
                   <small>Found on this computer.</small>

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { ArrowDown, ArrowUp, CalendarDays, Coffee, Copy, Plus, Trash2, Undo2, Volume2, X } from 'lucide-react';
-import { bridge, calendar, isNotFound, optional, voices, type CalendarService, type CalendarSettings, type CalendarSpan, type VoiceClip } from './api';
+import { ArrowDown, ArrowUp, AudioLines, CalendarDays, Coffee, Copy, Plus, Trash2, Undo2, Volume2, X } from 'lucide-react';
+import { bridge, calendar, isNotFound, optional, voices, type CalendarService, type CalendarSettings, type CalendarSpan, type CallVoiceInfo, type VoiceClip } from './api';
+import VoiceDevices from './VoiceDevices';
 import {
   DAY_NAMES,
   DEFAULT_RECEPTIONIST,
@@ -38,9 +39,11 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export default function HoursPanel({
   onOpenCalendar,
+  onOpenServices,
   phonePage,
 }: {
   onOpenCalendar?: () => void;
+  onOpenServices?: () => void;
   /** The phone's own page (the plugin's, under its section: "AI Receptionist → Phone"), where its greeting is set. */
   phonePage?: { where: string; open: () => void } | null;
 }) {
@@ -77,7 +80,7 @@ export default function HoursPanel({
             setSettings(s);
             toast.push({ kind: 'success', title: 'Saved', body: 'The receptionist offers these hours and services from now on.' });
           }}
-          after={phoneOn ? <CallVoice phonePage={phonePage} /> : null}
+          after={phoneOn ? <CallVoice phonePage={phonePage} onOpenServices={onOpenServices} /> : null}
           onOpenCalendar={onOpenCalendar}
         />
       ) : (
@@ -574,17 +577,19 @@ export function SettingsForm({
 // ---- how the phone sounds -------------------------------------------------------------------
 
 /**
- * The voice the phone speaks in: a clip of someone speaking (MP3, WAV...),
- * cloned by OAIY's own speech engine on this machine's GPU. Each can be heard
- * first; a new one needs only its clip (what it says is heard from it). Then
- * how long the greeting waits after a call connects. Changes here apply at
- * once (not with the form's Save).
+ * The phone speaks in either the lightweight preset or a voice from the
+ * owner's clips. Preview the greeting and set how long to wait after a call
+ * connects. Changes here apply immediately.
  */
-export function CallVoice({ phonePage }: { phonePage?: { where: string; open: () => void } | null } = {}) {
+export function CallVoice({ phonePage, onOpenServices }: {
+  phonePage?: { where: string; open: () => void } | null;
+  onOpenServices?: () => void;
+} = {}) {
   const toast = useToast();
   const [list, setList] = useState<VoiceClip[]>([]);
   const [chosen, setChosen] = useState<string | null>(null);
-  const [cpuVoice, setCpuVoice] = useState<string | null>(null);
+  const [preset, setPreset] = useState<string | null>(null);
+  const [engine, setEngine] = useState<CallVoiceInfo | null>(null);
   const [speaking, setSpeaking] = useState<string | null>(null);
   /** The voice whose Remove was pressed: asked again in its row before it is deleted. */
   const [confirming, setConfirming] = useState<string | null>(null);
@@ -593,6 +598,7 @@ export function CallVoice({ phonePage }: { phonePage?: { where: string; open: ()
   const [words, setWords] = useState('');
   const [adding, setAdding] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
   /** How long the greeting waits: unread yet, `null` on a desktop without the setting. */
   const [delay, setDelay] = useState<number | null | undefined>(undefined);
   const player = useRef<HTMLAudioElement | null>(null);
@@ -626,30 +632,44 @@ export function CallVoice({ phonePage }: { phonePage?: { where: string; open: ()
     let delayMs: number | undefined;
     try {
       const r = await voices.list();
+      setVoiceError(null);
       setList(r.voices);
       setChosen(r.chosen);
-      setCpuVoice(r.cpuVoice ?? null);
+      setPreset(r.cpuVoice ?? null);
+      setEngine(r.engine ?? null);
       delayMs = r.greetingDelayMs;
     } catch (e) {
-      fail('Voices not read', e);
+      setVoiceError(errText(e));
     } finally {
       setLoaded(true);
     }
     // Not in the list: asked on its own, and a desktop without it (a 404) has the setting hidden.
     if (!isMs(delayMs)) delayMs = await optional(voices.settings()).then((s) => s?.greetingDelayMs, () => undefined);
     setDelay(isMs(delayMs) ? delayMs : null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   useEffect(() => {
     mounted.current = true;
-    void load();
     return () => {
       mounted.current = false;
       hearSeq.current += 1;
       player.current?.pause();
       player.current = null;
     };
-  }, [load]);
+  }, []);
+  useVisiblePoll(() => {
+    if (!loaded) { void load(); return; }
+    // Device fallback and setup can change while the owner is previewing.
+    // Refresh only the route. Never reset the slider or an in-progress edit.
+    if (preset) void voices.list().then(r => {
+      if (!mounted.current) return;
+      setPreset(r.cpuVoice ?? null);
+      setEngine(r.engine ?? null);
+      if (!r.cpuVoice) {
+        setList(r.voices);
+        setChosen(r.chosen);
+      }
+    }, () => {});
+  }, 10_000);
 
   const hear = async (voice: string) => {
     const seq = ++hearSeq.current;
@@ -725,14 +745,32 @@ export function CallVoice({ phonePage }: { phonePage?: { where: string; open: ()
     }
   };
 
-  const voiceControls = cpuVoice ? (
-    <div className="voice-list">
-      <p className="form-hint">
-        <strong>{cpuVoice}</strong> answers calls in English using Lightweight CPU. To use a saved clip, switch to Standard in Services → OAIY Voice.
-      </p>
-      <button type="button" className="btn btn-ghost" disabled={speaking !== null} onClick={() => void hear(cpuVoice)}>
-        <Volume2 size={14} /> {speaking ? 'Speaking…' : 'Hear the greeting'}
-      </button>
+  const installing = engine?.status === 'installing';
+  const missing = engine?.installed === false;
+  const voiceControls = preset ? (
+    <div className="voice-preset">
+      <div className="voice-preset-info">
+        <div className="voice-preset-name">
+          <AudioLines size={18} aria-hidden />
+          <strong>{preset}</strong>
+          <span>English · {engine?.remote ? 'Paired computer' : engine?.backend === 'webgpu' ? 'Lightweight WebGPU' : 'Lightweight CPU'}</span>
+        </div>
+        {engine?.backend === 'webgpu' && engine.status === 'running' && <VoiceDevices devices={engine.devices} />}
+        <p className="form-hint">
+          {installing ? 'Installing OAIY Voice. Preview the greeting when installation finishes.'
+            : missing ? 'Install OAIY Voice in Services to answer calls and preview the greeting.'
+            : engine?.status === 'errored' ? 'OAIY Voice stopped unexpectedly. Check its logs in Services.'
+            : engine?.remote ? 'Your paired computer supplies the voice and transcription for calls.'
+            : 'To use a saved clip, switch to Standard in Services → OAIY Voice.'}
+        </p>
+      </div>
+      <div className="voice-preset-actions">
+        <button type="button" className="btn btn-ghost" disabled={speaking !== null || installing || missing} onClick={() => void hear(preset)}>
+          <Volume2 size={14} /> {speaking ? 'Speaking…' : 'Hear the greeting'}
+        </button>
+        {onOpenServices && <button type="button" className="btn-link" onClick={onOpenServices}>Open Services</button>}
+        {phonePage && <button type="button" className="btn-link" onClick={phonePage.open}>Edit greeting</button>}
+      </div>
     </div>
   ) : (
     <>
@@ -750,9 +788,7 @@ export function CallVoice({ phonePage }: { phonePage?: { where: string; open: ()
         )}
       </p>
       <ul className="voice-list" role="radiogroup" aria-label="The voice on calls">
-        {!loaded ? (
-          <li className="form-hint">Reading the voices…</li>
-        ) : list.length === 0 ? (
+        {list.length === 0 ? (
           <li className="form-hint">No voices yet: add a clip below.</li>
         ) : (
           list.map((v) => (
@@ -837,7 +873,8 @@ export function CallVoice({ phonePage }: { phonePage?: { where: string; open: ()
         </h3>
         <span className="hours-now">Changes here apply at once</span>
       </div>
-      {voiceControls}
+      {voiceError ? <LoadError error={voiceError} what="Call voices" onRetry={load} />
+        : loaded ? voiceControls : <p className="form-hint">Reading the voices…</p>}
       {isMs(delay) && <GreetingDelay saved={delay} onSaved={setDelay} onGone={() => setDelay(null)} onFail={(e) => fail('Not saved', e)} />}
     </section>
   );

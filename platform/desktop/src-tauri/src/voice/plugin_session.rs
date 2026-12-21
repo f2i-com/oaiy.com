@@ -1064,6 +1064,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mixed_lightweight_devices_use_the_preset_and_keep_both_plugin_lanes_ready() {
+        let f = fixture().await;
+        *f.health.lock().unwrap() = json!({
+            "status": "ok", "device": "mixed", "mode": "both", "stt": true, "tts": true,
+            "devices": { "stt": "webgpu", "tts": "cpu" }
+        });
+        *f.voices.lock().unwrap() = json!({ "voices": ["Serena"], "default": "Serena" });
+        opened(&f).await;
+        assert_eq!(
+            ask(f.app.clone(), "GET", "status", Value::Null).await.1,
+            json!({"sttReady":true,"ttsReady":true,"reason":null})
+        );
+        let text = ask(f.app.clone(), "POST", "transcribe", audio("hear")).await;
+        assert_eq!(text.1["text"], "Synthetic transcript");
+        let response = request(f.app.clone(), "POST", "speak", speech("reply")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(f.posted.lock().unwrap()[1].1["voice"], "Serena");
+    }
+
+    #[tokio::test]
     async fn ready_only_routes_send_canonical_audio_and_host_chosen_voice() {
         let f = fixture().await;
         opened(&f).await;

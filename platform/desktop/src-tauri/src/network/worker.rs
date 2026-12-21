@@ -907,7 +907,9 @@ pub(crate) fn shared_services(net: &Network) -> Vec<Value> {
         .filter_map(|(id, _)| snapshot.services.iter().find(|s| s.id == *id))
         .map(|s| {
             let mut shared = json!({ "id": s.id, "name": s.name, "installed": s.installed, "status": s.status });
-            if s.voice_backend == Some(crate::services::registry::VoiceBackend::Cpu) {
+            // Older primaries recognise "cpu" as the preset-only engine and
+            // will not try to send a reference clip to either lightweight mode.
+            if s.voice_backend.is_some_and(crate::services::registry::VoiceBackend::is_lightweight) {
                 shared["voiceBackend"] = json!("cpu");
             }
             shared
@@ -1026,7 +1028,7 @@ async fn voice_copy(State(net): State<Network>, Extension(caller): Extension<Cal
     };
     // Older primaries may still try to send a clip. Never store one for a
     // preset-only engine, even if the backend changed after a health probe.
-    if net.inner().ai.registry.lock().map_or(true, |r| r.is_cpu_voice(crate::voice::engines::STT_SERVICE)) {
+    if net.inner().ai.registry.lock().map_or(true, |r| r.is_lightweight_voice(crate::voice::engines::STT_SERVICE)) {
         return refuse(StatusCode::CONFLICT, "preset_voice", "This worker uses a preset voice.");
     }
     let Ok(bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, copy.clip.trim()) else {

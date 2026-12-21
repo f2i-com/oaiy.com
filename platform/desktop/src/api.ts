@@ -111,11 +111,14 @@ export type ServiceStatus =
   | 'running'
   | 'errored';
 
-export type VoiceBackend = 'standard' | 'cpu';
+export type VoiceBackend = 'standard' | 'cpu' | 'webgpu';
+type VoiceDevice = 'cpu' | 'webgpu';
 export interface ServiceSnapshot {
   id: string;
   /** Present on desktops supporting a choice of local OAIY Voice engines. */
   voiceBackend?: VoiceBackend;
+  /** Actual device per model from the last successful local health check. */
+  voiceDevices?: { stt: VoiceDevice; tts: VoiceDevice };
   name: string;
   description: string;
   category: string;
@@ -1892,9 +1895,19 @@ export interface CallSettings {
   greetingDelayMs: number;
 }
 
+/** Selected call route. Paired workers may report preset support alone. */
+export interface CallVoiceInfo {
+  remote: boolean;
+  preset: boolean;
+  backend?: VoiceBackend;
+  installed?: boolean;
+  status?: ServiceStatus;
+  devices?: ServiceSnapshot['voiceDevices'] | null;
+}
+
 export const voices = {
   /** `greetingDelayMs` is there on a desktop that has `/api/voice/settings`. */
-  list: () => request<{ voices: VoiceClip[]; chosen: string | null; greetingDelayMs?: number; cpuVoice?: string | null }>('/api/voice/voices'),
+  list: () => request<{ voices: VoiceClip[]; chosen: string | null; greetingDelayMs?: number; cpuVoice?: string | null; engine?: CallVoiceInfo | null }>('/api/voice/voices'),
   choose: (voice: string) => request<{ chosen: string }>('/api/voice/voices/chosen', { method: 'PUT', body: JSON.stringify({ voice }) }),
   /** A 404 on an older desktop (see `optional`). */
   settings: () => request<CallSettings>('/api/voice/settings'),

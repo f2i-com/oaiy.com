@@ -6,10 +6,12 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AokieDownloads } from './AokieDownloads';
 
 const m = vi.hoisted(() => ({
   list: vi.fn(),
   catalog: vi.fn(),
+  external: vi.fn(),
   push: vi.fn(),
   isTauri: vi.fn(() => false),
   pickPluginArchive: vi.fn(),
@@ -20,6 +22,7 @@ vi.mock('./api', async (importOriginal) => {
   const real = await importOriginal<typeof import('./api')>();
   return {
     ...real,
+    openExternal: m.external,
     isTauri: () => m.isTauri(),
     appConfig: { ...real.appConfig, pickPluginArchive: m.pickPluginArchive, pickFolder: m.pickFolder },
     plugins: { ...real.plugins, list: m.list },
@@ -93,8 +96,23 @@ describe('the Plugins page', () => {
     expect(empty.textContent).toContain('Needs: A Bluetooth USB adapter');
     // (the jsdom window names no system: the note for every computer)
     expect(empty.textContent).toContain('For every computer.');
+    expect(empty.textContent).toContain('All downloads');
     expect(empty.textContent).not.toContain('manifest.json');
     expect(empty.textContent).not.toContain('Bridge Protocol');
+  });
+
+  it.each([
+    ['macos', 'macos-arm64'], ['linux', 'linux-x86_64'], ['windows', 'windows'],
+  ] as const)('offers the signed Aokie ZIP for %s without installing it', async (os, name) => {
+    await act(async () => root.render(<AokieDownloads os={os} />));
+    expect(m.external).not.toHaveBeenCalled();
+    const buttons = host.querySelectorAll('button');
+    buttons[0].click();
+    expect(m.external).toHaveBeenCalledWith(
+      'https://github.com/f2i-com/aokie.com/releases/download/v0.0.10-managed-beta/aokie-plugin-' + name + '-v0.0.10-managed-beta.zip',
+    );
+    buttons[1].click();
+    expect(m.external).toHaveBeenLastCalledWith('https://github.com/f2i-com/aokie.com/releases/tag/v0.0.10-managed-beta');
   });
 
   it('puts a copy found on this computer in the install box with one press', async () => {

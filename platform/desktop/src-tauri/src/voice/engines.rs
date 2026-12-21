@@ -1,6 +1,6 @@
 //! Speech for calls: speech-to-text and text-to-speech from OAIY's own voice
 //! service (`oaiy-voice`), started when a call needs it. Standard uses Parakeet
-//! and Qwen3-TTS with a reference clip. Lightweight CPU uses the small English
+//! and Qwen3-TTS with a reference clip. Lightweight speech uses the small English
 //! Conformer and a preset neural voice via stt.computer and tts.computer.
 
 use std::time::{Duration, Instant};
@@ -66,6 +66,24 @@ enum Chosen {
     Here,
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn a_paired_standard_voice_keeps_its_clip_and_a_local_lightweight_fallback_uses_serena() {
+    use crate::services::registry::{Registry, VoiceBackend};
+    let data = std::env::temp_dir().join(format!("oaiy-voice-route-{}", uuid::Uuid::new_v4()));
+    let mut registry = Registry::init(data.clone(), data.join("models"), Vec::new()).unwrap();
+    registry.set_voice_backend(VoiceBackend::Webgpu).unwrap();
+    let remote = crate::network::ServiceTarget {
+        client: reqwest::Client::new(), root: String::new(), base: String::new(), node_name: "worker".into(),
+        fingerprint: "abcdef".into(), offline: false, cpu_voice: false,
+    };
+    let engines = Engines::via_or_here(remote, std::sync::Arc::new(std::sync::Mutex::new(registry)));
+    assert_eq!(engines.call_voice_info(), serde_json::json!({"remote": true, "preset": false}));
+    let local = Target { http: reqwest::Client::new(), base: String::new(), remote: None };
+    assert_eq!(engines.voice_at(&local, "front-desk").await, "Serena");
+    std::fs::remove_dir_all(data).unwrap();
+}
+
 /// Where a speech service answers: the client that reaches it and its address, this computer's own or a paired
 /// worker's chosen in its place (`remote`).
 struct Target {
@@ -83,13 +101,17 @@ impl Target {
 }
 
 impl Engines {
-    pub(super) fn uses_cpu_voice(&self) -> bool {
+    /// Report the selected call route without starting a service. A paired
+    /// worker advertises preset support but may not distinguish CPU and
+    /// WebGPU. Never fill those unknown fields with the local selection.
+    pub(super) fn call_voice_info(&self) -> serde_json::Value {
         if let Some(remote) = self.remote_now(STT_SERVICE) {
-            return remote.cpu_voice;
+            return serde_json::json!({ "remote": true, "preset": remote.cpu_voice });
         }
         self.registry.as_ref()
             .and_then(|registry| registry.lock().ok())
-            .is_some_and(|registry| registry.is_cpu_voice(STT_SERVICE))
+            .and_then(|registry| registry.call_voice_info())
+            .unwrap_or(serde_json::Value::Null)
     }
 
     pub fn new(registry: RegistryHandle) -> Self {
@@ -199,7 +221,7 @@ impl Engines {
     /// A worker's speech service, asked until it answers (it starts there when asked): why not, and whether that is
     /// the worker itself not answering (`true`), not its service. `briefly`: the heartbeat found it not answering, and
     /// it is asked once, for a moment ([`ASKED_AGAIN`]).
-    /// Success reports whether the worker runs the CPU preset right now.
+    /// Both lightweight modes advertise the legacy "cpu" preset capability.
     async fn reach(&self, id: &'static str, remote: &crate::network::ServiceTarget, briefly: bool) -> Result<bool, (String, bool)> {
         let started = Instant::now();
         let mut unreachable = 0;
@@ -234,7 +256,14 @@ impl Engines {
     /// the first time it is used there, and again when its clip changes). A voice that cannot be copied is asked for
     /// by its own name (the worker may have it).
     async fn voice_at(&self, target: &Target, voice: &str) -> String {
-        let Some(remote) = &target.remote else { return voice.to_string() };
+        let Some(remote) = &target.remote else {
+            // This target may be local after a paired computer dropped out.
+            // Only the local engine determines whether it can use a clip.
+            let preset = self.registry.as_ref()
+                .and_then(|registry| registry.lock().ok())
+                .is_some_and(|registry| registry.is_lightweight_voice(TTS_SERVICE));
+            return if preset { "Serena" } else { voice }.to_string();
+        };
         if remote.cpu_voice {
             return "Serena".to_string();
         }
@@ -288,22 +317,22 @@ impl Engines {
             return Ok(if id == STT_SERVICE { stt.clone() } else { tts.clone() });
         }
         let registry = self.registry.clone().ok_or("no services")?;
-        let (port, cpu) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let (port, lightweight) = tokio::task::spawn_blocking(move || -> Result<_, String> {
             let mut r = registry.lock().map_err(|_| "the services are unavailable".to_string())?;
             r.start(id).map_err(|e| format!("{id} did not start: {e}"))?;
             let port = r.service_port(id).ok_or_else(|| format!("{id} has no port"))?;
-            Ok((port, r.is_cpu_voice(id)))
+            Ok((port, r.is_lightweight_voice(id)))
         })
         .await
         .map_err(|e| e.to_string())??;
         let base = format!("http://127.0.0.1:{port}");
         let started = Instant::now();
         loop {
-            // A bad CPU model or missing Node runtime exits immediately. Do
-            // not hold the caller for the GPU server's full warm-up period.
-            if cpu && (started.elapsed() > Duration::from_secs(30)
+            // A bad lightweight model or missing Node runtime exits immediately.
+            // Do not hold the caller for the Standard server's warm-up period.
+            if lightweight && (started.elapsed() > Duration::from_secs(30)
                 || !self.registry.as_ref().and_then(|r| r.lock().ok()).is_some_and(|r| r.running_service_lease(id).is_some())) {
-                return Err("Lightweight CPU voice did not start. Check Services → OAIY Voice → Logs and reinstall the CPU models if needed.".into());
+                return Err("Lightweight speech did not start. Check Services → OAIY Voice → Logs and reinstall the speech models if needed.".into());
             }
             match self.http.get(format!("{base}/v1/models")).timeout(Duration::from_secs(3)).send().await {
                 Ok(r) if r.status().is_success() => return Ok(base),
