@@ -473,18 +473,18 @@ mod tests {
             );
         }
         assert!(!is_dangerous("calls.settings"));
-        // What that is worth: the routes of the ring's settings are unreachable to every other bundle, `agent` and the phone's call-control included.
+        // Ring settings and the speech backend are unreachable to other bundles.
         let rows: Vec<_> = ROUTES
             .iter()
-            .filter(|r| r.pattern == "/api/ring/settings")
+            .filter(|r| matches!(r.pattern, "/api/ring/settings" | "/api/voice/backend"))
             .collect();
-        assert_eq!(rows.len(), 2, "GET and PUT");
+        assert_eq!(rows.len(), 3, "GET and PUT ring settings, PUT voice backend");
         for r in rows {
             assert_eq!(r.class, Class::Scope("calls.settings"), "{}", r.key());
         }
         for (name, scopes) in all_bundles() {
             let reaches = ROUTES.iter().any(|r| {
-                r.pattern == "/api/ring/settings"
+                matches!(r.pattern, "/api/ring/settings" | "/api/voice/backend")
                     && matches!(r.class, Class::Scope(s) if scopes.contains(s))
             });
             assert_eq!(reaches, name == "owner" || name == "relay:admin", "{name}");
@@ -637,7 +637,7 @@ mod tests {
         assert_eq!(
             reaches,
             [
-                ("owner", 165 + 11 + 8 + 3 + 6 + 1 + 19),
+                ("owner", 165 + 11 + 8 + 3 + 6 + 1 + 19 + 1), // local voice backend
                 ("agent", 78 + 5 + 7 + 3 + 5 + 2 + 4),
                 ("flows", 64 + 3 + 6 + 2 + 4),
                 ("flows-host", 54 + 3 + 6 + 2 + 4),

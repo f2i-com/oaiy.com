@@ -584,6 +584,7 @@ export function CallVoice({ phonePage }: { phonePage?: { where: string; open: ()
   const toast = useToast();
   const [list, setList] = useState<VoiceClip[]>([]);
   const [chosen, setChosen] = useState<string | null>(null);
+  const [cpuVoice, setCpuVoice] = useState<string | null>(null);
   const [speaking, setSpeaking] = useState<string | null>(null);
   /** The voice whose Remove was pressed: asked again in its row before it is deleted. */
   const [confirming, setConfirming] = useState<string | null>(null);
@@ -627,6 +628,7 @@ export function CallVoice({ phonePage }: { phonePage?: { where: string; open: ()
       const r = await voices.list();
       setList(r.voices);
       setChosen(r.chosen);
+      setCpuVoice(r.cpuVoice ?? null);
       delayMs = r.greetingDelayMs;
     } catch (e) {
       fail('Voices not read', e);
@@ -723,14 +725,17 @@ export function CallVoice({ phonePage }: { phonePage?: { where: string; open: ()
     }
   };
 
-  return (
-    <section className="hours-card hours-voice" aria-labelledby="hours-voice-title">
-      <div className="hours-card-head">
-        <h3 className="section-title" id="hours-voice-title">
-          How the phone sounds
-        </h3>
-        <span className="hours-now">Changes here apply at once</span>
-      </div>
+  const voiceControls = cpuVoice ? (
+    <div className="voice-list">
+      <p className="form-hint">
+        <strong>{cpuVoice}</strong> answers calls in English using Lightweight CPU. To use a saved clip, switch to Standard in Services → OAIY Voice.
+      </p>
+      <button type="button" className="btn btn-ghost" disabled={speaking !== null} onClick={() => void hear(cpuVoice)}>
+        <Volume2 size={14} /> {speaking ? 'Speaking…' : 'Hear the greeting'}
+      </button>
+    </div>
+  ) : (
+    <>
       <p className="form-hint">
         The voice callers hear. It is copied, on this computer, from a short clip: 5 to 30 seconds of one person speaking clearly, as an MP3 or WAV.
         “Hear it” says the phone’s greeting, which is set on {phonePage ? <strong>{phonePage.where}</strong> : 'the phone’s own page'}, in its
@@ -821,6 +826,18 @@ export function CallVoice({ phonePage }: { phonePage?: { where: string; open: ()
           <Plus size={14} /> {adding ? 'Adding…' : 'Add and use it'}
         </button>
       </div>
+    </>
+  );
+
+  return (
+    <section className="hours-card hours-voice" aria-labelledby="hours-voice-title">
+      <div className="hours-card-head">
+        <h3 className="section-title" id="hours-voice-title">
+          How the phone sounds
+        </h3>
+        <span className="hours-now">Changes here apply at once</span>
+      </div>
+      {voiceControls}
       {isMs(delay) && <GreetingDelay saved={delay} onSaved={setDelay} onGone={() => setDelay(null)} onFail={(e) => fail('Not saved', e)} />}
     </section>
   );

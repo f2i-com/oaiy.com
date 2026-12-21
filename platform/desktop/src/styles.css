@@ -1304,6 +1304,18 @@ code {
    opacity, under 4:1 on paper). */
 .service-autostart { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12.5px; cursor: pointer; }
 .service-autostart input { margin: 0; }
+.voice-backend { min-width: 0; border: 0; padding: 0; margin: 14px 0 10px; font-size: 12.5px; }
+.voice-backend legend { padding: 0 0 6px; font-weight: 620; }
+.voice-backend > div { display: flex; gap: 8px; flex-wrap: wrap; max-width: 480px; }
+.voice-backend label {
+  display: flex; align-items: center; gap: 8px; flex: 1 1 175px; cursor: pointer;
+  padding: 9px 10px; border: 1px solid var(--border); border-radius: 9px; font-weight: 580;
+}
+.voice-backend input { accent-color: var(--primary); margin: 0; }
+.voice-backend label:has(:checked) { background: var(--primary-soft); border-color: var(--primary); color: var(--primary-text); }
+.voice-backend:disabled label { cursor: default; }
+.voice-backend small, .voice-backend p { display: block; font-size: 12px; line-height: 1.45; color: var(--muted); font-weight: 400; }
+.voice-backend p { margin: 6px 0 0; }
 .service-meta a { color: var(--cyan); }
 /* Error and crash text is machine-generated: file paths, URLs and messages like
    "127.0.0.1:8781:" contain no spaces to break at, so the default

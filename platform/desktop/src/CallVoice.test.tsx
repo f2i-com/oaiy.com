@@ -81,6 +81,15 @@ afterEach(() => {
 });
 
 describe('Greet after the call connects', () => {
+  it('shows the preset and greeting controls for CPU voice while keeping clip controls out of the way', async () => {
+    routes['GET /api/voice/voices'] = list({ greetingDelayMs: 1500, cpuVoice: 'Serena' });
+    await mount();
+    expect(text()).toContain('Serena');
+    expect(text()).toContain('Hear the greeting');
+    expect(text()).not.toContain('Front desk');
+    expect(host.querySelector('input[type=file]')).toBeNull();
+    expect(slider()?.value).toBe('1500');
+  });
   it('reads the delay from the voices list and says it in seconds, with why', async () => {
     routes['GET /api/voice/voices'] = list({ greetingDelayMs: 2250 });
     await mount();

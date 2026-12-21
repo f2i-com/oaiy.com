@@ -11,6 +11,7 @@
 # without their elevation flag (the appendix says "own rule, 4.7"; the table holds `elevate: false` for all).
 #
 # The differences from the appendix, decided on purpose and the only ones:
+#   + PUT /api/voice/backend changes the local voice engine, an owner's choice (calls.settings).
 #   + the eleven routes the code gained since the design counted them, besides the eight below (marked "added since the appendix"):
 #       GET /api/update/status (system.read), POST /api/update/check (services.control: it makes OAIY ask
 #       GitHub for a release, so a monitor's token must not do it), POST /api/update/agent-flushed
@@ -201,6 +202,7 @@ POST /api/voice/calls/:id/finish scope:calls.write 1 all
 POST /api/voice/calls/:id/hush scope:calls.write 1 all
 PUT /api/voice/callers scope:calls.write 1 all
 PUT /api/voice/settings scope:calls.write 1 all
+PUT /api/voice/backend scope:calls.settings 1 all  # added since the appendix
 POST /api/voice/voices scope:calls.write 1 all
 PUT /api/voice/voices/chosen scope:calls.write 1 all
 DELETE /api/voice/voices/:name scope:calls.write 1 all

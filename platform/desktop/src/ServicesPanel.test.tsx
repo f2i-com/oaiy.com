@@ -8,12 +8,13 @@ import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { listMock, configMock, gpusMock, pushMock, autostartMock } = vi.hoisted(() => ({
+const { listMock, configMock, gpusMock, pushMock, autostartMock, backendMock } = vi.hoisted(() => ({
   listMock: vi.fn(),
   configMock: vi.fn(),
   gpusMock: vi.fn(),
   pushMock: vi.fn(),
   autostartMock: vi.fn(),
+  backendMock: vi.fn(),
 }));
 
 vi.mock('./api', () => ({
@@ -26,6 +27,7 @@ vi.mock('./api', () => ({
     cancelInstall: vi.fn(),
     repair: vi.fn(),
     setAutostart: autostartMock,
+    setVoiceBackend: backendMock,
     delete: vi.fn(),
     add: vi.fn(),
     import: vi.fn(),
@@ -79,6 +81,7 @@ beforeEach(() => {
   gpusMock.mockReset();
   autostartMock.mockReset();
   autostartMock.mockResolvedValue(undefined);
+  backendMock.mockReset().mockResolvedValue(undefined);
   listMock.mockResolvedValue(SNAPSHOT);
   configMock.mockResolvedValue({});
   gpusMock.mockResolvedValue([]);
@@ -90,6 +93,37 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+});
+
+describe('Voice engine selection', () => {
+  const voice = (voiceBackend: string, status = 'stopped') => ({
+    ...SNAPSHOT,
+    services: [service({ id: 'oaiy-voice', name: 'OAIY Voice', category: 'Speech', voiceBackend, status, installable: true, installed: voiceBackend === 'standard' })],
+  });
+  const options = () => host.querySelectorAll<HTMLInputElement>('input[name="voice-backend"]');
+
+  it('switches the stopped service to CPU, refreshes install state and can switch back', async () => {
+    listMock.mockResolvedValueOnce(voice('standard')).mockResolvedValue(voice('cpu'));
+    await mount();
+    expect(options()[0].checked).toBe(true);
+    await act(async () => options()[1].click());
+    expect(backendMock).toHaveBeenCalledWith('cpu');
+    expect(options()[1].checked).toBe(true);
+    expect(text()).toContain('17 MB');
+    expect(text()).toContain('stt.computer');
+    expect(text()).toContain('tts.computer');
+    expect(text()).toContain('Install');
+    await act(async () => options()[0].click());
+    expect(backendMock).toHaveBeenLastCalledWith('standard');
+  });
+
+  it('keeps a running voice engine locked', async () => {
+    listMock.mockResolvedValue(voice('standard', 'running'));
+    await mount();
+    expect(text()).toContain('Stop OAIY Voice before changing engines');
+    await act(async () => options()[1].click());
+    expect(backendMock).not.toHaveBeenCalled();
+  });
 });
 
 describe('ServicesPanel loading', () => {

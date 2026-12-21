@@ -725,7 +725,7 @@ fn the_walker_finds_the_routes_the_design_counted_and_the_ones_added_since() {
     // eGPU's model (`PUT /api/engines/egpu`, `control/engines.rs`), then OAIY Network's nineteen (`network/primary.rs`).
     assert_eq!(
         pairs.len(),
-        165 + 11 + 8 + 3 + 15 + 3 + 6 + 1 + 19,
+        165 + 11 + 8 + 3 + 15 + 3 + 6 + 1 + 19 + 1,
         "main-router (method, path) pairs"
     );
     let mut built: Vec<String> = ROUTES
@@ -760,6 +760,7 @@ fn the_walker_finds_the_routes_the_design_counted_and_the_ones_added_since() {
     assert_eq!(built, expected, "the routes of the model that exist");
     for (verb, pattern) in [
         (Verb::Get, "/api/health"),
+        (Verb::Put, "/api/voice/backend"),
         (Verb::Post, "/api/plugins/:id/trust"),
         (Verb::Get, "/api/update/status"),
         (Verb::Post, "/api/update/check"),
@@ -792,7 +793,7 @@ fn the_table_has_a_row_for_every_route_the_boot_test_probes_and_the_counts_the_d
     let new_or_reserved = ROUTES.iter().filter(|r| r.since == 2).count();
     // 161 in the design, the eleven routes the code gained since (see above), the eight of the encrypted backup, and
     // the eGPU's model.
-    assert_eq!(existing, 165 + 11 + 8 + 3 + 6 + 1 + 19, "and OAIY Network's nineteen");
+    assert_eq!(existing, 165 + 11 + 8 + 3 + 6 + 1 + 19 + 1, "including the owner's voice engine choice");
     // 41 new and 60 reserved in the design; `GET /api/update` (reserved) is gone, replaced by the
     // real `GET /api/update/status`, and four reserved rows (`GET|PATCH /api/messages`,
     // `GET|PUT /api/ring/settings`) are `since: 1` now that their routes exist.

@@ -111,8 +111,11 @@ export type ServiceStatus =
   | 'running'
   | 'errored';
 
+export type VoiceBackend = 'standard' | 'cpu';
 export interface ServiceSnapshot {
   id: string;
+  /** Present on desktops supporting a choice of local OAIY Voice engines. */
+  voiceBackend?: VoiceBackend;
   name: string;
   description: string;
   category: string;
@@ -198,6 +201,8 @@ export interface ServiceTemplateInput {
 
 export const services = {
   list: () => request<RegistrySnapshot>('/api/services'),
+  setVoiceBackend: (backend: VoiceBackend) =>
+    request<void>('/api/voice/backend', { method: 'PUT', body: JSON.stringify({ backend }) }),
   add: (template: ServiceTemplateInput) =>
     request<void>('/api/services', {
       method: 'POST',
@@ -1889,7 +1894,7 @@ export interface CallSettings {
 
 export const voices = {
   /** `greetingDelayMs` is there on a desktop that has `/api/voice/settings`. */
-  list: () => request<{ voices: VoiceClip[]; chosen: string | null; greetingDelayMs?: number }>('/api/voice/voices'),
+  list: () => request<{ voices: VoiceClip[]; chosen: string | null; greetingDelayMs?: number; cpuVoice?: string | null }>('/api/voice/voices'),
   choose: (voice: string) => request<{ chosen: string }>('/api/voice/voices/chosen', { method: 'PUT', body: JSON.stringify({ voice }) }),
   /** A 404 on an older desktop (see `optional`). */
   settings: () => request<CallSettings>('/api/voice/settings'),

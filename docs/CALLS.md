@@ -7,13 +7,17 @@ the audio; OAIY Desktop hears and speaks; the agent in OAIY's Agent page
 
 ```
 phone ── Bluetooth ── Aokie ── formlogic.realtime (24 kHz PCM16) ── OAIY Desktop voice gateway (17872)
-                                                                        │  hears: energy detector → Parakeet
-                                                                        │  speaks: Qwen3-TTS, streaming
+                                                                        │  hears: energy detector → Parakeet or small Conformer
+                                                                        │  speaks: Qwen3-TTS or Serena on CPU
                                                                         ▼
                                                      call events (SSE /api/voice/events, times in ms)
                                                                         │
                                                         Agent page → Front desk → the call's sub-agent
 ```
+
+**Services → OAIY Voice** lets you switch between Standard (GPU with a reference
+clip) and [Lightweight CPU](../platform/desktop/docs/lightweight-voice.md)
+(English recognition and a preset neural voice). The call protocol stays the same.
 
 ## Always listening
 

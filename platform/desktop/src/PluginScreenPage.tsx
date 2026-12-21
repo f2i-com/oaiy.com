@@ -66,7 +66,7 @@ export interface PluginOaiyStatus {
 export async function pluginOaiyStatus(): Promise<PluginOaiyStatus> {
   const [voice, engine] = await Promise.allSettled([voices.list(), engines.status()]);
   return {
-    voice: voice.status === 'fulfilled' ? { chosen: voice.value.chosen ?? null } : null,
+    voice: voice.status === 'fulfilled' ? { chosen: voice.value.cpuVoice ?? voice.value.chosen ?? null } : null,
     llm:
       engine.status === 'fulfilled'
         ? {

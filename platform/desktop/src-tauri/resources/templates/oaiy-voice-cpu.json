@@ -1,0 +1,24 @@
+{
+  "id": "oaiy-voice",
+  "name": "OAIY Voice",
+  "description": "English speech on this computer’s CPU. The small Conformer model hears callers and the Serena neural voice speaks replies. Your saved voice clips stay available in Standard mode.",
+  "category": "Speech",
+  "defaultPort": 8783,
+  "install": {
+    "kind": "script",
+    "windows": "voice-cpu.mjs",
+    "unix": "voice-cpu.mjs"
+  },
+  "installedMarker": "${modelsDir}/oaiy-voice-cpu/.installed-v1",
+  "autostart": false,
+  "run": {
+    "command": "node",
+    "args": ["${scriptsDir}/voice-cpu.mjs", "--port", "${port}", "--models", "${modelsDir}/oaiy-voice-cpu", "--watch-stdin"],
+    "stdinPipe": true
+  },
+  "health": {
+    "url": "http://127.0.0.1:${port}/v1/models",
+    "timeoutSecs": 30
+  },
+  "uninstall": { "paths": ["${modelsDir}/oaiy-voice-cpu"] }
+}

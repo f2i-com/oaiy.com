@@ -213,6 +213,8 @@ describe('plugin screen navigation and OAIY status', () => {
     });
     vi.spyOn(engines, 'status').mockRejectedValue(new Error('offline'));
     expect(await pluginOaiyStatus()).toEqual({ voice: { chosen: 'receptionist' }, llm: null });
+    vi.spyOn(voices, 'list').mockResolvedValue({ voices: [], chosen: 'receptionist', cpuVoice: 'Serena' });
+    expect(await pluginOaiyStatus()).toEqual({ voice: { chosen: 'Serena' }, llm: null });
   });
 });
 

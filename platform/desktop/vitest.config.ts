@@ -24,13 +24,14 @@ export default defineConfig({
     // TypeScript build's `include` is `src` only, and an import of an .mjs from
     // there would need a declaration the build does not have.
     include: ['src/**/*.{test,spec}.{ts,tsx}', 'scripts/**/*.test.mjs'],
-    // oaiyctl, the release check and the smoke-test token helper use node:test (oaiyctl also a real POSIX
-    // shell), rather than Vitest/jsdom. npm test runs them separately, preserving both runners' failures.
+    // These scripts use node:test and native Node APIs. npm test runs them
+    // separately via test:shell and preserves failures from both runners.
     exclude: [
       ...configDefaults.exclude,
       'scripts/oaiyctl.test.mjs',
       'scripts/check-release.test.mjs',
       'scripts/smoke-token.test.mjs',
+      'scripts/voice-cpu.test.mjs',
     ],
     setupFiles: ['./src/test-setup.ts'],
   },

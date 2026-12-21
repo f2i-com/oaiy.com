@@ -36,7 +36,7 @@ use axum::{
     },
     middleware::{self, Next},
     response::IntoResponse,
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -227,6 +227,25 @@ async fn stop_service(
         .map_err(|_| "registry mutex poisoned".to_string())
         .and_then(|mut reg| reg.stop(&id));
     match result {
+        Ok(()) => ok_body(),
+        Err(e) => err400(&e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VoiceBackendChoice {
+    backend: crate::services::registry::VoiceBackend,
+}
+
+/// Choosing a backend requires the same owner scope as call settings.
+/// The choice alone never installs, starts or interrupts a process.
+async fn set_voice_backend(State(state): State<AppState>, Json(body): Json<VoiceBackendChoice>) -> impl IntoResponse {
+    if crate::voice::live_call_count() > 0 {
+        return err400("Wait for the call to finish before switching voice engines.");
+    }
+    match state.registry.lock().map_err(|_| "registry mutex poisoned".to_string())
+        .and_then(|mut reg| reg.set_voice_backend(body.backend)) {
         Ok(()) => ok_body(),
         Err(e) => err400(&e),
     }
@@ -2302,6 +2321,7 @@ pub async fn serve(
         .route("/api/config", get(get_config))
         // services
         .route("/api/services", get(list_services).post(add_service))
+        .route("/api/voice/backend", put(set_voice_backend))
         .route("/api/services/ensure-by-port", post(ensure_service_by_port))
         .route("/api/services/:id", delete(delete_service))
         .route("/api/services/:id/start", post(start_service))

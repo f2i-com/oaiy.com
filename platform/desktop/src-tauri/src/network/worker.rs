@@ -905,7 +905,13 @@ pub(crate) fn shared_services(net: &Network) -> Vec<Value> {
     SHARED_SERVICES
         .iter()
         .filter_map(|(id, _)| snapshot.services.iter().find(|s| s.id == *id))
-        .map(|s| json!({ "id": s.id, "name": s.name, "installed": s.installed, "status": s.status }))
+        .map(|s| {
+            let mut shared = json!({ "id": s.id, "name": s.name, "installed": s.installed, "status": s.status });
+            if s.voice_backend == Some(crate::services::registry::VoiceBackend::Cpu) {
+                shared["voiceBackend"] = json!("cpu");
+            }
+            shared
+        })
         .collect()
 }
 
@@ -1018,6 +1024,11 @@ async fn voice_copy(State(net): State<Network>, Extension(caller): Extension<Cal
     let Some(primary) = primary_of(&net, &caller) else {
         return not_paired(&net);
     };
+    // Older primaries may still try to send a clip. Never store one for a
+    // preset-only engine, even if the backend changed after a health probe.
+    if net.inner().ai.registry.lock().map_or(true, |r| r.is_cpu_voice(crate::voice::engines::STT_SERVICE)) {
+        return refuse(StatusCode::CONFLICT, "preset_voice", "This worker uses a preset voice.");
+    }
     let Ok(bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, copy.clip.trim()) else {
         return refuse(StatusCode::BAD_REQUEST, "invalid_request", "the clip is not base64");
     };
@@ -1252,7 +1263,7 @@ async fn rebase(answer: Response, gateway: &str, base: &str) -> Response {
 /// An upstream answer passed on as it streams (its status and the headers that describe the body).
 pub(crate) fn passthrough(upstream: reqwest::Response) -> Response {
     let mut out = Response::builder().status(upstream.status().as_u16());
-    for name in ["content-type", "content-length", "content-disposition", "content-range", "accept-ranges", "cache-control", "x-sample-rate"] {
+    for name in ["content-type", "content-length", "content-disposition", "content-range", "accept-ranges", "cache-control", "x-sample-rate", "x-oaiy-voice-backend"] {
         if let Some(v) = upstream.headers().get(name).and_then(|v| v.to_str().ok()) {
             out = out.header(name, v);
         }

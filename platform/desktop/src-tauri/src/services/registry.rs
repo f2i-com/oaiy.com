@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 use super::runner::{LogLine, Runner, SpawnConfig};
 use super::template::{substitute, InstallSpec, NodeSpec, RunSpec, ServiceTemplate, UninstallSpec};
 
+mod voice_backend;
+pub use voice_backend::VoiceBackend;
+
 /// The built-in service whose HTTP server (`playwright_server.py`) drives a
 /// browser and can be reached from any web page on the machine, so it is told
 /// which pages may call it. The voice services and the like are not touched.
@@ -87,6 +90,8 @@ const BUILTIN_TEMPLATES: &[(&str, &str)] = &[
 ];
 
 const BUILTIN_SCRIPTS: &[(&str, &str)] = &[
+    // Both the installer and the server for the optional CPU voice backend.
+    ("voice-cpu.mjs", include_str!("../../resources/scripts/voice-cpu.mjs")),
     // (Python install is now native Rust — see Python::install_runtime in
     // services/python.rs — so there's no install-python.ps1 to seed.)
     (
@@ -207,6 +212,8 @@ const RESTART_QUIET_SECS: i64 = 60;
 #[derive(Clone)]
 pub struct ServiceRuntime {
     pub template: ServiceTemplate,
+    /// Keep the owner's template intact while its CPU alternative is selected.
+    standard_voice: Option<Box<ServiceTemplate>>,
     pub status: ServiceStatus,
     pub error: Option<String>,
     pub runner: Option<Arc<Runner>>,
@@ -251,6 +258,7 @@ impl ServiceRuntime {
         let port = template.default_port;
         Self {
             template,
+            standard_voice: None,
             status: ServiceStatus::Stopped,
             error: None,
             runner: None,
@@ -276,6 +284,8 @@ impl ServiceRuntime {
 #[serde(rename_all = "camelCase")]
 pub struct ServiceSnapshot {
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice_backend: Option<VoiceBackend>,
     pub name: String,
     pub description: String,
     pub category: String,
@@ -1217,6 +1227,7 @@ impl Registry {
             exiting: Reaping::default(),
         };
         registry.forget_retired_services();
+        registry.restore_voice_backend();
         Ok(registry)
     }
 
@@ -1613,6 +1624,10 @@ impl Registry {
             return;
         }
         for svc in self.services.values() {
+            // Node can already be present without either of the speech models.
+            if svc.voice_backend() == Some(VoiceBackend::Cpu) {
+                continue;
+            }
             let Some(marker) = self.install_marker_path(&svc.template, svc.port) else {
                 continue;
             };
@@ -1914,6 +1929,7 @@ impl Registry {
             .values()
             .map(|s| ServiceSnapshot {
                 id: s.template.id.clone(),
+                voice_backend: s.voice_backend(),
                 name: s.template.name.clone(),
                 description: s.template.description.clone(),
                 category: s.template.category.clone(),
@@ -2145,7 +2161,12 @@ impl Registry {
         // separator, try ${binDir} first, fall back to PATH lookup
         // (which Command::spawn does naturally).
         let raw_cmd = os_fix_path(substitute(&run_spec.command, &ctx));
-        let resolved_cmd = if raw_cmd.contains(std::path::is_separator) {
+        let resolved_cmd = if self.is_cpu_voice(id) {
+            if !self.run_installed(&self.services[id].template, port) {
+                return Err("Install Lightweight CPU under Services → OAIY Voice first.".into());
+            }
+            self.voice_node()?
+        } else if raw_cmd.contains(std::path::is_separator) {
             raw_cmd
         } else {
             // OAIY's own program, else ${binDir}'s, else the desktop's folder's or
@@ -2660,7 +2681,9 @@ impl Registry {
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let (cmd_str, args_vec): (String, Vec<String>) = if cfg!(windows) {
+        let (cmd_str, args_vec): (String, Vec<String>) = if self.is_cpu_voice(id) {
+            (self.voice_node()?, vec![script_str, "--install".into()])
+        } else if cfg!(windows) {
             match ext.as_str() {
                 "bat" | "cmd" => (system32_exe("cmd.exe"), vec!["/C".into(), script_str]),
                 _ => (
@@ -2823,7 +2846,9 @@ impl Registry {
     /// text (so helper scripts the installer calls come along too).
     pub fn export_package(&self, id: &str) -> Result<ServiceTemplate, String> {
         let svc = self.services.get(id).ok_or("unknown service")?;
-        let mut t = svc.template.clone();
+        // The CPU override belongs to the desktop. Exporting its transient
+        // runtime as a standalone package would lose the backend selector.
+        let mut t = svc.standard_voice.as_deref().unwrap_or(&svc.template).clone();
         // A self-contained template already declares its authoritative file set;
         // capture it so export round-trips those completely (re-read from disk to
         // pick up hand-edits), regardless of whether each name appears in `hay`.

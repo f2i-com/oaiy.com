@@ -1032,6 +1032,8 @@ pub async fn chat_on_worker(node_id: &str, mut body: Value) -> Response {
 /// pinned), the worker's root (`https://<address>`), the service's routes there and the worker's name.
 #[derive(Clone)]
 pub struct ServiceTarget {
+    /// Latest heartbeat, for the UI. The live probe checks again before copying any clip.
+    pub cpu_voice: bool,
     pub client: reqwest::Client,
     pub root: String,
     pub base: String,
@@ -1057,8 +1059,13 @@ pub(crate) fn service_target_of(net: &Network, service: &str) -> Option<ServiceT
     let peer = net.inner().peers().get(&node, Role::Worker).cloned()?;
     let client = client_for(&net.identity().ok()?, &peer.fingerprint).ok()?;
     let root = url(&peer.address, "");
-    let offline = lock(&net.inner().nodes).get(&node).is_some_and(|s| !s.online);
-    Some(ServiceTarget { base: format!("{root}/worker/v1/services/{service}"), root, client, node_name: peer.name, fingerprint: peer.fingerprint, offline })
+    let nodes = lock(&net.inner().nodes);
+    let state = nodes.get(&node);
+    let offline = state.is_some_and(|s| !s.online);
+    let cpu_voice = state.and_then(|s| s.capabilities.as_ref())
+        .and_then(|c| c.get("services")).and_then(Value::as_array)
+        .is_some_and(|list| list.iter().any(|s| s["id"] == service && s["voiceBackend"] == "cpu"));
+    Some(ServiceTarget { base: format!("{root}/worker/v1/services/{service}"), root, client, node_name: peer.name, fingerprint: peer.fingerprint, offline, cpu_voice })
 }
 
 /// The services used on workers, as the Services and Networking pages show them: by service, the worker.

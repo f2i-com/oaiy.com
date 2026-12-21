@@ -1,8 +1,7 @@
 //! Speech for calls: speech-to-text and text-to-speech from OAIY's own voice
-//! server (`oaiy-voice`: Parakeet and Qwen3-TTS in Rust on the GPU, in the
-//! voice chosen from the clips in `<data>/voices`), run as the `oaiy-voice`
-//! service and started when a call needs it. Aokie's servers answer the same
-//! routes, and remain as the `aokie-stt` / `aokie-tts` services.
+//! service (`oaiy-voice`), started when a call needs it. Standard uses Parakeet
+//! and Qwen3-TTS with a reference clip. Lightweight CPU uses the small English
+//! Conformer and a preset neural voice via stt.computer and tts.computer.
 
 use std::time::{Duration, Instant};
 
@@ -40,6 +39,25 @@ pub struct Engines {
     call: Option<std::sync::Arc<tokio::sync::Mutex<Option<Chosen>>>>,
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn the_live_cpu_probe_overrides_a_stale_heartbeat_before_copying_a_voice() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = axum::Router::new().route("/v1/models", axum::routing::get(|| async {
+        ([("x-oaiy-voice-backend", "cpu")], "{}")
+    }));
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let engines = Engines::via(crate::network::ServiceTarget {
+        client: reqwest::Client::new(), root: base.clone(), base, node_name: "worker".into(),
+        fingerprint: "abcdef".into(), offline: false, cpu_voice: false,
+    });
+    let target = engines.target(TTS_SERVICE).await.unwrap();
+    assert_eq!(engines.voice_at(&target, "receptionist").await, "Serena");
+    assert!(engines.copied.lock().unwrap().is_empty());
+    task.abort();
+}
+
 /// Where a call's speech is heard and spoken, chosen as the call begins: a worker's, as it was reached then, or this
 /// computer's own.
 #[derive(Clone)]
@@ -58,12 +76,22 @@ struct Target {
 
 impl Target {
     /// A worker's.
-    fn on(remote: crate::network::ServiceTarget) -> Self {
+    fn on(mut remote: crate::network::ServiceTarget, cpu_voice: bool) -> Self {
+        remote.cpu_voice = cpu_voice;
         Self { http: remote.client.clone(), base: remote.base.clone(), remote: Some(remote) }
     }
 }
 
 impl Engines {
+    pub(super) fn uses_cpu_voice(&self) -> bool {
+        if let Some(remote) = self.remote_now(STT_SERVICE) {
+            return remote.cpu_voice;
+        }
+        self.registry.as_ref()
+            .and_then(|registry| registry.lock().ok())
+            .is_some_and(|registry| registry.is_cpu_voice(STT_SERVICE))
+    }
+
     pub fn new(registry: RegistryHandle) -> Self {
         Self { registry: Some(registry), http: reqwest::Client::new(), fixed: None, copied: Default::default(), pinned: None, call: None }
     }
@@ -118,7 +146,7 @@ impl Engines {
         // (the heartbeat's word on it now: one found not answering is asked once, briefly)
         let offline = self.remote_now(id).is_some_and(|now| now.fingerprint == remote.fingerprint && now.offline);
         match self.reach(id, &remote, offline).await {
-            Ok(()) => Ok(Target::on(remote)),
+            Ok(cpu) => Ok(Target::on(remote, cpu)),
             Err((e, true)) => {
                 let Some(base) = self.running_here(id).await else { return Err(e) };
                 *call.lock().await = Some(Chosen::Here);
@@ -135,7 +163,7 @@ impl Engines {
             return Ok((Target { http: self.http.clone(), base: self.base(id).await?, remote: None }, Chosen::Here));
         };
         let unanswered = match self.reach(id, &remote, remote.offline).await {
-            Ok(()) => return Ok((Target::on(remote.clone()), Chosen::There(remote))),
+            Ok(cpu) => return Ok((Target::on(remote.clone(), cpu), Chosen::There(remote))),
             Err((e, true)) if self.installed_here(id) => e,
             Err((e, _)) => return Err(e),
         };
@@ -171,13 +199,14 @@ impl Engines {
     /// A worker's speech service, asked until it answers (it starts there when asked): why not, and whether that is
     /// the worker itself not answering (`true`), not its service. `briefly`: the heartbeat found it not answering, and
     /// it is asked once, for a moment ([`ASKED_AGAIN`]).
-    async fn reach(&self, id: &'static str, remote: &crate::network::ServiceTarget, briefly: bool) -> Result<(), (String, bool)> {
+    /// Success reports whether the worker runs the CPU preset right now.
+    async fn reach(&self, id: &'static str, remote: &crate::network::ServiceTarget, briefly: bool) -> Result<bool, (String, bool)> {
         let started = Instant::now();
         let mut unreachable = 0;
         let (tries, wait) = if briefly { (1, ASKED_AGAIN) } else { (2, Duration::from_secs(5)) };
         loop {
             match remote.client.get(format!("{}/v1/models", remote.base)).timeout(wait).send().await {
-                Ok(r) if r.status().is_success() => return Ok(()),
+                Ok(r) if r.status().is_success() => return Ok(r.headers().get("x-oaiy-voice-backend").is_some_and(|v| v == "cpu")),
                 Ok(r) if !matches!(r.status().as_u16(), 503 | 502) => {
                     return Err((format!("{id} on {}: HTTP {}: {}", remote.node_name, r.status(), r.text().await.unwrap_or_default()), false));
                 }
@@ -206,6 +235,9 @@ impl Engines {
     /// by its own name (the worker may have it).
     async fn voice_at(&self, target: &Target, voice: &str) -> String {
         let Some(remote) = &target.remote else { return voice.to_string() };
+        if remote.cpu_voice {
+            return "Serena".to_string();
+        }
         let Some(clip) = super::voices::list().into_iter().find(|c| c.name == voice) else { return voice.to_string() };
         let Some(dir) = super::voices::dir() else { return voice.to_string() };
         let path = dir.join(&clip.file);
@@ -256,16 +288,23 @@ impl Engines {
             return Ok(if id == STT_SERVICE { stt.clone() } else { tts.clone() });
         }
         let registry = self.registry.clone().ok_or("no services")?;
-        let port = tokio::task::spawn_blocking(move || -> Result<u16, String> {
+        let (port, cpu) = tokio::task::spawn_blocking(move || -> Result<_, String> {
             let mut r = registry.lock().map_err(|_| "the services are unavailable".to_string())?;
             r.start(id).map_err(|e| format!("{id} did not start: {e}"))?;
-            r.service_port(id).ok_or_else(|| format!("{id} has no port"))
+            let port = r.service_port(id).ok_or_else(|| format!("{id} has no port"))?;
+            Ok((port, r.is_cpu_voice(id)))
         })
         .await
         .map_err(|e| e.to_string())??;
         let base = format!("http://127.0.0.1:{port}");
         let started = Instant::now();
         loop {
+            // A bad CPU model or missing Node runtime exits immediately. Do
+            // not hold the caller for the GPU server's full warm-up period.
+            if cpu && (started.elapsed() > Duration::from_secs(30)
+                || !self.registry.as_ref().and_then(|r| r.lock().ok()).is_some_and(|r| r.running_service_lease(id).is_some())) {
+                return Err("Lightweight CPU voice did not start. Check Services → OAIY Voice → Logs and reinstall the CPU models if needed.".into());
+            }
             match self.http.get(format!("{base}/v1/models")).timeout(Duration::from_secs(3)).send().await {
                 Ok(r) if r.status().is_success() => return Ok(base),
                 _ if started.elapsed() > START_WAIT => return Err(format!("{id} did not answer within {} s", START_WAIT.as_secs())),

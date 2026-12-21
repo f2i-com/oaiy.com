@@ -11,6 +11,7 @@ import {
   type ServiceSnapshot,
   type ServiceStatus,
   type ServiceTemplateInput,
+  type VoiceBackend,
 } from './api';
 import { Download, FolderOpen, PackageMinus, Plus, RotateCw, Square, Trash2, Upload, X } from 'lucide-react';
 import LogsViewer from './LogsViewer';
@@ -245,11 +246,14 @@ export default function ServicesPanel() {
               }
               onStart={() => runAction(() => services.start(svc.id), svc.id)}
               onStop={() => runAction(() => services.stop(svc.id), svc.id)}
+              onVoiceBackend={(backend) => runAction(() => services.setVoiceBackend(backend), svc.id)}
               onInstall={() => runAction(() => services.install(svc.id), svc.id)}
               onUninstall={async () => {
                 if (
                   await ask(
-                    `Uninstall "${svc.name}"? This removes its installed files (binaries) so you can reinstall cleanly. Your models and flows are not touched.`,
+                    svc.voiceBackend === 'cpu'
+                      ? 'Uninstall Lightweight CPU? This removes its speech models. Standard models and saved voice clips stay on this computer.'
+                      : `Uninstall "${svc.name}"? This removes its installed files (binaries) so you can reinstall cleanly. Your models and flows are not touched.`,
                   )
                 ) {
                   runAction(async () => {
@@ -525,6 +529,7 @@ interface CardProps {
   onToggle: () => void;
   onStart: () => void;
   onStop: () => void;
+  onVoiceBackend: (backend: VoiceBackend) => void;
   onInstall: () => void;
   onUninstall: () => void;
   onCancelInstall: () => void;
@@ -700,6 +705,7 @@ function ServiceCard({
   onToggle,
   onStart,
   onStop,
+  onVoiceBackend,
   onInstall,
   onUninstall,
   onCancelInstall,
@@ -719,7 +725,9 @@ function ServiceCard({
     if (service.uninstallable) more.push({ key: 'uninstall', label: 'Uninstall', icon: <PackageMinus size={14} aria-hidden />, hint: 'Removes its installed files, so it can be installed afresh', disabled: pending, onSelect: onUninstall });
     else if (service.installable) more.push({ key: 'reinstall', label: 'Reinstall', icon: <RotateCw size={14} aria-hidden />, hint: 'Runs its installer again, to update or mend it', disabled: pending, onSelect: onInstall });
   }
-  more.push({ key: 'export', label: 'Export', icon: <Upload size={14} aria-hidden />, hint: 'Saves it as a package file to share', onSelect: onExport });
+  // The CPU adapter is part of the desktop. Exporting its in-memory override
+  // would replace the original template on import and lose the engine switch.
+  if (service.voiceBackend !== 'cpu') more.push({ key: 'export', label: 'Export', icon: <Upload size={14} aria-hidden />, hint: 'Saves it as a package file to share', onSelect: onExport });
   more.push({
     key: 'remove',
     label: 'Remove',
@@ -778,7 +786,30 @@ function ServiceCard({
               to nothing and pushed the buttons out of the card. */}
           {crash.cause && <div className="service-error">⚠ {crash.cause}</div>}
           {crash.after && <p className="service-crash">{crash.after}</p>}
-          <GpuSelector serviceId={service.id} currentGpu={service.gpu} />
+          {service.voiceBackend && (
+            <fieldset className="voice-backend" disabled={busy || pending} aria-describedby="voice-backend-help">
+              <legend>Local speech engine</legend>
+              <div>
+                <label>
+                  <input type="radio" name="voice-backend" checked={service.voiceBackend === 'standard'} onChange={() => onVoiceBackend('standard')} />
+                  <span>Standard<small>GPU · Custom voice clips</small></span>
+                </label>
+                <label>
+                  <input type="radio" name="voice-backend" checked={service.voiceBackend === 'cpu'} onChange={() => onVoiceBackend('cpu')} />
+                  <span>Lightweight CPU<small>17 MB · English · Serena</small></span>
+                </label>
+              </div>
+              <p id="voice-backend-help">
+                {service.status === 'installing' ? 'Finish or cancel the install to change engines.'
+                  : busy ? 'Stop OAIY Voice before changing engines.'
+                  : service.voiceBackend === 'cpu'
+                    ? service.installed ? 'Choose Standard to use saved clips again.'
+                      : 'Install downloads verified models from stt.computer and tts.computer on GitHub. Requires Node 22 or later, available from Overview.'
+                    : 'Choose Lightweight CPU to keep GPU memory free. Switching preserves both installations.'}
+              </p>
+            </fieldset>
+          )}
+          {service.voiceBackend !== 'cpu' && <GpuSelector serviceId={service.id} currentGpu={service.gpu} />}
           <AutostartToggle serviceId={service.id} autostart={service.autostart === true} />
         </div>
         <div className="service-actions">

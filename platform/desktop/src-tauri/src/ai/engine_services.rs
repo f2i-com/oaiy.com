@@ -219,11 +219,19 @@ pub fn router(state: AiState) -> Router {
 async fn list(State(st): State<AiState>) -> Response {
     // (OAIY Voice's transcription: this computer's own, or a paired worker's used in its place, OAIY Network)
     let on_worker = crate::network::service_target(crate::voice::engines::STT_SERVICE).map(|t| t.node_name);
-    let voice = (voice_installed(&st) || on_worker.is_some())
+    let local_voice = st.registry.lock().ok().and_then(|r| r.snapshot().services.into_iter()
+        .find(|s| s.id == crate::voice::engines::STT_SERVICE && s.installed));
+    let voice = (local_voice.is_some() || on_worker.is_some())
         .then(|| {
             let mut e = voice_entry();
             if let Some(name) = &on_worker {
                 e["description"] = json!(format!("Writes out what is said in a recording (OAIY Voice on {name})"));
+                e["name"] = json!("OAIY Voice · Transcription · Paired computer");
+                e["model"] = json!("oaiy-voice");
+            } else if local_voice.as_ref().and_then(|v| v.voice_backend) == Some(crate::services::registry::VoiceBackend::Cpu) {
+                e["model"] = json!("conformer-small-en");
+                e["name"] = json!("OAIY Voice · Transcription · Lightweight CPU");
+                e["description"] = json!("Transcribes English audio locally with stt.computer on the CPU");
             }
             e
         })
@@ -252,10 +260,6 @@ async fn list(State(st): State<AiState>) -> Response {
 /// engines do not answer): OAIY Network keeps the default of a kind beside a worker's chosen in its place.
 pub(crate) async fn local_catalogue(st: &AiState) -> Vec<Value> {
     engine_discovery(st).await.map(|(_, d)| services_from_discovery(&d)).unwrap_or_default()
-}
-
-fn voice_installed(st: &AiState) -> bool {
-    st.registry.lock().ok().is_some_and(|r| r.snapshot().services.iter().any(|s| s.id == crate::voice::engines::STT_SERVICE && s.installed))
 }
 
 /// OAIY Voice's speech-to-text (Parakeet), as the calls use it.
