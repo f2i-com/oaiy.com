@@ -293,6 +293,10 @@
   }
   .contacts-side .contacts-savebar.is-dirty { border-color: color-mix(in srgb, var(--primary) 55%, var(--border)); }
 }
+@media (max-width: 410px) {
+  .contacts-actions > .btn { flex: 1 1 auto; padding-inline: 5px; }
+  .contacts-actions > .btn > svg { display: none; }
+}
 @media (max-width: 700px) {
   .contacts-search { max-width: none; flex-basis: 100%; }
   .contacts-actions { width: 100%; margin-left: 0; }

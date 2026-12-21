@@ -121,6 +121,8 @@ for (const sheet of SHEETS) {
 const SRC = path.join(HERE, '..', 'src');
 const SURFACES = [
   'components/OAIYApp.tsx',
+  'components/FlowStart.tsx',
+  'components/SplashScreen.tsx',
   'components/OAIYBuilder.tsx',
   'components/ImportMenu.tsx',
   'components/Toast.tsx',

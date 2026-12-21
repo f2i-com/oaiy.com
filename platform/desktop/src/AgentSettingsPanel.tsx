@@ -165,7 +165,7 @@ function AgentModelSection({ onOpenEngines }: { onOpenEngines: () => void }) {
           </span>
         )}
       </div>
-      <p className="form-hint">What the Agent thinks with, in chats and when it sets up OAIY. Phone calls keep their own fast route.</p>
+      <p className="form-hint">Choose a model for chats and setup. Phone calls use a separate model configuration.</p>
       {prefs === undefined ? (
         // (a read that failed says so, with another try: not "Checking…" for ever)
         prefsError ? (

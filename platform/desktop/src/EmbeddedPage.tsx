@@ -1,8 +1,35 @@
 import { useEffect, useRef, useState } from 'react';
-import { Loader2 } from 'lucide-react';
+import { Bot, Cpu, ExternalLink, Loader2, RotateCw, TriangleAlert, Workflow } from 'lucide-react';
 import { isTauri, tauriInvoke } from './api';
 
 const NAME = { agent: 'The Agent', flows: 'The flow editor', engines: 'Engines' } as const;
+type Page = keyof typeof NAME;
+
+/** A dashboard opened in a browser has no native child webviews. Keep the
+ * hosted workspace separate from this server and its local data. */
+function BrowserPage({ page }: { page: Page }) {
+  const Icon = { agent: Bot, flows: Workflow, engines: Cpu }[page];
+  const label = { agent: 'Agent', flows: 'Flows', engines: 'Engines' }[page];
+  return (
+    <div className="embedded-note">
+      <Icon size={24} aria-hidden />
+      {page === 'engines' ? (
+        <>
+          <h2>Manage engines in OAIY Desktop</h2>
+          <p>Open Engines in the desktop app on the computer that runs your models.</p>
+        </>
+      ) : (
+        <>
+          <h2>Use {label} on the web</h2>
+          <p>The web workspace on oaiy.com is separate from this server. It keeps your work in this browser.</p>
+          <a className="btn btn-primary" href={`https://oaiy.com/workspace.html#${page}`} target="_blank" rel="noopener noreferrer">
+            Open {label} on oaiy.com <ExternalLink size={14} aria-hidden />
+          </a>
+        </>
+      )}
+    </div>
+  );
+}
 
 /** How often the box is looked at for having moved without a change of size. */
 const MOVED_CHECK_MS = 300;
@@ -30,12 +57,12 @@ let wanted: { page: string; place: () => void } | null = null;
  * the box, so the webview never covers it. Under it, while it opens, the box
  * says it is opening.
  */
-export default function EmbeddedPage({ page, covered = false }: { page: 'agent' | 'flows' | 'engines'; covered?: boolean }) {
+export default function EmbeddedPage({ page, covered = false }: { page: Page; covered?: boolean }) {
   const box = useRef<HTMLDivElement>(null);
-  const [problem, setProblem] = useState<string | null>(isTauri() ? null : `${NAME[page]} opens here in OAIY's own window, not in a browser.`);
+  const [problem, setProblem] = useState<string | null>(null);
 
   useEffect(() => {
-    setProblem(isTauri() ? null : `${NAME[page]} opens here in OAIY's own window, not in a browser.`);
+    setProblem(null);
   }, [page]);
 
   useEffect(() => {
@@ -59,12 +86,12 @@ export default function EmbeddedPage({ page, covered = false }: { page: 'agent' 
         tauriInvoke('show_embedded', { page, x: r.left, y: r.top, width: r.width, height: r.height, seen }).then(
           () => {
             // (answered after this page was left: hidden again, or the page wanted now laid again over it)
-            if (wanted?.page === page) setProblem(null);
+            if (wanted === mine) setProblem(null);
             else if (wanted) wanted.place();
             else void tauriInvoke('hide_embedded').catch(() => {});
           },
           (e: unknown) => {
-            if (wanted?.page === page) setProblem(String(e));
+            if (wanted === mine) setProblem(e instanceof Error ? e.message : String(e));
           },
         );
       });
@@ -94,9 +121,22 @@ export default function EmbeddedPage({ page, covered = false }: { page: 'agent' 
 
   return (
     <div ref={box} className="embedded-page" aria-label={NAME[page]}>
-      {problem ? (
-        <p className="embedded-problem">{problem}</p>
-      ) : covered ? null : (
+      {covered ? null : !isTauri() ? (
+        <BrowserPage page={page} />
+      ) : problem ? (
+        <div className="embedded-note" role="alert">
+          <TriangleAlert size={24} aria-hidden />
+          <h2>Couldn’t open {NAME[page].replace(/^The /, 'the ')}</h2>
+          <p>{problem}</p>
+          <button type="button" className="btn" onClick={() => {
+            if (wanted?.page !== page) return;
+            setProblem(null);
+            wanted.place();
+          }}>
+            <RotateCw size={14} /> Try again
+          </button>
+        </div>
+      ) : (
         <p className="embedded-opening" aria-hidden>
           <Loader2 size={15} className="spin" /> Opening {NAME[page].replace(/^The /, 'the ')}…
         </p>

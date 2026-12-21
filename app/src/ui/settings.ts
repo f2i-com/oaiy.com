@@ -164,7 +164,7 @@ export function thinkSetting(agent: AgentSettings): HTMLElement {
   return h(
     'div.agent-think',
     h('div.agent-think-row', h('label', 'Thinking: at most ', tokens, ' tokens before each step'), h('label.agent-think-unlimited', unlimited, ' No limit')),
-    h('p.muted', "Where the model thinks (Thinking on, or auto where OAIY's engine thinks by default), it stops there and acts. Replies to texts and flows' tasks keep to it too; a call never thinks. A video's script may take four times as much, and a step always keeps room for its answer."),
+    h('p.muted', "This limit applies when the model thinks, including in texts and flow tasks. Calls skip thinking. Video scripts can use up to four times this budget. The model always leaves room for its reply."),
   );
 }
 
@@ -196,7 +196,7 @@ export function openSettings(initial: SettingsResult, context: { pairedDesktop?:
     // (typing a name, switching rows) does not lose them.
     const modelCache = new Map<string, ModelInfo[]>();
     const cacheKey = (p: ProviderConfig) => `${p.type}|${p.baseUrl ?? ''}|${p.apiKey ? p.apiKey.slice(-6) : ''}`;
-    /** The providers added while this dialog is open: nothing is asked of their servers until a button asks. */
+    /** Newly added or reconfigured servers are contacted only on an explicit request. */
     const added = new Set<string>();
 
     // (named by its heading, as a screen reader says it when it opens)
@@ -237,7 +237,7 @@ export function openSettings(initial: SettingsResult, context: { pairedDesktop?:
         );
         if (focus === p) open.focus();
       }
-      const add = h('button', {
+      const add = h('button.provider-add', {
         type: 'button',
         onclick: () => {
           const p: ProviderConfig = { id: newId(), type: 'local', serverKind: 'ollama', name: 'Ollama', apiKey: '', baseUrl: LOCAL_SERVERS.ollama.baseUrl };
@@ -249,8 +249,14 @@ export function openSettings(initial: SettingsResult, context: { pairedDesktop?:
           // (the new provider's form, from its first field: what kind of server it is)
           renderForm(true);
         },
-      }, '+ Add a provider') as HTMLButtonElement;
+      }, icon('plus'), 'Add a provider') as HTMLButtonElement;
       list.append(add);
+      if (!providers.length) {
+        list.append(h('button.provider-find', {
+          type: 'button', title: 'Ask the OAIY server in Media for its chat and media models',
+          onclick: () => void findOaiy(form.querySelector<HTMLElement>('.form-note')!),
+        }, icon('search'), 'Find OAIY'));
+      }
       if (focus === 'add') add.focus();
     };
 
@@ -259,19 +265,26 @@ export function openSettings(initial: SettingsResult, context: { pairedDesktop?:
       clear(form);
       const p = editing;
       if (!p) {
-        form.append(h('p.muted', 'Add a provider: a model server on this computer (Ollama, LM Studio, …) keeps everything local; an API key sends prompts to that company.'));
+        form.append(
+          h('p.muted', 'Add a local server such as Ollama or LM Studio, or use an online provider with an API key.'),
+          h('p.muted', 'Already running OAIY? Find OAIY checks the address in Media for chat and media models.'),
+          h('div.form-note', { role: 'status' }),
+        );
         return;
       }
-      const note = h('div.form-note');
+      const note = h('div.form-note', { role: 'status' });
       const kind = h('select', { onchange: () => {
         const k = KINDS.find((x) => x.value === kind.value)!;
         // A key is for the service it came from: never send it to another one.
         if (k.type !== p.type || k.serverKind !== p.serverKind) {
           p.apiKey = '';
+          delete p.modelId;
           // (what the other kind's server said of itself is not this one's: an OAIY that follows its Engines' model
           // sends no model, and another server answers that with an error)
           delete p.followEngine;
           delete p.detectedContext;
+          // Changing kind is like adding a provider. Wait for an explicit request before reaching a new server.
+          added.add(p.id);
         }
         const named = nameIsDefault(p.name, p.baseUrl);
         p.type = k.type;
@@ -284,6 +297,7 @@ export function openSettings(initial: SettingsResult, context: { pairedDesktop?:
       } }, ...KINDS.map((k) => h('option', { value: k.value, selected: kindOf(p) === k.value }, k.label)));
       const name = h('input', { value: p.name, oninput: () => { p.name = name.value; renderList(); } }) as HTMLInputElement;
       const base = h('input', { value: p.baseUrl ?? '', placeholder: defaultBaseUrl(p.type, p.serverKind), oninput: () => {
+        added.add(p.id);
         // A server named by its address keeps that name as the address is typed, until the person names it.
         const follows = NAMED_BY_ADDRESS.has(kindOf(p)) && nameIsDefault(p.name, p.baseUrl);
         p.baseUrl = base.value.trim() || undefined;
@@ -299,7 +313,7 @@ export function openSettings(initial: SettingsResult, context: { pairedDesktop?:
       const OTHER = '\u0000other';
       // OAIY: the model chosen in its Engines, whichever that is (the default for OAIY).
       const ENGINE = '\u0000engine';
-      const custom = h('input', { value: p.modelId ?? '', placeholder: 'type a model name', oninput: () => { p.modelId = custom.value.trim() || undefined; renderList(); } });
+      const custom = h('input', { value: p.modelId ?? '', 'aria-label': 'Model name', placeholder: 'type a model name', oninput: () => { p.modelId = custom.value.trim() || undefined; renderList(); } });
       const modelSelect = h('select', { onchange: () => {
         // A model chosen here stays chosen (false, not left unset: unset follows Engines).
         p.followEngine = modelSelect.value === ENGINE;
@@ -330,15 +344,17 @@ export function openSettings(initial: SettingsResult, context: { pairedDesktop?:
         custom.hidden = !!p.followEngine || known || (!p.modelId && listed.length > 0);
       };
       const loadModels = async (quiet: boolean) => {
+        const source = cacheKey(p);
         if (!quiet) say(note, 'Asking the server for its models…');
         try {
           // (in OAIY's own window an OAIY that does not answer is not answering: nothing about CORS)
           const found = await listModels(p, { ownWindow: pageHost().kind === 'oaiy-window' });
-          modelCache.set(cacheKey(p), found);
-          if (editing !== p) return;
+          modelCache.set(source, found);
+          if (editing !== p || source !== cacheKey(p)) return;
           fillModels(found);
           say(note, found.length ? `${found.length} model${found.length === 1 ? '' : 's'} available.` : 'The server listed no models; type one under Other.');
         } catch (error) {
+          if (source !== cacheKey(p)) return;
           if (editing === p && !quiet) say(note, (error as Error).message, true);
           else if (editing === p) say(note, `Could not list models yet: ${(error as Error).message}`, true);
         }
@@ -429,10 +445,43 @@ export function openSettings(initial: SettingsResult, context: { pairedDesktop?:
     };
 
     // Images, video and audio: OAIY (found by its discovery document) or any OpenAI-spec media service.
-    const mediaSection = h('div.agent-settings.media-settings');
+    const mediaSection = h('div.agent-settings.media-settings', { id: 'settings-media', tabIndex: -1 });
+    // One explicit discovery request from either section. Keep the result beside the control that asked for it.
+    const findOaiy = async (note: HTMLElement) => {
+      say(note, 'Looking for OAIY…');
+      const { baseUrl, apiKey } = media;
+      // Only an empty address chooses the default. An invalid typed address must not send its key there.
+      const where = baseUrl || OAIY_ORIGIN;
+      const found = await discoverOaiy(where, apiKey).catch((error: unknown) => ({ state: 'absent' as const, origin: where, message: (error as Error).message }));
+      if (!note.isConnected) return;
+      if (media.baseUrl !== baseUrl || media.apiKey !== apiKey) {
+        say(note, 'The address or key changed. Press Find OAIY again.', true);
+        return;
+      }
+      if (found.state !== 'found') {
+        say(note, found.message, true);
+        return;
+      }
+      const target = form.contains(note) ? form : mediaSection;
+      media = mergeDiscovered(media, found.media);
+      const chat = oaiyProvider(providers, found);
+      if (chat) {
+        providers.push(chat);
+        activeId ??= chat.id;
+        modelCache.set(cacheKey(chat), found.llm.models.map(id => ({ id })));
+        if (!editing) {
+          editing = chat;
+          renderForm();
+        }
+        renderList();
+      }
+      renderMedia();
+      const detail = chat ? ' Added a chat provider. Press Save to keep it.' : !found.llm.models.length ? ' No chat models available.' : '';
+      say(target.querySelector<HTMLElement>('.form-note')!, `Found ${serviceWords(found.service, found.version)}.${detail} Media available — ${mediaAbilities(media) || 'none yet'}.`);
+    };
     const renderMedia = () => {
       clear(mediaSection);
-      const note = h('div.form-note');
+      const note = h('div.form-note', { role: 'status' });
       const abilities = mediaAbilities(media);
       const status = media.discovered
         ? `${serviceWords(media.discovered.service, media.discovered.version)} at ${media.discovered.origin}`
@@ -528,32 +577,7 @@ export function openSettings(initial: SettingsResult, context: { pairedDesktop?:
       // dialog was drawn (Find OAIY, Forget OAIY and a saved change draw it again).
       const oaiyState = oaiyStateOf({ own: looksOnLoad(pageHost()), desktop: context.pairedDesktop ?? null, discovered: media.discovered?.origin, withKey: !!media.apiKey, typed: media.baseUrl });
       const pairedWords = pairedTabWords(oaiyState);
-      const find = h('button', { type: 'button', title: findOaiyTitle(oaiyState), onclick: async () => {
-        say(note, 'Looking for OAIY…');
-        let where = OAIY_ORIGIN;
-        try {
-          if (media.baseUrl) where = originOf(media.baseUrl);
-        } catch {
-          /* the default */
-        }
-        const found = await discoverOaiy(where, media.apiKey).catch((error: unknown) => ({ state: 'absent' as const, origin: where, message: (error as Error).message }));
-        if (found.state !== 'found') {
-          say(note, found.message, true);
-          return;
-        }
-        media = mergeDiscovered(media, found.media);
-        const chat = oaiyProvider(providers, found);
-        if (chat) {
-          providers.push(chat);
-          activeId ??= chat.id;
-          renderList();
-        }
-        renderMedia();
-        // (OAIY's engines are several, another service one)
-        const they = /^oaiy/i.test(found.service) ? ['they', 'They are'] : ['it', 'It is'];
-        (mediaSection.querySelector('.form-note') as HTMLElement).textContent =
-          `Found ${serviceWords(found.service, found.version)}: ${they[0]} can make ${mediaAbilities(media) || 'nothing yet'}.${chat ? ` ${they[1]} in the AI providers too, for chat.` : ''}`;
-      } }, 'Find OAIY');
+      const find = h('button', { type: 'button', title: findOaiyTitle(oaiyState), onclick: () => void findOaiy(note) }, 'Find OAIY');
       // Shown while an OAIY is found: this page asks it at that address each time it opens, with the key below (if there is one).
       const forget = h('button', { type: 'button', title: 'Forget the OAIY that was found: its address, what it said and the key. This page stops asking it when it opens (once you press Save).', onclick: () => {
         const was = media.discovered?.origin;
@@ -629,20 +653,32 @@ export function openSettings(initial: SettingsResult, context: { pairedDesktop?:
       : context.agentElsewhere
         ? [h('p.agent-elsewhere', `The Agent runs on ${context.agentElsewhere}, as chosen in OAIY's Settings → Agent: change it there. The providers below are this page's own; the Agent uses them when it runs on OAIY's engine.`)]
         : [];
+    const jump = (id: string, glyph: string, label: string) => h('button', {
+      type: 'button', 'aria-controls': id, onclick: () => {
+        const target = dialog.querySelector<HTMLElement>(`#${id}`)!;
+        target.focus({ preventScroll: true });
+        target.scrollIntoView({ block: 'start' });
+      },
+    }, icon(glyph), label);
     dialog.append(
       h(
         'div.settings-head',
         h('h2', { id: 'settings-title' }, IN_WINDOW ? 'Agent settings' : 'Settings'),
+        h('nav.settings-jump', { 'aria-label': 'Jump to settings section' },
+          jump('settings-providers', 'plug', 'AI providers'),
+          jump('settings-agent', 'sparkle', 'Agent'),
+          jump('settings-media', 'image', 'Media')),
         h('button.settings-close', { type: 'button', title: 'Close settings', 'aria-label': 'Close settings', onclick: () => void leave() }, icon('x')),
       ),
       h(
         'div.settings-body',
-        h('strong.settings-section', IN_WINDOW ? "The Agent's own AI providers" : 'AI providers'),
+        h('strong.settings-section', { id: 'settings-providers', tabIndex: -1 }, IN_WINDOW ? "The Agent's own AI providers" : 'AI providers'),
         ...chosenInOaiy,
         h('p.muted', `Keys are stored encrypted ${KEPT_HERE} and sent only to their own provider. Sandboxed code never sees them.`),
         h('div.settings-grid', list, form),
         h(
           'div.agent-settings',
+          { id: 'settings-agent', tabIndex: -1 },
           h('strong', 'Agent'),
           // The person's own instructions, for their own conversations (never the phone's).
           h('label.agent-instructions', h('span', 'Your instructions'), (() => {
@@ -658,12 +694,12 @@ export function openSettings(initial: SettingsResult, context: { pairedDesktop?:
             input.value = agent.instructions ?? '';
             return input;
           })()),
-          h('p.muted', "For your own conversations with the Agent (your projects, the Front desk, Set up OAIY), after OAIY's own instructions: yours win where they differ on how to work or write. A project can use its own instead (Instructions, beside Thinking, or in the project menu). The phone's calls, texts and flows' tasks never get them."),
+          h('p.muted', 'These guide your conversations in projects, Front desk and Set up OAIY. Use Instructions in the project menu to override them. Calls, texts and flow tasks never receive your instructions.'),
           // How long the model may think before each step, where it thinks: it stops there and acts.
           thinkSetting(agent),
           // What it does by itself, in a sentence; the two numbers behind it are for someone tuning a small model, and
           // closed until asked for (as a provider's context size and agents are, above).
-          h('p.muted', 'A long conversation is shortened by itself: older turns are summarized, recent ones stay word for word.'),
+          h('p.muted', 'In long conversations, OAIY summarizes older messages and keeps recent ones word for word.'),
           h('details.provider-advanced',
             h('summary', 'Advanced'),
             h('label', 'Shorten the conversation at ', (() => {

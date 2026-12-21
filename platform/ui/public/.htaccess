@@ -1,0 +1,21 @@
+# Scoped to this static site. The Agent blocks its sandbox worker on a
+# SharedArrayBuffer, so the outer page and the Agent must both be isolated.
+Options -Indexes
+AddType application/wasm .wasm
+AddType application/manifest+json .webmanifest
+AddType text/javascript .mjs
+<IfModule mod_headers.c>
+  Header always set Content-Security-Policy "frame-ancestors 'self'" "expr=%{REQUEST_URI} =~ m#^/((workspace|app|index)\.html|agent/(index\.html)?)$#"
+  <FilesMatch "^(sw\.js|.*\.html|.*\.webmanifest)$">
+    Header set Cache-Control "no-cache"
+  </FilesMatch>
+  <FilesMatch "^compiler-sandbox-worker-.*\.js$">
+    Header always set Content-Security-Policy "default-src 'none'; script-src 'self' 'unsafe-eval'; connect-src 'none'; worker-src 'none'"
+  </FilesMatch>
+  Header always set Cross-Origin-Opener-Policy "same-origin" "expr=%{REQUEST_URI} =~ m#^/(workspace\.html$|agent/)#"
+  Header always set Cross-Origin-Embedder-Policy "credentialless" "expr=%{REQUEST_URI} =~ m#^/((workspace|app)\.html$|agent/|assets/)#"
+  # The preview frames have opaque sandbox origins. Only their public assets
+  # need these two headers. No credentials or API routes are shared.
+  Header always set Access-Control-Allow-Origin "*" "expr=%{REQUEST_URI} =~ m#^/agent/(softn|webpage|modelview)/#"
+  Header always set Cross-Origin-Resource-Policy "cross-origin" "expr=%{REQUEST_URI} =~ m#^/agent/(softn|webpage|modelview)/#"
+</IfModule>

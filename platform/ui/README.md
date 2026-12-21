@@ -1,23 +1,37 @@
 # The flow editor and the site (`platform/ui`)
 
-One Vite project, three pages, built to plain static files:
+The site uses the same Agent and Flows frontends as OAIY Desktop and serves them as static files.
 
 | Page | What it is |
 |---|---|
 | `/` (`index.html`) | The landing page: what OAIY is, what works in a browser and what needs OAIY Desktop, screenshots |
+| `/workspace.html#agent` and `/workspace.html#flows` | Shared browser workspace. Editors load on first use and stay open when switching. |
+| `/agent/` | Standalone Agent, built from `app/` with its own worker and manifest |
 | `/app.html` | The flow editor. OAIY Desktop shows this same build as its Flows page (told apart by `window.__OAIY_DESKTOP__`) |
-| `/desktop.html` | The OAIY Desktop page: what it is, installing it on Windows and Linux, the headless server, the service format and library |
+| `/desktop.html` | The OAIY Desktop page: what it is, installing it on Windows, Linux and Apple silicon Macs, the headless server, the service format and library |
 
 The landing and desktop pages run none of the editor's start-up (`src/landing/main.tsx`): they make no request beyond their own
 site (the desktop page's service library asks the site's own `/api`, or the API base the site was built for) and never look for a
-desktop. Only the editor does that, once it is open.
+desktop. Use the connection controls inside the editors to connect a provider.
 
 ```bash
-npm install
-npm run dev          # http://localhost:5173
-npm run build        # dist/, the whole site
+npm ci
+npm --prefix ../../app ci
+npm run build:site   # complete web release in dist/, including dist/agent/
+npm run preview      # http://localhost:4173
+# In a second terminal
+npm run test:workspace
+node tests/flows-first-run.mjs http://localhost:4173
 npm test             # types, CSS tokens, node contracts, the ZIPP engines, and the suites named in ../TESTING.md
 ```
+
+For development, run `npm run dev` here and `npm --prefix ../../app run dev -- --base /agent/` in another terminal. The site proxies /agent/ to port 5317. The regular `npm run build` here builds the UI for desktop packaging and omits the Agent, which Tauri stages separately.
+
+## Hosting the browser workspace
+
+Serve the contents of `dist/` at an HTTPS origin root, including the dotfiles. Apache uses `public/.htaccess` with mod_headers and overrides enabled. Other hosts should implement the responses in `public/_headers`. The workspace and Agent need COOP/COEP for SharedArrayBuffer. Flows, workers and preview frames need the corresponding embedder policy. Only the public preview runtime assets need cross-origin reads. The compiler worker has a separate CSP. Keep `/app.html` and `/agent/` as direct URLs with separate worker scopes. Verify the site with `npm run test:workspace -- https://your-host.example`.
+
+The web sidebar reuses desktop layout only. It does not give either editor desktop permissions. Providers and API keys are configured inside each editor. Switching views preserves drafts while the workspace is open. Browser data and OAIY Desktop projects are stored separately.
 
 ## The flow editor as an installable app
 

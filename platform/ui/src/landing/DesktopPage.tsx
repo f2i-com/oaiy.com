@@ -23,7 +23,7 @@ import DownloadDesktop from '../components/DownloadDesktop';
 import { REPO_URL, RELEASES_URL, repoFolderUrl } from './repoLinks';
 import { loadServiceLibrary, type LibraryItem } from './serviceLibrary';
 
-const APP_URL = 'app.html';
+const APP_URL = 'workspace.html#agent';
 const LANDING_URL = '/';
 // Where the PHP API lives. Default: same-origin `/api`. For split hosting (or
 // local dev where the api runs on its own port) set VITE_API_BASE, e.g.
@@ -70,11 +70,10 @@ function Hero() {
         <div className="oaiy-hero-copy">
           <p className="oaiy-kicker">OAIY DESKTOP / THE LOCAL RUNTIME</p>
           <h1 className="lp-reveal lp-h1" style={{ animationDelay: '60ms' }}>
-            Your machine.<br /><em>Put to work.</em>
+            OAIY Desktop.<br /><em>Run AI locally.</em>
           </h1>
           <p className="lp-reveal lp-lede mt-6" style={{ animationDelay: '140ms' }}>
-            OAIY Desktop is OAIY as an app: a window and a tray icon, with the Agent, the flow editor, OAIY&apos;s own
-            models and a receptionist for your business phone, all on your own computer.
+            Run Agent and Flows alongside local models and services. Keep them running from the tray, connect apps and set up a receptionist for your phone.
           </p>
           <div className="lp-reveal mt-8 flex flex-wrap items-start gap-3" style={{ animationDelay: '220ms' }}>
             <DownloadDesktop variant="primary" fallback={{ label: 'Open the web app', href: APP_URL }} />
@@ -87,7 +86,7 @@ function Hero() {
             className="lp-reveal mt-5 text-sm"
             style={{ animationDelay: '300ms', color: 'rgb(var(--color-text-tertiary))' }}
           >
-            For Windows, Linux and Macs with Apple silicon (Linux: AppImage and .deb, newer and less tested than Windows). The flow editor in your browser works on any device.
+            For Windows, Linux and Macs with Apple silicon (Linux: AppImage and .deb, newer and less tested than Windows). You can also use Agent and Flows in your browser.
           </p>
         </div>
         <div className="oaiy-runtime-strip" aria-label="What OAIY Desktop does">
@@ -123,7 +122,7 @@ function HowItWorks() {
             <span className="lp-window-file">how the two halves talk</span>
           </div>
           <div className="lp-canvas lp-procs bg-dotgrid">
-            <ProcessCard tone="var(--accent-primary)" where="In your browser" title="OAIY web app" body="The flow editor: the canvas, the palette, ffmpeg.wasm media, HTTP service calls, the Zipp sandbox." />
+            <ProcessCard tone="var(--accent-primary)" where="In your browser" title="OAIY web app" body="Agent and Flows, with local browser storage and a sandbox for running code." />
             <div className="lp-proc-link" aria-hidden="true">
               <span className="lp-proc-wire" />
               <span className="lp-proc-addr">http://127.0.0.1:17972</span>
@@ -131,7 +130,7 @@ function HowItWorks() {
             </div>
             <ProcessCard tone="var(--accent-secondary)" where="On your computer" title="OAIY Desktop" body="The Agent, flows, OAIY's engines, plugins and the receptionist, in a window with a tray icon." />
             <p className="lp-proc-note">
-              The flow editor looks for <code>/api/health</code> on your own computer when it opens. This page does not. No desktop? Everything a browser can do still works.
+              Choose to connect a local service from your browser. You can also use a provider that accepts requests directly from the web app.
             </p>
           </div>
         </div>
@@ -156,8 +155,8 @@ function Capabilities() {
   const caps = [
     { title: 'The Agent', body: "Projects with a file tree, an editor, a terminal and a live preview for web pages, apps and 3D models. It plans the work, does it one step at a time and reviews each step. It thinks with a model chosen in OAIY's engines, or with your ChatGPT account." },
     { title: 'Flows', body: 'The flow editor in the same window, with the history of every run. A flow can be a tool for the Agent, and a flow can hand a task to the Agent. Flows also run without a window, through the oaiy command-line tool.' },
-    { title: "OAIY's engines", body: 'Written in Rust: language models, and pictures, video, speech, music, sound effects, 3D models, background removal and upscaling. They run on a graphics card of any make, through WebGPU; language models also run on the CPU. The models download on first use, and the engines are not in the installer yet.' },
-    { title: 'The AI Receptionist', body: 'Calls, texts, a calendar, contacts and your opening hours for a business phone line. A booking is a request you confirm. It needs the Aokie plugin and your phone connected over Bluetooth; the plugin is for Windows and is not published for download yet.' },
+    { title: "OAIY's engines", body: 'Written in Rust: language models, and pictures, video, speech, music, sound effects, 3D models, background removal and upscaling. They run on a graphics card of any make, through WebGPU; language models also run on the CPU. The installer includes the engines. Models download on first use.' },
+    { title: 'The AI Receptionist', body: 'Calls, texts, a calendar, contacts and your opening hours for a business phone line. A booking is a request you confirm. It needs the Aokie plugin and your phone connected over Bluetooth; the Windows plugin is installed separately.' },
     { title: 'Plugins and connections', body: 'Plugins are programs OAIY runs and supervises, like Aokie for the phone. Connections pair apps such as FormLogic with this computer. The Agent can set them up with you.' },
     { title: 'Services and Python', body: "Install, start, stop and tail the logs of your own local servers and Python rigs, with a portable Python and reusable virtual environments. Download models from Hugging Face with pause and resume. A service is one JSON file (below)." },
   ];
@@ -218,11 +217,19 @@ function Install() {
             <li>Open OAIY and follow setup, as on Windows.</li>
           </ol>
         </div>
+        <div className="lp-install-os">
+          <h3 className="lp-mini-h">Mac with Apple silicon</h3>
+          <ol>
+            <li>Download and open the Mac disk image (<code>.dmg</code>).</li>
+            <li>Drag OAIY into Applications, then open it from there.</li>
+            <li>Choose a model or connect an AI provider during setup.</li>
+          </ol>
+        </div>
       </div>
 
       <div className="lp-note mt-10">
-        <p>The installer carries the dashboard, the Agent, the flow editor and the flow runner. OAIY&apos;s engines, the models and the Aokie plugin are not in it.</p>
-        <p>An install without the engines has no models of its own; the Agent can still use ChatGPT or an API provider.</p>
+        <p>The installer includes the dashboard, Agent, Flows, the flow runner and the language, media and voice engines.</p>
+        <p>Models download on first use. The Aokie phone plugin is installed separately. You can also use ChatGPT or an API provider with Agent.</p>
       </div>
 
       <h3 className="lp-mini-h mt-12">On a Linux host: the headless server</h3>
@@ -340,6 +347,12 @@ function ServiceFormat() {
 /* Live service library (fetched from the PHP API)                     */
 /* ------------------------------------------------------------------ */
 
+// A static deployment has no service API. Bundle only the public template
+// files so visitors can still download and review them without a server.
+const templates = import.meta.glob<string>('../../../api/service-library/*.json', {
+  eager: true, import: 'default', query: '?raw',
+});
+
 function Library() {
   // 'unavailable': this copy of the site has no library (the standalone release build serves no /api).
   const [state, setState] = useState<'loading' | 'ok' | 'unavailable' | 'error'>('loading');
@@ -373,8 +386,14 @@ function Library() {
 
       {state === 'unavailable' && (
         <div className="lp-note" role="status">
-          <p>This copy of the site does not serve the service library. The same templates are in the OAIY repository on GitHub.</p>
+          <p>Download a template included with this release, or browse the latest versions on GitHub.</p>
           <div className="mt-4 flex flex-wrap gap-3">
+            {Object.entries(templates).map(([path, text]) => (
+              <a className="btn btn-secondary btn-sm" key={path} download={path.split('/').pop()}
+                href={`data:application/json;charset=utf-8,${encodeURIComponent(text)}`}>
+                <DownloadIcon /> {JSON.parse(text).name}
+              </a>
+            ))}
             <a className="btn btn-secondary btn-sm" href={repoFolderUrl('serviceLibrary')}>Browse templates</a>
           </div>
         </div>
@@ -437,7 +456,7 @@ function Footer() {
         </a>
         <nav className="flex items-center gap-5 text-sm" style={{ color: 'rgb(var(--color-text-tertiary))' }} aria-label="Footer">
           <a href={LANDING_URL}>Home</a>
-          <a href={APP_URL}>Open app</a>
+          <a href={APP_URL}>Open web app</a>
           <a href="#library">Library</a>
           <a href={REPO_URL} target="_blank" rel="noopener noreferrer">GitHub</a>
         </nav>

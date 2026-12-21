@@ -452,11 +452,11 @@ export default function DataViewer({ activeFlowId, packageId, flowName }: DataVi
       description={
         <>
           {currentFlowId
-            ? <>What the Database nodes in <strong className="text-content-primary">{displayName}</strong> have stored.</>
-            : 'What the Database nodes in your flows have stored. Pick a flow’s database.'}
+            ? <>Records from <strong className="text-content-primary">{displayName}</strong>.</>
+            : 'Choose a flow to view its records.'}
           {' '}
           {/* The editor's SQLite has no persistent storage: the browser gives it only to a worker, and this runs on the page (tauri-shim/sql.ts). Said everywhere, OAIY's own window included, which shows the same build. */}
-          <strong className="text-content-primary" data-session-only>Kept for this session only:</strong> the editor keeps it in memory, and it is gone when this page is closed or reloaded.
+          <strong className="text-content-primary" data-session-only>Kept for this session only.</strong> Export records before closing or reloading.
         </>
       }
       fill
@@ -586,9 +586,9 @@ export default function DataViewer({ activeFlowId, packageId, flowName }: DataVi
               <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-content-secondary">
                 <span>
                   Runs against{' '}
-                  <span className="font-mono text-content-primary">
+                  <span className="text-content-primary" title={currentFlowId}>
                     {currentFlowId
-                      ? `flow ${currentFlowId}${currentPackageId ? ` · package ${currentPackageId}` : ''}`
+                      ? `${displayName}${currentPackageId ? ` · package ${currentPackageId}` : ''}`
                       : 'the workspace database'}
                   </span>
                 </span>

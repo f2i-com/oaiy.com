@@ -203,7 +203,18 @@ input, select, textarea { max-width: 100%; }
 .today-activity > .overview-tile > svg { grid-row: span 2; margin: 0; color: var(--primary-text); }
 .today-activity > .overview-tile strong { white-space: normal; font-size: 15px; }
 .today-activity > .overview-tile small { grid-column: 2; font-size: 12px; }
+/* This computer has four permanent actions plus up to two conditional ones.
+   Let them share one row, without an empty fifth slot or a stranded sixth. */
+@media (min-width: 901px) {
+  .computer-section .overview-grid {
+    grid-template-columns: none;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+  }
+}
 .computer-section .overview-tile {
+  min-width: 0;
+  overflow-wrap: anywhere;
   position: relative;
   background: var(--surface-solid);
   box-shadow: var(--shadow-card);

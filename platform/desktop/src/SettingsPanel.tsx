@@ -146,7 +146,7 @@ function ApiAddressSection() {
   return (
     <section className="model-section settings-endpoint" aria-label="Local API address">
       <h3 className="section-title"><Cable size={16} aria-hidden />Local API address</h3>
-      <p className="form-hint">Where other programs on this computer reach OAIY. It answers this computer only: nothing outside it can use this address.</p>
+      <p className="form-hint">Use this address to connect other apps on this computer to OAIY.</p>
       <div className="settings-value api-address">
         <code ref={address} className="path-code">{API_BASE}</code>
         {/* The confirmation is otherwise only an icon swap — name the button
@@ -201,8 +201,7 @@ function SetupSection() {
       <h3 className="section-title">Setup</h3>
       <p className="form-hint">
         {state === null ? '' : state.firstRun.finished ? 'Setup is finished. ' : 'Setup is not finished yet. '}
-        Run it again to choose your AI and what the Agent may change; then the Agent, or you step by step, sets up the rest.
-        What is already set up is kept, and shows as done.
+        Choose a model and review the Agent’s permissions. OAIY keeps your existing setup.
       </p>
       <div className="form-actions">
         <button className="btn" disabled={busy} onClick={() => void runAgain()}>
@@ -576,8 +575,7 @@ export function StorageSettings() {
       <section className="model-section">
         <h3 className="section-title">Data folder</h3>
         <p className="form-hint">
-          Where OAIY keeps what it installs: its services, the Python they run on and, unless you choose another folder for them below, the models it
-          downloads. Any drive will do.
+          OAIY stores local services and Python here. It also stores models here unless you choose a separate folder below.
         </p>
 
         {cfg && (
@@ -731,7 +729,7 @@ export function StorageSettings() {
 
       <section className="model-section">
         <h3 className="section-title">Models folder</h3>
-        <p className="form-hint">Where OAIY keeps the models it downloads. Put it on a drive with room. A model already in the folder is used as it is, not downloaded again.</p>
+        <p className="form-hint">Where OAIY keeps the models it downloads. Put it on a drive with room. OAIY reuses models already in this folder.</p>
 
         {cfg && (
           <div className="settings-grid">

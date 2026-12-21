@@ -1,0 +1,74 @@
+.web-shell {
+  --paper: #fffdf9;
+  --ink: #181c24;
+  --secondary: #535963;
+  --edge: #dad7d0;
+  --active: #2457e6;
+  --soft: #edf0fc;
+  display: grid;
+  grid-template-columns: 222px minmax(0, 1fr);
+  width: 100%;
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+  color: var(--ink);
+  background: var(--paper);
+  font-size: 13px;
+}
+.dark .web-shell {
+  --paper: #0d1321;
+  --ink: #eff2ff;
+  --secondary: #a7b1c9;
+  --edge: #253047;
+  --active: #aea7ff;
+  --soft: #211f45;
+}
+.web-shell :is(a, button) { display: flex; align-items: center; gap: 10px; color: var(--secondary); border-radius: 8px; font-weight: 540; }
+.web-shell :is(a, button):hover { color: var(--ink); background: var(--soft); text-decoration: none; }
+.web-shell :focus-visible { outline: 2px solid var(--active); outline-offset: -2px; }
+.web-shell aside { display: flex; flex-direction: column; gap: 24px; border-right: 1px solid var(--edge); padding: 16px 10px; overflow: auto; }
+.web-shell .web-brand { color: var(--ink); padding: 4px 6px 16px; border-radius: 0; border-bottom: 1px solid var(--edge); font-size: 22px; font-weight: 680; line-height: 1; letter-spacing: .055em; }
+.web-shell .web-brand small { display: block; margin-top: 5px; font-size: 11px; font-weight: 450; color: var(--secondary); letter-spacing: 0; }
+.web-shell nav small { display: block; text-transform: uppercase; color: var(--secondary); font-size: 10px; font-weight: 650; letter-spacing: .1em; margin: 0 10px 8px; }
+.web-shell nav a, .web-shell .web-desktop { min-height: 38px; padding: 0 10px; margin-bottom: 2px; }
+.web-shell a[aria-current] { color: var(--active); background: var(--soft); }
+.web-shell .web-desktop { margin-top: auto; }
+.web-desktop svg:last-child { margin-left: auto; }
+.web-shell main { display: grid; grid-template-rows: 48px minmax(0, 1fr); min-width: 0; min-height: 0; }
+.web-shell main > header { display: flex; align-items: center; padding: 0 16px; gap: 6px; border-bottom: 1px solid var(--edge); }
+.web-shell header h1 { font-size: 18px; font-weight: 630; letter-spacing: -.03em; margin-right: auto; }
+.web-shell header :is(a, button) { width: 34px; height: 34px; justify-content: center; }
+.web-tools { position: relative; }
+.web-view, .web-view iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+.web-view[aria-hidden=true] { visibility: hidden; }
+.web-fallback { max-width: 430px; padding: 36px 20px; margin: auto; text-align: center; }
+.web-fallback h2 { font-size: 22px; font-weight: 620; }
+.web-fallback p { margin: 12px 0 20px; }
+.web-shell .web-fallback a { display: inline-flex; color: var(--paper); background: var(--active); }
+.web-shell.folded { grid-template-columns: 74px minmax(0, 1fr); }
+.web-shell.folded aside :is(span, small), .web-shell.folded .web-desktop svg:last-child { display: none; }
+.web-shell.folded aside a { justify-content: center; }
+@media (max-width: 1240px) {
+  .web-shell { grid-template-columns: 74px minmax(0, 1fr); }
+  .web-shell aside :is(span, small), .web-desktop svg:last-child, .web-shell .web-fold { display: none; }
+  .web-shell aside a { justify-content: center; min-height: 44px; }
+}
+@media (max-width: 800px) {
+  .web-shell, .web-shell.folded { grid-template-columns: minmax(0, 1fr); grid-template-rows: 48px minmax(0, 1fr); }
+  .web-shell aside { flex-direction: row; align-items: center; padding: 0 5px; gap: 4px; border: 0; border-bottom: 1px solid var(--edge); }
+  .web-shell .web-brand { border: 0; padding: 4px; }
+  .web-shell .web-brand img { width: 28px; height: 28px; }
+  .web-shell nav { display: flex; margin: auto; }
+  .web-shell aside a { gap: 6px; min-height: 38px; margin: 0; padding: 0 8px; }
+  .web-shell aside nav a span { display: inline; }
+  .web-shell main { grid-template-rows: minmax(0, 1fr); }
+  .web-shell main > header { position: absolute; top: 0; right: 4px; height: 48px; padding: 0; gap: 0; border: 0; }
+  .web-shell aside { padding-right: 78px; }
+  .web-shell header h1 { display: none; }
+}
+@media (max-width: 390px) {
+  .web-shell aside .web-desktop { display: none; }
+}
+@media (max-width: 330px) {
+  .web-shell aside nav svg { display: none; }
+}

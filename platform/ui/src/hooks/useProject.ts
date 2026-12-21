@@ -32,7 +32,6 @@ import {
   defaultSettings,
   createEmptyProject,
   createDemoProject,
-  defaultExampleFlows,
 } from '../utils/ProjectDefaults';
 import {
   exportProjectToFile,
@@ -167,13 +166,10 @@ const loadRunHistory = (): RunRecord[] => {
 
 export function useProject() {
   const [project, setProject] = useState<OAIYProject>(() => {
-    return loadProjectFromStorage() || createDemoProject();
+    return loadProjectFromStorage() || createEmptyProject();
   });
   // Derive from the already-parsed `project` (it's in scope here, initialized just
   // above) instead of re-reading + re-parsing the whole project blob from storage.
-  // Equivalent: loaded case -> project.flows === parsed.flows; demo case ->
-  // project.flows === [...defaultExampleFlows]. (Do NOT hoist loadProjectFromStorage
-  // to the hook body — that would parse on every render.)
   // The flow opened: one a shared link just added, else the one open last time, else the first.
   const [activeFlowId, setActiveFlowId] = useState<string | null>(() => {
     const has = (id: string | null) => !!id && project.flows.some((f) => f.id === id);

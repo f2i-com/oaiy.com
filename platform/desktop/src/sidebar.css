@@ -407,7 +407,7 @@
 .workspace-nav-dialog .sidebar nav .nav-children > button.nav-child { min-height: 40px; }
 .workspace-nav-dialog .sidebar nav { padding-bottom: 16px; }
 @media (max-width: 1240px) {
-  .nav-launch { display: inline-flex; flex: none; }
+  .nav-launch { display: grid; flex: none; }
 }
 @media (max-width: 700px) {
   .app-shell { grid-template-columns: minmax(0, 1fr); height: 100dvh; }

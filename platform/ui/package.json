@@ -10,6 +10,8 @@
     "dev": "vite",
     "prebuild": "node ../scripts/fetch-zipp-release.mjs --ensure",
     "build": "vite build",
+    "build:site": "npm run build && npm --prefix ../../app run build:site",
+    "test:workspace": "node tests/workspace.mjs",
     "preview": "vite preview",
     "pretypecheck": "node ../scripts/fetch-zipp-release.mjs --ensure",
     "typecheck": "tsc --noEmit -p tsconfig.json",

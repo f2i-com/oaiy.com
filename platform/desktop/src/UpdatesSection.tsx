@@ -230,11 +230,10 @@ export default function UpdatesSection() {
     <section className="model-section" aria-label="About and updates">
       <h3 className="section-title">About and updates</h3>
       <p className="form-hint">
-        OAIY looks for a newer release on GitHub, downloads it when you ask, checks that OAIY signed it, and
-        installs it only when you press Restart to update, and only when nothing is in the way.
+        OAIY checks GitHub for releases and verifies each download’s signature. You choose when to download and restart.
       </p>
 
-      <div className="settings-grid">
+      <div className="settings-grid update-versions">
         <div className="settings-row">
           <span className="settings-label">This version</span>
           <div className="settings-value">
@@ -365,7 +364,7 @@ export default function UpdatesSection() {
 
       <label className="update-auto">
         <input type="checkbox" checked={s.autoCheck} onChange={(e) => void setAutoCheck(e.target.checked)} />
-        <span>Look for updates by itself, a little after OAIY starts and then once a day</span>
+        <span>Check for updates automatically after startup and once a day</span>
       </label>
     </section>
   );

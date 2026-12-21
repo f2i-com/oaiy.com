@@ -183,7 +183,7 @@ jobs:
 
   # ---------------------------------------------------------------- web site
   web:
-    name: Web site (landing + app)
+    name: Web site (landing + Agent + Flows)
     needs: meta
     runs-on: ubuntu-latest
     env:
@@ -218,6 +218,17 @@ jobs:
           VITE_OAIY_RELEASE_TAG: ${{ github.ref_name }}
         run: npm run build
 
+      # Agent pins its own ZIPP release independently of the flow runner.
+      - name: Build the browser Agent into the web site
+        working-directory: app
+        env:
+          ZIPP_RELEASE: ''
+          ZIPP_SUMS_SHA256: ''
+          VITE_OAIY_RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          npm ci
+          npm run build:site
+
       # The installed bytes against what the release publishes now, right
       # before they are packaged: ZIPP's SHA256SUMS and every file taken.
       - name: Re-verify the ZIPP engines against the published release
@@ -234,15 +245,14 @@ jobs:
           cat > platform/ui/dist/HOSTING.md <<EOF
           # OAIY web site $VERSION
 
-          This folder is the complete static site: the landing page (index.html),
-          the flow builder (app.html) and the desktop-app page (desktop.html), with
-          their assets. Upload it as-is to any static host — S3, Netlify, Cloudflare
-          Pages, nginx, Apache. No server-side rendering, no rewrite rules needed.
+          Serve this folder at the HTTPS root. The landing page (index.html) opens
+          workspace.html, with Agent in /agent/ and Flows at /app.html.
+          Keep both service worker URLs and the desktop page (desktop.html).
 
-          _headers is read by Netlify and Cloudflare Pages; it sets the strict
-          Content-Security-Policy for the package-compiler sandbox worker. Other hosts
-          should apply the equivalent header to /assets/compiler-sandbox-worker-*.js
-          (see the comments inside the file).
+          Include .htaccess for Apache (mod_headers and AllowOverride required).
+          Other servers should apply the response headers from _headers, including
+          cross-origin isolation for the workspace and Agent, preview CORS,
+          worker isolation, and the CSP on the package compiler worker.
 
           Built with VITE_API_BASE="${VITE_API_BASE:-}". Empty means standalone: no
           sharing backend, everything runs in the browser.
@@ -790,9 +800,8 @@ jobs:
           ## What is in this release
 
           **Web site** — \`oaiy-web-$VERSION.zip\` (or \`.tar.gz\`) is the compiled static site:
-          the landing page at \`/\`, the flow builder at \`/app.html\` and the desktop-app page at
-          \`/desktop.html\`. Unzip it onto any static host. \`HOSTING.md\` inside explains the one
-          header worth setting. Its flow sandbox runs the JavaScript engine of
+          the landing page, workspace, Agent, Flows and desktop downloads. Serve it at the
+          HTTPS root with the headers described in HOSTING.md. Its flow sandbox runs the JavaScript engine of
           [ZIPP $ZIPP_RELEASE](https://github.com/f2i-com/zipp.org/releases/tag/$ZIPP_RELEASE), verified
           against that release's \`SHA256SUMS\`; \`release-evidence-web.json\` records its digests.
 

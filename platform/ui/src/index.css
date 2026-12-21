@@ -1706,6 +1706,8 @@ select,
   z-index: 10;
   display: flex;
   min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
   flex-direction: column;
   border-right: 1px solid rgb(var(--color-border-primary));
   background: rgb(var(--color-bg-secondary));
@@ -2853,7 +2855,7 @@ select,
   gap: 16px;
   padding: 18px 26px 14px;
 }
-.oaiy-page-titles { display: flex; min-width: 0; flex-direction: column; gap: 6px; }
+.oaiy-page-titles { display: flex; min-width: 0; flex-direction: column; gap: 6px; overflow-wrap: anywhere; }
 .oaiy-kicker {
   color: rgb(var(--accent-hover));
   font-size: 10.5px;
@@ -3830,6 +3832,13 @@ button.oaiy-row:focus-visible,
 .oaiy-toolbar .oaiy-pill { margin: 0 4px; }
 @media (width <= 700px) {
   .oaiy-tool > span { display: none; }
+  .oaiy-toolbar.tight .oaiy-tool { padding: 0 5px; }
+  .oaiy-toolbar.tight > .sep { margin: 0 1px; }
+}
+@media (width < 360px) {
+  .oaiy-toolbar.tight { gap: 1px; }
+  .oaiy-toolbar.tight > .sep { display: none; }
+  .oaiy-toolbar.tight > .btn { padding: 0 8px; }
 }
 /* Top right, clear of the toolbar and the zoom controls at the canvas's foot. */
 .oaiy-minimap { position: absolute; z-index: 10; top: 12px; right: 12px; }
@@ -3881,21 +3890,78 @@ button.oaiy-row:focus-visible,
   pointer-events: none;
   user-select: none;
 }
-.oaiy-canvas-hint.static { position: static; pointer-events: auto; }
+/* An editable miniature flow on the empty canvas. Its width follows the
+   actual canvas, including when a rail or the desktop shell is beside it. */
+.oaiy-start {
+  container-type: inline-size;
+  display: flex;
+  width: 100%;
+  overflow: auto;
+  padding: 20px;
+}
+.oaiy-start form { width: min(100%, 590px); margin: auto; text-align: center; }
+.oaiy-start h2 { margin: 0; font-size: 24px; font-weight: 650; letter-spacing: -0.025em; }
+.oaiy-start p { margin: 5px 0 0; font-size: 13px; color: rgb(var(--color-text-secondary)); }
+.oaiy-start-nodes {
+  --wire: rgb(var(--accent-hover));
+  display: grid;
+  position: relative;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 28px;
+  margin: 28px 0;
+  text-align: left;
+}
+.oaiy-start-nodes::before {
+  content: '';
+  position: absolute;
+  inset: 50% 10% auto;
+  height: 2px;
+  background: var(--wire);
+}
+.oaiy-start-nodes > * {
+  position: relative;
+  display: grid;
+  grid-template-rows: auto 34px;
+  align-items: center;
+  gap: 10px;
+  padding: 13px;
+  background: rgb(var(--color-bg-secondary));
+  border-radius: var(--r-card);
+  border: 1px solid rgb(var(--color-border-strong));
+  box-shadow: var(--shadow-node);
+}
+.oaiy-start-nodes > :not(:last-child)::after,
+.oaiy-start-nodes > :not(:first-child)::before {
+  content: '';
+  position: absolute;
+  top: calc(50% - 4px);
+  width: 10px;
+  height: 10px;
+  border: 2px solid rgb(var(--color-bg-secondary));
+  border-radius: 50%;
+  background: var(--wire);
+}
+.oaiy-start-nodes > *::after { right: -5px; }
+.oaiy-start-nodes > *::before { left: -5px; }
+.oaiy-start-nodes span { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 600; }
+.oaiy-start-nodes svg { color: rgb(var(--signal-cyan)); }
+.oaiy-start-nodes code { font-size: 12px; color: rgb(var(--color-text-secondary)); }
+.oaiy-start-nodes > :nth-child(2) svg { color: rgb(var(--signal-amber)); }
+.oaiy-start-nodes > :last-child svg { color: rgb(var(--signal-green)); }
+.oaiy-start-nodes output { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.oaiy-start-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 14px; }
+@container (width < 540px) {
+  .oaiy-start-nodes { grid-template-columns: 1fr; gap: 16px; margin: 20px auto; max-width: 340px; }
+  .oaiy-start-nodes::before { inset: 10% auto 10% 50%; height: auto; width: 2px; }
+  .oaiy-start-nodes > * { grid-template: 34px / minmax(90px, 1fr) minmax(0, 1.3fr); padding: 9px 12px; }
+  .oaiy-start-nodes > :not(:last-child)::after { right: auto; left: calc(50% - 4px); top: auto; bottom: -5px; }
+  .oaiy-start-nodes > :not(:first-child)::before { left: calc(50% - 4px); top: -5px; }
+  .oaiy-start-nodes input.oaiy-input { font-size: 16px; }
+}
 /* Nothing on the canvas yet: the dashboard's empty state, an icon, a line at the words' full strength and what to do. */
 .oaiy-canvas-hint > div { display: flex; max-width: 300px; flex-direction: column; align-items: center; gap: 6px; text-align: center; }
 .oaiy-canvas-hint p { margin: 4px 0 0; color: rgb(var(--color-text-primary)); font-size: 13px; font-weight: 600; }
 .oaiy-canvas-hint small { color: rgb(var(--color-text-faint)); font-size: 12px; line-height: 1.5; }
-.oaiy-canvas-hint i {
-  display: grid;
-  width: 40px;
-  height: 40px;
-  place-items: center;
-  border: 1px dashed rgb(var(--color-border-strong));
-  border-radius: var(--r-card);
-  background: rgb(var(--color-bg-secondary) / 0.7);
-  color: rgb(var(--color-text-faint));
-}
 .oaiy-canvas-busy {
   position: absolute;
   z-index: 50;
@@ -4071,9 +4137,10 @@ body:has(.oaiy-dock) .oaiy-toasts { bottom: 142px; }
 
 .oaiy-data { display: flex; min-height: 0; flex: 1 1 auto; gap: 14px; }
 .oaiy-data > .oaiy-card { min-height: 0; }
+.oaiy-data > .oaiy-data-main { overflow-y: auto; }
 .oaiy-data-side { width: 220px; flex: none; }
-.oaiy-data-main { min-width: 0; flex: 1 1 auto; }
-.oaiy-table-wrap { min-height: 0; flex: 1 1 auto; overflow: auto; }
+.oaiy-data-main { min-width: 0; flex: 1 1 auto; overflow-wrap: anywhere; }
+.oaiy-table-wrap { min-height: 160px; flex: 1 1 auto; overflow: auto; }
 .oaiy-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .oaiy-table th {
   position: sticky;
@@ -4103,9 +4170,17 @@ body:has(.oaiy-dock) .oaiy-toasts { bottom: 142px; }
 }
 .oaiy-table tr:hover td { background: rgb(var(--color-bg-tertiary) / 0.5); }
 .oaiy-table tr.selected td { background: rgb(var(--accent-primary) / 0.08); }
+/* When the table can't share a row, let the page scroll too. Otherwise
+   the SQL editor consumes the height available for both it and its results. */
+@media (width < 900px), (height < 620px) {
+  .oaiy-page-main.fill:has(.oaiy-data) { overflow-y: auto; }
+  .oaiy-page-main.fill:has(.oaiy-data) .oaiy-page-body { flex: 1 0 auto; }
+  .oaiy-data .oaiy-table-wrap { max-height: 62dvh; }
+}
 @media (width < 900px) {
   .oaiy-data { flex-direction: column; }
-  .oaiy-data-side { width: auto; max-height: 180px; }
+  .oaiy-data > .oaiy-data-main { flex: 1 0 auto; }
+  .oaiy-data-side { width: auto; max-height: 210px; }
 }
 
 

@@ -142,9 +142,12 @@ for (const theme of ['dark', 'light']) {
       (await page.locator('svg[role="img"]').innerHTML()).includes('regenerate'));
 
     // The screenshots: four, each loaded at its own size and described. (They load as they are scrolled to.)
-    const shots = page.locator('img.oaiy-shot');
+    const shots = page.locator('.tour-image img.oaiy-shot');
     const count = await shots.count();
-    for (let i = 0; i < count; i++) await shots.nth(i).scrollIntoViewIfNeeded();
+    for (let i = 0; i < count; i++) {
+      await page.locator('.tour-choices button').nth(i).click();
+      ok('tour selection reveals the matching example', await shots.nth(i).isVisible());
+    }
     await page.waitForTimeout(800);
     const loaded = await shots.evaluateAll((els) => els.map((e) => ({
       ok: e.complete && e.naturalWidth === Number(e.getAttribute('width')) && e.naturalHeight === Number(e.getAttribute('height')),
@@ -154,7 +157,7 @@ for (const theme of ['dark', 'light']) {
     ok('the page compares the browser and the desktop, in a table a screen reader can read',
       (await page.locator('table.lp-compare th[scope="col"]').count()) === 3 && (await page.locator('table.lp-compare tbody th[scope="row"]').count()) >= 6);
     ok('it says what needs the desktop, plainly',
-      /graphics card of any make/.test((await page.locator('#why').textContent()) ?? '') && /not published for download yet/.test((await page.locator('#why').textContent()) ?? ''));
+      /graphics card of any make/.test((await page.locator('#why').textContent()) ?? '') && /separate Aokie plugin/.test((await page.locator('#why').textContent()) ?? ''));
 
     ok('every design token it references resolves', await page.evaluate(() => {
       const cs = getComputedStyle(document.documentElement);
@@ -210,8 +213,8 @@ for (const theme of ['dark', 'light']) {
     await page.goto(BASE + '/desktop.html', { waitUntil: 'networkidle' });
     await page.waitForTimeout(500);
     const library = page.locator('#library');
-    ok(`with no /api (${how}) the library says this copy of the site does not serve it`,
-      (await library.locator('.lp-note', { hasText: 'does not serve the service library' }).count()) === 1);
+    ok(`with no /api (${how}) the library offers the bundled templates`,
+      (await library.locator('a[download$=".json"]').count()) >= 4);
     ok(`and (${how}) offers no retry, which could not help`, (await library.getByRole('button', { name: 'Try again' }).count()) === 0);
     const browse = await library.getByRole('link', { name: 'Browse templates' }).getAttribute('href');
     ok('"Browse templates" goes to the folder where it is now', !!browse?.endsWith('/tree/main/platform/api/service-library'), browse ?? '');
@@ -524,7 +527,7 @@ section('download OAIY Desktop');
         // After the first draw the page asks the browser what processor it has: no button that would install what cannot run.
         const others = await box.locator('.oaiy-download-more a').count();
         ok(`${where}: no installer button, the sentence about 64-bit Intel or AMD, and a way to the web app or the desktop page`,
-          /OAIY Desktop needs a 64-bit Intel or AMD computer, and this looks like (an ARM|a 32-bit) one\. The web app works in your browser\./.test(text) && !/releases\/(latest|download)/.test(href) && href === (path === '/' ? 'desktop.html' : 'app.html'), `${href} | ${text}`);
+          /OAIY Desktop needs a 64-bit Intel or AMD computer, and this looks like (an ARM|a 32-bit) one\. The web app works in your browser\./.test(text) && !/releases\/(latest|download)/.test(href) && href === (path === '/' ? 'desktop.html' : 'workspace.html#agent'), `${href} | ${text}`);
         ok(`${where}: the files are still listed under other downloads (${versioned ? 'a versioned build' : 'an unversioned build lists only the releases page'})`,
           versioned === false ? others === 0 : others >= 4, `${others} links`);
       } else if (d.os === 'linux') {
@@ -535,7 +538,7 @@ section('download OAIY Desktop');
         ok(`${where}: it says which Macs`, /Apple silicon \(M1 or later\)/.test(text), text);
       } else {
         // The button goes to the desktop page, or on the desktop page itself (where that would go nowhere) to the web app.
-        ok(`${where}: no download, the honest sentence, and a way to the web app or the desktop page`, /OAIY Desktop is for Windows, Linux and Mac\. The web app works in your browser\./.test(text) && !/releases\/(latest|download)/.test(href) && href === (path === '/' ? 'desktop.html' : 'app.html'), `${href} | ${text}`);
+        ok(`${where}: no download, the honest sentence, and a way to the web app or the desktop page`, /OAIY Desktop is for Windows, Linux and Mac\. The web app works in your browser\./.test(text) && !/releases\/(latest|download)/.test(href) && href === (path === '/' ? 'desktop.html' : 'workspace.html#agent'), `${href} | ${text}`);
       }
       ok(`${where}: "All downloads" is the releases page`, (await box.locator('a', { hasText: 'All downloads on GitHub' }).count()) >= 1
         && /github\.com\/f2i-com\/oaiy\.com\/releases$/.test((await box.locator('a', { hasText: 'All downloads on GitHub' }).first().getAttribute('href')) ?? ''));

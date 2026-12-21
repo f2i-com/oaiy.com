@@ -13,7 +13,7 @@ export const AGENT_MAY_CHANGE = 'Let the Agent set up and change OAIY for you';
 
 /** What the switch means, in one sentence. */
 export const AGENT_MAY_CHANGE_MEANS =
-  'When it is on, the Agent can install and set up plugins, choose models, start and stop services and change settings when you ask it to, and every change it makes is listed in Settings → Agent.';
+  'On request, the Agent can install and configure plugins, choose models, start and stop services, and change settings. Review each change in Settings → Agent.';
 
 export interface ControlSwitch {
   /** `undefined` while asking; `null` on a desktop without the control API (on, and not changeable yet). */

@@ -10,8 +10,8 @@
  *     and the Twitter card is the large one; each page's canonical URL is its own, and its og:url is the same.
  *   - The pages say what is true: the words of the old landing page that the product no longer earns (a tray
  *     companion, Windows only, "no window") are gone, and what the pages must say plainly is there (Windows and
- *     Linux, that the installers are not code-signed, the headless server, that the engines and the Aokie
- *     plugin are not in the installer, that the receptionist needs a phone).
+ *     Linux, that the installers are not code-signed, the headless server, that the engines ship and the Aokie
+ *     plugin is installed separately, that the receptionist needs a phone).
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -243,7 +243,7 @@ await check('the pages no longer say what is not true of the product', () => {
 await check('Linux is not promised without its caveat: the packages are newer and less tested than the Windows installer (docs/RELEASING.md)', () => {
   const landing = read('src/landing/LandingPage.tsx');
   const desktop = read('src/landing/DesktopPage.tsx');
-  assert.ok((landing.match(/newer,? (and )?less tested|newer and less tested/g) ?? []).length >= 4, 'the landing page says so where it names Linux');
+  assert.match(landing, /Linux packages are newer and less tested/);
   assert.ok((desktop.match(/newer and less tested/g) ?? []).length >= 3, 'and the desktop page');
   assert.match(read('desktop.html'), /Linux is newer and less tested/, 'and its description');
   // The download plan is in shared/downloads.ts (src/lib/downloads.ts re-exports it).
@@ -255,15 +255,17 @@ await check('Linux is not promised without its caveat: the packages are newer an
   assert.match(read('../../shared/downloads.ts'), /OAIY Desktop is for Windows, Linux and Mac\. The web app works in your browser\./);
 });
 
-await check('the comparison says the Agent runs inside OAIY Desktop, not "No": that stays true when the Agent has a web build', () => {
+await check('the browser has both editors and the landing page opens each in the workspace', () => {
   const landing = read('src/landing/LandingPage.tsx');
-  assert.match(landing, /what: 'The Agent: projects, code and a live preview', browser: 'Runs inside OAIY Desktop'/);
-  assert.doesNotMatch(landing, /what: 'The Agent[^}]*browser: 'No'/);
+  assert.match(landing, /what: 'Agent', browser: 'Projects, code, terminal and live preview'/);
+  assert.match(landing, /what: 'Flows', browser: 'Build and run flows in this browser'/);
+  for (const view of ['agent', 'flows']) assert.ok(landing.includes('workspace.html#' + view));
+  assert.doesNotMatch(landing, /Runs inside OAIY Desktop|engines are not in the installer/);
 });
 
-await check('the sidebar\'s link does not promise models the installer does not have', () => {
+await check('the sidebar offers local engines without implying Agent needs Desktop', () => {
   const component = read('src/components/DownloadDesktop.tsx');
-  assert.match(component, /Get OAIY Desktop<\/a> for the Agent and the services on your computer\./);
+  assert.match(component, /Get OAIY Desktop<\/a> to run models and services on your computer\./);
   assert.doesNotMatch(component, /for the models/);
 });
 
@@ -275,11 +277,11 @@ await check('what the pages must say plainly is there', () => {
   assert.match(landing, /Windows, Linux and Macs with Apple silicon/);
   assert.match(landing, /graphics card of any make/);
   assert.match(landing, /phone connected over Bluetooth/);
-  assert.match(landing, /not published for download yet/);
-  assert.match(landing, /engines are not in the installer yet/);
+  assert.match(landing, /separate Aokie plugin/);
+  assert.match(landing, /installer includes the engines/);
   assert.match(landing, /Aokie/);
   assert.match(landing, /FormLogic/);
-  assert.match(landing, /Keys stay on your device/);
+  assert.match(PRIVACY.privacyCopy(false).points[1].title, /Keys stay on your device/);
   assert.match(landing, /COMPARISON/, 'the comparison of the browser and the desktop');
   // desktop: what it is now, how to install, what to expect
   for (const [what, pattern] of [
@@ -291,7 +293,7 @@ await check('what the pages must say plainly is there', () => {
     // with a token made at random: the server stops (exit 78) with one that is an example or a pattern, `change-me` among them
     ['the headless server, started with a random token', /headless server[\s\S]*oaiy-server[\s\S]*OAIY_SERVER_TOKEN=&quot;\$\(openssl rand -base64 32\)&quot;/],
     ['the headless server on a network needs an owner login', /oaiy-server auth init/],
-    ['what the installer does not carry', /engines[^.]*not in the installer yet/],
+    ['what the installer carries', /installer includes the engines/],
     ['the receptionist needs a phone', /Bluetooth/],
     ['plugins', /Aokie[\s\S]*FormLogic/],
   ]) assert.match(desktop, pattern, what);

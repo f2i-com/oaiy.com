@@ -250,13 +250,13 @@ const WAYS: { key: 'uses' | 'lends'; label: string; icon: LucideIcon; hint: stri
     key: 'uses',
     label: 'Use other computers',
     icon: Laptop,
-    hint: 'Pair with OAIY computers on this network and use their models, the flows they share and their OAIY Voice from here.',
+    hint: 'Run models, shared flows and OAIY Voice on paired computers.',
   },
   {
     key: 'lends',
     label: 'Lend this computer',
     icon: Server,
-    hint: 'Computers you pair with use this one’s GPUs and models, the flows it shares and its OAIY Voice. Only those you approve here can.',
+    hint: 'Let paired computers use your GPUs, models, shared flows and OAIY Voice.',
   },
 ];
 
@@ -326,8 +326,7 @@ function ThisComputer({ status, busy, onChange }: { status: NetworkStatus; busy:
       {/* What OAIY Network is, while it is off (the two choices under it say the rest once it is on). */}
       {!status.enabled && (
         <p className="form-hint">
-          OAIY Network lets OAIY computers on the same network work as one: a computer uses another’s models, GPUs, shared flows and OAIY Voice
-          as if they were its own, and can lend its own at the same time. Nothing leaves your network, and it stays off until you switch it on.
+          Connect computers on your local network to share GPUs, models, flows and OAIY Voice. Each computer can lend resources and use others at the same time.
         </p>
       )}
       {!status.enabled && (
@@ -335,19 +334,19 @@ function ThisComputer({ status, busy, onChange }: { status: NetworkStatus; busy:
           <li>
             <Server size={16} aria-hidden />
             <span>
-              <strong>On the computer with the GPU</strong> (or the model, flow or OAIY Voice you want) switch on <em>Lend this computer</em>.
+              <strong>On the computer sharing resources</strong>, turn on <em>Lend this computer</em>.
             </span>
           </li>
           <li>
             <Laptop size={16} aria-hidden />
             <span>
-              <strong>On this computer</strong> switch on <em>Use other computers</em>: it shows up here, or add it by its address. A computer can do both.
+              <strong>On this computer</strong>, turn on <em>Use other computers</em>. Choose the other computer or enter its address.
             </span>
           </li>
           <li>
             <Link2 size={16} aria-hidden />
             <span>
-              <strong>Pair them:</strong> approve on both screens if they show the same code. Its models, the flows it shares and its OAIY Voice then work from here.
+              <strong>Compare the codes</strong> on both screens. Approve the pairing only if they match.
             </span>
           </li>
         </ol>
@@ -478,11 +477,11 @@ function AgentMaySetUp({ status, busy, onChange }: { status: NetworkStatus; busy
             <Bot size={15} aria-hidden /> Let the Agent pair and set up this computer
           </strong>
           <small>
-            The Agent can switch OAIY Network on, pair this computer with others, and choose which of their models, flows and OAIY Voice it uses, when you
-            ask it to. A code it is shown is still yours to compare.
+            When you ask, the Agent can turn on networking, pair computers and choose which models, flows and OAIY Voice to use.
+            Check any pairing code it shows you.
             {status.lends
-              ? ' A computer pairs with this one by itself, with no code compared here (its own person still compares it), only while you (or the Agent here) open pairing below, for a few minutes: on a network you trust, your home’s or office’s.'
-              : ' Another computer can pair with this one by itself only while this one lends itself (Lend this computer, above).'}
+              ? ' You or the Agent can open pairing for a few minutes. During that time, only the other computer checks the code. Use this option only on a trusted network.'
+              : ' Automatic pairing requires “Lend this computer”.'}
           </small>
         </span>
       </label>

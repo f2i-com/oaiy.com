@@ -30,7 +30,7 @@ export interface PrivacyCopy {
 }
 
 /** The keys' sentence, in both builds: sealing needs a browser that can do it (lib: tauri-shim/secretVault.ts). */
-const KEYS = 'API keys are kept in your browser, sealed where the browser supports it, and used only in the requests your flows make.';
+const KEYS = 'You configure providers separately in Agent and Flows. Flow keys are kept in your browser, sealed where the browser supports it. Your chosen provider receives its key when you send a request.';
 
 const SANDBOX: PrivacyPoint = {
   title: 'Flow code runs in a sandbox',
@@ -41,9 +41,9 @@ const SANDBOX: PrivacyPoint = {
 export function privacyCopy(hasSharingService: boolean): PrivacyCopy {
   if (!hasSharingService) {
     return {
-      sub: 'Local-first on purpose. This site serves the page and the editor, and nothing you build or run is sent back to it.',
+      sub: 'Local-first on purpose. This site serves Agent and Flows, and nothing you build or run is sent back to it.',
       points: [
-        { title: 'Your work stays on your device', body: 'Flows, keys and files live in your browser, or on your computer with OAIY Desktop. Nothing is uploaded to OAIY, and there is no account.' },
+        { title: 'Your work stays on your device', body: 'Projects, flows and settings live in your browser, or on your computer with OAIY Desktop. Nothing is uploaded to OAIY, and there is no account.' },
         { title: 'Keys stay on your device', body: `${KEYS} They are never sent to OAIY.` },
         { title: 'Prompts go where you point them', body: 'To a model on your own machine, or to the provider whose key you added. They never pass through a server of ours.' },
         SANDBOX,
@@ -51,7 +51,7 @@ export function privacyCopy(hasSharingService: boolean): PrivacyCopy {
     };
   }
   return {
-    sub: 'Local-first on purpose. This site serves the page and the editor, and it has a sharing service: a flow reaches it only when you press Share.',
+    sub: 'Local-first on purpose. This site serves Agent and Flows, and it has a sharing service: a flow reaches it only when you press Share.',
     points: [
       {
         title: 'Your work stays on your device until you share it',

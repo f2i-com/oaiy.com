@@ -1,24 +1,10 @@
 /**
- * WelcomeWizard — first-run onboarding.
- *
- * Opt-in modal that walks a brand-new user from "I just opened oaiy-web"
- * to "I have a working flow" in a few clicks. Auto-opens on first load when
- * the `oaiy.wizard.completed` localStorage flag is unset; can be re-opened
- * from the header help button (also the way to add more services later).
- *
- * Four steps:
- *   1. Welcome — what is this thing, why am I here
- *   2. Add services — pick a preset, fill the form, Add; repeat for as many
- *      services as you like (local engines and/or cloud APIs with your key)
- *   3. Starter flow — pick one of your services and auto-generate a runnable
- *      3-node flow (Text → service → Output, or Text → image → Image)
- *   4. Done — quick tip cards, "Open my flow"
- *
- * Skippable from any step. The wizard only mutates state when the user
- * explicitly clicks Add / Create — closing early is safe.
+ * Guided AI setup. Choose a service, then preview and create the flow.
+ * The browser offers this from the empty canvas and Help. Desktop can
+ * offer it on first start, including models already available there.
  */
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { ArrowRight, Check, Cloud, FileText, Image as ImageIcon, MessageSquare, Monitor, MousePointerClick, Play, Plug, Plus, Server, Share2, Sparkles, X } from 'lucide-react';
+import { ArrowRight, Cloud, FileText, Image as ImageIcon, MessageSquare, Monitor, Play, Plug, Plus, Server, X } from 'lucide-react';
 import type { CustomService } from 'oaiy-core/modules/core-service/examples';
 import { v4 as uuidv4 } from 'uuid';
 import { markWizardCompleted } from '../../lib/wizardPrefs';
@@ -80,11 +66,12 @@ export interface WelcomeWizardProps {
   inOaiy?: boolean;
 }
 
-type Step = 1 | 2 | 3 | 4;
+type Step = 'service' | 'preview';
 
 export default function WelcomeWizard(props: WelcomeWizardProps) {
   const { isOpen, onClose, onSaveService, onRemoveService, onSaveApiKey, onCreateStarterFlow, existingServices, configuredKeyConstants, resolveApiKey, inOaiy } = props;
-  const [step, setStep] = useState<Step>(1);
+  const [step, setStep] = useState<Step>('service');
+  const testRequest = useRef(0);
   const [removedIds, setRemovedIds] = useState<Set<string>>(() => new Set());
   useEffect(() => {
     if (!isOpen) setRemovedIds(new Set());
@@ -111,10 +98,6 @@ export default function WelcomeWizard(props: WelcomeWizardProps) {
 
   // `undefined` when no preset is selected (the form is hidden / empty).
   const preset = PRESETS.find((p) => p.id === presetId);
-  // Focus the primary CTA on open (the wizard always opens on step 1), NOT
-  // "Skip" — otherwise a reflexive Enter on the auto-opened wizard
-  // immediately skips and permanently completes onboarding.
-  const primaryCtaRef = useRef<HTMLButtonElement>(null);
 
   // Key constants that already hold a value — keys configured before this run
   // (Settings / prior session) PLUS ones entered for a service added this run.
@@ -122,13 +105,12 @@ export default function WelcomeWizard(props: WelcomeWizardProps) {
   const providedKeyConstants = new Set<string>([
     ...(configuredKeyConstants ?? []),
     ...(savedServices.map((s) => s.apiKeyConstant).filter(Boolean) as string[]),
-    ...(existingServices.map((s) => s.apiKeyConstant).filter(Boolean) as string[]),
   ]);
 
   // Reset transient state every open so a re-entry is clean.
   useEffect(() => {
     if (isOpen) {
-      setStep(1);
+      setStep('service');
       setPresetId('');
       setServiceName('');
       setEndpoint('');
@@ -146,6 +128,7 @@ export default function WelcomeWizard(props: WelcomeWizardProps) {
   // When the user picks a preset, default the form fields to the preset's
   // own values. No-op when no preset is selected (empty "add another" form).
   useEffect(() => {
+    testRequest.current++;
     if (!preset) return;
     setServiceName(`My ${preset.label}`);
     setUse(preset.uses[0].use);
@@ -159,6 +142,7 @@ export default function WelcomeWizard(props: WelcomeWizardProps) {
 
   // Another address or key is another server or account: what was listed is not its list.
   const changeEndpoint = useCallback((value: string) => {
+    testRequest.current++;
     setEndpoint(value);
     setListed(null);
     setModel('');
@@ -166,6 +150,7 @@ export default function WelcomeWizard(props: WelcomeWizardProps) {
     setTestMsg(null);
   }, []);
   const changeApiKey = useCallback((value: string) => {
+    testRequest.current++;
     setApiKey(value);
     setListed(null);
     setModel('');
@@ -184,18 +169,18 @@ export default function WelcomeWizard(props: WelcomeWizardProps) {
   }, [preset, listed]);
 
   const close = useCallback(() => {
+    testRequest.current++;
     markWizardCompleted();
     onClose();
   }, [onClose]);
-
-  // Escape and the overlay close it (and mark it done), as Skip does: the
-  // Dialog calls `close`.
 
   // Test asks the provider for its models: that it answers shows the address (and the key) work, and its list is
   // what the Model field offers. (It was a bare probe of the address, and the model was whatever the wizard had
   // written in: the starter flow then asked the person's server for a model it did not have.)
   const runTest = useCallback(async () => {
     if (!endpoint || !preset) return;
+    // A late reply belongs to the old address, key or preset.
+    const request = ++testRequest.current;
     setTestState('testing');
     setTestMsg(null);
     setListed(null);
@@ -209,19 +194,28 @@ export default function WelcomeWizard(props: WelcomeWizardProps) {
     }
     try {
       const found = await listPresetModels(preset, endpoint, key);
+      if (request !== testRequest.current) return;
       setListed(found);
-      const offered = found.byUse[use] ?? [];
-      const any = preset.uses.some((u) => (found.byUse[u.use] ?? []).length > 0);
-      if (!any) {
+      const available = preset.uses.find((u) => (found.byUse[u.use] ?? []).length > 0);
+      if (!available) {
         // It answered, and has nothing to run: said here, and nothing is built that could not run.
         setTestState('err');
         setTestMsg(noModelsWords(preset));
         return;
       }
+      // If only images are available the use switch is hidden. Choose
+      // the available mode here so its model can still be selected.
+      const selected = found.byUse[use]?.length ? use : available.use;
+      if (selected !== use) {
+        setUse(selected);
+        setEndpoint(available.endpoint);
+      }
+      const offered = found.byUse[selected] ?? [];
       setTestState('ok');
-      setTestMsg(`${preset.label} answers: ${found.total} model${found.total === 1 ? '' : 's'}. Choose the one to use.`);
+      setTestMsg(`Connected to ${preset.label}. ${offered.length === 1 ? 'Model selected below.' : 'Choose a model below.'}`);
       if (offered.length === 1) setModel(offered[0]);
     } catch (e) {
+      if (request !== testRequest.current) return;
       setTestState('err');
       setTestMsg(listErrorWords(e, endpoint));
     }
@@ -283,7 +277,7 @@ export default function WelcomeWizard(props: WelcomeWizardProps) {
   // Which of the listed services were added during THIS run (so only those get
   // a remove button — existing ones are already saved and stay).
   const savedThisRunIds = new Set(savedServices.map((s) => s.id));
-  const canContinue = formValid || flowServices.length > 0;
+  const canContinue = preset ? formValid : flowServices.length > 0;
 
   const continueToFlow = useCallback(() => {
     const svc = commitCurrent();
@@ -301,7 +295,7 @@ export default function WelcomeWizard(props: WelcomeWizardProps) {
     setFlowServiceId((prev) =>
       prev && targets.some((s) => s.id === prev) ? prev : targets[0].id,
     );
-    setStep(3);
+    setStep('preview');
   }, [commitCurrent, resetForm, flowServices]);
 
   const removeService = useCallback((id: string) => {
@@ -311,130 +305,47 @@ export default function WelcomeWizard(props: WelcomeWizardProps) {
     setFlowServiceId((prev) => (prev === id ? '' : prev));
   }, [onRemoveService]);
 
-  const createFlowAndAdvance = useCallback(() => {
-    const svc = flowServices.find((s) => s.id === flowServiceId) ?? flowServices[0];
-    if (!svc) return;
-    onCreateStarterFlow(svc);
-    setStep(4);
-  }, [flowServices, flowServiceId, onCreateStarterFlow]);
-
   if (!isOpen) return null;
 
-  const totalSteps = 4;
-  // Step 3's service, for its title and its button.
-  const flowSelected = flowServices.find((x) => x.id === (flowServiceId || flowServices[0]?.id)) ?? flowServices[0];
-  const flowIsImage = flowSelected ? isImageService(flowSelected) : false;
-  const flowServiceName = flowSelected?.name ?? 'your service';
-
-  const head: Record<Step, { title: string; description: React.ReactNode; icon: React.ReactNode }> = {
-    1: {
-      title: 'Welcome to OAIY',
-      description: inOaiy
-        ? 'Flows: steps on a canvas, run by OAIY’s own models or any AI service you add.'
-        : 'A visual flow builder that talks to whatever AI tools you run, local or cloud.',
-      icon: <Sparkles size={16} />,
-    },
-    2: {
-      title: inOaiy ? 'Pick what runs it' : 'Add your AI services',
-      description: inOaiy
-        ? <>OAIY’s own models are ready to use. Add a cloud API or another local engine too if you like; manage them later in <strong>Settings → Services</strong>.</>
-        : <>Connect as many as you like: local engines, or cloud APIs with your own key. Manage them later in <strong>Settings → Services</strong>.</>,
-      icon: <Plug size={16} />,
-    },
-    3: {
-      title: 'Build a starter flow',
-      description: <>A small <em>Text → {flowServiceName} → {flowIsImage ? 'Image' : 'Reply'}</em> flow, so there is something to run.</>,
-      icon: <Play size={16} />,
-    },
-    4: {
-      title: 'You’re set up',
-      description: 'A few things to know as you go.',
-      icon: <Check size={16} />,
-    },
-  };
-
-  const dots = (
-    <span className="flex items-center gap-1.5" role="img" aria-label={`Step ${step} of ${totalSteps}`}>
-      {Array.from({ length: totalSteps }).map((_, i) => (
-        <span
-          key={i}
-          className={`h-1.5 rounded-full transition-all ${
-            i + 1 === step ? 'w-6 bg-accent' : i + 1 < step ? 'w-1.5 bg-accent/55' : 'w-1.5 bg-edge-strong'
-          }`}
-        />
-      ))}
-    </span>
+  const flowSelected = flowServices.find((x) => x.id === flowServiceId) ?? flowServices[0];
+  const preview = step === 'preview' && !!flowSelected;
+  const footer = preview ? (
+    <>
+      <button type="button" onClick={() => setStep('service')} className="btn">Back</button>
+      <button type="button" onClick={() => { onCreateStarterFlow(flowSelected); close(); }} className="btn btn-primary">
+        Create {isImageService(flowSelected) ? 'image' : 'chat'} flow <ArrowRight size={14} />
+      </button>
+    </>
+  ) : (
+    <>
+      {formValid ? (
+        <button type="button" onClick={addAnother} className="btn"><Plus size={14} /> Add another</button>
+      ) : (
+        <button type="button" onClick={close} className="btn">Cancel</button>
+      )}
+      <button type="button" onClick={continueToFlow} disabled={!canContinue} className="btn btn-primary">
+        {formValid ? 'Save and continue' : 'Continue'} <ArrowRight size={14} />
+      </button>
+    </>
   );
-
-  const skip = step < 4 && (
-    <button type="button" onClick={close} className="btn btn-ghost" aria-label="Skip wizard">
-      Skip
-    </button>
-  );
-
-  const footer =
-    step === 1 ? (
-      <>
-        {dots}
-        <span className="spacer" />
-        {skip}
-        <button ref={primaryCtaRef} type="button" onClick={() => setStep(2)} className="btn btn-primary">
-          Let’s go <ArrowRight size={14} />
-        </button>
-      </>
-    ) : step === 2 ? (
-      <>
-        {dots}
-        <span className="spacer" />
-        {skip}
-        <button type="button" onClick={() => setStep(1)} className="btn btn-secondary">
-          Back
-        </button>
-        <button type="button" onClick={addAnother} disabled={!formValid} className="btn btn-secondary">
-          <Plus size={14} /> Add, and add more
-        </button>
-        <button type="button" onClick={continueToFlow} disabled={!canContinue} className="btn btn-primary">
-          Continue <ArrowRight size={14} />
-        </button>
-      </>
-    ) : step === 3 ? (
-      <>
-        {dots}
-        <span className="spacer" />
-        {skip}
-        <button type="button" onClick={() => setStep(2)} className="btn btn-secondary">
-          Back
-        </button>
-        <button type="button" onClick={createFlowAndAdvance} disabled={!flowSelected} className="btn btn-primary">
-          {flowIsImage ? 'Create my image flow' : 'Create my chat flow'} <ArrowRight size={14} />
-        </button>
-      </>
-    ) : (
-      <>
-        {dots}
-        <span className="spacer" />
-        <button type="button" onClick={close} className="btn btn-primary">
-          Open my flow
-        </button>
-      </>
-    );
 
   return (
     <Dialog
       open
       onClose={close}
-      title={head[step].title}
-      description={head[step].description}
-      icon={head[step].icon}
+      title={preview ? 'Preview your flow' : 'Set up an AI flow'}
+      description={preview
+        ? 'Press Run on the canvas to enter a prompt. See the result in the output node and the Queue.'
+        : inOaiy
+          ? 'Use a model from OAIY or connect a local or cloud service.'
+          : 'Choose a local or cloud service. Manage connections later in Settings → Services.'}
+      icon={preview ? <Play size={16} /> : <Plug size={16} />}
       tone="accent"
       size="md"
-      hideClose
-      initialFocusRef={primaryCtaRef}
       testId="welcome-wizard"
       footer={footer}
     >
-      {step === 1 && <WelcomeStep hasAnyService={existingServices.length > 0} inOaiy={inOaiy} />}
-      {step === 2 && (
+      {!preview && (
         <AddServiceStep
           presets={PRESETS}
           presetId={presetId}
@@ -460,14 +371,13 @@ export default function WelcomeWizard(props: WelcomeWizardProps) {
           onRemoveService={removeService}
         />
       )}
-      {step === 3 && (
+      {preview && (
         <StarterFlowStep
           services={flowServices}
           selectedId={flowServiceId || flowServices[0]?.id || ''}
           onSelect={setFlowServiceId}
         />
       )}
-      {step === 4 && <DoneStep />}
     </Dialog>
   );
 }
@@ -480,49 +390,6 @@ export default function WelcomeWizard(props: WelcomeWizardProps) {
 /** A service's own icon (from its preset), or a plug. */
 function ServiceIcon({ icon }: { icon?: string }) {
   return icon ? <span aria-hidden="true" className="shrink-0 text-base leading-none">{icon}</span> : <Plug size={15} className="shrink-0 text-content-faint" />;
-}
-
-function WelcomeStep({ hasAnyService, inOaiy }: { hasAnyService: boolean; inOaiy?: boolean }) {
-  const steps = [
-    inOaiy
-      ? 'Pick one of OAIY’s own models, or connect another AI service (OpenAI, Anthropic, Ollama, or any HTTP endpoint).'
-      : 'Connect one or more AI services (OpenAI, Anthropic, Ollama, or any server that speaks OpenAI’s API), and choose the model each runs from its own list.',
-    'Build a starter flow you can run right away.',
-    'Show you where everything lives.',
-  ];
-  return (
-    <>
-      <div className="flex items-center gap-3">
-        {/* App mark (same as the favicon). Decorative: the title carries the
-            meaning, so the image is aria-hidden. */}
-        <img
-          src="/favicon.svg"
-          alt=""
-          aria-hidden="true"
-          width={44}
-          height={44}
-          draggable={false}
-          className="h-11 w-11 shrink-0 select-none rounded-[var(--r-ctl)]"
-        />
-        <p className="m-0 text-[13px] text-content-primary">In the next few clicks it will:</p>
-      </div>
-      <ol className="m-0 flex list-none flex-col gap-2 p-0">
-        {steps.map((text, i) => (
-          <li key={i} className="flex items-start gap-2.5 text-[13px] text-content-secondary">
-            <span aria-hidden="true" className="mt-0.5 grid h-5 w-5 shrink-0 place-items-center rounded-full bg-accent/12 font-mono text-[10px] font-bold text-accent">
-              {i + 1}
-            </span>
-            <span>{text}</span>
-          </li>
-        ))}
-      </ol>
-      {hasAnyService && !inOaiy && (
-        <p className="oaiy-help faint">
-          You already have services set up: add more here, or skip straight to a starter flow.
-        </p>
-      )}
-    </>
-  );
 }
 
 function AddServiceStep(props: {
@@ -607,7 +474,7 @@ function AddServiceStep(props: {
             })}
           </div>
           <p className="oaiy-help faint">
-            Use any of these for your starter flow, no need to add them again. Or add another below.
+            Continue to choose a saved service or add another below.
           </p>
         </div>
       )}
@@ -615,7 +482,7 @@ function AddServiceStep(props: {
       {/* Preset picker */}
       <div className="flex flex-col gap-1.5">
         <span className="oaiy-label">{services.length > 0 ? 'Add another' : 'Pick a service'}</span>
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+        <div className="grid grid-cols-[repeat(auto-fit,minmax(136px,1fr))] gap-2">
           {presets.map((p) => {
             const selected = p.id === presetId;
             const Icon = PRESET_ICONS[p.icon];
@@ -822,33 +689,5 @@ function StarterFlowStep(props: {
         </p>
       )}
     </>
-  );
-}
-
-function DoneStep() {
-  return (
-    <div className="flex flex-col gap-2">
-      <TipCard icon={<MousePointerClick size={17} />} title="Add nodes from the palette">
-        Nodes, in the toolbar at the foot of the canvas, opens the palette: click a node to add it, or drag it where it goes. Wire the handles to pass data along.
-      </TipCard>
-      <TipCard icon={<Play size={17} />} title="Run the flow">
-        Run, in the same toolbar, runs the whole chain. Its log is under the node's properties on the right.
-      </TipCard>
-      <TipCard icon={<Share2 size={17} />} title="Share, and run it from another AI">
-        Settings → General → <em>Sharing and remote runs</em> lets an AI assistant of yours trigger this flow over HTTP.
-      </TipCard>
-    </div>
-  );
-}
-
-function TipCard({ icon, title, children }: { icon: React.ReactNode; title: string; children: React.ReactNode }) {
-  return (
-    <div className="flex items-start gap-3 rounded-[var(--r-ctl)] border border-edge-primary bg-surface-tertiary/40 p-3">
-      <span className="mt-0.5 grid h-8 w-8 shrink-0 place-items-center rounded-[var(--r-sm)] bg-accent/12 text-accent">{icon}</span>
-      <div className="min-w-0">
-        <div className="text-[13px] font-semibold text-content-primary">{title}</div>
-        <p className="m-0 mt-0.5 text-[12px] leading-relaxed text-content-secondary">{children}</p>
-      </div>
-    </div>
   );
 }

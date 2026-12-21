@@ -50,11 +50,20 @@ function softnMiddleware(req: { url?: string }, res: { setHeader: (k: string, v:
 // The service worker's cache is named after the build, so an update replaces
 // everything it cached (the old cache is deleted when the new worker takes over).
 const CACHE_PLACEHOLDER = "const CACHE = 'oaiy-agent-v1';";
+let agentBase = '/';
 const stampServiceWorker = {
   name: 'stamp-service-worker',
   apply: 'build' as const,
+  configResolved(config: { base: string }) {
+    agentBase = config.base;
+  },
   writeBundle(options: { dir?: string }, bundle: Record<string, unknown>) {
     const dir = options.dir ?? 'dist';
+    if (agentBase === '/agent/') {
+      const path = join(dir, 'manifest.webmanifest');
+      const manifest = JSON.parse(readFileSync(path, 'utf8'));
+      writeFileSync(path, JSON.stringify({ ...manifest, id: '/agent/', name: 'OAIY Agent', short_name: 'OAIY Agent' }, null, 2));
+    }
     const hash = createHash('sha256');
     for (const name of Object.keys(bundle).sort()) hash.update(name);
     // (softn/SOURCE.json too: a move to another SoftN runtime on the same ZIPP changes neither the bundle's file

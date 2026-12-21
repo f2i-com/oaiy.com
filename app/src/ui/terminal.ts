@@ -15,9 +15,7 @@ import { icon } from './icons';
 const FOLDED = 'oaiy.terminal.folded';
 
 /** What the input says to type, and, while a command runs, how to stop it. */
-// (examples, the last of them the command that lists the rest. It ended "help…", which read as a hint cut short;
-// kept this short so that neither OAIY's default window nor a phone cuts it.)
-const READY = 'ls, cat notes.md, node app.js, help';
+const READY = 'ls, pwd, help';
 const BUSY = 'Running: Ctrl+C stops it. A command typed now runs next.';
 
 /** The shell's report, with the order its stdout and stderr were written in (runs of [fd, length], oldest first). */
@@ -72,6 +70,7 @@ export class TerminalPane {
   readonly element = h('section.terminal');
   // (a log: what each command prints is read out as it comes, not the whole of it again)
   private readonly out = h('pre.term-out', { role: 'log', 'aria-label': 'Terminal output' });
+  private readonly examples = h('div.term-examples', { role: 'group', 'aria-label': 'Insert a command' });
   private readonly cwdLabel = h('span.term-cwd', '/');
   private readonly prompt = h('span.term-prompt', { 'aria-hidden': 'true' }, this.cwdLabel, h('span.term-sigil', '$'));
   private readonly input = h('input.term-input', { spellcheck: false, autocomplete: 'off', 'aria-label': 'Terminal command', placeholder: READY }) as HTMLInputElement;
@@ -96,16 +95,14 @@ export class TerminalPane {
       'div.pane-title.term-head',
       { title: 'An emulated shell on the Zipp VM, confined to the project' },
       h('span.pane-kicker', 'Terminal'),
-      // (short enough for the pane at OAIY's default window size, where the longer sentence was cut at "the pr…":
-      // the whole of it, with the Zipp VM, is the bar's tooltip)
-      h('span.term-about', 'an emulated shell, kept to the project'),
+      h('span.term-about', 'Zipp sandbox'),
       this.where,
       this.clearButton,
       this.toggle,
     );
     // The header folds it too (not its button's own click, which does it already).
     head.addEventListener('click', (e) => {
-      if (!(e.target as Element).closest('button')) this.fold(!this.element.classList.contains('folded'));
+      if (!(e.target as Element).closest('button') && this.toggle.getClientRects().length) this.toggleFold();
     });
     this.clearButton.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -116,7 +113,7 @@ export class TerminalPane {
       e.stopPropagation();
       this.fold(!this.element.classList.contains('folded'));
     });
-    this.element.append(head, this.out, h('div.term-line', this.prompt, this.input, this.stopButton));
+    this.element.append(head, this.out, this.examples, h('div.term-line', this.prompt, this.input, this.stopButton));
     this.stopButton.addEventListener('click', () => {
       this.interrupt();
       this.input.focus();
@@ -142,7 +139,22 @@ export class TerminalPane {
         e.preventDefault();
       }
     });
-    this.write('Type `help` to see what the shell can do.\n');
+  }
+
+  /** The first project's examples also work without a model. Only Enter runs a command. */
+  refreshExamples(): void {
+    const commands = this.vfs.stat('/hello.py')?.type === 'file' && this.vfs.stat('/hello.js')?.type === 'file'
+      ? ['python hello.py', 'node hello.js']
+      : ['ls', 'pwd', 'help'];
+    this.examples.replaceChildren(...commands.map((command) => h('button', {
+      type: 'button',
+      title: `Insert ${command} · Press Enter to run`,
+      onclick: () => {
+        if (this.input.value || this.running) return;
+        this.input.value = command;
+        this.input.focus();
+      },
+    }, icon('terminal'), command)));
   }
 
   /** Stop the command that is running, and the ones typed to run after it (Ctrl+C, or the Stop button). */
@@ -183,16 +195,22 @@ export class TerminalPane {
     this.stop = null;
     this.queue = [];
     this.setRunning(false);
+    // A draft and the Up-arrow history belong to the previous project, possibly an incognito one.
+    this.input.value = '';
+    this.history = [];
+    this.cursor = 0;
     this.vfs = vfs;
     this.cwd = '/';
     this.env = {};
     this.showPrompt();
     this.out.textContent = '';
+    this.refreshExamples();
   }
 
   private showPrompt(): void {
     this.cwdLabel.textContent = this.cwd;
     this.where.textContent = this.cwd === '/' ? '' : this.cwd;
+    this.where.title = this.cwd;
   }
 
   private write(text: string, cls?: string): void {

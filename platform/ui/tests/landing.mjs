@@ -205,7 +205,8 @@ await check('the desktop page shows each state, and offers a retry only where on
   const page = fs.readFileSync(path.join(UI, 'src/landing/DesktopPage.tsx'), 'utf8');
   assert.match(page, /loadServiceLibrary\(API_BASE, controller\.signal\)/);
   const unavailable = page.slice(page.indexOf("state === 'unavailable'"), page.indexOf("state === 'error'"));
-  assert.match(unavailable, /does not serve the service library/);
+  assert.match(unavailable, /Download a template included with this release/);
+  assert.match(unavailable, /download=\{path\.split/);
   assert.match(unavailable, /repoFolderUrl\('serviceLibrary'\)/);
   assert.doesNotMatch(unavailable, /Try again|setAttempt/, 'no retry where there is no library');
   const error = page.slice(page.indexOf("state === 'error'"), page.indexOf("state === 'ok' && items.length === 0"));

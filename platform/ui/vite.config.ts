@@ -51,6 +51,16 @@ const WORKER_CSP =
   "default-src 'none'; script-src 'self' 'unsafe-eval'; connect-src 'none'; worker-src 'none'"
 function compilerWorkerCspPlugin() {
   const mw = (req: IncomingMessage, res: ServerResponse, next: () => void) => {
+    const url = req.url?.split('?')[0] ?? ''
+    if (url === '/workspace.html' || url.startsWith('/agent/')) {
+      res.setHeader('Cross-Origin-Opener-Policy', 'same-origin')
+      res.setHeader('Cross-Origin-Embedder-Policy', 'credentialless')
+    }
+    if (url === '/app.html' || /^\/(assets|src|node_modules)\//.test(url)) res.setHeader('Cross-Origin-Embedder-Policy', 'credentialless')
+    if (/^\/agent\/(softn|modelview|webpage)\//.test(url)) {
+      res.setHeader('Access-Control-Allow-Origin', '*')
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin')
+    }
     if (req.url && req.url.includes('compiler-sandbox-worker')) {
       res.setHeader('Content-Security-Policy', WORKER_CSP)
     }
@@ -120,7 +130,9 @@ export default defineConfig({
     pure: ['console.log', 'console.info', 'console.debug'],
     drop: ['debugger'],
   },
+  preview: { proxy: {} },
   server: {
+    proxy: { '/agent/': 'http://localhost:5317' },
     fs: {
       // Vendored packages live under ui/vendor (see resolve.alias), so the dev
       // server never needs to read outside the project root. Scoping to __dirname
@@ -128,23 +140,8 @@ export default defineConfig({
       // desktop/ out of reach of the dev server's /@fs/ route.
       // ../../shared is the code the editor shares with the Agent (imported as @oaiy/shared, see resolve.alias).
       // (and the example flows the rail offers, read as they are shipped)
-      allow: [__dirname, path.resolve(__dirname, '../../shared'), path.resolve(__dirname, '../examples/flows')],
+      allow: [__dirname, path.resolve(__dirname, '../../shared'), path.resolve(__dirname, '../examples/flows'), path.resolve(__dirname, '../api/service-library')],
     },
-    // Note: to switch ffmpeg.wasm to its multi-threaded build (3-5×
-    // faster) we'll need to add COOP/COEP here (and in production
-    // hosting) to enable SharedArrayBuffer:
-    //
-    //   headers: {
-    //     'Cross-Origin-Opener-Policy': 'same-origin',
-    //     'Cross-Origin-Embedder-Policy': 'require-corp',
-    //   }
-    //
-    // Doing so requires every cross-origin resource (image, font, fetched
-    // worker) to advertise `Cross-Origin-Resource-Policy: cross-origin`
-    // OR be loaded with the `crossorigin` attribute — easy to miss and
-    // hard to debug after the fact. The single-threaded ffmpeg-core
-    // shipped today works without these headers, so we defer the switch
-    // until the MT speedup is actually needed.
   },
   build: {
     rollupOptions: {
@@ -157,6 +154,7 @@ export default defineConfig({
       input: {
         main: path.resolve(__dirname, 'index.html'),
         app: path.resolve(__dirname, 'app.html'),
+        workspace: path.resolve(__dirname, 'workspace.html'),
         desktop: path.resolve(__dirname, 'desktop.html'),
       },
       output: {
@@ -167,6 +165,10 @@ export default defineConfig({
         // browsers cache them independently and an edit to one no
         // longer invalidates the whole main bundle.
         manualChunks: (id) => {
+          // Keep shared icons out of the editor graph, so opening the site or
+          // the web workspace doesn't preload Flows and Monaco.
+          if (id.includes('/node_modules/lucide-react/')) return 'icons';
+          if (id.endsWith('/src/lib/oaiyWindow.ts')) return 'environment';
           if (id.includes('@monaco-editor/react')) return 'monaco';
           // The code editor is 4 MB of the app shell: folded into oaiy-modules it made that chunk
           // 4.5 MB, over the most the service worker keeps (src/pwa/swCore.ts), and a shell with

@@ -26,7 +26,11 @@ const logger = createLogger('App');
 
 function App() {
   // Check if we should skip splash (set by API restart)
-  const shouldSkipSplash = localStorage.getItem('skipSplash') === 'true';
+  // Snapshot this once. Clearing a one-use flag must not trigger a second
+  // start when an encrypted link opens its password prompt.
+  const [shouldSkipSplash] = useState(() => {
+    try { return localStorage.getItem('skipSplash') === 'true'; } catch { return false; }
+  });
   const [showSplash, setShowSplash] = useState(!shouldSkipSplash);
   const [appReady, setAppReady] = useState(false);
   const [cliConfig, setCliConfig] = useState<CliRunConfig | null>(null);
@@ -190,12 +194,8 @@ function App() {
   // Auto-start when skipSplash flag is set (e.g., from API restart),
   // when in CLI run mode, or when OAIY_NO_AUTH is set (dev/scripted mode).
   //
-  // The web build hits `devModeNoAuth = true` every load (the shim
-  // returns `allow_no_auth: true` because there's no real auth gate in
-  // the browser). Without a delay the splash would skip to the
-  // workspace instantly. We add a ~900ms minimum-display window so
-  // the ORCHESTRATE AI YOURSELF wordmark + spinner actually register as
-  // a deliberate splash, then transition.
+  // The browser shim always returns allow_no_auth. Show the loader only
+  // while start-up is in progress, including when switching from Agent.
   useEffect(() => {
     if (!cliChecked || !devModeChecked) return;
 
@@ -208,15 +208,8 @@ function App() {
       localStorage.removeItem('skipSplash');
       handleStart();
     } else if (devModeNoAuth) {
-      // Shared-link visitors land on the splash purely as a side-effect
-      // of the auto-skip — they came for the flow, not the wordmark. Skip
-      // the 900ms beat for them so the flow appears as fast as it loads.
-      // Everyone else still gets the brief brand reveal.
-      const hasSharedLink = typeof window !== 'undefined'
-        && new URLSearchParams(window.location.search).has('flow');
-      const delay = hasSharedLink ? 0 : 900;
-      logger.info(`Auto-starting for OAIY_NO_AUTH dev mode (${delay}ms ${hasSharedLink ? '— shared link, skipping beat' : 'beat'})`);
-      const t = window.setTimeout(() => handleStart(), delay);
+      // Defer one task so StrictMode can clean up a superseded start.
+      const t = window.setTimeout(() => handleStart(), 0);
       return () => window.clearTimeout(t);
     }
   }, [cliChecked, devModeChecked, cliConfig?.isRunMode, shouldSkipSplash, devModeNoAuth, handleStart]);
@@ -251,7 +244,7 @@ function App() {
     return (
       <ErrorBoundary>
         <ThemeProvider>
-          <SplashScreen onStart={handleStart} />
+          <SplashScreen />
           {pwModal}
         </ThemeProvider>
       </ErrorBoundary>

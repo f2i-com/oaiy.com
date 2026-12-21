@@ -142,13 +142,22 @@ try {
   });
 
   await check('the terminal runs Python on Zipp against the project', async () => {
+    await page.click('.term-examples button');
+    const inserted = await page.$eval('.term-input', (input) => input.value);
+    expect(inserted === 'python hello.py' && !(await page.$eval('.term-out', (out) => out.textContent)), 'the example should only fill the prompt');
+    await page.$eval('.term-input', (input) => input.select());
+    await page.keyboard.press('Backspace');
     const out = await terminal(page, 'python hello.py', 'mean temperature');
     expect(/mean temperature: 19\.8/.test(out), out);
   });
 
   await check('an AI provider is set up in Settings', async () => {
-    await page.click('button.settings-button');
+    await page.click('.chat-setup button.primary');
     await page.waitForSelector('dialog.settings[open]');
+    for (const section of ['agent', 'media', 'providers']) {
+      await page.click(`.settings-jump [aria-controls="settings-${section}"]`);
+      expect(await page.evaluate((id) => document.activeElement.id === id, `settings-${section}`), `could not jump to ${section}`);
+    }
     await page.evaluate(() => [...document.querySelectorAll('dialog.settings button')].find((b) => b.textContent.includes('Add a provider')).click());
     // (the dialog is named; the new provider's form has focus, from its first field; its row is a radio and a button
     // beside it, each with its own name, not a button with a radio inside)
@@ -414,6 +423,18 @@ try {
     await other.waitForFunction(() => document.querySelector('.chat-log')?.textContent.includes('is also open in another tab'), { timeout: 10_000 });
     await page.waitForFunction(() => document.querySelector('.chat-log')?.textContent.includes('is also open in another tab'), { timeout: 10_000 });
     await other.close();
+  });
+
+  await check('the toolbar fits a tablet, and the keyboard moves through Agent to the next pane', async () => {
+    await page.setViewport({ width: 600, height: 730 });
+    const fits = await page.$eval('.topbar', (bar) => bar.scrollWidth <= bar.clientWidth && bar.querySelector('.settings-button').getBoundingClientRect().right <= innerWidth);
+    expect(fits, 'Settings is off screen');
+    await page.focus('nav.tabs [data-view="terminal"]');
+    await page.keyboard.press('ArrowRight');
+    expect(await page.evaluate(() => document.activeElement.dataset.view === 'agent'), 'Agent stole keyboard focus from the tablist');
+    await page.keyboard.press('ArrowRight');
+    expect(await page.evaluate(() => document.activeElement.dataset.view === 'files'), 'cannot wrap the tablist to Files');
+    await page.setViewport({ width: 1400, height: 900 });
   });
 
   await check('on a phone, a tab bar switches panes and everything still works', async () => {

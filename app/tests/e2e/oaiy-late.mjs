@@ -196,6 +196,33 @@ try {
     await again.close();
   });
   await page.close();
+  await check('Find OAIY in a new browser profile uses the media address and opens the discovered chat provider', async () => {
+    const context = await browser.createBrowserContext();
+    try {
+      const fresh = await context.newPage();
+      await fresh.goto(base);
+      await fresh.waitForSelector('.chat-setup button.primary', { visible: true, timeout: 15_000 });
+      await fresh.click('.chat-setup button.primary');
+      await fresh.waitForSelector('.provider-find');
+      await fresh.click('[aria-controls="settings-media"]');
+      await fresh.type('.media-settings .window-picker input', 'http://[invalid');
+      await fresh.click('[aria-controls="settings-providers"]');
+      await fresh.click('.provider-find');
+      await fresh.waitForFunction(() => document.querySelector('.settings-grid .form-note')?.textContent.includes('not an address'), { timeout: 5_000 });
+      await fresh.click('[aria-controls="settings-media"]');
+      await fresh.$eval('.media-settings .window-picker input', (input) => input.select());
+      await fresh.type('.media-settings .window-picker input', oaiyUrl);
+      await fresh.click('[aria-controls="settings-providers"]');
+      await fresh.click('.provider-find');
+      await fresh.waitForSelector('.provider-row.selected', { timeout: 10_000 });
+      expect(await fresh.$eval('.settings-grid select', (s) => s.value === 'oaiy'), 'the discovered provider did not open');
+      expect(await fresh.$eval('.model-picker select', (s, model) => s.selectedOptions[0]?.textContent.includes(model), MODEL), 'the discovered model did not appear');
+      await fresh.click('.settings .dialog-buttons .primary');
+      await fresh.waitForFunction((id) => document.querySelector('button.chip.model')?.textContent.includes(id), { timeout: 10_000 }, MODEL);
+    } finally {
+      await context.close();
+    }
+  });
 } finally {
   await browser.close();
   await server.close();

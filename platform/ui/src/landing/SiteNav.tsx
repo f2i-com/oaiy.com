@@ -40,7 +40,7 @@ const DESTINATIONS: {
   root?: boolean;
 }[] = [
   { page: 'overview', label: 'Overview', href: 'index.html', hash: '#top', root: true },
-  { page: 'overview', label: 'Capabilities', href: 'index.html#capabilities', hash: '#capabilities' },
+  { page: 'overview', label: 'Product tour', href: 'index.html#capabilities', hash: '#capabilities' },
   { page: 'overview', label: 'How it works', href: 'index.html#how', hash: '#how' },
   { page: 'desktop', label: 'Desktop app', href: 'desktop.html', hash: '#top', root: true },
 ];
@@ -82,8 +82,8 @@ export default function SiteNav({
       <a className="site-skip" href="#main-content">Skip to content</a>
       <div className="site-nav-bar">
         <a href="index.html" className="flex items-center select-none" aria-label="OAIY home">
-          <span className="lp-wordmark">OAIY</span>
-          <span className="lp-tagline ml-3 hidden sm:inline">Orchestrate AI Yourself</span>
+          <img src="/favicon.svg" width="34" height="34" alt="" />
+          <span className="lp-wordmark ml-3">OAIY</span>
         </a>
 
         <button type="button" className="site-menu-button" ref={menuButton} aria-expanded={open} aria-controls="site-destinations" onClick={() => setOpen(!open)}>{open ? 'Close' : 'Menu'}</button>
@@ -109,14 +109,14 @@ export default function SiteNav({
             href={REPO_URL}
             target="_blank"
             rel="noopener noreferrer"
-            title="Star OAIY on GitHub"
+            title="View OAIY on GitHub"
           >
             <GitHubMark />
-            <span>Star us</span>
+            <span>GitHub</span>
           </a>
           <ThemeToggle />
-          <a href="app.html" className="btn btn-primary btn-sm ml-1">
-            Open the app
+          <a href="workspace.html#agent" className="btn btn-primary btn-sm ml-1">
+            Open web app
             <ArrowRight />
           </a>
         </nav>

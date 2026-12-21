@@ -24,6 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import { shortcut } from '../../lib/keys';
+import { isTopTrap, useFocusTrap } from '../../hooks/useFocusTrap';
 import type { Flow, OAIYPackageManifest } from 'oaiy-core';
 import { isUntrustedOrPkgFlow, oaiyDesktop } from '../../lib/oaiyAgentTools';
 import { shared as keptOnDesktop } from '../../hooks/useDesktopFlows';
@@ -74,6 +75,7 @@ interface FlowsSidebarProps {
   onRevertMacro?: (flowId: string) => void;
   hasMacroBeenModified?: (flowId: string) => boolean;
   isOpen: boolean;
+  overlay?: boolean;
   onClose: () => void;
   /** Expand from the collapsed rail. */
   onOpen: () => void;
@@ -136,6 +138,7 @@ export default function FlowsSidebar({
   onRevertMacro,
   hasMacroBeenModified,
   isOpen,
+  overlay = false,
   onClose,
   onOpen,
   isFlowRunning,
@@ -157,6 +160,9 @@ export default function FlowsSidebar({
   const [sort, setSort] = useState<FlowSort>(() => remembered(SORT_KEY, ['recent', 'name'] as const, 'recent'));
   const [examplesOpen, setExamplesOpen] = useState(() => remembered(EXAMPLES_KEY, ['open', 'closed'] as const, 'open') === 'open');
   const searchRef = useRef<HTMLInputElement>(null);
+  const railRef = useRef<HTMLDivElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  useFocusTrap(railRef, overlay && isOpen, closeRef);
   // Where each flow sits in the list while it is on screen: opening a flow (which may save it) never moves it, nor does
   // an edit; the newest-changed first as the list is first drawn, a flow made since on top. Sorting again re-sorts.
   const placed = useRef<Map<string, number>>(new Map());
@@ -326,7 +332,21 @@ export default function FlowsSidebar({
       {/* Below md the rail lies over the canvas: a scrim to dismiss it. */}
       <div className="oaiy-rail-scrim" aria-hidden="true" onClick={onClose} />
 
-      <div className="oaiy-rail" data-testid="flows-rail">
+      <div
+        ref={railRef}
+        className="oaiy-rail"
+        data-testid="flows-rail"
+        role={overlay ? 'dialog' : undefined}
+        aria-modal={overlay || undefined}
+        aria-label={overlay ? 'Your flows' : undefined}
+        onKeyDown={(event) => {
+          if (overlay && event.key === 'Escape' && !editingFlowId && !menu && isTopTrap(event.currentTarget)) {
+            event.preventDefault();
+            event.stopPropagation();
+            onClose();
+          }
+        }}
+      >
         {/* Loaded packages: their flows, above the project's own. */}
         {loadedPackages && loadedPackages.size > 0 && (
           <div className="oaiy-rail-section max-h-[42%] overflow-y-auto">
@@ -413,6 +433,7 @@ export default function FlowsSidebar({
             </button>
             {/* Collapse on md+; below md the panel is an overlay, so this dismisses it. */}
             <button
+                ref={closeRef}
               type="button"
               onClick={onClose}
               className="oaiy-icon-btn"
@@ -476,9 +497,7 @@ export default function FlowsSidebar({
         {/* Flow List */}
         <div className="oaiy-rail-list">
           {filteredFlows.length === 0 && !query && !activeTag && activeCategory !== 'macros' ? (
-            // Nothing made yet: one quiet line here. The canvas beside it says "No flows yet" with the button, and
-            // the two said the same thing side by side.
-            <p className="oaiy-rail-none">None yet. New flow makes one, and Import brings one in.</p>
+              <p className="oaiy-rail-none">Flows you create or import will appear here.</p>
           ) : filteredFlows.length === 0 ? (
             <div className="oaiy-empty bare">
               <FileText size={22} />

@@ -574,7 +574,7 @@ function RequestsStrip({
           {requests.length === 1 ? 'A request is waiting' : `${requests.length} requests are waiting`}
         </h3>
         <p className="form-hint">
-          Asked for on calls and in texts, and kept for them until you answer.{texts ? ' Confirming one texts them.' : ''}
+          OAIY holds these times until you respond.{texts ? ' Select “Text them” to send a confirmation by SMS.' : ''}
         </p>
         {requests.length > SHOWN_REQUESTS && (
           <button type="button" className="btn-link" onClick={onShowAll}>
@@ -844,11 +844,14 @@ function DayStrip({
         const d = parseYmd(date);
         const n = appointments.filter((a) => dateOf(a.start) === date && a.status !== 'cancelled' && a.status !== 'declined').length;
         const closed = (settings.hours[weekdayOf(d)] ?? []).length === 0;
+        const status = closed ? 'Closed' : n ? plural(n, 'booking') : 'Free';
         return (
           <button
             type="button"
             role="tab"
             key={date}
+            aria-label={`${sayLongDay(date)}, ${status}`}
+            title={status}
             aria-selected={date === anchor}
             tabIndex={date === anchor ? 0 : -1}
             className={`cal-daychip${date === anchor ? ' is-on' : ''}${date === today ? ' is-today' : ''}${closed ? ' is-off' : ''}`}
@@ -856,7 +859,8 @@ function DayStrip({
           >
             <span>{DAYS[i]}</span>
             <strong>{d.getDate()}</strong>
-            <small>{closed ? 'Closed' : n ? plural(n, 'booking') : 'Free'}</small>
+            <small className="cal-day-status">{status}</small>
+            <small className="cal-day-brief" aria-hidden>{closed ? 'Off' : n || 'Free'}</small>
           </button>
         );
       })}

@@ -360,13 +360,19 @@
 .cal-appt.is-stacked { box-shadow: 0 0 0 2px var(--surface-solid), var(--shadow-card); }
 :root[data-theme='light'] .cal-appt.is-stacked { box-shadow: 0 0 0 2px #fff, var(--shadow-card); }
 .cal-appt-time > .is-brief { display: none; }
-
-/* A narrow day (the side panel open, or a small window): the start time alone,
-   no tag (the colour and the stripes say it), no hours in the day's head. */
+/* Status and time share the available lane, which can be narrower than the
+   day itself when appointments overlap. Keep the start time readable. */
 .cal-col,
-.cal-dayhead { container-type: inline-size; }
+.cal-dayhead,
+.cal-appt { container-type: inline-size; }
 @container (max-width: 116px) {
   .cal-appt { padding-right: 5px; padding-left: 6px; }
+}
+@container (max-width: 165px) {
+  .cal-appt-top:has(.cal-appt-tag) .is-long { display: none; }
+  .cal-appt-top:has(.cal-appt-tag) .is-brief { display: inline; }
+}
+@container (max-width: 100px) {
   .cal-appt-tag { display: none; }
   .cal-appt-time > .is-long { display: none; }
   .cal-appt-time > .is-brief { display: inline; }
@@ -396,7 +402,16 @@
 .cal-foot-hint { margin-left: auto; }
 
 /* Day chips: the day view's week, and the free-time picker's. */
-.cal-daystrip { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; }
+.cal-daystrip { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; container-type: inline-size; }
+.cal-day-brief { display: none; }
+@container (max-width: 530px) {
+  .cal-daychip .cal-day-status { display: none; }
+  .cal-daychip .cal-day-brief { display: block; }
+}
+@media (max-width: 360px) {
+  .cal-daystrip { gap: 3px; }
+  .cal-daystrip .cal-daychip { padding-inline: 1px; }
+}
 .cal-daychip {
   display: flex;
   min-width: 0;
@@ -582,13 +597,22 @@
   .cal-toolbar-nav { flex-basis: 100%; }
   .cal-toolbar-end { margin-left: auto; }
   .cal-sync > span { display: none; }
-  .cal-request-main { flex-basis: 100%; }
+  .cal-request-main { flex-basis: 100%; overflow-wrap: anywhere; }
+  .cal-request-text small { white-space: normal; }
+  .cal-toolbar .cal-modes > button { height: 36px; padding-inline: 9px; }
+  .cal-title { white-space: normal; font-size: 16px; }
   .cal-request-actions { margin-left: 0; }
   .cal-foot-hint { margin-left: 0; }
   .cal-grid { --gutter: 46px; }
   .cal-agenda-row { grid-template-columns: minmax(0, 1fr) auto; }
   .cal-agenda-time { grid-column: 1 / -1; }
   .cal-facts { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (max-width: 380px) {
+  .cal-toolbar .cal-modes > button > svg { display: none; }
+  .cal-request-actions > .cal-check { flex-basis: 100%; min-height: 32px; }
+  .cal-request-actions { gap: 4px; }
 }
 
 /* ---- Hours & Services ---------------------------------------------------------------- */

@@ -1398,7 +1398,7 @@ export default function OAIYBuilder({
   }, []);
 
   // Drawn over the canvas's foot: the map only while there is room beside the toolbar.
-  const mapRoom = canvasWidth === 0 || canvasWidth >= 520;
+  const mapRoom = nodes.length > 0 && (canvasWidth === 0 || canvasWidth >= 520);
   const mapShown = mapRoom && showMiniMap;
   // (the palette over the canvas's left edge: the canvas seen beside it)
   const over = paletteOver && paletteOpen ? PALETTE_WIDTH : 0;
@@ -1538,22 +1538,19 @@ export default function OAIYBuilder({
         // No pan limits - allow free panning in any direction
         >
           <Background color="currentColor" style={BACKGROUND_STYLE} gap={20} size={1} />
-          {/* A new flow's hint. Pointer-events none, so it never blocks the
-              canvas; it points at the toolbar's Nodes and the right-click menu. */}
+          {/* The toolbar is icons only on a phone. Give the palette an
+              explicit label here without intercepting drags on the canvas. */}
           {nodes.length === 0 && !flowTransitioning && (
             <div className="oaiy-canvas-hint">
               <div>
-                <i><Plus size={18} /></i>
-                <p>This flow is empty</p>
-                <small>
-                  {narrow
-                    ? paletteOpen
-                      ? 'Tap a node in the palette to add it.'
-                      : 'Tap Nodes below to add the first one.'
-                    : paletteOpen
-                      ? 'Add a node from the palette on the left: click it, or drag it onto the canvas. Right-click the canvas for more.'
-                      : 'Add a node from Nodes below: click it, or drag it onto the canvas. Right-click the canvas for more.'}
-                </small>
+                <p>Add your first node</p>
+                {paletteOpen ? (
+                  <small>Choose a node from the palette or drag it onto the canvas.</small>
+                ) : (
+                  <button type="button" className="btn btn-primary pointer-events-auto nopan" onClick={() => setPalette(true)}>
+                    <Plus size={14} /> Browse nodes
+                  </button>
+                )}
               </div>
             </div>
           )}

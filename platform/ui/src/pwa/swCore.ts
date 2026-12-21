@@ -9,8 +9,8 @@
  * page it can open it again with no network: the HTML and the JavaScript and CSS the page
  * needs to start (the "shell") are kept when the worker installs, and everything else the
  * page fetches from its own site is kept as it goes by. That is all it does. It adds no
- * headers (the editor runs without COOP and COEP on purpose: the SQLite OPFS pool and the
- * engine calls depend on it) and it never answers for anyone else.
+ * headers of its own. The web workspace host sets COEP for the framed editor
+ * and its workers. This worker never answers for anyone else.
  *
  * Rules, each with a test:
  *

@@ -57,7 +57,7 @@ const PAGES: Record<SettingsPage, { label: string; icon: SubNavItem['icon']; cop
   apikeys: { label: 'API keys', icon: KeyRound, copy: 'Keys your services and nodes read by name. They stay in this project, on this device.' },
   constants: { label: 'Constants', icon: Tag, copy: 'Named values (an endpoint, a model, anything) that nodes read by name, so one change reaches every flow.' },
   security: { label: 'Security', icon: ShieldCheck, copy: 'Which addresses on your own network flows may reach.' },
-  general: { label: 'General', icon: SlidersHorizontal, copy: 'Back up or restore these settings, share flows, and choose the engine flows run on.' },
+  general: { label: 'General', icon: SlidersHorizontal, copy: 'Back up or restore settings and choose how flows run.' },
   appearance: { label: 'Appearance', icon: Palette, copy: 'Theme, accent and background.' },
 };
 const ORDER: SettingsPage[] = ['services', 'apikeys', 'constants', 'security', 'general', 'appearance'];
@@ -452,8 +452,8 @@ export default function SettingsPanel({
         <>
           <Card title="Your settings">
             <p className="oaiy-card-text">
-              Export these settings and your constants to a file (secret values are left out), or import a file exported before.
-              Services are under <strong>Services</strong>; a node's own service is picked in its properties.
+              Export settings and constants to a file, or restore them from a previous export.
+              Secret values stay out of the file. Manage connections under <strong>Services</strong>.
             </p>
           </Card>
           <SharingToggle />
@@ -596,11 +596,7 @@ function SharingToggle() {
     return (
       <Card title="Sharing and remote runs">
         <p className="oaiy-card-text m-0">
-          Sharing a flow by link, and the runs other apps start from that link, go through a sharing server. This copy of
-          the editor was built without one, so they are off.
-        </p>
-        <p className="oaiy-help faint m-0">
-          For whoever builds the editor: set <code className="oaiy-code">VITE_API_BASE=https://your-host</code> when building it.
+          Link sharing and remote runs are unavailable here. To share a copy, use <strong>Projects → Export this project</strong>.
         </p>
       </Card>
     );

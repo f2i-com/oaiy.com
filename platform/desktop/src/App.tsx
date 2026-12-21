@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
   Archive,
   BookUser,
@@ -178,69 +178,69 @@ const PAGE: Record<BuiltinView, { tab: string; icon: LucideIcon; copy: string }>
   overview: {
     tab: 'Overview',
     icon: LayoutDashboard,
-    copy: 'Today on this computer: the phone, the model, your appointments, and anything that needs you.',
+    copy: 'Check your model, local services and anything that needs your attention.',
   },
   agent: {
     tab: 'Agent',
     icon: Bot,
-    copy: 'Your projects, and the agent that works in them and answers your texts and calls.',
+    copy: 'Chat with the Agent, work on projects and use tools from your flows.',
   },
-  flows: { tab: 'Editor', icon: Workflow, copy: 'Build flows, run them, and give the agent new tools.' },
-  runs: { tab: 'Run history', icon: History, copy: 'Every flow this computer has run, and why any of them failed.' },
+  flows: { tab: 'Editor', icon: Workflow, copy: 'Build and run flows, then share them with the Agent as tools.' },
+  runs: { tab: 'Run history', icon: History, copy: 'Review past runs, inspect results and find out why a flow failed.' },
   calendar: {
     tab: 'Calendar',
     icon: CalendarDays,
-    copy: 'Appointments, and the requests calls and texts bring in for you to confirm.',
+    copy: 'Review booking requests and manage appointments.',
   },
   hours: {
     tab: 'Hours & Services',
     icon: Clock3,
-    copy: 'Your business as the receptionist tells callers: its name, opening hours, services and booking rules.',
+    copy: 'Set your business hours, services and booking rules for the receptionist.',
   },
   contacts: {
     tab: 'Contacts',
     icon: BookUser,
-    copy: 'The people who ring and text: their names, your notes for the receptionist, and what it remembered.',
+    copy: 'Manage callers, your notes and details the receptionist remembers.',
   },
   messages: {
     tab: 'Messages',
     icon: Inbox,
-    copy: 'What callers asked the receptionist to tell you when it could not put them through.',
+    copy: 'Read messages callers left with the receptionist.',
   },
   transfers: {
     tab: 'Transfers',
     icon: PhoneForwarded,
-    copy: 'Whether the receptionist may try to reach you for a caller who asks, how it rings, and when it takes a message.',
+    copy: 'Choose when the receptionist rings you and when it takes a message.',
   },
   engines: {
     // (beside the section's name on the one-line header: "Engines · This computer · Other computers", not "Engines · Engines")
     tab: 'This computer',
     icon: Cpu,
-    copy: 'The language, picture, video, speech, music, sound effects and 3D models this computer runs, and their endpoints.',
+    copy: 'Run local models for chat, images, video, audio and 3D. Find their API endpoints here.',
   },
   'flow-workers': {
     tab: 'On other computers',
     icon: Network,
-    copy: 'The flows other OAIY computers on your network share, run there, on their own models and GPUs.',
+    copy: 'Run shared flows on other OAIY computers using their models and GPUs.',
   },
   'engine-workers': {
     tab: 'Other computers',
     icon: Network,
-    copy: 'The models of the computers paired over OAIY Network, and which of them this computer uses by default.',
+    copy: 'Browse models on paired computers and choose which to use by default.',
   },
   // (what is on disk and what is downloading; getting a model is the Engines page's own Get models, the one place)
-  models: { tab: 'Model files', icon: Package, copy: 'The model files on this computer, and what is downloading.' },
+  models: { tab: 'Model files', icon: Package, copy: 'Manage local model files and track downloads.' },
   services: { tab: 'Services', icon: Server, copy: 'Start, stop and install the local AI services this computer offers OAIY.' },
-  python: { tab: 'Python', icon: HardDrive, copy: 'A bundled Python and reusable venvs, so no system Python is needed.' },
-  network: { tab: 'Networking', icon: Network, copy: 'Other OAIY computers on your network: pair them, and use their GPUs and models from here.' },
-  connections: { tab: 'Connections', icon: ShieldCheck, copy: 'Apps and accounts allowed to run flows and call plugins on this computer.' },
-  providers: { tab: 'AI providers', icon: Sparkles, copy: 'The AI providers your flows can call: ones on the internet, with a key, or ones on this computer.' },
-  plugins: { tab: 'Plugins', icon: Puzzle, copy: 'Supervised extensions that add connectors and events to your flows.' },
-  settings: { tab: 'General', icon: Settings2, copy: 'Run setup again, see which OAIY this is, and update it.' },
-  backup: { tab: 'Backup', icon: Archive, copy: 'Back up what OAIY keeps on this computer, restore a backup, or move to a new computer.' },
-  storage: { tab: 'Storage', icon: FolderOpen, copy: 'Where OAIY keeps its data and its models, and the token for models that need one.' },
-  'agent-settings': { tab: 'Agent', icon: Bot, copy: 'What the Agent may change in OAIY, the model it thinks with, and every change it made.' },
-  setup: { tab: 'Setup', icon: ListChecks, copy: 'Choose your AI and what the Agent may do. Leave any time: setup keeps its place.' },
+  python: { tab: 'Python', icon: HardDrive, copy: 'Install the bundled Python runtime and manage virtual environments.' },
+  network: { tab: 'Networking', icon: Network, copy: 'Pair computers on your network to share models, GPUs and flows.' },
+  connections: { tab: 'Connections', icon: ShieldCheck, copy: 'Manage which apps and accounts can run flows and use plugins.' },
+  providers: { tab: 'AI providers', icon: Sparkles, copy: 'Connect your flows to local models and cloud providers.' },
+  plugins: { tab: 'Plugins', icon: Puzzle, copy: 'Install and manage plugins that add connectors and events to your flows.' },
+  settings: { tab: 'General', icon: Settings2, copy: 'Run setup, check for updates and find your local API address.' },
+  backup: { tab: 'Backup', icon: Archive, copy: 'Create or restore an encrypted backup, or move OAIY to another computer.' },
+  storage: { tab: 'Storage', icon: FolderOpen, copy: 'Choose data and model folders and manage your Hugging Face token.' },
+  'agent-settings': { tab: 'Agent', icon: Bot, copy: 'Choose the Agent’s model and permissions, and review its changes.' },
+  setup: { tab: 'Setup', icon: ListChecks, copy: 'Choose your AI and what the Agent may do. You can resume setup at any time.' },
 };
 
 /** A built-in page's tab name and icon (a plugin page's come from its contribution). */
@@ -376,6 +376,25 @@ function SectionTabs({
   count?: (view: string) => { n: number; words: string } | null;
   folded?: boolean;
 }) {
+  const list = useRef<HTMLDivElement>(null);
+  // Returning to a section restores its last page, which can be beyond the
+  // visible end of the tabs. Keep it in view on resize and after a font swap.
+  useLayoutEffect(() => {
+    const strip = list.current;
+    const selected = strip?.querySelector<HTMLButtonElement>('[aria-selected="true"]');
+    if (!strip || !selected) return;
+    // Wait for the actual page change. Leaving a form may have been cancelled.
+    if (strip.contains(document.activeElement)) selected.focus({ preventScroll: true });
+    const reveal = () => {
+      if (strip.scrollWidth > strip.clientWidth) selected.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    };
+    reveal();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(reveal);
+    observer.observe(strip);
+    observer.observe(selected);
+    return () => observer.disconnect();
+  }, [view]);
   const views = section.tabs.map((t) => t.view);
   const onKey = (e: KeyboardEvent<HTMLDivElement>) => {
     const i = views.indexOf(view);
@@ -389,11 +408,10 @@ function SectionTabs({
     e.preventDefault();
     const next = views[nextIdx];
     onSelect(next as View);
-    requestAnimationFrame(() => document.getElementById(`tab-${next}`)?.focus());
   };
   return (
     <div className="section-tabs">
-      <div className={folded ? 'seg-tabs is-folded' : 'seg-tabs'} role="tablist" aria-label={`${section.label} pages`} onKeyDown={onKey}>
+      <div ref={list} className={folded ? 'seg-tabs is-folded' : 'seg-tabs'} role="tablist" aria-label={`${section.label} pages`} onKeyDown={onKey}>
         {section.tabs.map((t) => {
           const Icon = t.icon;
           const on = t.view === view;
@@ -405,6 +423,7 @@ function SectionTabs({
               id={`tab-${t.view}`}
               key={t.view}
               aria-selected={on}
+              aria-controls="workspace-page"
               tabIndex={on ? 0 : -1}
               className={on ? 'active' : undefined}
               aria-label={waiting ? `${t.label}, ${waiting.words}` : t.label}
@@ -711,7 +730,7 @@ export default function App() {
       const lost = hasUnsaved();
       forgetUnsaved();
       setViewNow('overview');
-      if (lost) toast?.push({ kind: 'info', title: 'That page went', body: `Its plugin was switched off, and ${lost} not saved went with it.` });
+      if (lost) toast?.push({ kind: 'info', title: 'Plugin disabled', body: `The page closed before your changes to ${lost} could be saved.` });
     }
   }, [view, modules]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -726,7 +745,7 @@ export default function App() {
     const lost = hasUnsaved();
     forgetUnsaved();
     setViewNow('overview');
-    if (lost) toast?.push({ kind: 'info', title: 'That page went', body: `Its plugin was removed or switched off, and ${lost} not saved went with it.` });
+    if (lost) toast?.push({ kind: 'info', title: 'Plugin removed or disabled', body: `The page closed before your changes to ${lost} could be saved.` });
   }, [view, modules, sections]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Mark AFTER render: the first open of a view still animates, a return does not.
@@ -797,7 +816,7 @@ export default function App() {
           title: shownSetupHeading?.title ?? (setupPlugin ? 'Set up a plugin' : 'Set up OAIY'),
           copy:
             shownSetupHeading?.subtitle ??
-            (setupPlugin ? 'A plugin’s own setup: what it may do, what it needs, and its device, step by step.' : PAGE.setup.copy),
+            (setupPlugin ? 'Review permissions and set up the devices this plugin needs.' : PAGE.setup.copy),
         }
       : {
         kicker: section?.group ?? 'Home',
@@ -902,7 +921,7 @@ export default function App() {
             data-nav=""
             data-parent={s.id}
             className={`nav-parent${inside ? ' active' : ''}${calling ? ' on-call' : ''}`}
-            aria-current={inside && !open ? 'page' : undefined}
+            aria-current={inside && (!open || (narrowSidebar && !idPrefix)) ? 'page' : undefined}
             aria-label={s.label}
             aria-describedby={calling ? onCallId : undefined}
             title={s.pluginName ? `${s.label}, from the ${s.pluginName} plugin` : s.label}
@@ -1051,7 +1070,7 @@ export default function App() {
             <div className="top-heading">
               <button className="icon-button nav-launch" type="button" aria-label="Open workspace navigation" aria-haspopup="dialog"
                 aria-controls="workspace-navigation" aria-expanded={menuOpen} onClick={() => setMenuOpen(true)}><Menu size={19} /></button>
-              <h1 title={header.copy || undefined} aria-description={compact ? header.copy || undefined : undefined}>
+              <h1 id="workspace-title" title={header.copy || undefined} aria-description={compact ? header.copy || undefined : undefined}>
                 {header.title}
               </h1>
               {tabbed && <SectionTabs section={tabbed} view={view} onSelect={(v) => setView(v)} count={tabCount} folded={folded} />}
@@ -1088,7 +1107,8 @@ export default function App() {
             <button
               className="button secondary top-site"
               type="button"
-              title="oaiy.com, in your browser"
+              aria-label="Open oaiy.com in your browser"
+              title="Open oaiy.com in your browser"
               onClick={() => openExternal('https://oaiy.com')}
             >
               <span>oaiy.com</span> <ExternalLink size={13} />
@@ -1098,7 +1118,12 @@ export default function App() {
           {!compact && header.copy && <p className="top-copy">{header.copy}</p>}
         </header>
 
-        <section className={`view view-${view}`}>
+        <section
+          id="workspace-page"
+          className={`view view-${view}`}
+          role={tabbed ? 'tabpanel' : undefined}
+          aria-labelledby={tabbed ? `tab-${view}` : 'workspace-title'}
+        >
           {/* OAIY's API is refusing this window (it could not be given its key): said here once, on every page. */}
           <WindowKeyBanner />
           {isolated && (

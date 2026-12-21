@@ -16,7 +16,7 @@ by hand on its own, because automatic CI is paused).
 | `latest.json` | The update feed: the version, the notes, the date, and for `windows-x86_64` and `linux-x86_64` the installer's URL and signature (and `darwin-aarch64` once the Mac update has run: [A Mac's update](#a-macs-update)). OAIY Desktop reads it from `releases/latest/download/latest.json`. |
 | `oaiy-server-<v>-windows-x64.zip`, `oaiy-server-<v>-linux-x86_64.tar.gz` | The headless server: the same local API with no window, for a host the CLI or a web app drives. It has no Agent or flow editor to show. |
 | `oaiy-cli-<v>.tar.gz` | The CLI alone, for a product that embeds it |
-| `oaiy-web-<v>.zip`, `oaiy-web-<v>.tar.gz` | The flow editor's site (landing page, `/app.html`, `/desktop.html`), for any static host, built for this release: its download buttons name this release's files (see [The web site](#the-web-site)) |
+| `oaiy-web-<v>.zip`, `oaiy-web-<v>.tar.gz` | The static site (landing page, workspace, Agent, Flows and desktop downloads), for any static host, built for this release: its download buttons name this release's files (see [The web site](#the-web-site)) |
 | `SHA256SUMS.txt` | The checksum of every file above, `latest.json` and the `.sig` files included, as the release job wrote it. The Mac update makes it again with the Mac's image, packed app and its `.sig` added and `latest.json`'s new digest ([A Mac's update](#a-macs-update)). The files below that are added by hand, or that carry a `.sha256` of their own, are not in it: the eGPU plugin's zip, and the `.sha256` files themselves (each holds one of the digests above and nothing else). |
 | `release-evidence-web.json`, `-linux.json`, `-windows.json` | For each build: the revision, target, toolchain, digests, and the verification run that passed before anything was published |
 | `oaiy-desktop-<v>-macos-arm64.dmg`, and its `.sha256` | OAIY Desktop for an Apple-silicon Mac, signed with the Developer ID and notarised by Apple. Added after the release is published, by the Mac build ([A Mac's image](#a-macs-image)), with its checksum beside it; `SHA256SUMS.txt` lists it once the Mac update has run. |
@@ -438,11 +438,11 @@ new version instead.
 
 ## The web site
 
-`oaiy-web-<v>.zip` is the whole site (the landing page, the flow editor at `/app.html`, the
-desktop page), built by the `web` job with `npm run build` in `platform/ui`. How the site is
+`oaiy-web-<v>.zip` contains the whole site, including `/workspace.html`, the browser Agent at `/agent/`, Flows at `/app.html` and the desktop page. The web job runs the UI build followed by the Agent's `build:site`. How the site is
 built and what is in it is [`platform/ui/README.md`](../platform/ui/README.md). Three things about
 a release matter here:
 
+- **Serve all the response headers.** Include the Apache `.htaccess` or apply the rules in `_headers` for isolation, preview assets and the compiler sandbox. Check the deployed workspace with `npm run test:workspace -- https://your-host.example` in `platform/ui`.
 - **The download links are baked in, so the site must be redeployed with each release.** The
   installers' names carry the version, so the landing and desktop pages and the flow editor
   offer `https://github.com/f2i-com/oaiy.com/releases/download/<tag>/oaiy-desktop-<v>-windows-x64-setup.exe`

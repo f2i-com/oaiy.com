@@ -490,10 +490,7 @@ const handlers: Record<string, (args: InvokeArgs) => Promise<unknown>> = {
   // The runtime's HTTP proxy → the external-engine path.
   http_request: httpRequest,
 
-  // Desktop API server status. `allow_no_auth: true` is the desktop
-  // bypass signal — the SplashScreen's own auto-onStart drives the
-  // web-build transition instead, and SplashScreen.useEffect handles
-  // the brief visible window before dismiss.
+  // Let App start the editor automatically in the browser.
   get_api_status: async () => ({ allow_no_auth: true, running: false, port: null }),
   get_api_port: async () => null,
 

@@ -136,6 +136,18 @@ export function ThemeProvider({ children }: ThemeProviderProps) {
     };
   }, []);
 
+  // The workspace, its editors and the marketing pages use one preference.
+  useEffect(() => {
+    if (IN_OAIY) return;
+    const sync = (event: StorageEvent) => {
+      if (event.key === THEME_KEY && (event.newValue === 'light' || event.newValue === 'dark')) {
+        setThemeState(event.newValue);
+      }
+    };
+    window.addEventListener('storage', sync);
+    return () => window.removeEventListener('storage', sync);
+  }, []);
+
   // Apply theme class to document element
   useEffect(() => {
     const root = document.documentElement;

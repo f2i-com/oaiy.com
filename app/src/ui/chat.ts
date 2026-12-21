@@ -1353,7 +1353,8 @@ export class ChatPane {
     this.hero.append(h('div.chat-welcome-heading', h('span.chat-empty-icon', icon(OWN_ICON[this.own])), h('h2', s.title)));
     if (setup) {
       // Let people draft before connecting a model. The example prompts take space only when opened.
-      this.hero.append(h('p', 'Choose a model to chat. A local model keeps your messages on this computer. An online provider receives what you send.'),
+      this.hero.append(h('p', 'Connect a local model to chat on this computer, or choose an online provider that will receive your messages.'),
+        ...(this.own === 'project' ? [h('p.chat-local', 'You can edit files, preview apps and run commands without a model.')] : []),
         h('div.chat-setup',
           h('button.primary', { type: 'button', onclick: setup }, icon('plug'), IN_WINDOW ? "Choose the Agent's AI" : 'Set up an AI provider'),
           this.own === 'project' && this.handlers.newApp

@@ -549,8 +549,8 @@ function QueuePanel({ onNavigateToFlow }: QueuePanelProps) {
       title="Queue"
       description={
         inOaiy
-          ? "Flows this editor is running, waiting to run, and has run since it opened. Every run on this computer is in OAIY's Run history."
-          : 'Flows this editor is running, waiting to run, and has run since it opened.'
+            ? 'Track runs from this editor session. Open Run history for all runs on this computer.'
+            : 'Track running, queued and completed flows from this session.'
       }
       actions={
         <span className={busy ? 'oaiy-pill dot accent live' : 'oaiy-pill dot ok'}>
@@ -562,7 +562,7 @@ function QueuePanel({ onNavigateToFlow }: QueuePanelProps) {
       {activeJobs.length === 0 && queuedJobs.length === 0 ? (
         <Card title="Now">
           <EmptyState icon={<ListChecks size={26} />} title="Nothing is running">
-            Press Run on the canvas: the flow is listed here while it runs, and under Finished with what it returned.
+            Press Run on the canvas. Results appear under Finished.
           </EmptyState>
         </Card>
       ) : (
@@ -614,7 +614,7 @@ function QueuePanel({ onNavigateToFlow }: QueuePanelProps) {
 
       <Card title="How flows run">
         <p className="oaiy-card-text">
-          One at a time keeps a flow's models and services to itself; several at once finishes a batch sooner when the computer can take it.
+          Run one flow at a time to avoid competing for resources. Run several together if your computer has enough memory.
         </p>
         <QueueConfig config={config} onChange={setConfig} />
       </Card>

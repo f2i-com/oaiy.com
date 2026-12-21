@@ -308,6 +308,10 @@ select.chip:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px
 /* The model: its name in the data voice, with a spark. */
 /* (in the body's type at the chips' size, as the two chips beside it are: it was set in the mono face at 11.5 px) */
 .chip:not(.toggle):not(.on-call) { font-size: 11px; font-weight: 600; color: var(--text); }
+.chip-words { overflow: hidden; text-overflow: ellipsis; }
+.topbar .chip.model { max-width: min(280px, 30vw); }
+.topbar .chip.model[data-source='none'] { flex: none; }
+.topbar .settings-button, .topbar .menu-toggle { flex: none; }
 .chip:not(.toggle):not(.on-call)::before { content: ''; flex: none; width: 12px; height: 12px; background: var(--accent); -webkit-mask: var(--spark) center / contain no-repeat; mask: var(--spark) center / contain no-repeat; }
 :root {
   --phone-glyph: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1 1 .4 1.9.7 2.8a2 2 0 0 1-.5 2.1L8.1 9.9a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.4c.9.3 1.8.6 2.8.7a2 2 0 0 1 1.7 2z'/%3E%3C/svg%3E");
@@ -682,7 +686,7 @@ kbd { display: inline-block; padding: 1px 6px; border: 1px solid var(--border); 
 .terminal { display: flex; flex-direction: column; min-height: 0; border-top: 1px solid var(--border); background: var(--well); }
 .term-head { min-height: 32px; height: 32px; padding: 0 6px 0 12px; cursor: pointer; user-select: none; }
 .term-about { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-transform: none; letter-spacing: 0; font-weight: 500; font-size: 11.5px; color: var(--faint); }
-.term-where { margin-left: auto; font-family: var(--mono); font-size: 11px; font-weight: 500; letter-spacing: 0; text-transform: none; color: var(--muted); white-space: nowrap; }
+.term-where { margin-left: auto; max-width: 45%; overflow: hidden; text-overflow: ellipsis; font-family: var(--mono); font-size: 11px; font-weight: 500; letter-spacing: 0; text-transform: none; color: var(--muted); white-space: nowrap; }
 .term-clear, .term-toggle { display: grid; place-items: center; flex: none; width: 24px; height: 24px; padding: 0; border-color: transparent; background: transparent; color: var(--muted); border-radius: var(--r-sm); }
 .term-where:empty + .term-clear { margin-left: auto; }
 .term-clear .icon { width: 13px; height: 13px; }
@@ -695,9 +699,18 @@ kbd { display: inline-block; padding: 1px 6px; border: 1px solid var(--border); 
 .term-out:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .term-cmd { color: var(--accent-text); font-weight: 600; }
 .term-err { color: var(--err); }
+.term-examples { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 12px 12px; }
+.term-examples button { display: inline-flex; align-items: center; gap: 5px; padding: 5px 8px; color: var(--muted); background: var(--panel); font: 500 11.5px/1.25 var(--mono); }
+.term-examples .icon { width: 13px; height: 13px; color: var(--accent-text); }
+.term-examples button:hover { color: var(--text); background: var(--primary-soft); border-color: var(--accent); }
+.terminal:has(.term-out:not(:empty), .term-input:not(:placeholder-shown), .term-stop:not([hidden]), .term-where:not(:empty)) .term-examples { display: none; }
+@media (min-width: 901px) {
+  .terminal.folded .term-examples { display: none; }
+}
+@media (max-height: 540px) { .term-examples { display: none; } }
 .term-line { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 5px 14px; border-top: 1px solid var(--border); background: color-mix(in srgb, var(--panel) 45%, var(--well)); font-family: var(--mono); font-size: 12.5px; }
-.term-prompt { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
-.term-cwd { color: var(--accent-text); font-weight: 600; }
+.term-prompt { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; max-width: 35%; }
+.term-cwd { overflow: hidden; text-overflow: ellipsis; color: var(--accent-text); font-weight: 600; }
 .term-sigil { color: var(--ok-text); font-weight: 700; }
 .term-prompt.busy .term-sigil { color: var(--warn-text); animation: pulse 1s ease-in-out infinite; }
 .term-input { flex: 1; min-width: 0; background: transparent; border: none; font-family: var(--mono); outline: none; padding: 2px 0; }
@@ -1122,6 +1135,7 @@ details.tool.auto summary .tool-name { font-style: italic; }
 .chat-empty-icon .icon { width: 20px; height: 20px; }
 .chat-empty h2 { margin: 0; font-size: clamp(21px, 5cqi, 28px); font-weight: 650; letter-spacing: -0.035em; line-height: 1.18; }
 .chat-empty p { margin: 0; max-width: 56ch; color: var(--muted); font-size: 14px; line-height: 1.55; }
+.chat-empty .chat-local { font-size: 13px; margin-top: -5px; }
 .chat-suggestions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 185px), 1fr)); gap: 8px; width: 100%; margin-top: 6px; }
 .suggestion { display: flex; align-items: center; gap: 10px; min-width: 0; min-height: 50px; padding: 9px 11px; border: 1px solid var(--border); border-radius: var(--r-card); background: var(--panel-2); color: var(--text); font-size: 13px; font-weight: 550; line-height: 1.4; text-align: left; transition: border-color 0.14s ease, background-color 0.14s ease, transform 0.14s ease, box-shadow 0.14s ease; }
 .suggestion > .icon { flex: none; width: 17px; height: 17px; color: var(--accent-text); }
@@ -1142,8 +1156,9 @@ details.tool.auto summary .tool-name { font-style: italic; }
 .chat-empty.quiet { align-items: center; text-align: center; gap: 8px; }
 .chat-empty.quiet .chat-empty-icon { width: 36px; height: 36px; border-radius: var(--r-card); background: var(--surface-soft); color: var(--faint); border: 1px solid var(--border); box-shadow: none; }
 .chat-empty.quiet .chat-empty-icon .icon { width: 18px; height: 18px; }
-@container conversation (max-width: 26rem) {
+@container conversation (max-width: 415px) {
   .composer-hint { display: none; }
+  .send-button { margin-left: auto; }
 }
 @container conversation (max-width: 22rem) {
   .chat-compose .attach span { display: none; }
@@ -1159,6 +1174,14 @@ dialog.settings { width: min(860px, 94vw); max-height: min(calc(100dvh - 32px), 
 dialog.settings[open] { display: flex; flex-direction: column; }
 .settings-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 15px 22px 12px; border-bottom: 1px solid var(--border); }
 .settings-head h2 { margin: 0; }
+.settings-jump { display: flex; gap: 4px; margin-left: auto; }
+.settings-jump button, .provider-add, .provider-find { display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding: 6px 10px; }
+.settings-jump button { color: var(--muted); background: transparent; border-color: transparent; }
+.settings-jump button:hover:not(:disabled) { background: var(--surface-soft); color: var(--text); border-color: var(--border); }
+.settings-jump .icon, .provider-add .icon, .provider-find .icon { width: 15px; height: 15px; }
+.settings-body > [tabindex] { scroll-margin-block: 12px; }
+.settings-body > [tabindex]:focus-visible { outline: 2px solid var(--focus); outline-offset: 4px; }
+.provider-list:not(:has(.provider-row)) .provider-add { color: var(--accent-text); background: var(--primary-soft); border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); }
 .settings-close { display: inline-grid; place-items: center; flex: none; width: 28px; height: 28px; padding: 0; border-color: transparent; background: transparent; color: var(--muted); border-radius: var(--r-sm); }
 .settings-close .icon { width: 15px; height: 15px; }
 .settings-close:hover:not(:disabled) { border-color: transparent; background: var(--hover); color: var(--text); }
@@ -1206,7 +1229,8 @@ dialog button:not([class]):hover:not(:disabled), .dialog-buttons button:not(.pri
 .model-picker { display: flex; gap: 6px; }
 .model-picker select { flex: 1; min-width: 0; }
 .model-picker input { flex: 1; min-width: 0; }
-.form-note { font-size: 12.5px; color: var(--muted); white-space: pre-wrap; }
+.form-note { font-size: 12.5px; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+.form-note:empty { display: none; }
 /* (a note that warns says so: one that reports what was found or done is not coloured as a warning) */
 .form-note.warn { color: var(--warn-text); }
 /* Settings, where OAIY runs the Agent on something else (ChatGPT, one of its AI providers): where that is chosen. */
@@ -1819,6 +1843,10 @@ button.stat-pill:hover:not(:disabled) {
   .chip { padding: 0 10px; }
   .chip:not(.toggle):not(.on-call) { max-width: 230px; overflow: hidden; text-overflow: ellipsis; }
 }
+@media (min-width: 901px) and (max-width: 980px) {
+  .topbar { gap: 5px; }
+  .topbar button.chip { padding-inline: 8px; }
+}
 
 @media (max-width: 900px) {
   body { font-size: 15px; }
@@ -1831,7 +1859,7 @@ button.stat-pill:hover:not(:disabled) {
   .brand { margin-right: 0; }
   .project-switch { flex: 1 1 auto; min-width: 88px; }
   .project-picker .combo-button { max-width: none; }
-  .project-picker .combo-pop { min-width: 0; width: min(320px, calc(100vw - 16px)); }
+  .project-picker .combo-pop { min-width: 0; width: min(320px, calc(100vw - 40px)); }
   .topbar.menu-open .actions {
     left: 0; right: 0; top: 100%; position-anchor: auto; min-width: 0; max-height: calc(100dvh - 64px); overflow-y: auto; border-radius: 0; border-width: 0 0 1px; padding: 8px;
   }
@@ -1861,12 +1889,17 @@ button.stat-pill:hover:not(:disabled) {
   /* On its own tab the terminal is never folded. */
   .terminal.folded .term-out { display: block; }
   .terminal.folded .term-line { display: flex; }
+  .term-head { cursor: default; }
   .term-toggle { display: none; }
   .center-main > * { display: none !important; }
 
   .tabs { display: flex; border-top: 1px solid var(--border); background: var(--panel); padding-bottom: env(safe-area-inset-bottom); }
   .tabs button { flex: 1; border: none; border-radius: 0; background: transparent; color: var(--muted); padding: 10px 0; min-height: 44px; font-size: 13.5px; font-weight: 600; }
   .tabs button.active { color: var(--accent-text); box-shadow: inset 0 2px 0 var(--accent); }
+  .tabs .icon { display: none; }
+  :root:not(.in-oaiy) .tabs button { display: flex; justify-content: center; align-items: center; gap: 6px; }
+  :root:not(.in-oaiy) .tabs button.active { background: var(--primary-soft); }
+  :root:not(.in-oaiy) .tabs .icon { display: block; width: 16px; height: 16px; }
   /* Above the tab bar. */
   .update-notice { right: 10px; bottom: calc(58px + env(safe-area-inset-bottom)); }
 
@@ -1893,8 +1926,24 @@ button.stat-pill:hover:not(:disabled) {
   .form-buttons, .dialog-buttons { flex-wrap: wrap; }
 }
 
-/* A phone: the status pills keep their lit dot (their words are in their tooltips), so the project's name has room. */
-@media (max-width: 520px) {
+@media (max-width: 520px) and (min-height: 500px) {
+  :root:not(.in-oaiy) .tabs button { flex-direction: column; gap: 4px; padding: 8px 0; font-size: 11.5px; }
+}
+@media (max-width: 620px) {
+  .settings-head { flex-wrap: wrap; gap: 4px; }
+  .settings-jump { order: 1; flex-basis: 100%; }
+  .settings-jump button { flex: 1 0 auto; padding-inline: 4px; gap: 4px; }
+  .settings-grid { gap: 8px; }
+  .settings-grid:has(.provider-find) .provider-list { flex-direction: row; flex-wrap: wrap; gap: 8px; }
+  .settings-grid:has(.provider-find) .provider-list button { flex: 1 0 auto; }
+  .model-picker { flex-direction: column; }
+  .model-picker select, .model-picker input { flex: auto; }
+}
+@media (max-width: 520px) and (max-height: 499px) {
+  :root:not(.in-oaiy) .tabs .icon { display: none; }
+}
+/* Switch to icons before the full set of status controls pushes Settings off a tablet. */
+@media (max-width: 830px) {
   /* (a flex box, not a grid: the words, hidden at no size, are not a row of their own that pushed the dot to the top,
      and a button's touch height does not stretch the circle into an oval) */
   .chip.toggle, .chip.on-call { flex: none; width: 30px; height: 30px; min-height: 0; padding: 0; font-size: 0; line-height: 0; display: inline-flex; align-items: center; justify-content: center; }
@@ -1904,10 +1953,17 @@ button.stat-pill:hover:not(:disabled) {
   .chip.toggle::before { position: absolute; top: 4px; right: 4px; width: 7px; height: 7px; box-shadow: 0 0 0 1.5px var(--panel); }
   .chip.toggle::after { content: ''; flex: none; width: 14px; height: 14px; background: currentColor; -webkit-mask: var(--glyph) center / contain no-repeat; mask: var(--glyph) center / contain no-repeat; }
   .chip.toggle.phone { --glyph: var(--phone-glyph); }
+  .chip.toggle.phone.pairing { --glyph: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round'%3E%3Crect x='2' y='4' width='20' height='14' rx='2'/%3E%3Cpath d='M12 18v3m-4 0h8'/%3E%3C/svg%3E"); }
   .chip.toggle:not(.phone) { --glyph: var(--globe-glyph); }
   .chip.toggle.think { --glyph: var(--think-glyph); }
   /* (the Instructions chip gives way, so the project keeps its name: its dialog is in the project menu, Instructions…) */
   .chip.toggle.instr { display: none; }
+}
+
+@media (max-width: 380px) {
+  .topbar { gap: 4px; padding-inline: 6px; }
+  .topbar .brand, .topbar .project-icon { display: none; }
+  .project-picker .combo-button { gap: 4px; padding-inline: 6px; }
 }
 
 /* Narrower still: the model's chip is its spark alone (which provider and model is in its tooltip, and in Settings),
@@ -2296,7 +2352,8 @@ select.chip.model.pick[data-state='offline'] { --dot: var(--muted); color: var(-
 .phone-callbacks[hidden] { display: none; }
 
 /* ---------- inside OAIY's window: the dashboard's page, with its header height ---------- */
-.in-oaiy .brand { display: none; }
+:is(.in-oaiy, .in-workspace) .brand { display: none; }
+.in-workspace .topbar { min-height: 44px; padding-block: 5px; }
 /* (The bar is right under the window's 48 px header, whose title starts 30 px in from the page's left edge, 24 px
    in a window of 1240 px or less, where OAIY's sidebar is its narrow strip and this page is under 1167 px wide:
    the bar's first item starts on that line, so "Agent" above and the project below share a left edge. A page of

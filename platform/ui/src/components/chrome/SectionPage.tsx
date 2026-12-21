@@ -86,7 +86,8 @@ export default function SectionPage({
   return (
     <div className={nav ? 'oaiy-page has-nav' : 'oaiy-page'} data-testid={testId}>
       {nav}
-      <div className={fill ? 'oaiy-page-main fill' : 'oaiy-page-main'}>
+      {/* Each settings page starts at the top. Keep the subnav mounted to preserve focus and its horizontal scroll. */}
+      <div key={typeof title === 'string' ? title : undefined} className={fill ? 'oaiy-page-main fill' : 'oaiy-page-main'}>
         <header className="oaiy-page-head">
           <div className="oaiy-page-titles">
             <span className="oaiy-kicker">{group}</span>

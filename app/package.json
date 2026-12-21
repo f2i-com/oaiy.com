@@ -17,6 +17,7 @@
     "preview": "vite preview",
     "start": "npm run build && vite preview",
     "build:desktop": "node scripts/fetch-softn.mjs --ensure && npm run build",
+    "build:site": "node scripts/fetch-softn.mjs --ensure && npm run build -- --base /agent/ --outDir ../platform/ui/dist/agent",
     "desktop": "tauri dev",
     "desktop:build": "tauri build",
     "desktop:portable": "node scripts/desktop-portable.mjs",

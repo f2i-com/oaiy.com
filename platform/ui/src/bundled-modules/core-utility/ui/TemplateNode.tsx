@@ -91,7 +91,7 @@ function TemplateNode({ data }: TemplateNodeProps) {
 
   const collapsedPreview = (
     <div className="text-slate-600 dark:text-slate-400">
-      <span className="text-amber-700 dark:text-amber-400">{inputCount} vars</span>
+      <span className="text-amber-700 dark:text-amber-400">{inputCount} {inputCount === 1 ? 'input' : 'inputs'}</span>
       {templateVariables.length > 0 && (
         <span className="ml-1 text-[10px] font-mono">{`{{${templateVariables[0]}}}`}</span>
       )}

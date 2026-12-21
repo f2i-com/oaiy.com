@@ -18,3 +18,27 @@
 # new build (src/pwa/swCore.ts), and a copy kept by a CDN or the HTTP cache would hide one.
 /sw.js
   Cache-Control: no-cache
+
+/assets/*
+  Cross-Origin-Embedder-Policy: credentialless
+/workspace.html
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: credentialless
+  Content-Security-Policy: frame-ancestors 'self'
+/app.html
+  Cross-Origin-Embedder-Policy: credentialless
+  Content-Security-Policy: frame-ancestors 'self'
+/agent/*
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: credentialless
+/agent/sw.js
+  Cache-Control: no-cache
+/agent/softn/*
+  Access-Control-Allow-Origin: *
+  Cross-Origin-Resource-Policy: cross-origin
+/agent/webpage/*
+  Access-Control-Allow-Origin: *
+  Cross-Origin-Resource-Policy: cross-origin
+/agent/modelview/*
+  Access-Control-Allow-Origin: *
+  Cross-Origin-Resource-Policy: cross-origin

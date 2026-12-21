@@ -63,6 +63,20 @@ export function startTheme(inOaiy: boolean): void {
     };
     return;
   }
+  if (window.frameElement?.hasAttribute('data-oaiy-workspace')) {
+    const sync = () => {
+      try {
+        apply(localStorage.getItem('oaiy_theme') === 'light' ? 'light' : 'dark');
+      } catch {
+        apply('dark');
+      }
+    };
+    sync();
+    window.addEventListener('storage', event => {
+      if (!event.key || event.key === 'oaiy_theme') sync();
+    });
+    return;
+  }
   const light = window.matchMedia?.('(prefers-color-scheme: light)');
   current = light?.matches ? 'light' : 'dark';
   apply(current);

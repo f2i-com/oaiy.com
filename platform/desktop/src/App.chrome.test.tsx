@@ -283,6 +283,7 @@ describe('the dashboard’s frame while OAIY is not answering', () => {
       for (let i = 0; i < 3; i++) await act(async () => new Promise<void>((r) => requestAnimationFrame(() => r())));
       // The section is the name now, and its pages are the tabs beside it (the first is open).
       expect(title()).toBe('AI Receptionist');
+      expect(parent.getAttribute('aria-current')).toBe('page');
       expect(host.textContent).toContain('Plugin screen receptionist');
       const tabs = Array.from(host.querySelectorAll('.topbar .seg-tabs.is-folded [role=tab]'));
       expect(tabs.length).toBeGreaterThan(1);
@@ -309,6 +310,35 @@ describe('the dashboard’s frame while OAIY is not answering', () => {
     await act(async () => tablist.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true })));
     await settle();
     expect(tabs().map((t) => t.getAttribute('aria-selected'))).toEqual(['true', 'false', 'false']);
+  });
+
+  it('links each header tab to the current panel and keeps focus on the selected tab after cancelling a page change', async () => {
+    const { markUnsaved, forgetUnsaved } = await import('./unsavedChanges');
+    await go('settings');
+    const panel = host.querySelector('[role="tabpanel"]')!;
+    const selected = () => host.querySelector<HTMLButtonElement>('.topbar [aria-selected="true"]')!;
+    expect(panel.getAttribute('aria-labelledby')).toBe(selected().id);
+    expect(selected().getAttribute('aria-controls')).toBe(panel.id);
+    const next = async () => {
+      await act(async () => selected().dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })));
+      await settle();
+      await act(async () => new Promise<void>((r) => requestAnimationFrame(() => r())));
+    };
+    selected().focus();
+    markUnsaved('settings-test', true, 'settings');
+    vi.stubGlobal('confirm', () => false);
+    try {
+      await next();
+      expect(selected().id).toBe('tab-settings');
+      expect(document.activeElement).toBe(selected());
+      vi.stubGlobal('confirm', () => true);
+      await next();
+      expect(selected().id).toBe('tab-backup');
+      expect(document.activeElement).toBe(selected());
+      expect(panel.getAttribute('aria-labelledby')).toBe(selected().id);
+    } finally {
+      forgetUnsaved();
+    }
   });
 
   it('mounts exactly one EmbeddedPage per embedded view with no duplicate React keys across re-renders', async () => {

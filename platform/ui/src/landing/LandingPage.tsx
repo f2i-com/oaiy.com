@@ -1,122 +1,113 @@
-/**
- * LandingPage — the marketing root at `/`.
- *
- * The page is the app's own design system worn as a front door: Prism Lab dark
- * / Paper Circuit light, one grotesque carrying the display voice through
- * weight and tracking, JetBrains Mono reserved for machine facts (node ids,
- * ports, endpoints, run status), and the dot-grid canvas as the ground. Colour
- * is keyed the way the app keys it — by node family — so a section about
- * image nodes is magenta because image nodes ARE magenta on the canvas.
- *
- * What it says is what is true of the product today, and what is not is said
- * where it matters: the flow editor runs in a browser; the Agent, OAIY's own
- * engines and the phone receptionist are OAIY Desktop's (Windows, Linux and Macs with Apple silicon); the
- * engines and the Aokie plugin are not in the installer yet. The screenshots are of
- * OAIY Desktop, with demo data. Nothing on the page makes a request, looks for a
- * desktop, or asks GitHub anything (see components/DownloadDesktop.tsx).
- *
- * The one thing allowed to move is the example flow, and it moves once: on load
- * the graph runs exactly like a flow does in the app — each node lights up in
- * turn, the Condition takes its False branch and the graph regenerates, then
- * the second pass passes. That is what the product does, so it is the thing
- * the page shows first. Everything else on the page holds still.
- *
- * Theme/accent are shared with the app via ThemeContext (same localStorage
- * keys), so a returning user sees the landing in whatever theme they last
- * chose. No app boot runs here (see landing/main.tsx).
- */
+import { useRef, useState } from 'react';
+import { ArrowRight, ArrowUpRight, Bot, CalendarDays, Expand, MonitorDown, Phone, Workflow, X } from 'lucide-react';
 import SiteNav, { REPO_URL } from './SiteNav';
+import Signal from './Signal';
 import DownloadDesktop from '../components/DownloadDesktop';
 import { SCREENSHOTS, type Screenshot } from './screenshots';
 import { privacyCopy } from './privacy';
 import { backendBaseUrl } from '../lib/sharingPrefs';
 
-const APP_URL = 'app.html';
+const AGENT = 'workspace.html#agent';
+const FLOWS = 'workspace.html#flows';
 
 export default function LandingPage() {
   return (
-    <div
-      className="oaiy-site min-h-screen w-full"
-      style={{ backgroundColor: 'rgb(var(--color-bg-primary))', color: 'rgb(var(--color-text-primary))' }}
-    >
+    <div className="oaiy-site min-h-screen w-full">
       <SiteNav page="overview" />
       <main id="main-content">
-        <Hero />
-        <Engines />
-        <Why />
-        <Screens />
-        <Flows />
-        <Palette />
+        <section id="top" className="oaiy-hero">
+          <div className="site-width home-intro">
+            <div className="home-copy">
+              <p className="oaiy-kicker">Orchestrate AI Yourself</p>
+              <h1 className="lp-h1">Build with Agent.<br /><em>Run with Flows.</em></h1>
+              <p className="lp-lede">Write code, preview apps and turn repeatable tasks into visual workflows. Bring your own model and work right in your browser.</p>
+              <div className="home-actions">
+                <a href={AGENT} className="btn btn-primary btn-lg"><Bot size={19} /> Open Agent <ArrowRight size={16} /></a>
+                <a href={FLOWS} className="btn btn-secondary btn-lg"><Workflow size={19} /> Open Flows</a>
+              </div>
+              <p className="home-note">Open source <span>·</span> No OAIY account required</p>
+            </div>
+            <Signal />
+          </div>
+        </section>
+        <Tour />
         <HowItWorks />
         <Compare />
         <Privacy />
         <Desktop />
-        <FinalCta />
       </main>
       <Footer />
     </div>
   );
 }
 
-/** A screenshot, at the size it is, with its description. */
-function Shot({ shot, eager = false }: { shot: Screenshot; eager?: boolean }) {
+const examples = [
+  { name: 'Agent', icon: Bot, shot: SCREENSHOTS.agent, href: AGENT, action: 'Open Agent',
+    title: 'From a question to working code',
+    text: 'Ask Agent to compare temperatures across five cities. Follow the Python script, inspect the terminal output and check the report against your data.' },
+  { name: 'Flows', icon: Workflow, shot: SCREENSHOTS.flows, href: FLOWS, action: 'Open Flows',
+    title: 'One workflow for every photo',
+    text: 'Connect steps to remove a background, upscale the result and write a caption. Run the same flow on the next photo.' },
+  { name: 'Receptionist', icon: Phone, shot: SCREENSHOTS.call, href: 'desktop.html#capabilities', action: 'Explore Desktop',
+    title: 'Take a booking over the phone',
+    text: 'With OAIY Desktop, Aokie and a paired phone, the receptionist can check opening hours and suggest a time while the caller is on the line.' },
+  { name: 'Calendar', icon: CalendarDays, shot: SCREENSHOTS.calendar, href: 'desktop.html#capabilities', action: 'Explore Desktop',
+    title: 'Review the week before you confirm',
+    text: 'See appointment requests alongside your schedule in OAIY Desktop. Confirm or decline a booking and keep the details with the contact.' },
+];
+
+function Shot({ shot }: { shot: Screenshot }) {
+  return <img src={shot.src} width={shot.width} height={shot.height} alt={shot.alt} className="oaiy-shot" decoding="async" />;
+}
+
+function Tour() {
+  const [index, setIndex] = useState(0);
+  const example = examples[index];
+  const zoom = useRef<HTMLDialogElement>(null);
   return (
-    <img
-      src={shot.src}
-      width={shot.width}
-      height={shot.height}
-      alt={shot.alt}
-      className="oaiy-shot"
-      loading={eager ? 'eager' : 'lazy'}
-      decoding="async"
-    />
+    <section id="capabilities" className="site-width home-tour" aria-label="OAIY Desktop tour">
+      <div className="tour-top">
+        <div className="tour-choices" role="group" aria-label="Choose a desktop example">
+          {examples.map(({ name, icon: Icon }, i) => (
+            <button key={name} type="button" aria-pressed={index === i} onClick={() => setIndex(i)}>
+              <Icon size={17} />{name}
+            </button>
+          ))}
+        </div>
+        <span className="tour-label">OAIY Desktop</span>
+        <button className="tour-zoom" type="button" onClick={() => zoom.current?.showModal()} aria-label="Enlarge preview">
+          <Expand size={16} />
+        </button>
+      </div>
+      <div className="tour-caption" aria-live="polite">
+        <div><h2>{example.title}</h2><p>{example.text}</p></div>
+        <a href={example.href}>{example.action} <ArrowUpRight size={16} /></a>
+      </div>
+      <button type="button" className="tour-image" aria-label={`Enlarge OAIY Desktop preview. ${example.shot.alt}`} onClick={() => zoom.current?.showModal()}>
+        {examples.map(({ shot }, i) => <span key={shot.src} hidden={i !== index}><Shot shot={shot} /></span>)}
+      </button>
+      <dialog className="tour-modal" aria-label={`OAIY Desktop · ${example.name}`} ref={zoom}
+        onClick={e => { if (e.target === e.currentTarget) zoom.current?.close(); }}>
+        <button type="button" aria-label="Close preview" onClick={() => zoom.current?.close()}><X size={22} /></button>
+        <Shot shot={example.shot} />
+      </dialog>
+    </section>
   );
 }
 
-/* ------------------------------------------------------------------ */
-/* Hero                                                                */
-/* ------------------------------------------------------------------ */
-
-function Hero() {
+function HowItWorks() {
   return (
-    <section id="top" className="oaiy-hero">
-      <div className="relative mx-auto max-w-6xl px-5 pt-12 sm:px-8 sm:pt-20 lg:pt-24">
-        <div className="oaiy-hero-copy">
-          <p className="oaiy-kicker">ORCHESTRATE AI YOURSELF / OPEN SOURCE</p>
-          <h1 className="lp-reveal lp-h1" style={{ animationDelay: '60ms' }}>
-            Less prompting.<br /><em>More possibilities.</em>
-          </h1>
-          <p
-            className="lp-reveal lp-lede mt-6"
-            style={{ animationDelay: '140ms' }}
-          >
-            OAIY is an AI agent and flow builder. Draw flows in your browser with the AI you already use.
-            Install OAIY Desktop to work with an agent, run models on your own machine and answer your business phone.
-          </p>
-          <div className="lp-reveal mt-8 flex flex-wrap items-start gap-3" style={{ animationDelay: '220ms' }}>
-            <a href={APP_URL} className="btn btn-primary btn-lg">
-              Open the app
-              <ArrowRight />
-            </a>
-            <DownloadDesktop variant="hero" />
-          </div>
-          <ul
-            className="lp-reveal mt-5 flex flex-wrap gap-x-5 gap-y-1.5 text-sm"
-            style={{ animationDelay: '300ms', color: 'rgb(var(--color-text-tertiary))' }}
-          >
-            <li className="inline-flex items-center gap-1.5"><CheckIcon /> Flow editor in your browser</li>
-            <li className="inline-flex items-center gap-1.5"><CheckIcon /> No sign-up</li>
-            <li className="inline-flex items-center gap-1.5"><CheckIcon /> Keys stay on your device</li>
-          </ul>
-        </div>
-
-        <div className="oaiy-workbench lp-reveal mt-12 sm:mt-16" style={{ animationDelay: '380ms' }}>
-          <div className="oaiy-workbench-header"><span>THE AGENT / 01</span><span>OAIY Desktop</span></div>
-          <Shot shot={SCREENSHOTS.agent} eager />
-          <div className="oaiy-workbench-footer"><strong>Work with an agent.</strong><span>It plans the steps, writes and runs code, and shows a live preview, with your files, an editor and a terminal in one window.</span><a href="desktop.html">About OAIY Desktop ↗</a></div>
-        </div>
+    <Section id="how" title="Start in your browser" sub="OAIY is an AI agent and flow builder. Switch between the two without closing your project.">
+      <ol className="home-steps">
+        <li><h3>Open a project</h3><p>In <a href={AGENT}>Agent</a>, start with the welcome project or import your own files. Use the editor and terminal to try code in the sandbox.</p></li>
+        <li><h3>Choose your model</h3><p>Add a provider in the tool’s settings. Connect a local model or use your own API key. A self-hosted server needs to allow browser requests from this site.</p></li>
+        <li><h3>Build a reusable flow</h3><p>Open <a href={FLOWS}>Flows</a> to connect inputs, models and outputs on a canvas. Try the sample flow without a key, then change a step and run it again.</p></li>
+      </ol>
+      <div className="oaiy-workbench">
+        <div className="oaiy-graph-scroll" role="region" aria-label="Example image review flow" tabIndex={0}><HeroGraph /></div>
       </div>
-    </section>
+      <p className="lp-note mt-4">In this example, a vision model checks a generated image. If the check fails, the flow tries again.</p>
+    </Section>
   );
 }
 
@@ -342,221 +333,21 @@ function NodeGlyph({ icon }: { icon: 'image' | 'brain' | 'branch' | 'check' }) {
   }
 }
 
-/* ------------------------------------------------------------------ */
-/* Engines                                                             */
-/* ------------------------------------------------------------------ */
-
-const ENGINES = [
-  "OAIY's own engines (Desktop)", 'Ollama', 'LM Studio', 'llama.cpp', 'vLLM', 'ComfyUI',
-  'OpenAI', 'Anthropic', 'Any OpenAI-compatible server', 'Any HTTP endpoint',
-];
-
-function Engines() {
-  return (
-    <section className="lp-engines" aria-label="Supported AI engines">
-      <div className="mx-auto flex max-w-6xl flex-col gap-4 px-5 sm:px-8 lg:flex-row lg:items-center lg:gap-10">
-        <p className="lp-engines-lead">Talks to OAIY's engines and the AI you already use</p>
-        <ul className="flex flex-wrap gap-2">
-          {ENGINES.map((name) => (
-            <li key={name} className="lp-engine">{name}</li>
-          ))}
-        </ul>
-      </div>
-    </section>
-  );
-}
-
-/* ------------------------------------------------------------------ */
-/* Why                                                                 */
-/* ------------------------------------------------------------------ */
-
-function Why() {
-  const items = [
-    {
-      tone: 'var(--accent-primary)',
-      title: 'An agent that does the work',
-      body: "Give it a task in a project. It plans the steps, works through them one at a time, checks each one and shows every tool it used. It writes and runs code and builds web pages and apps with a live preview. With OAIY's engines it also makes pictures, video, speech, music and 3D models.",
-    },
-    {
-      tone: 'var(--signal-green)',
-      title: 'Flows you can see',
-      body: 'Draw the logic: models, tools, conditions, loops. Watch data move through, run it, and reuse it as a macro or a subflow. In OAIY Desktop a flow can be a tool the Agent uses, and a flow can hand a task to the Agent.',
-    },
-    {
-      tone: 'var(--signal-cyan)',
-      title: 'A receptionist for your phone',
-      body: "The AI Receptionist answers your business's calls and texts, books appointments as requests you confirm, and remembers the people who get in touch. It needs OAIY Desktop and your phone connected over Bluetooth, through the Aokie plugin. The plugin is for Windows and is not published for download yet.",
-    },
-    {
-      tone: 'var(--signal-amber)',
-      title: 'Models on your own machine',
-      body: "OAIY's own engines run language, image, video and speech models on your computer. They run on a graphics card of any make, through WebGPU; language models also run on the CPU. The engines are not in the installer yet.",
-    },
-  ];
-  return (
-    <Section
-      id="why"
-      title="One app for the work, the flows and the phone"
-      sub="The Agent, the flow editor and the receptionist are parts of one app, and they use the same models."
-    >
-      <dl className="lp-defs">
-        {items.map((it) => (
-          <div key={it.title} className="lp-def" style={{ ['--tone' as string]: it.tone }}>
-            <dt>{it.title}</dt>
-            <dd>{it.body}</dd>
-          </div>
-        ))}
-      </dl>
-    </Section>
-  );
-}
-
-/* ------------------------------------------------------------------ */
-/* Screens                                                             */
-/* ------------------------------------------------------------------ */
-
-function Screens() {
-  const shots: { shot: Screenshot; title: string; body: string }[] = [
-    { shot: SCREENSHOTS.flows, title: 'Flows', body: "The flow editor, with OAIY's models as nodes. This one removes a photo's background, upscales it and writes a caption." },
-    { shot: SCREENSHOTS.call, title: 'A call', body: "The receptionist's side of a phone call, as it happens." },
-    { shot: SCREENSHOTS.calendar, title: 'The calendar', body: 'Bookings that calls and texts bring in wait for you to confirm.' },
-  ];
-  return (
-    <section id="see" className="lp-section scroll-mt-20" style={{ ['--tone' as string]: 'var(--signal-magenta)' }}>
-      <div className="mx-auto max-w-6xl px-5 sm:px-8">
-        <div className="lp-rail">
-          <h2 className="lp-h2">The rest of OAIY Desktop</h2>
-          <p className="lp-rail-sub">Screenshots of a demo setup: the business, the people and their numbers are made up.</p>
-        </div>
-        <div className="lp-shots">
-          {shots.map(({ shot, title, body }) => (
-            <figure key={title} className="lp-shot">
-              <Shot shot={shot} />
-              <figcaption><strong>{title}</strong>{body}</figcaption>
-            </figure>
-          ))}
-        </div>
-      </div>
-    </section>
-  );
-}
-
-/* ------------------------------------------------------------------ */
-/* Flows: the example                                                  */
-/* ------------------------------------------------------------------ */
-
-function Flows() {
-  return (
-    <Section
-      id="flows"
-      title="The logic is the diagram"
-      sub="Drag nodes, wire typed handles, and watch data move through. Conditions, loops, macros and subflows are all things you draw, not things you configure."
-      tone="var(--signal-green)"
-    >
-      <div className="oaiy-workbench">
-        <div className="oaiy-workbench-header"><span>THE CANVAS / 02</span><span>Example workflow</span></div>
-        <div className="oaiy-graph-scroll" role="region" aria-label="Image review workflow diagram, scroll horizontally on small screens" tabIndex={0}><HeroGraph /></div>
-        <div className="oaiy-workbench-footer"><strong>Generate. Review. Refine.</strong><span>An image meets a vision model. A condition decides what happens next.</span><a href={APP_URL}>Build your own ↗</a></div>
-      </div>
-      <p className="lp-note mt-5">
-        With OAIY Desktop the image and language models are OAIY's own, as nodes of their own. In the browser the same steps are Service Call nodes pointed at your own provider.
-      </p>
-    </Section>
-  );
-}
-
-/* ------------------------------------------------------------------ */
-/* Palette — the app's node catalogue, drawn the way the app draws it  */
-/* ------------------------------------------------------------------ */
-
-/**
- * Families and node ids come straight from `src/bundled-modules/*` — each
- * family's swatch is the module's declared colour, mapped onto the design
- * system's signal palette exactly as the canvas maps it.
- */
-const FAMILIES: { name: string; tone: string; body: string; nodes: string[] }[] = [
-  { name: 'AI', tone: 'var(--accent-primary)', body: 'Chat, vision and raw requests against local or cloud models. Stream tokens, template prompts, fan out across providers. In OAIY Desktop, hand a task to the Agent.', nodes: ['ai_llm', 'ask_agent'] },
-  { name: 'Browser', tone: 'var(--signal-cyan)', body: "Fetch pages, drive sessions, and extract text, links, contacts, images, JSON-LD and metadata. Sessions run in OAIY Desktop's browser.", nodes: ['browser_page', 'browser_extract', 'browser_action', 'browser_request', 'browser_session'] },
-  { name: 'Image and 3D', tone: 'var(--signal-magenta)', body: 'Generate, resize, view and save images, remove backgrounds, upscale, make a 3D model from a picture, and drive whole ComfyUI graphs from one node.', nodes: ['image_gen', 'image_resize', 'image_view', 'image_save', 'background_removal', 'image_upscale', 'model_3d'] },
-  { name: 'Audio', tone: 'var(--signal-green)', body: 'Speech in both directions, music and sound effects, and append and fade edits.', nodes: ['text_to_speech', 'speech_to_text', 'music_gen', 'sound_effect', 'audio_append', 'audio_fade'] },
-  { name: 'Video', tone: 'var(--signal-amber)', body: 'Generate, caption, cut, stack and mix video in the browser with ffmpeg.wasm. No uploads.', nodes: ['video_gen', 'video_captions', 'video_append', 'video_pip', 'audio_mixer'] },
-  { name: 'Flow control', tone: 'var(--signal-amber)', body: 'Branch on real data, loop over lists, and package subgraphs as macros and subflows.', nodes: ['condition', 'loop_start', 'loop_end', 'macro', 'subflow', 'output'] },
-  { name: 'Files and data', tone: 'var(--signal-green)', body: 'Read and write files, chunk long text, and query a built-in SQLite database.', nodes: ['file_read', 'file_write', 'text_chunker', 'database_query'] },
-  { name: 'Inputs, services and code', tone: 'var(--signal-cyan)', body: 'Take text, files and media in; call any registered endpoint; drop into JavaScript when a node does not exist yet.', nodes: ['input_text', 'input_file', 'service_call', 'logic_block', 'template'] },
-];
-
-function Palette() {
-  return (
-    <Section
-      id="capabilities"
-      title="One palette, the whole pipeline"
-      sub="Language models are the start. The palette holds enough nodes for a single flow to browse, generate, listen, decide and write."
-    >
-      <div className="lp-palette">
-        {FAMILIES.map((f) => (
-          <div key={f.name} className="lp-family" style={{ ['--tone' as string]: f.tone }}>
-            <div className="lp-family-head">
-              <span className="lp-swatch" aria-hidden="true" />
-              <h3>{f.name}</h3>
-            </div>
-            <p>{f.body}</p>
-            <ul className="lp-nodes" aria-label={`${f.name} nodes`}>
-              {f.nodes.map((n) => (
-                <li key={n}>{n}</li>
-              ))}
-            </ul>
-          </div>
-        ))}
-      </div>
-    </Section>
-  );
-}
-
-/* ------------------------------------------------------------------ */
-/* How it works                                                        */
-/* ------------------------------------------------------------------ */
-
-function HowItWorks() {
-  const steps = [
-    { title: 'Open the flow editor', body: 'It runs in your browser, so there is nothing to install and no account to make. The first-run wizard wires a starter chat flow in three clicks.' },
-    { title: 'Bring your own AI', body: 'Add Ollama, LM Studio, ComfyUI, OpenAI, Anthropic or any HTTP endpoint as a Service and test the connection in place. Keys stay on your device.' },
-    { title: 'Install OAIY Desktop for the rest', body: "For the Agent, OAIY's own models and the phone receptionist, install OAIY Desktop on Windows, Linux or a Mac with Apple silicon (Linux is newer and less tested). Flows move between the two as files." },
-  ];
-  return (
-    <Section id="how" title="From a blank canvas to a running flow">
-      <ol className="lp-steps">
-        {steps.map((s, i) => (
-          <li key={s.title} className="lp-step">
-            <span className="lp-step-n" aria-hidden="true">{i + 1}</span>
-            <h3>{s.title}</h3>
-            <p>{s.body}</p>
-          </li>
-        ))}
-      </ol>
-    </Section>
-  );
-}
-
-/* ------------------------------------------------------------------ */
-/* Browser or Desktop                                                  */
-/* ------------------------------------------------------------------ */
-
-const COMPARISON: { what: string; browser: string; desktop: string; muted?: boolean }[] = [
-  { what: 'The flow editor', browser: 'Yes', desktop: 'Yes' },
-  { what: 'Your own AI: Ollama, LM Studio, OpenAI, Anthropic, any endpoint', browser: 'Yes, called straight from the page', desktop: 'Yes' },
-  { what: "OAIY's own models: language, image, video and speech", browser: 'No', desktop: 'Yes, on your computer (a graphics card for most)', muted: true },
-  { what: 'The Agent: projects, code and a live preview', browser: 'Runs inside OAIY Desktop', desktop: 'Yes', muted: true },
-  { what: 'The AI Receptionist', browser: 'No', desktop: 'Yes, with the Aokie plugin and your phone', muted: true },
-  { what: 'Browser automation and Python services', browser: 'No', desktop: 'Yes', muted: true },
-  { what: 'Installing', browser: 'Nothing to install; the editor can be installed as an app', desktop: 'Windows, and Linux (newer, less tested)' },
+const COMPARISON = [
+  { what: 'Agent', browser: 'Projects, code, terminal and live preview', desktop: 'The same tools plus access to desktop services' },
+  { what: 'Flows', browser: 'Build and run flows in this browser', desktop: 'Run history, command line and Agent tools' },
+  { what: 'AI providers', browser: 'Local or cloud endpoints that accept browser requests', desktop: 'Local engines and external providers' },
+  { what: 'Local models', browser: 'Connect to a running model server', desktop: 'Download and run language, image, video and speech models' },
+  { what: 'Phone and calendar', browser: 'Requires Desktop', desktop: 'Receptionist with Aokie and a paired phone on Windows' },
+  { what: 'Storage', browser: 'This browser profile on this device', desktop: 'Desktop app data on your computer' },
 ];
 
 function Compare() {
   return (
     <Section
       id="compare"
-      title="In your browser, and with OAIY Desktop"
-      sub="The flow editor works anywhere. The rest runs on your computer, so it needs the desktop app."
+      title="Web or desktop?"
+      sub="Agent and Flows work in both. Desktop adds local engines and tools that need access to your computer."
       tone="var(--signal-cyan)"
     >
       <div className="lp-compare-wrap">
@@ -573,7 +364,7 @@ function Compare() {
             {COMPARISON.map((row) => (
               <tr key={row.what}>
                 <th scope="row">{row.what}</th>
-                <td data-label="In your browser" className={row.muted ? 'no' : undefined}>{row.browser}</td>
+                <td data-label="In your browser">{row.browser}</td>
                 <td data-label="With OAIY Desktop">{row.desktop}</td>
               </tr>
             ))}
@@ -581,7 +372,7 @@ function Compare() {
         </table>
       </div>
       <p className="lp-note mt-5">
-        A model server you run yourself has to allow requests from a web page (CORS). The engines and the Aokie plugin are not in the installer yet.
+        Browser and desktop projects have separate storage. Export a copy before clearing site data or moving to another device.
       </p>
     </Section>
   );
@@ -621,135 +412,39 @@ function Privacy() {
 /* ------------------------------------------------------------------ */
 
 function Desktop() {
-  const features = [
-    { title: 'The Agent', body: 'Projects with files, an editor, a terminal and a live preview, and an agent that plans the work and shows every step.' },
-    { title: "OAIY's engines", body: 'Language, image, video, speech, music and 3D models on your own hardware, and their nodes in the flow editor. The engines are not in the installer yet.' },
-    { title: 'The AI Receptionist', body: "Calls, texts, a calendar and contacts for your business phone line, through the Aokie plugin, with your phone connected over Bluetooth." },
-    { title: 'Plugins and connections', body: 'Aokie connects a phone. FormLogic connects your apps. Plugins run on your computer, and the Agent can set them up with you.' },
-  ];
   return (
-    <Section
-      id="desktop"
-      title="OAIY Desktop: all of it, on your computer"
-      sub="A window and a tray icon, for Windows, Linux and Macs with Apple silicon (Linux is newer and less tested). The flow editor in your browser can use it too."
-      tone="var(--accent-secondary)"
-    >
-      <div className="grid gap-8 lg:grid-cols-[1fr_1fr] lg:items-start">
-        <div className="lp-window">
-          <div className="lp-window-bar">
-            <span className="lp-window-file">how the two halves talk</span>
-          </div>
-          <div className="lp-canvas lp-procs bg-dotgrid">
-            <ProcessCard tone="var(--accent-primary)" where="In your browser" title="OAIY web app" body="The flow editor: the canvas, the palette, ffmpeg.wasm media, HTTP service calls, the Zipp sandbox." />
-            <div className="lp-proc-link" aria-hidden="true">
-              <span className="lp-proc-wire" />
-              <span className="lp-proc-addr">http://127.0.0.1:17972</span>
-              <span className="lp-proc-wire" />
-            </div>
-            <ProcessCard tone="var(--accent-secondary)" where="On your computer" title="OAIY Desktop" body="The Agent, flows, OAIY's engines, plugins and the receptionist, in a window with a tray icon." />
-            <p className="lp-proc-note">
-              The flow editor looks for <code>/api/health</code> on your own computer when it opens. This page does not. If the desktop answers, its services appear in the palette.
-            </p>
-          </div>
-        </div>
-
-        <div>
-          <dl className="lp-defs lp-defs-tight">
-            {features.map((f) => (
-              <div key={f.title} className="lp-def" style={{ ['--tone' as string]: 'var(--accent-secondary)' }}>
-                <dt>{f.title}</dt>
-                <dd>{f.body}</dd>
-              </div>
-            ))}
-          </dl>
-          <div className="mt-8 flex flex-wrap items-center gap-3">
-            <a href="desktop.html" className="btn btn-primary btn-md">
-              About OAIY Desktop
-            </a>
-            <span className="text-sm" style={{ color: 'rgb(var(--color-text-tertiary))' }}>
-              For Windows, Linux and Macs with Apple silicon (Linux: AppImage and .deb, newer and less tested)
-            </span>
-          </div>
-        </div>
+    <Section id="why" title="Run models on your own computer" sub="OAIY Desktop brings Agent and Flows together with local engines, services and connections.">
+      <div id="desktop" className="home-desktop">
+        <MonitorDown size={30} />
+        <h3>OAIY Desktop</h3>
+        <p>For Windows, Linux and Macs with Apple silicon. The Linux packages are newer and less tested than the Windows installers.</p>
+        <DownloadDesktop variant="primary" />
+        <p>The installer includes the engines. Download models as you need them. WebGPU supports a graphics card of any make, and language models can also run on the CPU.</p>
+        <p>Connect apps like FormLogic or add the AI Receptionist on Windows with the separate Aokie plugin and a phone connected over Bluetooth.</p>
+        <a className="home-link" href="desktop.html">Installation and features <ArrowRight size={16} /></a>
       </div>
     </Section>
   );
 }
 
-function ProcessCard({ tone, where, title, body }: { tone: string; where: string; title: string; body: string }) {
-  return (
-    <div className="lp-proc" style={{ ['--tone' as string]: tone }}>
-      <span className="lp-proc-where">{where}</span>
-      <h3>{title}</h3>
-      <p>{body}</p>
-    </div>
-  );
-}
-
-/* ------------------------------------------------------------------ */
-/* Final CTA + footer                                                  */
-/* ------------------------------------------------------------------ */
-
-function FinalCta() {
-  return (
-    <section className="mx-auto max-w-6xl px-5 pb-20 pt-4 sm:px-8 sm:pb-28">
-      <div className="lp-cta bg-dotgrid">
-        <h2 className="lp-h2">Wire up your first flow.</h2>
-        <p className="lp-lede mt-4 max-w-lg">
-          No account, no cloud bill. Open the flow editor and have something running in the next five minutes, or install OAIY Desktop for the Agent and models of your own.
-        </p>
-        <div className="mt-8 flex flex-wrap items-start gap-3">
-          <a href={APP_URL} className="btn btn-primary btn-lg">
-            Open the app
-            <ArrowRight />
-          </a>
-          <DownloadDesktop variant="hero" />
-        </div>
-        <p className="mt-8 text-sm" style={{ color: 'rgb(var(--color-text-secondary))' }}>
-          OAIY is open source under Apache-2.0.{' '}
-          <a href={REPO_URL} target="_blank" rel="noopener noreferrer" className="lp-star-inline">
-            Star it on GitHub
-          </a>{' '}
-          if it is useful to you.
-        </p>
-      </div>
-    </section>
-  );
-}
-
 function Footer() {
   return (
-    <footer className="border-t" style={{ borderColor: 'rgb(var(--color-border-secondary))' }}>
-      <div className="mx-auto flex max-w-6xl flex-col items-center justify-between gap-4 px-5 py-8 sm:flex-row sm:px-8">
-        <a href="index.html" className="flex items-baseline gap-3" aria-label="OAIY home">
-          <span className="lp-wordmark">OAIY</span>
-          <span className="lp-tagline hidden sm:inline">Orchestrate AI Yourself</span>
-        </a>
-        <nav className="flex items-center gap-5 text-sm" style={{ color: 'rgb(var(--color-text-tertiary))' }} aria-label="Footer">
-          <a href={APP_URL}>Open app</a>
-          <a href="#capabilities">Palette</a>
-          <a href="#compare">Browser or Desktop</a>
-          <a href="#desktop">Desktop</a>
+    <footer className="home-footer">
+      <div className="site-width">
+        <a href="/" aria-label="OAIY home" className="lp-wordmark">OAIY</a>
+        <nav aria-label="Footer">
+          <a href={AGENT}>Agent</a>
+          <a href={FLOWS}>Flows</a>
+          <a href="desktop.html">Desktop</a>
+          <a href="#privacy">Privacy</a>
           <a href={REPO_URL} target="_blank" rel="noopener noreferrer">GitHub</a>
         </nav>
-        <p className="text-sm" style={{ color: 'rgb(var(--color-text-tertiary))' }}>
-          © 2026 oaiy.com, Apache-2.0
-        </p>
+        <span>© 2026 OAIY</span>
       </div>
     </footer>
   );
 }
 
-/* ------------------------------------------------------------------ */
-/* Layout                                                              */
-/* ------------------------------------------------------------------ */
-
-/**
- * A section is a heading rail beside its content: the heading and its one
- * paragraph sit left and stay put while the content scrolls on wide screens,
- * and stack above it on narrow ones. `tone` colours the rail's rule, which is
- * how a section says which part of the app it is about.
- */
 function Section({
   id, title, sub, tone, children,
 }: {
@@ -776,13 +471,6 @@ function Section({
 /* Icons                                                               */
 /* ------------------------------------------------------------------ */
 
-function ArrowRight() {
-  return (
-    <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
-      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M5 12h14m-6-6l6 6-6 6" />
-    </svg>
-  );
-}
 function CheckIcon() {
   return (
     <svg className="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">

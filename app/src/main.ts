@@ -88,17 +88,26 @@ const welcome = (inOaiy: boolean): Array<[string, string]> => [
     'README.md',
     `# Welcome to OAIY
 
-${inOaiy ? "A coding agent in OAIY's window, working on this computer." : 'A coding agent that lives entirely in this browser tab.'}
+Try the weather example in Terminal. You can run it without AI.
 
-- **Files** are stored ${inOaiy ? "in this window's own storage on this computer" : 'in this browser'} (OPFS). Open a folder from disk, import a .zip, or start here.
-- **Code runs on the Zipp VM** in a Web Worker: JavaScript and Python, with no access to anything
-  but this project and what the network gate allows.
-- **The terminal** below is an emulated shell on the same sandbox — try \`ls\`, \`cat data/weather.csv | sort -t, -k2 -n\`,
-  \`python hello.py\`, or \`help\`.
+- \`python hello.py\` calculates the mean temperature.
+- \`node hello.js\` finds the warmest city.
+
+Edit \`data/weather.csv\`, then run either command again.
+
+## Work with the Agent
+
 ${inOaiy
-  ? "- **The agent** (right) runs on the model OAIY's Settings → Agent chooses: on OAIY's engine, the menu at the top chooses the model."
-  : '- **The agent** (right) uses any model: a local server such as Ollama or LM Studio, or an API. Set one up in ⚙ Settings.'}
-- **/internet** controls what the sandbox may reach: \`/internet off\`, \`/internet allow docs.python.org\`, \`/net status\`.
+  ? "Choose a model in OAIY’s Settings → Agent."
+  : 'Connect a local model or an API in Settings → AI providers.'}
+Try asking “Plot the temperatures in a bar chart.”
+
+## Your files
+
+This project stays ${inOaiy ? 'on this computer' : 'in this browser'}. Use the project menu (…) to
+open a folder, import a ZIP or export a copy. The Zipp sandbox
+can access project files and the network you allow. Type
+\`/internet off\` in Agent to block sandbox network access.
 `,
   ],
   ['data/weather.csv', 'city,temp_c\nParis,18\nRome,24\nOslo,9\nCairo,31\nLima,17\n'],
@@ -131,7 +140,10 @@ const IN_OAIY = HOST.kind === 'oaiy-window';
 // only with it (desktop/enginesKey.ts).
 useEnginesKey((window as unknown as { __OAIY_DESKTOP__?: { enginesKey?: unknown } }).__OAIY_DESKTOP__?.enginesKey);
 // Inside OAIY's window the page takes the window's look (styles.css, `.in-oaiy`).
+// The web workspace also supplies the brand and sidebar. Only reuse styling,
+// never the desktop's capabilities or credentials, when embedded there.
 if (IN_OAIY) document.documentElement.classList.add('in-oaiy');
+else if (window.frameElement?.hasAttribute('data-oaiy-workspace')) document.documentElement.classList.add('in-workspace');
 // Light or dark: OAIY's (the dashboard's choice), or the system's.
 startTheme(IN_OAIY);
 /** One of OAIY's own windows or the desktop shell: not a tab. */
@@ -2729,8 +2741,9 @@ A project can hold several apps, each in its own folder (any folder whose manife
     filesToggle.setAttribute('aria-pressed', String(!hidden));
     filesToggle.title = hidden ? `Show files sidebar (${filesShortcut})` : `Hide files sidebar (${filesShortcut})`;
   }
-  const views = [['files', 'Files'], ['editor', 'Editor'], ['preview', 'Preview'], ['terminal', 'Terminal'], ['agent', 'Agent']] as const;
-  const tabs = h('nav.tabs', { role: 'tablist', 'aria-label': 'Panes' }, ...views.map(([view, label]) => h('button', { role: 'tab', 'data-view': view, onclick: () => showView(view) }, label)));
+  const views = [['files', 'Files', 'folder'], ['editor', 'Editor', 'code'], ['preview', 'Preview', 'app'], ['terminal', 'Terminal', 'terminal'], ['agent', 'Agent', 'sparkle']] as const;
+  const tabs = h('nav.tabs', { role: 'tablist', 'aria-label': 'Panes' }, ...views.map(([view, label, glyph]) =>
+    h('button', { role: 'tab', 'data-view': view, onclick: () => showView(view) }, icon(glyph), label)));
   arrowTabs(tabs);
   function showView(view: (typeof views)[number][0]): void {
     workspace.dataset.view = view;
@@ -2740,7 +2753,8 @@ A project can hold several apps, each in its own folder (any folder whose manife
       selectTab(centerTabs, (b) => b.dataset.pane === view);
     }
     showPreview();
-    if (view === 'agent') chat.focus();
+    // Arrowing through the tab strip must keep the next arrow in the strip.
+    if (view === 'agent' && !tabs.contains(document.activeElement)) chat.focus();
   }
   /** Whether the preview is on screen: its pane chosen, and its tab too on a narrow screen (one pane at a time). */
   function showPreview(): void {
@@ -3356,6 +3370,7 @@ With that done, Settings → Images, video and audio → Find OAIY sets it up.`)
     unsubscribe = place.vfs.onChange((change) => {
       tree.refresh();
       editor.externalChange(change);
+      if (change.type === 'reset' || change.path === 'hello.py' || change.path === 'hello.js') terminal.refreshExamples();
       preview.changed('path' in change ? change.path : null);
     });
   }
@@ -3473,6 +3488,7 @@ With that done, Settings → Images, video and audio → Find OAIY sets it up.`)
   let phoneConnected: boolean | null = null;
   let desktopProblem = '';
   function renderPhoneChip(): void {
+    phoneChip.classList.toggle('pairing', !phoneOn());
     if (!phoneOn()) {
       // No phone (no plugin provides it): the chip only pairs this page with OAIY Desktop,
       // and in OAIY's own window, whose desktop is given, there is nothing to pair.

@@ -8,8 +8,8 @@ import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const h = vi.hoisted(() => ({ invoke: vi.fn((_command: string, _args?: unknown) => Promise.resolve()) }));
-vi.mock('./api', () => ({ isTauri: () => true, tauriInvoke: h.invoke }));
+const h = vi.hoisted(() => ({ native: true, invoke: vi.fn((_command: string, _args?: unknown) => Promise.resolve()) }));
+vi.mock('./api', () => ({ isTauri: () => h.native, tauriInvoke: h.invoke }));
 
 import EmbeddedPage from './EmbeddedPage';
 
@@ -25,6 +25,7 @@ beforeEach(() => {
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
   box = { left: 222, top: 124, width: 1058, height: 642 };
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(() => ({ ...box, right: box.left + box.width, bottom: box.top + box.height, x: box.left, y: box.top, toJSON: () => box }) as DOMRect);
+  h.native = true;
   h.invoke.mockClear();
   host = document.createElement('div');
   document.body.appendChild(host);
@@ -124,6 +125,35 @@ describe('the box a page in its own webview is laid over', () => {
     await act(async () => root.render(<EmbeddedPage page="agent" />));
     await act(async () => { await vi.advanceTimersByTimeAsync(10); });
     expect(h.invoke).toHaveBeenLastCalledWith('show_embedded', expect.objectContaining({ page: 'agent', x: 222, y: 124 }));
+  });
+
+  it('allows retrying a failed native view without switching pages', async () => {
+    h.invoke.mockRejectedValueOnce(new Error('Window unavailable'));
+    act(() => root.render(<EmbeddedPage page="flows" />));
+    await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+    expect(host.querySelector('[role=alert]')?.textContent).toContain('Window unavailable');
+    expect(shown()).toHaveLength(1);
+    act(() => host.querySelector('button')!.click());
+    await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+    expect(shown()).toHaveLength(2);
+    expect(host.querySelector('[role=alert]')).toBeNull();
+    expect(host.querySelector('a')).toBeNull();
+  });
+
+  it('offers the separate hosted workspace from a browser dashboard, with no local data in the link', () => {
+    h.native = false;
+    for (const page of ['agent', 'flows'] as const) {
+      act(() => root.render(<EmbeddedPage page={page} />));
+      const link = host.querySelector('a')!;
+      expect(link.href).toBe(`https://oaiy.com/workspace.html#${page}`);
+      expect(link.rel).toContain('noreferrer');
+      expect(link.target).toBe('_blank');
+      expect(host.textContent).toContain('separate from this server');
+    }
+    act(() => root.render(<EmbeddedPage page="engines" />));
+    expect(host.textContent).toContain('OAIY Desktop');
+    expect(host.querySelector('a')).toBeNull();
+    expect(h.invoke).not.toHaveBeenCalled();
   });
 
   it('clears a previous page error when switching to another embedded page', async () => {

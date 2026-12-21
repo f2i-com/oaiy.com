@@ -43,6 +43,7 @@ import ShareFlowDialog from './dialogs/ShareFlowDialog';
 import { useBackendIntegration } from '../hooks/useBackendIntegration';
 import type { QueuedRun, RunOutcome, FlowSnapshot } from '../lib/backendDispatcher';
 import WelcomeWizard from './wizards/WelcomeWizard';
+import FlowStart from './FlowStart';
 import { hasCompletedWizard } from '../lib/wizardPrefs';
 import { saveService, deleteService, listAllServices } from '../utils/serviceRegistry';
 import { listDesktopServices } from '../lib/desktopServices';
@@ -162,14 +163,7 @@ export default function OAIYApp() {
   // it on every visit. Defaults to open so a first-time workspace shows its
   // flows; a malformed/absent value reads as open for the same reason.
   const [flowsSidebarOpen, setFlowsSidebarOpen] = useState(() => {
-    // Below md this rail is a fixed OVERLAY, not a column, so "expanded"
-    // means it covers the canvas AND the topbar — including the nav
-    // hamburger, which made the menu unreachable by touch even though it
-    // was drawn. From md up it is a docked column and should honour the
-    // stored preference like any other week.
     try {
-      // (a phone in a browser: in OAIY's window a narrow view folds the rail without touching what is kept)
-      if (typeof window !== 'undefined' && window.innerWidth <= 700 && !inOaiyWindow()) return false;
       return localStorage.getItem(FLOWS_RAIL_KEY) !== 'collapsed';
     } catch {
       // Private mode / storage disabled — not a reason to fail to render.
@@ -193,13 +187,12 @@ export default function OAIYApp() {
   const narrow = useMediaQuery('(width <= 700px)');
   const isPhone = narrow && !inOaiyWindow();
   useEffect(() => { if (!isPhone) setNavOpen(false); }, [isPhone]);
-  // The rail in a narrow OAIY window: folded until it is asked for, and opening it there is for now only (the
-  // kept preference is the wide window's, where the rail has room beside the canvas).
-  const railFolds = narrow && inOaiyWindow();
+  // Both the phone overlay and the desktop's narrow strip start closed.
+  // Rotation must never cover the menu, or change the saved wide layout.
   const [narrowRailOpen, setNarrowRailOpen] = useState(false);
-  useEffect(() => { if (!railFolds) setNarrowRailOpen(false); }, [railFolds]);
-  const railOpen = railFolds ? narrowRailOpen : flowsSidebarOpen;
-  const setRailOpen = useCallback((open: boolean | ((was: boolean) => boolean)) => (railFolds ? setNarrowRailOpen(open) : setFlowsSidebarOpen(open)), [railFolds]);
+  useEffect(() => { if (!narrow) setNarrowRailOpen(false); }, [narrow]);
+  const railOpen = narrow ? narrowRailOpen : flowsSidebarOpen;
+  const setRailOpen = narrow ? setNarrowRailOpen : setFlowsSidebarOpen;
   // The section showing in the main area (Workflows, Data, Queue, Packages,
   // Settings) and, in Settings, its page. Each is a view, not a popup: the
   // canvas stays mounted beneath the others, so coming back to Workflows finds
@@ -210,18 +203,18 @@ export default function OAIYApp() {
   const [shareDialogOpen, setShareDialogOpen] = useState(false);
   // In OAIY's window: the open flow given to the agent (a tool of its own, or before or instead of one of its tools).
   const [agentToolOpen, setAgentToolOpen] = useState(false);
-  // First-run wizard. Auto-opens on the first ever load (no completed
-  // flag in localStorage); can be re-opened any time from the header
-  // help button. Skipping marks it completed too, so dismissing once
-  // sticks.
-  const [wizardOpen, setWizardOpen] = useState<boolean>(() => !hasCompletedWizard());
-  /** What the wizard made, said once it closes (said while it is open, the toasts covered its last step's button). */
-  const wizardNoteRef = useRef<string | null>(null);
+  // A tab opens straight onto the canvas, with guided setup among the
+  // choices there. Desktop can start with models and examples already set up.
+  const [wizardOpen, setWizardOpen] = useState(() => inOaiyWindow() && !hasCompletedWizard());
   const [editingFlowName, setEditingFlowName] = useState(false);
   const [flowNameValue, setFlowNameValue] = useState('');
   const flowNameInputRef = useRef<HTMLInputElement>(null);
   // Theme lives in ThemeContext; the topbar toggle just drives it.
   const { resolvedTheme, setTheme, followsOaiy } = useTheme();
+  // A wide web workspace supplies its own sidebar too. On phones keep the
+  // editor drawer. Capabilities such as desktop Agent tools still use followsOaiy.
+  const inWorkspace = !!window.frameElement?.hasAttribute('data-oaiy-workspace');
+  const compactShell = followsOaiy || (!isPhone && inWorkspace);
   // OAIY Desktop presence feeds the sidebar's engine card AND the dock's LED, so
   // subscribe once here rather than in each.
   const [companion, setDesktop] = useState<DesktopInfo>(getDesktopInfo);
@@ -378,8 +371,9 @@ export default function OAIYApp() {
   }, []);
 
   // A new flow opens on the canvas, whichever section was showing.
-  const handleCreateFlow = useCallback((name: string) => {
-    createFlow(name);
+  const handleCreateFlow = useCallback((name: string, graph?: WorkflowGraph) => {
+    createFlow(name, graph);
+    setNarrowRailOpen(false);
     setActivePackageFlow(null);
     setSection('workflows');
   }, [createFlow, setActivePackageFlow]);
@@ -465,7 +459,7 @@ export default function OAIYApp() {
     setActivePackageFlow(null); // Clear package flow selection
     // On a phone the rail lies over the canvas: the flow picked is what the person wants to see (the rail stayed
     // open over it, and Run under it could not be pressed).
-    if (isPhone) setFlowsSidebarOpen(false);
+    if (isPhone) setNarrowRailOpen(false);
 
     // If switching away from a macro, save any pending changes in the background
     if (activeFlowId && activeFlowId !== flowId) {
@@ -727,7 +721,7 @@ export default function OAIYApp() {
 
   // The editor's sections: the web rail's entries, or in OAIY's window the
   // tabs at the top. One of them shows at a time, in the main area.
-  const navItems = shellNavItems(section, setSection, { queue: <QueueCount /> }, caps.features, followsOaiy);
+  const navItems = shellNavItems(section, setSection, { queue: <QueueCount /> }, caps.features, compactShell);
   const newFlow = () => setNewFlowOpen(true);
   const openSettings = (page?: SettingsPage) => {
     if (page) setSettingsPage(page);
@@ -735,7 +729,7 @@ export default function OAIYApp() {
   };
   // The rail lists flows: it is there for the canvas and a flow's data.
   const railSection = section === 'workflows' || section === 'data';
-  const SECTION_LABEL: Record<EditorSection, string> = { workflows: followsOaiy ? CANVAS_LABEL : 'Flows', data: 'Data', queue: 'Queue', packages: 'Packages', settings: followsOaiy ? 'Editor settings' : 'Settings' };
+  const SECTION_LABEL: Record<EditorSection, string> = { workflows: compactShell ? CANVAS_LABEL : 'Flows', data: 'Data', queue: 'Queue', packages: 'Packages', settings: compactShell ? 'Editor settings' : 'Settings' };
 
   return (
     <JobQueueProvider
@@ -760,11 +754,11 @@ export default function OAIYApp() {
         executor (defined above this provider, where useJobQueue can't
         be called directly) can reach. */}
     <JobQueueBridge handleRef={jobQueueRef} />
-    <div className={followsOaiy ? 'app-shell in-oaiy-shell' : 'app-shell'}>
+    <div className={compactShell ? 'app-shell in-oaiy-shell' : 'app-shell'}>
       <a className="oaiy-skip" href="#oaiy-main">Skip to the canvas</a>
 
       {/* In OAIY's window its own sidebar is beside the editor: the sections are tabs in the topbar instead. */}
-      {!followsOaiy && (
+      {!compactShell && (
         <ShellSidebar
           items={navItems}
           navOpen={navOpen}
@@ -787,21 +781,21 @@ export default function OAIYApp() {
       <main id="oaiy-main" className="oaiy-workspace" inert={isPhone && navOpen}>
         <ShellTopbar
           navOpen={navOpen}
-          onOpenNav={followsOaiy ? undefined : () => setNavOpen(true)}
+          onOpenNav={compactShell ? undefined : () => setNavOpen(true)}
           // In OAIY's window: one row. New flow, the names and the saved state, the sections as quiet tabs, the
           // icon buttons (the editor's own settings among them). OAIY's header above it has the title and the tabs.
           lead={
-            followsOaiy ? (
+            compactShell ? (
               <button type="button" className="oaiy-sections-new" onClick={newFlow} title="Make a new flow" aria-label="New flow">
                 <Plus size={14} />
                 <span>New flow</span>
               </button>
             ) : undefined
           }
-          tabs={followsOaiy ? <ShellQuietTabs items={navItems} /> : undefined}
+          tabs={compactShell ? <ShellQuietTabs items={navItems} /> : undefined}
           crumb={SECTION_LABEL[section]}
           theme={resolvedTheme}
-          onSetTheme={followsOaiy ? undefined : setTheme}
+          onSetTheme={followsOaiy || inWorkspace ? undefined : setTheme}
           // (where it is kept: in OAIY's window a flow goes to OAIY Desktop a moment after each change, hooks/useDesktopFlows.ts,
           // where the agent and the CLI find it; a macro, an example or one kept in the window only stays in the window)
           savedLabel={section === 'workflows' ? saved.label : undefined}
@@ -877,7 +871,7 @@ export default function OAIYApp() {
               </ShellIconAction>
               {/* In OAIY's window the window has a Settings of its own (its sidebar's foot): the editor's is named
                   for what it is and has another icon, here among the editor's own buttons. */}
-              {followsOaiy && (
+              {compactShell && (
                 <ShellIconAction
                   label="Editor settings"
                   title="Editor settings: the services, API keys and constants your flows use, and which addresses they may reach"
@@ -960,6 +954,9 @@ export default function OAIYApp() {
                 // (on the models this computer has: a step whose model is not here takes the default of its kind)
                 const { flow, swapped } = withModelsHere(flowFromExample(example), currentAvailabilityEnv());
                 addFlow(flow);
+                setActivePackageFlow(null);
+                setNarrowRailOpen(false);
+                setSection('workflows');
                 if (swapped.length) {
                   addToast(
                     `${swapped.map((w) => `“${w.step}” uses the default ${w.kind}`).join('; ')}: the model the example was made with is not on this computer.`,
@@ -974,6 +971,7 @@ export default function OAIYApp() {
               onRevertMacro={handleRevertMacro}
               hasMacroBeenModified={hasMacroBeenModified}
               isOpen={railOpen}
+              overlay={isPhone}
               onClose={() => setRailOpen(false)}
               onOpen={() => setRailOpen(true)}
               loadedPackages={loadedPackages}
@@ -1081,22 +1079,12 @@ export default function OAIYApp() {
               onOpenWizard={() => setWizardOpen(true)}
             />
           ) : (
-            <div className="bg-dotgrid grid h-full w-full place-items-center p-6">
-              <div className="oaiy-canvas-hint static">
-                <div>
-                  <i><Plus size={18} /></i>
-                  <p>{project.flows.length === 0 ? 'No flows yet' : 'No flow open'}</p>
-                  <small>
-                    {project.flows.length === 0
-                      ? 'Make your first flow, then add nodes to it from the palette.'
-                      : 'Pick a flow from the rail, or make a new one.'}
-                  </small>
-                  <button onClick={newFlow} className="btn btn-primary mt-2 pointer-events-auto">
-                    <Plus size={14} /> New flow
-                  </button>
-                </div>
-              </div>
-            </div>
+            <FlowStart
+              onNewFlow={newFlow}
+              onSetup={() => setWizardOpen(true)}
+              onShowFlows={project.flows.length && !railOpen ? () => setRailOpen(true) : undefined}
+              onTrySample={(graph) => handleCreateFlow('A personal greeting', graph)}
+            />
           )}
             </div>
             {section === 'data' && (
@@ -1141,7 +1129,7 @@ export default function OAIYApp() {
           </div>
         </section>
 
-        {!followsOaiy && caps.features.dock && <ShellDock
+        {!compactShell && caps.features.dock && <ShellDock
           companionOnline={companion.available}
           endpointLabel={companion.available ? 'Local engine ready' : 'Local engine idle'}
           endpointUrl={backend.share ? backend.share.editUrl : companion.baseUrl}
@@ -1206,17 +1194,10 @@ export default function OAIYApp() {
         defaultTitle={project.name}
       />
 
-      {/* First-run wizard. Auto-opens on the very first load (no
-          'oaiy.wizard.completed' flag) and re-openable from the help
-          icon in the header. Dismissing it any way marks it completed
-          so the user doesn't get prompted again. */}
+      {/* Guided setup is also available from Help in the header. */}
       <WelcomeWizard
         isOpen={wizardOpen}
-        onClose={() => {
-          setWizardOpen(false);
-          if (wizardNoteRef.current) addToast(wizardNoteRef.current, 'success');
-          wizardNoteRef.current = null;
-        }}
+        onClose={() => setWizardOpen(false)}
         // Every non-built-in service the user already has. The wizard lists
         // them so a returning user can REUSE one for a starter flow instead of
         // re-creating it, and flags presets that are already configured.
@@ -1310,12 +1291,8 @@ export default function OAIYApp() {
           };
           const flowName = isImage ? `Images with ${svc.name}` : `Chat with ${svc.name}`;
 
-          const starterFlow = createFlow(flowName, starterGraph);
-          setActiveFlowId(starterFlow.id);
-          // Show the canvas, whichever section was open when the wizard
-          // was — otherwise there is just a toast and no flow in sight.
-          setSection('workflows');
-          wizardNoteRef.current = `“${starterFlow.name}” is ready: press Run to try it`;
+          handleCreateFlow(flowName, starterGraph);
+          addToast(`“${flowName}” is ready. Press Run to try it.`, 'success');
         }}
       />
 

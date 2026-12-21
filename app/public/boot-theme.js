@@ -21,6 +21,8 @@
           break;
         }
       }
+    } else if (window.frameElement?.hasAttribute('data-oaiy-workspace')) {
+      theme = localStorage.getItem('oaiy_theme') === 'light' ? 'light' : 'dark';
     } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {
       theme = 'light';
     }

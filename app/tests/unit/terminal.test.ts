@@ -97,7 +97,7 @@ function terminal() {
   const output = element.find('term-out')!;
   // Observe the real command boundary without substituting the key handler.
   const run = vi.spyOn(pane as unknown as { run(command: string): Promise<void> }, 'run');
-  return { input, output, run };
+  return { pane, input, output, run };
 }
 
 beforeEach(() => {
@@ -117,6 +117,19 @@ const composingEnters = [
   { name: 'legacy keyCode 229 with isComposing false', event: () => new KeyboardEventStub('Enter', { keyCode: 229, isComposing: false }) },
   { name: 'legacy keyCode 229 without isComposing', event: legacyEnter },
 ];
+
+it('keeps drafts and command history out of the next project', async () => {
+  const { pane, input, output, run } = terminal();
+  input.value = 'echo private';
+  input.dispatchEvent(new KeyboardEventStub('Enter'));
+  await run.mock.results[0].value;
+  input.value = 'draft from the previous project';
+  pane.setVfs(new Vfs());
+  expect(input.value).toBe('');
+  expect(output.textContent).toBe('');
+  input.dispatchEvent(new KeyboardEventStub('ArrowUp'));
+  expect(input.value).toBe('');
+});
 
 describe('terminal composition keys', () => {
   it.each(composingEnters)('leaves the draft and output intact for $name', ({ event }) => {
