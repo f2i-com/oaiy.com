@@ -14,6 +14,8 @@ AddType text/javascript .mjs
   </FilesMatch>
   Header always set Cross-Origin-Opener-Policy "same-origin" "expr=%{REQUEST_URI} =~ m#^/(workspace\.html$|agent/)#"
   Header always set Cross-Origin-Embedder-Policy "credentialless" "expr=%{REQUEST_URI} =~ m#^/((workspace|app)\.html$|agent/|assets/)#"
+  # WebKit needs require-corp for SharedArrayBuffer, including on workers.
+  Header always set Cross-Origin-Embedder-Policy "require-corp" "expr=%{REQUEST_URI} =~ m#^/((workspace|app)\.html$|agent/|assets/)# && %{HTTP_USER_AGENT} =~ m#AppleWebKit# && %{HTTP_USER_AGENT} !~ m#(Chrome|Chromium)/#"
   # The preview frames have opaque sandbox origins. Only their public assets
   # need these two headers. No credentials or API routes are shared.
   Header always set Access-Control-Allow-Origin "*" "expr=%{REQUEST_URI} =~ m#^/agent/(softn|webpage|modelview)/#"

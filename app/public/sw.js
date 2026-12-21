@@ -132,7 +132,9 @@ function isolate(response, pathname) {
   if (!response || response.status === 0 || response.type === 'opaque') return response;
   const headers = new Headers(response.headers);
   headers.set('Cross-Origin-Opener-Policy', 'same-origin');
-  headers.set('Cross-Origin-Embedder-Policy', 'credentialless');
+  const ua = self.navigator?.userAgent || '';
+  const webkit = /AppleWebKit/.test(ua) && !/(Chrome|Chromium)\//.test(ua);
+  headers.set('Cross-Origin-Embedder-Policy', webkit ? 'require-corp' : 'credentialless');
   const existingCorp = headers.get('Cross-Origin-Resource-Policy');
   const isPreviewAsset = pathname && (/\/(?:softn|webpage|modelview)\//.test(pathname));
   if (existingCorp !== 'cross-origin' && !isPreviewAsset) {

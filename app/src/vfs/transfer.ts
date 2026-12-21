@@ -26,7 +26,8 @@ function budget() {
 }
 
 export function canPickFolder(): boolean {
-  return typeof (window as unknown as { showDirectoryPicker?: unknown }).showDirectoryPicker === 'function';
+  return typeof (window as unknown as { showDirectoryPicker?: unknown }).showDirectoryPicker === 'function'
+    && typeof globalThis.FileSystemFileHandle?.prototype.createWritable === 'function';
 }
 
 /** Write files into a folder the user picks: how many, or null when they cancel. */

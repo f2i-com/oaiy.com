@@ -61,6 +61,7 @@
  * browser; `opfsStorage()` is the real one.
  */
 import { Zip, ZipDeflate, strToU8, unzipSync } from 'fflate';
+import { writeOpfsFile } from '../vfs/writeOpfs';
 import type { ProviderConfig } from '../agent/providers/types';
 import { EMPTY_MEDIA, type MediaSettings } from '../agent/media';
 import type { NetGateSettings } from '../gate/netgate';
@@ -1450,9 +1451,7 @@ export function opfsStorage(): AgentStorage {
       const name = path.slice(slash + 1);
       // A folder where a file now belongs: replace it.
       await dir.getDirectoryHandle(name).then(() => dir.removeEntry(name, { recursive: true }), () => {});
-      const writable = await (await dir.getFileHandle(name, { create: true })).createWritable();
-      await writable.write(new Blob([data as BlobPart]));
-      await writable.close();
+      await writeOpfsFile(await dir.getFileHandle(name, { create: true }), data);
     },
     readSettings: () => loadSettings(),
     async writeSettings(s) {

@@ -117,6 +117,34 @@ async function terminal(page, command, waitFor) {
 }
 
 try {
+  await check('Agent starts and saves on WebKit-style OPFS without createWritable', async () => {
+    const isolated = await browser.createBrowserContext();
+    try {
+      const legacy = await isolated.newPage();
+      await legacy.setViewport({ width: 1400, height: 900 });
+      await legacy.evaluateOnNewDocument(() => {
+        Object.defineProperty(FileSystemFileHandle.prototype, 'createWritable', { value: undefined });
+      });
+      await legacy.goto(base);
+      const welcome = () => legacy.waitForFunction(
+        () => Array.from(document.querySelectorAll('.tree-row .name')).some(row => row.textContent === 'hello.py'),
+        { timeout: 60_000 },
+      );
+      await welcome();
+      const saved = () => legacy.evaluate(() => navigator.storage.getDirectory()
+        .then((root) => root.getDirectoryHandle('front-desk'))
+        .then((dir) => dir.getFileHandle('project.json'))
+        .then((handle) => handle.getFile()).then((file) => file.text()));
+      const before = JSON.parse(await saved());
+      expect(before.name === 'Front desk', 'Front desk did not save');
+      await legacy.reload();
+      await welcome();
+      expect(JSON.parse(await saved()).created === before.created, 'Front desk was recreated on reload');
+      await terminal(legacy, 'python hello.py', 'mean temperature');
+    } finally {
+      await isolated.close();
+    }
+  });
   const page = await browser.newPage();
   await page.setViewport({ width: 1400, height: 900 });
   page.on('pageerror', (e) => console.log('  [pageerror]', e.message));

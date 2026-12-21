@@ -24,6 +24,7 @@ import type { Campaign, DoNotContact } from '../outreach';
 import type { Turn } from '../agent/protocol';
 import { Vfs, type VfsChange } from './vfs';
 import { HERE } from '../ui/where';
+import { writeOpfsFile } from './writeOpfs';
 
 export interface ProjectMeta {
   id: string;
@@ -83,14 +84,7 @@ async function readJson<T>(dir: FileSystemDirectoryHandle, name: string): Promis
 
 async function writeBytes(dir: FileSystemDirectoryHandle, name: string, data: Uint8Array | string): Promise<void> {
   const handle = await dir.getFileHandle(name, { create: true });
-  const writable = await handle.createWritable();
-  try {
-    await writable.write(typeof data === 'string' ? data : new Blob([data as BlobPart]));
-    await writable.close();
-  } catch (error) {
-    await writable.abort?.().catch(() => {});
-    throw error;
-  }
+  await writeOpfsFile(handle, data);
 }
 
 /**
