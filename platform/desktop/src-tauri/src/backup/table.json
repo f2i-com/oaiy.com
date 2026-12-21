@@ -347,8 +347,8 @@
       "paths": ["voices/chosen", "voices/*.wav", "voices/*.mp3", "voices/*.ogg", "voices/*.flac", "voices/*.m4a", "voices/*.opus", "voices/*.webm", "voices/*.aac", "voices/*.txt", "voices/*.json"],
       "what": "Voices",
       "reason": "A voice is what your callers hear: a sample or a setting from a file that was not made by you would speak to them in your name.",
-      "reads": "A voice clip is played to callers when the plugin speaks in that voice; every extension the voice library accepts is in this row.",
-      "readers": ["platform/desktop/src-tauri/src/voice/voices.rs#CLIP_EXTENSIONS"]
+      "reads": "The phone uses the selected engine in voices/backend.json. Standard voice reads the chosen clip from the voice library.",
+      "readers": ["platform/desktop/src-tauri/src/voice/voices.rs#CLIP_EXTENSIONS", "platform/desktop/src-tauri/src/services/registry/voice_backend.rs#restore_voice_backend"]
     },
     {
       "id": "templates",
@@ -968,6 +968,7 @@
       "trusted-plugins.json": "plugins",
       "venvs": "programs",
       "voices": "voices",
+      "voices/backend.json": "voices",
       "webview": "not-a-store: the webview profile folder inside an isolated plugin-qualification launch's own root (isolated.rs)"
     },
     "agentNames": {
@@ -1002,6 +1003,8 @@
       "desktop/backup.ts": "The Agent's half of the backup: it reads its storage to export it, and writes only what the desktop lists when a restore is applied.",
       "main.ts": "Only asks the browser to keep its storage (navigator.storage.persist): it writes nothing.",
       "settings.ts": "IndexedDB (database oaiy-agent, store kv): the Agent's settings.",
+      "vfs/opfsWriter.worker.ts": "Reopens existing project and front desk files in OPFS for WebKit's sync handles.",
+      "vfs/writeOpfs.ts": "Writes project and front desk files, including restores. Resolves existing OPFS handles for the WebKit worker.",
       "vfs/projects.ts": "The private file system: the projects and the front desk.",
       "vfs/transfer.ts": "Exports a project to a folder the person picks on their own disk (the File System Access API): it does not touch the Agent's storage."
     }

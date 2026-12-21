@@ -654,7 +654,7 @@ fn every_name_the_agents_page_stores_under_is_classified_or_declared_not_a_store
         }
     }
     // 2. Every name the modules that store use is classified.
-    let storing = ["desktop/backup.ts", "settings.ts", "vfs/projects.ts"];
+    let storing = ["desktop/backup.ts", "settings.ts", "vfs/projects.ts", "vfs/writeOpfs.ts", "vfs/opfsWriter.worker.ts"];
     let calls = ["get", "put", "getDirectoryHandle", "getFileHandle", "removeEntry", "readJson", "writeBytes", "dirAt"];
     let mut missing: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
