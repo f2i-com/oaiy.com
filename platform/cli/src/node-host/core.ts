@@ -22,6 +22,7 @@ import {
   DOWNLOADS_DIR,
   ensureDir,
   resolvePath,
+  confineAbsolute,
   getSecret,
   storeSecret,
   fsConfinementOn,
@@ -241,6 +242,41 @@ async function httpRequest(args: InvokeArgs): Promise<unknown> {
 }
 
 // --- filesystem ----------------------------------------------------------
+/**
+ * A file by the path that came with the run, as a File Input's value. Whoever sent it may be outside, and reads no file
+ * by naming it, not even one of the flow's own: refused to every run marked as having outside input, also where the
+ * operator lets such runs' own steps use the whole disk (OAIY_FS_ALLOW_ABSOLUTE is about the flow's paths, not a
+ * caller's). A command of its own, so a host that has not decided this (the browser's) reads nothing. Asked for the text
+ * of a file that holds none (a recording, a video), it answers with the path: read as text, its bytes went to a step that
+ * takes a file as the file's name.
+ */
+async function readGivenFile(args: InvokeArgs): Promise<unknown> {
+  if (process.env.OAIY_FS_CONFINE === '1') {
+    throw new Error(
+      'This run takes what a file holds, not where it is. Send its text (a picture as a data URL), or run the flow from the Flows page.',
+    );
+  }
+  const a = (args ?? {}) as Record<string, any>;
+  if (a.readAs === 'text' && !(await holdsText(resolvePath(a.path)))) return { content: String(a.path), contentType: 'path' };
+  return readFile(args);
+}
+
+/**
+ * Whether a file is text, by its beginning: there is no zero byte in it (but in UTF-16, which says so first), and it is
+ * no PDF, which may have none there.
+ */
+async function holdsText(p: string): Promise<boolean> {
+  const file = await fsp.open(p, 'r');
+  try {
+    const { buffer, bytesRead } = await file.read(Buffer.alloc(8192), 0, 8192, 0);
+    const start = buffer.subarray(0, bytesRead);
+    const head = start.toString('latin1', 0, 5);
+    return /^(\xff\xfe|\xfe\xff)/.test(head) || (!start.includes(0) && head !== '%PDF-');
+  } finally {
+    await file.close();
+  }
+}
+
 async function readFile(args: InvokeArgs): Promise<unknown> {
   const a = (args ?? {}) as Record<string, any>;
   const p = resolvePath(a.path);
@@ -258,11 +294,32 @@ async function writeFile(args: InvokeArgs): Promise<null> {
   ensureDir(path.dirname(p));
   const ct = a.contentType ?? 'utf-8';
   const content = String(a.content ?? '');
-  // (base64 given as a data: URL is its base64 part: Node's decoder skips the `:`, `;` and `,` and took the letters of
-  // `data:image/png;base64` for picture bytes, so every picture Image Save wrote began with nine bytes of noise)
-  if (ct === 'base64') await fsp.writeFile(p, Buffer.from(content.replace(/^data:[^,]*;base64,/, ''), 'base64'));
+  const base64 = ct === 'base64' ? base64Of(content) : null;
+  if (base64 !== null) await fsp.writeFile(p, Buffer.from(base64, 'base64'));
   else await fsp.writeFile(p, content, 'utf-8');
   return null;
+}
+
+/**
+ * The base64 in `content`, or null when it holds none: text in a step set to Base64 (File Write's default for long, so
+ * in many saved flows) is written as the text it is, as the browser's host does. Node's decoder drops every character
+ * that is not base64 in silence, and "Meeting notes: ..." became unreadable bytes in a run that said completed.
+ */
+function base64Of(content: string): string | null {
+  // (base64 given as a data: URL is its base64 part: Node's decoder skips the `:`, `;` and `,` and took the letters of
+  // `data:image/png;base64` for picture bytes, so every picture Image Save wrote began with nine bytes of noise)
+  const head = /^data:[^,]*;base64,/.exec(content);
+  if (head) return content.slice(head[0].length);
+  // (in lines, as mail and certificates have it: long ones, all but the last the same length)
+  const lines = content.trim().split(/\r?\n/);
+  const last = lines.length - 1;
+  if (last > 0 && (lines[0].length < 60 || lines.some((line, i) => (i < last ? line.length !== lines[0].length : line.length > lines[0].length)))) return null;
+  const all = lines.join('');
+  const letters = all.replace(/={1,2}$/, '');
+  if (/[^A-Za-z0-9+/_-]/.test(letters)) return null;
+  if (all.length % 4 === 0 && !/[_-]/.test(letters)) return all;
+  // Without its padding, or in the URL-safe alphabet, a short one cannot be told from a word.
+  return letters.length === all.length && letters.length >= 64 && letters.length % 4 !== 1 ? all : null;
 }
 
 async function deleteFile(args: InvokeArgs): Promise<null> {
@@ -282,13 +339,104 @@ async function nativeCopyFile(args: InvokeArgs): Promise<null> {
 
 async function listFolder(args: InvokeArgs): Promise<unknown> {
   const a = (args ?? {}) as Record<string, any>;
-  const p = resolvePath(a.path);
-  const entries = await fsp.readdir(p, { withFileTypes: true });
-  return entries.map((e) => ({
-    name: e.name,
-    path: fwd(path.join(p, e.name)),
-    isDirectory: e.isDirectory(),
-  }));
+  const root = resolvePath(a.path);
+  const include = namePatterns(a.includePatterns);
+  const exclude = namePatterns(a.excludePatterns);
+  const most = Number(a.maxFiles) > 0 ? Math.floor(Number(a.maxFiles)) : Infinity;
+  const found: ListedFile[] = [];
+  // A folder's own files, then its sub-folders in turn: the most files asked for are the nearest ones.
+  const folders = [root];
+  while (folders.length > 0 && found.length < most) {
+    const folder = folders.shift() as string;
+    let entries;
+    try {
+      entries = await fsp.readdir(folder, { withFileTypes: true });
+    } catch (e) {
+      // (a sub-folder this account may not open, or one just removed, does not end the listing)
+      if (folder === root) throw e;
+      continue;
+    }
+    entries.sort((x, y) => byName.compare(x.name, y.name));
+    for (const entry of entries) {
+      const full = path.join(folder, entry.name);
+      if (entry.isDirectory()) {
+        if (a.recursive === true) folders.push(full);
+        continue;
+      }
+      const named = (test: NamePattern) => test(entry.name, fwd(path.relative(root, full)));
+      if (found.length >= most || (include.length > 0 && !include.some(named)) || exclude.some(named)) continue;
+      try {
+        // (each file as if it were named itself, so a confined run is not shown the secret store, nor a link that
+        // leads out of its folders. A link to a file is that file; one to a folder is not followed.)
+        const stat = await fsp.stat(confineAbsolute(full));
+        if (!stat.isFile()) continue;
+        const { name: nameWithoutExt, ext } = path.parse(entry.name);
+        found.push({
+          path: fwd(full),
+          name: entry.name,
+          nameWithoutExt,
+          ext: ext.replace(/^\./, ''),
+          size: stat.size,
+          modifiedAt: stat.mtime.toISOString(),
+          isDirectory: false,
+        });
+      } catch {
+        // not this run's to see, or gone since the folder was read
+      }
+    }
+  }
+  return found;
+}
+
+/** A file as Folder Input gives it (`input_folder.json`). */
+interface ListedFile {
+  path: string;
+  name: string;
+  nameWithoutExt: string;
+  ext: string;
+  size: number;
+  modifiedAt: string;
+  isDirectory: boolean;
+}
+
+/** File names in the order a person reads them: page 9 before page 10, whatever order the disk gives them in. */
+const byName = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
+
+type NamePattern = (name: string, fromRoot: string) => boolean;
+
+/**
+ * File name patterns (a list, or a text with commas between them) as tests: `*` any letters, `?` one, without case, as
+ * file names are on Windows and a Mac (`*.jpg` finds IMG_1.JPG). One with a `/` in it is matched against the file's path
+ * from the folder listed, and a leading `**` + `/` is any folder.
+ */
+function namePatterns(given: unknown): NamePattern[] {
+  const patterns = (Array.isArray(given) ? given : [given ?? '']).flatMap((one) => String(one).split(','));
+  return patterns
+    .map((one) => fwd(one.trim().toLowerCase()).replace(/^(\*\*\/)+/, ''))
+    .filter(Boolean)
+    .map((pattern) => (name, fromRoot) => globFits(pattern, (pattern.includes('/') ? fromRoot : name).toLowerCase()));
+}
+
+/** Whether `text` fits a pattern of `*` and `?`. (Not a regular expression: a pattern of many stars takes one ages.) */
+function globFits(pattern: string, text: string): boolean {
+  let p = 0;
+  let t = 0;
+  let star = -1;
+  let from = 0;
+  while (t < text.length) {
+    if (pattern[p] === '*') {
+      star = p++;
+      from = t;
+    } else if (pattern[p] === '?' || pattern[p] === text[t]) {
+      p++;
+      t++;
+    } else if (star >= 0) {
+      p = star + 1;
+      t = ++from;
+    } else return false;
+  }
+  while (pattern[p] === '*') p++;
+  return p === pattern.length;
 }
 
 const MAX_FILE_CHUNKS = 100_000;
@@ -470,6 +618,8 @@ export async function invoke<T = unknown>(cmd: string, args?: InvokeArgs): Promi
       return fwd(DOWNLOADS_DIR) as T;
     case 'plugin:oaiy-filesystem|read_file':
       return (await readFile(args)) as T;
+    case 'plugin:oaiy-filesystem|read_given_file':
+      return (await readGivenFile(args)) as T;
     case 'plugin:oaiy-filesystem|write_file':
       return (await writeFile(args)) as T;
     case 'plugin:oaiy-filesystem|delete_file':

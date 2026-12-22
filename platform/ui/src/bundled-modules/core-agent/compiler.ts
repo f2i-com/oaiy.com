@@ -1,7 +1,7 @@
 /**
- * Compiles "Ask the Agent" into a call to its runtime: the task (the Task
- * input, else the Task setting with {{input}} standing for the input), the
- * Context input beside it, the conversation, and how long to wait.
+ * Compiles "Ask the Agent" into a call to its runtime: the Task input and
+ * the Task setting (`taskText` makes one task of them), the Context input
+ * beside them, the conversation, and how long to wait.
  */
 import type { ModuleCompiler, ModuleCompilerContext } from 'oaiy-core/src/module-types';
 

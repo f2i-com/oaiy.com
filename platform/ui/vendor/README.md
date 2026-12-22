@@ -229,6 +229,38 @@ From fixing the last two behaviours that polish left (2026-10-19; cases in
     message) fails with `[oaiy-node:<id>] ` before its message; one at the top
     level is no longer called "Zipp failed to compile the workflow".
 
+From an audit of the flow engine (2026-12-22; cases in
+`cli/test/flow-nodes.ts` and `cli/test/node-defaults.ts`), likewise:
+
+- `oaiy-core/src/compiler.ts`, loops:
+  - what follows a loop runs when the loop did (`branchTest` reads a
+    `loop_end`'s gate from its `loop_start`, by `loopStartOf`). It was read
+    through the loop's body, whose condition holds the last iteration's value,
+    so a last item on the other branch skipped every step after the loop.
+  - several wires into a loop's `array`, `count`, result or `stop` input are
+    branches meeting again, and the one with a value is taken
+    (`firstWithValue`, `mergedSource`), as at any other input. The first wire
+    alone was read.
+  - a loop with no `loopMode` and a list wired in goes over the list; in a
+    For Each loop a wire that names no input is the list.
+  - a loop's history stays the loop's: it is no longer written to the Memory
+    under `history` (which the person's own Memory of that name shared, and
+    whose size limit failed the flow), and a data URL in it is named by its
+    kind and length (its end is searched for: a pattern matched over a photo's
+    millions of letters is more than ZIPP's regular expressions hold).
+  - the refusal of a loop inside a loop says to put the inner one in a subflow.
+- `oaiy-core/src/module-types.ts` and `oaiy-core/src/compiler.ts`: a module's
+  compiler is given `sources` (the nodes wired to each input; Text Chunker
+  reads a File Input's file name) and `isSubflow` (`setSubflow`, set by
+  `oaiy-core/src/runtime.ts` for a flow another flow runs: a File Input there
+  holds a step's value, and reads no file by it), and `steps`, every node of
+  the flow (an input with no label takes its kind's only where no other has it).
+- `oaiy-core/src/runtime.ts`: `FileSystem.readGiven` needs no permission of its
+  own, and the command it reads a run's path with,
+  `plugin:oaiy-filesystem|read_given_file`, asks `filesystem:read` as
+  `read_file` does. The CLI's host alone answers it, and refuses every run
+  marked as having outside input.
+
 ## Re-syncing from upstream (optional)
 
 If you ever want to pull newer upstream source, re-copy `src/` from the

@@ -2,7 +2,7 @@
   "id": "logic_block",
   "name": "Logic Block",
   "description": "Custom JavaScript code block for advanced processing. Write JavaScript code to transform data.",
-  "doc": "Write custom JavaScript to transform data.\n\nInput Access:\n• $input - the value connected to the Input handle\n\nReturn Value:\nThe last expression is returned as output.\n\nExample:\n// Parse JSON and extract field\nlet data = JSON.parse($input);\ndata.items.map(i => i.name)\n\nUse Cases:\n• Transform data structures\n• Apply custom logic not covered by other nodes\n• Parse and format complex data\n\nNote: Code runs in a sandboxed environment.",
+  "doc": "Write custom JavaScript to transform data.\n\nInput Access:\n• $input or input - the value connected to the first input\n• input2 to input8 - the others, also by the names given to them on the step\n\nReturn Value:\nThe last expression is returned as output.\n\nExample:\n// Parse JSON and extract field\nlet data = JSON.parse($input);\ndata.items.map(i => i.name)\n\nUse Cases:\n• Transform data structures\n• Apply custom logic not covered by other nodes\n• Parse and format complex data\n\nNote: Code runs in a sandboxed environment.",
   "icon": "code",
   "color": "blue",
   "tags": ["code", "logic", "custom", "script"],
@@ -11,15 +11,75 @@
       "id": "input",
       "name": "Input",
       "type": "any",
-      "position": "left"
+      "position": "left",
+      "description": "The first value, as input (and $input)"
+    },
+    {
+      "id": "input2",
+      "name": "Input 2",
+      "type": "any",
+      "position": "left",
+      "description": "As input2, or by the name given to it on the step"
+    },
+    {
+      "id": "input3",
+      "name": "Input 3",
+      "type": "any",
+      "position": "left",
+      "description": "As input3, or by the name given to it on the step"
+    },
+    {
+      "id": "input4",
+      "name": "Input 4",
+      "type": "any",
+      "position": "left",
+      "description": "As input4, or by the name given to it on the step"
+    },
+    {
+      "id": "input5",
+      "name": "Input 5",
+      "type": "any",
+      "position": "left",
+      "description": "As input5, or by the name given to it on the step"
+    },
+    {
+      "id": "input6",
+      "name": "Input 6",
+      "type": "any",
+      "position": "left",
+      "description": "As input6, or by the name given to it on the step"
+    },
+    {
+      "id": "input7",
+      "name": "Input 7",
+      "type": "any",
+      "position": "left",
+      "description": "As input7, or by the name given to it on the step"
+    },
+    {
+      "id": "input8",
+      "name": "Input 8",
+      "type": "any",
+      "position": "left",
+      "description": "As input8, or by the name given to it on the step"
     }
   ],
   "outputs": [
     {
-      "id": "default",
+      "id": "output",
       "name": "Output",
       "type": "any",
-      "position": "right"
+      "position": "right",
+      "description": "What the code returns, or its last expression",
+      "varSuffix": ""
+    },
+    {
+      "id": "default",
+      "name": "Output (older flows)",
+      "type": "any",
+      "position": "right",
+      "description": "The same output, by the name older flows have for it",
+      "varSuffix": ""
     }
   ],
   "properties": [

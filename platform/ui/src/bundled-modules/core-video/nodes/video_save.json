@@ -41,7 +41,7 @@
             "id": "filename",
             "name": "Filename",
             "type": "string",
-            "default": "video",
+            "default": "output_video",
             "description": "Base filename (without extension)"
         },
         {

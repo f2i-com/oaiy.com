@@ -85,6 +85,9 @@ export class OAIYCompiler {
   private moduleRegistry: ModuleRegistry | null = null;
   // Project settings for default provider configuration
   private projectSettings: ProjectSettings | null = null;
+  private isSubflow = false;
+  /** The nodes of the flow being compiled. */
+  private steps: readonly NodeInstance[] = [];
   // Debug flag for this instance
   private debugEnabled: boolean = DEFAULT_DEBUG;
   // Deferred node compilations (ctx.defer) — resolved async after compile() via
@@ -96,6 +99,8 @@ export class OAIYCompiler {
   // placeholder in its own output to hijack another node's substitution slot.
   private deferSalt =
     Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+  // The loop_start of each loop_end in the graph being compiled (`branchTest` asks for it).
+  private loopStartOf = new Map<string, string>();
 
   /**
    * Register an async resolver for a node whose code is generated off the main realm.
@@ -189,6 +194,11 @@ export class OAIYCompiler {
     this.projectSettings = settings;
   }
 
+  /** Say that what is compiled is a flow another flow runs: its inputs are what a step made, not what the run was given. */
+  setSubflow(isSubflow: boolean): void {
+    this.isSubflow = isSubflow;
+  }
+
   /**
    * Compiles a visual workflow graph into an executable JavaScript script.
    *
@@ -228,6 +238,7 @@ export class OAIYCompiler {
         edges: graph.edges.filter((e) => !boxes.has(e.source) && !boxes.has(e.target)),
       };
     }
+    this.steps = graph.nodes as unknown as NodeInstance[];
     const endTimer = metrics.startTimer('compilation');
     metrics.increment('compilations');
     metrics.setGauge('lastCompilationNodes', graph.nodes.length);
@@ -307,6 +318,7 @@ export class OAIYCompiler {
 
     // Find loop boundaries
     const loopInfo = this.findLoopBoundaries(sortedNodes, validGraph);
+    this.loopStartOf = new Map([...loopInfo].map(([startId, loop]) => [loop.endNode.id, startId]));
 
     // Debug: collect loop info for script
     const loopDebugInfo: string[] = [];
@@ -710,7 +722,7 @@ workflow_context;
     if (nestedLoop) {
       throw new Error(
         `Nested loops are not supported: '${nestedLoop.id}' is inside the loop ` +
-          `'${startNode.id}'..'${endNode.id}'. Flatten the flow into a single loop.`,
+          `'${startNode.id}'..'${endNode.id}'. Put the inner loop in a flow of its own and run it with a Subflow step, or make them one loop.`,
       );
     }
     // Allowlist loopMode + stopCondition to their known enums (default unknown to the safe value
@@ -719,7 +731,14 @@ workflow_context;
     // including U+2028/U+2029, which JSON.stringify does NOT escape (escapeString does now) — would break
     // out of the comment and inject top-level statements into the compiled script (main-realm
     // RCE from a malicious imported/shared flow whose graph sets these node.data fields).
-    const rawLoopMode = String(startNode.data.loopMode || 'count');
+    // What is wired into the start, by the input it is wired to. (`items` is what the editor made of a wire that named
+    // no input; in a For Each loop one that names none can only be the list.)
+    const wiredTo = (...handles: string[]) =>
+      graph.edges.filter(e => e.target === startNode.id && handles.includes(e.targetHandle || 'default'));
+    const countEdges = wiredTo('count');
+    const listEdges = wiredTo('array', 'items');
+    // (a loop given a list and no mode goes over the list: it counted 1, 2, 3 and never read it)
+    const rawLoopMode = String(startNode.data.loopMode || (listEdges.length > 0 && countEdges.length === 0 ? 'foreach' : 'count'));
     const loopMode = ['count', 'foreach', 'while_true'].includes(rawLoopMode) ? rawLoopMode : 'count';
 
     // Get stop condition from loop_end node (allowlisted — same reason as loopMode above).
@@ -759,32 +778,11 @@ workflow_context;
     const loopGate = this.branchTest(startNode.id, graph);
     const loopSkipped = loopGate === 'true' ? 'false' : `!(${loopGate})`;
 
-    // Check for dynamic inputs
-    const incomingEdges = graph.edges.filter(e => e.target === startNode.id);
-    if (this.debugEnabled) {
-      console.log(`[Compiler] loop_start ${startNode.id} has ${incomingEdges.length} incoming edges:`);
-      incomingEdges.forEach((e, i) => {
-        console.log(`  Edge ${i}: source=${e.source}, sourceHandle=${e.sourceHandle}, targetHandle=${e.targetHandle}`);
-      });
-    }
-    const countEdge = incomingEdges.find(e => e.targetHandle === 'count');
-    const arrayEdge = incomingEdges.find(e => e.targetHandle === 'array');
-    // Resolve count/array sources through getSourceVar (like every other edge consumer) so a
-    // source node with MULTIPLE output handles maps to the correct handle-specific var, not just
-    // `node_<id>_out`. Falls back to the bare _out var when the source node isn't in the graph.
-    const countSrcNode = countEdge ? graph.nodes.find(n => n.id === countEdge.source) : undefined;
-    const countSource = countEdge
-      ? (countSrcNode
-          ? this.getSourceVar(countEdge.source, countSrcNode.type, countEdge.sourceHandle, countSrcNode.data)
-          : `node_${this.sanitizeId(countEdge.source)}_out`)
-      : null;
-    const arraySrcNode = arrayEdge ? graph.nodes.find(n => n.id === arrayEdge.source) : undefined;
-    const arraySource = arrayEdge
-      ? (arraySrcNode
-          ? this.getSourceVar(arrayEdge.source, arraySrcNode.type, arrayEdge.sourceHandle, arraySrcNode.data)
-          : `node_${this.sanitizeId(arrayEdge.source)}_out`)
-      : null;
-    if (this.debugEnabled) console.log(`[Compiler] loop_start arrayEdge found: ${!!arrayEdge}, arraySource: ${arraySource}`);
+    // The count or the list wired in. Several wires into one are branches meeting again, and the loop takes the one
+    // that has a value, as every other input does: it read the first wire alone, so the other branch's list ran none.
+    const countSource = this.mergedSource(countEdges, graph);
+    const arraySource = this.mergedSource(listEdges.length > 0 ? listEdges : wiredTo('default', 'input'), graph);
+    if (this.debugEnabled) console.log(`[Compiler] loop_start ${startNode.id}: arraySource=${arraySource}, countSource=${countSource}`);
 
     let code = `
   // --- Loop Start: ${startNode.id} (mode: ${loopMode}, ${innerNodes.length} inner nodes, stopCondition: ${stopCondition}) ---`;
@@ -861,7 +859,6 @@ workflow_context;
     // Check if array source is a batch-mode video frame extractor
     // NOTE: Disabled batch mode - the custom video_frame_extractor compiler now extracts all frames at once
     // instead of using lazy batch extraction. All foreach loops now use simple iteration.
-    const arraySourceNode = arrayEdge ? graph.nodes.find(n => n.id === arrayEdge.source) : null;
     const isBatchMode = false; // Disabled: arraySourceNode?.type === 'video_frame_extractor' && Number(arraySourceNode.data?.batchSize) > 0;
 
     if (loopMode === 'foreach' && isBatchMode) {
@@ -1110,17 +1107,17 @@ workflow_context;
     // Find what connects to the loop_end to collect results: its value input, not the loop's own link from its start
     // (the `loop` handle the editor draws between the two) nor a stop value. Before, a flow whose loop link was drawn
     // first collected the loop's counter, and its stop condition, reading that, never held.
-    const endInputEdge = graph.edges.find(e => e.target === endNode.id && e.targetHandle !== 'loop' && e.targetHandle !== 'stop');
-    // Use getSourceVar to properly determine the output variable name (respects single-output nodes)
-    const endSourceNode = endInputEdge ? graph.nodes.find(n => n.id === endInputEdge.source) : null;
-    const resultSource = endInputEdge && endSourceNode
-      ? this.getSourceVar(endInputEdge.source, endSourceNode.type, endInputEdge.sourceHandle, endSourceNode.data)
-      : 'null';
+    // Several wires there are branches meeting again ("big" on one, "small" on the other): the one that ran this time
+    // gives the result. Only the first wire was read, so every item that took another branch was collected as null.
+    const resultSource = this.mergedSource(
+      graph.edges.filter(e => e.target === endNode.id && e.targetHandle !== 'loop' && e.targetHandle !== 'stop'),
+      graph,
+    ) ?? 'null';
 
-    // For history, prefer AI node output over browser control result (shows the decision, not just "clicked")
-    // Find AI nodes in the inner loop
+    // For history, prefer AI node output over browser control result (shows the decision, not just "clicked"), where
+    // that AI step ran this time
     const aiNode = innerNodes.find(n => n.type === 'ai_llm');
-    const historySource = aiNode ? `node_${this.sanitizeId(aiNode.id)}_out` : resultSource;
+    const historySource = aiNode ? this.firstWithValue([`node_${this.sanitizeId(aiNode.id)}_out`, resultSource]) : resultSource;
 
     // Collect result and check stop condition
     code += `
@@ -1133,21 +1130,21 @@ workflow_context;
     if (typeof _history_entry_${this.sanitizeId(startNode.id)} === 'hash' || typeof _history_entry_${this.sanitizeId(startNode.id)} === 'object') {
       _history_entry_${this.sanitizeId(startNode.id)} = JSON.stringify(_history_entry_${this.sanitizeId(startNode.id)});
     }
-    ${historyVar}.push("Step " + ${loopVar} + ": " + _history_entry_${this.sanitizeId(startNode.id)});
-    // Save history to Memory for optional use in prompts
-    await Agent.set("history", ${historyVar}.join("\\n"));`;
+    // (a picture or a recording by its kind and length: the history is for prompts, which cannot read its bytes. Its
+    // end is looked for, not matched up to: a pattern over the millions of letters of a photo ran out of memory)
+    _history_entry_${this.sanitizeId(startNode.id)} = String(_history_entry_${this.sanitizeId(startNode.id)}).split(";base64,").map(function (part, i, parts) {
+      const kind = i > 0 ? /data:[\\w.+-]+\\/[\\w.+-]+$/.exec(parts[i - 1].slice(-200)) : null;
+      const end = kind ? part.search(/[^A-Za-z0-9+\\/=]/) : 0;
+      const bytes = end < 0 ? part.length : end;
+      return bytes ? "(" + (kind[0].length + 8 + bytes) + " characters)" + part.slice(bytes) : part;
+    }).join(";base64,");
+    ${historyVar}.push("Step " + ${loopVar} + ": " + _history_entry_${this.sanitizeId(startNode.id)});`;
 
     // Generate stop condition check based on the condition type
     if (hasStopCondition) {
-      // Look for a specific "stop" edge to loop_end for the stop condition value
-      const stopEdge = graph.edges.find(
-        e => e.target === endNode.id && e.targetHandle === 'stop'
-      );
-      // Use getSourceVar to properly determine the output variable name (respects single-output nodes)
-      const stopSourceNode = stopEdge ? graph.nodes.find(n => n.id === stopEdge.source) : null;
-      const stopCheckSource = stopEdge && stopSourceNode
-        ? this.getSourceVar(stopEdge.source, stopSourceNode.type, stopEdge.sourceHandle, stopSourceNode.data)
-        : `_iter_result_${this.sanitizeId(startNode.id)}`;
+      // What is wired to the end's `stop` input, else the iteration's result
+      const stopCheckSource = this.mergedSource(graph.edges.filter(e => e.target === endNode.id && e.targetHandle === 'stop'), graph)
+        ?? `_iter_result_${this.sanitizeId(startNode.id)}`;
 
       code += `
     // Check stop condition: ${stopCondition}
@@ -1261,7 +1258,8 @@ workflow_context;
     outputVar: string,
     skipVarDeclaration: boolean,
     isInLoop: boolean,
-    loopStartId?: string
+    loopStartId?: string,
+    sources?: Map<string, NodeInstance[]>
   ): string | null {
     if (this.debugEnabled) {
       console.log(`[Compiler] tryModuleCompiler ENTRY: node ${node.id} (${node.type}), hasRegistry: ${!!this.moduleRegistry}`);
@@ -1310,6 +1308,8 @@ workflow_context;
       node: nodeWithSettings,
       definition,
       inputs,
+      sources,
+      steps: this.steps,
       outputVar,
       sanitizedId: this.sanitizeId(node.id),
       isInLoop,
@@ -1318,6 +1318,7 @@ workflow_context;
       escapeString: this.escapeString.bind(this),
       sanitizeId: this.sanitizeId.bind(this),
       debugEnabled: this.debugEnabled,
+      isSubflow: this.isSubflow,
       defer: (resolver) => this.deferCompilation(resolver),
     };
 
@@ -1380,6 +1381,7 @@ workflow_context;
     const inputsMap = new Map<string, string>();
     // Track multiple inputs to the same handle for conditional merging
     const multiInputs = new Map<string, string[]>();
+    const sources = new Map<string, NodeInstance[]>();
 
     if (this.debugEnabled && incomingEdges.length > 1) {
       console.log(`[Compiler] Node ${node.id} has ${incomingEdges.length} incoming edges:`);
@@ -1399,6 +1401,7 @@ workflow_context;
         multiInputs.set(handleId, []);
       }
       multiInputs.get(handleId)!.push(sourceVar);
+      if (sourceNode) sources.set(handleId, [...(sources.get(handleId) ?? []), sourceNode as unknown as NodeInstance]);
     }
 
     // For handles with multiple inputs (e.g., from conditional branches), create a merged expression
@@ -1407,11 +1410,7 @@ workflow_context;
         inputsMap.set(handleId, sources[0]);
       } else {
         // Multiple inputs to same handle - use first non-null value (for conditional merging)
-        // Generate: (source1 != null ? source1 : (source2 != null ? source2 : ...))
-        let mergedExpr = sources[sources.length - 1]; // Start with last as fallback
-        for (let i = sources.length - 2; i >= 0; i--) {
-          mergedExpr = `(${sources[i]} != null ? ${sources[i]} : ${mergedExpr})`;
-        }
+        const mergedExpr = this.firstWithValue(sources);
         if (this.debugEnabled) {
           console.log(`[Compiler] Node ${node.id}: merging ${sources.length} inputs to handle '${handleId}': ${mergedExpr}`);
         }
@@ -1420,7 +1419,7 @@ workflow_context;
     }
 
     // Compile using module compiler
-    const moduleCompilerResult = this.tryModuleCompiler(node, inputsMap, outputVar, skipVarDeclaration, !!loopStartId, loopStartId);
+    const moduleCompilerResult = this.tryModuleCompiler(node, inputsMap, outputVar, skipVarDeclaration, !!loopStartId, loopStartId, sources);
     if (moduleCompilerResult !== null) {
       // Each step says it is starting (`__oaiyStep`, the runtime's): on ZIPP a step the engine stops for running past
       // its budget, which no `catch` of the step's can see, is then named and its card marked. (The id is
@@ -1475,6 +1474,15 @@ workflow_context;
       // Loop routing is compiled separately; don't recurse around a back edge.
       if (visiting.has(id)) return 'true';
       const next = new Set(visiting).add(id);
+      // What follows a loop runs when the loop did, whatever its last iteration chose. Read through the loop's body,
+      // a condition in it (its value is the last iteration's) skipped everything after the loop when the last item
+      // took the other branch, and the run still said completed.
+      const loopStart = this.loopStartOf.get(id);
+      if (loopStart !== undefined) {
+        const whole = reachable(loopStart, next);
+        memo.set(id, whole);
+        return whole;
+      }
       const edges = graph.edges.filter(e => e.target === id);
       const onBranch: string[] = [];
       const after: string[] = [];
@@ -1631,6 +1639,24 @@ workflow_context;
       return `node_${this.sanitizeId(nodeId)}_out`;
     }
     return `node_${this.sanitizeId(nodeId)}_out${suffix}`;
+  }
+
+  /**
+   * What several wires into one input give, as an expression: the first of `sources` that has a value (branches of a
+   * condition meeting again, where the one not taken is null).
+   * `(source1 != null ? source1 : (source2 != null ? source2 : ...))`
+   */
+  private firstWithValue(sources: string[]): string {
+    return sources.reduceRight((rest, source) => `(${source} != null ? ${source} : ${rest})`);
+  }
+
+  /** What `edges`, all wired into one input, give it, as an expression; null when there are none. */
+  private mergedSource(edges: WorkflowGraph['edges'], graph: WorkflowGraph): string | null {
+    if (edges.length === 0) return null;
+    return this.firstWithValue(edges.map(e => {
+      const source = graph.nodes.find(n => n.id === e.source);
+      return source ? this.getSourceVar(e.source, source.type, e.sourceHandle, source.data) : `node_${this.sanitizeId(e.source)}_out`;
+    }));
   }
 
   /**

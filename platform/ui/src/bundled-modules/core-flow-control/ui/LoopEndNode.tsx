@@ -92,7 +92,11 @@ function LoopEndNode({ data }: LoopEndNodeProps) {
   const inputHandles = useMemo<HandleConfig[]>(() => [
     { id: 'loop', type: 'target', position: Position.Top, color: '!bg-amber-500', label: 'Loop', labelColor: 'text-amber-700 dark:text-amber-400', size: 'md' },
     { id: 'input', type: 'target', position: Position.Left, color: '!bg-blue-500', size: 'lg' },
-  ], []);
+    // (what the stop condition reads when it is not the result, so there is nothing to wire while there is none)
+    ...(showStopValue
+      ? [{ id: 'stop', type: 'target', position: Position.Left, color: '!bg-amber-500', label: 'stop', labelColor: 'text-amber-700 dark:text-amber-400', size: 'sm' } satisfies HandleConfig]
+      : []),
+  ], [showStopValue]);
 
   const outputHandles = useMemo<HandleConfig[]>(() => [
     { id: 'results', type: 'source', position: Position.Right, color: '!bg-green-500', label: '[ ]', labelColor: 'text-green-700 dark:text-green-400', size: 'lg' },

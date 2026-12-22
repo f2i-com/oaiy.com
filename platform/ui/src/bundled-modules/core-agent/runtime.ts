@@ -17,12 +17,17 @@ interface Outcome {
   error?: string | { message?: string };
 }
 
-/** The task as the agent reads it: the input (or the setting, with {{input}} filled), and the context. */
+/**
+ * The task as the agent reads it: the setting, with {{input}} filled or the input under it, or the input alone; and the
+ * context. (With no {{input}} in the setting the input was left out: "Book this job", and no job.)
+ */
 export function taskText(input: unknown, written: string, context: unknown): string {
   const text = (v: unknown) => (v == null ? '' : typeof v === 'string' ? v : JSON.stringify(v, null, 1));
   const given = text(input).trim();
   // Use a function replacer so replacement patterns ($&, $', $$) inside `given` are inserted verbatim.
-  const task = written.trim() ? written.replace(/\{\{\s*input\s*\}\}/g, () => given).trim() : given;
+  const place = /\{\{\s*input\s*\}\}/g;
+  const set = written.trim();
+  const task = !set ? given : place.test(set) ? set.replace(place, () => given).trim() : given ? `${set}\n\n${given}` : set;
   const extra = text(context).trim();
   return extra ? `${task}\n\nWhat the flow gives with it:\n${extra}` : task;
 }
@@ -59,7 +64,7 @@ function createAgentMethods(ctx: RuntimeContext): Record<string, RuntimeMethod> 
         ctx.onNodeStatus?.(nodeId, 'completed');
         return String(outcome.reply ?? '');
       }
-      if (outcome.status === 'pending') throw new Error(`the agent had not answered after ${Math.round(waitSeconds / 60)} min (task ${outcome.id ?? ''}); it may still be working on it`);
+      if (outcome.status === 'pending') throw new Error(`the agent had not answered after ${Math.round(waitSeconds / 60)} min (task ${outcome.id ?? ''}); the task is ended, so ask again if it is still wanted`);
       const why = typeof outcome.error === 'object' ? outcome.error?.message : outcome.error;
       throw new Error(`the agent could not do the task: ${why || 'no reason given'}`);
     } catch (err) {

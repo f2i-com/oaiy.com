@@ -108,7 +108,7 @@
       "id": "maxLength",
       "name": "Max Text Length",
       "type": "number",
-      "default": 10000,
+      "default": 0,
       "min": 0,
       "description": "Truncate text output (0 = no limit)",
       "advanced": true,

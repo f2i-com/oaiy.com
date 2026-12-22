@@ -180,10 +180,9 @@ const CoreUtilityCompiler: ModuleCompiler = {
   },
 
   compileNode(nodeType: string, ctx: ModuleCompilerContext): string | null {
-    const { node, inputs, outputVar, sanitizedId, skipVarDeclaration, isInLoop, loopStartId, escapeString, sanitizeId, debugEnabled } = ctx;
+    const { node, inputs, outputVar, sanitizedId, skipVarDeclaration, isInLoop, loopStartId, escapeString, sanitizeId } = ctx;
     const data = node.data;
     const letOrAssign = skipVarDeclaration ? '' : 'let ';
-    const debug = debugEnabled ?? false;
     // Check multiple possible handle names: 'default', 'input', 'input1', 'value'
     const inputVar = inputs.get('default') || inputs.get('input') || inputs.get('input1') || inputs.get('value') || 'null';
 
@@ -192,20 +191,8 @@ const CoreUtilityCompiler: ModuleCompiler = {
 
     switch (nodeType) {
       case 'template': {
-        let template = escapeString(String(data.template || ''));
-
-        // Debug: log the raw template (only in debug mode)
-        if (debug) {
-          console.log(`[Template Compiler] Node ${node.id}: raw template (first 500 chars):`, template.substring(0, 500));
-          console.log(`[Template Compiler] Node ${node.id}: template includes {{history}}:`, template.includes('{{history}}'));
-        }
-
-        // Find all {{varName}} patterns and their input sources
-        const templateVars = template.match(/\{\{([^}]+)\}\}/g) || [];
-        if (debug) {
-          console.log(`[Template Compiler] Node ${node.id}: found templateVars:`, templateVars);
-        }
-        const varMap: Record<string, string> = Object.create(null);
+        // (none set is the step's default, its first input as it is; an empty one the person left is empty)
+        const template = data.template === undefined || data.template === null ? '{{input}}' : String(data.template);
 
         // Render a connected value into a template slot at RUNTIME. The old
         // `"" + (v || '')` coercion silently dropped falsy values (0, false,
@@ -215,133 +202,59 @@ const CoreUtilityCompiler: ModuleCompiler = {
         const slot = (expr: string) =>
           `(${expr} == null ? '' : (typeof ${expr} === 'object' ? JSON.stringify(${expr}) : String(${expr})))`;
 
-        // Track the first connected input for conditional branch detection
-        let firstInputVar: string | null = null;
-
-        // Get custom input names from node data (e.g., ['value', 'count'])
+        // What each {{name}} stands for: an input by its handle, or by the name the person gave it (a Map: a name is
+        // the person's text, `constructor` included).
+        const values = new Map<string, string>();
         const inputNames = Array.isArray(data.inputNames) ? (data.inputNames as string[]) : [];
-        // Map from standard handle IDs to custom names (null-prototype to avoid Object.prototype hits)
-        const handleToName: Record<string, string> = Object.assign(Object.create(null), {
-          'input': inputNames[0] || 'input',
-          'input2': inputNames[1] || 'input2',
-          'input3': inputNames[2] || 'input3',
-          'input4': inputNames[3] || 'input4',
-          'input5': inputNames[4] || 'input5',
-          'input6': inputNames[5] || 'input6',
-        });
-
-        // Build map of template variable -> source variable
+        const handles = ['input', 'input2', 'input3', 'input4', 'input5', 'input6'];
         for (const [handleId, sourceVar] of inputs) {
-          // Map the handle ID to the custom input name
-          const varName = handleToName[handleId] || handleId;
-          varMap[varName] = sourceVar;
-          // Also add the handle ID itself as a fallback
-          varMap[handleId] = sourceVar;
-          // Track first input for condition branch null-check
-          if (!firstInputVar) {
-            firstInputVar = sourceVar;
-          }
+          const given = handles.includes(handleId) ? inputNames[handles.indexOf(handleId)] : undefined;
+          values.set(String(given || handleId).trim(), sourceVar);
+          values.set(handleId, sourceVar);
           // Also allow {{input}} to refer to the first connected input
-          if (!varMap['input'] && (handleId === 'default' || handleId === 'input' || handleId === 'input1')) {
-            varMap['input'] = sourceVar;
-          }
+          if (!values.has('input') && (handleId === 'default' || handleId === 'input1')) values.set('input', sourceVar);
         }
-
-        if (debug) {
-          console.log(`[Template Compiler] Node ${node.id}: inputNames:`, inputNames, 'varMap keys:', Object.keys(varMap));
-        }
-
-        // Special handling for loop variables - these are substituted at runtime, not compile-time
-        // We'll add the runtime substitution code after the template is initialized
-        let loopSubstitutions = '';
+        if (!values.has('input')) values.set('input', inputVar);
+        for (const [name, expr] of values) values.set(name, slot(expr));
+        // The loop's own values, by their names, before an input's of the same name.
         if (isInLoop && loopStartId) {
-          const historyStrVar = `${sanitizeId(loopStartId)}_history_str`;
-          const indexVar = `node_${sanitizeId(loopStartId)}_out_index`;
-          const itemVar = `node_${sanitizeId(loopStartId)}_out`;
-
-          // Debug: log the variable names being used (only in debug mode)
-          if (debug) {
-            code += `
-  console.log("[Template] (${node.id}) loop context: historyStrVar=${historyStrVar}, historyValue=" + ${historyStrVar});`;
-          }
-
-          // Build runtime substitution code for loop variables
-          loopSubstitutions = `
-  _tmpl_${sanitizedId} = _tmpl_${sanitizedId}.split("{{history}}").join(${slot(historyStrVar)});
-  _tmpl_${sanitizedId} = _tmpl_${sanitizedId}.split("{{index}}").join(${slot(indexVar)});
-  _tmpl_${sanitizedId} = _tmpl_${sanitizedId}.split("{{item}}").join(JSON.stringify(${itemVar}));`;
+          const start = `node_${sanitizeId(loopStartId)}_out`;
+          values.set('history', slot(`${sanitizeId(loopStartId)}_history_str`));
+          values.set('index', slot(`${start}_index`));
+          values.set('item', slot(start));
         }
+        const places = /\{\{\s*([^{}]+?)\s*\}\}/g;
+        let isJson = false;
+        try {
+          isJson = typeof JSON.parse(template.replace(places, '0')) === 'object';
+        } catch {
+          // a text
+        }
+        // (or a text with JSON in it, a prompt's example or one record a line: the place is all of a field's value)
+        const isField = (from: number, to: number) =>
+          /"\s*:\s*$/.test(template.slice(0, from)) && /^\s*[,}\]]/.test(template.slice(to));
 
-        // Check if input comes from a condition branch (ends with _out_true or _out_false)
-        // If the input is null, output null to support conditional branching
-        const checkForConditionBranch = firstInputVar &&
-          (firstInputVar.includes('_out_true') || firstInputVar.includes('_out_false'));
-
-        if (checkForConditionBranch) {
-          // Declare output variable before the if-else so it's in scope
-          code += `
-  // Check if condition branch input is null (skip template if so)
-  ${letOrAssign}${outputVar} = null;
-  if (${firstInputVar} === null) {
-    console.log("[Template] (${node.id}): skipped (condition branch input is null)");
-    workflow_context["${node.id}"] = null;
-  } else {`;
-
-          // Build substitution code
-          code += `
-    console.log("[Template] (${node.id}) === Template Node Start ===");
-    let _tmpl_${sanitizedId} = "${template}";
-    console.log("[Template] (${node.id}) raw template length: " + _tmpl_${sanitizedId}.length);`;
-
-          // Add loop variable substitutions
-          if (loopSubstitutions) {
-            code += loopSubstitutions;
+        // The text between its places as it is, and each place's value, joined once: they were filled one after
+        // another, so a value holding `{{input2}}` was itself filled in, and `{{ input }}` was never found.
+        const pieces: string[] = [];
+        let at = 0;
+        for (const place of template.matchAll(places)) {
+          let value = values.get(place[1]);
+          if (value === undefined) continue; // (not a name of this step's: left as it is)
+          // (in JSON an item with no quotes round it is written as JSON, as it always was; anywhere else that put quotes
+          // round a word: Write about "apple")
+          if (place[1] === 'item' && isInLoop && loopStartId && template[place.index - 1] !== '"' && (isJson || isField(place.index, place.index + place[0].length))) {
+            value = `JSON.stringify(node_${sanitizeId(loopStartId)}_out)`;
           }
+          pieces.push(`"${escapeString(template.slice(at, place.index))}"`, value);
+          at = place.index + place[0].length;
+        }
+        pieces.push(`"${escapeString(template.slice(at))}"`);
 
-          // Substitute connected variables
-          for (const varName of templateVars) {
-            const cleanName = varName.replace(/\{\{|\}\}/g, '');
-            if (Object.prototype.hasOwnProperty.call(varMap, cleanName)) {
-              code += `
-    _tmpl_${sanitizedId} = _tmpl_${sanitizedId}.split("{{${cleanName}}}").join(${slot(varMap[cleanName])});`;
-            }
-          }
-
-          // Default: replace {{input}} with the main input
-          code += `
-    _tmpl_${sanitizedId} = _tmpl_${sanitizedId}.split("{{input}}").join(${slot(inputVar)});
-    ${outputVar} = _tmpl_${sanitizedId};
-    console.log("[Template] output (${node.id}): " + ${outputVar}.substring(0, 100));
-    workflow_context["${node.id}"] = ${outputVar};
-  }`;
-        } else {
-          // Non-conditional template - original code path
-          code += `
-  console.log("[Template] (${node.id}) === Template Node Start ===");
-  let _tmpl_${sanitizedId} = "${template}";
-  console.log("[Template] (${node.id}) raw template length: " + _tmpl_${sanitizedId}.length);`;
-
-          // Add loop variable substitutions (must be done at runtime since these are loop context variables)
-          if (loopSubstitutions) {
-            code += loopSubstitutions;
-          }
-
-          // Substitute connected variables
-          for (const varName of templateVars) {
-            const cleanName = varName.replace(/\{\{|\}\}/g, '');
-            if (Object.prototype.hasOwnProperty.call(varMap, cleanName)) {
-              code += `
-  _tmpl_${sanitizedId} = _tmpl_${sanitizedId}.split("{{${cleanName}}}").join(${slot(varMap[cleanName])});`;
-            }
-          }
-
-          // Default: replace {{input}} with the main input
-          code += `
-  _tmpl_${sanitizedId} = _tmpl_${sanitizedId}.split("{{input}}").join(${slot(inputVar)});
-  ${letOrAssign}${outputVar} = _tmpl_${sanitizedId};
+        code += `
+  ${letOrAssign}${outputVar} = ${pieces.join(' + ')};
   console.log("[Template] output (${node.id}): " + ${outputVar}.substring(0, 100));
   workflow_context["${node.id}"] = ${outputVar};`;
-        }
         break;
       }
 

@@ -71,8 +71,8 @@ const CoreAICompiler: ModuleCompiler = {
     if (isInLoop && loopStartId) {
       const historyStrVar = `${sanitizeId(loopStartId)}_history_str`;
       // Template variable substitution for {{history}}
-      systemPrompt = systemPrompt.replace(/\{\{history\}\}/g, `" + ${historyStrVar} + "`);
-      userPrompt = userPrompt.replace(/\{\{history\}\}/g, `" + ${historyStrVar} + "`);
+      systemPrompt = systemPrompt.replace(/\{\{\s*history\s*\}\}/g, `" + ${historyStrVar} + "`);
+      userPrompt = userPrompt.replace(/\{\{\s*history\s*\}\}/g, `" + ${historyStrVar} + "`);
     }
 
     // Extract configuration from node data

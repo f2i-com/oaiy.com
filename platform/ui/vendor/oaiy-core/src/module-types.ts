@@ -635,6 +635,10 @@ export interface ModuleCompilerContext {
   definition: NodeDefinition;
   /** Map of input handle ID to the source variable name */
   inputs: Map<string, string>;
+  /** The nodes wired to each input handle, for a step whose work depends on what feeds it (a file's kind) */
+  sources?: Map<string, NodeInstance[]>;
+  /** Every node of the flow, for a step whose work depends on what the others are (an input's name) */
+  steps?: readonly NodeInstance[];
   /** The output variable name for this node */
   outputVar: string;
   /** The sanitized node ID (safe for variable names) */
@@ -651,6 +655,8 @@ export interface ModuleCompilerContext {
   sanitizeId: (id: string) => string;
   /** Whether debug output is enabled (for conditional debug logs in generated code) */
   debugEnabled?: boolean;
+  /** Whether the flow is run by another flow, so its inputs (`__inputs`) are values a step made, not the run's own */
+  isSubflow?: boolean;
   /**
    * Defer this node's code generation to an async resolver and return a placeholder to
    * emit in its place. After compile() returns, the engine awaits all resolvers and

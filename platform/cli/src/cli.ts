@@ -124,7 +124,8 @@ program
     const { graph, name, flows, package: pkg } = loadFlowFile(flowPath);
     // A package is anyone's file: confined as `oaiy worker`'s runs are (its absolute paths in the CLI's own folders,
     // on this computer and its network nothing but OAIY_SERVER_URL), read before the engine loads.
-    if (pkg && process.env.OAIY_FS_ALLOW_ABSOLUTE !== '1') process.env.OAIY_FS_CONFINE = '1';
+    // (OAIY_FS_ALLOW_ABSOLUTE=1 still lifts that, where it is read: what stays is that the run is not the person's own)
+    if (pkg) process.env.OAIY_FS_CONFINE = '1';
     const { runFlow } = await import('./engine');
     const inputs = parseInputs(opts.input ?? [], opts.inputs);
     const constants = gatherConstants(opts.constant ?? [], opts.constants);
@@ -273,8 +274,9 @@ program
   .action(async (opts: Record<string, any>) => {
     // Server mode executes untrusted queued inputs — confine absolute fs paths to the
     // sandbox roots + block remote ffmpeg protocols (the node-host reads OAIY_FS_CONFINE
-    // at call time). Opt out with OAIY_FS_ALLOW_ABSOLUTE=1 for a trusted single-tenant box.
-    if (process.env.OAIY_FS_ALLOW_ABSOLUTE !== '1') process.env.OAIY_FS_CONFINE = '1';
+    // at call time). Opt out with OAIY_FS_ALLOW_ABSOLUTE=1 for a trusted single-tenant box: the flow's own paths,
+    // still no file by a path a queued input names (`readGivenFile`).
+    process.env.OAIY_FS_CONFINE = '1';
     const { runWorker } = await import('./worker');
     const constants = gatherConstants(opts.constant ?? [], opts.constants);
     const { fatal } = await runWorker({

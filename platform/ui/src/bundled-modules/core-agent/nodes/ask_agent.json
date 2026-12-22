@@ -2,7 +2,7 @@
   "id": "ask_agent",
   "name": "Ask the Agent",
   "description": "Give OAIY's agent a task and wait for its answer.",
-  "doc": "Hands a task to the agent in OAIY's window, which does it with its own tools (files, the web, pictures, the calendar, texts...) in a conversation of this flow's, and gives back its answer as the output.\n\nThe task is the Task input when connected, else the Task setting; {{input}} in the setting is the Task input. Anything on the Context input goes with it.\n\nThe answer is the agent's last reply: ask for exactly what the rest of the flow needs.\n\nRuns in the OAIY app (the agent must be open there).",
+  "doc": "Hands a task to the agent in OAIY's window, which does it with its own tools (files, the web, pictures, the calendar, texts...) in a conversation of this flow's, and gives back its answer as the output.\n\nThe task is the Task setting, with {{input}} where the Task input goes, or the input under it when it has no {{input}}. With nothing in the setting, the Task input is the task. Anything on the Context input goes with it.\n\nThe answer is the agent's last reply: ask for exactly what the rest of the flow needs.\n\nRuns in the OAIY app (the agent must be open there).",
   "icon": "bot",
   "color": "purple",
   "tags": [
@@ -41,7 +41,7 @@
       "name": "Task",
       "type": "textarea",
       "default": "",
-      "description": "What the agent should do (used when the Task input is not connected; {{input}} is the Task input)",
+      "description": "What the agent should do. The Task input goes where {{input}} stands, else under this text; leave this empty when the input is the whole task",
       "rows": 4
     },
     {

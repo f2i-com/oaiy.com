@@ -133,8 +133,8 @@ export function getDefaultNodeData(type: NodeType, projectSettings?: ProjectSett
       return {
         path: '',
         recursive: false,
-        includePatterns: '*.png, *.jpg, *.jpeg',
-        maxFiles: 100,
+        includePatterns: '*',
+        maxFiles: 1000,
       };
     case 'file_read':
       return {
@@ -169,7 +169,7 @@ export function getDefaultNodeData(type: NodeType, projectSettings?: ProjectSett
     case 'file_write':
       return {
         targetPath: '',
-        contentType: 'base64',
+        contentType: 'auto',
         createDirectories: true,
       };
     // `terminal_ai_control` lives in `core-terminal`, which is in

@@ -46,6 +46,14 @@
             "description": "Start image for img2vid generation"
         },
         {
+            "id": "image_0",
+            "name": "Workflow Image",
+            "type": "any",
+            "position": "left",
+            "required": false,
+            "description": "The first picture a ComfyUI workflow of the step's own takes (its others are image_1, image_2, ...)"
+        },
+        {
             "id": "image_end",
             "name": "End Image",
             "type": "image",

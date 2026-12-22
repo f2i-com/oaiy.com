@@ -65,7 +65,7 @@ function InputFolderNode({ data }: InputFolderNodeProps) {
   }, []);
 
   const handleMaxFilesChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
-    const val = parseInt(e.target.value) || 100;
+    const val = parseInt(e.target.value) || 1000;
     onMaxFilesChangeRef.current?.(Math.max(1, Math.min(10000, val)));
   }, []);
 
@@ -75,8 +75,8 @@ function InputFolderNode({ data }: InputFolderNodeProps) {
 
   const path = data.path || '';
   const recursive = data.recursive ?? false;
-  const includePatterns = data.includePatterns || '*.png, *.jpg, *.jpeg';
-  const maxFiles = data.maxFiles || 100;
+  const includePatterns = data.includePatterns || '*';
+  const maxFiles = data.maxFiles || 1000;
   const fileCount = data._fileCount;
 
   const collapsedPreview = (

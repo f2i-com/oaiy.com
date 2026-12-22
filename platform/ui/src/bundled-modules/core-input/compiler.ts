@@ -6,6 +6,23 @@
 
 import type { ModuleCompiler, ModuleCompilerContext } from 'oaiy-core/src/module-types';
 
+/** The label each input has when it is given none, as its definition says. */
+const DEFAULT_LABELS: Record<string, string> = { input_text: 'Input', input_file: 'File', input_video: 'Video' };
+
+type InputStep = { id: string; type?: unknown; data?: Record<string, unknown> };
+
+/**
+ * The label a run may give an input's value under: its own, else its definition's, the one its card and the node list
+ * show, unless another input of the flow (`steps`) is called that, by its label or its id (what the Desktop lists one
+ * with no label by): the value is that one's, and this one's is its own.
+ */
+export function inputLabel(step: InputStep, steps: readonly InputStep[]): string {
+  if (step.data?.label != null) return String(step.data.label);
+  const usual = DEFAULT_LABELS[String(step.type)] ?? '';
+  const taken = steps.some((s) => s.id !== step.id && String(s.type).startsWith('input_') && (s.id === usual || String(s.data?.label ?? '').trim() === usual));
+  return taken ? '' : usual;
+}
+
 const CoreInputCompiler: ModuleCompiler = {
   name: 'Input',
 
@@ -17,11 +34,15 @@ const CoreInputCompiler: ModuleCompiler = {
     const { node, inputs, outputVar, skipVarDeclaration, escapeString } = ctx;
     const data = node.data;
     const letOrAssign = skipVarDeclaration ? '' : 'let ';
-    // The value a run was given for this input, by the node's id, then its label as written (null when none): a
+    // The value a run was given for this input, by the node's id, then its label (null when none): a
     // file, video, audio or folder input took only its saved value before, so a run given another (through the API,
     // the CLI or the Agent, which list these as the flow's inputs) used the saved one, in silence.
-    const givenLabel = escapeString(String(data.label || '').trim());
-    const given = `(__inputs["${node.id}"] != null ? __inputs["${node.id}"] : ${givenLabel ? `(__inputs["${givenLabel}"] != null ? __inputs["${givenLabel}"] : null)` : 'null'})`;
+    const label = inputLabel(node, ctx.steps ?? []);
+    // (without the space typed after it and with it, as the Desktop and the CLI list it: given so, it was not found)
+    const givenLabels = label.trim() ? [...new Set([label.trim(), label])].map((name) => escapeString(name)) : [];
+    /** The first of `keys` the run was given a value under, else `otherwise`. */
+    const firstGiven = (keys: string[], otherwise: string) => keys.reduceRight((rest, key) => `(__inputs["${key}"] != null ? __inputs["${key}"] : ${rest})`, otherwise);
+    const given = firstGiven([node.id, ...givenLabels], 'null');
 
     let code = `
   // --- Node: ${node.id} (${nodeType}) ---`;
@@ -32,9 +53,7 @@ const CoreInputCompiler: ModuleCompiler = {
         // escapeString: the label is user/package-controlled and lands inside a "..." JS
         // string literal below, so escape it (a `"`/`\`/newline would otherwise break the
         // generated code or inject into it — same raw-vs-escaped class as core-service).
-        const nodeLabel = escapeString(String(data.label || '').toLowerCase().replace(/\s+/g, '_'));
-        const exactLabel = escapeString(String(data.label || '').trim());
-        const nodeId = node.id;
+        const nodeLabel = escapeString(label.toLowerCase().replace(/\s+/g, '_'));
         const defaultValue = JSON.stringify(data.value || '');
 
         // Priority order:
@@ -43,11 +62,8 @@ const CoreInputCompiler: ModuleCompiler = {
         // 3. __inputs["label"] - label-based match (lowercased, spaces to underscores)
         // 4. __inputs["input"] - generic input key (used when subflow is called with single input)
         // 5. defaultValue - fallback to configured default
-        const byExact = exactLabel && exactLabel !== nodeLabel
-          ? `__inputs["${exactLabel}"] != null ? __inputs["${exactLabel}"] : (`
-          : '';
         code += `
-  ${letOrAssign}${outputVar} = (__inputs["${nodeId}"] != null ? __inputs["${nodeId}"] : (${byExact}__inputs["${nodeLabel}"] != null ? __inputs["${nodeLabel}"] : (__inputs["input"] != null ? __inputs["input"] : ${defaultValue}))${byExact ? ')' : ''});
+  ${letOrAssign}${outputVar} = ${firstGiven([node.id, ...givenLabels.filter((name) => name !== nodeLabel), nodeLabel, 'input'], defaultValue)};
   workflow_context["${node.id}"] = ${outputVar};`;
         break;
       }
@@ -59,10 +75,20 @@ const CoreInputCompiler: ModuleCompiler = {
         const filePath = String(data.filePath || '');
         const fileType = String(data.fileType || '');
 
-        // The content a run was given for this input (text, or a picture as a data URL or its address), else the
-        // node's own: what it holds, or the file it names, read now.
+        // The content a run was given for this input (text, or a picture as a data URL or its address), or the file
+        // whose path it was given (`readGiven`, asked only of what may be a path: a picture is megabytes to pass over),
+        // else the node's own: what it holds, or the file it names, read now.
         code += `
-  ${letOrAssign}${outputVar} = ${given};
+  ${letOrAssign}${outputVar} = ${given};`;
+        // (not in a flow another flow runs: there it is a step's value, a page's words or a model's, and those name no
+        // file for a flow to read)
+        if (!ctx.isSubflow) {
+          code += `
+  if (typeof ${outputVar} === 'string' && ${outputVar}.length <= 4096 && /^\\s*"?([a-zA-Z]:)?[\\\\/]/.test(${outputVar})) {
+    ${outputVar} = await FileSystem.readGiven(${outputVar}, "${node.id}");
+  }`;
+        }
+        code += `
   if (${outputVar} == null) {`;
 
         if (fileContent) {
@@ -123,7 +149,8 @@ const CoreInputCompiler: ModuleCompiler = {
       case 'input_folder': {
         // Folder input with file listing
         const path = escapeString(String(data.path || ''));
-        const recursive = data.recursive !== false;
+        // (not unless asked: the step's card and definition say so, and no host ever looked in them)
+        const recursive = data.recursive === true;
         const includePatterns = escapeString(String(data.includePatterns || '*'));
         const maxFiles = Number(data.maxFiles) || 1000;
         // input_folder.json declares a `path` input described as "Optional

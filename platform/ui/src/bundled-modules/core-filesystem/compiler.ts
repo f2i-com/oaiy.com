@@ -29,7 +29,7 @@ const CoreFilesystemCompiler: ModuleCompiler = {
     // for BOTH the header row and data rows so quoted fields containing commas
     // map columns consistently. Returns an array of trimmed column strings.
     const csvLineParser = `
-  function _parseCsvLine_${sanitizedId}(_line_) {
+  function _parseCsvLine_${sanitizedId}(_line_, _comma_ = ",") {
     let _cols_ = [];
     let _in_quote_ = false;
     let _col_ = "";
@@ -37,7 +37,7 @@ const CoreFilesystemCompiler: ModuleCompiler = {
       let _char_ = _line_[_c_];
       if (_char_ === '"') {
         _in_quote_ = !_in_quote_;
-      } else if (_char_ === ',' && !_in_quote_) {
+      } else if (_char_ === _comma_ && !_in_quote_) {
         _cols_.push(_col_.trim());
         _col_ = "";
       } else {
@@ -180,7 +180,7 @@ const CoreFilesystemCompiler: ModuleCompiler = {
         // Node settings
         const targetPath = escapeString(String(data.targetPath || data.path || ''));
         const filenamePattern = escapeString(String(data.filenamePattern || ''));
-        const contentType = escapeString(String(data.contentType || 'text'));
+        const contentType = escapeString(String(data.contentType || 'auto'));
         const createDirs = data.createDirectories !== false && data.createDirectory !== false;
 
         // Input handles
@@ -329,7 +329,14 @@ const CoreFilesystemCompiler: ModuleCompiler = {
         const chunkSize = Math.max(1, Number.isFinite(rawChunkSize) && rawChunkSize > 0 ? Math.floor(rawChunkSize) : 1000);
         const rawOverlap = Number(data.overlap ?? 100);
         const overlap = Math.min(Math.max(0, Number.isFinite(rawOverlap) ? Math.floor(rawOverlap) : 0), Math.max(0, chunkSize - 1));
-        const contentType = escapeString(String(data.contentType || 'auto'));
+        // (the type set on the step, else what the ending of the File Input's file says, which is what the card shows)
+        const file = (ctx.sources?.get('text') ?? []).find((n) => n.type === 'input_file')?.data;
+        const ending = /\.(csv|tsv|log)$/i.exec(String(file?.fileName || file?.filePath || ''))?.[1].toLowerCase();
+        const contentType = escapeString(String(data.contentType && data.contentType !== 'auto' ? data.contentType : ending === 'log' ? 'lines' : ending ? 'csv' : 'auto'));
+        // How many rows, lines or items go together. A setting of its own: `chunkSize` counts characters, and every
+        // new step has one of 2000, which said nothing about rows.
+        const batchSize = Math.max(1, Math.floor(Number(data.batchSize)) || 1);
+        const jsonBatch = batchSize > 1 ? batchSize : chunkSize;
         const csvHasHeader = data.csvHasHeader !== false;
         const indexName = escapeString(String(data.indexName || 'default'));
 
@@ -385,9 +392,10 @@ const CoreFilesystemCompiler: ModuleCompiler = {
   // If not a file reference, process as in-memory text
   let _text_${sanitizedId} = "";
   if (!_is_file_ref_${sanitizedId}) {
-    _text_${sanitizedId} = typeof _input_${sanitizedId} === 'string' ? _input_${sanitizedId} : JSON.stringify(_input_${sanitizedId} || '');
+    _text_${sanitizedId} = typeof _input_${sanitizedId} === 'string' ? _input_${sanitizedId} : _input_${sanitizedId} == null ? '' : JSON.stringify(_input_${sanitizedId});
 
-  // Auto-detect content type
+  // Nothing said: a JSON list or object is its items, anything else is text. (Not a table: text with a comma and a line
+  // break was taken for one, and a letter lost its first line to be the header.)
   if (_content_type_${sanitizedId} === "auto") {
     let _trimmed_${sanitizedId} = _text_${sanitizedId}.trim();
     if (_trimmed_${sanitizedId}.startsWith("[") && _trimmed_${sanitizedId}.endsWith("]")) {
@@ -396,26 +404,36 @@ const CoreFilesystemCompiler: ModuleCompiler = {
       // Single JSON object - wrap in array
       _content_type_${sanitizedId} = "json_array";
       _text_${sanitizedId} = "[" + _text_${sanitizedId} + "]";
-    } else if (_trimmed_${sanitizedId}.indexOf(",") > 0 && _trimmed_${sanitizedId}.indexOf("\\n") > 0) {
-      // Likely CSV (has commas and newlines)
-      _content_type_${sanitizedId} = "csv";
     } else {
       _content_type_${sanitizedId} = "raw";
     }
   }
 
+${batchSize > 1 ? `
+  // ${batchSize} to a chunk: [{ <name>: [...], text, index, count }]
+  function _batches_${sanitizedId}(_all_, _name_, _of_, _head_, _source_) {
+    let _out_ = [];
+    for (let _at_ = 0; _at_ < _all_.length; _at_ += ${batchSize}) {
+      let _some_ = _all_.slice(_at_, _at_ + ${batchSize}).map(_of_);
+      _out_.push({ [_name_]: _some_, text: _head_.concat(_source_.slice(_at_, _at_ + ${batchSize})).join("\\n"), index: _out_.length, count: _some_.length });
+    }
+    return _out_;
+  }
+` : ''}
   if (_content_type_${sanitizedId} === "json_array") {
     // JSON Array: parse and return items (optionally batch them)
     try {
       let _arr_${sanitizedId} = JSON.parse(_text_${sanitizedId});
       if (Array.isArray(_arr_${sanitizedId})) {
-        if (${chunkSize} > 1 && _arr_${sanitizedId}.length > ${chunkSize}) {
-          // Batch into chunks of chunkSize items
-          for (let _i_${sanitizedId} = 0; _i_${sanitizedId} < _arr_${sanitizedId}.length; _i_${sanitizedId} += ${chunkSize}) {
-            let _batch_${sanitizedId} = _arr_${sanitizedId}.slice(_i_${sanitizedId}, _i_${sanitizedId} + ${chunkSize});
+        // (an empty list has no items, and no chunk that says "[]")
+        if (_arr_${sanitizedId}.length === 0) _text_${sanitizedId} = "";
+        if (${jsonBatch} > 1 && _arr_${sanitizedId}.length > ${jsonBatch}) {
+          // Batch into chunks of so many items
+          for (let _i_${sanitizedId} = 0; _i_${sanitizedId} < _arr_${sanitizedId}.length; _i_${sanitizedId} += ${jsonBatch}) {
+            let _batch_${sanitizedId} = _arr_${sanitizedId}.slice(_i_${sanitizedId}, _i_${sanitizedId} + ${jsonBatch});
             let _chunk_obj_${sanitizedId} = JSON.parse("{}");
             _chunk_obj_${sanitizedId}.items = _batch_${sanitizedId};
-            _chunk_obj_${sanitizedId}.index = Math.floor(_i_${sanitizedId} / ${chunkSize});
+            _chunk_obj_${sanitizedId}.index = Math.floor(_i_${sanitizedId} / ${jsonBatch});
             _chunk_obj_${sanitizedId}.count = _batch_${sanitizedId}.length;
             _chunks_${sanitizedId}.push(_chunk_obj_${sanitizedId});
           }
@@ -441,17 +459,19 @@ const CoreFilesystemCompiler: ModuleCompiler = {
     let _lines_${sanitizedId} = _text_${sanitizedId}.split("\\n").filter(function(_l_) { return _l_.trim().length > 0; });
     let _headers_${sanitizedId} = [];
     let _start_row_${sanitizedId} = 0;
+    // (columns parted by tabs, as a .tsv file has them, when the first line has tabs and no comma)
+    let _comma_${sanitizedId} = _lines_${sanitizedId}.length > 0 && _lines_${sanitizedId}[0].indexOf("\\t") >= 0 && _lines_${sanitizedId}[0].indexOf(",") < 0 ? "\\t" : ",";
 
     if (${csvHasHeader} && _lines_${sanitizedId}.length > 0) {
       // Parse header row with the quote-aware parser (preserve outer-quote-strip + trim)
-      _headers_${sanitizedId} = _parseCsvLine_${sanitizedId}(_lines_${sanitizedId}[0]).map(function(_h_) { return _h_.trim().replace(/^"|"$/g, ''); });
+      _headers_${sanitizedId} = _parseCsvLine_${sanitizedId}(_lines_${sanitizedId}[0], _comma_${sanitizedId}).map(function(_h_) { return _h_.trim().replace(/^"|"$/g, ''); });
       _start_row_${sanitizedId} = 1;
     }
 
     for (let _i_${sanitizedId} = _start_row_${sanitizedId}; _i_${sanitizedId} < _lines_${sanitizedId}.length; _i_${sanitizedId}++) {
       let _row_${sanitizedId} = _lines_${sanitizedId}[_i_${sanitizedId}];
       // Quote-aware CSV parsing (handles quoted fields with commas)
-      let _cols_${sanitizedId} = _parseCsvLine_${sanitizedId}(_row_${sanitizedId});
+      let _cols_${sanitizedId} = _parseCsvLine_${sanitizedId}(_row_${sanitizedId}, _comma_${sanitizedId});
 
       let _chunk_obj_${sanitizedId} = JSON.parse("{}");
       _chunk_obj_${sanitizedId}.index = _i_${sanitizedId} - _start_row_${sanitizedId};
@@ -465,12 +485,14 @@ const CoreFilesystemCompiler: ModuleCompiler = {
         _chunk_obj_${sanitizedId}.data = _data_${sanitizedId};
       }
       _chunks_${sanitizedId}.push(_chunk_obj_${sanitizedId});
-    }
+    }${batchSize > 1 ? `
+    // So many rows to a chunk, each with the header: the rows as data, and as the CSV text a prompt can take
+    _chunks_${sanitizedId} = _batches_${sanitizedId}(_chunks_${sanitizedId}, "rows", function(_c_) { return _c_.data || _c_.row; }, _lines_${sanitizedId}.slice(0, _start_row_${sanitizedId}), _lines_${sanitizedId}.slice(_start_row_${sanitizedId}));` : ''}
   }
 
   if (_content_type_${sanitizedId} === "lines") {
     // Lines: split by newlines
-    let _lines_${sanitizedId} = _text_${sanitizedId}.split("\\n");
+    let _lines_${sanitizedId} = _text_${sanitizedId}.split(/\\r?\\n/);
     for (let _i_${sanitizedId} = 0; _i_${sanitizedId} < _lines_${sanitizedId}.length; _i_${sanitizedId}++) {
       let _line_${sanitizedId} = _lines_${sanitizedId}[_i_${sanitizedId}];
       if (_line_${sanitizedId}.trim().length > 0) {
@@ -479,7 +501,8 @@ const CoreFilesystemCompiler: ModuleCompiler = {
         _chunk_obj_${sanitizedId}.index = _i_${sanitizedId};
         _chunks_${sanitizedId}.push(_chunk_obj_${sanitizedId});
       }
-    }
+    }${batchSize > 1 ? `
+    _chunks_${sanitizedId} = _batches_${sanitizedId}(_chunks_${sanitizedId}, "lines", function(_c_) { return _c_.text; }, [], _chunks_${sanitizedId}.map(function(_c_) { return _c_.text; }));` : ''}
   }
 
   if (_content_type_${sanitizedId} === "raw" || _chunks_${sanitizedId}.length === 0) {

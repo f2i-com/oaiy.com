@@ -74,6 +74,50 @@ export function validatePath(path: string, operation: string): void {
   }
 }
 
+/** The pictures a flow passes on as a data URL, by the ending of their file's name. */
+const PICTURE_TYPES: Record<string, string> = {
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp', svg: 'image/svg+xml',
+};
+
+/**
+ * What File Write puts in a file: text, or base64 for the host to decode. 'auto' (the step's default) takes a data URL
+ * for the file it holds and the rest for text. A list or an object is its JSON, whichever the type: it was written as
+ * "[object Object]".
+ */
+export function fileContent(content: unknown, contentType: string): { content: string; contentType: string } {
+  const text = typeof content === 'string' ? content
+    : content === null || content === undefined ? ''
+    : typeof content === 'object' ? JSON.stringify(content, null, 2) ?? '' : String(content);
+  if (contentType !== 'auto') return { content: text, contentType };
+  const url = /^data:[\w.+-]+\/[\w.+-]+(?:;[\w.+-]+=[\w.+-]*)*(;base64)?,/.exec(text);
+  if (url) {
+    const held = text.slice(url[0].length);
+    // (one that is only the beginning of a text is not a file: what follows the comma has to fit the address)
+    if (url[1] && !/[^A-Za-z0-9+/=]/.test(held.trimEnd())) return { content: text.trimEnd(), contentType: 'base64' };
+    if (!url[1] && !/\s/.test(held)) {
+      try {
+        return { content: decodeURIComponent(held), contentType: 'text' };
+      } catch {
+        // not an address after all: the text it is
+      }
+    }
+  }
+  return { content: text, contentType: 'text' };
+}
+
+/**
+ * The path a File Input was given as its value, or null when the value is content. `sure` when it can be nothing else
+ * (`C:/notes.txt`, `\\\\server\\share\\a.txt`, `/home/ann/a.txt`); "/help" may be a word somebody sent.
+ */
+export function givenPath(value: unknown): { path: string; sure: boolean } | null {
+  if (typeof value !== 'string' || value.length > 4096) return null;
+  const one = value.trim().replace(/^"(.*)"$/, '$1'); // (in quotes, as Windows' Copy as path gives it)
+  if (/[\r\n]/.test(one)) return null;
+  if (/^[a-zA-Z]:[\\/]\S/.test(one) || /^\\\\[^\\]+\\[^\\]/.test(one)) return { path: one, sure: true };
+  if (/^\/[^/]/.test(one)) return { path: one, sure: /^\/[^/\s]+\/.*\.\w{1,8}$/.test(one) };
+  return null;
+}
+
 function mintFileRefToken(): string {
   try {
     if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -194,7 +238,11 @@ async function listFolder(
     });
 
     ctx.onNodeStatus?.(nodeId, 'completed');
-    ctx.log('success', `[FileSystem] Found ${files.length} files`);
+    if (files.length === 0) {
+      ctx.log('warn', `[FileSystem] No file in ${formatPath(sanitizePath(path))} fits ${include_patterns.join(', ') || '*'}${recursive ? '' : ' (its sub-folders were not looked in: Recursive is off)'}`);
+    } else {
+      ctx.log('success', `[FileSystem] Found ${files.length} files${files.length >= maxFiles ? ', the most this step takes: raise Max Files for more' : ''}`);
+    }
     return files;
   } catch (error) {
     ctx.onNodeStatus?.(nodeId, 'error');
@@ -262,6 +310,36 @@ async function readFile(
     const errMsg = error instanceof Error ? error.message : (typeof error === 'string' ? error : 'Unknown error');
     ctx.log('error', `[FileSystem] readFile failed: ${errMsg}`);
     throw new Error(errMsg);
+  }
+}
+
+/**
+ * What a run gave a File Input: the file, when it is a file's path, read as the step reads the one it names itself (a
+ * picture as a data URL, anything else as text); else the value, which is the content. A flow given a path worked on
+ * the letters of the path, and said completed. (A recording or a video is neither: it goes on by its path, which is what
+ * the steps that take one take.)
+ */
+async function readGiven(value: unknown, nodeId: string): Promise<unknown> {
+  const given = givenPath(value);
+  if (!given || !ctx.tauri) return value;
+  const picture = PICTURE_TYPES[given.path.toLowerCase().split('.').pop() || ''];
+  try {
+    validatePath(given.path, 'File Input');
+    // (not `read_file`: the path came with the run, so a run with outside input is refused it, wherever it points, and
+    // the browser, whose shared flows are run from outside and which has only its flows' files, answers nothing)
+    const file = await ctx.tauri.invoke<(FileContent & { contentType?: string }) | null>('plugin:oaiy-filesystem|read_given_file', { path: given.path, readAs: picture ? 'base64' : 'text' });
+    if (!file) throw new Error('a flow in the browser reads no file by its path. Give it what the file holds (a picture as a data URL).');
+    if (file.contentType === 'path') {
+      ctx.log('info', `[InputFile] ${formatPath(given.path)} is neither text nor a picture: passed on by its path`);
+      return given.path;
+    }
+    ctx.log('info', `[InputFile] Read ${formatPath(given.path)}`);
+    return picture && !file.content.startsWith('data:') ? `data:${picture};base64,${file.content}` : file.content;
+  } catch (error) {
+    if (!given.sure) return value;
+    ctx.onNodeStatus?.(nodeId, 'error');
+    const why = error instanceof Error ? error.message : String(error);
+    throw new Error(`File Input was given ${given.path}, which could not be read: ${why}`);
   }
 }
 
@@ -409,7 +487,7 @@ async function copyFile(
  */
 async function writeFile(
   path: string,
-  content: string,
+  content: unknown,
   contentType: string,
   createDirs: boolean,
   nodeId: string
@@ -456,8 +534,9 @@ async function writeFile(
   // Validate path before proceeding (security checks)
   validatePath(path, 'writeFile');
 
+  const file = fileContent(content, contentType);
   ctx.onNodeStatus?.(nodeId, 'running');
-  ctx.log('info', `[FileSystem] Writing file: ${formatPath(sanitizePath(path))} (type: ${contentType})`);
+  ctx.log('info', `[FileSystem] Writing file: ${formatPath(sanitizePath(path))} (type: ${file.contentType})`);
 
   if (!ctx.tauri) {
     ctx.onNodeStatus?.(nodeId, 'error');
@@ -469,8 +548,8 @@ async function writeFile(
     // Note: Tauri v2 converts Rust snake_case params to JS camelCase
     await ctx.tauri.invoke<string>('plugin:oaiy-filesystem|write_file', {
       path,
-      content,
-      contentType,
+      content: file.content,
+      contentType: file.contentType,
       createDirs,
     });
 
@@ -506,6 +585,7 @@ async function getDownloadsPath(): Promise<string | null> {
   return {
     listFolder,
     readFile,
+    readGiven,
     writeFile,
     copyFile,
     calculateFileChunks,

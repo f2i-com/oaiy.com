@@ -258,6 +258,14 @@ check('"Ask the Agent" words its task from the input, the setting and the contex
   assert.equal(taskText('Sam', 'Welcome {{ input }} to Green Lawns.', null), 'Welcome Sam to Green Lawns.');
   assert.equal(taskText(null, 'Check the calendar for tomorrow.', { booked: 3 }), 'Check the calendar for tomorrow.\n\nWhat the flow gives with it:\n{\n "booked": 3\n}');
   assert.equal(taskText('', '', ''), '');
+  // What is wired in is in the task wherever the setting has a place for it or not: the agent was asked to book a job
+  // it was not told of.
+  assert.equal(
+    taskText('Sam rang about a leaking tap at 4 Elm St', 'Book this job in the calendar.', null),
+    'Book this job in the calendar.\n\nSam rang about a leaking tap at 4 Elm St',
+  );
+  assert.equal(taskText('Sam', 'Book it.', { at: 9 }), 'Book it.\n\nSam\n\nWhat the flow gives with it:\n{\n "at": 9\n}');
+  assert.equal(taskText('$& $1', '{{input}} and {{input}}', null), '$& $1 and $& $1');
 });
 
 check('the theme is the one OAIY said last', () => {

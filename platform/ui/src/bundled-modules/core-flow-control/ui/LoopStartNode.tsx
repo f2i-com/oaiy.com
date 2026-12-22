@@ -1,5 +1,5 @@
 import { memo, useRef, useEffect, useCallback, useMemo, type ChangeEvent } from 'react';
-import { Position } from '@xyflow/react';
+import { Position, useStore } from '@xyflow/react';
 import { CollapsibleNodeWrapper, type HandleConfig, type ValidationIssue } from 'oaiy-ui-components';
 
 
@@ -19,6 +19,7 @@ interface LoopStartNodeData {
 }
 
 interface LoopStartNodeProps {
+  id: string;
   data: LoopStartNodeData;
 }
 
@@ -36,7 +37,7 @@ const LoopIcon = (
   </svg>
 );
 
-function LoopStartNode({ data }: LoopStartNodeProps) {
+function LoopStartNode({ id, data }: LoopStartNodeProps) {
   const onIterationsChangeRef = useRef(data.onIterationsChange);
   const onLoopModeChangeRef = useRef(data.onLoopModeChange);
   const onLoopNameChangeRef = useRef(data.onLoopNameChange);
@@ -57,7 +58,12 @@ function LoopStartNode({ data }: LoopStartNodeProps) {
     onCollapsedChangeRef.current?.(collapsed);
   }, []);
 
-  const loopMode = data.loopMode || 'count';
+  // (with no mode set, a list wired in is gone over, as the run does it: the card said "3 times" and drew no wire)
+  const listWired = useStore((st) => {
+    const into = st.edges.filter((e) => e.target === id).map((e) => e.targetHandle);
+    return into.some((h) => h === 'array' || h === 'items') && !into.includes('count');
+  });
+  const loopMode = data.loopMode || (listWired ? 'foreach' : 'count');
   const rawIterations = data.iterations ?? 3;
   const ceiling = loopMode === 'while_true' ? 1000 : 50;
   const iterations = Math.max(1, Math.min(ceiling, rawIterations));

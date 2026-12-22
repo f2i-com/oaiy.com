@@ -8,20 +8,36 @@
   "tags": ["subflow", "workflow", "nested", "call"],
   "inputs": [
     {
-      "id": "input",
+      "id": "input_0",
       "name": "Input",
       "type": "any",
       "position": "left",
-      "description": "Input to pass to subflow"
+      "description": "What the subflow is given: its first input, or the one picked for it on the step (more of them are input_1, input_2, ...)"
+    },
+    {
+      "id": "input",
+      "name": "Input (older flows)",
+      "type": "any",
+      "position": "left",
+      "description": "The first input, by the name older flows have for it"
     }
   ],
   "outputs": [
     {
-      "id": "default",
+      "id": "output",
       "name": "Output",
       "type": "any",
       "position": "right",
-      "description": "Output from subflow"
+      "description": "Output from subflow",
+      "varSuffix": ""
+    },
+    {
+      "id": "default",
+      "name": "Output (older flows)",
+      "type": "any",
+      "position": "right",
+      "description": "The same output, by the name older flows have for it",
+      "varSuffix": ""
     }
   ],
   "properties": [

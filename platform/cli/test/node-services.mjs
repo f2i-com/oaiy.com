@@ -7,7 +7,8 @@
 //     node test/node-services.mjs [path/to/oaiy.mjs]
 //
 // Spawns dist/oaiy.mjs, so build first. A stand-in server here is the service AND the desktop the CLI is pointed
-// at (OAIY_SERVER_URL), so nothing reaches a real OAIY on this computer.
+// at (OAIY_SERVER_URL), so nothing reaches a real OAIY on this computer. It is also the queue `oaiy worker` takes runs
+// from, for the last check: a queued input that is a path reads no file here.
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import http from 'node:http';
@@ -22,6 +23,8 @@ const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'oaiy-node-services-'));
 
 /** What the stand-in was asked: path and body. */
 const asked = [];
+/** The shared flow `oaiy worker` listens on, and the runs waiting for it. */
+const shared = { flow: null, runs: [] };
 const server = http.createServer((req, res) => {
   let body = '';
   req.on('data', (c) => { body += c; });
@@ -31,6 +34,12 @@ const server = http.createServer((req, res) => {
     if (req.url === '/rig' || req.url === '/voice/run') {
       const prompt = (() => { try { return JSON.parse(body).prompt; } catch { return null; } })();
       res.end(JSON.stringify({ answer: `heard: ${prompt}` }));
+    } else if (req.url === '/api/flows/shared') {
+      res.end(JSON.stringify({ title: 'shared', flow_json: shared.flow }));
+    } else if (req.url === '/api/flows/shared/runs/pending') {
+      res.end(JSON.stringify(shared.runs.shift() ?? null));
+    } else if (req.url.startsWith('/api/flows/shared/') || req.url.startsWith('/api/runs/')) {
+      res.end('{}');
     } else {
       // (the desktop's routes the CLI may try: nothing here starts anything)
       res.statusCode = 404;
@@ -98,6 +107,39 @@ try {
   assert.notEqual(bare.payload?.output, 'heard: good morning');
   assert.ok(!asked.slice(before).some((a) => a.path === '/rig'), 'nothing called the service');
   console.log('PASS: without the copy the service is not found (the old failure, which the copy fixes)');
+  // A run from a queue, given the path of a file of this computer, answers nothing of it: also where the operator lets
+  // such runs' own steps use the whole disk.
+  const secret = path.join(dir, 'private.txt');
+  await fs.writeFile(secret, 'not for a caller');
+  shared.flow = {
+    nodes: [
+      { id: 'doc', type: 'input_file', position: { x: 0, y: 0 }, data: { label: 'Document', fileContent: 'saved' } },
+      { id: 'out', type: 'output', position: { x: 200, y: 0 }, data: {} },
+    ],
+    edges: [{ id: 'e1', source: 'doc', target: 'out', sourceHandle: 'content', targetHandle: 'result' }],
+  };
+  for (const allow of ['', '1']) {
+    const queued = async (value) => {
+      const from = asked.length;
+      shared.runs.push({ id: 1, inputs: { Document: value } });
+      const env = { ...process.env, OAIY_SERVER_URL: `http://127.0.0.1:${port}`, OAIY_DATA_DIR: path.join(dir, 'data'), OAIY_FS_ALLOW_ABSOLUTE: allow };
+      delete env.OAIY_SERVER_TOKEN;
+      delete env.OAIY_FS_CONFINE;
+      const child = spawn(process.execPath, [cli, 'worker', '--backend', `http://127.0.0.1:${port}`, '--flow', 'shared', '--once'], { windowsHide: true, stdio: 'ignore', env });
+      const timer = setTimeout(() => child.kill(), 60_000);
+      await once(child, 'close');
+      clearTimeout(timer);
+      return asked.slice(from).map((a) => a.body).filter((b) => b.includes('"status"')).join('\n');
+    };
+    const word = await queued('Dear team');
+    assert.match(word, /"status":"done"/, word);
+    assert.ok(word.includes('Dear team'), word);
+    const named = await queued(secret);
+    assert.match(named, /"status":"error"/, named);
+    assert.match(named, /takes what a file holds, not where it is/);
+    assert.ok(!named.includes('not for a caller'), named);
+  }
+  console.log('PASS: a queued run given the path of a file reads none, also with OAIY_FS_ALLOW_ABSOLUTE=1');
 } catch (e) {
   failed = true;
   console.error(`FAIL: ${e.message}`);

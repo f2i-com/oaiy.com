@@ -6,7 +6,7 @@ import { CollapsibleNodeWrapper, type HandleConfig } from 'oaiy-ui-components';
 interface FileWriteNodeData {
   targetPath?: string;
   filenamePattern?: string;
-  contentType?: 'text' | 'base64';
+  contentType?: 'auto' | 'text' | 'base64';
   createDirectories?: boolean;
   _lastWrittenPath?: string;
   _status?: 'running' | 'completed' | 'error' | 'stopped';
@@ -31,6 +31,7 @@ const FileWriteIcon = (
 );
 
 const CONTENT_TYPES = [
+  { value: 'auto', label: 'Auto', description: 'Text as text, a picture or sound as its file' },
   { value: 'base64', label: 'Base64/Binary', description: 'For images and binary data' },
   { value: 'text', label: 'Text', description: 'For text files' },
 ] as const;
@@ -78,7 +79,7 @@ function FileWriteNode({ data }: FileWriteNodeProps) {
 
   const targetPath = data.targetPath || '';
   const filenamePattern = data.filenamePattern || '';
-  const contentType = data.contentType || 'base64';
+  const contentType = data.contentType || 'auto';
   const createDirectories = data.createDirectories ?? true;
   const showBodyProperties = data.showBodyProperties !== false;
 

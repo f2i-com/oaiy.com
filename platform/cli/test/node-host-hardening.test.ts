@@ -691,8 +691,119 @@ async function main(): Promise<void> {
       `built=${JSON.stringify(okProbeBuilt)}`,
     );
 
-    // [P2] core.ts: calculateFileChunks OOM & NaN/invalid guards + http_request AbortListener cleanup.
     const { invoke } = await import('../src/node-host/core');
+
+    // Folder Input: its patterns, its sub-folders and its most files are the ones it was given. Every entry was
+    // returned whatever was asked, sub-folders among the files, and the step that read them failed on a folder.
+    {
+      const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'oaiy-cli-list-'));
+      const pictures = path.join(tmpRoot, 'pictures');
+      fs.mkdirSync(path.join(pictures, 'sub', 'deep'), { recursive: true });
+      for (const name of ['a.png', 'b.txt', 'd.JPG', 'e10.png', 'e9.png', '.hidden.png', 'sub/f.png', 'sub/deep/g.png']) {
+        fs.writeFileSync(path.join(pictures, name), 'four');
+      }
+      type Listed = { name: string; path: string; nameWithoutExt: string; ext: string; size: number; modifiedAt: string; isDirectory: boolean };
+      const list = async (args: Record<string, unknown>) => (await invoke('plugin:oaiy-filesystem|list_folder', { path: pictures, ...args })) as Listed[];
+      const names = async (args: Record<string, unknown>) => (await list(args)).map((f) => f.name).join(' ');
+      try {
+        const all = await names({ recursive: false, includePatterns: ['*'], maxFiles: 100 });
+        check('list_folder gives files, not sub-folders, in the order a person reads them', all === '.hidden.png a.png b.txt d.JPG e9.png e10.png', all);
+        const matched = await names({ recursive: false, includePatterns: ['*.png', '*.jpg'], maxFiles: 100 });
+        check('list_folder keeps the names its patterns fit, whatever their case', matched === '.hidden.png a.png d.JPG e9.png e10.png', matched);
+        const one = await names({ recursive: false, includePatterns: 'e?.png, *.txt', maxFiles: 100 });
+        check('list_folder reads patterns separated by commas, and ? as one letter', one === 'b.txt e9.png', one);
+        const left = await names({ recursive: false, includePatterns: ['*.png'], excludePatterns: ['.*', 'e*'], maxFiles: 100 });
+        check('list_folder leaves out what is excluded', left === 'a.png', left);
+        const deep = await names({ recursive: true, includePatterns: ['*.png'], excludePatterns: ['.*'], maxFiles: 100 });
+        check('list_folder goes into sub-folders when asked, a folder before what is in it', deep === 'a.png e9.png e10.png f.png g.png', deep);
+        const under = await names({ recursive: true, includePatterns: ['sub/*.png'], maxFiles: 100 });
+        check('a pattern with a folder in it is matched from the folder listed', under === 'f.png g.png', under);
+        const any = await names({ recursive: true, includePatterns: ['**/*.txt'], maxFiles: 100 });
+        check('**/ means any folder, the one listed included', any === 'b.txt', any);
+        const few = await names({ recursive: true, includePatterns: ['*.png'], maxFiles: 2 });
+        check('list_folder stops at the most files asked for', few === '.hidden.png a.png', few);
+        const [a] = await list({ recursive: false, includePatterns: ['a.png'], maxFiles: 1 });
+        check(
+          'list_folder says what Folder Input promises of a file',
+          a.nameWithoutExt === 'a' && a.ext === 'png' && a.size === 4 && a.isDirectory === false && !Number.isNaN(Date.parse(a.modifiedAt)) && a.path === path.join(pictures, 'a.png').replace(/\\/g, '/'),
+          JSON.stringify(a),
+        );
+
+        // (nothing outside the run's folders is listed, by a link or by name)
+        fs.writeFileSync(path.join(outside, 'private.png'), 'x');
+        fs.symlinkSync(outside, path.join(pictures, 'sub', 'link'), process.platform === 'win32' ? 'junction' : 'dir');
+        const linked = await names({ recursive: true, includePatterns: ['*.png'], maxFiles: 100 });
+        check('list_folder does not follow a link', !linked.includes('private'), linked);
+        fs.writeFileSync(path.join(dataRoot, 'secrets.json'), '{}');
+        const own = ((await invoke('plugin:oaiy-filesystem|list_folder', { path: '/oaiy', recursive: false, includePatterns: ['*'], maxFiles: 100 })) as Listed[]).map((f) => f.name);
+        check('list_folder does not list the secret store to a confined run', !own.includes('secrets.json'), own.join(' '));
+
+        // A confined run refused a file is told what it may use and what to do, in words a person can read. The words
+        // reach whoever started the run, who may be outside: the home folder, which has the account's name, is `~`.
+        const target = path.join(outside, 'private.png');
+        const homes = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+        process.env.HOME = process.env.USERPROFILE = sandbox;
+        for (const [step, args] of [
+          ['read_file', { path: target, readAs: 'text' }],
+          ['write_file', { path: path.join(outside, 'new.txt'), content: 'x', contentType: 'text' }],
+          ['list_folder', { path: outside, recursive: false, includePatterns: ['*'], maxFiles: 10 }],
+        ] as Array<[string, Record<string, unknown>]>) {
+          let said = '';
+          try {
+            await invoke(`plugin:oaiy-filesystem|${step}`, args);
+          } catch (e) {
+            said = (e as Error).message;
+          }
+          check(
+            `${step} outside a confined run's folders says which folder it may use, and how to use files from elsewhere`,
+            said.includes("may only use the flow's own files") && said.includes(`in ~${path.sep}data or ~${path.sep}tmp. It`) && !said.includes(dataRoot) && said.includes(String(args.path)) && said.includes('copy them there, or run the flow with the oaiy command') && said.includes('outside the server fs sandbox'),
+            said,
+          );
+        }
+        for (const [name, was] of Object.entries(homes)) {
+          if (was === undefined) delete process.env[name];
+          else process.env[name] = was;
+        }
+        check('and writes nothing there', !fs.existsSync(path.join(outside, 'new.txt')));
+      } finally {
+        fs.rmSync(path.join(dataRoot, 'secrets.json'), { force: true });
+        fs.rmSync(outside, { recursive: true, force: true });
+      }
+    }
+
+    // Base64 is what is base64. Text in a step set to Base64 (File Write's old default, in flows already saved) was
+    // decoded all the same: Node drops what is not base64 in silence, and the file was unreadable bytes.
+    {
+      const file = path.join(tmpRoot, 'written.bin');
+      const written = async (content: string, contentType: string) => {
+        await invoke('plugin:oaiy-filesystem|write_file', { path: file, content, contentType });
+        return fs.readFileSync(file);
+      };
+      const bytes = Buffer.from(Array.from({ length: 200 }, (_, i) => (i * 7) % 256));
+      const b64 = bytes.toString('base64');
+      for (const [label, content] of [
+        ['a data URL', `data:image/png;base64,${b64}`],
+        ['base64', b64],
+        ['base64 in lines of 76', b64.replace(/(.{76})/g, '$1\r\n')],
+        ['a long base64 without its padding', b64.replace(/=+$/, '')],
+        ['a long URL-safe base64', b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')],
+      ]) {
+        check(`write_file as base64 decodes ${label}`, bytes.equals(await written(content, 'base64')));
+      }
+      for (const [label, content] of [
+        ['a sentence', 'Meeting notes: Sam said hello, and that the café opens at 9.'],
+        ['words with no punctuation, a multiple of four letters long', 'Meeting notes Sam said hello all'],
+        ['a word', 'Hello'],
+        ['several short lines', 'milk\neggs\nbeer\n'],
+        ['JSON', '{"a":1}'],
+      ]) {
+        const got = (await written(content, 'base64')).toString('utf-8');
+        check(`write_file as base64 writes ${label} as the text it is`, got === content, JSON.stringify(got));
+      }
+      check('write_file as text writes a data URL as it is', (await written(`data:image/png;base64,${b64}`, 'text')).toString('utf-8') === `data:image/png;base64,${b64}`);
+    }
+
+    // [P2] core.ts: calculateFileChunks OOM & NaN/invalid guards + http_request AbortListener cleanup.
     const chunkFile = path.join(tmpRoot, 'chunk-sample.bin');
     fs.writeFileSync(chunkFile, Buffer.alloc(150_000, 0x61));
 

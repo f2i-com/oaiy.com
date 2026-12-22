@@ -324,6 +324,9 @@ const NO_PERMISSION_REQUIRED_KINDS: ReadonlySet<string> = new Set([
   // Filesystem path lookups that don't open any file.
   'Filesystem.getDownloadsPath',
   'FileSystem.getDownloadsPath',
+  // What a File Input was given: most often its content, passed back as it is. The file, where it is a file's path,
+  // is read through the broker, which asks 'filesystem:read' of the package.
+  'FileSystem.readGiven',
 ]);
 
 function safeStringify(v: unknown): string {
@@ -1543,6 +1546,7 @@ export class OAIYRuntime {
     'plugin:oaiy-filesystem|get_downloads_path',
     'plugin:oaiy-filesystem|list_folder',
     'plugin:oaiy-filesystem|read_file',
+    'plugin:oaiy-filesystem|read_given_file',
     'plugin:oaiy-filesystem|calculate_file_chunks',
     'plugin:oaiy-filesystem|read_chunk_content',
     'plugin:oaiy-filesystem|write_file',
@@ -1612,6 +1616,7 @@ export class OAIYRuntime {
     'http_request': 'network',
     'get_service_port': 'service:start',
     'plugin:oaiy-filesystem|read_file': 'filesystem:read',
+    'plugin:oaiy-filesystem|read_given_file': 'filesystem:read',
     'plugin:oaiy-filesystem|list_folder': 'filesystem:read',
     'plugin:oaiy-filesystem|read_chunk_content': 'filesystem:read',
     'plugin:oaiy-filesystem|calculate_file_chunks': 'filesystem:read',
@@ -2638,6 +2643,7 @@ export class OAIYRuntime {
     this.assertCodeExecuteAllowedForGraph(flow.graph);
 
     const compiler = new OAIYCompiler();
+    compiler.setSubflow(true);
     compiler.setAvailableFlows(this.availableFlows);
     const scopedMacros = this.getScopedPackageMacros();
     if (scopedMacros.length > 0) {

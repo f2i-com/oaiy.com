@@ -69,7 +69,7 @@ const CoreFlowControlCompiler: ModuleCompiler = {
         // Support both old property names (conditionType/conditionValue) and new ones (operator/compareValue)
         // (allowlisted: it is written into a `//` comment below, raw, where a line break in it ended the comment and
         // the rest ran as code; an operator not listed compares as nothing does, which is false)
-        const rawConditionType = String(data.operator || data.conditionType || 'contains');
+        const rawConditionType = String(data.operator || data.conditionType || 'equals');
         const conditionType = CONDITION_OPERATORS.has(rawConditionType) ? rawConditionType : 'unknown';
         // (a compare value set, 0 included: `0` was taken for none and compared with "")
         const setValue = (v: unknown) => v !== undefined && v !== null && v !== '';

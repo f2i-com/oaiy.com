@@ -207,7 +207,15 @@ export function confineAbsolute(p: string): string {
     refuseSecretStore(resolvedReal);
     return real;
   }
-  throw new Error(`absolute path is outside the server fs sandbox: ${p}`);
+  // (the person reads this, or the Agent does: what the run may use, and what to do about it, which is not the Flows
+  // page: its runs are the page's own, and a page reads no file by its path; and whoever outside sent the run, so the
+  // home folder, with the account's name in it, is `~`)
+  const home = os.homedir() + path.sep;
+  const own = ALLOWED_ROOTS.filter((root, i) => !ALLOWED_ROOTS.some((other, j) => i !== j && root.startsWith(other + path.sep)));
+  throw new Error(
+    `This run may only use the flow's own files, in ${[...new Set(own)].map((root) => (root.startsWith(home) ? `~${path.sep}${root.slice(home.length)}` : root)).join(' or ')}. It was refused ${p} ` +
+      `(outside the server fs sandbox). To use files from elsewhere, copy them there, or run the flow with the oaiy command.`,
+  );
 }
 
 /**

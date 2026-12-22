@@ -85,7 +85,7 @@ const WEB_HIDDEN_NODE_IDS = new Set<string>([
   // warm wasm instance.
   // Was hidden:
   //   audio_fade, audio_append, audio_mixer, save_audio,
-  //   video_append, video_pip, video_captions, extend_videos,
+  //   video_append, video_pip, video_captions,
   //   video_frame_extractor
   // ---------------------------------------------------------------
   // Browser-control nodes (browser_session / _page / _extract / _action)

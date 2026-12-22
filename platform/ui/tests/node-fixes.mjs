@@ -18,6 +18,11 @@
  * - Image View (core-image/ui/ImageViewNode.tsx): its Max Height is the
  *   preview's height. The property was in the node's settings and changed
  *   nothing. Rendered with react-dom/server.
+ * - Loop Start (core-flow-control/ui/LoopStartNode.tsx): with a list wired in and
+ *   no mode set the run goes over the list, and the card says so.
+ * - File Input in the browser (core-filesystem/runtime.ts `readGiven`): a value
+ *   that is a path reads nothing there. A page has no files of the person's, only
+ *   what its flows made, and the runs of a shared flow come from outside.
  *
  * The modules are TypeScript with aliases only the bundler resolves, so they are
  * bundled for Node with esbuild (as engine-endpoint.mjs does); oaiy-ui-components
@@ -75,7 +80,9 @@ globalThis.fetch = async (url, init) => {
 const UI_STUB = `import { createElement } from 'react';
 export function invalidateDynamicOptions() {}
 export function subscribeToDynamicOptionsInvalidation() { return () => {}; }
-export function CollapsibleNodeWrapper({ children }) { return createElement('div', { 'data-node': '' }, children); }
+export function CollapsibleNodeWrapper({ children, inputHandles = [], collapsedPreview }) {
+  return createElement('div', { 'data-node': '', 'data-inputs': inputHandles.map((h) => h.id).join() }, collapsedPreview, children);
+}
 `;
 const aliases = {
   name: 'oaiy-aliases',
@@ -89,9 +96,9 @@ const aliases = {
       const p = path.join(UI, 'vendor/oaiy-core', rest);
       return { path: fs.existsSync(p) ? p : `${p}.ts` };
     });
-    // (the canvas library: only its Position names are read)
+    // (the canvas library: only its Position names are read, and the wires a card asks for: `canvasWires`)
     build.onResolve({ filter: /^@xyflow\/react$/ }, () => ({ path: 'xyflow-stub', namespace: 'stub' }));
-    build.onLoad({ filter: /^xyflow-stub$/, namespace: 'stub' }, () => ({ contents: "export const Position = { Left: 'left', Right: 'right', Top: 'top', Bottom: 'bottom' };", loader: 'js' }));
+    build.onLoad({ filter: /^xyflow-stub$/, namespace: 'stub' }, () => ({ contents: "export const Position = { Left: 'left', Right: 'right', Top: 'top', Bottom: 'bottom' }; export const useStore = (pick) => pick({ edges: globalThis.canvasWires ?? [] });", loader: 'js' }));
     build.onResolve({ filter: /^\.\/ffmpeg$/ }, () => ({ path: './ffmpeg', external: true }));
   },
 };
@@ -100,6 +107,9 @@ await esbuild.build({
   stdin: {
     contents: `export { default as AIRuntime } from './src/bundled-modules/core-ai/runtime.ts';
 export { default as ImageViewNode, previewHeights } from './src/bundled-modules/core-image/ui/ImageViewNode.tsx';
+export { default as LoopStartNode } from './src/bundled-modules/core-flow-control/ui/LoopStartNode.tsx';
+export { default as FilesystemRuntime } from './src/bundled-modules/core-filesystem/runtime.ts';
+export { invoke } from './src/tauri-shim/core.ts';
 export { createElement } from 'react';
 export { renderToStaticMarkup } from 'react-dom/server';`,
     resolveDir: UI,
@@ -449,6 +459,36 @@ await check("Image View's Max Height is held to the property's range", async () 
   assert.deepEqual(M.previewHeights(99999), { small: 128, large: 1000 });
   assert.deepEqual(M.previewHeights('450'), { small: 128, large: 450 }, 'a number written as text');
   assert.deepEqual(M.previewHeights('tall'), { small: 128, large: 300 });
+});
+
+// ---------------------------------------------------------------------------
+// Loop Start's card
+// ---------------------------------------------------------------------------
+
+await check('a loop with a list wired in and no mode set is shown going over the list, as it runs', async () => {
+  const card = (wires, data = {}) => {
+    globalThis.canvasWires = wires.map((targetHandle) => ({ target: 'l', targetHandle }));
+    const html = M.renderToStaticMarkup(M.createElement(M.LoopStartNode, { id: 'l', data }));
+    return [/data-inputs="([^"]*)"/.exec(html)[1], /<span>([^<]*)<\/span>/.exec(html)[1]];
+  };
+  assert.deepEqual(card(['array']), ['array', 'once for each item']);
+  assert.deepEqual(card([]), ['count', '3 times']);
+  assert.deepEqual(card(['array', 'count']), ['count', '3 times']);
+  assert.deepEqual(card(['array'], { loopMode: 'count', iterations: 5 }), ['count', '5 times'], 'a mode set is the mode');
+});
+
+// ---------------------------------------------------------------------------
+// File Input given a path, in the browser
+// ---------------------------------------------------------------------------
+
+await check('a File Input given a path in the browser reads none of what its flows made', async () => {
+  const files = M.FilesystemRuntime.createMethods({ log() {}, onNodeStatus() {}, tauri: { invoke: M.invoke } });
+  await M.invoke('plugin:oaiy-filesystem|write_file', { path: '/oaiy/user-macros.json', content: 'the macros of this browser', contentType: 'text' });
+  await M.invoke('plugin:oaiy-filesystem|write_file', { path: '/tmp/letter', content: "another flow's letter", contentType: 'text' });
+  await assert.rejects(files.readGiven('/oaiy/user-macros.json', 'f'), /File Input was given \/oaiy\/user-macros\.json, which could not be read/);
+  assert.equal(await files.readGiven('/tmp/letter', 'f'), '/tmp/letter', 'a word after a slash stays the word it is');
+  // (a file a step names itself is still read)
+  assert.equal(await files.readFile('/tmp/letter', 'text', 'r'), "another flow's letter");
 });
 
 console.log(`\n${pass} passed, ${failures.length} failed`);

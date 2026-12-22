@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { unzipSync, strFromU8 } from 'fflate';
 import type { Flow, WorkflowGraph } from 'oaiy-core';
+import { inputLabel } from 'oaiy-core/modules/core-input/compiler';
 
 export interface LoadedFlow {
   graph: WorkflowGraph;
@@ -194,7 +195,8 @@ export function discoverInputs(
     .map((n) => ({
       id: n.id,
       type: n.type as string,
-      label: (n.data as Record<string, unknown> | undefined)?.label as string | undefined,
+      // (one with none is given its value by its kind's, as the run reads it)
+      label: inputLabel(n as Parameters<typeof inputLabel>[0], graph.nodes as Parameters<typeof inputLabel>[1]) || undefined,
     }));
 }
 
@@ -278,7 +280,7 @@ export function unknownInputs(graph: WorkflowGraph, inputs: Record<string, unkno
   const known = new Set<string>();
   for (const i of discoverInputs(graph)) {
     known.add(i.id);
-    if (i.label) known.add(i.label);
+    if (i.label) known.add(i.label).add(i.label.trim());
   }
   // (a flow with no input nodes takes its inputs some other way: nothing to warn about)
   if (known.size === 0) return [];

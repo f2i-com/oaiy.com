@@ -2,7 +2,7 @@
   "id": "loop_start",
   "name": "Loop Start",
   "description": "Begin a loop. Iterates over an array or a fixed number of times.",
-  "doc": "Begin an iteration loop.\n\nLoop Modes:\n• Count - run N times (1, 2, 3...)\n• For Each - iterate over array items\n• While True - loop until stopped by condition\n\nOutputs:\n• Item - current array item (For Each) or iteration number\n• Index - 1-based iteration count\n\nUsage:\nPlace Loop End node to mark where the loop body ends. Results from each iteration are collected into an array.\n\nTip: Name your loops for clarity when using nested loops.",
+  "doc": "Begin an iteration loop.\n\nLoop Modes:\n• Count - run N times (1, 2, 3...)\n• For Each - iterate over array items\n• While True - loop until stopped by condition\n\nOutputs:\n• Item - current array item (For Each) or iteration number\n• Index - 1-based iteration count\n\nUsage:\nPlace Loop End node to mark where the loop body ends. Results from each iteration are collected into an array.\n\nLoop Mode is For Each when a list is wired into Array and no mode is set. A loop runs 1000 times at most. A loop cannot hold another loop: put the inner one in a flow of its own and run it with a Subflow step.",
   "icon": "play",
   "color": "amber",
   "tags": [
@@ -23,7 +23,14 @@
       "name": "Array",
       "type": "array",
       "position": "left",
-      "description": "Array to iterate over (or connect iterations count)"
+      "description": "The list to go over (For Each)"
+    },
+    {
+      "id": "count",
+      "name": "Count",
+      "type": "any",
+      "position": "left",
+      "description": "How many times to run (Count), a number from another step instead of Iterations"
     }
   ],
   "outputs": [
@@ -42,6 +49,14 @@
       "position": "right",
       "description": "Current iteration index (1-based)",
       "varSuffix": "_index"
+    },
+    {
+      "id": "loop",
+      "name": "Loop End",
+      "type": "any",
+      "position": "right",
+      "description": "The loop's own link to its Loop End",
+      "varSuffix": ""
     }
   ],
   "properties": [
@@ -71,7 +86,7 @@
           "label": "While True"
         }
       ],
-      "description": "Type of loop execution"
+      "description": "What it runs for: a number of times, each item of a list, or until its Loop End says stop"
     },
     {
       "id": "iterations",
@@ -79,8 +94,8 @@
       "type": "number",
       "default": 3,
       "min": 1,
-      "max": 10000,
-      "description": "Number of iterations (if no array connected)"
+      "max": 1000,
+      "description": "How many times to run (Count), or at most (While True)"
     }
   ],
   "compiler": {

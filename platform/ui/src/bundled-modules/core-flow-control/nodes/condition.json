@@ -26,11 +26,18 @@
   },
   "inputs": [
     {
-      "id": "value",
+      "id": "input",
       "name": "Value",
       "type": "any",
       "position": "left",
       "description": "Value to evaluate"
+    },
+    {
+      "id": "value",
+      "name": "Value (older flows)",
+      "type": "any",
+      "position": "left",
+      "description": "The same input, by the name older flows have for it"
     }
   ],
   "outputs": [

@@ -146,6 +146,13 @@
       "type": "video",
       "position": "left",
       "description": "Optional video, for a model that takes video. The runtime takes evenly spaced frames from it (how many is 'Video Frames' below) and gives them to the model as pictures. A model that reads text only ignores it."
+    },
+    {
+      "id": "history",
+      "name": "History",
+      "type": "any",
+      "position": "left",
+      "description": "Earlier messages: a list of {role, content}, or a text such as a loop's history"
     }
   ],
   "outputs": [

@@ -147,7 +147,7 @@
             "id": "externalUrl",
             "name": "API URL",
             "type": "string",
-            "default": "https://api.elevenlabs.io/v1/text-to-speech/{{speaker}}",
+            "default": "http://127.0.0.1:8765/tts",
             "description": "Full endpoint URL. Templates may use {{speaker}}, {{language}}, etc.",
             "showIf": { "provider": "external", "service": "" }
         },
@@ -155,7 +155,7 @@
             "id": "externalApiKeyConstant",
             "name": "API Key (secret name)",
             "type": "string",
-            "default": "ELEVENLABS_API_KEY",
+            "default": "",
             "description": "Name of an OAIY secret containing the API key. Exposed as {{apiKey}} in headers + body. Leave blank for unauthenticated local services.",
             "showIf": { "provider": "external", "service": "" }
         },
@@ -174,7 +174,7 @@
             "id": "externalHeaders",
             "name": "Headers (JSON)",
             "type": "string",
-            "default": "{\"Content-Type\": \"application/json\", \"xi-api-key\": \"{{apiKey}}\"}",
+            "default": "{\"Content-Type\": \"application/json\"}",
             "description": "HTTP headers as JSON. {{apiKey}} resolves the secret above.",
             "showIf": { "provider": "external", "service": "" }
         },
@@ -182,7 +182,7 @@
             "id": "externalBodyTemplate",
             "name": "Body (template)",
             "type": "string",
-            "default": "{\"text\": {{text}}, \"model_id\": \"eleven_multilingual_v2\"}",
+            "default": "{\"text\": {{text}}, \"audio_prompt_path\": {{voiceRefPath}}, \"language_id\": {{language}}}",
             "description": "Request body. {{text}} {{voiceRefPath}} {{description}} {{speaker}} {{language}} are auto JSON-escaped + quoted; use {{textRaw}} etc. for raw substitution.",
             "showIf": { "provider": "external", "service": "" }
         },
@@ -190,7 +190,7 @@
             "id": "externalResponseType",
             "name": "Response Type",
             "type": "select",
-            "default": "binary_mp3",
+            "default": "file_path",
             "description": "How the API returns audio. Binary = raw response body; file_path/url = JSON field at Response Path.",
             "options": [
                 { "value": "binary_mp3", "label": "Binary MP3 (response body is audio)" },
@@ -206,7 +206,7 @@
             "id": "externalResponsePath",
             "name": "Response Path (JSON only)",
             "type": "string",
-            "default": "",
+            "default": "audio_path",
             "description": "Dot/bracket path into the JSON response (e.g. 'audio_path', 'data.url', '[0].audio'). Ignored for binary_* response types.",
             "showIf": { "provider": "external", "service": "" }
         },

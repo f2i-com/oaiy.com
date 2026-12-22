@@ -2,7 +2,7 @@
   "id": "file_write",
   "name": "File Write",
   "description": "Write content to a file on disk. Supports templated filenames and folder connections.",
-  "doc": "Save content to files with flexible naming.\n\nFilename Templates:\n• {{name}} - original filename with extension\n• {{nameWithoutExt}} - filename without extension\n• {{ext}} - file extension\n• {{index}} - item index in loops\n\nContent Types:\n• Base64/Binary - for images, audio, etc.\n• Text - for text files, JSON, etc.\n\nFeatures:\n• Auto-creates parent directories\n• Connect folder from Input Folder node\n• Output returns saved file path\n\nTip: Use with loops to batch-save multiple files.",
+  "doc": "Save content to files with flexible naming.\n\nFilename Templates:\n• {{name}} - original filename with extension\n• {{nameWithoutExt}} - filename without extension\n• {{ext}} - file extension\n• {{index}} - item index in loops\n\nContent Types:\n• Auto - text as text, a data URL (a picture, a sound) as the file it holds\n• Base64/Binary - content that is base64\n• Text - every letter as it is\nA list or an object is written as JSON.\n\nFeatures:\n• Auto-creates parent directories\n• Connect folder from Input Folder node\n• Output returns saved file path\n\nTip: Use with loops to batch-save multiple files.",
   "icon": "save",
   "color": "teal",
   "tags": ["file", "write", "save", "output"],
@@ -12,7 +12,7 @@
       "name": "Content",
       "type": "any",
       "position": "left",
-      "description": "Content to write (text or base64)"
+      "description": "Content to write: text, a list or an object (as JSON), a data URL, or base64"
     },
     {
       "id": "folder",
@@ -57,12 +57,13 @@
       "id": "contentType",
       "name": "Content Type",
       "type": "select",
-      "default": "base64",
+      "default": "auto",
       "options": [
+        { "value": "auto", "label": "Auto" },
         { "value": "base64", "label": "Base64/Binary" },
         { "value": "text", "label": "Text" }
       ],
-      "description": "How to interpret the content"
+      "description": "How to write the content. Auto writes text as text, and a data URL (a picture, a sound) as the file it holds. Pick Base64/Binary for content that is base64."
     },
     {
       "id": "createDirectories",

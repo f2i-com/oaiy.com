@@ -4,8 +4,9 @@ import { CollapsibleNodeWrapper, type HandleConfig } from 'oaiy-ui-components';
 
 
 interface TextChunkerNodeData {
-  contentType?: 'raw' | 'json_array' | 'csv' | 'lines';
+  contentType?: 'auto' | 'raw' | 'json_array' | 'csv' | 'lines';
   chunkSize?: number;
+  batchSize?: number;
   overlap?: number;
   csvHasHeader?: boolean;
   indexName?: string;
@@ -15,6 +16,7 @@ interface TextChunkerNodeData {
   _sourceFormat?: string;  // Format from File Read node (json, csv, lines, text)
   onContentTypeChange?: (value: string) => void;
   onChunkSizeChange?: (value: number) => void;
+  onBatchSizeChange?: (value: number) => void;
   onOverlapChange?: (value: number) => void;
   onCsvHasHeaderChange?: (value: boolean) => void;
   onIndexNameChange?: (value: string) => void;
@@ -33,33 +35,32 @@ const TextChunkerIcon = (
 );
 
 const CONTENT_TYPES = [
+  { value: 'auto', label: 'Auto', description: 'A JSON list by its items, anything else as text' },
   { value: 'raw', label: 'Raw Text', description: 'Character-based chunking with overlap' },
   { value: 'json_array', label: 'JSON Array', description: 'Batch array items together' },
   { value: 'csv', label: 'CSV Rows', description: 'Batch CSV rows together' },
   { value: 'lines', label: 'Lines', description: 'Batch lines together' },
 ] as const;
 
-// Map file extensions to content types
+// What the run takes a File Input's file for, by its ending (`text_chunker` in ../compiler.ts reads the same)
 const EXTENSION_MAP: Record<string, typeof CONTENT_TYPES[number]['value']> = {
   '.json': 'json_array',
   '.csv': 'csv',
   '.tsv': 'csv',
-  '.txt': 'raw',
-  '.md': 'raw',
   '.log': 'lines',
 };
 
-// Map File Read formats to content types
+// What File Read gives in each of its formats: a list for these (of rows, for CSV), else a text
 const FORMAT_MAP: Record<string, typeof CONTENT_TYPES[number]['value']> = {
   'json': 'json_array',
-  'csv': 'csv',
-  'lines': 'lines',
-  'text': 'raw',
+  'csv': 'json_array',
+  'lines': 'json_array',
 };
 
 function TextChunkerNode({ data }: TextChunkerNodeProps) {
   const onContentTypeChangeRef = useRef(data.onContentTypeChange);
   const onChunkSizeChangeRef = useRef(data.onChunkSizeChange);
+  const onBatchSizeChangeRef = useRef(data.onBatchSizeChange);
   const onOverlapChangeRef = useRef(data.onOverlapChange);
   const onCsvHasHeaderChangeRef = useRef(data.onCsvHasHeaderChange);
   const onCollapsedChangeRef = useRef(data.onCollapsedChange);
@@ -67,6 +68,7 @@ function TextChunkerNode({ data }: TextChunkerNodeProps) {
   useEffect(() => {
     onContentTypeChangeRef.current = data.onContentTypeChange;
     onChunkSizeChangeRef.current = data.onChunkSizeChange;
+    onBatchSizeChangeRef.current = data.onBatchSizeChange;
     onOverlapChangeRef.current = data.onOverlapChange;
     onCsvHasHeaderChangeRef.current = data.onCsvHasHeaderChange;
     onCollapsedChangeRef.current = data.onCollapsedChange;
@@ -87,6 +89,13 @@ function TextChunkerNode({ data }: TextChunkerNodeProps) {
     }
   }, []);
 
+  const handleBatchSizeChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
+    const value = parseInt(e.target.value, 10);
+    if (!isNaN(value) && value > 0) {
+      onBatchSizeChangeRef.current?.(value);
+    }
+  }, []);
+
   const handleOverlapChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const value = parseInt(e.target.value, 10);
     if (!isNaN(value) && value >= 0) {
@@ -98,7 +107,6 @@ function TextChunkerNode({ data }: TextChunkerNodeProps) {
     onCsvHasHeaderChangeRef.current?.(e.target.checked);
   }, []);
 
-  const chunkSize = data.chunkSize || 1000;
   const overlap = data.overlap ?? 100;
   const csvHasHeader = data.csvHasHeader !== false;
 
@@ -119,15 +127,21 @@ function TextChunkerNode({ data }: TextChunkerNodeProps) {
   };
 
   const detectedType = getDetectedType();
-  const isAutoDetected = !data.contentType && detectedType !== null;
-  const contentType = data.contentType || detectedType || 'raw';
+  const setType = data.contentType && data.contentType !== 'auto' ? data.contentType : null;
+  const isAutoDetected = !setType && detectedType !== null;
+  const contentType = setType || detectedType || 'auto';
   const currentMode = CONTENT_TYPES.find(m => m.value === contentType) || CONTENT_TYPES[0];
 
   // Determine what chunk size means for the current mode
-  const isRawTextMode = contentType === 'raw';
+  const isRawTextMode = contentType === 'raw' || contentType === 'auto';
   const isJsonMode = contentType === 'json_array';
   const isCsvMode = contentType === 'csv';
   const isLinesMode = contentType === 'lines';
+
+  // Rows and lines are counted by Items per Batch, characters by Chunk Size; a JSON list by the first where it is set,
+  // else by the second, as flows saved before there were two have it.
+  const byBatch = isCsvMode || isLinesMode || (isJsonMode && (data.batchSize ?? 1) > 1);
+  const chunkSize = byBatch ? data.batchSize || 1 : data.chunkSize || 1000;
 
   // Show chunk size for all modes - different meaning per mode
   const showChunkSize = true;
@@ -234,7 +248,7 @@ function TextChunkerNode({ data }: TextChunkerNodeProps) {
                 step={isRawTextMode ? 100 : 1}
                 className="nodrag nowheel w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded px-2 py-1.5 text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:border-amber-500"
                 value={chunkSize}
-                onChange={handleChunkSizeChange}
+                onChange={byBatch ? handleBatchSizeChange : handleChunkSizeChange}
                 onMouseDown={(e) => e.stopPropagation()}
               />
               <p className="text-slate-500 text-[10px] mt-0.5">
@@ -278,10 +292,11 @@ function TextChunkerNode({ data }: TextChunkerNodeProps) {
           <div className="text-slate-500 dark:text-slate-400 text-[10px] leading-snug">
             {/* (each chunk's shape, as a code step reads it) */}
             {isJsonMode && <div>Each chunk: <code>{chunkSize === 1 ? '{item, index}' : '{items[], index, count}'}</code></div>}
-            {isCsvMode && <div>Each chunk: <code>{chunkSize === 1 ? '{data, row, index}' : '{rows[], index, count}'}</code></div>}
-            {isLinesMode && <div>Each chunk: <code>{chunkSize === 1 ? '{text, index}' : '{lines[], index, count}'}</code></div>}
+            {isCsvMode && <div>Each chunk: <code>{chunkSize === 1 ? '{data, row, index}' : '{rows[], text, index, count}'}</code></div>}
+            {isLinesMode && <div>Each chunk: <code>{chunkSize === 1 ? '{text, index}' : '{lines[], text, index, count}'}</code></div>}
             {isRawTextMode && <div>Each chunk: <code>{'{'}text, start, end, index{'}'}</code></div>}
-            <div className="mt-1">Auto picks the kind from the file’s ending (.json, .csv, .txt).</div>
+            {contentType === 'auto' && <div>Of a JSON list: <code>{'{item, index}'}</code></div>}
+            <div className="mt-1">Auto picks the kind from the file’s ending (.json, .csv, .tsv, .log).</div>
           </div>
         </>
       )}

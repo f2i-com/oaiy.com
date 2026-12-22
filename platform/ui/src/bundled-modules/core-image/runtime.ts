@@ -1018,11 +1018,11 @@ async function generate(
   }
 
   if (!endpoint) {
-    ctx.log('info', '[ImageGen] No endpoint configured, using mock response');
-    await delay(500);
-    const mockResult = `mock://generated-image-${Date.now()}.png`;
-    ctx.onNodeStatus?.(nodeId, 'completed');
-    return mockResult;
+    // (it answered `mock://generated-image-….png`, and the flow went on with that as its picture)
+    ctx.onNodeStatus?.(nodeId, 'error');
+    throw new Error(
+      "Image Generation has no service to make the picture with. Pick one in the step's Service setting (OAIY's engine is engine:image), or give it an Endpoint.",
+    );
   }
 
   // Resolve API key

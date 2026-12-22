@@ -88,7 +88,7 @@
             "id": "prompt",
             "name": "Prompt",
             "type": "textarea",
-            "default": "pop, energetic, catchy melody, female vocal",
+            "default": "pop, energetic, catchy melody",
             "description": "Music style tags (genre, mood, instruments, vocals)",
             "rows": 2
         },
@@ -115,11 +115,11 @@
             "showIf": { "property": "service", "notStartsWith": "engine:" },
             "name": "Quality Steps",
             "type": "number",
-            "default": 27,
-            "min": 10,
+            "default": 8,
+            "min": 1,
             "max": 100,
             "step": 1,
-            "description": "More steps = higher quality but slower",
+            "description": "More steps = higher quality but slower (ACE-Step's turbo model needs 8, its base model about 27)",
             "advanced": true
         },
         {

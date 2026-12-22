@@ -47,7 +47,7 @@
       "id": "quality",
       "name": "Quality",
       "type": "number",
-      "default": 95,
+      "default": 90,
       "min": 1,
       "max": 100,
       "description": "Quality for JPEG/WebP",

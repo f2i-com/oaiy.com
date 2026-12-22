@@ -29,7 +29,7 @@
       "id": "key",
       "name": "Key",
       "type": "string",
-      "default": "my_value",
+      "default": "default",
       "description": "Memory key to store/retrieve"
     },
     {

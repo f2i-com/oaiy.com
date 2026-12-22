@@ -13,6 +13,20 @@
       "type": "any",
       "position": "left",
       "description": "Value to add to results array"
+    },
+    {
+      "id": "loop",
+      "name": "Loop Start",
+      "type": "any",
+      "position": "left",
+      "description": "The loop's own link from its Loop Start"
+    },
+    {
+      "id": "stop",
+      "name": "Stop",
+      "type": "any",
+      "position": "left",
+      "description": "What Stop When reads, when it is not the result"
     }
   ],
   "outputs": [
