@@ -150,6 +150,8 @@ export class EditorPane {
   private readonly name = new Compartment();
   /** The open file was followed to where it was renamed or moved: the tree shows it there. */
   onMove: (path: string) => void = () => {};
+  /** What the person typed was saved to the file at `path`. */
+  onTyped: (path: string) => void = () => {};
   /** The open file's bytes as last read or saved: a copy of it, moved, holds the same. */
   private known: Uint8Array | null = null;
   /**
@@ -419,6 +421,7 @@ export class EditorPane {
     if (!this.dirty || !this.view || !this.path || this.conflict) return;
     try {
       this.vfs.writeFile(this.path, this.view.state.doc.toString(), { parents: true });
+      this.onTyped(this.path);
       this.dirty = false;
       this.dirtyBytes = null;
       this.known = this.vfs.readBytes(this.path);

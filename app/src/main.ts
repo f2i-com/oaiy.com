@@ -1,5 +1,6 @@
 import './styles.css';
 import { Agent, type AgentEvent, type AgentOptions } from './agent/agent';
+import { changedSince, reversed, revertCheckpoint, type TurnCheckpoint } from './agent/deliverables';
 import { planAfter } from './agent/tools';
 import type { ProviderConfig } from './agent/providers/types';
 import { HELP, PHONE_HELP, internetCommand } from './commands';
@@ -46,7 +47,8 @@ import { pageHost } from '@oaiy/shared/capabilities/host';
 import type { FeatureId } from '@oaiy/shared/capabilities/features';
 import { agentCaps } from './desktop/caps';
 import { budgetFor, contextWindow, detectContextWindow, formatTokens } from './agent/context';
-import { ChatPane } from './ui/chat';
+import { ChatPane, type Draft } from './ui/chat';
+import { ATTENTION_WORDS, morePressing, typingElsewhere, type Attention } from './ui/attention';
 import { clear, h } from './ui/dom';
 import { EditorPane } from './ui/editor';
 import { oaiyProvider, openSettings, providerLabel } from './ui/settings';
@@ -73,7 +75,8 @@ import { providerEndpoints, providerHeaders } from './agent/providers/providerCo
 import { canPickFolder, downloadZip, exportFolder, importFileList, importFolder, importZip, type Imported } from './vfs/transfer';
 import { normalizePath, type Vfs } from './vfs/vfs';
 import { SESSION_SLASH_COMMANDS, SLASH_COMMANDS } from './ui/chat/mentions';
-import { mountPlanReviewCard, mountQuestionCard } from './ui/chat/questionCard';
+import { mountPlanReviewCard, mountQuestionCard, type PromptCard } from './ui/chat/questionCard';
+import { isCommand, type Waiting } from './ui/chat/composer';
 import { isFrontDeskPrivatePath, readView } from './vfs/readView';
 import { mayReloadForIsolation } from './pwa/reloadGuard';
 import { startInstall } from './pwa/install';
@@ -339,7 +342,7 @@ async function main(): Promise<void> {
   /** Flows in front of the agents' tools. */
   let toolHooks: ToolHook[] = [];
   /** The names the agents' own tools go by: a flow or a plugin's tool with one of them gets a prefix. */
-  const builtInToolNames = new Set([...TOOLS.map((t) => t.name), 'send_text_message', 'end_call', 'request_appointment', 'lookup_business_data', 'check_dog_walk', 'book_dog_walk', 'check_appointment', 'book_appointment', 'guide', 'update_plan', 'delegate', TRANSCRIBE_TOOL, 'calendar_free_times', 'calendar_list', 'calendar_book', 'calendar_change', 'flow_nodes', 'flow_list', 'flow_read', 'flow_write', 'flow_run', ...OUTREACH_TOOL_NAMES]);
+  const builtInToolNames = new Set([...TOOLS.map((t) => t.name), 'send_text_message', 'end_call', 'request_appointment', 'lookup_business_data', 'check_dog_walk', 'book_dog_walk', 'check_appointment', 'book_appointment', 'guide', 'update_plan', 'delegate', TRANSCRIBE_TOOL, 'calendar_free_times', 'calendar_list', 'calendar_book', 'calendar_change', 'flow_nodes', 'flow_list', 'flow_read', 'flow_write', 'flow_run', 'flow_run_status', 'flow_run_stop', 'flow_runs', ...OUTREACH_TOOL_NAMES]);
   /**
    * The desktop's modules: the phone (calls, texts and the Front desk) and the
    * calendar are there only while a plugin provides them (Aokie, the AI
@@ -510,7 +513,12 @@ async function main(): Promise<void> {
   };
 
   const chat = new ChatPane({
-    submit: (text, files) => (viewing ? sessionSubmit(text, files) : void submit(text, files)),
+    submit: (text, files) => {
+      if (viewing) return sessionSubmit(text, files);
+      // (only what the person writes here answers a card: never a report or a fix asked for from elsewhere)
+      if (!files.length && !isCommand(text) && shownPrompt()?.card.answer(text)) return;
+      void submit(text, files);
+    },
     stop: () => (viewing ? stopViewed() : controller?.abort()),
     // (a run that failed carries on from where it stopped: its request is not sent again. Asked for while that run is
     // still ending (its save, slow at times), it carries on once it has, rather than the click being lost; not while
@@ -559,34 +567,281 @@ async function main(): Promise<void> {
     togglePlanMode: () => {
       if (!viewing) void submit(agent.planMode ? '/plan off' : '/plan on', []);
     },
-    revert: async (checkpointId) => {
-      if (viewing || currentRun) {
-        if (currentRun) chat.system('Stop the agent first before reverting a turn.', 'error');
-        return false;
-      }
-      try {
-        const reverted = agent.undoCheckpoint(checkpointId);
-        if (!reverted) {
-          chat.system('That turn checkpoint is no longer available to revert.');
-          return false;
-        }
-        await project.flush();
-        const summaryBits: string[] = [];
-        if (reverted.restored.length) summaryBits.push(`restored ${reverted.restored.map((p) => `/${p}`).join(', ')}`);
-        if (reverted.deleted.length) summaryBits.push(`removed ${reverted.deleted.map((p) => `/${p}`).join(', ')}`);
-        chat.system(`Reverted turn "${reverted.checkpoint.label}": ${summaryBits.join('; ') || 'no changes'}.`);
-        return true;
-      } catch (err) {
-        chat.system(`Could not revert turn: ${err instanceof Error ? err.message : String(err)}`, 'error');
-        return false;
-      }
+    revert: (checkpointId) => revertTurn(checkpointId),
+    // (while it can still be reverted: its files as they were when the run ended, less any a later undo took over)
+    changesAfter: (turn) => {
+      const event = viewing ? undefined : turnChanges.get(agent)?.get(turn);
+      const left = event && agent.listCheckpoints().find((c) => c.id === event.checkpointId)?.files;
+      const files = left ? event.files.filter((f) => left.some((l) => l.path === f.path)) : [];
+      return event && files.length ? { ...event, files } : null;
     },
+    clearedBefore: (turn) => (!viewing && turn === agent.turns[0] ? takeBacks.chat.get(project.meta.id) ?? null : null),
+    clear: () => {
+      const shown = draftKey();
+      const thread = viewing ? sessions?.thread(viewing) : null;
+      return () => {
+        // (they were asked about the conversation shown then: another shown since, by a phone that went off, is left alone)
+        if (draftKey() !== shown) return;
+        if (thread) clearThread(thread);
+        else void clearOwn();
+      };
+    },
+    problem: () => wantLook('problem'),
     getVfs: () => (viewing ? frontDesk?.vfs ?? null : project?.vfs ?? null),
     getSlashCommands: () => (viewing ? SESSION_SLASH_COMMANDS : SLASH_COMMANDS),
   });
 
-  /** Live interactive prompt card (`ask_user_question` / `exit_plan_mode`) preserved across session tab switches. */
-  let pendingPrompt: { projectId: string; wrap: HTMLElement; kind: 'question' | 'plan' } | null = null;
+  /** The card the project's agent waits on (`ask_user_question`, `exit_plan_mode`), kept while another conversation is shown. */
+  let pendingPrompt: { projectId: string; wrap: HTMLElement; kind: Waiting; card: PromptCard<unknown> } | null = null;
+  /** The same, when it is in the conversation shown now. */
+  const shownPrompt = () => (pendingPrompt && !viewing && pendingPrompt.projectId === project?.meta.id ? pendingPrompt : null);
+  /** That card in the conversation shown (or none), and the message box saying what it waits for. */
+  function showPrompt(): void {
+    const waits = shownPrompt();
+    chat.setWaiting(waits?.kind ?? null);
+    if (waits) chat.attachInteractiveCard(waits.wrap, waits.card.asks);
+  }
+  /** A card the agent working in `place` waits on: shown there now, or when its conversation is shown again. */
+  async function waitForPerson<T>(place: OpenProject, kind: Waiting, mount: (wrap: HTMLElement) => PromptCard<T>): Promise<T> {
+    const wrap = h('div.msg', { class: kind === 'plan' ? 'plan-review-wrap' : 'ask-wrap' });
+    const card = mount(wrap);
+    // (stopped before it could be asked: there is no card to show)
+    if (!wrap.childElementCount) return card.result;
+    const entry = { projectId: place.meta.id, wrap, kind, card };
+    pendingPrompt = entry;
+    if (project === place && viewing === null) showPrompt();
+    else renderSessions();
+    if (project === place) wantLook('answer');
+    try {
+      return await card.result;
+    } finally {
+      if (pendingPrompt === entry) {
+        pendingPrompt = null;
+        chat.setWaiting(null);
+      }
+    }
+  }
+
+  /** What each run changed, by its agent (whose undo points it names) and the turn it ended with: its card is drawn again with it. */
+  const turnChanges = new WeakMap<Agent, WeakMap<Turn, Extract<AgentEvent, { type: 'deliverables' }>>>();
+  /** The files the person wrote in the editor or attached while the run going on works (null: none is), and those of the runs before, by checkpoint. */
+  let typedNow: Set<string> | null = null;
+  const typedDuring = new WeakMap<Agent, Map<string, Set<string>>>();
+  /** Something done that can be taken back: what is said of it, and its button. */
+  interface TakeBack {
+    said: string;
+    label: string;
+    run: () => boolean;
+    button?: HTMLElement;
+  }
+  /**
+   * What was last done to each project's conversation (cleared) and to its files (to each turn reverted, or put back), by
+   * the project's id: offered again when its conversation is shown again, after another project's too, while the page is open.
+   */
+  const takeBacks = { chat: new Map<string, TakeBack>(), files: new Map<string, Map<string, TakeBack>>() };
+  /** The turns whose changes are in the files again, put back after a revert, by the project's id: /undo takes them away as it does the other turns'. */
+  const putBack = new Map<string, TurnCheckpoint[]>();
+  /** A turn among all of a project's (their ids start again with each agent, so each time the project is opened). */
+  const turnKey = (turn: TurnCheckpoint): string => `${turn.id} ${turn.at}`;
+  /** Keep a way to take back what was done to the project `id`, under `key` in `among`; `run` says false when it could not be, and the button stays. */
+  function keepTakeBack(among: Map<string, TakeBack>, key: string, id: string, back: TakeBack): TakeBack {
+    const kept: TakeBack = { ...back, run: () => {
+      if (controller || viewing || project.meta.id !== id) {
+        chat.system('The agent is working: stop it first.', 'error');
+        return false;
+      }
+      if (!back.run()) return false;
+      if (among.get(key) === kept) among.delete(key);
+      return true;
+    } };
+    // (the last thing done is the last offered)
+    among.delete(key);
+    among.set(key, kept);
+    return kept;
+  }
+  /** Say what was done to `turn` in the project's files, with the button that takes it back (said when its conversation is shown again, where another is now). */
+  function offerBack(place: OpenProject, turn: TurnCheckpoint, back: TakeBack): void {
+    const id = place.meta.id;
+    const of = takeBacks.files.get(id) ?? new Map<string, TakeBack>();
+    takeBacks.files.set(id, of);
+    const kept = keepTakeBack(of, turnKey(turn), id, back);
+    if (!viewing && project === place) offer(kept);
+  }
+  function offer(back: TakeBack): void {
+    back.button = chat.systemAction(back.said, back.label, back.run);
+  }
+  /** What can still be taken back, in a conversation drawn again (one cleared, and gone on with since, says so where it starts: clearedBefore). */
+  function offerAgain(): void {
+    const id = project.meta.id;
+    for (const back of [agent.turns.length ? undefined : takeBacks.chat.get(id), ...(takeBacks.files.get(id)?.values() ?? [])]) if (back) offer(back);
+  }
+  /** A project is gone, or its conversation is cleared for good: nothing of it is kept to bring back. */
+  function forgetTakeBacks(id: string): void {
+    takeBacks.chat.delete(id);
+    takeBacks.files.delete(id);
+    putBack.delete(id);
+  }
+
+  /** A run that is over but still saving (its reply is there, the button says Send) is waited for, not said to be working. */
+  async function runEnded(): Promise<void> {
+    if (!controller && currentRun) await currentRun;
+  }
+  /** The turns whose changes can be undone, the latest last: the agent's undo points, and a turn put back after a revert (its own undo point is spent). */
+  function undoable(): TurnCheckpoint[] {
+    return [...agent.listCheckpoints(), ...(putBack.get(project.meta.id) ?? [])].sort((a, b) => a.at - b.at);
+  }
+  /** A turn's card says what became of its changes (not the card of one that has its id now, in a project opened again since). */
+  function showTurn(turn: TurnCheckpoint, reverted: boolean): void {
+    if (!agent.listCheckpoints().some((c) => c.id === turn.id)) chat.turnReverted(turn.id, reverted);
+  }
+  /**
+   * Undo a turn's changes to the files (its card's Revert, or /undo; the last turn's, with no `id`). Where that would
+   * throw away what was written since, the person is asked first; where it would not, it is done and can be put back.
+   */
+  async function revertTurn(id?: string): Promise<boolean> {
+    await runEnded();
+    if (currentRun || viewing) {
+      if (currentRun) chat.system('The agent is working: stop it first, then undo a turn.', 'error');
+      return false;
+    }
+    // (what is typed and not saved yet counts as written)
+    editor.flush();
+    const of = agent;
+    const place = project;
+    const turns = undoable();
+    // (two with one id: the later is this agent's own, whose card and list name it)
+    const turn = id ? turns.findLast((c) => c.id === id) : turns.at(-1);
+    if (!turn) {
+      chat.system(id ? `No turn "${id}" to undo: it was undone already, or is too old. /undo list says which there are.` : 'Nothing to undo — no file-changing agent turns recorded in this session.');
+      return false;
+    }
+    const typed = typedDuring.get(of)?.get(turn.id);
+    const lost = [...new Set([...changedSince(place.vfs, turn), ...turn.files.map((f) => f.path).filter((p) => typed?.has(p))])];
+    if (lost.length) {
+      const names = lost.slice(0, 6).map((p) => `/${p}`).join(', ') + (lost.length > 6 ? ` and ${lost.length - 6} more` : '');
+      const yes = await confirmAction({
+        title: 'Revert over newer changes?',
+        message: `${names} ${lost.length === 1 ? 'was' : 'were'} also changed after this turn, or while the agent worked on it. Reverting removes those changes too, and they cannot be brought back.`,
+        ok: 'Revert',
+        danger: true,
+      });
+      if (!yes || currentRun || viewing || agent !== of) return false;
+    }
+    try {
+      const others = putBack.get(place.meta.id)?.filter((t) => t !== turn) ?? [];
+      const again = others.length < (putBack.get(place.meta.id)?.length ?? 0);
+      const done = again ? revertCheckpoint(place.vfs, turn) : of.undoCheckpoint(turn.id);
+      if (!done) return false;
+      if (again) {
+        putBack.set(place.meta.id, others);
+        const offered = takeBacks.files.get(place.meta.id);
+        offered?.get(turnKey(turn))?.button?.remove();
+        offered?.delete(turnKey(turn));
+      }
+      await place.flush();
+      const said = `Reverted "${turn.label}": ${changesSaid(done)}.`;
+      if (!lost.length) offerBack(place, turn, { said, label: 'Put the changes back', run: () => swapTurn(reversed(turn), false) });
+      // (another conversation shown meanwhile is not told of this one's files)
+      if (viewing || project !== place) return true;
+      showTurn(turn, true);
+      if (lost.length) chat.system(said);
+      return true;
+    } catch (error) {
+      chat.system(`Could not undo the turn: ${error instanceof Error ? error.message : String(error)}`, 'error');
+      return false;
+    }
+  }
+  const changesSaid = (done: { restored: string[]; deleted: string[] }): string =>
+    [done.restored.length ? `restored ${done.restored.map((p) => `/${p}`).join(', ')}` : '', done.deleted.length ? `removed ${done.deleted.map((p) => `/${p}`).join(', ')}` : ''].filter(Boolean).join('; ') || 'no changes';
+  /** Put back what a revert took away, or take it away again (`away`); not over a file written meanwhile, which stays. */
+  function swapTurn(turn: TurnCheckpoint, away: boolean): boolean {
+    // (the project as it is open now: another may have been open since)
+    const place = project;
+    editor.flush();
+    const lost = changedSince(place.vfs, turn);
+    if (lost.length) {
+      chat.system(`Nothing was changed: ${lost.map((p) => `/${p}`).join(', ')} ${lost.length === 1 ? 'was' : 'were'} edited since, and would be written over.`, 'error');
+      return false;
+    }
+    try {
+      const done = revertCheckpoint(place.vfs, turn);
+      void place.flush().catch((error: unknown) => notice(error instanceof Error ? error.message : String(error)));
+      showTurn(turn, false);
+      const other = reversed(turn);
+      const others = (putBack.get(place.meta.id) ?? []).filter((t) => turnKey(t) !== turnKey(turn));
+      putBack.set(place.meta.id, away ? others : [...others, other]);
+      offerBack(place, turn, { said: `Done: ${changesSaid(done)}.`, label: away ? 'Put the changes back' : 'Undo that', run: () => swapTurn(other, !away) });
+      return true;
+    } catch (error) {
+      chat.system(`Could not change the files: ${error instanceof Error ? error.message : String(error)}`, 'error');
+      return false;
+    }
+  }
+
+  /** The project's conversation started again, its messages gone. `back`: not asked first (/clear typed), so they can be brought back. */
+  async function clearOwn(back = false): Promise<void> {
+    const shown = draftKey();
+    await runEnded();
+    // (another conversation shown meanwhile, by a call that rang, is not emptied in its place)
+    if (draftKey() !== shown) return;
+    if (currentRun) {
+      chat.system('The agent is working: stop it first, then start a new conversation.', 'error');
+      return;
+    }
+    const of = agent;
+    const place = project;
+    const id = place.meta.id;
+    const before = back ? of.turns : [];
+    // (cleared twice: what the first took away can still be brought back)
+    const twice = back && !before.length && takeBacks.chat.has(id);
+    of.reset();
+    takeBacks.files.delete(id);
+    putBack.delete(id);
+    if (!twice) takeBacks.chat.delete(id);
+    // (the meter of the conversation before is not this one's)
+    lastContext.delete(of);
+    chat.clearLog();
+    chat.setPlanMode(false);
+    const said = 'New conversation. The project\'s files are unchanged.';
+    if (before.length) keepTakeBack(takeBacks.chat, id, id, { said, label: 'Bring it back', run: () => bringBack(before) });
+    await place.saveChat([]);
+    if (agent !== of || viewing) return;
+    const kept = takeBacks.chat.get(id);
+    if (kept) offer(kept);
+    else chat.system(said);
+  }
+  /** The messages /clear took away, in the open project's conversation again: what was said since stays, after them. */
+  function bringBack(before: Turn[]): boolean {
+    const place = project;
+    const planMode = agent.planMode;
+    agent.turns = [...before, ...agent.turns];
+    agent.plan = planAfter(agent.turns);
+    agent.restoreFromTurns();
+    // (Plan Mode turned on since stays on: the agent does not start to write files because old messages came back)
+    if (planMode) agent.setPlanMode(true);
+    chat.setPlanMode(agent.planMode);
+    void place.saveChat(agent.savedTurns()).catch((error: unknown) => notice(`The conversation could not be saved: ${error instanceof Error ? error.message : String(error)}`));
+    takeBacks.chat.delete(place.meta.id);
+    chat.replay(agent.turns);
+    offerAgain();
+    return true;
+  }
+
+  /** Whether the conversation is on screen: on a narrow one, one pane shows at a time. (Set once the panes are built.) */
+  let agentShown = (): boolean => true;
+  let attention: Attention | null = null;
+  /** Something in the conversation wants the person, who may not be looking at it: a mark on the Agent tab and in the page's title until they do. */
+  function wantLook(why: Attention): void {
+    if (agentShown()) return;
+    attention = morePressing(attention, why);
+    renderAttention();
+  }
+  /** They may be looking at it now: the mark goes. */
+  function looked(): void {
+    if (!attention || !agentShown()) return;
+    attention = null;
+    renderAttention();
+  }
 
   /** Who a conversation's lane is with, as the chat says it: their name, or (none yet) their number as it is read. */
   const sessionName = (s: Session): string => (s.title === s.key && !s.hidden ? displayNumber(s.key) : s.title);
@@ -681,6 +936,10 @@ async function main(): Promise<void> {
   // by the agent or in the terminal too), and the tree opens its folders to it.
   tree.moving = (from, to, move) => editor.move(from, to, move);
   editor.onMove = (path) => tree.select(path);
+  // (typed while the agent works: a revert of its turn would take that away too, and asks first)
+  editor.onTyped = (path) => {
+    if ((shownFiles ?? project) === project) typedNow?.add(normalizePath(path));
+  };
   const terminal = new TerminalPane(null as unknown as Vfs, gate);
   const startSoftn = () => newSoftnApp().catch((error: unknown) => notice(`Could not start the app: ${(error as Error).message}`));
   const preview = new Preview(null as unknown as Vfs, () => project?.meta.id ?? 'none', {
@@ -691,6 +950,8 @@ async function main(): Promise<void> {
   // An error while the person uses the app or page: one click asks the agent to fix it.
   preview.onFix = (target, problems) => {
     if (controller) {
+      // (said in the conversation, which another pane may be in front of)
+      showView('agent');
       chat.system('The agent is busy; ask again when it has finished.', 'error');
       return false;
     }
@@ -1257,7 +1518,7 @@ async function main(): Promise<void> {
     clear(projectSelect);
     // The Front desk first: the phone's runner, whose sub-agents answer calls, texts and flows' tasks.
     // Only with a phone to answer: a plugin on OAIY Desktop provides it (and while it is open, as it is left).
-    if (frontDesk && (phoneOn() || project === frontDesk)) projectSelect.append(h('option', { value: FRONT_DESK.id, selected: project === frontDesk, title: "The phone's agents: calls, texts and flows' tasks" }, `📞 ${frontDesk.meta.name}`));
+    if (frontDesk && (phoneOn() || project === frontDesk)) projectSelect.append(h('option', { value: FRONT_DESK.id, selected: project === frontDesk, title: "Calls, texts and flows' tasks" }, `📞 ${frontDesk.meta.name}`));
     // Then "Set up OAIY", once it has been opened: while there is a desktop to set up (and while it is open).
     const setup = list.find((m) => m.id === SETUP_PROJECT.id);
     if (setup && ((desktop && canDo('setup')) || project?.meta.id === setup.id)) projectSelect.append(h('option', { value: setup.id, selected: setup.id === project?.meta.id, title: 'Your conversation with the Agent about setting up OAIY' }, `⚙ ${setup.name}`));
@@ -1341,7 +1602,6 @@ async function main(): Promise<void> {
   const optionsFor = (place: () => OpenProject, withPreview: boolean) => {
     const transcribe = transcribeTool(() => place().vfs, () => desktop);
     const calendar = calendarTools(() => desktop);
-    const flowBuilder = flowBuilderTools(() => desktop, () => refreshFlowTools());
     const phone = [phoneConversationsTool(() => sessions), callerNotesTool(() => sessions), tellAgentTool(() => sessions)];
     // The project's own agent in the Front desk is the phone's runner (while there is a phone).
     const runner = () => withPreview && place() === frontDesk && phoneOn();
@@ -1375,7 +1635,7 @@ async function main(): Promise<void> {
         sessionTools: () => withControl(kind(), [
           ...(canDo('flowTools') ? flowSessionTools(flowStore.tools, () => desktop, flowStore.taken, () => place().vfs) : []),
           ...(desktop ? [transcribe, ...(calendarOn() && business().tools ? calendar : [])] : []),
-          ...(desktop && canDo('flowTools') ? flowBuilder : []),
+          ...(desktop && canDo('flowTools') ? flowBuilderTools(() => desktop, () => refreshFlowTools(), kind()) : []),
           ...(runner() ? phone : []),
           ...(withPreview && business().tools ? pluginTools(runner() ? 'runner' : 'project') : []),
           ...(withPreview && phoneOn() && business().tools && (kind() === 'runner' || kind() === 'project') ? outreachSet(kind()) : []),
@@ -1416,30 +1676,8 @@ async function main(): Promise<void> {
           ? {
               reasoning: chosenReasoning,
               personInstructions: () => ownInstructions(kind(), place().meta, agentSettings.instructions),
-              askUser: (questions, sig) => {
-                const runProject = place();
-                const wrap = h('div.msg.ask-wrap');
-                const entry = { projectId: runProject.meta.id, wrap, kind: 'question' as const };
-                pendingPrompt = entry;
-                const p = mountQuestionCard(wrap, questions, sig);
-                if (project === runProject && viewing === null) chat.attachInteractiveCard(wrap);
-                else renderSessions();
-                return p.finally(() => {
-                  if (pendingPrompt === entry) pendingPrompt = null;
-                });
-              },
-              reviewPlan: (request, sig) => {
-                const runProject = place();
-                const wrap = h('div.msg.plan-review-wrap');
-                const entry = { projectId: runProject.meta.id, wrap, kind: 'plan' as const };
-                pendingPrompt = entry;
-                const p = mountPlanReviewCard(wrap, request, sig);
-                if (project === runProject && viewing === null) chat.attachInteractiveCard(wrap);
-                else renderSessions();
-                return p.finally(() => {
-                  if (pendingPrompt === entry) pendingPrompt = null;
-                });
-              },
+              askUser: (questions, sig) => waitForPerson(place(), questions.length === 1 ? 'question' : 'questions', (wrap) => mountQuestionCard(wrap, questions, sig)),
+              reviewPlan: (request, sig) => waitForPerson(place(), 'plan', (wrap) => mountPlanReviewCard(wrap, request, sig)),
             }
           : {}),
         projectSummary: () => summarizeProject(place().meta, place().vfs, gate),
@@ -1797,6 +2035,8 @@ async function main(): Promise<void> {
     await stopRun();
     // An incognito project is deleted once another is open.
     const leaving = project?.meta.incognito ? project.meta.id : null;
+    // (opened first: one that cannot be read leaves the person in the project they were in, still open and still saving)
+    const next = meta.id === FRONT_DESK.id ? frontDesk : await OpenProject.open(meta);
     if (project) {
       editor.flush();
       // The Front desk stays open for the phone: it is saved, not closed.
@@ -1807,7 +2047,7 @@ async function main(): Promise<void> {
     }
     // (what was written for the conversation left stays with it: see drafts)
     const was = draftKey();
-    project = meta.id === FRONT_DESK.id ? frontDesk : await OpenProject.open(meta);
+    project = next;
     if (project !== frontDesk) project.onError = notice;
     // The Front desk is not renamed or deleted, nor is "Set up OAIY" (its conversation starts again with /clear).
     renameButton.disabled = deleteButton.disabled = project === frontDesk || meta.id === SETUP_PROJECT.id;
@@ -1827,7 +2067,10 @@ async function main(): Promise<void> {
     viewing = null;
     swapDraft(was);
     // (an incognito project's draft goes with it)
-    if (leaving) drafts.delete(`project:${leaving}`);
+    if (leaving) {
+      drafts.delete(`project:${leaving}`);
+      forgetTakeBacks(leaving);
+    }
     announce();
     // The first project is open: the page is usable from here on.
     header.inert = false;
@@ -1839,6 +2082,10 @@ async function main(): Promise<void> {
     if (isSoftnProject(project.vfs) || findPages(project.vfs).length || findModels(project.vfs).length) showPane('preview');
     else if (center.dataset.pane === 'preview') showPane('editor');
     chat.replay(agent.turns);
+    offerAgain();
+    showPrompt();
+    attention = null;
+    renderAttention();
     renderSessions();
     registerOaiy();
     setIncognito(!!meta.incognito, meta.incognito ? meta.id : null);
@@ -1862,7 +2109,6 @@ async function main(): Promise<void> {
     await renderProjects();
     // (whose instructions this place's conversation takes)
     renderInstructionsChip();
-    document.title = `${meta.incognito ? '🕶 ' : ''}${meta.name} — OAIY`;
     // Outreach this conversation started, while it was not open: the lines after each person as one note, then its report.
     const pending = outreach?.pendingFor(meta.id);
     if (pending?.lines.length) addOwnNote(pending.lines.join('\n'));
@@ -2070,17 +2316,7 @@ async function main(): Promise<void> {
           chat.system(internetCommand(gate, args));
           return;
         case 'clear': case 'new': case 'reset':
-          if (currentRun) {
-            chat.system('The agent is working: stop it first, then start a new conversation.', 'error');
-            return;
-          }
-          agent.reset();
-          // (the meter of the conversation before is not this one's)
-          lastContext.delete(agent);
-          chat.clearLog();
-          chat.setPlanMode(false);
-          await project.saveChat([]);
-          chat.system('New conversation. The project\'s files are unchanged.');
+          await clearOwn(true);
           return;
         case 'plan': {
           const arg = (args[0] ?? '').toLowerCase();
@@ -2146,12 +2382,13 @@ async function main(): Promise<void> {
           return;
         }
         case 'undo': {
-          if (currentRun) {
+          // (one that is over but still saving is waited for: runEnded)
+          if (controller) {
             chat.system('The agent is working: stop it first, then undo a turn.', 'error');
             return;
           }
           const sub = (args[0] ?? '').toLowerCase();
-          const cps = agent.listCheckpoints();
+          const cps = undoable();
           if (sub === 'list' || sub === 'status' || sub === '?') {
             if (!cps.length) {
               chat.system('No turn checkpoints available to undo in this session.');
@@ -2163,21 +2400,7 @@ async function main(): Promise<void> {
             chat.system(`Recent turn checkpoints (use /undo or /undo <id>):\n${lines.join('\n')}`);
             return;
           }
-          const targetId = sub ? args[0] : undefined;
-          try {
-            const reverted = agent.undoCheckpoint(targetId);
-            if (!reverted) {
-              chat.system(targetId ? `No checkpoint found with id "${targetId}". Run /undo list to see available checkpoints.` : 'Nothing to undo — no file-changing agent turns recorded in this session.');
-              return;
-            }
-            await project.flush();
-            const summaryBits: string[] = [];
-            if (reverted.restored.length) summaryBits.push(`restored ${reverted.restored.map((p) => `/${p}`).join(', ')}`);
-            if (reverted.deleted.length) summaryBits.push(`removed ${reverted.deleted.map((p) => `/${p}`).join(', ')}`);
-            chat.system(`Undid turn "${reverted.checkpoint.label}": ${summaryBits.join('; ') || 'no changes'}.`);
-          } catch (err) {
-            chat.system(`Could not undo turn: ${err instanceof Error ? err.message : String(err)}`, 'error');
-          }
+          await revertTurn(sub ? args[0] : undefined);
           return;
         }
         case 'help': case '?':
@@ -2188,6 +2411,8 @@ async function main(): Promise<void> {
           return;
         default:
           chat.system(`Unknown command /${command}. ${HELP}`, 'error');
+          // (it may have been a message that begins with a path: back in the box, not lost)
+          chat.restore(text);
           return;
       }
     }
@@ -2202,6 +2427,8 @@ async function main(): Promise<void> {
           const received = await receiveFiles(files);
           images = received.images;
           attachments = received.attachments;
+          // (the person's files, not the turn's: a revert of it asks before it takes them away)
+          for (const file of attachments) typedNow?.add(file.path);
           await project.flush();
           prompt = `${text || 'I attached some files.'}\n\n[Attached and saved in the project: ${received.notes.join('; ')}]`;
         } catch (error) {
@@ -2213,7 +2440,10 @@ async function main(): Promise<void> {
       let run: Promise<void> | null = running;
       while (run) {
         if (agent.interject(prompt, images, attachments)) {
-          chat.user(text, attachments, true, agent.helping() ? 'sent while sub-agents work: the ones working now read it at their next step, and the agent after them' : undefined);
+          const waits = shownPrompt();
+          chat.user(text, attachments, true, waits
+            ? `sent while the agent waits: it reads it once you have answered the ${waits.kind === 'plan' ? 'plan' : waits.kind} above`
+            : agent.helping() ? 'sent while sub-agents work: the ones working now read it at their next step, and the agent after them' : undefined);
           return;
         }
         await Promise.race([run, new Promise((resolve) => setTimeout(resolve, 200))]);
@@ -2233,6 +2463,9 @@ async function main(): Promise<void> {
     const runNumber = ++runsStarted;
     // (a Try again of a run before this one would carry on from this one's end, unasked)
     chat.dropRetries();
+    // (a turn reverted or put back is a run ago once this one has changed things)
+    takeBacks.files.delete(runProject.meta.id);
+    typedNow = new Set();
     renderSessions();
     // The conversation is saved as it grows, so a closed tab or a crash loses little.
     let saveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2276,6 +2509,11 @@ async function main(): Promise<void> {
         if (event.type === 'context') lastContext.set(runAgent, { used: event.used, window: event.window });
         if (event.type === 'error' || event.type === 'notice') ending = event;
         if (event.type === 'error' && event.retry === true) failedRun = runNumber;
+        if (event.type === 'deliverables') {
+          const last = runAgent.turns.at(-1);
+          if (last) turnChanges.set(runAgent, (turnChanges.get(runAgent) ?? new WeakMap<Turn, typeof event>()).set(last, event));
+          if (event.checkpointId && typedNow?.size) typedDuring.set(runAgent, (typedDuring.get(runAgent) ?? new Map<string, Set<string>>()).set(event.checkpointId, typedNow));
+        }
         if (project !== runProject) return;
         if (viewing !== null) {
           missed = true;
@@ -2296,6 +2534,9 @@ async function main(): Promise<void> {
     } finally {
       if (saveTimer) clearTimeout(saveTimer);
       controller = null;
+      typedNow = null;
+      // (not for one they stopped themselves, or a project they left)
+      if (project === runProject && !runController.signal.aborted) wantLook((ending as AgentEvent | null)?.type === 'error' ? 'problem' : 'done');
       if (project === runProject && viewing === null) {
         // (rows it drew as running while the person was in another conversation get their results now)
         if (missed) {
@@ -2542,6 +2783,8 @@ A project can hold several apps, each in its own folder (any folder whose manife
     const name = await askText({ title: 'Rename project', label: 'Project name', value: project.meta.name, ok: 'Rename' });
     if (name && name !== project.meta.name) {
       project.meta = await renameProject(project.meta, name);
+      // (the page's title is its name)
+      renderAttention();
       await renderProjects();
     }
   } }, icon('pencil'), 'Rename') as HTMLButtonElement;
@@ -2563,6 +2806,7 @@ A project can hold several apps, each in its own folder (any folder whose manife
     const others = (await listProjects()).filter((m) => m.id !== doomed && !m.incognito);
     const next = others[0] ?? (await createProject('untitled'));
     await openProject(next);
+    forgetTakeBacks(doomed);
     await deleteProject(doomed).catch(() => {});
     await renderProjects();
   }
@@ -2698,7 +2942,13 @@ A project can hold several apps, each in its own folder (any folder whose manife
       projectSelect.value = project.meta.id;
       return;
     }
-    await openProject(meta);
+    try {
+      await openProject(meta);
+    } catch (error) {
+      // (the open one stayed: its last changes could not be saved, which it has said)
+      projectSelect.value = project.meta.id;
+      throw error;
+    }
   });
 
   // The center shows the editor or the app preview, with the terminal below.
@@ -2754,7 +3004,19 @@ A project can hold several apps, each in its own folder (any folder whose manife
     }
     showPreview();
     // Arrowing through the tab strip must keep the next arrow in the strip.
-    if (view === 'agent' && !tabs.contains(document.activeElement)) chat.focus();
+    if (view === 'agent' && !tabs.contains(document.activeElement)) chat.focusForTyping();
+    looked();
+  }
+  /** The mark on the Agent tab, and the page's title with it: the project open, and that the agent wants a look. */
+  function renderAttention(): void {
+    const tab = tabs.querySelector<HTMLElement>('[data-view="agent"]')!;
+    const words = attention && ATTENTION_WORDS[attention];
+    if (attention) tab.dataset.attention = attention;
+    else delete tab.dataset.attention;
+    if (words) tab.setAttribute('aria-label', words.tab);
+    else tab.removeAttribute('aria-label');
+    if (attentionSaid.textContent !== (words?.said ?? '')) attentionSaid.textContent = words?.said ?? '';
+    if (project) document.title = `${attention ? '● ' : ''}${project.meta.incognito ? '🕶 ' : ''}${project.meta.name} — OAIY`;
   }
   /** Whether the preview is on screen: its pane chosen, and its tab too on a narrow screen (one pane at a time). */
   function showPreview(): void {
@@ -2764,8 +3026,13 @@ A project can hold several apps, each in its own folder (any folder whose manife
   // The window resized across the narrow layout's edge: back to three panes, a preview hidden behind another tab is on
   // screen again (it was left showing what it last drew, and did not follow the files).
   narrow.addEventListener('change', showPreview);
+  agentShown = () => document.visibilityState === 'visible' && (!narrow.matches || workspace.dataset.view === 'agent');
+  narrow.addEventListener('change', looked);
+  document.addEventListener('visibilitychange', looked);
   showPane('editor');
   showView('agent');
+  /** Said to a screen reader outside the conversation, which is out of its reach behind another tab. */
+  const attentionSaid = h('div.sr-only', { role: 'status' });
   // A tap anywhere outside the open project menu closes it, as focus leaving it does.
   document.addEventListener('pointerdown', (e) => {
     const target = e.target as Node;
@@ -2801,8 +3068,8 @@ A project can hold several apps, each in its own folder (any folder whose manife
   clear(app);
   // (in OAIY's window the narrow layout's pane switcher is at the top, under the bar: it comes there for the keyboard too;
   // in a browser it is the phone's tab bar at the bottom, after the panes)
-  if (IN_OAIY) app.append(header, tabs, workspace);
-  else app.append(header, workspace, tabs);
+  if (IN_OAIY) app.append(header, tabs, workspace, attentionSaid);
+  else app.append(header, workspace, tabs, attentionSaid);
   renderChips();
 
   // Nothing is clickable until the first project is open.
@@ -3147,7 +3414,7 @@ With that done, Settings → Images, video and audio → Find OAIY sets it up.`)
       await openProject(await setupProject());
     } else if (viewing) selectSession(null);
     showView('agent');
-    chat.focus();
+    chat.focusForTyping();
   }
 
   // ---- The phone: OAIY Desktop, its events, and the text-message conversations ----
@@ -3375,8 +3642,11 @@ With that done, Settings → Images, video and audio → Find OAIY sets it up.`)
     });
   }
 
-  /** Show a conversation: the project's own (null), a person's calls and texts, or a flow's tasks (by its id). */
-  function selectSession(id: string | null): void {
+  /**
+   * Show a conversation: the project's own (null), a person's calls and texts, or a flow's tasks (by its id). `byPerson`
+   * false: what happened shows it (a call began, the phone went off), and the focus stays where the person has it.
+   */
+  function selectSession(id: string | null, byPerson = true): void {
     const found = id ? sessions?.thread(id) : null;
     // A person's calls and texts are not shown while there is no phone.
     const thread = found && sessionShown(found.kind, modules) ? found : null;
@@ -3397,20 +3667,19 @@ With that done, Settings → Images, video and audio → Find OAIY sets it up.`)
       chat.replay(agent.turns);
       chat.setPlanMode(agent.planMode);
       showLastContext();
+      offerAgain();
       chat.setBusy(!!currentRun);
-      if (pendingPrompt && pendingPrompt.projectId === project.meta.id) {
-        chat.attachInteractiveCard(pendingPrompt.wrap);
-      }
     }
+    showPrompt();
     renderSessions();
-    chat.focus();
+    if (byPerson) chat.focusForTyping();
   }
 
   /**
    * What the person wrote in each conversation and has not sent, kept while another is shown (by draftKey): the message
    * box is every conversation's, and what was written for the project's agent must not go to a call's.
    */
-  const drafts = new Map<string, { text: string; files: File[] }>();
+  const drafts = new Map<string, Draft>();
   /** The conversation the message box writes to now: the open project's own, or a phone conversation (by its id). */
   const draftKey = (): string => (viewing ? `thread:${viewing}` : `project:${project?.meta.id ?? ''}`);
   /** Another conversation is shown than `was`: what was written for that one is kept for it, and this one's put back. */
@@ -3450,6 +3719,7 @@ With that done, Settings → Images, video and audio → Find OAIY sets it up.`)
     }
     if (command !== null && command !== 'clear') {
       chat.system(`Unknown command /${command}. ${PHONE_HELP}`, 'error');
+      chat.restore(text);
       return;
     }
     if (command === 'clear') {
@@ -3462,14 +3732,8 @@ With that done, Settings → Images, video and audio → Find OAIY sets it up.`)
         chat.system('The agent is working here: stop it first, then start this conversation again.', 'error');
         return;
       }
-      for (const lane of thread.lanes) {
-        sessions.stop(lane);
-        lane.agent.reset();
-        drawnTo.set(lane, 0);
-      }
-      void sessions.save(thread.lanes[0]);
-      chat.clearLog();
-      chat.system('This conversation starts again. The texts it sent stay sent.');
+      // (asked first, as its Clear button does: a phone conversation's messages do not come back)
+      void chat.askToClear();
       return;
     }
     chat.user(text, [], thread.running);
@@ -3477,6 +3741,23 @@ With that done, Settings → Images, video and audio → Find OAIY sets it up.`)
       .say(thread, text)
       .then(() => renderSessions())
       .catch((error: unknown) => chat.system(`The agent did not get that: ${error instanceof Error ? error.message : String(error)}`, 'error'));
+  }
+
+  /** A phone conversation started again, its messages gone (they said yes). */
+  function clearThread(thread: Thread): void {
+    // (a call that rang, or a text that came, as they were being asked)
+    if (thread.live || thread.running) {
+      chat.system('The agent is working here: stop it first, then start this conversation again.', 'error');
+      return;
+    }
+    for (const lane of thread.lanes) {
+      sessions?.stop(lane);
+      lane.agent.reset();
+      drawnTo.set(lane, 0);
+    }
+    void sessions?.save(thread.lanes[0]);
+    chat.clearLog();
+    chat.system('This conversation starts again. The texts it sent stay sent.');
   }
 
   function stopViewed(): void {
@@ -3496,14 +3777,14 @@ With that done, Settings → Images, video and audio → Find OAIY sets it up.`)
       const state = !desktop ? 'off' : desktopProblem ? 'problem' : 'paired';
       phoneChip.dataset.state = state;
       // (not paired: the chip says what it does, as a browser tab that was never offered a desktop has no state to report)
-      phoneChip.textContent = state === 'off' ? 'Pair with OAIY Desktop' : state === 'problem' ? 'desktop: offline' : 'desktop: paired';
+      phoneChip.textContent = state === 'off' ? 'Pair with OAIY Desktop' : state === 'problem' ? 'Desktop: offline' : 'Desktop: paired';
       phoneChip.title = state === 'problem' ? `OAIY Desktop: ${desktopProblem}` : state === 'paired' ? 'OAIY Desktop: this page is paired with it (click to see the pairing, or forget it)' : 'Pair this page with OAIY Desktop on this computer: its calendar, flows and settings then reach the agent here. Nothing is asked of your computer until you open this.';
       return;
     }
     phoneChip.hidden = false;
     const state = !desktop ? 'off' : desktopProblem ? 'problem' : phoneConnected ? 'ready' : 'paired';
     phoneChip.dataset.state = state;
-    phoneChip.textContent = state === 'off' ? 'phone: off' : state === 'problem' ? 'phone: desktop offline' : phoneConnected ? 'phone: connected' : 'phone: not connected';
+    phoneChip.textContent = state === 'off' ? 'Phone: off' : state === 'problem' ? 'Phone: desktop offline' : phoneConnected ? 'Phone: connected' : 'Phone: not connected';
     const callAnswerStatus = !messages.calls
       ? 'Answering phone calls is OFF (click to enable)'
       : holdsCalls
@@ -3797,12 +4078,19 @@ With that done, Settings → Images, video and audio → Find OAIY sets it up.`)
         try {
           await d.agentTasks((event) => {
             const id = String(event.id ?? '');
-            if (event.type !== 'agent.task' || !id || !holdsTasks || !sessions || tasksTaken.has(id)) return;
+            if (!id || !sessions) return;
+            // The flow was stopped, or its wait ran out: nobody is asking any more.
+            if (event.type === 'agent.task.ended') return sessions.endTask(id);
+            if (event.type !== 'agent.task' || tasksTaken.has(id)) return;
+            // It is the page's the desktop names, whatever this one has heard of its lease yet: a page that has just lost it
+            // must not do the task as well, and one just given it must not let it go by. (An older desktop names none.)
+            const holder = typeof event.holder === 'string' ? event.holder : '';
+            if (holder ? holder !== pageId : !holdsTasks) return;
             tasksTaken.add(id);
             const from = String(event.from ?? 'a flow');
             chat.system(`🔀 Your flow "${from}" gave the agent a task.`);
             sessions
-              .task(from, String(event.task ?? ''))
+              .task(from, String(event.task ?? ''), id)
               .then((reply) => d.answerTask(id, { reply }), (error: Error) => d.answerTask(id, { error: error.message }))
               .catch(() => {
                 /* the desktop went away: the flow's wait runs out */
@@ -3839,12 +4127,13 @@ With that done, Settings → Images, video and audio → Find OAIY sets it up.`)
                   : placed
                     ? `📞 ${who} answered the call for "${placed.name}": the receptionist is on it.`
                     : `📞 ${who} is calling: the receptionist is answering.`;
-                // The person is writing in another conversation: the call is said there, not put over what they write
-                // (Enter would send it to the call's agent).
-                if (chat.hasDraft() && viewing !== session.thread) {
+                // The person is writing (in another conversation, a file, the terminal), or is being asked something: the
+                // call is said, not put over what they write (Enter would send it to the call's agent).
+                const writing = chat.hasDraft() || typingElsewhere(document.activeElement, chat.box) || !!document.querySelector('dialog[open]');
+                if (writing && viewing !== session.thread) {
                   chat.systemAction(said, 'Show the call', () => selectSession(session.thread));
                 } else {
-                  selectSession(session.thread);
+                  selectSession(session.thread, false);
                   // (a call handed back says so in its own note, "You took the call · handed back after 1:35")
                   if (!event.resume) chat.system(said);
                 }
@@ -3899,7 +4188,7 @@ With that done, Settings → Images, video and audio → Find OAIY sets it up.`)
     phoneConnected = null;
     for (const s of sessions?.list ?? []) if (s.kind !== 'task' && s.running) sessions?.stop(s);
     const shown = viewing ? sessions?.thread(viewing) : null;
-    if (shown && !sessionShown(shown.kind, modules)) selectSession(null);
+    if (shown && !sessionShown(shown.kind, modules)) selectSession(null, false);
     if (project === frontDesk) void leaveFrontDesk();
   }
 
@@ -4160,7 +4449,7 @@ With that done, Settings → Images, video and audio → Find OAIY sets it up.`)
     // Not when the person just agreed to leave (chose Reload for an update, which asked them, pwa/leaveGuard.ts).
     if ((controller || project.dirty || (frontDesk && frontDesk.dirty)) && !agreedToLeave()) e.preventDefault();
   });
-  chat.focus();
+  chat.focusForTyping();
   // The SoftN reference loads on first use; fetch it now so it is cached for offline use.
   (window.requestIdleCallback ?? ((f: () => void) => setTimeout(f, 3000)))(() => warmKnowledge());
 }

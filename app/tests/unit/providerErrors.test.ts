@@ -131,3 +131,123 @@ describe('an overload said with a status, before any stream', () => {
     expect(events.at(-1)).toMatchObject({ type: 'error', message: expect.stringContaining('the model worker has stopped') });
   });
 });
+
+describe('a server that is silent before its reply', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+  const ollama: ProviderConfig = { id: 'l', type: 'local', serverKind: 'ollama', name: 'Ollama', apiKey: '', baseUrl: 'http://localhost:11434', modelId: 'big' };
+  const chunk = (delta: Record<string, unknown>, finish: string | null = null) => `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+  /** A server that sends each piece of its stream after its seconds (the headers with the first), and counts its requests. */
+  const slow = (pieces: Array<[seconds: number, text: string]>, headersAtOnce = false) => {
+    const asked = { count: 0 };
+    vi.stubGlobal('fetch', (_url: string, init: RequestInit) => {
+      asked.count++;
+      return new Promise<Response>((resolve, reject) => {
+        const gone = () => new DOMException('aborted', 'AbortError');
+        init.signal!.addEventListener('abort', () => reject(gone()));
+        const encoder = new TextEncoder();
+        const body = new ReadableStream<Uint8Array>({
+          start(c) {
+            let ended = false;
+            init.signal!.addEventListener('abort', () => {
+              if (!ended) c.error(gone());
+              ended = true;
+            });
+            let at = 0;
+            for (const [i, [seconds, text]] of pieces.entries()) {
+              at += seconds * 1000;
+              setTimeout(() => {
+                if (ended) return;
+                if (i === 0) resolve(answer);
+                c.enqueue(encoder.encode(text));
+                if (i === pieces.length - 1) {
+                  ended = true;
+                  c.close();
+                }
+              }, at);
+            }
+          },
+        });
+        const answer = new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+        if (headersAtOnce || !pieces.length) {
+          if (pieces.length) resolve(answer);
+        }
+      });
+    });
+    return asked;
+  };
+  /** A run on the test's clock, at most `seconds` of it, stopped by the person at `stopAt`; its events, each with the second it came at. */
+  const run = async (provider: ProviderConfig, seconds: number, stopAt?: number, conversation = false) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const events: Array<AgentEvent & { at: number }> = [];
+    let at = 0;
+    let ended: number | null = null;
+    const agent = new Agent({ vfs: new Vfs(), gate: new NetGate(), provider: () => ({ ...provider, contextTokens: 32_000 }), projectSummary: () => '', conversation });
+    const stop = new AbortController();
+    const running = agent.run('hello', (e) => events.push({ ...e, at }), stop.signal).catch(() => {}).then(() => { ended = at; });
+    for (; at < seconds && ended === null; at++) {
+      if (at === stopAt) stop.abort();
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+    await running;
+    return { events, ended: ended as number | null };
+  };
+  const LOADING = 'The model is still loading or reading the prompt…';
+  const statuses = (events: Array<AgentEvent & { at: number }>) => events.filter((e) => e.type === 'status').map((e) => [(e as { message: string }).message, e.at]);
+
+  it('is waited for on a local server, which loads its model and reads the prompt first, and the person is told', async () => {
+    for (const headersAtOnce of [false, true]) {
+      // (one server sends an event with nothing in it before it reads the prompt)
+      const asked = slow([[headersAtOnce ? 5 : 200, chunk({ role: 'assistant', content: '' })], [headersAtOnce ? 195 : 1, chunk({ content: 'Hello.' })], [1, chunk({}, 'stop')]], headersAtOnce);
+      const { events } = await run(ollama, 400);
+      expect(asked.count).toBe(1);
+      expect(events.at(-1)).toMatchObject({ type: 'done', text: 'Hello.' });
+      expect(statuses(events).filter(([m]) => m === LOADING)).toEqual([[LOADING, 29]]);
+    }
+  });
+
+  it('is told in a conversation too ("Set up OAIY"), which waits as long', async () => {
+    slow([[200, chunk({ content: 'Hello.' })], [1, chunk({}, 'stop')]]);
+    const { events } = await run(ollama, 400, undefined, true);
+    expect(events.at(-1)).toMatchObject({ type: 'done', text: 'Hello.' });
+    expect(statuses(events)).toEqual([[LOADING, 29]]);
+  });
+
+  it('is not said of a model that is thinking, whose engine only counts its thought', async () => {
+    const counted = (used: number) => `data: ${JSON.stringify({ choices: [], oaiy_thinking: { used, budget: 4000, done: false } })}\n\n`;
+    slow([[1, counted(1)], [20, counted(400)], [20, counted(800)], [20, chunk({ content: 'Hello.' })], [1, chunk({}, 'stop')]]);
+    const { events } = await run({ ...ollama, serverKind: 'oaiy' }, 120);
+    expect(events.at(-1)).toMatchObject({ type: 'done', text: 'Hello.' });
+    expect(statuses(events)).toEqual([]);
+  });
+
+  it('is given up on after two minutes in a cloud API, and within a reply that has begun', async () => {
+    const cloud = slow([[200, chunk({ content: 'late' })], [1, chunk({}, 'stop')]]);
+    const { events, ended } = await run(OPENAI, 400);
+    expect(cloud.count).toBe(2);
+    expect(ended).toBeLessThan(250);
+    expect(statuses(events).map(([m]) => m)).toEqual(['The request failed; retrying once']);
+    expect(events.at(-1)).toMatchObject({ type: 'error', message: 'The provider sent nothing for 120 s.' });
+
+    const stalled = slow([[60, chunk({ content: 'Hel' })], [200, chunk({ content: 'lo' })], [1, chunk({}, 'stop')]]);
+    const local = await run(ollama, 600);
+    expect(stalled.count).toBe(2);
+    expect(local.events.at(-1)).toMatchObject({ type: 'error', message: 'The provider sent nothing for 120 s.' });
+  });
+
+  it('that never begins ends the run, saying what to look at', async () => {
+    const asked = slow([]);
+    const { events } = await run(ollama, 1300);
+    expect(asked.count).toBe(2);
+    expect(events.at(-1)).toMatchObject({ type: 'error', message: expect.stringContaining('did not start its reply within 10 minutes') });
+  });
+
+  it('is let go at once when the person presses Stop', async () => {
+    const asked = slow([[500, chunk({ content: 'late' })]]);
+    const { ended } = await run(ollama, 400, 150);
+    expect(asked.count).toBe(1);
+    expect(ended).toBeLessThanOrEqual(151);
+  });
+});

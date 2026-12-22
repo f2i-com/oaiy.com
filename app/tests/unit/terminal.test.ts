@@ -296,7 +296,7 @@ describe('terminal output', () => {
     finish(outcome);
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect((stop as unknown as { hidden: boolean }).hidden).toBe(true);
-    // (the ready hint again: a few commands to try, ending with the one that lists the rest, and not cut short with "…")
-    expect((input as unknown as { placeholder: string }).placeholder).toMatch(/^ls, .*, help$/);
+    // (the ready hint again: what the box is for. The commands to try are the buttons over it.)
+    expect((input as unknown as { placeholder: string }).placeholder).toBe('Type a command, then press Enter');
   });
 });

@@ -1,6 +1,6 @@
 /**
  * Slash commands typed into the chat: `/internet` (`/net`) drives the network
- * gate, `/clear` starts a new conversation, `/help` lists them.
+ * gate, `/clear` removes the conversation's messages and starts again, `/help` lists them.
  */
 import { pageHost } from '@oaiy/shared/capabilities/host';
 import { parseMode, type NetGate } from './gate/netgate';
@@ -105,7 +105,7 @@ export function helpText(inOaiy: boolean): string {
   /undo [list]
       revert the files changed in the latest agent turn (or list recent turn checkpoints)
   /clear
-      start a new conversation (the project's files stay)
+      remove this conversation's messages and start again (the project's files stay)
   /help
       this list
 
@@ -118,4 +118,4 @@ ${inOaiy
 export const HELP = helpText(pageHost().kind === 'oaiy-window');
 
 /** What a phone conversation's box takes: words for its agent, and /clear. */
-export const PHONE_HELP = "Here, what you write goes to this conversation's agent (the receptionist on a call, or the agent of their texts). /clear starts the conversation again once its call has ended.";
+export const PHONE_HELP = "Here, what you write goes to this conversation's agent (the receptionist on a call, or the agent of their texts). /clear removes this conversation's messages and starts it again, once its call has ended (it asks first).";

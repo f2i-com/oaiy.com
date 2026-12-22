@@ -22,6 +22,14 @@ const KIND_BADGE: Record<DeliverableFile['kind'], { label: string; title: string
   deleted: { label: 'DEL', title: 'Deleted in this turn' },
 };
 
+/** A card's Revert button once the turn's changes are taken away: said, and not to press again. */
+export function showReverted(btn: HTMLButtonElement): void {
+  btn.disabled = true;
+  btn.classList.add('reverted');
+  btn.replaceChildren(icon('check'), h('span', 'Reverted'));
+  btn.title = 'Turn changes reverted';
+}
+
 export function renderDeliverablesCard(
   files: DeliverableFile[],
   meta: { durationMs?: number; toolCount?: number; checkpointId?: string },
@@ -158,18 +166,13 @@ export function renderDeliverablesCard(
       'button.deliverables-revert',
       {
         type: 'button',
+        'data-checkpoint': cpId,
         title: 'Revert the file changes made in this turn (/undo)',
         onclick: async () => {
           btn.disabled = true;
           try {
-            const ok = await onRevert(cpId);
-            if (ok) {
-              btn.classList.add('reverted');
-              btn.replaceChildren(icon('check'), h('span', 'Reverted'));
-              btn.title = 'Turn changes reverted';
-            } else {
-              btn.disabled = false;
-            }
+            if (await onRevert(cpId)) showReverted(btn);
+            else btn.disabled = false;
           } catch {
             btn.disabled = false;
           }

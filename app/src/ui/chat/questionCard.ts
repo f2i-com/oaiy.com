@@ -8,6 +8,24 @@ import { h } from '../dom';
 import { icon } from '../icons';
 import { renderMarkdown } from '../markdown';
 
+/** A card that waits for the person: what it resolves to, and the same answer given from outside it (the message box). */
+export interface PromptCard<T> {
+  result: Promise<T>;
+  /** What it asks, for a screen reader when the card comes. */
+  asks: string;
+  /**
+   * What they typed in the message box instead, as if written on the card: false when the card cannot take it (it has
+   * several questions, or is settled already). On a plan it asks for changes and is never an approval.
+   */
+  answer: (text: string) => boolean;
+}
+
+/** Numbers the questions' ids: a card's fields and choices are named by its question. */
+let questionIds = 0;
+
+/** What was written on the card and what was typed after it, as one answer. */
+const both = (written: string, typed: string): string => [written.trim(), typed.trim()].filter(Boolean).join('\n');
+
 /**
  * Render an interactive multi-question card in the chat stream and resolve when
  * the user submits or skips (or reject/skip if aborted).
@@ -16,8 +34,9 @@ export function mountQuestionCard(
   container: HTMLElement,
   questions: readonly UserQuestionItem[],
   signal?: AbortSignal,
-): Promise<UserQuestionResult> {
-  return new Promise((resolve) => {
+): PromptCard<UserQuestionResult> {
+  let answer: PromptCard<UserQuestionResult>['answer'] = () => false;
+  const result = new Promise<UserQuestionResult>((resolve) => {
     const selections = new Map<string, Set<string>>();
     const customTexts = new Map<string, string>();
     const card = h('div', { class: 'ask-card' });
@@ -32,15 +51,15 @@ export function mountQuestionCard(
 
     const body = h('div', { class: 'ask-card-body' });
     const inputs: HTMLInputElement[] = [];
-    let firstOptionBtn: HTMLButtonElement | null = null;
 
     for (const q of questions) {
       const sel = new Set<string>();
       selections.set(q.id, sel);
 
-      const block = h('div', { class: 'ask-q' });
+      const asked = `ask-q-${++questionIds}`;
+      const block = h('div', { class: 'ask-q', role: 'group', 'aria-labelledby': asked });
       if (q.header) block.append(h('div', { class: 'ask-q-header' }, q.header));
-      block.append(h('div', { class: 'ask-q-text' }, q.question));
+      block.append(h('div', { class: 'ask-q-text', id: asked }, q.question));
 
       if (q.options?.length) {
         const optsEl = h('div', { class: 'ask-options', 'data-multi': q.multiSelect ? 'true' : 'false' });
@@ -91,7 +110,6 @@ export function mountQuestionCard(
               btn.setAttribute('aria-pressed', 'true');
             }
           };
-          if (!firstOptionBtn) firstOptionBtn = btn;
           buttons.push(btn);
           optsEl.append(btn);
         }
@@ -102,6 +120,7 @@ export function mountQuestionCard(
         type: 'text',
         class: 'ask-custom-input',
         placeholder: q.options?.length ? 'Or type a custom answer…' : 'Type your answer…',
+        'aria-label': `${q.options?.length ? 'Or type your own answer' : 'Your answer'}: ${q.question}`,
       }) as HTMLInputElement;
       customInput.oninput = () => {
         customTexts.set(q.id, customInput.value);
@@ -119,7 +138,7 @@ export function mountQuestionCard(
     card.append(footer);
 
     let done = false;
-    const finish = (skipped: boolean) => {
+    const finish = (skipped: boolean, stopped = false) => {
       if (done) return;
       done = true;
       signal?.removeEventListener('abort', onAbort);
@@ -139,7 +158,9 @@ export function mountQuestionCard(
         h(
           'span',
           { class: 'ask-settled-note' },
-          skipped
+          stopped
+            ? 'Stopped before you answered.'
+            : skipped
             ? 'Skipped — agent will choose a sensible default.'
             : answers
                 .map((a) => {
@@ -156,10 +177,10 @@ export function mountQuestionCard(
       resolve({ answers });
     };
 
-    const onAbort = () => finish(true);
+    const onAbort = () => finish(true, true);
     if (signal?.aborted) {
       if (container.classList.contains('ask-wrap')) container.remove();
-      finish(true);
+      onAbort();
       return;
     }
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -177,9 +198,21 @@ export function mountQuestionCard(
       };
     });
 
+    answer = (text) => {
+      const [only] = questions;
+      if (done || !only || questions.length > 1 || !text.trim()) return false;
+      customTexts.set(only.id, both(customTexts.get(only.id) ?? '', text));
+      finish(false);
+      return true;
+    };
+
     container.append(card);
-    (firstOptionBtn ?? inputs[0])?.focus();
   });
+  return {
+    result,
+    asks: questions.length === 1 ? `The agent asks: ${questions[0].question}` : `The agent has ${questions.length} questions: ${questions.map((q) => q.question).join(' ')}`,
+    answer: (text) => answer(text),
+  };
 }
 
 /**
@@ -190,8 +223,9 @@ export function mountPlanReviewCard(
   container: HTMLElement,
   request: PlanReviewRequest,
   signal?: AbortSignal,
-): Promise<PlanReviewDecision> {
-  return new Promise((resolve) => {
+): PromptCard<PlanReviewDecision> {
+  let answer: PromptCard<PlanReviewDecision>['answer'] = () => false;
+  const result = new Promise<PlanReviewDecision>((resolve) => {
     const card = h('div', { class: 'plan-review-card' });
     card.append(
       h(
@@ -208,7 +242,8 @@ export function mountPlanReviewCard(
     const feedback = h('input', {
       type: 'text',
       class: 'ask-custom-input plan-review-feedback',
-      placeholder: 'Optional revision feedback (leave blank to approve as written)…',
+      placeholder: 'Changes, or leave empty to approve…',
+      'aria-label': `What to change in the plan: ${request.title}`,
     }) as HTMLInputElement;
 
     const reviseBtn = h('button', { type: 'button', class: 'ask-btn-ghost' }, 'Keep planning') as HTMLButtonElement;
@@ -222,7 +257,7 @@ export function mountPlanReviewCard(
     };
 
     let done = false;
-    const settle = (approved: boolean, note?: string) => {
+    const settle = (approved: boolean, note?: string, stopped = false) => {
       if (done) return;
       done = true;
       signal?.removeEventListener('abort', onAbort);
@@ -232,16 +267,16 @@ export function mountPlanReviewCard(
         h(
           'span',
           { class: `plan-review-verdict ${approved ? 'approved' : 'revising'}` },
-          approved ? 'Approved — executing plan' : trimmed ? `Revising: ${trimmed}` : 'Kept in Plan Mode',
+          stopped ? 'Stopped: the plan was not approved.' : approved ? 'Approved — executing plan' : trimmed ? `Revising: ${trimmed}` : 'Kept in Plan Mode',
         ),
       );
       resolve({ approved, ...(trimmed ? { feedback: trimmed } : {}) });
     };
 
-    const onAbort = () => settle(false, 'Cancelled');
+    const onAbort = () => settle(false, 'Cancelled', true);
     if (signal?.aborted) {
       if (container.classList.contains('plan-review-wrap')) container.remove();
-      settle(false, 'Cancelled');
+      onAbort();
       return;
     }
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -255,7 +290,13 @@ export function mountPlanReviewCard(
         settle(feedback.value.trim().length === 0);
       }
     };
+    answer = (text) => {
+      if (done || !text.trim()) return false;
+      settle(false, both(feedback.value, text));
+      return true;
+    };
 
     container.append(card);
   });
+  return { result, asks: `The agent has a plan for you to approve: ${request.title}`, answer: (text) => answer(text) };
 }

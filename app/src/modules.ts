@@ -85,7 +85,8 @@ export function parseModules(body: unknown): Modules | null {
     });
   }
   const revision = typeof body.revision === 'number' ? body.revision : -1;
-  const warnings = Array.isArray(body.warnings) ? body.warnings.filter((w): w is string => typeof w === 'string') : [];
+  // (each is `{message, pluginId?}`; a desktop from before that sent the words alone)
+  const warnings = (Array.isArray(body.warnings) ? body.warnings : []).map((w) => (typeof w === 'string' ? w : (w as { message?: unknown } | null)?.message)).filter((w): w is string => typeof w === 'string');
   return { revision, list, warnings, tools: parsePluginTools(body.contributions), source: 'desktop' };
 }
 

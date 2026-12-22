@@ -10,7 +10,7 @@
  * are shown without the labels the agent reads them with (transcript.ts), and
  * tool calls made one after another fold into one "Used N tools" row.
  */
-import { stripInjectedUserContext, type AgentEvent, type PlanReviewDecision, type PlanReviewRequest, type UserQuestionItem, type UserQuestionResult } from '../agent/agent';
+import { stripInjectedUserContext, SUMMARY_HEAD, type AgentEvent } from '../agent/agent';
 import type { Attachment, ToolCall, ToolResult, Turn } from '../agent/protocol';
 import type { Vfs } from '../vfs/vfs';
 import { planAfter, planChanges, readPlan, readTasks, settlePlan, type Plan } from '../agent/tools';
@@ -45,9 +45,9 @@ import {
 import { outreachCard, outreachNoteElement, type OutreachHost } from './chat/outreachCard';
 import { Follow, anchorIndex, anchoredScrollTop } from './chat/scroll';
 import { thinkingLabel, thinkingStatus, type ThinkingCount } from './chat/thinking';
-import { renderDeliverablesCard } from './chat/deliverablesCard';
+import { renderDeliverablesCard, showReverted } from './chat/deliverablesCard';
 import { SLASH_COMMANDS, attachComposerAutocomplete, type ComposerAutocomplete, type SlashCommandItem } from './chat/mentions';
-import { mountPlanReviewCard, mountQuestionCard } from './chat/questionCard';
+import { asideAfterLoading, asideAfterPuttingBack, composerHint, isCommand, keySends, touchScreen, waitingPlaceholder, type Aside, type Waiting } from './chat/composer';
 
 /** Format a byte size compactly for attachment chips. */
 function formatBytes(n: number): string {
@@ -153,6 +153,13 @@ const SUGGESTIONS: Record<OwnKind, { title: string; text: string; ideas: Suggest
   },
 };
 
+/** What is in the message box and not sent: written, attached, and set aside while a sent message was edited in its place. */
+export interface Draft {
+  text: string;
+  files: File[];
+  aside?: Aside | null;
+}
+
 const OWN_ICON: Record<OwnKind, string> = { project: 'sparkle', runner: 'compass', setup: 'settings' };
 
 export class ChatPane {
@@ -164,7 +171,7 @@ export class ChatPane {
   private readonly log = h('div.chat-log', { role: 'log', 'aria-live': 'off', 'aria-label': 'Conversation' });
   /** What a screen reader is told as the conversation goes: a reply once it is written, the app's notes, the other end's words. */
   private readonly announcer = h('div.sr-only', { 'aria-live': 'polite', 'aria-atomic': 'true' });
-  private readonly input = h('textarea.chat-input', { rows: 1, placeholder: 'Ask OAIY…', 'aria-label': 'Message the agent', 'aria-describedby': 'composer-hint', title: 'Enter sends; Shift+Enter starts a new line' }) as HTMLTextAreaElement;
+  private readonly input = h('textarea.chat-input', { rows: 1, placeholder: 'Ask OAIY…', 'aria-label': 'Message the agent', 'aria-describedby': 'composer-hint' }) as HTMLTextAreaElement;
   private readonly send = h('button.send-button', { type: 'button' }) as HTMLButtonElement;
   private readonly attachButton = h('button.attach', { type: 'button', title: 'Attach files or images (or drop them here, or paste an image)', 'aria-label': 'Attach files' }, icon('paperclip'), h('span', 'Attach'));
   private readonly picker = h('input.hidden-file-input', { type: 'file', multiple: true });
@@ -184,14 +191,23 @@ export class ChatPane {
     'div.plan-mode-banner',
     { hidden: true, role: 'status' },
     icon('list', 'plan-mode-banner-icon'),
-    h('span.plan-mode-banner-text', 'Plan Mode active — read-only inspection until you approve a plan'),
+    h('span.plan-mode-banner-text', 'Plan Mode: no file is changed until you approve'),
     h('button.plan-mode-banner-exit', { type: 'button', title: 'Exit Plan Mode (/plan off)', onclick: () => this.handlers.togglePlanMode?.() }, 'Exit'),
   );
   private planModeActive = false;
-  private statCtxBtn: HTMLButtonElement | null = null;
-  private contextTrigger: 'top' | 'bottom' = 'top';
+  /** What was half written when a sent message was loaded over it to edit, and the message loaded: offered back above the box. */
+  private aside: Aside | null = null;
+  private readonly asideBar = h(
+    'div.composer-aside',
+    { hidden: true, role: 'status' },
+    icon('pencil', 'composer-aside-icon'),
+    h('span.composer-aside-text', 'Your unsent message was set aside.'),
+    h('button', { type: 'button', title: 'Put your unsent message back in the box', onclick: () => this.putAsideBack() }, 'Put it back'),
+  );
+  /** The card in the conversation the agent waits on, which a message may answer. */
+  private waiting: Waiting | null = null;
   private autocomplete: ComposerAutocomplete | null = null;
-  /** Compact StatsPills strip beneath the composer (context fill + compact button + live read/write tok/s). */
+  /** Under the composer: how fast the model reads and writes, and Compact once its context is half full (how full it is stands at the top, on the meter). */
   private readonly statsStrip = h('div.composer-stats', { hidden: true, 'aria-label': 'Session telemetry' });
   private composerEl!: HTMLElement;
   private lastSpeed: { readTokPerSec: number | null; writeTokPerSec: number | null; ttftMs: number; cachedTokens: number } | null = null;
@@ -199,7 +215,7 @@ export class ChatPane {
   /** How full the model's context is. */
   private readonly meterFill = h('span.context-fill');
   private readonly meterText = h('span.context-text');
-  private readonly meter = h('button.context-meter', { type: 'button', 'aria-haspopup': 'dialog', 'aria-expanded': 'false', 'aria-controls': 'context-pop', title: "How much the model can read at once, and how much of it the last step used. Click for the details: the model's size, and what it was sent." }, h('span.context-bar', this.meterFill), this.meterText) as HTMLButtonElement;
+  private readonly meter = h('button.context-meter', { type: 'button', 'aria-haspopup': 'dialog', 'aria-expanded': 'false', 'aria-controls': 'context-pop', title: "How much the model can read at once, and how much of it the last step used. Click for the details: the model's size, and what it was sent." }, h('span.context-label', 'Context '), h('span.context-bar', this.meterFill), this.meterText) as HTMLButtonElement;
   /**
    * Behind the meter, a click away: what was said of the model's context (its size and where that came from, when the
    * conversation is shortened) and what the model was sent for each step. Both stood in the conversation, a note
@@ -325,6 +341,14 @@ export class ChatPane {
       togglePlanMode?: () => void;
       /** Revert the workspace files changed in a specific turn checkpoint (`/undo <id>`). */
       revert?: (checkpointId: string) => boolean | Promise<boolean>;
+      /** The files the run that ended with `turn` changed, while they can still be reverted: its card, drawn again with the conversation. */
+      changesAfter?: (turn: Turn) => Extract<AgentEvent, { type: 'deliverables' }> | null;
+      /** Where `turn` is the first since the conversation was cleared: what is said of that, and the button that brings it back. */
+      clearedBefore?: (turn: Turn) => { said: string; label: string; run: () => boolean } | null;
+      /** How to start the conversation shown again, its messages gone: taken before they are asked, and run once they said yes. */
+      clear?: () => () => void;
+      /** An error was said in the conversation, which may not be on screen. */
+      problem?: () => void;
       /** Active project VFS for `@file` composer mention autocomplete. */
       getVfs?: () => Vfs | null;
       /** Slash commands available in the currently viewed conversation. */
@@ -349,7 +373,7 @@ export class ChatPane {
     });
     this.clearButton.addEventListener('click', () => void this.askToClear());
     // The meter opens what is behind it; Escape, or a click anywhere else, closes it.
-    this.meter.addEventListener('click', () => this.openContext(this.contextPop.hidden, 'top'));
+    this.meter.addEventListener('click', () => this.openContext(this.contextPop.hidden));
     // (Escape closes the popover from anywhere in the document and returns focus to its trigger)
     document.addEventListener('keydown', (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || this.contextPop.hidden) return;
@@ -357,12 +381,12 @@ export class ChatPane {
       e.preventDefault();
       e.stopPropagation();
       this.openContext(false);
-      (this.contextTrigger === 'bottom' ? (this.statCtxBtn ?? this.meter) : this.meter).focus();
+      this.meter.focus();
     });
     document.addEventListener('pointerdown', (e) => {
       if (this.contextPop.hidden) return;
       const at = e.target as Node | null;
-      if (at && (this.contextPop.contains(at) || this.meter.contains(at) || this.statCtxBtn?.contains(at))) return;
+      if (at && (this.contextPop.contains(at) || this.meter.contains(at))) return;
       this.openContext(false);
     });
     this.log.addEventListener('scroll', () => {
@@ -385,14 +409,17 @@ export class ChatPane {
         if (this.input.value) this.grow();
       }).observe(this.input);
     }
-    // A code block's Copy button.
+    // A code block's Copy button, and a link to one of the project's files.
     this.log.addEventListener('click', (e) => {
-      const button = (e.target as Element).closest?.('.code-copy');
-      if (button instanceof HTMLElement) void this.copyCode(button);
+      const button = (e.target as Element).closest?.('.code-copy, .file-link');
+      if (!(button instanceof HTMLElement)) return;
+      if (button.matches('.code-copy')) void this.copyCode(button);
+      else if (button.dataset.path) this.handlers.open(button.dataset.path);
     });
     const composer = h(
       'div.composer',
       this.planModeBanner,
+      this.asideBar,
       this.pending,
       this.input,
       h('div.composer-bar', this.attachButton, this.planToggleBtn, this.steerPill, this.hint, this.send),
@@ -456,7 +483,7 @@ export class ChatPane {
     this.send.addEventListener('click', () => (this.busy && !this.hasMessage() ? this.handlers.stop() : this.submit()));
     this.input.addEventListener('keydown', (e) => {
       if (this.autocomplete?.handleKeyDown(e)) return;
-      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      if (keySends(e, touchScreen())) {
         e.preventDefault();
         this.submit();
       }
@@ -523,7 +550,8 @@ export class ChatPane {
     this.input.value = '';
     this.grow();
     this.updateSend();
-    if (text && !text.startsWith('/')) this.lastSent = text;
+    // (an answer to the card is not a request: Try again does not send it)
+    if (text && !text.startsWith('/') && !this.answers(files, text)) this.lastSent = text;
     this.handlers.submit(text, files);
   }
 
@@ -536,22 +564,56 @@ export class ChatPane {
    * What is written and attached in the box, taken out of it (null when there is nothing): the message box is every
    * conversation's, so what was written for one is kept for it while another is shown (see putDraft).
    */
-  takeDraft(): { text: string; files: File[] } | null {
-    const draft = this.hasMessage() ? { text: this.input.value, files: this.files } : null;
+  takeDraft(): Draft | null {
+    const draft = this.hasMessage() || this.aside ? { text: this.input.value, files: this.files, aside: this.aside } : null;
     this.input.value = '';
     this.files = [];
+    this.keepAside(null);
     this.renderPending();
     this.grow();
     return draft;
   }
 
   /** A conversation's draft back in the box as it was left (an empty box, for one with none). */
-  putDraft(draft: { text: string; files: File[] } | null): void {
+  putDraft(draft: Draft | null): void {
     this.suggestionDraft = null;
     this.input.value = draft?.text ?? '';
     this.files = [...(draft?.files ?? [])];
+    this.keepAside(draft?.aside ?? null);
     this.renderPending();
     this.grow();
+  }
+
+  /** A sent message in the box to edit and send again; what was half written there is set aside, a click from coming back. */
+  private loadMessage(text: string): void {
+    // (a suggestion only tried in the box was not written by them)
+    const written = this.suggestionDraft?.preview === this.input.value ? this.suggestionDraft.original : this.input.value;
+    this.suggestionDraft = null;
+    this.keepAside(asideAfterLoading(this.aside, written, text));
+    this.write(text);
+  }
+
+  /** What was set aside, back in the box. */
+  private putAsideBack(): void {
+    if (!this.aside) return;
+    const { text } = this.aside;
+    this.keepAside(asideAfterPuttingBack(this.aside, this.input.value));
+    this.write(text);
+  }
+
+  private keepAside(aside: Aside | null): void {
+    this.aside = aside;
+    this.asideBar.hidden = !aside;
+  }
+
+  /** `text` in the box, to go on writing. */
+  private write(text: string): void {
+    this.input.value = text;
+    this.grow();
+    this.updateSend();
+    this.input.focus();
+    this.input.setSelectionRange(text.length, text.length);
+    this.autocomplete?.refresh();
   }
 
   /** A message that could not be sent, back in the box as it was written, its files with it. */
@@ -564,11 +626,12 @@ export class ChatPane {
   }
 
   /**
-   * The Clear button: asked first (the messages do not come back), then the conversation's own /clear, which is
-   * what starts it again and says so: the project's conversation, or a phone conversation's (not during its call).
+   * The Clear button (and /clear typed in a phone conversation): asked first, since these messages do not come back,
+   * then the conversation shown starts again: the project's, or a phone conversation (not during its call).
    */
-  private async askToClear(): Promise<void> {
+  async askToClear(): Promise<void> {
     if (this.busy) return;
+    const clearIt = this.handlers.clear?.();
     // (a phone conversation's texts went out to the person: they stay sent)
     const yes = await confirmAction({
       title: 'Clear this conversation?',
@@ -578,11 +641,21 @@ export class ChatPane {
       ok: 'Clear',
       danger: true,
     });
-    if (yes && !this.busy) this.handlers.submit('/clear', []);
+    if (yes && !this.busy) clearIt?.();
   }
 
   focus(): void {
     this.input.focus();
+  }
+
+  /** The message box ready to type in, as a conversation is opened: not on a touch screen, whose keyboard would come up over what was opened. */
+  focusForTyping(): void {
+    if (!touchScreen()) this.input.focus();
+  }
+
+  /** The message box, to tell typing in it from typing elsewhere (typingElsewhere). */
+  get box(): HTMLElement {
+    return this.input;
   }
 
   /** The message box grows with what is written, up to a limit, then scrolls. */
@@ -599,7 +672,7 @@ export class ChatPane {
     if (busy) this.setActivity('');
     if (!busy) this.settleRun();
     if (this.currentPlan) this.showPlan(this.currentPlan, busy);
-    this.input.placeholder = busy ? 'Message the agent while it works…' : this.placeholder();
+    this.drawPlaceholder();
     this.element.classList.toggle('busy', busy);
     // While the agent works there is a run to stop first (/clear says so too).
     this.clearButton.disabled = busy;
@@ -609,15 +682,32 @@ export class ChatPane {
     if (!busy) this.setStatus('');
   }
 
+  /** The card the agent waits on in the conversation shown (null: none), which the message box says and may answer. */
+  setWaiting(waiting: Waiting | null): void {
+    if (waiting === this.waiting) return;
+    this.waiting = waiting;
+    this.drawPlaceholder();
+    this.updateSend();
+  }
+
+  /** Whether `text` with `files` would answer the card (one question, or a plan), not be read at the next step or be a command. */
+  private answers(files: File[], text = this.input.value): boolean {
+    return (this.waiting === 'question' || this.waiting === 'plan') && !files.length && !isCommand(text);
+  }
+
+  private drawPlaceholder(): void {
+    this.input.placeholder = waitingPlaceholder(this.waiting) ?? (this.busy ? 'Message the agent while it works…' : this.placeholder());
+  }
+
   /** What the message box asks for, in the conversation shown. */
   private placeholder(): string {
     if (this.kind === 'call' || this.kind === 'sms') {
-      if (this.live) return 'Tell the receptionist something: it reads it before its next reply…';
+      if (this.live) return 'Tell the receptionist, for its next reply…';
       // (the receptionist, as its lines in the conversation are headed)
-      return (this.to ?? this.kind) === 'sms' ? 'Tell the receptionist what to text…' : 'Ask about this call, or tell the receptionist something…';
+      return (this.to ?? this.kind) === 'sms' ? 'Tell the receptionist what to text…' : 'Ask about this call, or say what to do…';
     }
     if (this.planModeActive && !this.planToggleBtn.hidden) {
-      return 'Describe what you want to plan… (read-only until you approve)';
+      return 'Describe what you want to plan…';
     }
     return this.runner ? 'Tell the runner what the phone should know…' : this.own === 'setup' ? 'Tell the Agent what OAIY should do…' : 'Ask OAIY…';
   }
@@ -626,29 +716,32 @@ export class ChatPane {
     return !!this.input.value.trim() || this.files.length > 0;
   }
 
-  /** Stop while the agent works with nothing written; Steer when typing while busy; Send otherwise. */
+  /** Stop while the agent works with nothing written; answer the card it waits on, or steer it, with something written; Send otherwise. */
   private updateSend(): void {
     const stop = this.busy && !this.hasMessage();
-    const steer = this.busy && this.hasMessage();
+    const answer = this.busy && this.hasMessage() && this.answers(this.files);
+    const steer = this.busy && this.hasMessage() && !answer;
+    const touch = touchScreen();
     clear(this.send);
     this.send.append(icon(stop ? 'stop' : 'arrow-up'));
     this.send.dataset.mode = stop ? 'stop' : steer ? 'steer' : 'send';
     this.send.classList.toggle('danger', stop);
-    this.send.title = stop ? 'Stop the agent' : steer ? 'Steer: the agent reads this at its next step without stopping' : 'Send (Enter)';
-    this.send.setAttribute('aria-label', stop ? 'Stop' : steer ? 'Steer' : 'Send');
+    const answers = this.waiting === 'plan' ? 'Ask for these changes to the plan' : 'Send this as your answer';
+    this.send.title = stop ? 'Stop the agent' : answer ? answers : steer ? 'Steer: the agent reads this at its next step without stopping' : touch ? 'Send' : 'Send (Enter)';
+    this.send.setAttribute('aria-label', stop ? 'Stop' : answer ? answers : steer ? 'Steer' : 'Send');
     this.send.disabled = !stop && !this.hasMessage();
     this.steerPill.hidden = !steer;
     if (this.composerEl) this.composerEl.dataset.mode = steer ? 'steer' : stop ? 'busy' : 'idle';
-    const planShown = !this.planToggleBtn.hidden;
-    this.hint.textContent = stop
-      ? 'Type to steer mid-turn, or Stop'
-      : steer
-        ? 'Queued for next step'
-        : this.planModeActive && planShown
-          ? 'Enter to plan · @file · /plan off'
-          : planShown
-            ? 'Enter to send · @file · /plan · /help'
-            : 'Enter to send · /help';
+    this.input.title = touch ? 'The button sends; Enter starts a new line' : 'Enter sends; Shift+Enter starts a new line';
+    this.input.setAttribute('enterkeyhint', touch ? 'enter' : 'send');
+    this.hint.textContent = composerHint({
+      busy: this.busy,
+      written: this.hasMessage(),
+      waiting: this.waiting === 'questions' || this.answers(this.files) ? this.waiting : null,
+      planMode: this.planModeActive,
+      planOffered: !this.planToggleBtn.hidden,
+      touch,
+    });
   }
 
   /** Update the visual state of the Plan Mode toggle pill and banner in the composer. */
@@ -659,7 +752,7 @@ export class ChatPane {
     this.planToggleLabel.textContent = active ? 'Plan: ON' : 'Plan';
     this.planModeBanner.hidden = !active || this.planToggleBtn.hidden;
     if (this.composerEl) this.composerEl.dataset.planMode = active && !this.planToggleBtn.hidden ? 'on' : 'off';
-    this.input.placeholder = this.placeholder();
+    this.drawPlaceholder();
     this.updateSend();
   }
 
@@ -668,35 +761,19 @@ export class ChatPane {
     this.planToggleBtn.hidden = !visible || !this.handlers.togglePlanMode;
     this.planModeBanner.hidden = !this.planModeActive || this.planToggleBtn.hidden;
     if (this.composerEl) this.composerEl.dataset.planMode = this.planModeActive && !this.planToggleBtn.hidden ? 'on' : 'off';
-    this.input.placeholder = this.placeholder();
+    this.drawPlaceholder();
     this.updateSend();
   }
 
-  /** Attach (or re-attach after session tab switch) a live interactive card into the chat feed. */
-  attachInteractiveCard(wrap: HTMLElement): void {
+  /**
+   * A card the agent waits on, put in the conversation (or put back when it is shown again), and what it `asks` said to
+   * a screen reader. The focus stays where it is: the person may be writing.
+   */
+  attachInteractiveCard(wrap: HTMLElement, asks: string): void {
     this.finishReply();
     if (!wrap.isConnected) this.add(wrap, 'agent');
+    this.announce(asks);
     this.scroll();
-  }
-
-  /** Mount an interactive clarifying-question card in the chat stream and wait for the user's answer. */
-  askUser(questions: UserQuestionItem[], signal?: AbortSignal): Promise<UserQuestionResult> {
-    this.finishReply();
-    const wrap = h('div.msg.ask-wrap');
-    this.add(wrap, 'agent');
-    const p = mountQuestionCard(wrap, questions, signal);
-    this.scroll();
-    return p;
-  }
-
-  /** Mount an interactive Plan Review card (`exit_plan_mode`) in chat and wait for Approve / Keep planning. */
-  reviewPlan(request: PlanReviewRequest, signal?: AbortSignal): Promise<PlanReviewDecision> {
-    this.finishReply();
-    const wrap = h('div.msg.plan-review-wrap');
-    this.add(wrap, 'agent');
-    const p = mountPlanReviewCard(wrap, request, signal);
-    this.scroll();
-    return p;
   }
 
   setStatus(text: string): void {
@@ -706,13 +783,19 @@ export class ChatPane {
     this.statusSaid.textContent = text;
   }
 
+  /** What is to be said with the next frame. */
+  private saying: string[] = [];
   /** Tell a screen reader `text` (politely: after what it is reading). Said again when it is the same words. */
   private announce(text: string): void {
     const said = text.replace(/\s+/g, ' ').trim();
     if (!said) return;
+    this.saying.push(said.length > 1200 ? `${said.slice(0, 1200)}… (the rest is in the conversation)` : said);
+    // (what comes in one frame is said together: a reply, and the question under it)
+    if (this.saying.length > 1) return;
     this.announcer.textContent = '';
     requestAnimationFrame(() => {
-      this.announcer.textContent = said.length > 1200 ? `${said.slice(0, 1200)}… (the rest is in the conversation)` : said;
+      // (a page behind another draws no frames: back on it, the last of what came is said, not all of it)
+      this.announcer.textContent = this.saying.splice(0).slice(-3).join(' ');
     });
   }
 
@@ -865,12 +948,12 @@ export class ChatPane {
       this.own = ownKind;
       this.applyNames();
       if (this.hero.isConnected) this.drawHero();
-      if (!this.busy) this.input.placeholder = this.placeholder();
+      this.drawPlaceholder();
     }
     const to = shown?.to ?? null;
     if (to !== this.to) {
       this.to = to;
-      if (!this.busy) this.input.placeholder = this.placeholder();
+      this.drawPlaceholder();
     }
     this.showLive(!!shown?.live, shown ? tabName(shown) : '', !!shown?.withYou);
   }
@@ -895,7 +978,7 @@ export class ChatPane {
     if (this.live && !live) this.callOver = 'ended';
     if (live !== this.live && !this.busy) {
       this.live = live;
-      this.input.placeholder = this.placeholder();
+      this.drawPlaceholder();
     }
     this.live = live;
     this.liveBar.hidden = !live;
@@ -934,60 +1017,27 @@ export class ChatPane {
     this.drawStats();
   }
 
-  /** Render the compact DeepSeek-Harness-style StatsPills strip beneath the composer. */
+  /** The strip beneath the composer: Compact once the context is half full, and the last step's speeds. */
   private drawStats(): void {
     const ctx = this.contextUsed;
     const sp = this.lastSpeed;
-    if ((!ctx || ctx.used === 0) && !sp) {
-      this.statsStrip.hidden = true;
-      clear(this.statsStrip);
-      return;
-    }
     const items: HTMLElement[] = [];
     const sep = () => h('span.stat-sep', { 'aria-hidden': 'true' }, '·');
     const fmtRate = (tps: number) => (tps >= 1000 ? `${(tps / 1000).toFixed(1)}k` : `${Math.round(tps)}`);
 
-    this.statCtxBtn = null;
-    if (ctx && ctx.used > 0) {
-      const pct = Math.min(100, Math.round((ctx.used / Math.max(1, ctx.window)) * 100));
-      const level = pct >= 85 ? 'high' : pct >= 65 ? 'mid' : 'low';
-      const ctxBtn = h(
-        'button.stat-pill.stat-ctx',
-        {
-          type: 'button',
-          'data-level': level,
-          'aria-haspopup': 'dialog',
-          'aria-expanded': String(!this.contextPop.hidden),
-          'aria-controls': 'context-pop',
-          title: `${formatTokens(ctx.used)} of ${formatTokens(ctx.window)} context tokens (${pct}%). Click to inspect or compact.`,
-          onclick: () => this.openContext(this.contextPop.hidden, 'bottom'),
-          onkeydown: (e: KeyboardEvent) => {
-            if (e.key !== 'Escape' || this.contextPop.hidden) return;
-            e.stopPropagation();
-            this.openContext(false);
-            ctxBtn.focus();
+    if (ctx && ctx.used / Math.max(1, ctx.window) >= 0.5 && this.handlers.compact && !this.busy) {
+      items.push(
+        h(
+          'button.stat-pill.stat-action',
+          {
+            type: 'button',
+            title: 'Prune older tool outputs and summarize earlier turns to free context room (/compact)',
+            onclick: () => this.handlers.compact?.(),
           },
-        },
-        h('span.stat-dot', { 'aria-hidden': 'true' }),
-        h('span.stat-label', `Context ${pct}%`),
-        h('span.stat-sub', `${formatTokens(ctx.used)}/${formatTokens(ctx.window)}`),
-      ) as HTMLButtonElement;
-      this.statCtxBtn = ctxBtn;
-      items.push(ctxBtn);
-      if (pct >= 50 && this.handlers.compact && !this.busy) {
-        items.push(
-          h(
-            'button.stat-pill.stat-action',
-            {
-              type: 'button',
-              title: 'Prune older tool outputs and summarize earlier turns to free context room (/compact)',
-              onclick: () => this.handlers.compact?.(),
-            },
-            icon('layers'),
-            h('span', 'Compact'),
-          ),
-        );
-      }
+          icon('layers'),
+          h('span', 'Compact context'),
+        ),
+      );
     }
 
     if (sp) {
@@ -1047,24 +1097,9 @@ export class ChatPane {
   }
 
   /** Show or hide what is behind the meter. */
-  private openContext(open: boolean, from: 'top' | 'bottom' = 'top'): void {
+  private openContext(open: boolean): void {
     this.contextPop.hidden = !open;
-    if (open) {
-      this.contextTrigger = from;
-      this.contextPop.dataset.from = from;
-      if (from === 'bottom' && this.statCtxBtn) {
-        const hostRect = this.element.getBoundingClientRect();
-        const btnRect = this.statCtxBtn.getBoundingClientRect();
-        const bottomPx = Math.max(52, Math.round(hostRect.bottom - btnRect.top + 8));
-        this.contextPop.style.top = 'auto';
-        this.contextPop.style.bottom = `${bottomPx}px`;
-      } else {
-        this.contextPop.style.top = '';
-        this.contextPop.style.bottom = '';
-      }
-    }
     this.meter.setAttribute('aria-expanded', String(open));
-    this.statCtxBtn?.setAttribute('aria-expanded', String(open));
     if (open) this.drawContext();
   }
 
@@ -1106,7 +1141,7 @@ export class ChatPane {
               'aria-label': 'Close context details',
               onclick: () => {
                 this.openContext(false);
-                (this.contextTrigger === 'bottom' ? (this.statCtxBtn ?? this.meter) : this.meter).focus();
+                this.meter.focus();
               },
             },
             icon('x'),
@@ -1134,8 +1169,8 @@ export class ChatPane {
 
   /** A summary that replaced older turns for the model: a note that opens to show it. */
   private summaryNote(text: string, heading: string): void {
-    this.current = null;
-    const body = text.replace(/^\[(?:OAIY|bot\.computer)\][^\n]*\n(<project>[\s\S]*?<\/project>\n\n)?/, '');
+    this.finishReply();
+    const body = text.replace(SUMMARY_HEAD, '');
     this.add(h('details.msg.compacted', h('summary', icon('layers'), h('span', heading)), h('pre', body)));
     this.scroll();
   }
@@ -1219,7 +1254,7 @@ export class ChatPane {
     const { done, started } = planChanges(before, after);
     const n = after.items.length;
     const mark = (cls: string, iconName: string, text: string) => {
-      this.current = null;
+      this.finishReply();
       this.add(h(`div.msg.step${cls}`, h('span.step-icon', icon(iconName)), h('span.step-text', { title: text }, text)), 'agent');
     };
     if (fresh) mark('.plan-made', 'list', `Plan: ${after.goal || `${n} steps`}${after.goal ? ` (${n} steps)` : ''}`);
@@ -1290,7 +1325,7 @@ export class ChatPane {
 
   /** An outreach note: the lines and the report on their own; a person's outreach text as a text sent to them. */
   private drawOutreach(note: OutreachNote): void {
-    this.current = null;
+    this.finishReply();
     if (note.kind !== 'texted') {
       this.add(outreachNoteElement(note));
       return;
@@ -1512,7 +1547,7 @@ export class ChatPane {
 
   /** The person's message: a new request, or (`during`) one sent while the agent works, which keeps its plan. */
   user(text: string, attachments: Attachment[] = [], during = false, note = 'sent while the agent works: it reads it at its next step'): void {
-    this.current = null;
+    this.finishReply();
     if (!during) {
       // A new request gets its own plan.
       this.currentPlan = null;
@@ -1652,13 +1687,7 @@ export class ChatPane {
           'aria-label': 'Edit and resend message',
           onclick: (e: Event) => {
             e.stopPropagation();
-            this.suggestionDraft = null;
-            this.input.value = text;
-            this.grow();
-            this.updateSend();
-            this.input.focus();
-            this.input.setSelectionRange(text.length, text.length);
-            this.autocomplete?.refresh();
+            this.loadMessage(text);
           },
         },
         icon('pencil'),
@@ -1674,7 +1703,7 @@ export class ChatPane {
    * the call and its handing back are one line: "You took the call · handed back after 1:35".
    */
   private note(text: string): void {
-    this.current = null;
+    this.finishReply();
     const [first, ...rest] = noteForPeople(text).split('\n');
     const back = /^You handed the call back after (.+?)\.$/.exec(first);
     const last = this.lastEntry(this.sink ?? this.feed);
@@ -1727,8 +1756,8 @@ export class ChatPane {
    */
   private promptView(e: { system: string; turns: Turn[]; tools: string[] }): void {
     // (a new step: what the model writes now is its own run of words, as it was when the prompt's line stood before it)
-    this.current = null;
-    const chars =e.system.length + e.turns.reduce((n, t) => n + (t.role === 'user' ? t.text.length : t.role === 'assistant' ? t.text.length + JSON.stringify(t.calls).length : t.results.reduce((m, r) => m + r.content.length, 0)), 0);
+    this.finishReply();
+    const chars = e.system.length + e.turns.reduce((n, t) => n + (t.role === 'user' ? t.text.length : t.role === 'assistant' ? t.text.length + JSON.stringify(t.calls).length : t.results.reduce((m, r) => m + r.content.length, 0)), 0);
     const messages = `${e.turns.length} message${e.turns.length === 1 ? '' : 's'}`;
     // (an estimate of its words, until the model's own count comes with its answer: see `usage`, which the meter shows too)
     const entry = { label: `${messages} · about ${formatTokens(Math.round(chars / 4))} tokens of text`, counted: false, text: () => promptText(e) };
@@ -1747,7 +1776,7 @@ export class ChatPane {
     if (json && this.draft && !this.draft.json) return;
     if (!this.draft || start) {
       if (this.draft) this.removeEntry(this.draft.box);
-      this.current = null;
+      this.finishReply();
       const body = h('pre.tool-result.draft-body');
       const box = h('details.tool.draft', { open: true }, h('summary.tool-row', h('span.tool-status', { 'aria-hidden': 'true' }), icon('pencil', 'tool-icon'), h('span.tool-name', 'Writing a tool call…')), body);
       box.classList.add('pending');
@@ -1782,7 +1811,8 @@ export class ChatPane {
     // (an error is said at once, by its own role; a note is said after what is being read)
     const row = h('div.msg.system', { class: `${kind} ${short ? 'line' : 'card'}${text.includes('\n') ? ' lines' : ''}`, ...(kind === 'error' ? { role: 'alert' } : {}) }, ...mark, h('pre', text));
     this.add(row);
-    if (kind !== 'error') this.announce(text);
+    if (kind === 'error') this.handlers.problem?.();
+    else if (!this.replaying) this.announce(text);
     this.scroll();
     return row;
   }
@@ -1838,13 +1868,13 @@ export class ChatPane {
     // A saved reply is drawn whole, at once: the log lands at its end, and older turns drawn in
     // above what the reader sees keep it where it is, only if nothing grows after.
     if (this.replaying) {
-      target.body.innerHTML = renderMarkdown(target.text, true);
+      target.body.innerHTML = renderMarkdown(target.text, true, this.isFile);
       this.attachAssistantActions(target.box, target.text);
       return;
     }
     // A long reply streams in many pieces: drawn a few times a second, not for each.
     this.redraw(target.box, () => {
-      target.body.innerHTML = renderMarkdown(target.text);
+      target.body.innerHTML = renderMarkdown(target.text, false, this.isFile);
     });
   }
 
@@ -2036,7 +2066,7 @@ export class ChatPane {
   }
 
   private toolCard(call: ToolCall): void {
-    this.current = null;
+    this.finishReply();
     this.thinking = null;
     // The checklist shows the plan; a card per update would only repeat it.
     if (call.name === 'update_plan') return;
@@ -2126,7 +2156,7 @@ export class ChatPane {
   /** The automatic check after the agent changed an app: a row like a tool's. */
   private checkCard(e: Extract<AgentEvent, { type: 'check' }>): void {
     if (e.state === 'running') {
-      this.current = null;
+      this.finishReply();
       this.thinking = null;
       this.setStatus(`checking ${e.root || 'the app'}…`);
       const card = h(
@@ -2362,22 +2392,10 @@ export class ChatPane {
         this.drawStats();
         break;
       case 'deliverables':
-        if (e.files.length) {
-          this.finishReply();
-          this.add(
-            renderDeliverablesCard(
-              e.files,
-              { durationMs: e.durationMs, toolCount: e.toolCount, checkpointId: e.checkpointId },
-              (path) => this.handlers.open(path),
-              this.handlers.revert,
-            ),
-            'agent',
-          );
-          this.scroll();
-        }
+        this.changesCard(e);
         break;
       case 'compact':
-        this.current = null;
+        this.finishReply();
         this.add(
           h(
             'div.msg.nudge.compacted',
@@ -2396,7 +2414,7 @@ export class ChatPane {
         this.scroll();
         break;
       case 'nudge':
-        this.current = null;
+        this.finishReply();
         // (the people's words for the push, not the model's; one that has none of its own reads as before)
         {
           const said = noteForPeople(e.message);
@@ -2415,13 +2433,41 @@ export class ChatPane {
     }
   }
 
-  /** A note with something to do beside it: a call that came in while the person was writing, Show it. */
-  systemAction(text: string, label: string, run: () => void): void {
-    const row = this.system(text);
-    row.append(h('button.retry', { type: 'button', onclick: (ev: Event) => {
-      (ev.currentTarget as HTMLElement).remove();
-      run();
-    } }, h('span', label)));
+  /** The files a run changed, each to open or compare, and Revert for them all. */
+  private changesCard(e: Extract<AgentEvent, { type: 'deliverables' }>): void {
+    if (!e.files.length) return;
+    this.finishReply();
+    this.add(
+      renderDeliverablesCard(
+        e.files,
+        { durationMs: e.durationMs, toolCount: e.toolCount, checkpointId: e.checkpointId },
+        (path) => this.handlers.open(path),
+        this.handlers.revert,
+      ),
+      'agent',
+    );
+    this.scroll();
+  }
+
+  /** A turn's changes were taken away (its card says so, however it was done), or put back (its card's Revert is spent; the note that says so has its own). */
+  turnReverted(checkpointId: string, reverted: boolean): void {
+    for (const button of this.log.querySelectorAll<HTMLButtonElement>('.deliverables-revert')) {
+      if (button.dataset.checkpoint !== checkpointId) continue;
+      if (reverted) showReverted(button);
+      else button.remove();
+    }
+  }
+
+  /**
+   * A note with something to do beside it: a call that came in while the person was writing, Show it. `run` says false
+   * when it was not done (the agent is working): the button stays, to press again.
+   */
+  systemAction(text: string, label: string, run: () => boolean | void): HTMLElement {
+    const button = h('button.retry', { type: 'button', onclick: () => {
+      if (run() !== false) button.remove();
+    } }, h('span', label));
+    this.system(text).append(button);
+    return button;
   }
 
   /**
@@ -2445,16 +2491,29 @@ export class ChatPane {
     for (const button of this.log.querySelectorAll('button.retry[data-again]')) button.remove();
   }
 
-  /** The reply being written, drawn whole (a code block it left open is closed): the next words are a new reply. */
+  /** Whether the conversation's project has this file: a link to it in a reply opens it. */
+  private readonly isFile = (path: string): boolean => {
+    try {
+      return this.handlers.getVfs?.()?.stat(`/${path}`)?.type === 'file';
+    } catch {
+      return false;
+    }
+  };
+
+  /**
+   * The reply being written, drawn whole (a code block it left open is closed), with its Copy button, and said once:
+   * the next words are a new reply. Whatever comes after a reply ends it this way (a tool call, a note, a card).
+   */
   private finishReply(): void {
     const reply = this.current;
-    if (reply) {
+    // (a saved reply was drawn whole as it came)
+    if (reply && !this.replaying) {
       // (a redraw still queued for it would draw it unfinished again, its code block open)
       this.cancelRedraw(reply.box);
-      reply.body.innerHTML = renderMarkdown(reply.text, true);
+      reply.body.innerHTML = renderMarkdown(reply.text, true, this.isFile);
       this.attachAssistantActions(reply.box, reply.text);
       // Written whole: said once (not as it streamed).
-      if (!this.replaying && !this.sink) this.announce(`${this.agentName()}: ${reply.body.textContent ?? ''}`);
+      if (!this.sink) this.announce(`${this.agentName()}: ${reply.body.textContent ?? ''}`);
     }
     this.current = null;
   }
@@ -2507,7 +2566,7 @@ export class ChatPane {
         this.callStartAt = t.at ?? start.at?.getTime() ?? null;
       }
     }
-    if (!this.busy) this.input.placeholder = this.placeholder();
+    this.drawPlaceholder();
     this.clearLog();
     const from = pageStart(turns, latest);
     this.hiddenTurns = turns.slice(0, from);
@@ -2616,7 +2675,7 @@ export class ChatPane {
 
   /** Where a call began: the day and time, who, and what the phone said first. */
   private callStart(start: CallStart): void {
-    this.current = null;
+    this.finishReply();
     const name = callerName(start.name);
     this.callName = name;
     this.way = 'call';
@@ -2634,7 +2693,7 @@ export class ChatPane {
    * carry on), drawn as what happened: in a phone conversation as a quiet note, in the person's own as the agent's.
    */
   private automaticTurn(text: string): void {
-    this.current = null;
+    this.finishReply();
     const start = parseCallStart(text);
     if (start) {
       this.callStart(start);
@@ -2684,7 +2743,12 @@ export class ChatPane {
       for (const turn of turns) {
         // (one turn that cannot be drawn, written by an older app or a tool's odd input, does not hide the rest)
         try {
+          const cleared = this.handlers.clearedBefore?.(turn);
+          if (cleared) this.systemAction(cleared.said, cleared.label, cleared.run);
           this.drawTurn(turn);
+          // (the files its run changed, under its last words, as they were when it ended)
+          const changes = this.handlers.changesAfter?.(turn);
+          if (changes) this.changesCard(changes);
         } catch (error) {
           this.current = null;
           this.add(h('div.msg.system.error.line', icon('alert'), h('pre', `A part of this conversation could not be shown: ${error instanceof Error ? error.message : String(error)}`)));

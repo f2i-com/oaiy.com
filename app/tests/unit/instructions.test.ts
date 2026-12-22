@@ -10,6 +10,7 @@ import { identityNote } from '../../src/identity';
 import { outreachTools } from '../../src/outreachTools';
 import { NetGate } from '../../src/gate/netgate';
 import { Vfs } from '../../src/vfs/vfs';
+import { WorkspaceInstructions } from '../../src/agent/instructions';
 import { INSTRUCTIONS_MAX } from '../../src/settings';
 import { ControlClient, withControlTools } from '../../src/desktop/mcp';
 import { PLAIN_CONTROL_NOTE, PROJECT_CONTROL_NOTE, SETUP_INSTRUCTIONS, controlNote } from '../../src/desktop/setupAgent';
@@ -198,7 +199,7 @@ describe("OAIY's own tools and the business", () => {
     'chatgpt_sign_in', 'chatgpt_sign_out',
     'services_list', 'service_logs', 'service_install', 'service_start', 'service_stop', 'service_uninstall',
     'plugins_list', 'plugin_catalog', 'plugin_setup_status', 'plugin_install', 'plugin_enable', 'plugin_disable', 'plugin_restart', 'plugin_uninstall', 'plugin_setup_open', 'plugin_setup_step_done', 'plugin_setup_finish',
-    'flows_list', 'flow_get', 'flow_create', 'flow_update', 'flow_run', 'flow_delete',
+    'flows_list', 'flow_get', 'flow_create', 'flow_update', 'flow_run', 'flow_delete', 'triggers_list', 'trigger_set', 'trigger_delete',
     'setup_status', 'setup_finish', 'ui_open',
   ];
 
@@ -301,5 +302,72 @@ describe("OAIY's own tools and the business", () => {
     expect(said).not.toMatch(/Aokie|Green Lawns/);
     // (the note the runner alone is told names them)
     expect(identityNote({ business: 'Green Lawns', receptionist: 'Aokie' })).toContain('Aokie, the receptionist for Green Lawns');
+  });
+});
+
+describe("a project's own rules (AGENTS.md)", () => {
+  const RULE = 'RULE-ONE: never edit anything in /legacy.';
+  const NESTED = 'RULE-TWO: the API answers in JSON only.';
+  const project = () => {
+    const vfs = new Vfs();
+    vfs.writeFile('/AGENTS.md', `${RULE}\n`);
+    vfs.writeFile('/api/AGENTS.md', `${NESTED}\n`, { parents: true });
+    vfs.writeFile('/api/main.js', 'const a = 1;\n');
+    return vfs;
+  };
+  const messages = (body: Record<string, unknown>) => JSON.stringify(body.messages);
+  const filler = (agent: Agent) => agent.turns.push({ role: 'user', text: `thanks ${'x'.repeat(30_000)}` }, { role: 'assistant', text: 'y'.repeat(30_000), calls: [] });
+
+  it("are given again with a summary, a folder's own too, however often the conversation is summarized", async () => {
+    const vfs = project();
+    const read = { calls: [{ name: 'read_file', input: { path: 'api/main.js' } }] };
+    const fake = fakeProvider('openai', [read, { text: 'It holds a constant.' }, { text: 'Goal: a look at the API.' }, { text: 'Tidied.' }, { text: 'Goal: a tidy API.' }, { text: 'Done.' }]);
+    const agent = new Agent({ vfs, gate: new NetGate(), provider: () => ({ ...OPENAI, contextTokens: 128_000 }), projectSummary: () => 'Project: demo' });
+    await agent.run('look at the API', () => {});
+    filler(agent);
+    expect((await agent.compactNow(() => {})).how).toBe('summary');
+    await agent.run('now tidy the code', () => {});
+    expect(messages(fake.bodies[3])).toContain('Goal: a look at the API.');
+    for (const rule of [RULE, NESTED]) expect(messages(fake.bodies[3]).split(rule)).toHaveLength(2);
+
+    // as they are now, not as they were
+    vfs.writeFile('/AGENTS.md', 'RULE-THREE: tabs, not spaces.\n');
+    filler(agent);
+    expect((await agent.compactNow(() => {})).how).toBe('summary');
+    await agent.run('and again', () => {});
+    const last = messages(fake.bodies[5]);
+    expect(last).toContain('RULE-THREE');
+    expect(last.split(NESTED)).toHaveLength(2);
+    expect(last).not.toContain(RULE);
+  });
+
+  it('are none where the project has none, and none on the phone', async () => {
+    for (const [vfs, conversation] of [[new Vfs(), false], [project(), true]] as const) {
+      const fake = fakeProvider('openai', [{ text: 'Hello.' }, { text: 'Goal: a chat.' }, { text: 'Hi.' }]);
+      const agent = new Agent({ vfs, gate: new NetGate(), provider: () => ({ ...OPENAI, contextTokens: 128_000 }), projectSummary: () => '', conversation });
+      await agent.run('hello', () => {});
+      filler(agent);
+      await agent.compactNow(() => {});
+      await agent.run('hello again', () => {});
+      expect(messages(fake.bodies.at(-1)!)).not.toContain('workspace-instructions');
+    }
+  });
+
+  it('are cut, or named to be read, where the room is small', () => {
+    const vfs = project();
+    vfs.writeFile('/AGENTS.md', `${RULE}\n${'a longer rule. '.repeat(200)}`);
+    const rules = new WorkspaceInstructions();
+    expect(rules.current(vfs)).toBeNull();
+    rules.loadBaseline(vfs);
+    rules.reconcile(vfs, ['api/main.js']);
+    const small = rules.current(vfs, 1000)!;
+    expect(small).toContain(RULE);
+    expect(small).toContain('read /AGENTS.md for the rest');
+    expect(small).toContain('left out to save room (read each before you work in its folder): /api/AGENTS.md');
+    expect(small.length).toBeLessThan(1400);
+    // one removed is not given again, and its removal is still said
+    vfs.remove('/api/AGENTS.md');
+    expect(rules.current(vfs)).not.toContain('RULE-TWO');
+    expect(rules.reconcile(vfs, [])).toContain('no longer apply');
   });
 });

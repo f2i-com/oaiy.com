@@ -205,6 +205,13 @@ describe('what outreach writes into a conversation, read back', () => {
 });
 
 describe("OAIY's notes to a model, as the person reads them", () => {
+  it('say that Plan Mode went on or off, not the mark the model reads it by', async () => {
+    const { PLAN_MODE_ENTER_NOTE, PLAN_MODE_EXIT_NOTE } = await import('../../src/agent/planMode');
+    const { noteForPeople } = await import('../../src/ui/chat/transcript');
+    expect(noteForPeople(PLAN_MODE_ENTER_NOTE)).toBe('Plan Mode is on: the agent changes no file until you approve its plan.');
+    expect(noteForPeople(PLAN_MODE_EXIT_NOTE)).toBe('Plan Mode is off: the agent may change files.');
+  });
+
   it('say what happened on a call, never what the model is told to do', async () => {
     const { TRANSFER_NOTES, unsaidNote, BOOKING_NUDGE } = await import('../../src/sessions');
     const { OUTREACH_AFTER_CALL } = await import('../../src/outreach');

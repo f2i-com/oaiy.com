@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Agent, type AgentEvent, type SessionTool } from '../../src/agent/agent';
+import { Agent, type AgentEvent, type SessionTool, SUMMARY_HEAD } from '../../src/agent/agent';
 import { budgetFor, contextWindow, detectContextWindow, overflowWindow } from '../../src/agent/context';
 import type { Turn } from '../../src/agent/protocol';
 import type { ProviderConfig } from '../../src/agent/providers/types';
@@ -335,5 +335,13 @@ describe('the characters-per-token calibration', () => {
       // (pictures counted as characters, it came out at twice the text's: a text prompt then estimated at half its size)
       expect(ratio / none, `${pictures} pictures`).toBeLessThan(1.1);
     }
+  });
+});
+
+describe('the note of a compacted conversation', () => {
+  it('shows the summary, not the project and the rules kept in front of it for the model', () => {
+    const kept = '[OAIY] What came before, in short:\n<project>\nShop\n</project>\n\n<workspace-instructions>\nRule 1\n</workspace-instructions>\n\nThe person asked for a shop.';
+    expect(kept.replace(SUMMARY_HEAD, '')).toBe('The person asked for a shop.');
+    expect('[OAIY] In short:\nThe person asked for a shop.'.replace(SUMMARY_HEAD, '')).toBe('The person asked for a shop.');
   });
 });

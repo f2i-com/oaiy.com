@@ -142,14 +142,14 @@ describe("a request the server failed of its own", () => {
     expect(events.at(-1)).toMatchObject({ type: 'error', message: expect.stringContaining('unknown field') });
     expect(statuses(events).some((s) => /retrying in|compacting the conversation and retrying/.test(s))).toBe(false);
 
-    // A reply the engine stopped for repeating itself, said inside the stream: asked again once, told what it repeated (its
+    // A reply the engine stopped for repeating itself, said inside the stream: asked again twice, told what it repeated (its
     // own branch), and then not taken for the server failing.
     const said = 'generation_repetition: the reply went on repeating the same 4 tokens ("dirs.indexOf(", 32 times: 128 tokens) in a tool call and was stopped';
     const repeating = streamed([{ error: { message: said, type: 'server_error', code: 'generation_repetition' } }]);
-    const looped = serve([repeating, repeating, reply('never asked')]);
+    const looped = serve([repeating, repeating, repeating, reply('never asked')]);
     const told: AgentEvent[] = [];
     await new Agent({ vfs: new Vfs(), gate: new NetGate(), provider: () => ENGINE, projectSummary: () => 'p' }).run('hi', (e) => told.push(e));
-    expect(looped.bodies).toHaveLength(2);
+    expect(looped.bodies).toHaveLength(3);
     expect(told.at(-1)).toMatchObject({ type: 'error', message: expect.stringContaining('generation_repetition') });
     expect(statuses(told).some((s) => /The provider failed/.test(s))).toBe(false);
   });

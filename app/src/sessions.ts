@@ -105,7 +105,7 @@ export interface Session extends SessionInfo {
   /** The owner has this call (no session of the desktop carries it): since when, and why. It is still the same call. */
   handoff?: { at: number; reason: string };
   /** A flow's tasks waiting for their answers, each by its prompt (one task a run; a message of the person's answers none). */
-  answers?: Array<{ prompt: string; settle: (reply: string, error?: string) => void }>;
+  answers?: Array<{ prompt: string; id?: string; settle: (reply: string, error?: string) => void }>;
   /** The person wrote in this conversation themselves, or texted its sender for an outreach: someone they deal with (see `Sessions.notAnswered`). Kept. */
   vouched?: boolean;
   /** A text went to them and nothing has happened since (no message of theirs or the person's, no other tool): a second one in a row is not sent. */
@@ -2832,14 +2832,14 @@ export class Sessions {
 
   /**
    * A flow's task: done in that flow's conversation, one task a run, and
-   * answered with what the agent said last.
+   * answered with what the agent said last. `id` is the desktop's name for it, which endTask takes.
    */
-  task(from: string, text: string): Promise<string> {
+  task(from: string, text: string, id?: string): Promise<string> {
     const key = from.trim() || 'a flow';
     let session = this.list.find((s) => s.kind === 'task' && s.key === key);
     if (!session) {
-      const id = `task-${key.replace(/\W+/g, '-').toLowerCase().slice(0, 40) || 'flow'}-${Date.now().toString(36)}`;
-      session = this.create({ id, kind: 'task', key, title: key, lastAt: Date.now(), unread: 0, thread: id });
+      const thread = `task-${key.replace(/\W+/g, '-').toLowerCase().slice(0, 40) || 'flow'}-${Date.now().toString(36)}`;
+      session = this.create({ id: thread, kind: 'task', key, title: key, lastAt: Date.now(), unread: 0, thread });
       this.list.push(session);
       void this.saveIndex();
     }
@@ -2852,9 +2852,35 @@ export class Sessions {
     // Queued at once, so tasks run in the order they came.
     const prompt = `[OAIY] Your flow "${key}" asks: ${text}`;
     return new Promise<string>((resolve, reject) => {
-      s.answers!.push({ prompt, settle: (reply, error) => (error ? reject(new Error(error)) : resolve(reply)) });
+      s.answers!.push({ prompt, id, settle: (reply, error) => (error ? reject(new Error(error)) : resolve(reply)) });
       this.deliver(s, prompt);
     });
+  }
+
+  /**
+   * The flow no longer waits for this task (it was stopped, or its wait ran out): the run on it stops, and one that has
+   * not begun never does. Carried on, it did for nobody what the flow asked for: a text sent after the person had
+   * stopped the flow that asked for it. The conversation and its other tasks stay.
+   */
+  endTask(id: string): void {
+    for (const session of this.list) {
+      const at = session.answers?.findIndex((a) => a.id === id) ?? -1;
+      if (at < 0) continue;
+      const { prompt, settle } = session.answers![at];
+      // Two tasks in the same words: the run going on is the first of them.
+      if (session.answering === prompt && session.answers!.findIndex((a) => a.prompt === prompt) === at) {
+        session.controller?.abort();
+        return;
+      }
+      session.answers!.splice(at, 1);
+      const waiting = session.waiting.lastIndexOf(prompt);
+      if (waiting >= 0) session.waiting.splice(waiting, 1);
+      // (the next task's turn is kept with the time that one comes)
+      if (!session.waiting.length) session.waitingSince = undefined;
+      settle('', 'the flow no longer waits for this task');
+      this.hooks.changed();
+      return;
+    }
   }
 
   /** The person's own message in a conversation (to the lane `laneFor` gives), or in one lane: it goes first. */

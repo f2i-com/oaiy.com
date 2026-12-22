@@ -32,7 +32,7 @@ export const SLASH_COMMANDS: readonly SlashCommandItem[] = [
   { command: '/compact', usage: '/compact', description: 'Prune older tool outputs & summarize earlier turns' },
   { command: '/softn', usage: '/softn [new|check|preview|apps]', description: 'Create, check, preview, or manage SoftN apps' },
   { command: '/internet', usage: '/internet [on|off|allowlist|status]', description: 'Inspect or configure the sandbox network gate' },
-  { command: '/clear', usage: '/clear', description: 'Start a fresh conversation (project files stay)' },
+  { command: '/clear', usage: '/clear', description: 'Remove this conversation\'s messages and start again' },
   { command: '/help', usage: '/help', description: 'Show available slash commands' },
 ];
 

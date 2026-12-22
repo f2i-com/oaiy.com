@@ -135,7 +135,11 @@ export interface PatchHunk {
   context?: string;
   oldLines: string[];
   newLines: string[];
+  /** For each of `newLines`, which of `oldLines` it is (a context line), or -1 for one the patch adds. */
+  kept: number[];
   isEndOfFile: boolean;
+  /** Its header was a unified diff's line numbers, which say nothing here of where it goes. */
+  numbered?: boolean;
 }
 
 export type PatchOperation =
@@ -145,13 +149,28 @@ export type PatchOperation =
 
 export interface HunkMatchFailure {
   hunkLineNumber: number;
-  stage: 'context' | 'oldLines';
+  /**
+   * What was not found (its `@@` line, its lines); or why it was not applied where it was: it fits several `places`
+   * by passing over the indent, the indent of its added lines cannot be told, or only a line number says where they go.
+   */
+  stage: 'context' | 'oldLines' | 'places' | 'indent' | 'numbered';
   searchStart: number;
   pattern: string[];
+  /** The lines of the file (from 1) it fits at, for `places` and `indent`. */
+  places?: number[];
+}
+
+/** What the model should know of a hunk that was applied where, or as, it may not have meant. */
+export interface HunkNote {
+  hunkLineNumber: number;
+  /** Every line of the file it fits at (from 1), when there is more than one: it was applied at the first. */
+  places?: number[];
+  /** Its added lines were given the file's indent. */
+  reindented?: boolean;
 }
 
 export type ApplyHunksResult =
-  | { ok: true; after: string }
+  | { ok: true; after: string; notes?: HunkNote[] }
   | { ok: false; failure: HunkMatchFailure };
 
 export class PatchParseError extends Error {
@@ -186,21 +205,106 @@ const MATCH_PASSES: ReadonlyArray<(value: string) => string> = [
   normalizePunctuation,
 ];
 
-function seekSequence(lines: readonly string[], pattern: readonly string[], start: number, eof: boolean): number | undefined {
-  if (pattern.length === 0) return start;
-  if (pattern.length > lines.length) return undefined;
+/** The first of the passes that finds a line however it is indented. */
+const ANY_INDENT = 2;
+
+/** Every place `pattern` is at from `start`, by the strictest pass that finds one; `anyIndent`: only by passing over the indent. */
+function seekPlaces(lines: readonly string[], pattern: readonly string[], start: number, eof: boolean): { places: number[]; anyIndent: boolean } {
+  const nowhere = { places: [], anyIndent: false };
+  if (pattern.length === 0) return { places: [start], anyIndent: false };
+  if (pattern.length > lines.length) return nowhere;
   const last = lines.length - pattern.length;
-  if (eof && last < start) return undefined;
+  if (eof && last < start) return nowhere;
   const first = eof ? last : start;
-  for (const normalize of MATCH_PASSES) {
+  for (const [pass, normalize] of MATCH_PASSES.entries()) {
     const expected = pattern.map(normalize);
+    const places: number[] = [];
     for (let index = first; index <= last; index++) {
-      if (expected.every((line, offset) => normalize(lines[index + offset] as string) === line)) {
-        return index;
-      }
+      if (expected.every((line, offset) => normalize(lines[index + offset] as string) === line)) places.push(index);
     }
+    if (places.length) return { places, anyIndent: pass >= ANY_INDENT };
   }
-  return undefined;
+  return nowhere;
+}
+
+function seekSequence(lines: readonly string[], pattern: readonly string[], start: number, eof: boolean): number | undefined {
+  return seekPlaces(lines, pattern, start, eof).places[0];
+}
+
+const indentOf = (line: string) => line.slice(0, line.length - line.trimStart().length);
+
+/** One indent made another, at the head of a line: `from` taken away and `to` put there; or, `each`, every `from` in it made a `to`. */
+interface IndentChange {
+  from: string;
+  to: string;
+  each?: boolean;
+}
+
+/** What makes the indents a hunk was sent with (`here`) the file's (`there`), when one change does it for all of them. */
+function indentChange(told: ReadonlyArray<{ there: string; here: string }>): IndentChange | null {
+  const [{ there, here }] = told as [{ there: string; here: string }];
+  if (there.endsWith(here) && there !== here) {
+    const to = there.slice(0, there.length - here.length);
+    if (told.every((l) => l.there === to + l.here)) return { from: '', to };
+  } else if (here.endsWith(there) && there !== here) {
+    const from = here.slice(0, here.length - there.length);
+    if (told.every((l) => l.here === from + l.there)) return { from, to: '' };
+  }
+  // So many spaces for each of the file's tabs, or a tab for so many of its spaces.
+  const deep = told.find((l) => l.there && l.here);
+  if (!deep) return null;
+  const spaces = /^\t+$/.test(deep.there) ? deep.here.length / deep.there.length : /^\t+$/.test(deep.here) ? deep.there.length / deep.here.length : 0;
+  if (!spaces || !Number.isInteger(spaces)) return null;
+  const [from, to] = deep.there.startsWith('\t') ? [' '.repeat(spaces), '\t'] : ['\t', ' '.repeat(spaces)];
+  return told.every((l) => l.here.replaceAll(from, to) === l.there) ? { from, to, each: true } : null;
+}
+
+/**
+ * What a hunk's added lines need to sit where the file's do, when it was sent with another indent: read off the lines
+ * it takes away (they say how it was written), or its context where it takes none away. Null when they need nothing:
+ * they agree with the file, or have its indent already where the lines around them were sent without it. Undefined when
+ * it cannot be told: put where they do not belong they are other code, or (in Python) none.
+ */
+function indentShift(hunk: PatchHunk, matched: readonly string[]): ((line: string) => string) | null | undefined {
+  const kept = new Set(hunk.kept);
+  const lines = matched.map((file, i) => ({ file, there: indentOf(file), here: indentOf(hunk.oldLines[i]!), removed: !kept.has(i) })).filter((l) => l.file.trim() !== '');
+  const removed = lines.filter((l) => l.removed);
+  const told = removed.length ? removed : lines;
+  const added = hunk.newLines.filter((line, i) => hunk.kept[i] === -1 && line.trim() !== '').map(indentOf);
+  // (one space less in the context alone is its marker left out: the added lines, which have theirs, are right; but not
+  // where each + stands on its line's first space, which leaves that line a space short of the ones beside it too)
+  const beside = new Set(told.map((l) => l.there));
+  const over = !removed.length && added.every((indent) => indent && !beside.has(indent)) && added.some((indent) => beside.has(` ${indent}`));
+  if (told.every(({ there, here }) => there === here || (!removed.length && !over && there === ` ${here}`))) return null;
+  const least = told.map((l) => l.there).reduce((a, b) => (b.length < a.length ? b : a));
+  // Every added line as far in as the file has the lines they stand for, or further.
+  const asFile = least !== '' && added.every((indent) => indent.startsWith(least));
+  const change = indentChange(told);
+  if (!change) {
+    // (one line of them sent as the file has it: the hunk was written with the file's indent)
+    return asFile || told.some(({ there, here }) => there && there === here) ? null : undefined;
+  }
+  const { from, to, each } = change;
+  const moved = (indent: string) => (each ? indent.replaceAll(from, to) : to + indent.slice(from.length));
+  if (each ? added.some((indent) => indent.includes(to[0]!)) : from && !added.every((indent) => indent.startsWith(from))) {
+    return added.some((indent) => indent.startsWith(from)) ? undefined : null;
+  }
+  // (nor when they were sent as far out as the lines taken away)
+  if (removed.length && asFile && !each && !(from && added.every((indent) => indent.startsWith(from + least)))) {
+    // The added lines were right already, or the whole hunk was written further out and they belong further in than the
+    // least of the lines they stand for (an `else:` taken away, its body kept). The context says which: sent so too, all
+    // of it was. With none, lines sent with no indent at all are those alone; ones that kept theirs could be either.
+    const context = lines.filter((l) => !l.removed);
+    if (!context.length && !from && told.some((l) => l.here)) return undefined;
+    if (!context.length || !context.every((l) => l.there !== l.here && l.there === moved(l.here))) return null;
+  }
+  // (context all of one indent could be a hunk sent without it, or only lines sent without theirs)
+  if (!from && !removed.length && !over && told.every((l) => l.there === least)) return undefined;
+  return (line) => {
+    if (line.trim() === '') return line;
+    const indent = indentOf(line);
+    return moved(indent) + line.slice(indent.length);
+  };
 }
 
 interface InputLine {
@@ -250,8 +354,11 @@ function ensureUpdate(operation: PatchOperation | undefined, lineNumber: number)
 }
 
 function newHunk(lineNumber: number): PatchHunk {
-  return { lineNumber, oldLines: [], newLines: [], isEndOfFile: false };
+  return { lineNumber, oldLines: [], newLines: [], kept: [], isEndOfFile: false };
 }
+
+/** `@@ -12,3 +12,4 @@`, a unified diff's header (with what `git diff` writes after it, or not). */
+const DIFF_RANGE = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/;
 
 function readUpdate(operation: Extract<PatchOperation, { kind: 'update' }>, line: InputLine): void {
   const text = trimEdge(line.text, false);
@@ -270,7 +377,9 @@ function readUpdate(operation: Extract<PatchOperation, { kind: 'update' }>, line
       throw new PatchParseError(line.number, 'Update hunk must contain context, added, or removed lines');
     }
     const hunk = newHunk(line.number);
-    if (text.startsWith('@@ ')) hunk.context = text.slice(3);
+    // (a unified diff's line numbers are no line of the file to look for, and seldom right)
+    if (DIFF_RANGE.test(text)) hunk.numbered = true;
+    else if (text.startsWith('@@ ')) hunk.context = text.slice(3);
     operation.hunks.push(hunk);
     return;
   }
@@ -290,9 +399,12 @@ function readUpdate(operation: Extract<PatchOperation, { kind: 'update' }>, line
   const hunk = previous ?? newHunk(line.number);
   if (previous === undefined) operation.hunks.push(hunk);
   const content = line.text.slice(1);
-  if (prefix === '+') hunk.newLines.push(content);
-  else if (prefix === '-') hunk.oldLines.push(content);
+  if (prefix === '+') {
+    hunk.newLines.push(content);
+    hunk.kept.push(-1);
+  } else if (prefix === '-') hunk.oldLines.push(content);
   else {
+    hunk.kept.push(hunk.oldLines.length);
     hunk.oldLines.push(content);
     hunk.newLines.push(content);
   }
@@ -335,24 +447,36 @@ export function parsePatch(patch: string): PatchOperation[] {
   return operations;
 }
 
-/** Apply parsed hunks to LF-normalized text with 4-pass fuzzy matching. */
+/**
+ * Apply parsed hunks to LF-normalized text with 4-pass fuzzy matching. A context line stays as the file has it,
+ * however the hunk wrote it: the match may have ignored its spaces or its quotes, and it was not to change.
+ */
 export function applyHunks(before: string, hunks: readonly PatchHunk[]): ApplyHunksResult {
   const hadTrailingNewline = before === '' || before.endsWith('\n');
   const original = before.split('\n');
   if (original[original.length - 1] === '') original.pop();
   const replacements: Array<{ start: number; oldLength: number; newLines: readonly string[] }> = [];
+  const notes: HunkNote[] = [];
   let lineIndex = 0;
 
   for (const hunk of hunks) {
+    let anchors = 0;
     if (hunk.context !== undefined) {
       const pattern = [hunk.context];
-      const found = seekSequence(original, pattern, lineIndex, false);
-      if (found === undefined) {
+      const { places } = seekPlaces(original, pattern, lineIndex, false);
+      if (!places.length) {
         return { ok: false, failure: { hunkLineNumber: hunk.lineNumber, stage: 'context', searchStart: lineIndex, pattern } };
       }
-      lineIndex = found + 1;
+      anchors = places.length;
+      // (only added lines: they go after that line, at the first of the places it is at)
+      if (anchors > 1 && !hunk.oldLines.length) notes.push({ hunkLineNumber: hunk.lineNumber, places: places.map((at) => at + 1) });
+      lineIndex = places[0]! + 1;
     }
     if (hunk.oldLines.length === 0) {
+      // (at the end is where lines with nothing said of their place go, not ones said to go somewhere else)
+      if (hunk.numbered && original.length) {
+        return { ok: false, failure: { hunkLineNumber: hunk.lineNumber, stage: 'numbered', searchStart: lineIndex, pattern: [] } };
+      }
       const start =
         hunk.context !== undefined
           ? lineIndex
@@ -366,19 +490,36 @@ export function applyHunks(before: string, hunks: readonly PatchHunk[]): ApplyHu
 
     let pattern = hunk.oldLines;
     let newLines = hunk.newLines;
-    let found = seekSequence(original, pattern, lineIndex, hunk.isEndOfFile);
-    if (found === undefined && pattern[pattern.length - 1] === '') {
+    let sought = seekPlaces(original, pattern, lineIndex, hunk.isEndOfFile);
+    if (!sought.places.length && pattern[pattern.length - 1] === '') {
       pattern = pattern.slice(0, -1);
       if (newLines[newLines.length - 1] === '') newLines = newLines.slice(0, -1);
-      found = seekSequence(original, pattern, lineIndex, hunk.isEndOfFile);
+      sought = seekPlaces(original, pattern, lineIndex, hunk.isEndOfFile);
     }
+    const places = sought.places.map((at) => at + 1);
+    const found = sought.places[0];
     if (found === undefined) {
       return {
         ok: false,
         failure: { hunkLineNumber: hunk.lineNumber, stage: 'oldLines', searchStart: lineIndex, pattern: [...hunk.oldLines] },
       };
     }
-    replacements.push({ start: found, oldLength: pattern.length, newLines });
+    const refused = (stage: 'places' | 'indent'): ApplyHunksResult => ({ ok: false, failure: { hunkLineNumber: hunk.lineNumber, stage, searchStart: lineIndex, pattern: [...hunk.oldLines], places } });
+    const ambiguous = places.length > 1 && anchors !== 1;
+    // (the same lines at several places are a guess the model is told of; lines like none of them are not to be guessed at)
+    if (ambiguous && sought.anyIndent) return refused('places');
+    const matched = original.slice(found, found + pattern.length);
+    const shift = hunk.kept.includes(-1) ? indentShift(hunk, matched) : null;
+    if (shift === undefined) return refused('indent');
+    // (a file with both endings: an added line ends as the one it is put at does)
+    const ending = matched[0]?.endsWith('\r') ? '\r' : '';
+    const written = newLines.map((line, i) => {
+      const from = hunk.kept[i]!;
+      if (from >= 0) return matched[from] ?? line;
+      return (shift ? shift(line) : line) + ending;
+    });
+    if (ambiguous || shift) notes.push({ hunkLineNumber: hunk.lineNumber, ...(ambiguous ? { places } : {}), ...(shift ? { reindented: true } : {}) });
+    replacements.push({ start: found, oldLength: pattern.length, newLines: written });
     lineIndex = found + pattern.length;
   }
 
@@ -403,9 +544,10 @@ export function applyHunks(before: string, hunks: readonly PatchHunk[]): ApplyHu
     const r = replacements[i]!;
     lines = [...lines.slice(0, r.start), ...r.newLines, ...lines.slice(r.start + r.oldLength)];
   }
-  if (lines.length === 0) return { ok: true, after: '' };
+  const said = notes.length ? { notes } : {};
+  if (lines.length === 0) return { ok: true, after: '', ...said };
   if (hadTrailingNewline) lines.push('');
-  return { ok: true, after: lines.join('\n') };
+  return { ok: true, after: lines.join('\n'), ...said };
 }
 
 export interface AppliedPatchFile {
@@ -440,6 +582,7 @@ export function applyPatchToVfs(
   const createdDirs = new Set<string>();
   const pending: Array<() => void> = [];
   const results: AppliedPatchFile[] = [];
+  const notes: string[] = [];
 
   const noteParents = (key: string): void => {
     const parts = key.split('/');
@@ -540,10 +683,24 @@ export function applyPatchToVfs(
         }
       }
       const hadCrlf = existing.includes('\r\n');
+      // (a file with both line endings keeps each line's own)
+      const mixed = hadCrlf && /(?:^|[^\r])\n/.test(existing);
       const normalized = hadCrlf ? existing.replace(/\r\n/g, '\n') : existing;
-      const applied = applyHunks(normalized, op.hunks);
+      const applied = applyHunks(mixed ? existing : normalized, op.hunks);
       if (!applied.ok) {
         const f = applied.failure;
+        const at = `Patch hunk at line ${f.hunkLineNumber}`;
+        if (f.stage === 'numbered') {
+          throw new Error(`${at} only adds lines, and says where by a line number, which is not used here: give it the line of /${key} they go after as context (a line starting with a space), or an @@ line with that line's text.`);
+        }
+        if (f.stage === 'places') {
+          throw new Error(`${at} is not as /${key} has it (its indentation, its quotes or its dashes), and fits ${f.places!.length} places in it but for that (lines ${f.places!.slice(0, 5).join(', ')}${f.places!.length > 5 ? '…' : ''}), so nothing was changed: send its lines as the file has them, with more of the lines around them.`);
+        }
+        if (f.stage === 'indent') {
+          const from = f.places![0]! - 1;
+          const there = normalized.split('\n').slice(from, from + Math.min(f.pattern.length, 8)).map((l, i) => `${from + i + 1}\t${l}`).join('\n');
+          throw new Error(`${at} is not indented as /${key} is, and how far in its added lines belong cannot be told from it, so nothing was changed: send it again with the file's own indentation. The file has:\n${there}`);
+        }
         const snippet = f.pattern.slice(0, 3).join('\n');
         const origLines = normalized.split('\n');
         if (origLines[origLines.length - 1] === '') origLines.pop();
@@ -558,7 +715,14 @@ export function applyPatchToVfs(
           `Patch hunk at line ${f.hunkLineNumber} failed to match ${f.stage === 'context' ? 'context header' : 'target lines'} in /${key} (searched from line ${f.searchStart + 1}):\n${snippet}${orderHint}${nearHint}`,
         );
       }
-      const nextText = hadCrlf ? applied.after.replace(/\n/g, '\r\n') : applied.after;
+      for (const note of applied.notes ?? []) {
+        if (note.places) {
+          const shown = note.places.slice(0, 5).join(', ');
+          notes.push(`the hunk at patch line ${note.hunkLineNumber} fits ${note.places.length} places in /${key} (lines ${shown}${note.places.length > 5 ? '…' : ''}), and changed the first, line ${note.places[0]}. If you meant another, undo that and give the hunk more lines around it, or an @@ line above it that is in the file once.`);
+        }
+        if (note.reindented) notes.push(`the lines added by the hunk at patch line ${note.hunkLineNumber} were given the indentation /${key} has there (the hunk was sent with another).`);
+      }
+      const nextText = hadCrlf && !mixed ? applied.after.replace(/\n/g, '\r\n') : applied.after;
       refuseRunaway(nextText);
       let addedLines = 0;
       let removedLines = 0;
@@ -621,6 +785,6 @@ export function applyPatchToVfs(
   });
   return {
     files: results,
-    summary: `Applied patch to ${results.length} file${results.length === 1 ? '' : 's'}:\n${lines.join('\n')}`,
+    summary: `Applied patch to ${results.length} file${results.length === 1 ? '' : 's'}:\n${[...lines, ...notes.map((n) => `Note: ${n}`)].join('\n')}`,
   };
 }

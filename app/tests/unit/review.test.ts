@@ -649,6 +649,33 @@ describe('video verification (review_video) and continuous last-frame reuse', ()
     expect(readReviews(vfs)['clips/gag.mp4']).toMatchObject({ verdict: 'pass', media: 'video' });
   });
 
+  it("only looks, asked for by a helper too: the tools that joined the helper's since are not the reviewer's", async () => {
+    const vfs = new Vfs();
+    vfs.writeFile('/clips/silent.mp4', new Uint8Array([0, 0, 0, 32, 9]), { parents: true });
+    const names = (body: Record<string, unknown>) => (body.tools as Array<{ function: { name: string } }>).map((t) => t.function.name);
+    let helper: string[] = [];
+    let reviewer: string[] = [];
+    fakeProvider('openai', [
+      { calls: [{ name: 'delegate', input: { tasks: [{ title: 'The page', instructions: 'Write index.html and look at the clip on it.' }] } }] },
+      { calls: [{ name: 'write_file', input: { path: 'index.html', content: '<h1>Hi</h1>\n' } }] },
+      (body) => {
+        helper = names(body);
+        return { calls: [{ name: 'review_video', input: { path: 'clips/silent.mp4' } }] };
+      },
+      (body) => {
+        reviewer = names(body);
+        return { calls: [{ name: 'give_video_verdict', input: { verdict: 'pass', motion: 'good', transition: 'no_target', artifacts: 'none', notes: 'Clean.' } }] };
+      },
+      { text: 'Written.' },
+      { text: 'Done.' },
+    ]);
+    const agent = new Agent({ vfs, gate: new NetGate(), provider: () => ({ ...OPENAI, contextTokens: 128_000 }), projectSummary: () => '', media: () => MEDIA });
+    await agent.run('hello', () => {});
+    expect(helper).toContain('page_check');
+    expect(reviewer).toContain('give_video_verdict');
+    expect(reviewer.filter((n) => /^(page_|softn_|preview_|write_|edit_)/.test(n))).toEqual([]);
+  });
+
   it('skips blind video verdicts and propagates no-vision when the provider rejects images', async () => {
     const vfs = new Vfs();
     vfs.writeFile('/clips/silent.mp4', new Uint8Array([0, 0, 0, 32, 9]), { parents: true });
@@ -669,13 +696,7 @@ describe('video verification (review_video) and continuous last-frame reuse', ()
         chatCalls++;
         return { calls: [{ name: 'give_video_verdict', input: { verdict: 'pass', motion: 'good', transition: 'no_target', artifacts: 'none', notes: 'blind guess' } }] };
       },
-      // Turn 4: child reviewer sees refusal and exits in text
-      (body) => {
-        chatCalls++;
-        expect(lastToolText(body)).toContain('does not take images');
-        return { text: 'Cannot inspect frames without vision.' };
-      },
-      // Turn 5: main agent gets friendly skip note (no 2nd retry loop!) and finishes
+      // Turn 4: the review ended there, and the main agent gets the friendly skip note (no 2nd retry loop!) and finishes
       (body) => {
         chatCalls++;
         expect(lastToolText(body)).toContain('skipped visual review because this model does not accept images');
@@ -684,11 +705,13 @@ describe('video verification (review_video) and continuous last-frame reuse', ()
       },
     ]);
     const agent = new Agent({ vfs, gate: new NetGate(), provider: () => ({ ...LOCAL, contextTokens: 32_000 }), projectSummary: () => '', media: () => MEDIA });
-    await agent.run('verify clips/silent.mp4', () => {});
+    const events: AgentEvent[] = [];
+    await agent.run('verify clips/silent.mp4', (e) => events.push(e));
     // Frames and contact sheet were still saved, and NO blind pass verdict was written.
     expect(vfs.exists('/clips/silent-review/sheet.png')).toBe(true);
     expect(readReviews(vfs)['clips/silent.mp4']?.verdict).toBe('waiting');
-    expect(chatCalls).toBe(5);
+    expect(chatCalls).toBe(4);
+    expect(events.at(-1)).toMatchObject({ type: 'done', text: 'done' });
   });
 
   it('attaches earlier passed shot frames for continuity review, reminds of edit/recreate, and allows proactive review_frame with compare_with', async () => {

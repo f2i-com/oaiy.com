@@ -1112,7 +1112,7 @@ export const TOOLS: ToolSpec[] = [
   {
     name: 'glob',
     description: 'Find files by glob, e.g. src/**/*.ts.',
-    parameters: { type: 'object', required: ['pattern'], properties: { pattern: str } },
+    parameters: { type: 'object', required: ['pattern'], properties: { pattern: str, path: { ...str, description: 'The folder to look in (default: the whole project)' } } },
   },
   {
     name: 'code_run',
@@ -1121,7 +1121,7 @@ export const TOOLS: ToolSpec[] = [
     description:
       'Run JavaScript or Python on the Zipp VM, sandboxed in a Worker, to compute, transform data or answer with code. Paths are project-relative ("/" is the root). ' +
       'JavaScript: Node-style require("fs"|"path"), fs.readFileSync/writeFileSync/readdirSync/statSync, fs.walkSync, fs.grepSync, global fetch(), process.argv; top-level await works; the last expression\'s value is returned as `result`. ' +
-      'Python 3 subset (math, json, re, csv, collections, itertools, dataclasses, statistics, fractions, hashlib; no pip, and no exec, eval, compile or runpy): open() sees the project files matched by `files` (default: the project\'s files up to 2 MiB each, 16 MiB in all) and files it writes are saved back. ' +
+      'Python 3 subset (math, json, re, csv, collections, itertools, dataclasses, statistics, fractions, hashlib; no pip, and no exec, eval, compile or runpy): open() sees the project\'s files (one over 2 MiB is read as it is opened; `files` picks which ones listings show) and files it writes are saved back. ' +
       'Python `code` runs at the project root, where a project module imports by its path (from apps.game import main loads /apps/game/main.py; sys.path changes nothing); a script run with `file` imports the modules beside it by name, and one named test_*.py runs its test_ functions as pytest does. ' +
       'Network requests go through the /internet gate and only reach sites that allow cross-origin requests from a browser.',
     parameters: {
@@ -1374,6 +1374,19 @@ export function moduleHint(stderr: string, source: string, tool: 'code_run' | 's
     return `${name} is the project's /${path}. python -c imports the modules of its working folder by name: cd /${dir} first, then import ${name}${byPath ? `; or, from the project's root, ${byPath}` : ''}. Changing sys.path does not change where imports are found here.`;
   }
   return `${name} is the project's /${path}. Code given to code_run as text runs at the project's root, and changing sys.path does not change where imports are found here: ${byPath ? `import it by its path, ${byPath}. Or ` : ''}write the test as a file beside it (${beside}, which imports ${name} by name) and run that file with code_run's file.`;
+}
+
+/** A file a search passed over, and why (its size, or that it is not text). */
+interface SkippedFile {
+  path: string;
+  why: string;
+}
+
+/** What a search says of the files it could not look in ('' for none): without it, "no matches" reads as "not there". */
+function notSearched(skipped: SkippedFile[] | undefined): string {
+  if (!skipped?.length) return '';
+  const named = skipped.slice(0, 5).map((f) => `${f.path} (${f.why})`).join(', ');
+  return `\n[${skipped.length === 1 ? '1 file was' : `${skipped.length} files were`} not searched: ${named}${skipped.length > 5 ? `, and ${skipped.length - 5} more` : ''}]`;
 }
 
 function cut(text: string, max = OUTPUT_CHARS): string {
@@ -1841,7 +1854,8 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       const raw = need(input, 'pattern');
       let re: RegExp;
       try {
-        re = new RegExp(input.literal === true ? raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : raw, input.ignore_case === true ? 'gi' : 'g');
+        // (^ and $ are a line's start and end, as in grep: what is found is told by its line)
+        re = new RegExp(input.literal === true ? raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : raw, input.ignore_case === true ? 'gim' : 'gm');
       } catch (error) {
         throw new Error(`invalid regular expression: ${(error as Error).message}`);
       }
@@ -2104,13 +2118,14 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
             max_results: typeof input.max_results === 'number' ? Math.min(Math.max(1, input.max_results), 1000) : 200,
           }),
         ]),
-      ) as { matches: Array<{ path: string; line: number; text: string; isContext?: boolean }>; files?: string[]; truncated: boolean };
+      ) as { matches: Array<{ path: string; line: number; text: string; isContext?: boolean }>; files?: string[]; truncated: boolean; skipped?: SkippedFile[] };
+      const unread = notSearched(found.skipped);
       if (filesOnly) {
         const matchedFiles = found.files ?? [];
-        if (!matchedFiles.length) return 'no matches';
-        return cut(matchedFiles.join('\n') + (found.truncated ? '\n[more files not shown]' : ''));
+        if (!matchedFiles.length) return `no matches${unread}`;
+        return cut(matchedFiles.join('\n') + (found.truncated ? '\n[more files not shown]' : '')) + unread;
       }
-      if (!found.matches.length) return 'no matches';
+      if (!found.matches.length) return `no matches${unread}`;
       // Group matches by file to avoid repeating the full path on every line.
       const outLines: string[] = [];
       let currentPath = '';
@@ -2129,13 +2144,18 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
         outLines.push(`  ${m.line}${sep} ${snippet}`);
         prevLine = m.line;
       }
-      return cut(outLines.join('\n') + (found.truncated ? '\n[more matches not shown]' : ''));
+      return cut(outLines.join('\n') + (found.truncated ? '\n[more matches not shown]' : '')) + unread;
     }
     case 'glob': {
       const pattern = need(input, 'pattern').replace(/^\.?\//, '');
       const re = globRegex(pattern, true);
-      const hits = vfs.walk('/', { includeIgnored: /node_modules|\.git|dist|build|target/.test(pattern) }).entries.filter((e) => e.type === 'file' && re.test(e.path));
-      return hits.length ? hits.slice(0, 1000).map((e) => e.path).join('\n') : 'no files match';
+      const folder = typeof input.path === 'string' ? normalizePath(input.path) : '';
+      const hits = vfs
+        .walk(`/${folder}`, { includeIgnored: /node_modules|\.git|dist|build|target/.test(`${folder}/${pattern}`) })
+        // (in a folder, the pattern is from there; one written from the project's root is taken too)
+        .entries.filter((e) => e.type === 'file' && (re.test(e.path) || (folder !== '' && re.test(e.path.slice(folder.length + 1)))));
+      if (!hits.length) return `no files match${folder ? ` in /${folder}` : ''}`;
+      return hits.slice(0, 1000).map((e) => e.path).join('\n') + (hits.length > 1000 ? `\n[${(hits.length - 1000).toLocaleString()} more not shown]` : '');
     }
     case 'code_run': {
       const timeoutMs = timeoutOf(input);

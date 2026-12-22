@@ -211,6 +211,7 @@ async function openWindow(oaiyAt, context = browser) {
   const page = await context.newPage();
   await page.setViewport({ width: 1400, height: 900 });
   page.on('pageerror', (e) => console.log('  [pageerror]', e.message));
+  page.agentModelRead = new Promise((done) => page.on('response', (r) => r.request().method() === 'GET' && r.url().endsWith('/api/agent/preferences') && done()));
   await page.evaluateOnNewDocument((origin) => {
     window.__OAIY_DESKTOP__ = { origin, token: 'desktop-token' };
   }, desktopUrl);
@@ -393,7 +394,9 @@ const contextSaid = (p = page) => p.$eval('.context-pop', (l) => l.textContent);
     // the model it runs already: nothing to choose, the header drawn again (as the minute's timer draws it)
     await page.select('select.model.pick', 'qwen3.5-9b');
     await wait(300);
-    expect(asked.length === before, `asked ${JSON.stringify(asked.slice(before))}`);
+    // (the page looks for the desktop's events all the while: that is not the menu asking)
+    const since = asked.slice(before).filter((a) => a.url !== '/api/bridge/events');
+    expect(!since.length, `asked ${JSON.stringify(since)}`);
     expect(await page.evaluate(() => window.__modelOption.isConnected), "the menu's options were made again");
   });
 
@@ -476,7 +479,9 @@ const contextSaid = (p = page) => p.$eval('.context-pop', (l) => l.textContent);
   });
 
   await check('on a phone the header fits: the settings button on screen, the status pills round, the project named', async () => {
+    // (becoming a phone loads the page again: its header is there, with the model chosen, a moment later)
     await page.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
+    await page.waitForFunction(() => document.querySelector('button.settings-button') && document.querySelector('select.model.pick')?.hidden === false, { timeout: 30_000 });
     await wait(500);
     const fit = await page.evaluate(() => {
       const r = (s) => document.querySelector(s)?.getBoundingClientRect();
@@ -527,6 +532,8 @@ const contextSaid = (p = page) => p.$eval('.context-pop', (l) => l.textContent);
     const context = await browser.createBrowserContext();
     const p = await openWindow(oaiyUrl, context);
     await p.waitForFunction(() => document.querySelector('select.model.pick')?.selectedOptions[0]?.textContent.startsWith('qwen3.8-27b'), { timeout: 15_000 });
+    // (a page that had not read what the Agent runs on would have no change to say)
+    await Promise.race([p.agentModelRead, wait(15_000)]);
     Object.assign(network, { chosen: true, chosenAt: 0 });
     await wait(16_000);
     await send(p, 'Who answers?');

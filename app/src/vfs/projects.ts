@@ -22,7 +22,7 @@
 import type { Callback } from '../callbacks';
 import type { Campaign, DoNotContact } from '../outreach';
 import type { Turn } from '../agent/protocol';
-import { Vfs, type VfsChange } from './vfs';
+import { Vfs, parentOf, type VfsChange } from './vfs';
 import { HERE } from '../ui/where';
 import { writeOpfsFile } from './writeOpfs';
 
@@ -350,6 +350,8 @@ export class OpenProject {
 
   private queue(change: VfsChange): void {
     if (this.closed) return;
+    // (what it said of losing its last changes was not said of this one)
+    this.stayed = false;
     if (change.type === 'reset') {
       // A whole new tree (an import): rewrite everything.
       this.pending.clear();
@@ -371,6 +373,14 @@ export class OpenProject {
 
   private retries = 0;
   private lastErrorAt = 0;
+  /** The last batch reached none of the disk: the folder the files are in could not be opened. */
+  private unreached = false;
+  /** Being closed: a file that fails now is not tried again after it. */
+  private closing = false;
+  /** It stayed open rather than lose its last changes, and said so: closed again with no change since, it closes without them. */
+  private stayed = false;
+  /** It was closed without its last changes. */
+  private left = false;
 
   /** Write everything pending; resolves when it is on disk (or has failed and is queued again). */
   flush(): Promise<void> {
@@ -386,6 +396,13 @@ export class OpenProject {
       let failed: Awaited<ReturnType<typeof this.write>>;
       try {
         failed = await this.write(batch);
+        this.unreached = this.stayed = false;
+      } catch (error) {
+        // The files' folder itself could not be opened: nothing of the batch was written. It is kept and tried again
+        // like a file that failed (left to throw, it was lost, and with it every save after it: each waits on this).
+        const why = (error as Error).message || String(error);
+        failed = batch.map((change) => ({ change, label: change.type === 'reset' ? 'the project' : change.path, error: why }));
+        this.unreached = true;
       } finally {
         this.writing--;
       }
@@ -398,7 +415,7 @@ export class OpenProject {
       this.retries++;
       if (this.retries > 3 && Date.now() - this.lastErrorAt < 60_000) return;
       this.lastErrorAt = Date.now();
-      this.onError(`Saving ${failed.length === 1 ? failed[0].label : `${failed.length} files`} to ${HERE}'s storage failed:${failed[0].error}.${this.retries <= 3 ? ' Trying again.' : ' Export the project to keep a copy.'}`);
+      this.onError(`Saving ${failed.length === 1 ? failed[0].label : `${failed.length} files`} to ${HERE}'s storage failed:${failed[0].error}.${this.closing && !this.unreached ? ' It is being closed, so this may not be tried again.' : this.retries <= 3 ? ' Trying again.' : ' Export the project to keep a copy.'}`);
       if (!this.closed && this.retries <= 3 && !this.timer) this.timer = setTimeout(() => void this.flush(), 2000 * this.retries);
     });
     return this.flushing;
@@ -409,11 +426,32 @@ export class OpenProject {
    * Each path is written as it is NOW (a file, a folder, or gone), whatever
    * the change said, so a change that was replaced before it was written
    * cannot leave the disk out of step. Returns the paths that failed.
+   *
+   * What is gone goes last: a page can close at any moment, and a file renamed
+   * is on the disk under one name or the other. (What could not be written is
+   * tried once more after it: a disk that was full has its room by then.) But
+   * not one whose name differs only by case from one that is there: a disk that
+   * ignores case (most Macs') keeps Button.js and button.js as one file, so
+   * taking the old name away after a rename took the file with it. That goes
+   * first, and the other is written after it.
    */
   private async write(batch: VfsChange[]): Promise<Array<{ change: VfsChange; label: string; error: string }>> {
     const failed: Array<{ change: VfsChange; label: string; error: string }> = [];
     let files = await this.dir.getDirectoryHandle('files', { create: true });
-    for (const change of batch) {
+    const isGone = (change: VfsChange) => change.type !== 'reset' && !this.vfs.exists(`/${change.path}`);
+    const gone = batch.filter(isGone);
+    const { first, again } = this.sameButCase(gone);
+    const listed = new Set(batch.map((c) => (c.type === 'reset' ? '' : c.path)));
+    const last = gone.filter((c) => !first.includes(c));
+    const tried = new Set<VfsChange>();
+    const ordered: VfsChange[] = [
+      ...batch.filter((c) => c.type === 'reset'),
+      ...first,
+      ...batch.filter((c) => c.type !== 'reset' && !isGone(c)),
+      ...again.filter((path) => !listed.has(path)).map((path) => ({ type: 'write' as const, path })),
+      ...last,
+    ];
+    for (const change of ordered) {
       try {
         if (change.type === 'reset') {
           await this.dir.removeEntry('files', { recursive: true }).catch(() => {});
@@ -442,12 +480,32 @@ export class OpenProject {
           await writeBytes(parent, name, this.vfs.readBytes(`/${change.path}`));
         }
       } catch (error) {
+        if (last.length && !tried.has(change)) {
+          tried.add(change);
+          ordered.push(change);
+          continue;
+        }
         failed.push({ change, label: change.type === 'reset' ? 'the project' : change.path, error: (error as Error).message || String(error) });
       }
     }
     this.meta = { ...this.meta, updated: Date.now() };
     await this.writeMeta(true);
     return failed;
+  }
+
+  /** Of what is `gone`, the names something in memory has but for upper and lower case (`first`), and those with all that is in them (`again`). */
+  private sameButCase(gone: VfsChange[]): { first: VfsChange[]; again: string[] } {
+    if (!gone.length) return { first: [], again: [] };
+    const nameOf = (c: VfsChange) => (c.type === 'reset' ? '' : c.path.toLowerCase());
+    const paths = this.vfs.walk('/', { includeIgnored: true, limit: Number.MAX_SAFE_INTEGER }).entries.map((e) => e.path);
+    const there = new Set(paths.map((path) => path.toLowerCase()));
+    const first = gone.filter((c) => there.has(nameOf(c)));
+    const names = new Set(first.map(nameOf));
+    const again = paths.filter((path) => {
+      for (let at = path.toLowerCase(); at; at = parentOf(at)) if (names.has(at)) return true;
+      return false;
+    });
+    return { first, again };
   }
 
   /** Serialize concurrent `project.json` writes so `write()` and `setMeta()` never collide on OPFS writable locks. */
@@ -474,13 +532,24 @@ export class OpenProject {
     return (await readJson<Turn[]>(this.dir, 'chat.json')) ?? [];
   }
 
-  /** The conversation, kept with the project (an incognito one's is deleted with it). Serialized so overlapping saves never reorder or race writes. */
+  /**
+   * The conversation, kept with the project (an incognito one's is deleted with it). Serialized so overlapping saves never
+   * reorder or race writes. Saved as the project is left, it has just been closed: where it cannot be, the person stays in
+   * the project, so it is open again and goes on saving. But not one deleted from another tab, or left without its last
+   * changes: that is only said, or no other project could be opened any more.
+   */
   saveChat(turns: Turn[]): Promise<void> {
     const payload = JSON.stringify(turns);
     const run = () => writeBytes(this.dir, 'chat.json', payload);
     const next = this.chatQueue.then(run, run);
     this.chatQueue = next.catch(() => {});
-    return next;
+    if (!this.closed) return next;
+    return next.catch((error: Error) => {
+      if (this.left || error.name === 'NotFoundError') return this.onError(`The conversation of "${this.meta.name}" could not be saved: ${error.message || String(error)}`);
+      this.closed = false;
+      this.unsubscribe ??= this.vfs.onChange((change) => this.queue(change));
+      throw error;
+    });
   }
 
   /** Missed calls to ring back, and the last few settled (the front desk's). */
@@ -591,10 +660,35 @@ export class OpenProject {
     return used;
   }
 
+  /**
+   * Save the last changes and let the project go. While the folder of its files cannot be opened it stays open (this
+   * throws) and tries on, as closed they would be lost; closed once more all the same, it goes without them (a project
+   * deleted from another tab has no folder to come back). But not while the storage cannot be opened at all: no other
+   * project could be either, and the person would go on in this one with nothing saving it.
+   */
   async close(): Promise<void> {
     this.unsubscribe?.();
     this.unsubscribe = null;
+    const late: VfsChange[] = [];
+    const stop = this.vfs.onChange((change) => late.push(change));
+    this.closing = true;
+    const tried = new Set(this.pending.keys());
     await this.flush();
+    // Once more, as nothing tries again after this: its folder could not be opened, which passes; or a save already on
+    // its way as it was closed failed, and what that one held has not been tried since.
+    if (this.unreached || [...this.pending.keys()].some((key) => !tried.has(key))) await this.flush();
+    this.closing = false;
+    const away = this.unreached && this.stayed && (await root().then(() => false, () => true));
+    stop();
+    if (this.unreached && (!this.stayed || away)) {
+      this.unsubscribe = this.vfs.onChange((change) => this.queue(change));
+      for (const change of late) this.queue(change);
+      this.stayed = true;
+      const why = `"${this.meta.name}" stays open: ${away ? `${HERE}'s storage cannot be opened, so no other project can be either. Export the project to keep a copy, and try again later.` : 'its last changes could not be saved, and closing it would lose them. Export the project to keep a copy, then open the other one again to leave it.'}`;
+      this.onError(why);
+      throw new Error(why);
+    }
+    this.left = this.unreached;
     await this.metaQueue;
     await this.chatQueue;
     this.closed = true;

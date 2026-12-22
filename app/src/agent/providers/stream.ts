@@ -195,6 +195,11 @@ export class AnthropicStream {
 
   constructor(private readonly sink?: StreamSink) {}
 
+  /** Whether the reply itself has begun: a block of it came, or its end. */
+  get begun(): boolean {
+    return this.blocks.size > 0 || this.delta || this.stopped;
+  }
+
   private allocateIndex(): number | null {
     while (this.blocks.has(this.nextIndex) && this.nextIndex < MAX_STREAM_INDEX) this.nextIndex++;
     if (this.nextIndex >= MAX_STREAM_INDEX) return null;
@@ -346,10 +351,19 @@ export class OpenAIStream {
   private finishReason: string | null = null;
   private usage: Record<string, unknown> | null = null;
   private done = false;
+  private heard = false;
   private nextIndex = 0;
   private lastIndex = -1;
 
   constructor(private readonly sink?: StreamSink) {}
+
+  /**
+   * Whether the reply has begun, or OAIY's engine said how far it is: not at a first event with nothing in it, which some
+   * servers send before they load the model or read the prompt.
+   */
+  get begun(): boolean {
+    return this.heard || this.done || this.finishReason !== null || !!(this.text || this.refusal || this.reasoning) || this.calls.size > 0;
+  }
 
   private allocateCallIndex(): number | null {
     while (this.calls.has(this.nextIndex) && this.nextIndex < MAX_STREAM_INDEX) this.nextIndex++;
@@ -364,6 +378,7 @@ export class OpenAIStream {
       return;
     }
     if (payload.error !== undefined) throw streamError(payload.error);
+    if (isRecord(payload.oaiy_tool_preview) || isRecord(payload.oaiy_progress) || isRecord(payload.oaiy_thinking)) this.heard = true;
     // OAIY streams a tool call's text as it is written, before the call is whole.
     if (isRecord(payload.oaiy_tool_preview)) {
       const p = payload.oaiy_tool_preview;
@@ -388,7 +403,11 @@ export class OpenAIStream {
       this.text += delta.content;
       this.sink?.text(delta.content);
     }
-    if (typeof delta.refusal === 'string') this.refusal += delta.refusal;
+    // (a refusal is what the reply says, in a field of its own: shown as its words, as protocol.ts reads it)
+    if (typeof delta.refusal === 'string' && delta.refusal) {
+      this.sink?.text(this.text && !this.refusal ? `\n\n${delta.refusal}` : delta.refusal);
+      this.refusal += delta.refusal;
+    }
     const reasoning = typeof delta.reasoning_content === 'string' ? delta.reasoning_content : typeof delta.reasoning === 'string' ? delta.reasoning : '';
     if (reasoning) {
       this.reasoning += reasoning;

@@ -499,8 +499,10 @@ export class Desktop {
   /**
    * Run a stored flow and wait for it, up to `timeoutMs`: started, then followed every `pollMs` (a flow that loads
    * models runs for minutes, longer than a page or Node keeps one request waiting for its answer). What the run is
-   * when it ends, or as it stands when the time is up (`queued` or `running`). Stopped (`signal`), the run is cancelled
-   * on the desktop too, and the models it was using let go.
+   * when it ends, or as it stands when the time is up: `running`, which is left to finish, or `queued`, which is taken
+   * back (`takenBack`), so it does not run later with nobody waiting for it. (One that began at that very moment is not:
+   * it is `running`, and was asked to stop, `cancelRequested`.) Stopped (`signal`), the run is cancelled on the desktop
+   * too, and the models it was using let go.
    */
   async runFlow(flowId: string, input: Record<string, unknown>, timeoutMs: number, signal?: AbortSignal, pollMs = 1_000): Promise<Record<string, unknown>> {
     const key = `oaiy-app:${flowId}:${crypto.randomUUID()}`;
@@ -510,40 +512,90 @@ export class Desktop {
       body: JSON.stringify({ protocol: 'oaiy-bridge/1', caller: { product: 'oaiy-app', label: 'OAIY agent' }, flowId, input, mode: 'async', timeoutMs, correlationId: key, idempotencyKey: key }),
       signal,
     }));
-    let run: Record<string, unknown> = isRecord(body) ? body : {};
-    const id = typeof run.runId === 'string' ? run.runId : '';
-    if (!id) return run;
-    const deadline = Date.now() + timeoutMs + 5_000;
+    const started: Record<string, unknown> = isRecord(body) ? body : {};
+    const id = typeof started.runId === 'string' ? started.runId : '';
+    if (!id) return started;
+    let run: Record<string, unknown>;
     try {
-      while (!RUN_ENDED.has(String(run.status ?? '')) && Date.now() < deadline) {
-        await new Promise<void>((resolve, reject) => {
-          if (signal?.aborted) {
-            reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
-            return;
-          }
-          const onAbort = () => {
-            clearTimeout(timer);
-            reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
-          };
-          const timer = setTimeout(() => {
-            signal?.removeEventListener('abort', onAbort);
-            resolve();
-          }, pollMs);
-          signal?.addEventListener('abort', onAbort, { once: true });
-        });
-        const now = await reply(await fetch(`${this.origin}/api/bridge/runs/${encodeURIComponent(id)}`, { headers: this.headers(), signal }));
-        if (isRecord(now)) run = now;
-      }
+      run = await this.followRun(id, timeoutMs + 5_000, signal, pollMs, started);
     } catch (error) {
-      if (signal?.aborted) void fetch(`${this.origin}/api/bridge/runs/${encodeURIComponent(id)}/cancel`, { method: 'POST', headers: this.headers(), body: '{}' }).catch(() => {});
+      if (signal?.aborted) void this.cancelRun(id);
       throw error;
     }
-    return run;
+    if (run.status !== 'queued') return run;
+    const now = await this.askToCancel(id);
+    if (now?.status === 'cancelled') return { ...run, takenBack: true };
+    // Not taken back: it began in the meantime (asked to stop, some of it may be done), or it ended (what it is now), or
+    // the desktop could not be asked (still queued).
+    const stands = await this.flowRun(id, signal).catch(() => run);
+    return stands.status === 'queued' || stands.status === 'running' ? { ...stands, ...now } : stands;
   }
 
-  /** Stop a run of a flow (one waited on past its time). */
-  async cancelRun(runId: string): Promise<void> {
-    await fetch(`${this.origin}/api/bridge/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST', headers: this.headers(), body: '{}' }).catch(() => {});
+  /** The run `id` followed until it ends, or `waitMs` is up: as it is then. `run`: as it is known to stand now. */
+  async followRun(id: string, waitMs: number, signal?: AbortSignal, pollMs = 1_000, run?: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const deadline = Date.now() + waitMs;
+    let now = run ?? (await this.flowRun(id, signal));
+    while (!RUN_ENDED.has(String(now.status ?? '')) && Date.now() < deadline) {
+      await new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+          return;
+        }
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+        };
+        const timer = setTimeout(() => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve();
+        }, pollMs);
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+      now = await this.flowRun(id, signal);
+    }
+    return now;
+  }
+
+  /** A run of a flow, as the desktop keeps it (its `status`, `flowId`, and once it ended its `output` or `error`). */
+  async flowRun(id: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    const body = await reply(await fetch(`${this.origin}/api/bridge/runs/${encodeURIComponent(id)}`, { headers: this.headers(), signal }));
+    return isRecord(body) ? body : {};
+  }
+
+  /** The flow runs the desktop keeps, the newest first: one flow's (`flowId`), those in the states named, `limit` at most; and whether there are older ones. */
+  async flowRuns(which: { flowId?: string; states?: string[]; limit: number }, signal?: AbortSignal): Promise<{ runs: Array<Record<string, unknown>>; more: boolean }> {
+    const query = new URLSearchParams({ status: which.states?.join(',') || 'all', limit: String(which.limit) });
+    if (which.flowId) query.set('flowId', which.flowId);
+    const body = await reply(await fetch(`${this.origin}/api/bridge/runs?${query}`, { headers: this.headers(), signal }));
+    return { runs: isRecord(body) && Array.isArray(body.runs) ? body.runs.filter(isRecord) : [], more: isRecord(body) && !!body.more };
+  }
+
+  /** Stop a run of a flow: one that waits never starts, one that is going is asked to stop. False when it could not be (it had ended, or the desktop did not answer). */
+  async cancelRun(runId: string): Promise<boolean> {
+    return (await this.askToCancel(runId)) !== null;
+  }
+
+  /** How a run stands once it was asked to stop: `cancelled` (it had not begun), or `running` with `cancelRequested`. Null when it could not be asked. */
+  private async askToCancel(runId: string): Promise<Record<string, unknown> | null> {
+    try {
+      const resp = await fetch(`${this.origin}/api/bridge/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST', headers: this.headers(), body: '{}' });
+      if (!resp.ok) return null;
+      const body: unknown = await resp.json().catch(() => null);
+      return isRecord(body) ? body : {};
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Whether the person lets the Agent change OAIY (their switch in Settings, Agent). A desktop from before the switch
+   * has none to say no with.
+   */
+  async agentMayChange(signal?: AbortSignal): Promise<boolean> {
+    const resp = await fetch(`${this.origin}/api/control/settings`, { headers: this.headers(), signal });
+    if (resp.status === 404) return true;
+    const body = await reply(resp);
+    return isRecord(body) && body.agentMayChange === true;
   }
 
   /** The plugins, and whether each runs. */

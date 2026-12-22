@@ -28,22 +28,24 @@ A coding agent that runs entirely in your browser.
 - **Compaction:** before a prompt would pass 75% of the window (adjustable in Settings), the model summarizes the older turns: goal, decisions, files changed, plan, open errors. The recent turns stay word for word.
   - If the old part is too big for the model to read at once, it's summarized in chunks.
   - If no summary can be made, the old turns are reduced to their requests and file changes instead.
+  - The project's own rules (`AGENTS.md`, `OAIY.md` or `CLAUDE.md`, a folder's own too) are given again with the summary, as they are now.
   - The chat keeps the whole conversation; only the model reads from the summary on.
 - **Sub-agents:** for a big task, the agent can hand independent parts to sub-agents with `delegate`.
-  - Each task runs in a fresh agent with its own, smaller context (32k tokens by default, set in Settings) and the same tools except `delegate` and `update_plan`.
+  - Each task runs in a fresh agent with its own, smaller context (32k tokens by default, set in Settings) and the same tools except `delegate` and `update_plan`. The page, app and editing tools join when its work needs them, as they do for the main agent.
   - Each reports back what it did and which files it changed. The main conversation keeps only those reports, not the sub-agents' work.
   - Tasks wait in a queue per model: one at a time for a local server (which usually answers one request at a time), three for an API. Change it under **Agents** in Settings. Stop cancels the waiting tasks as well as the running ones.
   - A task can name the plan step it completes, so the plan updates as tasks finish. The chat shows each task live: queued, working (with what it's doing right now), then done, with its report.
   - A video of two or more scenes is made a scene per sub-agent, once its script, characters and voices are ready, so the main conversation (and each of its steps) stays short.
   - A message you send while sub-agents work reaches them too: each one working then reads it at its next step (a task that starts later reads it first), and the main agent gets it after them. A picture's reviewer hears it the same way.
 - **A run that placed a call is not pushed on by its plan while the call is live:** the automatic plan nudge (and the status checks it brought) of the conversation that placed it, the Front desk's runner or a project's agent, stays quiet, so a local model server, which answers one request at a time, is not kept busy while a caller waits for a reply. The call's result comes to the conversation once, when it ends; a reply with no words is still asked, at most twice, to say what it started. Nothing is held or reordered: a request already on the server finishes first. See [docs/CALLS.md](../docs/CALLS.md#a-run-that-placed-a-call-waits-for-its-result).
+- **When the provider is silent, or gone:** a connection lost in the middle of a run is tried again after about 1, 5 and 15 seconds, each wait said in the chat, and Stop ends it at once. A server that does not answer a run's first request is said so right away. A local server may take up to 10 minutes to begin a reply, since it loads the model and reads the prompt first; the chat says so after 30 seconds. A model that returns an empty reply is asked for its answer once, and the chat says when it still gives none, or declined.
 - **The meter** in the Agent pane's title shows how full the context is. The provider's own token counts calibrate the estimate as it goes.
 - **The chat** reads oldest first, like a conversation: the newest messages and what the agent is doing now are just above the message box. Scrolled up to read, the view stays put while new messages arrive below, and **Latest** (with how many came meanwhile) goes back down to them.
   - Marks in the log show where the plan moved (a step started, a step done, the plan changed), so the history reads step by step.
   - The window never scrolls as a page: the file tree, the editor, the terminal and the chat each scroll on their own. The chat box stays at the bottom of the Agent pane, beside even a very large open file, at any window size.
   - The model's thinking is shown as it thinks, and stays shown (it is saved with the chat, but never sent back to the model). Each step has a folded **prompt** entry: open it to read exactly what the model was sent (the system prompt, the tools and the conversation). A picture, clip or sound shows the prompt it was made from on its card.
 - **Prompt reuse:** old pictures leave the prompt a few at a time rather than one per step, so the start of the prompt stays the same and a server that reuses it (OAIY, llama.cpp) reads only what is new. In incognito, OAIY keeps the project's prompt state in memory only, for its next step, and wipes it when the project is cleared or incognito is turned off.
-- **A short system prompt:** the model starts with a few lines and your request, so nothing crowds it out. What a kind of work needs is in its guide (apps, videos, pictures and sound, long documents), read with the `guide` tool when the work calls for it, or with your request when it plainly asks for that work ("make a video" reads the video guide). A guide stays in the instructions once read. The first picture, clip or sound made without its guide waits for it, and the app tools come only once the app guide is read or the project has an app.
+- **A short system prompt:** the model starts with a few lines and your request, so nothing crowds it out. What a kind of work needs is in its guide (apps, videos, pictures and sound, long documents), read with the `guide` tool when the work calls for it, or with your request when it plainly asks for that work ("make a video" reads the video guide, "a calculator in one HTML file" the web page one). A guide stays in the instructions once read (a local model gets it as a result, and again when a summary has taken it out of view). The first picture, clip or sound made without its guide waits for it, and the app tools come only once the app guide is read or the project has an app.
 - **Scripts follow the request:** while the agent makes a video, your request stays in its instructions word for word, as a reference, and it is never trimmed from the conversation. Before the first picture, clip or voice is made, the agent checks the script against the request point by point, and fixes the script where it strays. A write that only repeats what a file already holds is not made, and a file written in full a third time in one request tells the agent to mark the step done and move on (or change just a part).
 - **A picture sent back is remade where it is:** until it is made again at the same path, no other picture of that video is made (a fix under another name would leave the old one in place, the one the script, the review and the clips use). Asking for a review of the sent-back picture before it is remade says what to fix rather than judging the same picture again; the remake is reviewed as soon as it is made, from its new bytes.
 
@@ -141,7 +143,8 @@ An empty Preview also offers **Import .softn**. With an app open, use the downlo
 - **Live preview:** the **Preview** tab renders the app with SoftN's hosted runtime, in a sandboxed opaque-origin iframe with its own strict CSP. It re-renders about 0.7 s after edits settle.
 - **Errors the agent sees and fixes:**
   - After every agent step that changes an app, OAIY checks it: the files (manifest, listed files, `.logic` syntax compiled on Zipp), then a real render. The outcome goes into that step's result, so the agent fixes what's broken before going on. You see each check as a card in the chat.
-  - If the same errors come back three times in a row, the run stops rather than loop.
+  - If the same errors come back three times in a row, the run stops rather than loop. A step that adds a file to the app, or a part to one with `append_file`, does not count toward the three, so an app can be written a file at a time, but the run stops after 30 steps in all with the same errors.
+  - Other loops end too: ten steps in a row that fail the same way (chapter-1, chapter-2, …, each missing), or 60 tool calls in a row that are only the same few, even where each gives something new.
   - A small bridge in the preview frame (`scripts/softn-bridge/`, installed into the runtime by `npm run fetch:softn` and by the dev server and build) reports errors the running app raises, like a handler throwing when you click.
   - If the app raises an error while you're using it, a banner appears over the preview. **Fix with agent** sends the errors to the agent.
 - **Plan first, then run until done:**
@@ -168,6 +171,10 @@ Run `npm run fetch:softn` to install the [SoftN v0.0.62 hosted runtime](https://
   - Switching projects mid-run asks, then waits for the run to stop.
   - Browser storage is requested as persistent, so the browser keeps it rather than clearing it under pressure.
 - **Editing alongside the agent:** if the agent (or the terminal) changes a file while you have unsaved typing in it, the editor asks whether to keep yours or take the new version, instead of overwriting either.
+- **Undoing what the agent did:** each request that changed files ends with a card that lists them, with **Revert** (or `/undo`). A revert can be put back. If you or a later request changed one of those files since, or you typed in it while the agent worked, it asks first and names the files, because that is lost too.
+- **Starting again:** `/clear` (or `/new`) empties the conversation and offers to bring it back. The **Clear** button asks first, as does `/clear` in a phone conversation, and then the messages are gone.
+- **Typing is never interrupted:** a call that rings is shown by itself only when you are not writing anywhere. Otherwise the chat says who is calling, with a button to show it.
+- **Questions and plans:** while the agent waits on a question, what you write in the message box is your answer. While it waits on a plan, it is what to change: only the plan's own button approves it.
 - **Two tabs:** opening the same project in two tabs shows a warning in both, since each can overwrite the other.
 - **Terminal:** Ctrl+C stops a running command.
 - **Long chats:** a long chat opens at its latest turns, with **Show earlier** for the rest.
@@ -179,7 +186,9 @@ Run `npm run fetch:softn` to install the [SoftN v0.0.62 hosted runtime](https://
 
 ## Any screen
 
-On a phone or a narrow window, the panes (Files, Editor, Preview, Terminal and Agent) become full-screen views switched from a bottom tab bar. Project actions fold into the ☰ menu.
+On a phone or a narrow window, the panes (Files, Editor, Preview, Terminal and Agent) become full-screen views switched from a bottom tab bar. Project actions fold into the ☰ menu. A dot on the Agent tab (and in the page's title) says the agent finished, has a problem or needs an answer while you look at something else.
+
+On a touch screen, Enter starts a new line and the button sends, and opening a conversation does not bring up the keyboard.
 
 ## Run it
 
@@ -281,12 +290,14 @@ The shell works on the project's files through the same host calls, so it can't 
 - **Syntax.** It covers most of what bash scripts use:
   - pipes, `&&`/`||`, redirects, heredocs and here-strings;
   - `$(...)`, `$((...))`, `<(...)` and brace expansion;
-  - indexed and associative arrays, functions and `local`;
+  - indexed and associative arrays, functions and `local`, `${x^^}`, `${x/a/b}`, `${@:2}` and `$'...'`;
+  - `[[ ]]` with `&&`, `||` and `=~`, and `set -euo pipefail`;
   - `if`/`case`/`for`/`while`, C-style `for ((...))`, `getopts` and `trap EXIT`.
 - **Files and text:**
   - `ls`, `find`, `grep -r`, `sed -i`, `awk`, `sort`, `cut`, `tr`, `column`, `paste`, `comm`, `split`;
   - `diff -u` and `patch`;
   - `xxd`, `file`, `md5sum`/`sha256sum`, `bc`, `mktemp`.
+- What a command cannot do is an error that names `code_run`, never a guess.
 - **`jq`** covers paths, pipes, `map`/`select`/`sort_by`/`group_by`, `|=` and `del`, `reduce`, `def`, `@csv`/`@tsv`/`@base64`, and `--arg`/`-r`/`-c`/`-s`/`-n`/`-e`.
 - **Archives.** `tar` (with `-z`), `zip`/`unzip`, `gzip`/`gunzip`/`zcat`. Unpacking checks entry paths and size limits.
 - **`git`** keeps a real local repository in `.git/`. Blobs get git's SHA-1 ids.

@@ -25,7 +25,8 @@ describe("flows as the agent's tools", () => {
     const spec = flowToolSpec(tool, new Set(['read_file']));
     expect(spec.name).toBe('make_greeting');
     expect(spec.parameters).toMatchObject({ required: ['person', 'letter_head'] });
-    expect(JSON.stringify(spec.parameters)).toContain('The path of a file on this computer');
+    // (what the file holds, not its path: a run asked for here is confined, and is refused a path)
+    expect((spec.parameters as { properties: Record<string, unknown> }).properties.letter_head).toMatchObject({ description: expect.stringMatching(/^The file's text, or a picture as a data URL/) });
     // A name the agent already has gets flow_ in front.
     expect(flowToolSpec({ ...tool, name: 'read_file' }, new Set(['read_file'])).name).toBe('flow_read_file');
   });

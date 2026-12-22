@@ -7,6 +7,10 @@
  *   - First threshold (`3`): concise gentle reminder to analyze the previous result and vary approach.
  *   - Later thresholds (`5`, `8`): detailed reminder quoting tool name, consecutive count, and
  *     bounded (500-char) canonical argument preview.
+ *
+ * A call whose result is another each time is not a loop: "Next" clicked through a wizard shows a new page at every
+ * click. So a repeat counts only where the result repeats too (`outcome.result`; without one, every repeat counts), until
+ * a run has made nothing but the same few calls for far longer than any wizard has pages ([`FEW_STOP_COUNT`]).
  */
 import type { ToolCall } from './protocol';
 
@@ -75,7 +79,7 @@ function previewArguments(canonical: string, cap: number): string {
 
 export interface RepeatReminder {
   tier: 'gentle' | 'detailed';
-  kind?: 'consecutive' | 'cycle' | 'error-repeat' | 'read-repeat';
+  kind?: 'consecutive' | 'cycle' | 'error-repeat' | 'read-repeat' | 'few-calls';
   hardStop?: boolean;
   count: number;
   toolName: string;
@@ -128,7 +132,12 @@ const STATIC_READ_STOP_COUNT = 10;
 const TARGET_ERROR_WARN_COUNT = 4;
 const TARGET_ERROR_STOP_COUNT = 7;
 
-const RECENT_RING_LIMIT = 20;
+/** Nothing but this many different calls, whatever they gave (a page polled whose words change): told after so many in a row, then stopped. */
+const FEW_KEYS = 4;
+const FEW_WARN_COUNT = 40;
+const FEW_STOP_COUNT = 60;
+
+const RECENT_RING_LIMIT = FEW_STOP_COUNT;
 
 function normalizeErrorSig(text: string): string {
   return text
@@ -187,6 +196,11 @@ function targetScopeOf(call: Pick<ToolCall, 'name' | 'input'>): string {
   return '';
 }
 
+/** Whether two calls gave the same (one whose result is not known is taken to have). */
+function sameResult(a: string | undefined, b: string | undefined): boolean {
+  return a === undefined || b === undefined || a === b;
+}
+
 export class RepeatToolGuard {
   private readonly thresholds: number[];
   private readonly thresholdSet: Set<number>;
@@ -195,10 +209,12 @@ export class RepeatToolGuard {
   private readonly excluded: Set<string>;
   private lastKey = '';
   private count = 0;
-  private recent: Array<{ key: string; name: string; canonical: string }> = [];
+  /** What the consecutive calls gave so far: a result among them is a repeat too (a menu opened and closed in turn). */
+  private lastResults = new Set<string>();
+  private recent: Array<{ key: string; name: string; canonical: string; result?: string }> = [];
   private errorStreaks = new Map<string, number>();
   private targetErrorStreaks = new Map<string, number>();
-  private staticReadStreaks = new Map<string, number>();
+  private staticReadStreaks = new Map<string, { count: number; result?: string }>();
 
   constructor(config: RepeatGuardConfig = {}) {
     const raw = config.thresholds ?? [...REPEAT_GUARD_DEFAULTS.thresholds];
@@ -227,27 +243,45 @@ export class RepeatToolGuard {
   reset(): void {
     this.lastKey = '';
     this.count = 0;
+    this.lastResults.clear();
     this.recent = [];
     this.errorStreaks.clear();
     this.targetErrorStreaks.clear();
     this.staticReadStreaks.clear();
   }
 
+  /** How many calls in a row, up to this one, were at most [`FEW_KEYS`] different ones. */
+  private fewCalls(): number {
+    const keys = new Set<string>();
+    let n = 0;
+    for (let i = this.recent.length - 1; i >= 0; i--) {
+      keys.add(this.recent[i]!.key);
+      if (keys.size > FEW_KEYS) break;
+      n++;
+    }
+    return n;
+  }
+
   /**
    * Observe one executed tool call and return an escalating reminder if a repeat or oscillating cycle threshold was crossed.
+   * `outcome.result`: what the call gave, with what differs from time to time in the same result (its numbers) left out.
    */
-  observe(call: Pick<ToolCall, 'name' | 'input'>, outcome?: { isError?: boolean; errorText?: string; mutated?: boolean }): RepeatReminder | null {
+  observe(call: Pick<ToolCall, 'name' | 'input'>, outcome?: { isError?: boolean; errorText?: string; mutated?: boolean; result?: string }): RepeatReminder | null {
     if (this.excluded.has(call.name)) return null;
     const canonical = canonicalizeArgs(normalizeCallArgsForGuard(call));
     const key = `${call.name}\0${canonical}`;
-    if (key === this.lastKey) {
+    const result = outcome?.result;
+    if (key !== this.lastKey) this.lastResults.clear();
+    const news = result !== undefined && this.lastResults.size > 0 && !this.lastResults.has(result);
+    if (key === this.lastKey && !news) {
       this.count++;
     } else {
       this.lastKey = key;
       this.count = 1;
     }
+    if (result !== undefined) this.lastResults.add(result);
 
-    this.recent.push({ key, name: call.name, canonical });
+    this.recent.push({ key, name: call.name, canonical, ...(result !== undefined ? { result } : {}) });
     if (this.recent.length > RECENT_RING_LIMIT) this.recent.shift();
 
     // Track repeated identical failing calls (across consecutive or intervening read-only calls) BEFORE consecutive threshold checks
@@ -305,8 +339,9 @@ export class RepeatToolGuard {
     // Strictly consecutive identical calls (`readCount === this.count`) are already handled by the consecutive chain above.
     let staticReadReminder: RepeatReminder | null = null;
     if (!outcome?.isError && STATIC_READ_TOOLS.has(call.name)) {
-      const readCount = (this.staticReadStreaks.get(key) ?? 0) + 1;
-      this.staticReadStreaks.set(key, readCount);
+      const before = this.staticReadStreaks.get(key);
+      const readCount = before && sameResult(before.result, result) ? before.count + 1 : 1;
+      this.staticReadStreaks.set(key, { count: readCount, result });
       if (readCount > this.count && (readCount === STATIC_READ_WARN_COUNT || readCount >= STATIC_READ_STOP_COUNT)) {
         staticReadReminder = {
           tier: 'detailed',
@@ -325,6 +360,20 @@ export class RepeatToolGuard {
     }
 
     if (errorReminder?.hardStop) return errorReminder;
+
+    const few = this.fewCalls();
+    if (few === FEW_WARN_COUNT || few >= FEW_STOP_COUNT) {
+      return {
+        tier: 'detailed',
+        kind: 'few-calls',
+        hardStop: few >= FEW_STOP_COUNT,
+        count: few,
+        toolName: call.name,
+        message:
+          `[OAIY] Your last ${few} tool calls were only the same few calls, again and again. ` +
+          `If you are waiting for something, stop and say what for; if you are going through something long, do it in one step (code_run) or say how far you came.`,
+      };
+    }
 
     // 1. Exact consecutive identical calls (`A, A, A, ...`). Hard-stop once `hardStopThreshold` is reached so
     //    loops never go silent past the last reminder threshold.
@@ -367,7 +416,7 @@ export class RepeatToolGuard {
         const start = n - (cycles + 1) * period;
         let match = true;
         for (let i = 0; i < period; i++) {
-          if (this.recent[start + i]!.key !== tail[i]!.key) {
+          if (this.recent[start + i]!.key !== tail[i]!.key || !sameResult(this.recent[start + i]!.result, tail[i]!.result)) {
             match = false;
             break;
           }

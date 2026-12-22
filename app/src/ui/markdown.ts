@@ -1,28 +1,70 @@
 import { escapeHtml } from './dom';
 
+/** Whether the project has a file at `path` ('src/index.html'): a link to one is a button that opens it. */
+export type IsFile = (path: string) => boolean;
+
 /**
  * Enough Markdown for chat replies: fenced code (with its language and a Copy
- * button), inline code, bold, italics, headings, lists, tables, quotes, rules
- * and links. Everything is escaped first, so a reply can never inject markup:
- * the only tags are the ones written here, and links go only to http(s).
- * The Copy buttons are wired by the chat (one listener for the log), not by
- * anything in this HTML.
+ * button), inline code, bold, italics, words struck out, headings, lists,
+ * tables, quotes, rules and links. Everything is escaped first, so a reply can
+ * never inject markup: the only tags are the ones written here, and links go
+ * only to http(s). A link to a file `isFile` knows is a button that carries its
+ * path, never an address. The buttons (Copy, a file's) are wired by the chat
+ * (one listener for the log), not by anything in this HTML.
  */
-export function renderMarkdown(source: string, finished = false): string {
-  const parts = source.split(/```/);
+export function renderMarkdown(source: string, finished = false, isFile?: IsFile): string {
+  // (code and links are kept aside under NUL marks while a line is drawn: none of the reply's own)
+  const text = source.replace(/\u0000/g, '');
   let html = '';
-  parts.forEach((part, i) => {
-    if (i % 2 === 1) {
-      const newline = part.indexOf('\n');
-      const lang = newline > 0 ? part.slice(0, newline).trim() : '';
-      const code = newline >= 0 ? part.slice(newline + 1) : part;
-      // (a block left open is still being written, unless the reply is `finished`: stopped part way, it is whole as it is)
-      html += codeBlock(lang, code.replace(/\n$/, ''), !finished && i === parts.length - 1);
-      return;
-    }
-    html += blocks(escapeHtml(part).split('\n'));
-  });
+  let at = 0;
+  const prose = (to: number) => {
+    html += blocks(escapeHtml(text.slice(at, to)).split('\n'), isFile);
+  };
+  for (;;) {
+    const fence = nextFence(text, at);
+    if (!fence) break;
+    prose(fence.start);
+    // (a block left open is still being written, unless the reply is `finished`: stopped part way, it is whole as it is)
+    html += codeBlock(fence.lang, fence.code, fence.end === null && !finished);
+    if (fence.end === null) return html;
+    at = fence.end;
+  }
+  prose(text.length);
   return html;
+}
+
+/**
+ * The next fenced block from `from`: three backticks or more, up to a line that ends with as many or more (a file with
+ * code in it, shown in four, is one block), or on the same line. Backticks that start a line close it too when the
+ * reply goes on after them ("``` Then run it."), but not when a language does (a block inside it opens there). `end` is
+ * null for one left open.
+ */
+function nextFence(text: string, from: number): { start: number; lang: string; code: string; end: number | null } | null {
+  const open = /`{3,}/g;
+  open.lastIndex = from;
+  const found = open.exec(text);
+  if (!found) return null;
+  const start = found.index;
+  const inside = start + found[0].length;
+  const newline = text.indexOf('\n', inside);
+  const close = new RegExp(`\`{${found[0].length},}`, 'g');
+  close.lastIndex = inside;
+  const next = close.exec(text);
+  if (next && (newline < 0 || next.index < newline)) return { start, lang: '', code: text.slice(inside, next.index), end: next.index + next[0].length };
+  if (newline < 0) return { start, lang: '', code: text.slice(inside), end: null };
+  const lang = text.slice(inside, newline).trim();
+  // A block written further in (under a list's item): its lines are drawn from where it starts.
+  const indent = /^[ \t]*$/.test(text.slice(text.lastIndexOf('\n', start - 1) + 1, start)) ? start - text.lastIndexOf('\n', start - 1) - 1 : 0;
+  const lines = (code: string) => (indent ? code.replace(new RegExp(`^[ \\t]{1,${indent}}`, 'gm'), '') : code);
+  for (let run = next; run; run = close.exec(text)) {
+    const end = run.index + run[0].length;
+    const line = text.lastIndexOf('\n', run.index - 1);
+    const alone = /^[ \t]*$/.test(text.slice(line + 1, run.index));
+    const eol = text.indexOf('\n', end);
+    const rest = text.slice(end, eol < 0 ? text.length : eol);
+    if (/^[ \t\r]*$/.test(rest) || (alone && /^(?:[ \t]|[^\w{])/.test(rest))) return { start, lang, code: lines(text.slice(newline + 1, alone ? line : run.index)), end };
+  }
+  return { start, lang, code: lines(text.slice(newline + 1).replace(/\n$/, '')), end: null };
 }
 
 /** A fenced block: its language and a Copy button over the code (`open`: still being written). */
@@ -31,8 +73,8 @@ function codeBlock(lang: string, code: string, open: boolean): string {
   return `<div class="code-block${open ? ' writing' : ''}"><div class="code-head"><span class="code-lang">${escapeHtml(label || 'code')}</span><button type="button" class="code-copy" title="Copy the code" aria-label="Copy the code">Copy</button></div><pre class="code"${label ? ` data-lang="${escapeHtml(label)}"` : ''}><code>${escapeHtml(code)}</code></pre></div>`;
 }
 
-/** A table's separator row: `|---|:--:|`. */
-const SEPARATOR = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/;
+/** A table's separator row: `|---|:--:|`. (The spaces after a bar go with it: a long run of them is read once, not in every way it can be split.) */
+const SEPARATOR = /^\s*(?:\|\s*)?:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*(?:\|\s*)?$/;
 
 function cells(row: string): string[] {
   let line = row.trim();
@@ -42,7 +84,8 @@ function cells(row: string): string[] {
 }
 
 /** Escaped lines as blocks: paragraphs, lists (nested ones too), headings, tables, quotes and rules. */
-function blocks(lines: string[]): string {
+function blocks(lines: string[], isFile?: IsFile): string {
+  const inline = (text: string) => inlineOf(text, isFile);
   let html = '';
   // The lists open, outermost first, each with how far its items are indented; the last item of each is open too
   // (a list nested in it goes inside it).
@@ -96,8 +139,9 @@ function blocks(lines: string[]): string {
       continue;
     }
     closeList();
-    const heading = /^(#{1,4}) (.*)$/.exec(raw);
-    if (heading) html += `<h${heading[1].length + 2}>${inline(heading[2])}</h${heading[1].length + 2}>`;
+    const heading = /^(#{1,6}) (.*)$/.exec(raw);
+    const level = heading ? Math.min(heading[1].length + 2, 6) : 0;
+    if (heading) html += `<h${level}>${inline(heading[2])}</h${level}>`;
     else if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(raw)) html += '<hr>';
     else if (/^&gt; ?/.test(raw)) html += `<blockquote>${inline(raw.replace(/^&gt; ?/, ''))}</blockquote>`;
     else if (raw.trim()) html += `<p>${inline(raw)}</p>`;
@@ -106,35 +150,63 @@ function blocks(lines: string[]): string {
   return html;
 }
 
-/** Inline code is kept as it is; bold, italics and links apply to the rest. */
-function inline(text: string): string {
-  return text
-    .split(/(`[^`]+`)/)
-    .map((piece, i) => (i % 2 === 1 ? `<code>${piece.slice(1, -1)}</code>` : emphasis(piece)))
-    .join('');
+/** `[words](where)`. (One never closed is matched as well, and left as it is: what is in it is read once, however often a reply repeats itself.) */
+const LINK = /\[([^[\]]+)\]\(([^)\s\u0000]+)(\)?)/g;
+
+/** Inline code is kept as it is, and links as they are written; bold, italics and struck out words apply around them. */
+function inlineOf(text: string, isFile?: IsFile): string {
+  const kept: string[] = [];
+  const keep = (html: string) => `\u0000${kept.push(html) - 1}\u0000`;
+  const marked = text
+    .replace(/`([^`]+)`/g, (_, code: string) => keep(`<code>${code}</code>`))
+    .replace(LINK, (written, label: string, to: string, closed: string) => {
+      if (!closed) return written;
+      if (/^https?:\/\//.test(to)) return keep(`<a href="${to}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+      const path = isFile ? projectPath(to) : null;
+      return path && isFile!(path) ? keep(`<button type="button" class="file-link" data-path="${escapeHtml(path)}" title="Open ${escapeHtml(path)}">${label}</button>`) : written;
+    });
+  const drawn = emphasis(marked);
+  // (a link's label can hold code, kept before it)
+  const put = (html: string): string => html.replace(/\u0000(\d+)\u0000/g, (_, i: string) => put(kept[Number(i)]));
+  return put(drawn);
+}
+
+/** The path in the project an (escaped) link target names, without where in the file it points, or null when it names none. */
+function projectPath(target: string): string | null {
+  let path = target
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, '&')
+    .replace(/#.*$/, '')
+    .replace(/(?::\d+){1,2}$/, '')
+    .replace(/^(?:\.\/)+|^\//, '');
+  // (a space in a link is written %20; what it names is judged as it reads then)
+  try {
+    path = decodeURIComponent(path);
+  } catch {
+    /* a name with a % of its own */
+  }
+  // (an address of another kind, a drive, a way out of the project)
+  if (!path || /[:\\]/.test(path) || path.startsWith('/') || path.split('/').includes('..')) return null;
+  return path;
 }
 
 function emphasis(text: string): string {
-  // Links written as links first, kept aside, then an address written bare becomes one too.
-  const links: string[] = [];
-  const kept = text.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, (_, label: string, url: string) => {
-    links.push(`<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`);
-    return `\u0000${links.length - 1}\u0000`;
-  });
-  return kept
+  return text
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
     .replace(/(^|\W)\*([^*\s][^*]*)\*(?=\W|$)/g, '$1<em>$2</em>')
+    .replace(/~~([^~\s](?:[^~]*[^~\s])?)~~/g, '<del>$1</del>')
     .replace(BARE_URL, (url) => {
       // (the text is escaped: an address ends where a quote or a bracket written around it starts)
       const end = url.search(/&(?:quot|#0?39|lt|gt)(?:;|$)/);
       const link = end < 0 ? url : url.slice(0, end);
       return `<a href="${link}" target="_blank" rel="noopener noreferrer">${link}</a>${end < 0 ? '' : url.slice(end)}`;
-    })
-    .replace(/\u0000(\d+)\u0000/g, (_, i: string) => links[Number(i)]);
+    });
 }
 
 /** An address written bare: http(s), up to a space or a tag, its last full stop or comma not part of it. */
-const BARE_URL = /https?:\/\/[^\s<>"']*[^\s<>"'.,;:!?)\]]/g;
+const BARE_URL = /https?:\/\/[^\s<>"'\u0000]*[^\s<>"'\u0000.,;:!?)\]]/g;
 
 /** Text as nodes, its bare addresses as links (a tool's result, which is shown as written). */
 export function linkedText(text: string): Node[] {

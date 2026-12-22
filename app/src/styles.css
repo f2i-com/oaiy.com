@@ -21,8 +21,10 @@
   --accent-2: #8d85ff;
   /* Words in the accent colour: lighter than the accent itself, which is too dark to read on the dark panels. */
   --accent-text: #8d85ff;
+  /* (white words on these, pointed at too: darker than the accent itself, which is too light under small ones) */
   --accent-grad: linear-gradient(135deg, #5d52f0, #3a6cdb);
-  --accent-grad-hover: linear-gradient(135deg, #6d63ff, #4c7ef0);
+  --accent-grad-hover: linear-gradient(135deg, #4b3fe0, #2d5cc6);
+  --badge: #5d52f0;
   --steer-grad: linear-gradient(135deg, #0e94ab, #5d52f0);
   --steer-text: #4ee3f5;
   --on-accent: #fff;
@@ -117,6 +119,7 @@
   --accent-text: #2457e6;
   --accent-grad: #2457e6;
   --accent-grad-hover: #1a44be;
+  --badge: #2457e6;
   --steer-grad: linear-gradient(135deg, #1675b9, #2457e6);
   --steer-text: #0f5d96;
   --on-accent: #fff;
@@ -357,16 +360,19 @@ select.chip:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px
 .combo-detail-icons .way-message { color: var(--cyan); }
 .combo-end { flex: none; display: flex; align-items: center; gap: 6px; }
 .combo-meta { font-family: var(--mono); font-size: 10.5px; color: var(--faint); }
-.combo-badge, .convo-unread { min-width: 18px; padding: 0 5px; border-radius: 999px; background: var(--accent); color: var(--on-accent); font-weight: 700; font-size: 10.5px; line-height: 18px; text-align: center; }
+.combo-badge, .convo-unread { min-width: 18px; padding: 0 5px; border-radius: 999px; background: var(--badge); color: var(--on-accent); font-weight: 700; font-size: 10.5px; line-height: 18px; text-align: center; }
 .combo-check { color: var(--accent-text); }
 .combo-check .icon { width: 14px; height: 14px; }
 .combo-pulse { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
 .combo-option.live .combo-pulse { background: var(--err); box-shadow: var(--glow) var(--err); }
-/* Remove a finished conversation: on hover, or on the option in play (the Delete key does it too). */
+/* Remove a finished conversation: on hover, or on the option in play (the Delete key does it too), in the place of its
+   time and unread count. On a touch screen it is always there, beside them (see hover: none). */
 .combo-remove { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); display: none; place-items: center; width: 24px; height: 24px; padding: 0; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--panel); color: var(--muted); }
 .combo-remove .icon { width: 13px; height: 13px; }
-.combo-option:hover .combo-remove, .combo-option.active .combo-remove { display: grid; }
-.combo-option:hover .combo-end:has(~ .combo-remove), .combo-option.active .combo-end:has(~ .combo-remove) { visibility: hidden; }
+@media (hover: hover) {
+  .combo-option:hover .combo-remove, .combo-option.active .combo-remove { display: grid; }
+  .combo-option:hover .combo-end:has(~ .combo-remove), .combo-option.active .combo-end:has(~ .combo-remove) { visibility: hidden; }
+}
 .combo-remove:hover { color: var(--err); border-color: color-mix(in srgb, var(--err) 45%, var(--border)); background: var(--err-soft); }
 .combo-empty { padding: 18px 14px 20px; text-align: center; color: var(--muted); font-size: 12.5px; }
 .combo-empty[hidden] { display: none; }
@@ -497,7 +503,8 @@ select.chip:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px
 .preview-start h2 { font-size: 22px; font-weight: 650; letter-spacing: -0.035em; margin: 18px 0 6px; }
 .preview-start p { margin: 0; color: var(--muted); font-size: 13.5px; line-height: 1.55; }
 .preview-start-actions { display: flex; align-items: center; justify-content: center; gap: 8px; margin-top: 20px; flex-wrap: wrap; }
-.preview-start-actions button { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; min-height: 38px; padding: 0 13px; }
+/* (named by its place too: OAIY's narrow window takes the height off every button, and these have no padding to stand on) */
+.preview-start .preview-start-actions button { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; min-height: 38px; padding: 0 13px; }
 .preview-art { position: relative; margin: auto; width: 116px; height: 76px; }
 .preview-art-code, .preview-art-window { position: absolute; border: 1px solid color-mix(in srgb, var(--accent-text) 42%, var(--border)); border-radius: 9px; box-shadow: var(--shadow-card); }
 .preview-art-code { left: 3px; top: 3px; width: 77px; height: 54px; display: flex; padding: 9px; background: color-mix(in srgb, var(--accent) 12%, var(--panel)); color: var(--accent-text); transform: rotate(-9deg); }
@@ -777,6 +784,8 @@ kbd { display: inline-block; padding: 1px 6px; border: 1px solid var(--border); 
 .session-picker .combo-button:hover:not(:disabled), .session-picker.open .combo-button { border-color: var(--strong-border); background: var(--panel-2); }
 .convo-avatar { position: relative; display: grid; place-items: center; width: 30px; height: 30px; flex: none; border-radius: 9px; background: var(--primary-soft); color: var(--accent-text); font-size: 12px; font-weight: 700; }
 .convo-avatar .icon { width: 15px; height: 15px; }
+/* (letters on a tint of their own colour: drawn towards the text's, or the light theme's are too pale to read) */
+.convo-initials { color: color-mix(in srgb, currentcolor 70%, var(--text)); }
 .convo-avatar.kind-call { background: color-mix(in srgb, var(--magenta) 15%, transparent); color: var(--magenta); border-radius: 50%; }
 .convo-avatar.kind-sms { background: color-mix(in srgb, var(--cyan) 15%, transparent); color: var(--cyan); border-radius: 50%; }
 .convo-avatar.kind-task { background: color-mix(in srgb, var(--warn) 15%, transparent); color: var(--warn); }
@@ -789,7 +798,7 @@ kbd { display: inline-block; padding: 1px 6px; border: 1px solid var(--border); 
 .convo-name { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; white-space: nowrap; font-size: 13.5px; font-weight: 650; }
 .convo-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .convo-name.working::after { content: ''; flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
-.convo-live { flex: none; padding: 0 6px; border-radius: 999px; background: var(--err-soft); color: var(--err); border: 1px solid color-mix(in srgb, var(--err) 40%, transparent); font-size: 10px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; line-height: 16px; }
+.convo-live { flex: none; padding: 0 6px; border-radius: 999px; background: var(--err-soft); color: color-mix(in srgb, var(--err) 85%, var(--text)); border: 1px solid color-mix(in srgb, var(--err) 40%, transparent); font-size: 10px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; line-height: 16px; }
 .convo-detail { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: var(--muted); }
 .convo-more { flex: none; font-size: 11.5px; color: var(--muted); white-space: nowrap; }
 /* (on a phone, how many others in short, "+2", and no Live tag: the name has the room, and is the last to give way) */
@@ -827,8 +836,8 @@ kbd { display: inline-block; padding: 1px 6px; border: 1px solid var(--border); 
 .avatar .icon { width: 13px; height: 13px; }
 .avatar-agent { background: var(--accent-grad); color: var(--on-accent); box-shadow: var(--glow) color-mix(in srgb, var(--accent) 45%, transparent); }
 .avatar-you { background: var(--panel-2); color: var(--muted); border: 1px solid var(--border); border-radius: 50%; }
-.avatar-caller { background: color-mix(in srgb, var(--magenta) 16%, transparent); color: var(--magenta); border-radius: 50%; }
-.avatar-texter { background: color-mix(in srgb, var(--cyan) 16%, transparent); color: var(--cyan); border-radius: 50%; }
+.avatar-caller { background: color-mix(in srgb, var(--magenta) 16%, transparent); color: color-mix(in srgb, var(--magenta) 70%, var(--text)); border-radius: 50%; }
+.avatar-texter { background: color-mix(in srgb, var(--cyan) 16%, transparent); color: color-mix(in srgb, var(--cyan) 70%, var(--text)); border-radius: 50%; }
 .avatar-flow { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
 .run-body { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding-left: 30px; }
 .run[data-speaker='you'] { align-items: flex-end; }
@@ -890,6 +899,10 @@ kbd { display: inline-block; padding: 1px 6px; border: 1px solid var(--border); 
 :is(.msg.assistant, .plan-review-body) blockquote { margin: 0 0 8px; padding: 2px 0 2px 12px; border-left: 3px solid color-mix(in srgb, var(--accent) 40%, var(--border)); border-radius: 2px; color: var(--muted); }
 :is(.msg.assistant, .plan-review-body) hr { border: 0; border-top: 1px solid var(--border); margin: 12px 0; }
 :is(.msg.assistant, .plan-review-body) a { color: var(--accent-text); text-underline-offset: 2px; }
+/* A link to one of the project's files: a button, read as a link in the sentence it is in. */
+.file-link { display: inline; min-height: 0; height: auto; padding: 0; border: 0; border-radius: 3px; background: none; color: var(--accent-text); font: inherit; text-align: inherit; text-decoration: underline; text-underline-offset: 2px; white-space: normal; overflow-wrap: anywhere; }
+.file-link:hover:not(:disabled) { text-decoration-thickness: 2px; }
+.msg-body del { color: var(--muted); }
 :is(.msg, .plan-review-body) code { font-family: var(--mono); font-size: 0.86em; background: var(--surface-soft); border: 1px solid color-mix(in srgb, var(--border) 75%, transparent); padding: 0.5px 5px; border-radius: 5px; }
 :is(.msg, .plan-review-body) pre code { background: none; border: 0; padding: 0; font-size: inherit; }
 /* Code in the chat wraps: the pane never scrolls sideways. */
@@ -936,6 +949,9 @@ kbd { display: inline-block; padding: 1px 6px; border: 1px solid var(--border); 
 .msg.system.error .retry { background: var(--panel); border-color: color-mix(in srgb, var(--err) 30%, var(--border)); }
 .msg.system .retry .icon { width: 12px; height: 12px; margin: 0; color: inherit; }
 .msg.system.line:has(.retry) { align-items: center; }
+/* (in a narrow pane the button goes under a long note, instead of leaving it a thin column) */
+.msg.system.card:has(.retry) { flex-wrap: wrap; }
+.msg.system.card:has(.retry) pre { flex: 1 1 260px; }
 .tool-result a { color: var(--accent-text); }
 .msg.system.error { color: var(--err); border-color: color-mix(in srgb, var(--err) 35%, var(--border)); background: var(--err-soft); }
 .msg.system.error .icon { color: var(--err); }
@@ -1098,6 +1114,8 @@ details.tool.auto summary .tool-name { font-style: italic; }
 .send-button:hover:not(:disabled) { background: var(--accent-grad-hover); border-color: var(--accent-2); }
 .send-button:disabled { background: var(--surface-soft); border-color: var(--border); color: var(--faint); box-shadow: none; opacity: 1; }
 .send-button[data-mode='stop'] { background: var(--err); border-color: var(--err); color: var(--on-signal); box-shadow: none; }
+/* (still the stop button under the pointer, where the press that sent the message left it) */
+.send-button[data-mode='stop']:hover:not(:disabled) { background: color-mix(in srgb, var(--err) 88%, var(--text)); border-color: var(--err); }
 .send-button[data-mode='stop'] .icon { width: 13px; height: 13px; }
 .chat.dropping::after {
   content: 'Drop files or images to attach';
@@ -1166,6 +1184,7 @@ details.tool.auto summary .tool-name { font-style: italic; }
 @media (pointer: coarse) {
   .chat-compose .attach, .chat-compose .send-button, .chat-examples summary, .chat-setup button.primary { min-height: 44px; }
   .chat-compose .attach, .chat-compose .send-button { min-width: 44px; }
+  .chat .composer-aside button, .chat .plan-mode-banner-exit { height: 34px; padding: 0 14px; }
 }
 .show-earlier { align-self: center; font-size: 12px; font-weight: 550; color: var(--muted); margin: 6px 0 12px; border-radius: 999px; padding: 4px 12px; background: var(--surface-soft); }
 .show-earlier:hover:not(:disabled) { color: var(--text); border-color: var(--strong-border); }
@@ -1283,7 +1302,7 @@ dialog button:not([class]):hover:not(:disabled), .dialog-buttons button:not(.pri
 }
 .steer-pill[hidden] { display: none; }
 
-/* Compact StatsPills strip beneath the composer */
+/* The strip beneath the composer: Compact, and the last step's speeds */
 .composer-stats {
   display: flex;
   flex-wrap: wrap;
@@ -1317,11 +1336,6 @@ button.stat-pill:hover:not(:disabled) {
   border-color: var(--border);
   color: var(--text);
 }
-.stat-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); flex: none; }
-.stat-ctx[data-level='mid'] .stat-dot { background: var(--warn); }
-.stat-ctx[data-level='high'] .stat-dot { background: var(--err); }
-.stat-ctx[data-level='high'] { color: var(--err); }
-.stat-sub { font-family: var(--mono); font-size: 10.5px; color: var(--faint); }
 .stat-key { color: var(--faint); font-size: 11px; }
 .stat-val { font-family: var(--mono); font-size: 11px; font-weight: 600; color: var(--text); }
 .stat-speed[data-fast='true'] .stat-val { color: var(--ok-text); }
@@ -1541,14 +1555,14 @@ button.stat-pill:hover:not(:disabled) {
 .diff-line { display: grid; grid-template-columns: 18px minmax(0, 1fr); padding: 0 12px 0 8px; white-space: pre-wrap; word-break: break-word; }
 .diff-gutter { user-select: none; text-align: center; color: var(--faint); }
 .diff-line.diff-add { background: color-mix(in srgb, var(--ok) 14%, transparent); color: var(--text); }
-.diff-line.diff-add .diff-gutter { color: var(--ok-text); font-weight: 700; }
+.diff-line.diff-add .diff-gutter { color: color-mix(in srgb, var(--ok-text) 80%, var(--text)); font-weight: 700; }
 .diff-line.diff-del { background: color-mix(in srgb, var(--err) 14%, transparent); color: var(--diff-del-text); }
-.diff-line.diff-del .diff-gutter { color: var(--err); font-weight: 700; }
+.diff-line.diff-del .diff-gutter { color: var(--diff-del-text); font-weight: 700; }
 .diff-line.diff-context { color: var(--muted); }
 .diff-truncated, .diff-empty { padding: 7px 12px; font-size: 11.5px; color: var(--faint); font-style: italic; }
 
 /* Plan Mode Pill & Banner, @file & /command Popup, Interactive Question & Plan Review Cards */
-.plan-mode-banner {
+.plan-mode-banner, .composer-aside {
   display: flex;
   align-items: center;
   gap: 7px;
@@ -1559,10 +1573,10 @@ button.stat-pill:hover:not(:disabled) {
   font-size: 11.5px;
   font-weight: 550;
 }
-.plan-mode-banner[hidden] { display: none; }
-.plan-mode-banner-icon { width: 13px; height: 13px; flex: none; }
-.plan-mode-banner-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.plan-mode-banner-exit {
+.plan-mode-banner[hidden], .composer-aside[hidden] { display: none; }
+.plan-mode-banner-icon, .composer-aside-icon { width: 13px; height: 13px; flex: none; }
+.composer-aside-text, .plan-mode-banner-text { flex: 1; min-width: 0; }
+.plan-mode-banner-exit, .composer-aside button {
   height: 20px;
   padding: 0 8px;
   border-radius: 999px;
@@ -1573,7 +1587,7 @@ button.stat-pill:hover:not(:disabled) {
   font-weight: 600;
   cursor: pointer;
 }
-.plan-mode-banner-exit:hover { background: var(--primary-soft); border-color: var(--accent); }
+.plan-mode-banner-exit:hover, .composer-aside button:hover { background: var(--primary-soft); border-color: var(--accent); }
 .plan-pill {
   display: inline-flex;
   align-items: center;
@@ -1606,7 +1620,7 @@ button.stat-pill:hover:not(:disabled) {
   right: 8px;
   bottom: calc(100% + 8px);
   z-index: 40;
-  max-height: min(280px, 42dvh);
+  max-height: min(340px, 42dvh);
   overflow-y: auto;
   padding: 6px;
   border-radius: var(--r-card);
@@ -1649,6 +1663,8 @@ button.stat-pill:hover:not(:disabled) {
   text-align: left;
   cursor: pointer;
 }
+/* (what a command does goes under it where they do not fit beside each other) */
+.mention-item:has(> .mention-desc) { flex-wrap: wrap; row-gap: 1px; }
 .mention-item:hover, .mention-item.active {
   background: var(--primary-soft);
 }
@@ -1695,7 +1711,6 @@ button.stat-pill:hover:not(:disabled) {
 .ask-card.settled, .plan-review-card.settled {
   border-color: var(--border);
   box-shadow: none;
-  opacity: 0.92;
 }
 .ask-card-head, .plan-review-head {
   display: flex;
@@ -1777,7 +1792,6 @@ button.stat-pill:hover:not(:disabled) {
 .ask-opt-rec {
   padding: 1px 6px;
   border-radius: 999px;
-  background: var(--primary-soft);
   color: var(--accent-text);
   border: 1px solid color-mix(in srgb, var(--accent) 34%, transparent);
   font: 700 10px/14px var(--mono);
@@ -1797,6 +1811,8 @@ button.stat-pill:hover:not(:disabled) {
 }
 :where(:root[data-theme='light']) .ask-custom-input { background: var(--input-bg); border-color: var(--strong-border); }
 .ask-custom-input:focus { border-color: var(--accent); box-shadow: var(--ring); }
+/* Answered (or stopped): the field takes no more, and looks it, as the choices above it do. */
+.ask-custom-input:disabled { opacity: 0.5; }
 .ask-card-footer, .plan-review-footer {
   display: flex;
   align-items: center;
@@ -1809,8 +1825,9 @@ button.stat-pill:hover:not(:disabled) {
 .plan-review-footer { flex-direction: column; align-items: stretch; gap: 10px; }
 .plan-review-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .plan-review-body { padding: 14px; max-height: 360px; overflow-y: auto; font-size: 13.5px; line-height: 1.55; }
-.plan-review-body > :first-child { margin-top: 0; }
-.plan-review-body > :last-child { margin-bottom: 0; }
+/* (as specific as what spaces its headings and paragraphs, above: a plan that starts with a heading had a gap over it) */
+.plan-review-card .plan-review-body > :first-child { margin-top: 0; }
+.plan-review-card .plan-review-body > :last-child { margin-bottom: 0; }
 .ask-btn-primary, .ask-btn-ghost {
   height: 32px;
   padding: 0 13px;
@@ -1833,8 +1850,7 @@ button.stat-pill:hover:not(:disabled) {
 @media (hover: none) {
   .tree-row .row-actions { display: inline-flex; }
   .tree-row { height: 34px; }
-  .combo-remove { display: grid; }
-  .combo-option .combo-end:has(~ .combo-remove) { visibility: hidden; }
+  .combo-remove { position: static; transform: none; flex: none; display: grid; width: 34px; height: 34px; min-height: 34px; }
 }
 
 @media (max-width: 1180px) {
@@ -1853,7 +1869,7 @@ button.stat-pill:hover:not(:disabled) {
   /* 16px inputs keep mobile Safari from zooming into a focused field. */
   input, select, textarea, .term-input, .chat-input { font-size: 16px; }
   button { min-height: 36px; }
-  :is(.stat-pill, .deliverable-open, .deliverables-toggle, .deliverables-revert, .plan-mode-banner-exit, .plan-pill, .ask-btn-primary, .ask-btn-ghost, .tool-more, .tool-copy, .tool-spill-open, .preview-link-close, .update-notice .update-later, .flag-button, .msg-act-btn, .editor-tool, .editor-close, .term-clear, .term-toggle, .tree-tool, .tree-filter-clear, .row-actions button.icon, .code-copy, .context-compact-btn, .context-pop-close, .contact-pop-close, .settings-close, .files-toggle) { min-height: 0; }
+  :is(.stat-pill, .deliverable-open, .deliverables-toggle, .deliverables-revert, .plan-mode-banner-exit, .composer-aside button, .file-link, .plan-pill, .ask-btn-primary, .ask-btn-ghost, .tool-more, .tool-copy, .tool-spill-open, .preview-link-close, .update-notice .update-later, .flag-button, .msg-act-btn, .editor-tool, .editor-close, .term-clear, .term-toggle, .tree-tool, .tree-filter-clear, .row-actions button.icon, .code-copy, .context-compact-btn, .context-pop-close, .contact-pop-close, .settings-close, .files-toggle) { min-height: 0; }
   .topbar { position: relative; flex-wrap: nowrap; gap: 6px; padding: 6px 8px; }
   .brand-name { display: none; }
   .brand { margin-right: 0; }
@@ -1894,8 +1910,12 @@ button.stat-pill:hover:not(:disabled) {
   .center-main > * { display: none !important; }
 
   .tabs { display: flex; border-top: 1px solid var(--border); background: var(--panel); padding-bottom: env(safe-area-inset-bottom); }
-  .tabs button { flex: 1; border: none; border-radius: 0; background: transparent; color: var(--muted); padding: 10px 0; min-height: 44px; font-size: 13.5px; font-weight: 600; }
+  .tabs button { position: relative; flex: 1; border: none; border-radius: 0; background: transparent; color: var(--muted); padding: 10px 0; min-height: 44px; font-size: 13.5px; font-weight: 600; }
   .tabs button.active { color: var(--accent-text); box-shadow: inset 0 2px 0 var(--accent); }
+  /* The conversation wants a look while another tab is shown: the agent finished, failed, or asks something. */
+  .tabs button[data-attention]::after { content: ''; position: absolute; top: 5px; left: calc(50% + 20px); width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+  .tabs button[data-attention='problem']::after { background: var(--err); }
+  .tabs button[data-attention='answer']::after { background: var(--warn); }
   .tabs .icon { display: none; }
   :root:not(.in-oaiy) .tabs button { display: flex; justify-content: center; align-items: center; gap: 6px; }
   :root:not(.in-oaiy) .tabs button.active { background: var(--primary-soft); }
@@ -1946,11 +1966,11 @@ button.stat-pill:hover:not(:disabled) {
 @media (max-width: 830px) {
   /* (a flex box, not a grid: the words, hidden at no size, are not a row of their own that pushed the dot to the top,
      and a button's touch height does not stretch the circle into an oval) */
-  .chip.toggle, .chip.on-call { flex: none; width: 30px; height: 30px; min-height: 0; padding: 0; font-size: 0; line-height: 0; display: inline-flex; align-items: center; justify-content: center; }
+  .chip.toggle, .chip.on-call { flex: none; width: 30px; height: 30px; min-height: 0; padding: 0; font-size: 0; line-height: 0; display: inline-flex; align-items: center; justify-content: center; gap: 0; }
   .chip.toggle::before, .chip.on-call::before { margin: 0; width: 8px; height: 8px; }
   /* (the phone's and the internet's: a glyph, its state's dot at its corner, so they are told apart by more than their colour) */
   .chip.toggle { position: relative; }
-  .chip.toggle::before { position: absolute; top: 4px; right: 4px; width: 7px; height: 7px; box-shadow: 0 0 0 1.5px var(--panel); }
+  .chip.toggle::before { position: absolute; z-index: 1; top: 4px; right: 4px; width: 7px; height: 7px; box-shadow: 0 0 0 1.5px var(--panel); }
   .chip.toggle::after { content: ''; flex: none; width: 14px; height: 14px; background: currentColor; -webkit-mask: var(--glyph) center / contain no-repeat; mask: var(--glyph) center / contain no-repeat; }
   .chip.toggle.phone { --glyph: var(--phone-glyph); }
   .chip.toggle.phone.pairing { --glyph: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round'%3E%3Crect x='2' y='4' width='20' height='14' rx='2'/%3E%3Cpath d='M12 18v3m-4 0h8'/%3E%3C/svg%3E"); }
@@ -1975,6 +1995,8 @@ button.stat-pill:hover:not(:disabled) {
   /* (none set up yet: the spark is lit, and the welcome's own button says the words; "Set up AI…" written out here
      left the project one letter of its name) */
   button.chip.model:not([hidden])[data-source='none'] { border-color: var(--accent); background: var(--primary-soft); }
+  /* (the call's chip beside them as well: the project keeps its name, not its picture) */
+  .topbar:has(> .chip.on-call:not([hidden])) .project-icon { display: none; }
 }
 
 /* The preview's banner for errors the running app reported. */
@@ -2203,12 +2225,11 @@ footer.dialog-buttons { flex: none; padding: 12px 22px 16px; border-top: 1px sol
 /* The context meter in the Agent pane's title. */
 .chat-head-tools { margin-left: auto; display: inline-flex; align-items: center; gap: 10px; min-width: 0; }
 /* The meter is a button: behind it, the model's size and what it was sent (out of the conversation). */
-.context-meter { display: inline-flex; align-items: center; gap: 7px; height: 24px; min-height: 0; padding: 0 7px; border: 1px solid transparent; border-radius: var(--r-sm); background: transparent; font: 500 10.5px var(--mono); color: var(--muted); text-transform: none; letter-spacing: 0; font-variant-numeric: tabular-nums; cursor: pointer; }
+.context-meter { display: inline-flex; min-width: 0; align-items: center; gap: 7px; height: 24px; min-height: 0; padding: 0 7px; border: 1px solid transparent; border-radius: var(--r-sm); background: transparent; font: 500 10.5px var(--mono); color: var(--muted); text-transform: none; letter-spacing: 0; font-variant-numeric: tabular-nums; cursor: pointer; }
 .context-meter:hover:not(:disabled), .context-meter[aria-expanded='true'] { border-color: var(--border); background: var(--surface-soft); color: var(--text); }
 .context-meter[hidden] { display: none; }
 .chat-head { position: relative; }
 .context-pop { position: absolute; z-index: 30; top: calc(var(--pane-head) + 4px); right: 10px; width: min(420px, calc(100% - 20px)); max-height: min(65vh, 480px); overflow: auto; display: flex; flex-direction: column; gap: 6px; padding: 12px 14px; border: 1px solid var(--strong-border); border-radius: var(--r-card); background: var(--panel); box-shadow: var(--shadow); color: var(--text); font-size: 12.5px; font-weight: 400; line-height: 1.5; text-transform: none; letter-spacing: 0; }
-.context-pop[data-from='bottom'] { top: auto; left: 10px; right: 10px; margin-left: auto; }
 .context-pop[hidden] { display: none; }
 .context-pop-title { font: 650 10.5px/14px var(--mono); letter-spacing: 0.12em; text-transform: uppercase; color: var(--faint); }
 .context-pop-title:not(:first-child) { margin-top: 8px; }
@@ -2220,7 +2241,9 @@ footer.dialog-buttons { flex: none; padding: 12px 22px 16px; border-top: 1px sol
 .chat-clear .icon { width: 12px; height: 12px; }
 .chat-clear:hover:not(:disabled) { border-color: color-mix(in srgb, var(--err) 45%, var(--border)); background: var(--err-soft); color: var(--err); }
 .chat-clear:disabled { opacity: 0.5; cursor: default; }
-.context-bar { width: 56px; height: 4px; border-radius: 3px; background: var(--border); overflow: hidden; }
+/* (one line in a narrow pane: the bar gives way, not the words) */
+.context-label, .context-text { white-space: nowrap; }
+.context-bar { width: 56px; min-width: 16px; height: 4px; border-radius: 3px; background: var(--border); overflow: hidden; }
 .context-fill { display: block; height: 100%; background: var(--accent); transition: width 300ms ease; }
 .context-meter[data-level='mid'] .context-fill { background: var(--warn); }
 .context-meter[data-level='high'] .context-fill { background: var(--err); }

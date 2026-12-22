@@ -15,7 +15,7 @@ import { icon } from './icons';
 const FOLDED = 'oaiy.terminal.folded';
 
 /** What the input says to type, and, while a command runs, how to stop it. */
-const READY = 'ls, pwd, help';
+const READY = 'Type a command, then press Enter';
 const BUSY = 'Running: Ctrl+C stops it. A command typed now runs next.';
 
 /** The shell's report, with the order its stdout and stderr were written in (runs of [fd, length], oldest first). */

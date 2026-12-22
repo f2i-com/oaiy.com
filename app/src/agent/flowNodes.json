@@ -3,7 +3,8 @@
   "type": "model_3d",
   "name": "3D Model",
   "module": "core-3d",
-  "description": "Make a 3D model (GLB with PBR materials) from a picture of an object, or from a description (a picture is made first). Runs on OAIY's engine (service engine:model3d) or a service you add.",
+  "description": "Make a 3D model (GLB with PBR materials) from a picture of an object, or from a description (a picture is made first). Runs on OAIY's engine or a service you add.",
+  "engine": "engine:model3d",
   "inputs": [
    {
     "id": "image",
@@ -121,6 +122,7 @@
   "name": "AI LLM",
   "module": "core-ai",
   "description": "Send prompts to an LLM (Language Model) and receive generated responses. Supports OpenAI-compatible APIs.",
+  "engine": "engine:llm",
   "inputs": [
    {
     "id": "prompt",
@@ -131,8 +133,48 @@
     "type": "image"
    },
    {
+    "id": "image_1",
+    "type": "image"
+   },
+   {
+    "id": "image_2",
+    "type": "image"
+   },
+   {
+    "id": "image_3",
+    "type": "image"
+   },
+   {
+    "id": "image_4",
+    "type": "image"
+   },
+   {
+    "id": "image_5",
+    "type": "image"
+   },
+   {
+    "id": "image_6",
+    "type": "image"
+   },
+   {
+    "id": "image_7",
+    "type": "image"
+   },
+   {
+    "id": "image_8",
+    "type": "image"
+   },
+   {
+    "id": "image_9",
+    "type": "image"
+   },
+   {
     "id": "video",
     "type": "video"
+   },
+   {
+    "id": "history",
+    "type": "any"
    }
   ],
   "outputs": [
@@ -154,11 +196,19 @@
      "lmstudio",
      "huggingface",
      "custom"
-    ]
+    ],
+    "showIf": {
+     "property": "service",
+     "equals": ""
+    }
    },
    {
     "id": "apiKeyConstant",
-    "type": "string"
+    "type": "string",
+    "showIf": {
+     "property": "service",
+     "equals": ""
+    }
    },
    {
     "id": "headers",
@@ -169,8 +219,7 @@
    {
     "id": "imageInputCount",
     "type": "number",
-    "default": 0,
-    "advanced": true
+    "default": 0
    },
    {
     "id": "videoFrames",
@@ -180,7 +229,11 @@
    },
    {
     "id": "mmprojPath",
-    "type": "filepath"
+    "type": "filepath",
+    "showIf": {
+     "service": "",
+     "provider": "oaiy-local"
+    }
    },
    {
     "id": "systemPrompt",
@@ -188,15 +241,27 @@
    },
    {
     "id": "model",
-    "type": "string"
+    "type": "string",
+    "showIf": {
+     "property": "service",
+     "equals": ""
+    }
    },
    {
     "id": "endpoint",
-    "type": "string"
+    "type": "string",
+    "showIf": {
+     "property": "service",
+     "equals": ""
+    }
    },
    {
     "id": "apiKey",
-    "type": "secret"
+    "type": "secret",
+    "showIf": {
+     "property": "service",
+     "equals": ""
+    }
    },
    {
     "id": "customBodyTemplate",
@@ -222,7 +287,11 @@
      "anthropic",
      "ollama",
      "lmstudio"
-    ]
+    ],
+    "showIf": {
+     "property": "service",
+     "equals": ""
+    }
    },
    {
     "id": "imageFormat",
@@ -363,7 +432,8 @@
   "type": "music_gen",
   "name": "Music Gen",
   "module": "core-audio",
-  "description": "Generate music from a description and optional lyrics: with OAIY's engine (service engine:music), a service you add, or an ACE-Step / HeartMuLa server at API URL.",
+  "description": "Make music from a description, and lyrics if given: with OAIY's engine, a service you add, or an ACE-Step or HeartMuLa server at an API URL.",
+  "engine": "engine:music",
   "inputs": [
    {
     "id": "prompt",
@@ -402,12 +472,16 @@
    {
     "id": "apiUrl",
     "type": "string",
-    "default": "http://127.0.0.1:8766/generate"
+    "default": "http://127.0.0.1:8766/generate",
+    "showIf": {
+     "property": "service",
+     "notStartsWith": "engine:"
+    }
    },
    {
     "id": "prompt",
     "type": "textarea",
-    "default": "pop, energetic, catchy melody, female vocal"
+    "default": "pop, energetic, catchy melody"
    },
    {
     "id": "lyrics",
@@ -421,14 +495,22 @@
    {
     "id": "inferSteps",
     "type": "number",
-    "default": 27,
-    "advanced": true
+    "default": 8,
+    "advanced": true,
+    "showIf": {
+     "property": "service",
+     "notStartsWith": "engine:"
+    }
    },
    {
     "id": "guidanceScale",
     "type": "number",
     "default": 15,
-    "advanced": true
+    "advanced": true,
+    "showIf": {
+     "property": "service",
+     "notStartsWith": "engine:"
+    }
    },
    {
     "id": "seed",
@@ -490,7 +572,8 @@
   "type": "sound_effect",
   "name": "Sound Effect",
   "module": "core-audio",
-  "description": "Make a sound effect (ambience, creatures, machines, actions) from a description, up to 30 seconds. Runs on OAIY's engine or a service you add; service engine:sound is the engine's.",
+  "description": "Make a sound effect (ambience, creatures, machines, actions) from a description, up to 30 seconds. Runs on OAIY's engine or a service you add.",
+  "engine": "engine:sound",
   "inputs": [
    {
     "id": "prompt",
@@ -542,7 +625,8 @@
   "type": "speech_to_text",
   "name": "Speech to Text",
   "module": "core-audio",
-  "description": "Transcribe audio or video to text: with OAIY Voice (service voice:transcribe), a service you add, or a WhisperX server at API URL (word timestamps, speakers).",
+  "description": "Write out what is said in a recording or a video: with OAIY Voice, a service you add, or a WhisperX server at an API URL (word timings, speakers).",
+  "engine": "voice:transcribe",
   "inputs": [
    {
     "id": "media",
@@ -622,7 +706,8 @@
   "type": "text_to_speech",
   "name": "Text to Speech",
   "module": "core-audio",
-  "description": "Convert text to natural speech. Internal mode uses the OAIY DramaBox engine (local, fast, voice cloning). External mode drives any HTTP TTS service (ElevenLabs, OpenAI, Chatterbox, your own). Service engine:speech is OAI",
+  "description": "Turn text into speech: with OAIY's engine (a saved voice, or one described), or a speech service you add (ElevenLabs, OpenAI, Chatterbox, your own).",
+  "engine": "engine:speech",
   "inputs": [
    {
     "id": "text",
@@ -661,7 +746,11 @@
     "default": "external",
     "options": [
      "external"
-    ]
+    ],
+    "showIf": {
+     "property": "service",
+     "equals": ""
+    }
    },
    {
     "id": "internalModel",
@@ -669,32 +758,50 @@
     "default": "dramabox-v1",
     "options": [
      "dramabox-v1"
-    ]
+    ],
+    "showIf": {
+     "provider": "internal"
+    }
    },
    {
     "id": "internalCfgScale",
     "type": "number",
-    "default": 2.5
+    "default": 2.5,
+    "showIf": {
+     "provider": "internal"
+    }
    },
    {
     "id": "internalDurationSeconds",
     "type": "number",
-    "default": 0
+    "default": 0,
+    "showIf": {
+     "provider": "internal"
+    }
    },
    {
     "id": "internalStreaming",
     "type": "boolean",
-    "default": false
+    "default": false,
+    "showIf": {
+     "provider": "internal"
+    }
    },
    {
     "id": "internalFastMode",
     "type": "boolean",
-    "default": false
+    "default": false,
+    "showIf": {
+     "provider": "internal"
+    }
    },
    {
     "id": "internalSeed",
     "type": "number",
-    "default": 0
+    "default": 0,
+    "showIf": {
+     "provider": "internal"
+    }
    },
    {
     "id": "externalPreset",
@@ -706,17 +813,28 @@
      "chatterbox-tts",
      "qwen3-tts",
      "custom"
-    ]
+    ],
+    "showIf": {
+     "provider": "external",
+     "service": ""
+    }
    },
    {
     "id": "externalUrl",
     "type": "string",
-    "default": "https://api.elevenlabs.io/v1/text-to-speech/{{speaker}}"
+    "default": "http://127.0.0.1:8765/tts",
+    "showIf": {
+     "provider": "external",
+     "service": ""
+    }
    },
    {
     "id": "externalApiKeyConstant",
     "type": "string",
-    "default": "ELEVENLABS_API_KEY"
+    "showIf": {
+     "provider": "external",
+     "service": ""
+    }
    },
    {
     "id": "externalMethod",
@@ -725,22 +843,34 @@
     "options": [
      "POST",
      "GET"
-    ]
+    ],
+    "showIf": {
+     "provider": "external",
+     "service": ""
+    }
    },
    {
     "id": "externalHeaders",
     "type": "string",
-    "default": "{\"Content-Type\": \"application/json\", \"xi-api-key\": \"{{apiKey}}\"}"
+    "default": "{\"Content-Type\": \"application/json\"}",
+    "showIf": {
+     "provider": "external",
+     "service": ""
+    }
    },
    {
     "id": "externalBodyTemplate",
     "type": "string",
-    "default": "{\"text\": {{text}}, \"model_id\": \"eleven_multilingual_v2\"}"
+    "default": "{\"text\": {{text}}, \"audio_prompt_path\": {{voiceRefPath}}, \"language_id\": {{language}}}",
+    "showIf": {
+     "provider": "external",
+     "service": ""
+    }
    },
    {
     "id": "externalResponseType",
     "type": "select",
-    "default": "binary_mp3",
+    "default": "file_path",
     "options": [
      "binary_mp3",
      "binary_wav",
@@ -748,11 +878,20 @@
      "base64_wav",
      "url",
      "file_path"
-    ]
+    ],
+    "showIf": {
+     "provider": "external",
+     "service": ""
+    }
    },
    {
     "id": "externalResponsePath",
-    "type": "string"
+    "type": "string",
+    "default": "audio_path",
+    "showIf": {
+     "provider": "external",
+     "service": ""
+    }
    },
    {
     "id": "description",
@@ -837,11 +976,25 @@
    },
    {
     "id": "selector",
-    "type": "string"
+    "type": "string",
+    "showIf": {
+     "property": "action",
+     "in": [
+      "click",
+      "type",
+      "scroll",
+      "wait",
+      "screenshot"
+     ]
+    }
    },
    {
     "id": "text",
-    "type": "string"
+    "type": "string",
+    "showIf": {
+     "property": "action",
+     "equals": "type"
+    }
    },
    {
     "id": "scrollTo",
@@ -851,7 +1004,11 @@
      "bottom",
      "top",
      "selector"
-    ]
+    ],
+    "showIf": {
+     "property": "action",
+     "equals": "scroll"
+    }
    },
    {
     "id": "format",
@@ -860,37 +1017,65 @@
     "options": [
      "png",
      "jpeg"
-    ]
+    ],
+    "showIf": {
+     "property": "action",
+     "equals": "screenshot"
+    }
    },
    {
     "id": "fullPage",
     "type": "boolean",
-    "default": false
+    "default": false,
+    "showIf": {
+     "property": "action",
+     "equals": "screenshot"
+    }
    },
    {
     "id": "savePath",
     "type": "string",
-    "advanced": true
+    "advanced": true,
+    "showIf": {
+     "property": "action",
+     "equals": "screenshot"
+    }
    },
    {
     "id": "quality",
     "type": "number",
     "default": 80,
-    "advanced": true
+    "advanced": true,
+    "showIf": {
+     "property": "action",
+     "equals": "screenshot"
+    }
    },
    {
     "id": "domain",
-    "type": "string"
+    "type": "string",
+    "showIf": {
+     "property": "action",
+     "equals": "get_cookies"
+    }
    },
    {
     "id": "cookies",
     "type": "textarea",
-    "default": "[]"
+    "default": "[]",
+    "showIf": {
+     "property": "action",
+     "equals": "set_cookies"
+    }
    },
    {
     "id": "merge",
     "type": "boolean",
-    "default": true
+    "default": true,
+    "showIf": {
+     "property": "action",
+     "equals": "set_cookies"
+    }
    },
    {
     "id": "timeoutMs",
@@ -941,56 +1126,112 @@
    },
    {
     "id": "selector",
-    "type": "string"
+    "type": "string",
+    "showIf": {
+     "property": "type",
+     "in": [
+      "text",
+      "links",
+      "images",
+      "selector"
+     ]
+    }
    },
    {
     "id": "pattern",
-    "type": "string"
+    "type": "string",
+    "showIf": {
+     "property": "type",
+     "in": [
+      "regex",
+      "jsonpath"
+     ]
+    }
    },
    {
     "id": "attribute",
     "type": "string",
-    "default": "text"
+    "default": "text",
+    "showIf": {
+     "property": "type",
+     "equals": "selector"
+    }
    },
    {
     "id": "script",
     "type": "textarea",
-    "default": "(() => ({ title: document.title, url: location.href }))()"
+    "default": "(() => ({ title: document.title, url: location.href }))()",
+    "showIf": {
+     "property": "type",
+     "equals": "evaluate"
+    }
    },
    {
     "id": "region",
     "type": "string",
-    "default": "GENERIC"
+    "default": "GENERIC",
+    "showIf": {
+     "property": "type",
+     "equals": "phones"
+    }
    },
    {
     "id": "max",
     "type": "number",
     "default": 0,
-    "advanced": true
+    "advanced": true,
+    "showIf": {
+     "property": "type",
+     "in": [
+      "links",
+      "images",
+      "emails",
+      "phones"
+     ]
+    }
    },
    {
     "id": "maxLength",
     "type": "number",
-    "default": 10000,
-    "advanced": true
+    "default": 0,
+    "advanced": true,
+    "showIf": {
+     "property": "type",
+     "in": [
+      "text",
+      "html"
+     ]
+    }
    },
    {
     "id": "sameOriginOnly",
     "type": "boolean",
     "default": false,
-    "advanced": true
+    "advanced": true,
+    "showIf": {
+     "property": "type",
+     "equals": "links"
+    }
    },
    {
     "id": "minSize",
     "type": "number",
     "default": 0,
-    "advanced": true
+    "advanced": true,
+    "showIf": {
+     "property": "type",
+     "equals": "images"
+    }
    },
    {
     "id": "paletteSize",
     "type": "number",
     "default": 5,
-    "advanced": true
+    "advanced": true,
+    "showIf": {
+     "property": "type",
+     "equals": "colors"
+    }
    }
   ]
  },
@@ -1096,7 +1337,16 @@
    },
    {
     "id": "body",
-    "type": "textarea"
+    "type": "textarea",
+    "showIf": {
+     "property": "method",
+     "in": [
+      "POST",
+      "PUT",
+      "PATCH",
+      "DELETE"
+     ]
+    }
    },
    {
     "id": "bodyType",
@@ -1107,7 +1357,16 @@
      "json",
      "form_urlencoded",
      "raw"
-    ]
+    ],
+    "showIf": {
+     "property": "method",
+     "in": [
+      "POST",
+      "PUT",
+      "PATCH",
+      "DELETE"
+     ]
+    }
    },
    {
     "id": "responseFormat",
@@ -1158,17 +1417,29 @@
    {
     "id": "headless",
     "type": "boolean",
-    "default": true
+    "default": true,
+    "showIf": {
+     "property": "mode",
+     "equals": "chromium"
+    }
    },
    {
     "id": "profile",
     "type": "string",
-    "default": "default"
+    "default": "default",
+    "showIf": {
+     "property": "mode",
+     "equals": "chromium"
+    }
    },
    {
     "id": "persistProfile",
     "type": "boolean",
-    "default": false
+    "default": false,
+    "showIf": {
+     "property": "mode",
+     "equals": "chromium"
+    }
    },
    {
     "id": "userAgent",
@@ -1177,12 +1448,20 @@
    {
     "id": "viewportWidth",
     "type": "number",
-    "default": 1365
+    "default": 1365,
+    "showIf": {
+     "property": "mode",
+     "equals": "chromium"
+    }
    },
    {
     "id": "viewportHeight",
     "type": "number",
-    "default": 900
+    "default": 900,
+    "showIf": {
+     "property": "mode",
+     "equals": "chromium"
+    }
    },
    {
     "id": "blockResources",
@@ -1195,7 +1474,11 @@
      "stylesheet",
      "script"
     ],
-    "advanced": true
+    "advanced": true,
+    "showIf": {
+     "property": "mode",
+     "equals": "chromium"
+    }
    },
    {
     "id": "headers",
@@ -1217,7 +1500,11 @@
     "id": "stealth",
     "type": "boolean",
     "default": false,
-    "advanced": true
+    "advanced": true,
+    "showIf": {
+     "property": "mode",
+     "equals": "chromium"
+    }
    },
    {
     "id": "impersonate",
@@ -1227,7 +1514,11 @@
      "chrome131",
      "chrome124"
     ],
-    "advanced": true
+    "advanced": true,
+    "showIf": {
+     "property": "mode",
+     "equals": "http"
+    }
    }
   ]
  },
@@ -1361,8 +1652,9 @@
    {
     "id": "contentType",
     "type": "select",
-    "default": "base64",
+    "default": "auto",
     "options": [
+     "auto",
      "base64",
      "text"
     ]
@@ -1378,7 +1670,7 @@
   "type": "text_chunker",
   "name": "Text Chunker",
   "module": "core-filesystem",
-  "description": "Split text, JSON arrays, CSV, or lines into batches. Auto-detects type from file extension (.json, .csv, .txt). Supports streaming 100MB+ files.",
+  "description": "Split text into chunks, or a JSON list, CSV rows or lines into batches. Supports streaming 100MB+ files.",
   "inputs": [
    {
     "id": "text",
@@ -1395,8 +1687,9 @@
    {
     "id": "contentType",
     "type": "select",
-    "default": "raw",
+    "default": "auto",
     "options": [
+     "auto",
      "raw",
      "json_array",
      "csv",
@@ -1407,6 +1700,11 @@
     "id": "chunkSize",
     "type": "number",
     "default": 1000
+   },
+   {
+    "id": "batchSize",
+    "type": "number",
+    "default": 1
    },
    {
     "id": "overlap",
@@ -1431,6 +1729,10 @@
   "module": "core-flow-control",
   "description": "Branch workflow based on a condition.",
   "inputs": [
+   {
+    "id": "input",
+    "type": "any"
+   },
    {
     "id": "value",
     "type": "any"
@@ -1477,6 +1779,14 @@
    {
     "id": "input",
     "type": "any"
+   },
+   {
+    "id": "loop",
+    "type": "any"
+   },
+   {
+    "id": "stop",
+    "type": "any"
    }
   ],
   "outputs": [
@@ -1485,7 +1795,36 @@
     "type": "array"
    }
   ],
-  "properties": []
+  "properties": [
+   {
+    "id": "stopCondition",
+    "type": "select",
+    "default": "none",
+    "options": [
+     "none",
+     "contains",
+     "equals",
+     "starts_with",
+     "json_field"
+    ]
+   },
+   {
+    "id": "stopField",
+    "type": "string",
+    "showIf": {
+     "property": "stopCondition",
+     "equals": "json_field"
+    }
+   },
+   {
+    "id": "stopValue",
+    "type": "string",
+    "showIf": {
+     "property": "stopCondition",
+     "notEquals": "none"
+    }
+   }
+  ]
  },
  {
   "type": "loop_start",
@@ -1496,6 +1835,10 @@
    {
     "id": "array",
     "type": "array"
+   },
+   {
+    "id": "count",
+    "type": "any"
    }
   ],
   "outputs": [
@@ -1506,6 +1849,10 @@
    {
     "id": "index",
     "type": "number"
+   },
+   {
+    "id": "loop",
+    "type": "any"
    }
   ],
   "properties": [
@@ -1676,11 +2023,19 @@
   "description": "Execute another workflow as a subflow.",
   "inputs": [
    {
+    "id": "input_0",
+    "type": "any"
+   },
+   {
     "id": "input",
     "type": "any"
    }
   ],
   "outputs": [
+   {
+    "id": "output",
+    "type": "any"
+   },
    {
     "id": "default",
     "type": "any"
@@ -1697,7 +2052,8 @@
   "type": "background_removal",
   "name": "Remove Background",
   "module": "core-image",
-  "description": "Cut the subject out of a picture: the same picture with its background made transparent (PNG). Runs on OAIY's engine (BiRefNet) or a service you add; service engine:background is the engine's.",
+  "description": "Cut the subject out of a picture: the same picture with its background made transparent (PNG). Runs on OAIY's engine or a service you add.",
+  "engine": "engine:background",
   "inputs": [
    {
     "id": "image",
@@ -1725,11 +2081,28 @@
   "type": "image_gen",
   "name": "Image Gen",
   "module": "core-image",
-  "description": "Generate images using ComfyUI or other local image APIs.",
+  "description": "Make a picture from a prompt, or edit the pictures it is given: with OAIY's engine (its default picture model, or one you pick) or a service you add.",
+  "engine": "engine:image",
   "inputs": [
    {
     "id": "prompt",
     "type": "string"
+   },
+   {
+    "id": "image_0",
+    "type": "image"
+   },
+   {
+    "id": "image_1",
+    "type": "image"
+   },
+   {
+    "id": "image_2",
+    "type": "image"
+   },
+   {
+    "id": "image_3",
+    "type": "image"
    }
   ],
   "outputs": [
@@ -1749,15 +2122,27 @@
    },
    {
     "id": "endpoint",
-    "type": "string"
+    "type": "string",
+    "showIf": {
+     "property": "service",
+     "equals": ""
+    }
    },
    {
     "id": "model",
-    "type": "string"
+    "type": "string",
+    "showIf": {
+     "property": "service",
+     "equals": ""
+    }
    },
    {
     "id": "apiKeyConstant",
-    "type": "string"
+    "type": "string",
+    "showIf": {
+     "property": "service",
+     "equals": ""
+    }
    },
    {
     "id": "apiFormat",
@@ -1765,70 +2150,11 @@
     "options": [
      "comfyui",
      "openai"
-    ]
-   },
-   {
-    "id": "wan2gpModel",
-    "type": "select",
-    "options": [
-     "qwen",
-     "flux2_klein_4b",
-     "flux2_klein_9b",
-     "z_image"
-    ]
-   },
-   {
-    "id": "wan2gpVram",
-    "type": "select",
-    "default": "auto",
-    "options": [
-     "auto",
-     "6",
-     "8",
-     "10",
-     "12",
-     "16",
-     "24"
-    ]
-   },
-   {
-    "id": "wan2gpResolution",
-    "type": "select",
-    "default": "1024x1024",
-    "options": [
-     "1024x1024",
-     "1280x720",
-     "720x1280",
-     "1024x576",
-     "576x1024",
-     "832x624",
-     "624x832",
-     "512x512"
-    ]
-   },
-   {
-    "id": "wan2gpSteps",
-    "type": "number",
-    "default": 4
-   },
-   {
-    "id": "wan2gpSampler",
-    "type": "select",
-    "default": "lightning",
-    "options": [
-     "default",
-     "lightning"
-    ]
-   },
-   {
-    "id": "wan2gpSeed",
-    "type": "number",
-    "default": -1
-   },
-   {
-    "id": "wan2gpRandomSeed",
-    "type": "boolean",
-    "default": true
+    ],
+    "showIf": {
+     "property": "service",
+     "equals": ""
+    }
    },
    {
     "id": "negativePrompt",
@@ -1845,9 +2171,22 @@
     "default": 1024
    },
    {
+    "id": "matchPicture",
+    "type": "boolean",
+    "default": false,
+    "showIf": {
+     "property": "service",
+     "startsWith": "engine:"
+    }
+   },
+   {
     "id": "steps",
     "type": "number",
-    "default": 20
+    "default": 20,
+    "showIf": {
+     "property": "service",
+     "notStartsWith": "engine:"
+    }
    },
    {
     "id": "seed",
@@ -1856,7 +2195,8 @@
    {
     "id": "release",
     "type": "boolean",
-    "default": false
+    "default": false,
+    "advanced": true
    },
    {
     "id": "imageInputCount",
@@ -1866,12 +2206,14 @@
    {
     "id": "maxImageDimension",
     "type": "number",
-    "default": 0
+    "default": 0,
+    "advanced": true
    },
    {
     "id": "maxImageSizeKB",
     "type": "number",
-    "default": 0
+    "default": 0,
+    "advanced": true
    }
   ]
  },
@@ -1945,7 +2287,7 @@
    {
     "id": "quality",
     "type": "number",
-    "default": 95,
+    "default": 90,
     "advanced": true
    }
   ]
@@ -1954,7 +2296,8 @@
   "type": "image_upscale",
   "name": "Upscale Image",
   "module": "core-image",
-  "description": "Make a picture two or four times larger with its detail restored (PNG). Runs on OAIY's engine (Real-ESRGAN) or a service you add; service engine:upscale is the engine's.",
+  "description": "Make a picture two or four times larger with its detail restored (PNG). Runs on OAIY's engine or a service you add.",
+  "engine": "engine:upscale",
   "inputs": [
    {
     "id": "image",
@@ -2092,7 +2435,7 @@
    {
     "id": "includePatterns",
     "type": "string",
-    "default": "*.png, *.jpg, *.jpeg"
+    "default": "*"
    },
    {
     "id": "recursive",
@@ -2102,7 +2445,7 @@
    {
     "id": "maxFiles",
     "type": "number",
-    "default": 100
+    "default": 1000
    }
   ]
  },
@@ -2168,7 +2511,7 @@
   "type": "service_call",
   "name": "Service Call",
   "module": "core-service",
-  "description": "Call a local HTTP service with a templated request body. The connected input is substituted into the body template; the response is parsed and an optional path extracts the field you want.",
+  "description": "Calls one of your services (a model or a program) with what comes in, and gives on its answer.",
   "inputs": [
    {
     "id": "input",
@@ -2282,9 +2625,41 @@
    {
     "id": "input",
     "type": "any"
+   },
+   {
+    "id": "input2",
+    "type": "any"
+   },
+   {
+    "id": "input3",
+    "type": "any"
+   },
+   {
+    "id": "input4",
+    "type": "any"
+   },
+   {
+    "id": "input5",
+    "type": "any"
+   },
+   {
+    "id": "input6",
+    "type": "any"
+   },
+   {
+    "id": "input7",
+    "type": "any"
+   },
+   {
+    "id": "input8",
+    "type": "any"
    }
   ],
   "outputs": [
+   {
+    "id": "output",
+    "type": "any"
+   },
    {
     "id": "default",
     "type": "any"
@@ -2319,7 +2694,7 @@
    {
     "id": "key",
     "type": "string",
-    "default": "my_value"
+    "default": "default"
    },
    {
     "id": "operation",
@@ -2416,35 +2791,6 @@
     "id": "filename",
     "type": "string",
     "default": "mixed_video"
-   }
-  ]
- },
- {
-  "type": "extend_videos",
-  "name": "Extend Videos",
-  "module": "core-video",
-  "description": "Extend videos to match target durations by freezing the last frame. Use this to sync video with TTS narration.",
-  "inputs": [
-   {
-    "id": "videos",
-    "type": "array"
-   },
-   {
-    "id": "durations",
-    "type": "array"
-   }
-  ],
-  "outputs": [
-   {
-    "id": "videos",
-    "type": "array"
-   }
-  ],
-  "properties": [
-   {
-    "id": "filename",
-    "type": "string",
-    "default": "extended_video"
    }
   ]
  },
@@ -2734,7 +3080,8 @@
   "type": "video_gen",
   "name": "Video Gen",
   "module": "core-video",
-  "description": "Generate videos with OAIY's engine (service engine:video; a start picture on Image), ComfyUI workflows or other local video APIs.",
+  "description": "Make a video from a prompt, and a start picture if given: with OAIY's engine, a ComfyUI workflow or another local video service.",
+  "engine": "engine:video",
   "inputs": [
    {
     "id": "prompt",
@@ -2743,6 +3090,10 @@
    {
     "id": "image",
     "type": "image"
+   },
+   {
+    "id": "image_0",
+    "type": "any"
    },
    {
     "id": "image_end",
@@ -2781,28 +3132,28 @@
     "default": "comfyui",
     "options": [
      "comfyui"
-    ]
+    ],
+    "showIf": {
+     "property": "service",
+     "equals": ""
+    }
    },
    {
     "id": "wan2gpModel",
-    "type": "select",
-    "default": "ltx2_22B_distilled",
-    "options": [
-     "ltx2_22B_distilled",
-     "ltx2_22B",
-     "ltx2_19B",
-     "t2v",
-     "t2v_1.3B",
-     "i2v",
-     "i2v_720p",
-     "t2v_2_2",
-     "hunyuan_t2v"
-    ]
+    "type": "string",
+    "showIf": {
+     "property": "service",
+     "notStartsWith": "engine:"
+    }
    },
    {
     "id": "wan2gpDuration",
     "type": "number",
-    "default": 5
+    "default": 5,
+    "showIf": {
+     "property": "service",
+     "notStartsWith": "engine:"
+    }
    },
    {
     "id": "wan2gpResolution",
@@ -2821,16 +3172,28 @@
      "1440x2160",
      "1440x1440",
      "2688x1152"
-    ]
+    ],
+    "showIf": {
+     "property": "service",
+     "notStartsWith": "engine:"
+    }
    },
    {
     "id": "wan2gpSteps",
     "type": "number",
-    "default": 8
+    "default": 8,
+    "showIf": {
+     "property": "service",
+     "notStartsWith": "engine:"
+    }
    },
    {
     "id": "endpoint",
-    "type": "string"
+    "type": "string",
+    "showIf": {
+     "property": "service",
+     "equals": ""
+    }
    },
    {
     "id": "comfyWorkflow",
@@ -2867,22 +3230,38 @@
    {
     "id": "comfyFrameCount",
     "type": "number",
-    "default": null
+    "default": null,
+    "showIf": {
+     "property": "service",
+     "notStartsWith": "engine:"
+    }
    },
    {
     "id": "comfyWidth",
     "type": "number",
-    "default": null
+    "default": null,
+    "showIf": {
+     "property": "service",
+     "notStartsWith": "engine:"
+    }
    },
    {
     "id": "comfyHeight",
     "type": "number",
-    "default": null
+    "default": null,
+    "showIf": {
+     "property": "service",
+     "notStartsWith": "engine:"
+    }
    },
    {
     "id": "comfyFrameRate",
     "type": "number",
-    "default": null
+    "default": null,
+    "showIf": {
+     "property": "service",
+     "notStartsWith": "engine:"
+    }
    }
   ]
  },
@@ -2986,7 +3365,7 @@
    {
     "id": "filename",
     "type": "string",
-    "default": "video"
+    "default": "output_video"
    },
    {
     "id": "format",

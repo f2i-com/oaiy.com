@@ -781,6 +781,79 @@ describe('a task stopped, and the list of conversations', () => {
     expect(await sessions.task('Nightly', 'Summarise the day')).toBe('second answer');
   });
 
+  it('a task its flow no longer waits for is stopped, or never begun, and the others are done', async () => {
+    const store = fakeProject();
+    const begun: string[] = [];
+    const makeAgent = () =>
+      ({
+        turns: [] as Turn[],
+        run: async (prompt: string, emit: (e: AgentEvent) => void, signal?: AbortSignal) => {
+          begun.push(prompt.replace(/^.*asks: /, ''));
+          // the first works until it is stopped; the others answer
+          if (begun.length === 1) await new Promise<void>((resolve) => signal?.addEventListener('abort', () => resolve(), { once: true }));
+          else emit({ type: 'done', text: 'done', steps: 1 } as AgentEvent);
+        },
+        interject: () => false,
+        takeUnread: () => [],
+        savedTurns: () => [],
+        warm: async () => {},
+        reset: () => {},
+      }) as unknown as Agent;
+    const sessions = new Sessions(store.project as never, makeAgent, () => ({ answer: false, calls: false, instructions: '', callInstructions: '' }) as MessageSettings, () => null, { changed: () => {}, event: () => {} });
+    const running = sessions.task('Nightly', 'Text Sam', 't1');
+    // (in the same words as the one going on, which must not be the one stopped for it)
+    const same = sessions.task('Nightly', 'Text Sam', 't2');
+    const other = sessions.task('Nightly', 'Text Priya', 't3');
+    for (const p of [running, same]) p.catch(() => {});
+    await new Promise((r) => setTimeout(r, 10));
+    sessions.endTask('t2');
+    await expect(same).rejects.toThrow('no longer waits');
+    expect(begun).toEqual(['Text Sam']);
+    sessions.endTask('t1');
+    await expect(running).rejects.toThrow();
+    expect(await other).toBe('done');
+    expect(begun).toEqual(['Text Sam', 'Text Priya']);
+    // (one it never had, or has answered already)
+    sessions.endTask('t3');
+    sessions.endTask('nothing');
+    await settled(sessions);
+  });
+
+  it("keeps a task's turn with the time it came, not that of one taken back before it", async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
+    try {
+      let release = () => {};
+      const turns: Turn[] = [];
+      const makeAgent = () =>
+        ({
+          turns,
+          run: async (prompt: string, emit: (e: AgentEvent) => void) => {
+            turns.push({ role: 'user', text: prompt } as Turn);
+            emit({ type: 'text', delta: 'done' } as AgentEvent);
+            if (turns.length === 1) await new Promise<void>((resolve) => (release = resolve));
+            emit({ type: 'done', text: 'done', steps: 1 } as AgentEvent);
+          },
+          interject: () => false,
+          takeUnread: () => [],
+          savedTurns: () => [],
+          warm: async () => {},
+          reset: () => {},
+        }) as unknown as Agent;
+      const sessions = new Sessions(fakeProject().project as never, makeAgent, () => ({ answer: false, calls: false, instructions: '', callInstructions: '' }) as MessageSettings, () => null, { changed: () => {}, event: () => {} });
+      const first = sessions.task('Nightly', 'Text Sam', 't1');
+      sessions.task('Nightly', 'Text Priya', 't2').catch(() => {});
+      sessions.endTask('t2');
+      release();
+      await first;
+      await settled(sessions);
+      clock.mockReturnValue(9_000_000);
+      await sessions.task('Nightly', 'Text Lee', 't3');
+      expect(turns.map((t) => t.at)).toEqual([1_000_000, 9_000_000]);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it('writes the list one write at a time, the asks that came while one waited sharing the next', async () => {
     const store = fakeProject();
     let writing = 0;

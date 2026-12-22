@@ -78,7 +78,8 @@ export function fakeProvider(wire: 'anthropic' | 'openai', script: Array<Step | 
     record.urls.push(String(url));
     record.headers.push(Object.fromEntries(new Headers(init.headers).entries()));
     const next = script[n];
-    if (!next) throw new Error(`the script has no step ${n + 1}`);
+    // (an answer, not a connection lost, which a run waits to come back)
+    if (!next) return new Response(JSON.stringify({ error: { message: `the script has no step ${n + 1}` } }), { status: 400, headers: { 'content-type': 'application/json' } });
     const step = typeof next === 'function' ? next(body) : next;
     if (step.error) {
       n++;

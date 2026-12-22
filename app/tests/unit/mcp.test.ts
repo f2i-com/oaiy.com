@@ -91,11 +91,11 @@ describe('the control API client', () => {
     expect(seen.map((s) => s.method)).toEqual(['initialize', 'notifications/initialized', 'tools/list', 'tools/list']);
     expect(seen.every((s) => s.auth === 'Bearer tok')).toBe(true);
     expect(seen.filter((s) => s.method === 'tools/list').map((s) => s.session)).toEqual(['project', 'runner']);
-    expect(project).toHaveLength(58);
+    expect(project).toHaveLength(61);
     expect(runner.map((t) => t.name).sort()).toEqual([...READ].sort());
     expect(client.protocol).toBe('2025-06-18');
     // What was listed is there without asking again.
-    expect(client.listed('project')).toHaveLength(58);
+    expect(client.listed('project')).toHaveLength(61);
   });
 
   it('never asks for a call, a text or a flow task: they get no tools', async () => {
@@ -111,7 +111,7 @@ describe('the control API client', () => {
   it('gives the runner read tools only, even from a desktop that offers it more', async () => {
     const { client } = fakeServer({ offer: () => TOOLS });
     const runner = await client.tools('runner');
-    expect(runner.length).toBe(20);
+    expect(runner.length).toBe(21);
     expect(runner.every((t) => t.readOnly)).toBe(true);
   });
 
@@ -157,10 +157,10 @@ describe('the control API client', () => {
   it('starts again after a failed start, and lists again after a refresh (a modules change, the desktop back)', async () => {
     const { client, seen } = fakeServer({ failInitialize: 1 });
     await expect(client.tools('project')).rejects.toThrow('not ready');
-    expect(await client.tools('project')).toHaveLength(58);
+    expect(await client.tools('project')).toHaveLength(61);
     client.refresh();
     // Until listed again, what was listed stays.
-    expect(client.listed('project')).toHaveLength(58);
+    expect(client.listed('project')).toHaveLength(61);
     await client.tools('project');
     expect(seen.filter((s) => s.method === 'initialize')).toHaveLength(2);
     expect(seen.filter((s) => s.method === 'tools/list')).toHaveLength(2);
@@ -227,7 +227,7 @@ describe("the control tools each kind of conversation is given", () => {
       expect(Object.keys((run.spec.parameters as { properties: Record<string, unknown> }).properties)).toContain('node');
       expect(names).toContain('flow_delete');
       expect(names).toEqual(expect.arrayContaining(['status', 'setup_status', 'plugin_setup_open', 'plugin_setup_status', 'setup_finish', 'agent_model_set']));
-      expect(names.length).toBe(APP_OWN.length + 58 - 5);
+      expect(names.length).toBe(APP_OWN.length + 61 - 5);
       // What the desktop's descriptions call the tools left out, they now call the app's.
       const del = tools.find((t) => t.spec.name === 'flow_delete')!;
       expect(JSON.stringify(del.spec)).not.toMatch(/\bflows_list\b/);
@@ -437,6 +437,19 @@ describe('the control tools that ask the person first', () => {
     await run('oaiy_plugin_command', SMS);
     expect(asked).toHaveLength(1);
     expect(called().map((c) => c.name)).toEqual(['plugin_command']);
+  });
+
+  it('asks before a trigger that starts a flow by itself, and not to switch one off', async () => {
+    const { asked, run } = asking(true);
+    const set = { run: (input: Record<string, unknown>) => run('trigger_set', input) };
+    await set.run({ event: 'aokie.call.ended', flowId: 'summary' });
+    expect(asked).toHaveLength(1);
+    expect(asked[0].message).toContain('aokie.call.ended');
+    await set.run({ id: 'summary-call', enabled: true });
+    await set.run({ id: 'summary-call', enabled: false, flowId: 'other' });
+    expect(asked).toHaveLength(3);
+    await set.run({ id: 'summary-call', enabled: false });
+    expect(asked).toHaveLength(3);
   });
 
   it('asks nothing of the read tools and the other changes', async () => {

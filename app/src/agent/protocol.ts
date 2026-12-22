@@ -46,6 +46,8 @@ export interface ToolResult {
   videoReview?: VideoReview[];
   /** The tool started calls (SessionTool.startsCalls, asked of what it answered itself, before any flow's note); not sent to the model. */
   startedCalls?: boolean;
+  /** The tool waited for something that is still going on (SessionTool.waited); not sent to the model. */
+  waited?: boolean;
   /** VFS path where full verbatim tool output was spilled when it exceeded the inline budget; not sent to the model. */
   spillPath?: string;
 }
@@ -128,6 +130,8 @@ export interface Reply {
   calls: ToolCall[];
   stopReason: string | null;
   truncated: boolean;
+  /** The reply was declined: by the model ('model'), or stopped by its provider's content filter ('filter'). */
+  refused?: 'model' | 'filter';
   usage: Usage;
   anthropicContent?: unknown[];
 }
@@ -147,6 +151,11 @@ export interface RequestOptions {
   sink?: StreamSink;
   maxOutputTokens?: number;
   timeoutMs?: number;
+  /**
+   * How long the reply may take to begin, where that is longer than the pause allowed within it: a local server is silent
+   * while it loads a model from disk and reads a long prompt.
+   */
+  beginMs?: number;
   /**
    * How hard the model thinks first (OAIY's `reasoning_effort`). `none`: not at
    * all (a phone call cannot wait), also asked of other local servers through
@@ -168,6 +177,9 @@ export interface RequestOptions {
   /** Called when a broken SSE stream falls back to a non-streaming JSON request so callers can discard partial streamed state. */
   onFallback?: () => void;
 }
+
+/** A text block with no words in it, as an empty reply comes: Anthropic refuses a request that holds one. */
+const isEmptyText = (block: unknown): boolean => isRecord(block) && block.type === 'text' && typeof block.text === 'string' && !block.text.trim();
 
 function anthropicMessages(turns: Turn[], stripThinking = false): unknown[] {
   const out: Array<{ role: string; content: unknown[] }> = [];
@@ -199,7 +211,7 @@ function anthropicMessages(turns: Turn[], stripThinking = false): unknown[] {
       const dropThinking = stripThinking || (lastUserIdx >= 0 && i < lastUserIdx);
       if (turn.anthropicContent?.length) {
         const mapped = turn.anthropicContent
-          .filter((b) => !(dropThinking && isRecord(b) && (b.type === 'thinking' || b.type === 'redacted_thinking')))
+          .filter((b) => !isEmptyText(b) && !(dropThinking && isRecord(b) && (b.type === 'thinking' || b.type === 'redacted_thinking')))
           .map((b) => (isRecord(b) ? { ...b } : b));
         if (mapped.length) {
           push('assistant', mapped);
@@ -207,7 +219,7 @@ function anthropicMessages(turns: Turn[], stripThinking = false): unknown[] {
         }
       }
       const blocks: unknown[] = [];
-      if (turn.text) blocks.push({ type: 'text', text: turn.text });
+      if (turn.text.trim()) blocks.push({ type: 'text', text: turn.text });
       for (const call of turn.calls) blocks.push({ type: 'tool_use', id: call.id, name: call.name, input: call.input });
       if (blocks.length) push('assistant', blocks);
     } else {
@@ -332,6 +344,7 @@ export function decodeAnthropic(data: Record<string, unknown>, parseErrors?: Map
     calls,
     stopReason,
     truncated: stopReason === 'max_tokens',
+    ...(stopReason === 'refusal' ? { refused: 'model' as const } : {}),
     usage: {
       inputTokens: sanitizeCount(usage.input_tokens) + sanitizeCount(usage.cache_creation_input_tokens) + sanitizeCount(usage.cache_read_input_tokens),
       outputTokens: sanitizeCount(usage.output_tokens),
@@ -364,12 +377,16 @@ function decodeOpenAI(data: Record<string, unknown>): Reply {
   const usage = isRecord(data.usage) ? data.usage : {};
   const details = isRecord(usage.prompt_tokens_details) ? usage.prompt_tokens_details : {};
   const finish = typeof choice.finish_reason === 'string' ? choice.finish_reason : null;
+  // A model that declines says so in `refusal`, its content empty: those are the reply's words.
+  const refusal = typeof message.refusal === 'string' ? message.refusal : '';
+  const refused = finish === 'content_filter' ? 'filter' : refusal ? 'model' : undefined;
   return {
-    text: typeof message.content === 'string' ? message.content : '',
+    text: [typeof message.content === 'string' ? message.content : '', refusal].filter(Boolean).join('\n\n'),
     thinking: reasoning,
     calls,
     stopReason: finish,
     truncated: finish === 'length',
+    ...(refused ? { refused } : {}),
     usage: {
       inputTokens: sanitizeCount(usage.prompt_tokens),
       outputTokens: sanitizeCount(usage.completion_tokens),
@@ -485,17 +502,18 @@ async function postStreamed(
   url: string,
   body: Record<string, unknown>,
   options: RequestOptions,
-  onEvent: (event: SSEEvent) => void,
+  stream: { accept(event: SSEEvent): void; readonly begun: boolean },
 ): Promise<{ streamed: true } | { streamed: false; data: Record<string, unknown> }> {
   try {
-    return await postProviderStream(provider, url, body, { signal: options.signal, timeoutMs: options.timeoutMs, onEvent });
+    return await postProviderStream(provider, url, body, { signal: options.signal, timeoutMs: options.timeoutMs, beginMs: options.beginMs, begun: () => stream.begun, onEvent: (event) => stream.accept(event) });
   } catch (error) {
     if (!(error instanceof AIProviderError) || !error.streamFault) throw error;
     options.onFallback?.();
     const whole: Record<string, unknown> = { ...body, stream: false };
     // (it goes with a stream only: OpenAI refuses it without one)
     delete whole.stream_options;
-    return { streamed: false, data: await postProviderJSON(provider, url, whole, { signal: options.signal, timeoutMs: options.timeoutMs }) };
+    // (whole, it arrives at once at its end: the longer of the two waits is the least it may take)
+    return { streamed: false, data: await postProviderJSON(provider, url, whole, { signal: options.signal, timeoutMs: options.timeoutMs ?? options.beginMs }) };
   }
 }
 
@@ -522,7 +540,7 @@ export async function sendTurn(
       messages: anthropicMessages(turns, options.stripAnthropicThinking === true),
     };
     const stream = new AnthropicStream(options.sink);
-    const outcome = await postStreamed(provider, url, body, options, (event) => stream.accept(event));
+    const outcome = await postStreamed(provider, url, body, options, stream);
     return decodeAnthropic(outcome.streamed ? stream.result() : outcome.data, outcome.streamed ? stream.parseErrors : undefined);
   }
   const includeReasoning = replaysReasoning({ ...provider, baseUrl: url });
@@ -539,6 +557,6 @@ export async function sendTurn(
   else body.max_tokens = maxTokens;
   Object.assign(body, thinkingFields(provider, options), proseFields(provider, options), variedFields(provider, options));
   const stream = new OpenAIStream(options.sink);
-  const outcome = await postStreamed(provider, url, body, options, (event) => stream.accept(event));
+  const outcome = await postStreamed(provider, url, body, options, stream);
   return decodeOpenAI(outcome.streamed ? stream.result() : outcome.data);
 }

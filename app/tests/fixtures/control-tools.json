@@ -1218,6 +1218,94 @@
     "destructiveHint": false,
     "openWorldHint": false,
     "readOnlyHint": true,
+    "title": "What starts flows"
+   },
+   "description": "The triggers: each starts a flow by itself when an event happens (id, event, flowId, enabled, condition, inputs; flowMissing: its flow was deleted, so it starts nothing). events are the ones a trigger can use, each with where it comes from: an installed plugin (a call that ended, a text that came), or flows (another flow's end). There is no trigger for a time of day.",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {},
+    "required": [],
+    "type": "object"
+   },
+   "name": "triggers_list",
+   "title": "What starts flows"
+  },
+  {
+   "annotations": {
+    "destructiveHint": false,
+    "openWorldHint": false,
+    "readOnlyHint": false,
+    "title": "Start a flow on an event"
+   },
+   "description": "Make a flow start by itself when an event happens, or change such a trigger. A new one: event (one of triggers_list's events) and flowId. To change one: its id and only what changes (enabled false switches it off and keeps it). The flow runs on its own from then on, each time, until it is switched off or removed: say so to the person.",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "condition": {
+      "description": "Start the flow only when this JavaScript expression over the event is true, such as event.data.durationSeconds > 30. Empty: every time.",
+      "type": "string"
+     },
+     "enabled": {
+      "description": "Whether it starts the flow (default true).",
+      "type": "boolean"
+     },
+     "event": {
+      "description": "The event that starts the flow, by its name in triggers_list's events.",
+      "minLength": 1,
+      "type": "string"
+     },
+     "flowId": {
+      "description": "The flow's id, as flows_list shows it.",
+      "minLength": 1,
+      "type": "string"
+     },
+     "id": {
+      "description": "The trigger to change, as triggers_list shows it. Left out for a new one.",
+      "maxLength": 128,
+      "minLength": 1,
+      "type": "string"
+     },
+     "inputs": {
+      "description": "What the flow is given: each of its inputs by the name flows_list shows, with $event.data.<field> for a field of the event (or $event.data for all of it), or a plain text. These replace the ones there.",
+      "type": "object"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "name": "trigger_set",
+   "title": "Start a flow on an event"
+  },
+  {
+   "annotations": {
+    "destructiveHint": true,
+    "openWorldHint": false,
+    "readOnlyHint": false,
+    "title": "Remove a trigger"
+   },
+   "description": "Remove a trigger, so its event no longer starts the flow. The flow itself stays.",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "id": {
+      "description": "The trigger's id, as triggers_list shows it.",
+      "minLength": 1,
+      "type": "string"
+     }
+    },
+    "required": [
+     "id"
+    ],
+    "type": "object"
+   },
+   "name": "trigger_delete",
+   "title": "Remove a trigger"
+  },
+  {
+   "annotations": {
+    "destructiveHint": false,
+    "openWorldHint": false,
+    "readOnlyHint": true,
     "title": "Calendar settings"
    },
    "description": "The calendar's settings: business (its name), receptionist (the name the receptionist calls itself on calls and texts; empty means Aokie, and receptionistName is the name it goes by either way), hours (seven days, Monday first, each a list of {open, close} like 09:00), services ({id, name, minutes, description, price}), slotMinutes, noticeMinutes, horizonDays, textConfirmations; available says whether a plugin provides the calendar.",
@@ -1539,6 +1627,7 @@
   "plugin_setup_status",
   "flows_list",
   "flow_get",
+  "triggers_list",
   "calendar_settings_get",
   "contacts_list",
   "contact_get",

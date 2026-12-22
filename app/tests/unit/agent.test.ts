@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Agent, HARDER_THINKING, announcesWork, contractNote, readingStatus, repetitionNote, unlistedCalls, type AgentEvent } from '../../src/agent/agent';
-import { TOOLS, browserHint, planAfter, planChanges, readPlan, runTool, runawayNesting, settlePlan } from '../../src/agent/tools';
+import { TOOLS, browserHint, planAfter, planChanges, readPlan, runTool, runawayNesting, settlePlan, type PreviewHost } from '../../src/agent/tools';
 import { NetGate } from '../../src/gate/netgate';
 import { Vfs } from '../../src/vfs/vfs';
 import { OpenAIStream } from '../../src/agent/providers/stream';
+import type { PreviewTarget } from '../../src/preview/preview';
 import { flagPicture } from '../../src/agent/review';
 import { EMPTY_MEDIA } from '../../src/agent/media';
 import { ANTHROPIC, LOCAL, OPENAI, fakeProvider } from './fakeProvider';
@@ -893,6 +894,59 @@ describe('tool rules', () => {
     expect(announcesWork("It says hi now. Let me know if you'd like changes.")).toBe(false);
   });
 
+  it('takes no answer for an announcement, and still reads a promise with a plan after it', () => {
+    for (const answer of [
+      "Recursion is a function that calls itself. Let's say you have nested boxes: open each one until you find an empty one.",
+      "Recursion is when a function calls itself. Let's say you have a box inside a box: you open each until one is empty.",
+      'Click on it to open the menu.',
+      'The function returns early, so the loop on it never runs.',
+      'It depends on it being sorted.',
+      'Python will raise an error, and I will be honest: it is a confusing one.',
+      "Let's look at an example. A list is ordered, and a set is not.",
+      'Let me explain. A closure keeps the variables it was made with.',
+      "If you want a dark theme, I'll add one.",
+      "Send me the logo and I'll put it in the header.",
+      'I will not help with that.',
+      'The page loads right away, and its pictures follow.',
+    ]) expect(announcesWork(answer), answer).toBe(false);
+    for (const promise of [
+      "Right away! I'll plan the script, then make the pictures.",
+      "Oh, you bet! Let's make it.",
+      'On it!',
+      "Sure, I'm on it.",
+      'Starting right away.',
+      'The page is written. Let me check the desktop layout.',
+      'Let me look at the file first.',
+      "I'll build it in three steps:\n1. The page\n2. Its styles\n3. The script",
+      "Here's the plan:\n- write the page\n- check it",
+      "I'll start with the layout. It has a header, a menu and a footer. The colours are from your logo.",
+      // (a greeting before it, and what it will be after it: how a small model begins, and often ends)
+      "Sure! I'll create a landing page for your cafe. It will have a menu and a contact form. The design will be warm and responsive.",
+      'Great idea! Let me build that for you. The page will use a warm palette. It will work on phones too.',
+      "I'd be happy to help you build a landing page! I'll create a modern design. It will be responsive. It will use no libraries.",
+      "Okay. I'll create the page now. The header comes first. Then the menu and the footer.",
+      "I'll need to look at the project files first.",
+      // (what it is to be before it)
+      "That sounds like a lovely cafe site. I'll create it with a hero, a menu and a contact form. The style will be warm. It will work on phones too.",
+      'To do this we need a page and a script. Let me first write the page. It has the form. The script checks it.',
+    ]) expect(announcesWork(promise), promise).toBe(true);
+    for (const answer of [
+      'There are three ways to do it. Let me list them. The first is a set. The second is a map.',
+      "Python has two loops. Let's start with the for loop. It goes over a list. The while loop goes on until a test fails.",
+      "The total is 42. Let me write it out. Six times seven is 42. That is all.",
+      "That can be done. If you like, I'll build it as a page. A script would do too. Both are short.",
+    ]) expect(announcesWork(answer), answer).toBe(false);
+    for (const answer of ['Great question! A closure keeps its variables. They stay after the call. That is all.', "I'll need the logo for that.", "I'll need to know the colours you want."]) expect(announcesWork(answer), answer).toBe(false);
+  });
+
+  it('answers a question in one request, whatever words its answer uses', async () => {
+    const fake = fakeProvider('openai', [{ text: "Recursion is a function that calls itself. Let's say you have nested boxes: open each one until you find an empty one." }, { text: 'never asked' }]);
+    const { agent, events, emit } = setup(OPENAI);
+    await agent.run('What is recursion?', emit);
+    expect(fake.bodies).toHaveLength(1);
+    expect(events.some((e) => e.type === 'nudge')).toBe(false);
+  });
+
   it('asks once more when the server could not read a tool call, then gives up', async () => {
     const unreadable = { error: { status: 422, body: JSON.stringify({ error: { message: 'tool_contract_error: missing function tag; no tool from this batch was executed', code: 'tool_contract_error' } }) } };
     fakeProvider('openai', [unreadable, { text: 'read it the second time' }, unreadable, unreadable]);
@@ -930,12 +984,32 @@ describe('tool rules', () => {
     const { agent, events, emit } = setup(OPENAI);
     await agent.run('make a game', emit);
     expect(events.at(-1)).toMatchObject({ type: 'done', text: 'told' });
-    // asked again once: stopped twice, the run stops
-    const fake = fakeProvider('openai', [stopped, stopped, { text: 'never asked' }]);
+    // asked again twice, as a call that could not be read is: one that then writes it otherwise goes on
+    fakeProvider('openai', [stopped, stopped, { text: 'done with a loop' }]);
     const twice = setup(OPENAI);
     await twice.agent.run('make a game', twice.emit);
-    expect(twice.events.at(-1)).toMatchObject({ type: 'error', retry: true });
-    expect(fake.bodies).toHaveLength(2);
+    expect(twice.events.at(-1)).toMatchObject({ type: 'done', text: 'done with a loop' });
+    // stopped a third time, the run stops
+    const fake = fakeProvider('openai', [stopped, stopped, stopped, { text: 'never asked' }]);
+    const thrice = setup(OPENAI);
+    await thrice.agent.run('make a game', thrice.emit);
+    expect(thrice.events.at(-1)).toMatchObject({ type: 'error', retry: true });
+    expect(fake.bodies).toHaveLength(3);
+  });
+
+  it('tells a model whose repetition was asked for to write it with a loop', () => {
+    const grid = repetitionNote('generation_repetition: the reply went on repeating the same 8 tokens ("0,0,0,0,\\n", 512 times: 4096 tokens) in a tool call and was stopped');
+    expect(grid).toContain('If the repetition is wanted (a grid, equal rows, filler data), make it with a loop instead: code_run to write the file, or Array.fill or repeat() in the code.');
+    expect(grid).toContain('Keep each call small');
+  });
+
+  it('names use_tool for that loop where code_run is not a listed tool: the engine refuses it by its own name there', async () => {
+    const stopped = { error: { status: 422, body: JSON.stringify({ error: { message: 'generation_repetition: the reply went on repeating the same 8 tokens ("0,0,0,0,", 512 times: 4096 tokens) in a tool call and was stopped', code: 'generation_repetition' } }) } };
+    for (const discover of [false, true]) {
+      const fake = fakeProvider('openai', [stopped, { text: 'done' }]);
+      await agentWith({ provider: () => LOCAL_MODEL, discoverTools: () => discover }).run('write an empty tile map', () => {});
+      expect(messagesOf(fake.bodies[1])).toContain(discover ? 'code_run (with use_tool) to write the file' : 'code_run to write the file');
+    }
   });
 
   it('tells the model what it repeated, as the engine quotes it', () => {
@@ -1518,5 +1592,546 @@ describe('the plan, step by step until it is done', () => {
     ref.agent = s.agent;
     await s.agent.run('make a small site', s.emit);
     expect(s.events.at(-1)).toMatchObject({ type: 'done', text: 'Done.' });
+  });
+});
+
+/** An agent of the tests below, on a cloud model unless `options` says otherwise. */
+const agentWith = (options: Partial<ConstructorParameters<typeof Agent>[0]> = {}) =>
+  new Agent({ vfs: new Vfs(), gate: new NetGate(), provider: () => ({ ...OPENAI, contextTokens: 128_000 }), projectSummary: () => '', ...options });
+const LOCAL_MODEL: ProviderConfig = { ...LOCAL, contextTokens: 65_536 };
+const SERVICES = { ...EMPTY_MEDIA, baseUrl: 'http://127.0.0.1:8080', imageModel: 'image', videoModel: 'video', speechModel: 'speech' };
+/** A live preview that shows nothing wrong, and counts the pages it was asked to check. */
+function quietPreview(checked: string[] = []): PreviewHost {
+  const report = async () => ({ page: 'x', problems: [], done: [] });
+  return {
+    target: null,
+    check: async (target?: PreviewTarget) => {
+      checked.push(JSON.stringify(target));
+      return { ok: true, errors: [], problems: [], page: 'x' };
+    },
+    inspect: report,
+    act: report,
+    screenshot: async () => { throw new Error('no picture in this test'); },
+    setViewport: () => ({ width: 1, height: 1 }),
+    viewport: () => ({ width: 1, height: 1 }),
+  } as unknown as PreviewHost;
+}
+const messagesOf = (body: Record<string, unknown>) => JSON.stringify(body.messages);
+const toolNames = (body: Record<string, unknown>) => (body.tools as Array<{ function: { name: string } }>).map((t) => t.function.name);
+
+describe('an app written file by file', () => {
+  const write = (path: string, content: string) => ({ calls: [{ name: 'write_file', input: { path, content } }] });
+  const manifest = write('app/manifest.json', '{"name":"Gym","engine":2,"main":"index.html"}');
+
+  it('is not stopped for its missing main page while its other files are still being written, on either path', async () => {
+    for (const discover of [false, true]) {
+      const vfs = new Vfs();
+      const fake = fakeProvider('openai', [
+        manifest,
+        write('app/styles.css', 'body { margin: 0; }\n'),
+        write('app/app.js', 'const sets = 1;\n'),
+        write('app/data.js', 'const names = ["squat"];\n'),
+        write('app/index.html', '<h1>Gym</h1>\n<script src="app.js"></script>\n'),
+        { text: 'The gym tracker is ready.' },
+      ]);
+      const events: AgentEvent[] = [];
+      await agentWith({ vfs, discoverTools: () => discover }).run('Make a gym tracker app', (e) => events.push(e));
+      expect(events.at(-1), `discover ${discover}`).toMatchObject({ type: 'done', text: 'The gym tracker is ready.' });
+      expect(vfs.exists('/app/index.html')).toBe(true);
+      expect(fake.bodies).toHaveLength(6);
+    }
+  });
+
+  it('is not stopped for it while a large file is written in parts either, as it is told to write one', async () => {
+    const vfs = new Vfs();
+    const append = (path: string, content: string) => ({ calls: [{ name: 'append_file', input: { path, content } }] });
+    fakeProvider('openai', [
+      manifest,
+      write('app/app.js', 'const sets = 1;\n'),
+      ...Array.from({ length: 4 }, (_, i) => append('app/app.js', `const part${i} = ${i};\n`)),
+      write('app/index.html', '<h1>Gym</h1>\n<script src="app.js"></script>\n'),
+      { text: 'The gym tracker is ready.' },
+    ]);
+    const events: AgentEvent[] = [];
+    await agentWith({ vfs }).run('Make a gym tracker app', (e) => events.push(e));
+    expect(events.at(-1)).toMatchObject({ type: 'done', text: 'The gym tracker is ready.' });
+    expect(vfs.readText('/app/app.js')).toContain('part3');
+    // (a part added at every step has the same limit in the end as a file added at every step)
+    const fake = fakeProvider('openai', [manifest, write('app/app.js', 'const sets = 1;\n'), ...Array.from({ length: 60 }, (_, i) => append('app/app.js', `const n${i} = ${i};\n`))]);
+    await agentWith().run('Make a gym tracker app', (e) => events.push(e));
+    expect(fake.bodies).toHaveLength(30);
+    expect(events.at(-1)).toMatchObject({ type: 'error', message: expect.stringContaining('The same errors in app/ are still there after 30 steps') });
+  });
+
+  it('still stops when three changes to the files it has leave the same errors, told before the last that they did not help', async () => {
+    const vfs = new Vfs();
+    const fake = fakeProvider('openai', [
+      manifest,
+      write('app/app.js', 'const sets = 1;\n'),
+      write('app/app.js', 'const sets = 2;\n'),
+      // (deleting a file and writing it again adds nothing new)
+      { calls: [{ name: 'delete_file', input: { path: 'app/app.js' } }, { name: 'write_file', input: { path: 'app/app.js', content: 'const sets = 3;\n' } }] },
+      { text: 'never asked' },
+    ]);
+    const events: AgentEvent[] = [];
+    await agentWith({ vfs }).run('Make a gym tracker app', (e) => events.push(e));
+    expect(fake.bodies).toHaveLength(4);
+    expect(messagesOf(fake.bodies[2])).not.toContain('did not fix them');
+    expect(messagesOf(fake.bodies[3])).toContain('These are the same errors as before, so this step did not fix them');
+    expect(events.at(-1)).toMatchObject({ type: 'error', message: expect.stringContaining('The same errors in app/ came back 3 times') });
+  });
+
+  it('stops in the end where a file more at every step leaves the same errors, told on the way what to write', async () => {
+    const fake = fakeProvider('openai', [manifest, ...Array.from({ length: 60 }, (_, i) => write(`app/fix${i}.js`, `const n = ${i};\n`))]);
+    const events: AgentEvent[] = [];
+    await agentWith().run('Make a gym tracker app', (e) => events.push(e));
+    expect(fake.bodies).toHaveLength(30);
+    expect(messagesOf(fake.bodies[9])).not.toContain('is the next one to write');
+    expect(messagesOf(fake.bodies[10])).toContain('is the next one to write');
+    expect(events.at(-1)).toMatchObject({ type: 'error', message: expect.stringContaining('The same errors in app/ are still there after 30 steps') });
+  });
+});
+
+describe('a guide is given where its text is not before the model', () => {
+  const local = (options: Partial<ConstructorParameters<typeof Agent>[0]> = {}) => agentWith({ provider: () => LOCAL_MODEL, discoverTools: () => true, preview: quietPreview(), ...options });
+  const WEB = '[OAIY] The web guide follows';
+
+  it("to a local model's helper, with its task, or once it writes a page", async () => {
+    const delegate = (instructions: string) => ({ calls: [{ name: 'use_tool', input: { name: 'delegate', arguments: { tasks: [{ title: 'Home', instructions }] } } }] });
+    const page = { calls: [{ name: 'write_file', input: { path: 'index.html', content: '<h1>Bakery</h1>\n' } }] };
+    // the parent has read the guide with its request; the task asks for a page itself
+    const asked = fakeProvider('openai', [delegate('Write index.html, the home page.'), page, { text: 'Wrote it.' }, { text: 'Done.' }]);
+    await local().run('Make me a website for my bakery', () => {});
+    expect(messagesOf(asked.bodies[0])).toContain(WEB);
+    expect(messagesOf(asked.bodies[1])).toContain(WEB);
+    // (once: not again with the page it writes)
+    expect(messagesOf(asked.bodies[2]).split(WEB)).toHaveLength(2);
+    // a task that does not say it is a page: with the page
+    const silent = fakeProvider('openai', [delegate('Write the opening hours and the address.'), page, { text: 'Wrote it.' }, { text: 'Done.' }]);
+    await local().run('Make me a website for my bakery', () => {});
+    expect(messagesOf(silent.bodies[1])).not.toContain(WEB);
+    expect(messagesOf(silent.bodies[2])).toContain(WEB);
+  });
+
+  it('again once the turn that held it was summarized away, and not while it is in view', async () => {
+    const page = (path: string) => ({ calls: [{ name: 'write_file', input: { path, content: '<h1>Hi</h1>\n' } }] });
+    const fake = fakeProvider('openai', [page('index.html'), { text: 'Built it.' }, { text: 'Changed it.' }, { text: 'Goal: a page about recipes. It is done.' }, { text: 'On it now.', ...page('gardens.html') }, { text: 'Built that too.' }]);
+    const agent = local();
+    await agent.run('Make a web page about recipes', () => {});
+    await agent.run('Now make the web page shorter', () => {});
+    expect(messagesOf(fake.bodies[2]).split(WEB)).toHaveLength(2);
+    agent.turns.push({ role: 'user', text: `thanks ${'x'.repeat(30_000)}` }, { role: 'assistant', text: 'y'.repeat(30_000), calls: [] });
+    expect((await agent.compactNow(() => {})).how).toBe('summary');
+    await agent.run('Now make another web page, about gardens', () => {});
+    expect(messagesOf(fake.bodies[4]).split(WEB)).toHaveLength(2);
+    expect(messagesOf(fake.bodies[5]).split(WEB)).toHaveLength(2);
+  });
+
+  it('once for a reply that writes two pages', async () => {
+    const fake = fakeProvider('openai', [
+      { calls: ['a.html', 'b.html'].map((path) => ({ name: 'write_file', input: { path, content: '<h1>Hi</h1>\n' } })) },
+      { text: 'Done.' },
+    ]);
+    await local().run('hello', () => {});
+    expect(messagesOf(fake.bodies[1]).split(WEB)).toHaveLength(2);
+  });
+
+  it('once for a reply that makes four pictures, none of them made yet', async () => {
+    const pictures = { calls: ['a', 'b', 'c', 'd'].map((name) => ({ name: 'use_tool', input: { name: 'generate_image', arguments: { prompt: 'a cat', path: `img/${name}.png` } } })) };
+    const fake = fakeProvider('openai', [pictures, { text: 'Done.' }]);
+    await local({ media: () => SERVICES }).run('hello', () => {});
+    const said = (fake.bodies[1].messages as Array<{ role: string; content: string }>).filter((m) => m.role === 'tool').map((m) => m.content);
+    expect(said).toHaveLength(4);
+    for (const s of said) expect(s).toContain('Not made yet');
+    expect(said.filter((s) => s.includes('[OAIY] The media guide follows'))).toHaveLength(1);
+  });
+});
+
+describe("a helper's tools", () => {
+  it('include the page tools once its work is a page, though the main agent had read no guide when it started', async () => {
+    const task = { tasks: [{ title: 'Home', instructions: 'Write the front of the shop, then check it.' }] };
+    for (const discover of [false, true]) {
+      const call = (name: string, input: Record<string, unknown>) => ({ calls: [discover ? { name: 'use_tool', input: { name, arguments: input } } : { name, input }] });
+      const checked: string[] = [];
+      const fake = fakeProvider('openai', [
+        call('delegate', task),
+        { calls: [{ name: 'write_file', input: { path: 'index.html', content: '<h1>Bakery</h1>\n' } }] },
+        call('page_check', { path: 'index.html' }),
+        { text: 'Wrote and checked it.' },
+        { text: 'Done.' },
+      ]);
+      const events: AgentEvent[] = [];
+      await agentWith({ provider: () => (discover ? LOCAL_MODEL : { ...OPENAI, contextTokens: 128_000 }), discoverTools: () => discover, preview: quietPreview(checked) }).run('Make me a site for my bakery', (e) => events.push(e));
+      const answer = String((fake.bodies[3].messages as Array<{ content: unknown }>).at(-1)!.content);
+      expect(answer, `discover ${discover}`).not.toContain('is not one of your tools');
+      expect(checked).toHaveLength(1);
+      expect(events.at(-1)).toMatchObject({ type: 'done', text: 'Done.' });
+      if (!discover) {
+        // a cloud model's helper starts with a short list, as the main agent does, and never has the main agent's own tools
+        expect(toolNames(fake.bodies[1])).not.toContain('page_check');
+        expect(toolNames(fake.bodies[2])).toEqual(expect.arrayContaining(['page_check', 'preview_screenshot']));
+        expect(new Set(toolNames(fake.bodies[2])).size).toBe(toolNames(fake.bodies[2]).length);
+        for (const name of ['delegate', 'update_plan', 'ask_user_question', 'softn_check']) expect(toolNames(fake.bodies[2])).not.toContain(name);
+      }
+    }
+  });
+
+  it('leave the editing tools out of a small window, whatever the work is', async () => {
+    for (const [contextTokens, has] of [[12_000, false], [64_000, true]] as const) {
+      const fake = fakeProvider('openai', [{ calls: [{ name: 'delegate', input: { tasks: [{ title: 'Trim', instructions: 'Trim the video clip.' }] } }] }, { text: 'Trimmed.' }, { text: 'Done.' }]);
+      await agentWith({ subAgents: () => ({ contextTokens, parallel: 1 }) }).run('hello', () => {});
+      expect(toolNames(fake.bodies[0])).not.toContain('video_project');
+      expect(toolNames(fake.bodies[1]).includes('video_project')).toBe(has);
+    }
+  });
+});
+
+describe('the guides a request reads', () => {
+  const guidesOf = async (prompt: string, vfs = new Vfs(), discover = false) => {
+    const fake = fakeProvider('openai', [{ text: 'ok' }]);
+    await agentWith({ vfs, media: () => SERVICES, discoverTools: () => discover, ...(discover ? { provider: () => LOCAL_MODEL } : {}) }).run(prompt, () => {});
+    return [...messagesOf(fake.bodies[0]).matchAll(/The (app|web|video|media|document) guide(?: follows|:)/g)].map((m) => m[1]).sort();
+  };
+
+  it('leave out the video guide for a page or an app that only moves, has a timeline or a caption', async () => {
+    for (const discover of [false, true]) {
+      expect(await guidesOf('Build a landing page for my cafe with a subtle fade-in animation', new Vfs(), discover)).toEqual(['web']);
+      expect(await guidesOf('Make a web page showing our project timeline', new Vfs(), discover)).toEqual(['web']);
+      expect(await guidesOf('Make a calculator app with animated buttons', new Vfs(), discover)).toEqual(['app']);
+      expect(await guidesOf('Add a caption under the logo on my homepage', new Vfs(), discover)).not.toContain('video');
+    }
+    // nor for one that is being worked on, whose request does not name it
+    const page = new Vfs();
+    page.writeFile('/index.html', '<h1>Cafe</h1>\n');
+    expect(await guidesOf('Animate the buttons', page)).toEqual([]);
+    // (a project with a video in it is worked on as one, a page beside it or not)
+    page.writeFile('/video/film/project.json', JSON.stringify({ version: 1, scenes: [{ id: 'shot1', file: 'clips/shot1.mp4' }] }), { parents: true });
+    expect(await guidesOf('Add captions, please', page)).toEqual(['video']);
+  });
+
+  it('keep the video guide for a video, by its strong words anywhere and by the others where there is no page or app', async () => {
+    for (const prompt of ['Make an animation of a cat', 'Make a short movie about my dog', 'Write a sketch about two dentists', 'Make a commercial for my cafe']) expect(await guidesOf(prompt), prompt).toContain('video');
+    expect(await guidesOf('Make a video for my landing page')).toEqual(['video', 'web']);
+    expect(await guidesOf('Add subtitles to the clip on my web page')).toEqual(['video', 'web']);
+  });
+
+  it('a first picture for a page that is animated waits for the picture guide, not the video one', async () => {
+    const fake = fakeProvider('openai', [{ calls: [{ name: 'generate_image', input: { prompt: 'a cafe', path: 'img/hero.png' } }] }, { text: 'ok' }]);
+    await agentWith({ media: () => SERVICES }).run('Build a landing page for my cafe with a subtle fade-in animation', () => {});
+    expect(messagesOf(fake.bodies[1])).toContain('Not made yet. [OAIY] The media guide is now in your instructions');
+  });
+
+  it('are the web one for a plain HTML file, and the app one for a web app, which says a plain page is fine', async () => {
+    expect(await guidesOf('Make a calculator in one HTML file')).toEqual(['web']);
+    expect(await guidesOf('Make a snake game in plain HTML and JavaScript, no frameworks')).toEqual(['web']);
+    expect(await guidesOf('Make a web app to track my gym sessions')).toEqual(['app']);
+    expect(await guidesOf('Add a pricing table to my website')).toEqual(['web']);
+    // a page asked for in a project that is an app is the app's
+    const app = new Vfs();
+    app.writeFile('/app/manifest.json', '{"name":"Gym","engine":2,"main":"index.html"}', { parents: true });
+    app.writeFile('/app/index.html', '<h1>Gym</h1>\n');
+    expect(await guidesOf('Add a single HTML page to the app for its settings', app)).toEqual(['app', 'web']);
+    // a stack that is named is that stack's
+    expect(await guidesOf('Make a single HTML dashboard with React')).toContain('app');
+    for (const discover of [false, true]) {
+      const fake = fakeProvider('openai', [{ text: 'ok' }]);
+      await agentWith({ discoverTools: () => discover }).run('Make a web app to track my gym sessions', () => {});
+      expect(messagesOf(fake.bodies[0])).toContain('If the user wants a plain web page or a single HTML file, write that instead: no manifest is needed');
+    }
+  });
+});
+
+describe('a reply with nothing in it', () => {
+  const list = { calls: [{ name: 'list_files', input: { path: '/' } }] };
+
+  it('is asked for its answer once, and the person is told when it stays empty', async () => {
+    const fake = fakeProvider('openai', [list, { text: '' }, { text: 'There are no files yet.' }]);
+    const events: AgentEvent[] = [];
+    await agentWith().run('What is in this project?', (e) => events.push(e));
+    expect(messagesOf(fake.bodies[2])).toContain('Your last reply was empty');
+    expect(events.at(-1)).toMatchObject({ type: 'done', text: 'There are no files yet.' });
+    expect(events.some((e) => e.type === 'notice')).toBe(false);
+
+    const silent = fakeProvider('openai', [list, { text: '' }, { text: '' }, { text: 'never asked' }]);
+    const told: AgentEvent[] = [];
+    await agentWith().run('What is in this project?', (e) => told.push(e));
+    expect(silent.bodies).toHaveLength(3);
+    expect(told.filter((e) => e.type === 'nudge')).toHaveLength(1);
+    expect(told.at(-2)).toMatchObject({ type: 'notice', message: expect.stringContaining('The model returned an empty reply') });
+    expect(told.at(-1)).toMatchObject({ type: 'done', text: '' });
+  });
+
+  it('is not asked again without end by a model that runs a tool between its empty replies', async () => {
+    const read = (n: number) => ({ calls: [{ name: 'read_file', input: { path: `notes${n}.txt` } }] });
+    const vfs = new Vfs();
+    for (let n = 0; n < 8; n++) vfs.writeFile(`/notes${n}.txt`, `note ${'abcdefgh'[n]}\n`);
+    const fake = fakeProvider('openai', Array.from({ length: 16 }, (_, i) => (i % 2 ? { text: '' } : read(i / 2))));
+    const events: AgentEvent[] = [];
+    await agentWith({ vfs }).run('What is in this project?', (e) => events.push(e));
+    expect(events.filter((e) => e.type === 'nudge')).toHaveLength(2);
+    expect(fake.bodies).toHaveLength(6);
+    expect(events.at(-1)).toMatchObject({ type: 'done', text: '' });
+  });
+
+  const streamed = (events: unknown[]) => new Response(`${events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join('')}data: [DONE]\n\n`, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+
+  it('is not sent back to Anthropic, which refuses a text block with no words in it', async () => {
+    const reply = (text: string) => [
+      { type: 'message_start', message: { usage: { input_tokens: 10 } } },
+      { type: 'content_block_start', index: 0, content_block: { type: 'text', text } },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } },
+      { type: 'message_stop' },
+    ].map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join('');
+    const sent: Array<Record<string, unknown>> = [];
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      sent.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+      return new Response(reply(sent.length === 1 ? '' : 'Here it is.'), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    });
+    const events: AgentEvent[] = [];
+    await agentWith({ provider: () => ANTHROPIC }).run('What is in this project?', (e) => events.push(e));
+    expect(sent).toHaveLength(2);
+    const blocks = (sent[1].messages as Array<{ role: string; content: Array<{ text?: string }> }>).flatMap((m) => m.content);
+    expect(blocks.map((b) => b.text)).not.toContain('');
+    expect(messagesOf(sent[1])).toContain('Your last reply was empty');
+    expect(events.at(-1)).toMatchObject({ type: 'done', text: 'Here it is.' });
+  });
+
+  it('stopped by a filter on a call, still has the check it spoke of made and its answer said', async () => {
+    const ran: unknown[] = [];
+    let answer: string | undefined;
+    const callService = () => ({
+      tools: [{
+        spec: { name: 'check_appointment', description: 'Check a time', parameters: { type: 'object', properties: {} } },
+        run: async (input: Record<string, unknown>) => {
+          ran.push(input);
+          answer = 'Half past two is available.';
+          return '{"status":"available"}';
+        },
+      }],
+      takeReply: () => {
+        const said = answer;
+        answer = undefined;
+        return said;
+      },
+      missedCheck: (text: string) => (/check the schedule/.test(text) ? { id: 'call_check_1', name: 'check_appointment', input: { time: '14:30' } } : undefined),
+    });
+    vi.stubGlobal('fetch', async () => streamed([{ choices: [{ index: 0, delta: { content: 'I will check the schedule.' } }] }, { choices: [{ index: 0, delta: {}, finish_reason: 'content_filter' }] }]));
+    const events: AgentEvent[] = [];
+    await agentWith({ conversation: true, callService }).run('Half past two tomorrow, please', (e) => events.push(e));
+    expect(ran).toEqual([{ time: '14:30' }]);
+    expect(events.at(-1)).toMatchObject({ type: 'done', text: 'Half past two is available.' });
+  });
+
+  it("shows a refusal's words as the reply, streamed or sent whole", async () => {
+    const refusal = 'I cannot help with that.';
+    const whole = { choices: [{ index: 0, message: { role: 'assistant', content: null, refusal }, finish_reason: 'stop' }] };
+    for (const answer of [
+      () => streamed([{ choices: [{ index: 0, delta: { refusal: 'I cannot help ' } }] }, { choices: [{ index: 0, delta: { refusal: 'with that.' } }] }, { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }]),
+      () => new Response(JSON.stringify(whole), { status: 200, headers: { 'content-type': 'application/json' } }),
+    ]) {
+      const ask = vi.fn(async () => answer());
+      vi.stubGlobal('fetch', ask);
+      const events: AgentEvent[] = [];
+      await agentWith().run('do something I should not', (e) => events.push(e));
+      expect(ask).toHaveBeenCalledTimes(1);
+      expect(events.filter((e) => e.type === 'text').map((e) => (e as { delta: string }).delta).join('')).toBe(refusal);
+      expect(events.at(-1)).toMatchObject({ type: 'done', text: refusal });
+    }
+  });
+
+  it('says so when the model or its provider declined, and does not ask it again', async () => {
+    const declined = 'data: {"type":"message_start","message":{"usage":{"input_tokens":10}}}\n\ndata: {"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":1}}\n\ndata: {"type":"message_stop"}\n\n';
+    for (const [provider, answer] of [
+      [ANTHROPIC, () => new Response(declined, { status: 200, headers: { 'content-type': 'text/event-stream' } })],
+      [OPENAI, () => streamed([{ choices: [{ index: 0, delta: {}, finish_reason: 'content_filter' }] }])],
+    ] as const) {
+      const ask = vi.fn(async () => answer());
+      vi.stubGlobal('fetch', ask);
+      const events: AgentEvent[] = [];
+      await agentWith({ provider: () => provider }).run('do something I should not', (e) => events.push(e));
+      expect(ask, provider.name).toHaveBeenCalledTimes(1);
+      expect(events.at(-2), provider.name).toMatchObject({ type: 'notice', message: expect.stringContaining('declined') });
+      expect(events.at(-1), provider.name).toMatchObject({ type: 'done' });
+    }
+  });
+});
+
+describe('a written reply cut off at the output limit', () => {
+  const plan = { calls: [{ name: 'update_plan', input: { goal: 'a report', items: [{ text: 'Write it', status: 'active' }, { text: 'Check it', status: 'pending' }] } }] };
+  const all = { calls: [{ name: 'update_plan', input: { items: [{ text: 'Write it', status: 'done' }, { text: 'Check it', status: 'done' }] } }] };
+
+  it('is asked to carry on in smaller parts while its plan is open, once in a row', async () => {
+    const fake = fakeProvider('openai', [plan, { text: 'Here is the first long part', cut: true }, all, { text: 'Done.' }]);
+    const events: AgentEvent[] = [];
+    await agentWith().run('Write the report', (e) => events.push(e));
+    expect(messagesOf(fake.bodies[2])).toContain('Your last reply was cut off at the output limit');
+    expect(messagesOf(fake.bodies[2])).toContain('smaller parts');
+    expect(events.at(-1)).toMatchObject({ type: 'done', text: 'Done.' });
+    expect(events.some((e) => e.type === 'notice')).toBe(false);
+
+    const again = fakeProvider('openai', [plan, { text: 'Here is the first long part', cut: true }, { text: 'And the next long part', cut: true }, { text: 'never asked' }]);
+    const told: AgentEvent[] = [];
+    await agentWith().run('Write the report', (e) => told.push(e));
+    expect(again.bodies).toHaveLength(3);
+    expect(told.at(-2)).toMatchObject({ type: 'notice', message: 'The reply was cut off at the output limit.' });
+  });
+
+  it('ends the run, with the note, where nothing is left to do', async () => {
+    const fake = fakeProvider('openai', [{ text: 'A long answer that was cut', cut: true }, { text: 'never asked' }]);
+    const events: AgentEvent[] = [];
+    await agentWith().run('Explain recursion at length', (e) => events.push(e));
+    expect(fake.bodies).toHaveLength(1);
+    expect(events.at(-2)).toMatchObject({ type: 'notice', message: 'The reply was cut off at the output limit.' });
+  });
+});
+
+describe('a connection lost in the middle of a run', () => {
+  afterEach(() => vi.useRealTimers());
+  const step = { calls: [{ name: 'list_files', input: { path: '/' } }] };
+  /** Answers with the script's steps, the connection lost at the requests numbered in `lost` (from 1). */
+  const flaky = (lost: number[], script: Parameters<typeof fakeProvider>[1]) => {
+    fakeProvider('openai', script);
+    const answer = globalThis.fetch;
+    const asked = { count: 0 };
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      if (lost.includes(++asked.count)) throw new TypeError('fetch failed');
+      return answer(url, init);
+    });
+    return asked;
+  };
+  const status = (events: AgentEvent[]) => events.filter((e) => e.type === 'status').map((e) => (e as { message: string }).message);
+
+  it('is waited for, longer each time, each wait said, and the run goes on', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const asked = flaky([2, 3, 4], [step, { text: 'Two files.' }]);
+    const events: AgentEvent[] = [];
+    let ended = false;
+    const run = agentWith().run('What is here?', (e) => events.push(e)).then(() => { ended = true; });
+    // (a wait of 1, 5 and 15 s, a fifth more at most)
+    for (let i = 0; i < 60 && !ended; i++) await vi.advanceTimersByTimeAsync(500);
+    await run;
+    expect(asked.count).toBe(5);
+    expect(status(events).filter((m) => m.startsWith('The connection was lost; trying again in '))).toHaveLength(3);
+    expect(status(events).at(-1)).toMatch(/\(3 of 3\)$/);
+    expect(events.at(-1)).toMatchObject({ type: 'done', text: 'Two files.' });
+
+    // one that does not come back ends the run, after those
+    const gone = flaky([2, 3, 4, 5, 6], [step, { text: 'never asked' }]);
+    const told: AgentEvent[] = [];
+    ended = false;
+    const stopped = agentWith().run('What is here?', (e) => told.push(e)).then(() => { ended = true; });
+    for (let i = 0; i < 60 && !ended; i++) await vi.advanceTimersByTimeAsync(500);
+    await stopped;
+    expect(gone.count).toBe(5);
+    expect(told.at(-1)).toMatchObject({ type: 'error', retry: true });
+  });
+
+  it('is not waited for once the person presses Stop', async () => {
+    const asked = flaky([2, 3], [step, { text: 'never asked' }]);
+    const stop = new AbortController();
+    const events: AgentEvent[] = [];
+    const began = Date.now();
+    const run = agentWith().run('What is here?', (e) => {
+      events.push(e);
+      if (e.type === 'status' && e.message.startsWith('The connection was lost')) stop.abort();
+    }, stop.signal);
+    await run.catch(() => {});
+    expect(Date.now() - began).toBeLessThan(700);
+    expect(asked.count).toBe(2);
+  });
+
+  it('is said for a helper too, from its first request on, and Stop ends its wait', async () => {
+    const asked = flaky([2, 3, 4, 5], [{ calls: [{ name: 'delegate', input: { tasks: [{ title: 'One', instructions: 'Do it.' }] } }] }, { text: 'never asked' }]);
+    const stop = new AbortController();
+    const began = Date.now();
+    const said: string[] = [];
+    await agentWith().run('hello', (e) => {
+      if (e.type !== 'agent_task' || !e.activity?.startsWith('The connection was lost')) return;
+      said.push(e.activity);
+      stop.abort();
+    }, stop.signal);
+    expect(said).toHaveLength(1);
+    expect(asked.count).toBe(2);
+    expect(Date.now() - began).toBeLessThan(700);
+  });
+
+  it("is said at once at a run's first request (a server that is not running), and in a conversation", async () => {
+    for (const options of [{}, { conversation: true }]) {
+      const asked = flaky(options.conversation ? [2, 3] : [1, 2], [step, { text: 'never asked' }]);
+      const events: AgentEvent[] = [];
+      await agentWith(options).run('What is here?', (e) => events.push(e));
+      expect(asked.count).toBe(options.conversation ? 3 : 2);
+      expect(status(events)).toContain('The request failed; retrying once');
+      expect(events.at(-1)).toMatchObject({ type: 'error', retry: true });
+    }
+  });
+});
+
+describe('find_tools before a guide is read', () => {
+  const find = async (query: string, prompt = 'hello') => {
+    const fake = fakeProvider('openai', [{ calls: [{ name: 'find_tools', input: { query } }] }, { text: 'ok' }]);
+    await agentWith({ provider: () => LOCAL_MODEL, discoverTools: () => true, preview: quietPreview() }).run(prompt, () => {});
+    return { said: String((fake.bodies[1].messages as Array<{ content: unknown }>).at(-1)!.content), listed: toolNames(fake.bodies[0]) };
+  };
+
+  it('finds the app, page and screenshot tools, and names the guide to read first', async () => {
+    expect((await find('screenshot')).said).toMatch(/^preview_screenshot: /m);
+    const page = await find('page_check');
+    expect(page.said).toMatch(/^page_check: /m);
+    expect(page.said).toContain('read the web guide first (guide, topic "web")');
+    const app = await find('check app for errors');
+    expect(app.said).toMatch(/^softn_check: /m);
+    expect(app.said).toContain('read the app guide first (guide, topic "app")');
+    // the list each request carries is as short as it was
+    expect(page.listed.sort()).toEqual(['append_file', 'delete_file', 'edit_file', 'find_tools', 'grep', 'guide', 'list_files', 'read_file', 'rename_file', 'update_plan', 'use_tool', 'write_file']);
+    // a guide it has is not asked for again
+    expect((await find('page_check', 'Make a web page about cats')).said).not.toContain('read the web guide first');
+  });
+
+  it('and use_tool runs one', async () => {
+    const fake = fakeProvider('openai', [{ calls: [{ name: 'use_tool', input: { name: 'softn_docs', arguments: {} } }] }, { text: 'ok' }]);
+    await agentWith({ provider: () => LOCAL_MODEL, discoverTools: () => true }).run('hello', () => {});
+    expect(messagesOf(fake.bodies[1])).not.toContain('is not one of your tools');
+  });
+});
+
+describe('three steps that fail', () => {
+  const read = (path: string) => ({ calls: [{ name: 'read_file', input: { path } }] });
+
+  it('are one failure for one file, and not for three files whose names differ by a number', async () => {
+    const fake = fakeProvider('openai', [read('chapters/chapter-1.md'), read('/chapters/chapter-2.md'), read('chapters/chapter-3.md'), { text: 'The chapters are not in the project.' }]);
+    const events: AgentEvent[] = [];
+    await agentWith().run('Read the chapters', (e) => events.push(e));
+    expect(events.at(-1)).toMatchObject({ type: 'done', text: 'The chapters are not in the project.' });
+    expect(fake.bodies).toHaveLength(4);
+
+    const same = fakeProvider('openai', [read('chapters/chapter-1.md'), read('/chapters/chapter-1.md'), read('chapters/chapter-1.md'), { text: 'never asked' }]);
+    const stopped: AgentEvent[] = [];
+    await agentWith().run('Read the chapters', (e) => stopped.push(e));
+    expect(same.bodies).toHaveLength(3);
+    expect(stopped.at(-1)).toMatchObject({ type: 'error', message: expect.stringContaining('The same step failed three times in a row') });
+  });
+
+  it('are three files however the model writes their paths, and ten in a row stop the run', async () => {
+    for (const folder of ['./chapters/', 'chapters//', 'chapters\\', '/chapters/../chapters/']) {
+      fakeProvider('openai', [read(`${folder}chapter-1.md`), read(`${folder}chapter-2.md`), read(`${folder}chapter-3.md`), { text: 'They are not there.' }]);
+      const events: AgentEvent[] = [];
+      await agentWith().run('Read the chapters', (e) => events.push(e));
+      expect(events.at(-1), folder).toMatchObject({ type: 'done', text: 'They are not there.' });
+    }
+    // a model that only counts on is stopped long before its step limit
+    const fake = fakeProvider('openai', Array.from({ length: 40 }, (_, i) => read(`chapters/chapter-${i + 1}.md`)));
+    const events: AgentEvent[] = [];
+    await agentWith().run('Read the chapters', (e) => events.push(e));
+    expect(fake.bodies).toHaveLength(10);
+    expect(events.at(-1)).toMatchObject({ type: 'error', message: expect.stringContaining('Ten steps in a row failed the same way') });
+  });
+
+  it('for a name as long as a file, go back to the model: it does not end the run', async () => {
+    fakeProvider('openai', [read(`a1${'Zz09'.repeat(10_000)}`), { text: 'That was no path.' }]);
+    const events: AgentEvent[] = [];
+    await agentWith().run('hello', (e) => events.push(e));
+    expect(events.at(-1)).toMatchObject({ type: 'done', text: 'That was no path.' });
   });
 });

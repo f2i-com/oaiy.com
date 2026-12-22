@@ -230,6 +230,8 @@ export function parseOutreachNote(text: string): OutreachNote | null {
 const NOTES_FOR_PEOPLE: Array<[RegExp, (m: RegExpExecArray) => string]> = [
   // The person's own conversation: a reply they stopped, and the agent pushed on (as the live chat says it).
   [/^The person stopped this reply/, () => 'You stopped this reply.'],
+  [/^\[OAIY Plan Mode: ACTIVE\]/, () => 'Plan Mode is on: the agent changes no file until you approve its plan.'],
+  [/^\[OAIY Plan Mode: INACTIVE\]/, () => 'Plan Mode is off: the agent may change files.'],
   [/^You gave the same reply again/, () => 'It gave the same reply again without doing anything; asked for a tool call.'],
   [/^You said what you will do, but no tool has run yet/, () => 'It said what it would do without starting; asked to start.'],
   [/^You said what you would do next, then stopped before doing it/, () => 'Not finished yet, so the agent carries on: it said what it would do next, and was asked to do it.'],

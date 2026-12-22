@@ -274,8 +274,10 @@ export interface ControlToolDeps {
  * text or a call: the same conversation reads web pages and imported files, whose words can ask the model for either, and
  * the same effects through a plugin's own tools and outreach already ask. (`plugin_command` and `plugin_settings_set`, which
  * reaches the same plugin through its settings command, say nothing of what they change, so their annotations cannot speak for them.)
+ * A trigger runs a flow by itself from then on, long after this conversation: asked too, but for switching one off.
  */
-function asksFirst(tool: ControlTool): boolean {
+function asksFirst(tool: ControlTool, input: Record<string, unknown>): boolean {
+  if (tool.name === 'trigger_set') return !(input.enabled === false && Object.keys(input).every((k) => k === 'id' || k === 'enabled'));
   return tool.destructive || tool.name === 'plugin_command' || tool.name === 'plugin_settings_set';
 }
 
@@ -341,7 +343,7 @@ export function controlSessionTools(tools: ControlTool[], session: ControlSessio
       run: async (input, signal) => {
         const client = deps.client();
         if (!client) throw new Error('OAIY Desktop is not connected, so OAIY cannot be checked or changed from here');
-        if (asksFirst(tool)) {
+        if (asksFirst(tool, input)) {
           const message = askedFor(tool, input);
           const allowed = await deps.approve({ title: `Allow ${name}?`, message, ok: 'Allow', ...(tool.destructive ? { danger: true } : {}) });
           if (!allowed) return `The person declined, so ${name} did not run (${message}). Do not try it again unless they ask.`;

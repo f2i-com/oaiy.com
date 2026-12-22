@@ -301,7 +301,9 @@ export class SSEParser {
  * POST a request that asks for a streamed reply, handing each server-sent
  * event to `onEvent` as it arrives. The clock here is an idle clock: it
  * restarts with every chunk, so a long reply that keeps arriving is never
- * cut off, and one that stalls is. A server that ignores `stream` and
+ * cut off, and one that stalls is. Until `begun` says the reply has, it runs
+ * for `beginMs` instead, if given: a local server says nothing while it loads
+ * the model and reads the prompt. A server that ignores `stream` and
  * answers with one JSON body is answered with that body (`streamed: false`).
  * A body that is neither is a stream fault (AIProviderError.streamFault),
  * which the caller answers by asking again without streaming.
@@ -310,7 +312,7 @@ export async function postProviderStream(
   provider: ProviderConfig,
   url: string,
   body: unknown,
-  options: { signal?: AbortSignal; timeoutMs?: number; onEvent(event: SSEEvent): void },
+  options: { signal?: AbortSignal; timeoutMs?: number; beginMs?: number; begun?(): boolean; onEvent(event: SSEEvent): void },
 ): Promise<{ streamed: true } | { streamed: false; data: Record<string, unknown> }> {
   return providerRequest(provider, url, body, options, true, async (resp, signal, touch) => {
     const type = resp.headers.get('content-type') ?? '';
@@ -331,13 +333,14 @@ export async function postProviderStream(
       for (;;) {
         const { done, value } = await reader.read();
         signal.throwIfAborted();
-        touch();
         if (done) break;
         // `stream: true` keeps a multi-byte character split across chunks whole.
         for (const event of parser.push(decoder.decode(value, { stream: true }))) {
           events++;
           options.onEvent(event);
         }
+        // (after its events: they say whether the reply has begun, and so how long the next may take)
+        touch();
       }
       for (const event of [...parser.push(decoder.decode()), ...parser.end()]) {
         events++;
@@ -384,13 +387,13 @@ function errorContext(provider: ProviderConfig, url: string): ErrorContext {
 /**
  * The request both of the above make. `idle`: the clock restarts whenever
  * `touch` is called (a stream reports each chunk), instead of timing the
- * whole reply.
+ * whole reply; `beginMs` until the reply has `begun`.
  */
 async function providerRequest<T>(
   provider: ProviderConfig,
   url: string,
   body: unknown,
-  options: { signal?: AbortSignal; timeoutMs?: number },
+  options: { signal?: AbortSignal; timeoutMs?: number; beginMs?: number; begun?(): boolean },
   idle: boolean,
   read: (resp: Response, signal: AbortSignal, touch: () => void) => Promise<T>,
 ): Promise<T> {
@@ -410,11 +413,17 @@ async function providerRequest<T>(
     timedOut = true;
     controller.abort();
   };
-  let timer = setTimeout(expire, timeoutMs);
+  // (what is waited for: the reply to begin, or its next part)
+  let beginning = false;
+  const clock = () => {
+    beginning = idle && options.beginMs !== undefined && options.begun?.() !== true;
+    return setTimeout(expire, beginning ? options.beginMs : timeoutMs);
+  };
+  let timer = clock();
   const touch = () => {
     if (!idle || timedOut) return;
     clearTimeout(timer);
-    timer = setTimeout(expire, timeoutMs);
+    timer = clock();
   };
   const onCallerAbort = () => controller.abort();
   if (options.signal) {
@@ -467,7 +476,9 @@ async function providerRequest<T>(
   } catch (err) {
     if (options.signal?.aborted) throw new AIProviderError('cancelled', 'The request was cancelled.');
     if (timedOut) {
-      throw new AIProviderError('timeout', idle
+      throw new AIProviderError('timeout', beginning
+        ? `The model did not start its reply within ${Math.round(options.beginMs! / 60_000)} minutes. Check that its server is still loading it, or choose a smaller model, then try again.`
+        : idle
         ? `The provider sent nothing for ${Math.round(timeoutMs / 1000)} s.`
         : `The provider did not finish its reply within ${Math.round(timeoutMs / 1000)} s.`);
     }

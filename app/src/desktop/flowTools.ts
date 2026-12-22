@@ -27,10 +27,10 @@ export interface FlowTool {
 
 const INPUT_KINDS: Record<string, string> = {
   input_text: 'Text',
-  input_file: 'The path of a file on this computer',
-  input_folder: 'The path of a folder on this computer',
-  input_audio: 'The path of an audio file on this computer',
-  input_video: 'The path of a video file on this computer',
+  input_file: "The file's text, or a picture as a data URL (a run from here cannot read other files on this computer)",
+  input_folder: "The path of a folder among the flow's own files (a run from here cannot reach the others on this computer)",
+  input_audio: "The path of an audio file among the flow's own files (a run from here cannot reach the others on this computer)",
+  input_video: "The path of a video file among the flow's own files (a run from here cannot reach the others on this computer)",
 };
 
 const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -76,7 +76,10 @@ function flowOutput(result: Record<string, unknown>): unknown {
   return isRecord(result.output) && 'output' in result.output ? result.output.output : result.output;
 }
 
-/** What a run returned, for the model: its output, at most 8,000 characters. */
+/**
+ * What a run returned, for the model: its output, at most 8,000 characters. One not ended when the wait was up is
+ * named, with the tools that follow it (flowBuilder.ts): told only that it was still running, the model ran the flow again.
+ */
 export function runOutcome(result: Record<string, unknown>): string {
   const status = String(result.status ?? '');
   if (status === 'succeeded') {
@@ -84,7 +87,13 @@ export function runOutcome(result: Record<string, unknown>): string {
     const out = typeof value === 'string' ? value : JSON.stringify(value ?? null, null, 1);
     return out.length > 8000 ? `${out.slice(0, 8000)}\n[cut at 8,000 characters]` : out;
   }
-  if (status === 'queued' || status === 'running') return `The flow is still running (run ${String(result.runId ?? '')}); its result was not ready in time.`;
+  if (result.takenBack) throw new Error('the flow did not run: it was still waiting for another run to end when the wait was up, so it was taken back and will not start later. Run it again once that one is done');
+  if (status === 'running' && result.cancelRequested) {
+    return `The flow waited for another run to end, and began (run ${String(result.runId ?? '')}) only as the wait was up, so it was asked to stop: some of it may be done already. flow_run_status with that id says how it ended; look at that before you run it again.`;
+  }
+  if (status === 'queued' || status === 'running') {
+    return `The flow is still ${status === 'queued' ? 'waiting to start' : 'running'} (run ${String(result.runId ?? '')}); its result was not ready in time. flow_run_status with that id follows it, and flow_run_stop stops it: do not run the flow again for the same result.`;
+  }
   const error = isRecord(result.error) ? String(result.error.message ?? result.error.code ?? '') : String(result.error ?? '');
   throw new Error(`the flow ${status || 'failed'}${error ? `: ${error}` : ''}`);
 }
@@ -270,7 +279,7 @@ export function flowToolHooks(hooks: FlowHook[], desktop: () => Desktop | null):
       // A flow that did not answer in time is stopped, and a guard that did not answer holds the tool back (it was
       // read as a note, and the tool it guards went ahead).
       if (status === 'queued' || status === 'running') {
-        if (typeof result.runId === 'string') await d.cancelRun(result.runId);
+        if (typeof result.runId === 'string' && !result.takenBack) await d.cancelRun(result.runId);
         if (hook.mode === 'before') return `stop: the flow "${hook.flowName}" in front of ${hook.tool} did not answer within 2 minutes, so ${hook.tool} was not run`;
         throw new Error(`the flow "${hook.flowName}" did not answer within 2 minutes`);
       }

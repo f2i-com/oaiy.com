@@ -5,6 +5,8 @@ import { RepeatToolGuard } from '../../src/agent/repeatGuard';
 import { moduleHint, runTool } from '../../src/agent/tools';
 import { NetGate } from '../../src/gate/netgate';
 import { Vfs } from '../../src/vfs/vfs';
+import type { Desktop } from '../../src/desktop/bridge';
+import { flowBuilderTools } from '../../src/desktop/flowBuilder';
 import { checkProject, guideFor } from '../../src/softn/softn';
 import { SOFTN_GUIDE_JAVASCRIPT, SOFTN_GUIDE_PYTHON } from '../../src/softn/guide.generated';
 import { LOCAL, OPENAI, fakeProvider } from './fakeProvider';
@@ -192,6 +194,119 @@ describe('a step after the same step again and again', () => {
     // Succeeding on an edit clears static read streaks cleanly.
     expect(g2.observe({ name: 'edit_file', input: { path: 'apps/enigma-machine/enigma.js', old_string: 'a', new_string: 'b' } }, { isError: false })).toBeNull();
     expect(g2.observe(read, { isError: false })).toBeNull();
+  });
+});
+
+describe('the same call with another result each time', () => {
+  const PAGES = ['Welcome', 'Your name', 'Address', 'Payment', 'Delivery', 'Gift wrap', 'Review', 'Terms', 'Confirm', 'Receipt', 'Survey', 'Thanks'];
+  /** A wizard whose Next goes on to the next page, or stays where it is. */
+  const wizard = (moves: boolean) => {
+    const at = { page: 0, clicks: 0 };
+    const tool = (name: string, run: () => string) => ({ spec: { name, description: name, parameters: { type: 'object', properties: {} } }, run: async () => run() });
+    const vfs = new Vfs();
+    const agent = new Agent({
+      vfs,
+      gate: new NetGate(),
+      provider: () => OPENAI,
+      projectSummary: () => '',
+      sessionTools: [
+        tool('press_next', () => {
+          at.clicks++;
+          if (moves) at.page++;
+          return `The page shows: ${PAGES[at.page]}`;
+        }),
+        tool('look', () => `On the page: ${PAGES[at.page]}`),
+      ],
+    });
+    return { agent, at };
+  };
+  const next = { calls: [{ name: 'press_next', input: { button: 'Next' } }] };
+  const look = { calls: [{ name: 'look', input: {} }] };
+
+  it('is no loop: Next is clicked through every page of a wizard, looked at in between or not', async () => {
+    for (const steps of [Array.from({ length: 10 }, () => next), Array.from({ length: 18 }, (_, i) => (i % 2 ? look : next))]) {
+      const { agent, at } = wizard(true);
+      const events: AgentEvent[] = [];
+      fakeProvider('openai', [...steps, { text: 'The wizard works.' }]);
+      await agent.run('test the wizard', (e) => events.push(e));
+      expect(events.at(-1)).toMatchObject({ type: 'done', text: 'The wizard works.' });
+      expect(at.clicks).toBeGreaterThanOrEqual(9);
+    }
+  });
+
+  it('stops as before where the page stays the same', async () => {
+    const stuck = wizard(false);
+    const events: AgentEvent[] = [];
+    // (looked at every second click: the pair is five times the same)
+    fakeProvider('openai', Array.from({ length: 24 }, (_, i) => (i % 2 ? look : next)));
+    await stuck.agent.run('test the wizard', (e) => events.push(e));
+    expect(events.at(-1)).toMatchObject({ type: 'error', message: expect.stringContaining('5 oscillating cycles') });
+    expect(stuck.at.clicks).toBe(5);
+  });
+
+  it("is no loop either where it waited for a flow's run that is still going, but looking again at once is", async () => {
+    const running = { runId: 'run_1', flowId: 'film', status: 'running', startedAt: '2026-12-21T21:00:01.000Z' };
+    const follow = async (input: Record<string, unknown>) => {
+      let looks = 0;
+      const seen = async () => (++looks > 15 ? { ...running, status: 'succeeded', output: { output: 'film.mp4' } } : running);
+      const desktop = { flowRun: async () => (input.waitSeconds ? running : seen()), followRun: seen } as unknown as Desktop;
+      const agent = new Agent({ vfs: new Vfs(), gate: new NetGate(), provider: () => OPENAI, projectSummary: () => '', sessionTools: flowBuilderTools(() => desktop) });
+      const events: AgentEvent[] = [];
+      const fake = fakeProvider('openai', [...Array.from({ length: 16 }, () => ({ calls: [{ name: 'flow_run_status', input }] })), { text: 'The film is ready.' }]);
+      await agent.run('is the film ready?', (e) => events.push(e));
+      return { last: events.at(-1), told: JSON.stringify(fake.bodies.at(-1)) };
+    };
+    const waited = await follow({ id: 'run_1', waitSeconds: 60 });
+    expect(waited.last).toMatchObject({ type: 'done', text: 'The film is ready.' });
+    expect(waited.told).not.toContain('waiting longer, will not change');
+    expect((await follow({ id: 'run_1' })).last).toMatchObject({ type: 'error', message: expect.stringContaining('the same results 6 times in a row') });
+  });
+
+  it('stops in the end all the same, where nothing but the same few calls is made, whatever they give', async () => {
+    const word = (i: number) => [i % 26, Math.floor(i / 26)].map((n) => String.fromCharCode(97 + n)).join('');
+    for (const [names, stopsAt] of [[['press_next'], 60], [['press_next', 'look'], 60]] as const) {
+      let n = 0;
+      const tools = names.map((name) => ({ spec: { name, description: name, parameters: { type: 'object', properties: {} } }, run: async () => `It shows ${word(n++)}` }));
+      const agent = new Agent({ vfs: new Vfs(), gate: new NetGate(), provider: () => OPENAI, projectSummary: () => '', sessionTools: tools });
+      const events: AgentEvent[] = [];
+      const fake = fakeProvider('openai', Array.from({ length: 90 }, (_, i) => ({ calls: [{ name: names[i % names.length], input: {} }] })));
+      await agent.run('watch it', (e) => events.push(e));
+      expect(fake.bodies).toHaveLength(stopsAt);
+      expect(JSON.stringify(fake.bodies[39].messages)).not.toContain('only the same few calls');
+      expect(JSON.stringify(fake.bodies[40].messages)).toContain('only the same few calls');
+      expect(events.at(-1)).toMatchObject({ type: 'error', message: expect.stringContaining('only the same few calls 60 times in a row') });
+    }
+  });
+
+  it('is told by the guard from a result that repeats, one after another, in turn and among other reads', () => {
+    const call = { name: 'page_interact', input: { actions: [{ do: 'click', target: 'Next' }] } };
+    const stops = (results: string[], other?: string[]) => {
+      const guard = new RepeatToolGuard();
+      for (let i = 0; i < results.length; i++) {
+        if (guard.observe(call, { isError: false, mutated: false, result: results[i] })?.hardStop) return i + 1;
+        if (other && guard.observe({ name: 'page_inspect', input: {} }, { isError: false, mutated: false, result: other[i] })?.hardStop) return i + 1;
+      }
+      return null;
+    };
+    const same = Array.from({ length: 12 }, () => 'Menu');
+    expect(stops(PAGES)).toBeNull();
+    expect(stops(same)).toBe(8);
+    expect(stops(PAGES, PAGES)).toBeNull();
+    expect(stops(same, same)).toBe(5);
+    // the click says the same each time, and the look after it shows another page: that is progress too
+    expect(stops(same, PAGES)).toBeNull();
+    // a menu opened and closed in turn shows nothing new
+    const turns = Array.from({ length: 24 }, (_, i) => (i % 2 ? 'closed' : 'open'));
+    expect(stops(turns)).toBe(9);
+    expect(stops(turns, turns)).not.toBeNull();
+    // a file read again whose text is another (the person edits it) is no repeated read
+    const guard = new RepeatToolGuard();
+    const read = { name: 'read_file', input: { path: 'notes.md' } };
+    const probe = (i: number) => guard.observe({ name: 'grep', input: { pattern: `p${i}` } }, { isError: false, result: 'no matches' });
+    for (let i = 0; i < 12; i++) {
+      expect(guard.observe(read, { isError: false, result: `text ${PAGES[i]}` })).toBeNull();
+      probe(i);
+    }
   });
 });
 

@@ -22,7 +22,7 @@ import { VIDEO_TOOL_RECIPES, runProgrammaticClipAudit } from './videoTools';
 import type { MediaSettings } from './media';
 import { queueFor } from './queue';
 import type { ToolSpec } from './protocol';
-import { appLabel, findApps, resolveApp, softnAppOf } from '../softn/softn';
+import { appFiles, appLabel, findApps, resolveApp, softnAppOf } from '../softn/softn';
 import { findPages } from '../preview/page';
 import { findModels } from '../preview/model';
 import { imageMimeFor, viewImage, type ImagePart } from './images';
@@ -200,15 +200,45 @@ export const CALLS_GOING_NUDGE = 'Your last reply had no words. The calls you st
 /** What the model is told after a reply the person stopped (see AgentOptions.keepStopped). */
 export const STOPPED_NOTE = '[OAIY] The person stopped this reply before it was finished.';
 
+/** For a reply with nothing in it: no words, no thought, no call. */
+export const EMPTY_NUDGE = 'Your last reply was empty, so the user saw nothing. Give your answer now (what you found or did, in a sentence or two), or call the next tool the work needs.';
+/** For a reply in words cut off at the output limit with work still open; what is open follows. */
+const CUT_OFF_NUDGE = 'Your last reply was cut off at the output limit. Carry on from where it stopped, in smaller parts: put a long text in a file (write_file with the first part, then append_file for each next part) rather than in your reply.';
+/** A run's empty replies are asked for their answer this many times in all, however much it does in between. */
+const MAX_EMPTY_NUDGES = 2;
+
+/** "I'll…", "Let me…", "Let's…" with the work after it; not where what follows is said to the reader of an answer ("let's say you have…"). */
+const PROMISES = [
+  /\b(?:i['’]ll|i will|i['’]m going to|i am going to)\b(?!\s+(?:not|explain|answer|assume|wait|need(?! to (?!know|have|see|ask|get)\w)|leave (?:it|that) to you|be (?:honest|clear|brief|frank|happy|glad|here|ready|around))\b)/i,
+  /\blet me\b(?!\s+(?:know|explain|clarify|answer|summari[sz]e|be (?:honest|clear|brief|frank)|put (?:it|this|that)|break (?:it|this|that) down|walk you|tell you|give you)\b)/i,
+  /\blet['’]s\b(?!\s+(?:say|see|suppose|assume|imagine|consider|think|recap|look at|take (?:an?|the|this|two|three)(?! look)|go (?:through|over)|walk through|break (?:it|this|that) down)\b)/i,
+  /\b(?:here['’]s the plan|starting now|(?:start|get|begin)\w*\b[^.!]*\bright away)\b/i,
+  // ("on it" and "right away" are the whole of what is said: "click on it", "the loop on it" are an answer's)
+  /^(?:(?:ok(?:ay)?|sure|great|yes|yep|got it|alright|absolutely|of course|will do)\b[\s,.!]*)*(?:i['’]?m )?(?:on it|right away)\b/i,
+];
+/** A promise to make something: one in the sentence after the opening one too, where an answer often says only how it goes on ("Let me go through them."). */
+const MAKES = /\b(?:i['’]ll|i will|i['’]m going to|i am going to|let me|let['’]s)\s+(?:(?:now|first|then|go ahead and)\s+)*(?:create|build|design|generate|set up|put together|make (?:an?|the|your|you)|write (?!it out|this|that|out))\b/i;
+/** Work offered, or waiting on the person: "If you like, I'll…", "Send me the file and I'll…". */
+const OFFER = /^(?:if|once|when|whenever|after|as soon as)\s+you\b|\b(?:let me know|tell me|send me|give me|say so|say the word)\b.*\b(?:i['’]ll|i will)\b/i;
+
 /**
  * Whether a reply announces work it is about to do ("I'll…", "Let me…",
  * "Right away") rather than answering or asking: a question at its end is left
- * alone, since asking the user is fair.
+ * alone, since asking the user is fair. A promise opens a reply (after a greeting:
+ * "Sure! I'll create…") or closes it (a list of what it will do may follow), so
+ * those sentences are read, not all of them; and one to make something, after
+ * the sentence it opens with ("A cafe site suits one page. I'll build it…").
  */
 export function announcesWork(text: string): boolean {
   const t = text.trim();
   if (!t || /\?\s*$/.test(t)) return false;
-  return /\b(i['’]ll|i will|let me(?! know)|let['’]s|i['’]m going to|i am going to|right away|on it|i['’]ll start|first,? i['’]ll|here['’]s the plan|starting now)\b/i.test(t);
+  const lines = t.split(/\n+/).map((l) => l.trim()).filter(Boolean);
+  while (lines.length > 1 && /^(?:[-*•]|\d+[.)])\s/.test(lines[lines.length - 1])) lines.pop();
+  const sentences = lines.flatMap((l) => l.split(/(?<=[.!?…:])\s+/)).filter(Boolean);
+  const opens = sentences.findIndex((s) => !/!$/.test(s) && s.split(/\s+/).length > 3);
+  const read = new Set([...sentences.slice(0, Math.max(0, opens) + 1), ...sentences.slice(-2)]);
+  const second = opens >= 0 ? sentences[opens + 1] ?? '' : '';
+  return [...read].some((s) => !OFFER.test(s) && PROMISES.some((p) => p.test(s))) || (!OFFER.test(second) && MAKES.test(second));
 }
 /** Characters per token until the provider's own counts say otherwise. */
 const DEFAULT_CHARS_PER_TOKEN = 3.5;
@@ -234,6 +264,17 @@ const DRIFT_STEPS = 12;
 /** The same automatic-check errors this many times in a row stop the run. */
 const SAME_CHECK_LIMIT = 3;
 /**
+ * …and after this many steps in all, those that added a file to the app too: more than an app has files written before its
+ * main page. A model that answers each error with one more file went on to its step limit. It is told each
+ * [`SAME_CHECK_NOTE`] steps which file to write.
+ */
+const SAME_CHECK_STEPS = 30;
+const SAME_CHECK_NOTE = 10;
+/** Steps in a row that failed with the same error but for its numbers (chapter-1.md, chapter-2.md, …) that stop the run. */
+const ALIKE_FAILURES = 10;
+/** The longest a file's name or an address is, where a failure is told from another by it: a longer one is no name. */
+const MAX_NAME_CHARS = 1000;
+/**
  * The same step again and again (the same calls, the same arguments, the same results: a check run over and over with
  * nothing changed in between): told after this many in a row, and the run stopped after [`SAME_STEP_STOP`]. A 33B
  * on an app whose timer failed ran softn_check and softn_inspect 30 times so, one saying the error and the other
@@ -243,6 +284,13 @@ const SAME_STEP_NOTE = 3;
 const SAME_STEP_STOP = 6;
 /** The pause before a request the server failed of its own ([`serverFailure`]) is sent again. */
 const SERVER_RETRY_MS = 3000;
+/** The waits before a request whose connection was lost in the middle of a run is sent again. */
+const NETWORK_WAITS_MS = [1000, 5000, 15_000];
+const CONNECTION_LOST = 'The connection was lost';
+/** How long a local server may take to begin its reply: it loads the model from disk and reads the whole prompt first, and stopped it would do both again. */
+const LOCAL_BEGIN_MS = 600_000;
+/** How long before the person is told that a silent local server is loading or reading. */
+const SILENT_MS = 30_000;
 /**
  * A write that would leave a file as it is (write_file with what it holds, append_file with a part it has) is not made,
  * and the model is told so; the run stops at the third such write of one file. A model that writes a file again after
@@ -392,12 +440,34 @@ const GUIDE_ABOUT: Record<GuideTopic, string> = {
 
 /** Requests that plainly ask for a kind of work: its guide is read with them. */
 const GUIDE_WORDS: Array<[GuideTopic, RegExp]> = [
-  ['video', /\b(videos?|clips?|films?|movies?|animat\w*|sitcoms?|skits?|sketch(?:es)?|reels?|episodes?|trailers?|cartoons?|vlogs?|commercials?|subtitles?|captions?|lips?[- ]?sync\w*|timelines?|crossfades?|slow[- ]?mo(?:tion)?|fast[- ]?forward|jump[- ]?cuts?|soundtracks?|voice[- ]?overs?|lower[- ]?thirds?|title[- ]?cards?|end[- ]?cards?|shots?\s+\d+|scenes?\s+\d+|srt|vtt|project\.json)\b/i],
+  ['video', /\b(videos?|clips?|films?|sitcoms?|skits?|reels?|episodes?|trailers?|cartoons?|vlogs?|subtitles?|lips?[- ]?sync\w*|crossfades?|slow[- ]?mo(?:tion)?|fast[- ]?forward|jump[- ]?cuts?|soundtracks?|voice[- ]?overs?|lower[- ]?thirds?|title[- ]?cards?|end[- ]?cards?|shots?\s+\d+|scenes?\s+\d+|srt|vtt|project\.json)\b/i],
   ['media', /\b(images?|pictures?|photos?|drawings?|illustrations?|logos?|posters?|portraits?|thumbnails?|watermarks?|cutouts?|collages?|crops?|resiz\w+|upscal\w+|grayscale|vignette|songs?|music|voices?|speech|narrat\w*|podcasts?|sound effects?|3-?d[ -]?(?:models?|assets?|objects?|props?|meshe?s?|prints?|characters?)|in 3-?d|three-dimensional|meshe?s?|glb|gltf)\b/i],
   ['app', /\b(apps?|softn|vue(?:\.js)?|react(?:js|\.js| components?| websites?)|full[- ]?stack|sqlite|dashboard|calculator|games?|to-?do list)\b/i],
   ['web', /\b(websites?|web ?sites?|web ?pages?|landing pages?|home ?pages?|html|css|responsive|three\.?js|webgl|3d\s+scene|shaders?|glb\s+viewer)\b/i],
   ['document', /\b(stor(?:y|ies)|essays?|reports?|books?|chapters?|novels?|articles?|screenplays?|poems?)\b/i],
 ];
+/**
+ * Words of a video that are a page's or an app's as often ("a landing page with a fade-in animation", "our project's
+ * timeline", "a caption under the logo"): they ask for a video only where neither is asked for or being worked on. The
+ * video guide is some 20,000 characters, sent with every step after it.
+ */
+const SHARED_VIDEO_WORDS = /\b(movies?|animat\w*|sketch(?:es)?|commercials?|captions?|timelines?)\b/i;
+/** A page asked for as a plain file, not an app: "in one HTML file", "a standalone HTML page", "plain HTML and JavaScript". */
+const PLAIN_PAGE = /\b(?:plain|pure|single|one|standalone|stand-alone|self-contained)[-\s]+(?:(?:plain|single|static|simple|standalone|self-contained|responsive|offline|file|page|index)[-\s.]+){0,3}html\b/i;
+const NO_FRAMEWORK = /\b(?:no|without(?: an?y?)?) (?:\w+ )?frameworks?\b/i;
+/** What makes it an app all the same: SoftN, or a stack OAIY has through it. */
+const APP_STACK = /\b(softn|react(?:js)?|vue(?:js)?|sqlite|full[- ]?stack)\b/i;
+
+/** The guides `request` plainly calls for; `building`: whether the project has a page or an app already, `inApp`: an app. */
+function guidesAsked(request: string, building: () => boolean, inApp: () => boolean): GuideTopic[] {
+  const asked = GUIDE_WORDS.filter(([, words]) => words.test(request)).map(([topic]) => topic);
+  const page = asked.includes('web');
+  if (!asked.includes('video') && SHARED_VIDEO_WORDS.test(request) && !page && !asked.includes('app') && !building()) asked.unshift('video');
+  // (a calculator in one HTML file is that file: with the app guide too, a small model wrote a manifest and a folder)
+  // (but a page for the app there is already, "a single HTML page for the app's settings", is written as the app's are)
+  const plain = !APP_STACK.test(request) && (PLAIN_PAGE.test(request) || (page && NO_FRAMEWORK.test(request))) && !inApp();
+  return plain ? asked.filter((topic) => topic !== 'app') : asked;
+}
 
 /**
  * The found tools (`usable` and not `listed`) a reply the server refused called by their own names: those it names
@@ -436,8 +506,9 @@ export function contractNote(said: string): string {
  * what it repeated and how many times, as the engine quotes it ("repeating the same 4 tokens ("dirs.indexOf(", 32
  * times: 128 tokens) in a tool call"), and that nothing in it ran; where it was a call written inside itself, that it is
  * one; where it was in a tool call, to write a large file in parts. An engine that quotes nothing is told the rest.
+ * `found`: the tools are found, and code_run is run with use_tool (the engine refuses it by its own name).
  */
-export function repetitionNote(said: string): string {
+export function repetitionNote(said: string, found = false): string {
   const quoted = /repeating the same (token|(\d+) tokens) \(("(?:[^"\\]|\\.)*"), (\d+) times/.exec(said);
   let unit: string | null = null;
   try {
@@ -451,7 +522,9 @@ export function repetitionNote(said: string): string {
   const tokens = quoted ? (quoted[2] === undefined ? 1 : Number(quoted[2])) : Infinity;
   const nested = unit !== null && tokens <= 64 && !unit.includes('…') && [...unit].reduce((depth, c) => depth + ('([{'.includes(c) ? 1 : ')]}'.includes(c) ? -1 : 0), 0) > 0;
   const what = unit !== null && quoted ? `writing ${quoted[3]} over and over (${quoted[4]} times in a row)` : 'writing the same thing over and over';
-  return `[OAIY] Your last reply was stopped because it kept ${what}${inCall ? ' inside its tool call' : ''}, so nothing in it ran or was written. Do not write that again: write that part another way${nested ? ' (it is a call or an index written inside itself again and again: work it out in steps, with a variable or a loop)' : ''}.${inCall ? ' Keep each call small: write a large file in parts (write_file with the first part, then append_file for each next part).' : ''}`;
+  // It may be what was asked for (an empty tile map, equal rows): then a loop writes it, where the reply never can.
+  const wanted = !nested && (inCall || unit !== null) ? ` If the repetition is wanted (a grid, equal rows, filler data), make it with a loop instead: code_run ${found ? '(with use_tool) ' : ''}to write the file, or Array.fill or repeat() in the code.` : '';
+  return `[OAIY] Your last reply was stopped because it kept ${what}${inCall ? ' inside its tool call' : ''}, so nothing in it ran or was written. Do not write that again: write that part another way${nested ? ' (it is a call or an index written inside itself again and again: work it out in steps, with a variable or a loop)' : ''}.${wanted}${inCall ? ' Keep each call small: write a large file in parts (write_file with the first part, then append_file for each next part).' : ''}`;
 }
 
 /**
@@ -531,6 +604,8 @@ const guideLoaded = (topic: GuideTopic) => `[OAIY] The ${topic} guide is now in 
 /** The note that a guide's text follows (in a result or the request, where the tools are found: see LISTED). */
 const guideGiven = (topic: GuideTopic) => `[OAIY] The ${topic} guide follows`;
 const GUIDE_MARK = /\[(?:OAIY|bot\.computer)\] The (app|web|video|media|document) guide (?:is now in your instructions|follows)/g;
+/** The note where the guide's text comes with it ([`guideGiven`]). */
+const GUIDE_TEXT_MARK = /\[(?:OAIY|bot\.computer)\] The (app|web|video|media|document) guide follows/g;
 
 /**
  * The tools listed in every request where the others are found (`AgentOptions.discoverTools`): a local model's, whose
@@ -629,7 +704,10 @@ const APP_3D = `- A 3D model (a .glb, such as generate_3d_model makes) goes in t
 
 const WEB_APP_START = `Choose the requested stack. For a new Vanilla JavaScript, React, Vue or Full-Stack SQLite (Container v2) app, read softn_docs topic "web-starters" and use softn_examples with name "vanilla-js", "react", "vue" or "fullstack-sqlite" and install_to. Keep "engine": 2. Full-stack apps run embedded backends ("javascript", "typescript", "python", "php", "rust" via manifest.backend) and persistent XDB SQLite databases (manifest.databases, backend sqlite.open("app.db"), frontend "softn:sqlite") offline in the sandbox; use sqlite_list_databases, sqlite_schema, sqlite_query and sqlite_execute to inspect or evolve SQLite databases directly. React and Vue ship in vendor/ and run offline. Use softn_check to check files, schemas and live rendering, and use softn_inspect, softn_interact, preview_viewport and preview_screenshot to verify both UI and full-stack CRUD flows. `;
 
-const APP_GUIDE = `- A SoftN app is a folder whose manifest.json names its main page as "main". ${WEB_APP_START}A classic app has its logic in JavaScript in main.js named with <script src> (in Python, main.py, only when the user asks for Python). Follow its own writing guide and preserve its existing page and logic filenames. A project can hold several, each in its own folder: to rebuild or learn from an existing app, read its files and write the new one in another folder. A .softn the user attaches is unpacked into its own folder (the original stays in uploads/, and softn_import unpacks any .softn in the project): when they ask for changes, edit that folder; when they ask to recreate, redo or base something on it, write a new app in a new folder and leave the original as it is. The SoftN reference is in your tools, so do not guess the language: softn_docs with no arguments gives the map, topic "guide" is the writing guide (read it before your first app), search finds how something is done across the guides, the components and the example apps; softn_components gives exact props and events; softn_examples has complete working apps to read or copy. Keep manifest.json true. After each step that changes an app, OAIY checks it automatically (its files, schemas, then a real render) and adds the outcome to that step's result: when it reports errors, fix them before anything else. softn_check checks on demand. softn_inspect shows what the page displays and softn_interact uses the app like a person (click, fill, select, press keys) and reports errors the app raises, so test that the app works, not just that it renders. The user watches the app in a live preview as you build it, and can export any app folder as a .softn file.
+/** For a request that says "app" and means a page: the app guide is read with it all the same. */
+const PLAIN_PAGE_NOTE = 'If the user wants a plain web page or a single HTML file, write that instead: no manifest is needed (guide "web"). ';
+
+const APP_GUIDE = `- ${PLAIN_PAGE_NOTE}A SoftN app is a folder whose manifest.json names its main page as "main". ${WEB_APP_START}A classic app has its logic in JavaScript in main.js named with <script src> (in Python, main.py, only when the user asks for Python). Follow its own writing guide and preserve its existing page and logic filenames. A project can hold several, each in its own folder: to rebuild or learn from an existing app, read its files and write the new one in another folder. A .softn the user attaches is unpacked into its own folder (the original stays in uploads/, and softn_import unpacks any .softn in the project): when they ask for changes, edit that folder; when they ask to recreate, redo or base something on it, write a new app in a new folder and leave the original as it is. The SoftN reference is in your tools, so do not guess the language: softn_docs with no arguments gives the map, topic "guide" is the writing guide (read it before your first app), search finds how something is done across the guides, the components and the example apps; softn_components gives exact props and events; softn_examples has complete working apps to read or copy. Keep manifest.json true. After each step that changes an app, OAIY checks it automatically (its files, schemas, then a real render) and adds the outcome to that step's result: when it reports errors, fix them before anything else. softn_check checks on demand. softn_inspect shows what the page displays and softn_interact uses the app like a person (click, fill, select, press keys) and reports errors the app raises, so test that the app works, not just that it renders. The user watches the app in a live preview as you build it, and can export any app folder as a .softn file.
 - preview_screenshot shows you how the app looks (look at it and fix what looks wrong), and preview_viewport sets the screen size it is shown at (phone, tablet, laptop, desktop or any size) for responsive layouts. The preview pane is usually under 768 px wide, where a Sidebar is a Menu button and a wide Table is cards: use preview_viewport (laptop) to check the wide layout, and open Menu before looking for a page's link.
 ${APP_3D}- Run softn_check before finishing. Exercise controls with softn_interact (and verify database state with sqlite_query for SQLite apps) and report the interactions actually tested.
 `;
@@ -646,7 +724,7 @@ const WEB_GUIDE = `- A web page is an .html file of the project with its CSS, im
  * The app and web guides in brief, where the tools are found (`AgentOptions.discoverTools`): a local model's, which reads
  * each guide's every token where a cloud model's provider caches them; the rules the same, their words fewer.
  */
-const APP_BRIEF = `- A SoftN app is a folder whose manifest.json names its main page as "main" (keep it true). For Vanilla JS, React, Vue or Full-Stack SQLite (Container v2, "engine": 2), read softn_docs topic "web-starters" and install a starter with softn_examples ("vanilla-js", "react", "vue", "fullstack-sqlite"); full-stack apps support embedded backends and XDB SQLite (sqlite_schema, sqlite_query, sqlite_execute). For an existing classic app, follow its writing guide and keep its filenames. Each app has its own folder: edit in place to change one, or write a new folder to rebuild (softn_import unpacks .softn files). Do not guess: use softn_docs, softn_components, softn_examples. OAIY checks after each change: fix errors first. Use softn_inspect, softn_interact, preview_screenshot and preview_viewport to verify both UI and backend/SQLite flows. The preview pane is usually under 768 px wide, where a Sidebar is a Menu button and a wide Table is cards: use preview_viewport (laptop) to check the wide layout, and open Menu before looking for a page's link.
+const APP_BRIEF = `- ${PLAIN_PAGE_NOTE}A SoftN app is a folder whose manifest.json names its main page as "main" (keep it true). For Vanilla JS, React, Vue or Full-Stack SQLite (Container v2, "engine": 2), read softn_docs topic "web-starters" and install a starter with softn_examples ("vanilla-js", "react", "vue", "fullstack-sqlite"); full-stack apps support embedded backends and XDB SQLite (sqlite_schema, sqlite_query, sqlite_execute). For an existing classic app, follow its writing guide and keep its filenames. Each app has its own folder: edit in place to change one, or write a new folder to rebuild (softn_import unpacks .softn files). Do not guess: use softn_docs, softn_components, softn_examples. OAIY checks after each change: fix errors first. Use softn_inspect, softn_interact, preview_screenshot and preview_viewport to verify both UI and backend/SQLite flows. The preview pane is usually under 768 px wide, where a Sidebar is a Menu button and a wide Table is cards: use preview_viewport (laptop) to check the wide layout, and open Menu before looking for a page's link.
 - Run softn_check before finishing. Exercise controls with softn_interact and report the interactions actually tested.
 `;
 
@@ -679,6 +757,11 @@ export interface AgentOptions {
   onWindow?: (tokens: number) => void;
   /** The tools this agent may use (default: all of them). */
   tools?: ToolSpec[];
+  /**
+   * With `tools`, those that join them once the work needs them (an app's, a page's, an editor's), as they join the main
+   * agent's: a sub-agent started before its parent had read a guide may be the one that writes the page.
+   */
+  laterTools?: ToolSpec[];
   /**
    * Whether only the everyday tools are listed in each request ([`LISTED`]) and the rest found with find_tools and
    * run with use_tool, each guide given as a result: a short prompt that stays the same (a local model's). A
@@ -791,12 +874,14 @@ export interface SessionTool {
   run: (input: Record<string, unknown>, signal?: AbortSignal) => Promise<string>;
   /** Whether this call (its input, and what it answered) started calls: the run is then waiting on them (see AgentOptions.waitingOnCall). */
   startsCalls?: (input: Record<string, unknown>, result: string) => boolean;
+  /** Whether this call waited for something that is still going on: the same wait again is no loop, though it says the same. */
+  waited?: (input: Record<string, unknown>, result: string) => boolean;
 }
 
-/** Whether a tool says it started calls; one whose answer cannot be read, or that throws, says no (the run is nudged as on main). */
-function didStartCalls(tool: SessionTool, input: Record<string, unknown>, result: string): boolean {
+/** Whether a tool says it started calls (or `waited`); one whose answer cannot be read, or that throws, says no (the run is nudged as on main). */
+function didStartCalls(tool: SessionTool, input: Record<string, unknown>, result: string, did: 'startsCalls' | 'waited' = 'startsCalls'): boolean {
   try {
-    return !!tool.startsCalls?.(input, result);
+    return !!tool[did]?.(input, result);
   } catch {
     return false;
   }
@@ -882,11 +967,14 @@ export function stripInjectedUserContext(text: string): string {
     .replace(/\n\n\[(?:OAIY|bot\.computer)\] The (?:app|web|video|media|document) guide follows[\s\S]*$/, '');
 }
 
+/** What stands before the words of a summary's turn: its note, the project, and the project's instructions. */
+export const SUMMARY_HEAD = /^\[(?:OAIY|bot\.computer)\][^\n]*\n(?:<project>[\s\S]*?<\/project>\n\n)?(?:<workspace-instructions>[\s\S]*?<\/workspace-instructions>\n\n)?/;
+
 /** A turn as plain text, for the summarizer: long tool output is cut, the gist is kept. */
 function transcript(turn: Turn): string {
   const cutText = (text: string, max: number) => (text.length > max ? `${text.slice(0, max)} […${text.length - max} more characters]` : text);
   if (turn.role === 'user') {
-    if (turn.summary) return `Summary of what came before:\n${turn.text.replace(/^\[(?:OAIY|bot\.computer)\][^\n]*\n(<project>[\s\S]*?<\/project>\n\n)?/, '')}`;
+    if (turn.summary) return `Summary of what came before:\n${turn.text.replace(SUMMARY_HEAD, '')}`;
     const text = turn.displayText ?? stripInjectedUserContext(turn.text);
     return `${turn.automatic ? 'OAIY' : 'User'}: ${cutText(text, 6000)}${turn.images?.length ? ` [${turn.images.length} image(s)]` : ''}`;
   }
@@ -1202,6 +1290,15 @@ function failureWords(error: AIProviderError): string {
   return error.status ? `status ${error.status}` : words ? `${words.slice(0, 157)}…` : 'no reason given';
 }
 
+/** A path as the tools write it (`./a//b.md`: `a/b.md`); '' where it is none. */
+function plainPath(raw: string): string {
+  try {
+    return normalizePath(raw.replace(/\\/g, '/'));
+  } catch {
+    return '';
+  }
+}
+
 /** Wait `ms`; Stop (`signal`) ends the wait at once, before it or during it, as a cancellation. */
 const sleep = (ms: number, signal?: AbortSignal) =>
   new Promise<void>((resolve, reject) => {
@@ -1246,7 +1343,9 @@ export class Agent {
   /** Guides loaded during this session (monotonically retained even if older tool outputs are pruned). */
   private persistentGuides = new Set<GuideTopic>();
   /** Memoized `usable` tool list keyed on VFS revision + guides + media/session state. */
-  private usableCache: { key: string; tools: ToolSpec[] } | null = null;
+  private usableCache: { key: string; tools: ToolSpec[]; all: ToolSpec[] } | null = null;
+  /** The same of a sub-agent's `laterTools`: those its work needs by now. */
+  private laterCache: { key: string; tools: ToolSpec[] } | null = null;
   /** Ring buffer of recent turn-level VFS checkpoints (for `/undo` and Deliverables Card Revert). */
   private checkpoints: TurnCheckpoint[] = [];
   private checkpointSeq = 0;
@@ -1508,7 +1607,7 @@ export class Agent {
     const tool = this.sessionToolList.find((t) => t.spec.name === call.name)!;
     try {
       const content = await tool.run(call.input, signal);
-      return { id: call.id, name: call.name, content, isError: false, ...(didStartCalls(tool, call.input, content) ? { startedCalls: true } : {}) };
+      return { id: call.id, name: call.name, content, isError: false, ...(didStartCalls(tool, call.input, content) ? { startedCalls: true } : {}), ...(didStartCalls(tool, call.input, content, 'waited') ? { waited: true } : {}) };
     } catch (error) {
       if (signal?.aborted) throw error;
       return { id: call.id, name: call.name, content: `Error: ${(error as Error).message}`, isError: true };
@@ -1552,7 +1651,10 @@ export class Agent {
 
   /** Apps whose last check failed, with what it said: the run is not done while any are here. */
   readonly failingApps = new Map<string, string>();
-  private sameCheck = { signature: '', count: 0 };
+  /** The errors of the last check, how many steps in a row did not fix them (`count`), and those that added a file, or a part of one, too (`steps`). */
+  private sameCheck = { signature: '', count: 0, steps: 0 };
+  /** The files each app had at this run's checks of it: a step that adds one is writing the app, not failing to fix it. */
+  private checkedFiles = new Map<string, Set<string>>();
   private sameStep = { signature: '', count: 0 };
   /** Normalized content signatures of recent non-stub read_file results (`path\0span\0vN` -> `numbersAside(content)`). */
   private lastReadSig = new Map<string, string>();
@@ -1563,10 +1665,7 @@ export class Agent {
    * a longer wait for what does not come is the same look). [`SAME_STEP_NOTE`] of them, the step's result is told so; [`SAME_STEP_STOP`], the
    * run stops. A 33B clicked an app's Ride, waited 24 s, then 25 s, … 30 s, on a ride whose pace stayed 0.0.
    */
-  private repeatedStep(calls: ToolCall[], results: ToolResult[], wrote: boolean): number {
-    // (an ordinal too: "the 4th time" after "the 3rd" is the same note; spill paths vary by callId)
-    const numbersAside = (text: string) =>
-      text.replace(/\/\.oaiy\/spill\/[^\s\]]+/g, '/.oaiy/spill/<file>').replace(/\d+(\.\d+)?(st|nd|rd|th)?/g, '#');
+  private repeatedStep(calls: ToolCall[], given: string[], wrote: boolean): number {
     // (a call's number values aside, not the digits in its names: big1.txt and big2.txt are other files; nor where it reads:
     // offset 401 is another page than offset 1, however alike their lines are, numbers aside)
     const valuesAside = (input: unknown) => JSON.stringify(input, (key, v: unknown) => (typeof v === 'number' && !PLACE_KEYS.has(key) ? '#' : v));
@@ -1590,7 +1689,17 @@ export class Agent {
       }
       return wrote ? c.input : valuesAside(c.input);
     };
-    const resultSignature = (r: ToolResult, i: number) => {
+    const signature = JSON.stringify([calls.map((c) => [c.name, canonicalInput(c)]), given]);
+    this.sameStep = signature === this.sameStep.signature ? { signature, count: this.sameStep.count + 1 } : { signature, count: 1 };
+    return this.sameStep.count;
+  }
+
+  /** What each of a step's calls gave, to tell the same result again from another: numbers aside, as a timing changes. */
+  private resultSignatures(calls: ToolCall[], results: ToolResult[]): string[] {
+    // (an ordinal too: "the 4th time" after "the 3rd" is the same note; spill paths vary by callId)
+    const numbersAside = (text: string) =>
+      text.replace(/\/\.oaiy\/spill\/[^\s\]]+/g, '/.oaiy/spill/<file>').replace(/\d+(\.\d+)?(st|nd|rd|th)?/g, '#');
+    return results.map((r, i) => {
       const c = calls[i];
       // Large unchanged files (>= 1,200 chars) alternate between full text and compact dedup stubs in read_file.
       // Resolve unchanged-read stubs back to the cached normalized signature of that exact (path, span, version) so
@@ -1625,16 +1734,19 @@ export class Agent {
         }
       }
       return numbersAside(r.content);
-    };
-    const signature = JSON.stringify([calls.map((c) => [c.name, canonicalInput(c)]), results.map(resultSignature)]);
-    this.sameStep = signature === this.sameStep.signature ? { signature, count: this.sameStep.count + 1 } : { signature, count: 1 };
-    return this.sameStep.count;
+    });
   }
 
   /**
    * After a step: check each SoftN app the step changed, unless the step
    * already ran softn_check on it after its last change. The outcome goes
    * into the step's last result, where every provider carries it.
+   *
+   * The same errors [`SAME_CHECK_LIMIT`] times in a row stop the run, and it is told so one time before. A step that
+   * adds a file to the app is not one of them, nor one that adds the next part of a large file (append_file, as the model
+   * is told to write one): an app is written a file a step, its manifest first, and until the page the manifest names is
+   * there each check says it is missing (the run stopped before it was written). Those have a limit of their own,
+   * [`SAME_CHECK_STEPS`].
    */
   private async autoCheck(calls: ToolCall[], results: ToolResult[], changes: Array<{ path: string; index: number }>, emit: (e: AgentEvent) => void): Promise<string | null> {
     if (!changes.length) return null;
@@ -1662,14 +1774,23 @@ export class Agent {
       emit({ type: 'check', id, root, state: check.ok ? 'ok' : 'failed', text: check.text });
       const last = results[results.length - 1];
       last.content += `\n\n[Automatic check of ${appLabel(root)} after this step]\n${check.text}${check.ok ? '' : '\nFix these errors before going on (read the files involved; softn_docs search helps).'}`;
+      const seen = this.checkedFiles.get(root) ?? new Set<string>();
+      const mine = changes.filter((c) => rootOf(c.path) === root);
+      const added = mine.some((c) => (!seen.has(c.path) && vfs.exists(`/${c.path}`)) || calls[c.index]?.name === 'append_file');
+      for (const [path] of appFiles(vfs, root)) seen.add(root ? `${root}/${path}` : path);
+      for (const c of mine) seen.add(c.path);
+      this.checkedFiles.set(root, seen);
       if (check.ok) {
         this.failingApps.delete(root);
-        this.sameCheck = { signature: '', count: 0 };
+        this.sameCheck = { signature: '', count: 0, steps: 0 };
         continue;
       }
       this.failingApps.set(root, check.text);
-      this.sameCheck = check.signature === this.sameCheck.signature ? { signature: check.signature, count: this.sameCheck.count + 1 } : { signature: check.signature, count: 1 };
-      if (this.sameCheck.count >= SAME_CHECK_LIMIT) stop = `The same errors in ${appLabel(root)} came back ${SAME_CHECK_LIMIT} times after the agent's fixes, so the run stopped rather than keep trying the same thing. Say "continue" to let it try again, or say how to fix it.`;
+      const same = check.signature === this.sameCheck.signature;
+      const { count, steps } = (this.sameCheck = { signature: check.signature, count: same ? this.sameCheck.count + (added ? 0 : 1) : 1, steps: same ? this.sameCheck.steps + 1 : 1 });
+      if (same && (added ? steps % SAME_CHECK_NOTE === 0 : count === SAME_CHECK_LIMIT - 1)) last.content += '\nThese are the same errors as before, so this step did not fix them. Change what they name: a file said to be missing is the next one to write.';
+      if (steps >= SAME_CHECK_STEPS) stop = `The same errors in ${appLabel(root)} are still there after ${steps} steps, so the run stopped. Say "continue" to let it try again, or say how to fix it.`;
+      if (count >= SAME_CHECK_LIMIT) stop = `The same errors in ${appLabel(root)} came back ${SAME_CHECK_LIMIT} times after the agent's fixes, so the run stopped rather than keep trying the same thing. Say "continue" to let it try again, or say how to fix it.`;
     }
     return stop;
   }
@@ -1737,8 +1858,9 @@ export class Agent {
     // list of its own). Its own session tools join only those the list lacks (one that came since): a task listed each of
     // them twice, and a provider that wants each name once (Anthropic) refuses that.
     if (this.options.tools) {
-      const listed = new Set(this.options.tools.map((t) => t.name));
-      return [...this.options.tools, ...this.sessionToolList.map((t) => t.spec).filter((spec) => !listed.has(spec.name))];
+      const tools = [...this.options.tools, ...this.joinedTools()];
+      const listed = new Set(tools.map((t) => t.name));
+      return [...tools, ...this.sessionToolList.map((t) => t.spec).filter((spec) => !listed.has(spec.name))];
     }
     const provider = this.options.provider();
     const lean = !!provider && this.window(provider) < EDIT_TOOLS_WINDOW;
@@ -1794,24 +1916,7 @@ export class Agent {
       ...(includePlanExit ? [EXIT_PLAN_MODE_SPEC] : []),
       ...mediaTools(media, readProjectVoices(this.options.vfs)),
     ];
-    // App, web, and media/video editing tools join on demand once the work needs them: otherwise they crowd the context.
-    const apps = guides.has('app') || findApps(this.options.vfs).length > 0;
-    const web = guides.has('web') || findPages(this.options.vfs).length > 0;
-    // The preview also shows 3D models: those in the project, and those the agent can make.
-    const models = all.some((t) => t.name === 'generate_3d_model') || findModels(this.options.vfs).length > 0;
-    // Where tools are found on demand (discoverTools), keeping media/video editors in `usable` costs zero prompt tokens.
-    const wsMedia = this.discovering ? { image: true, audio: true, video: true } : scanWorkspaceMedia(this.options.vfs);
-    const videoEdit = this.discovering || guides.has('video') || wsMedia.video;
-    const audioCompose = videoEdit || guides.has('media') || wsMedia.audio;
-    const imageEdit = audioCompose || wsMedia.image || hasAttachedImages;
-    const tools = all.filter(
-      (t) =>
-        (apps || !SOFTN_TOOLS.has(t.name)) &&
-        (web || !WEB_TOOLS.has(t.name)) &&
-        (apps || web || models || !PREVIEW_TOOLS.has(t.name)) &&
-        (videoEdit || !VIDEO_EDIT_TOOLS.has(t.name) || (t.name === 'media_compose' && audioCompose)) &&
-        (imageEdit || !IMAGE_EDIT_TOOLS.has(t.name)),
-    );
+    const tools = this.needed(all, guides, hasAttachedImages);
     const topics = guideTopics(new Set(all.map((t) => t.name)));
     // (where the tools are found, in brief: its result is the guide)
     const description = this.discovering
@@ -1822,8 +1927,51 @@ export class Agent {
       description,
       parameters: { type: 'object', required: ['topic'], properties: { topic: { type: 'string', enum: topics } } },
     }];
-    this.usableCache = { key: cacheKey, tools: built };
+    this.usableCache = { key: cacheKey, tools: built, all };
     return built;
+  }
+
+  /**
+   * Those of `all` the work needs by now: the app, web, and media/video editing tools join on demand, once a guide is
+   * read or the project has such a file, as otherwise they crowd the context.
+   */
+  private needed(all: ToolSpec[], guides: Set<GuideTopic>, hasAttachedImages: boolean): ToolSpec[] {
+    // Where tools are found on demand (discoverTools), every one of them can be found: it costs no prompt tokens, and a
+    // model that looked for a screenshot before any guide was told there is no such tool.
+    const found = this.discovering;
+    const apps = found || guides.has('app') || findApps(this.options.vfs).length > 0;
+    const web = found || guides.has('web') || findPages(this.options.vfs).length > 0;
+    // The preview also shows 3D models: those in the project, and those the agent can make.
+    const models = all.some((t) => t.name === 'generate_3d_model') || findModels(this.options.vfs).length > 0;
+    const wsMedia = found ? { image: true, audio: true, video: true } : scanWorkspaceMedia(this.options.vfs);
+    const videoEdit = found || guides.has('video') || wsMedia.video;
+    const audioCompose = videoEdit || guides.has('media') || wsMedia.audio;
+    const imageEdit = audioCompose || wsMedia.image || hasAttachedImages;
+    return all.filter(
+      (t) =>
+        (apps || !SOFTN_TOOLS.has(t.name)) &&
+        (web || !WEB_TOOLS.has(t.name)) &&
+        (apps || web || models || !PREVIEW_TOOLS.has(t.name)) &&
+        (videoEdit || !VIDEO_EDIT_TOOLS.has(t.name) || (t.name === 'media_compose' && audioCompose)) &&
+        (imageEdit || !IMAGE_EDIT_TOOLS.has(t.name)),
+    );
+  }
+
+  /** A sub-agent's tools that joined since it started: those of `laterTools` its work needs by now. */
+  private joinedTools(): ToolSpec[] {
+    const later = this.options.laterTools;
+    if (!later?.length) return [];
+    const guides = this.loadedGuides();
+    const key = [this.options.vfs.revision, this.discovering ? '1' : '0', [...guides].sort().join(',')].join('\0');
+    if (this.laterCache?.key !== key) this.laterCache = { key, tools: this.needed(later, guides, false) };
+    return this.laterCache.tools;
+  }
+
+  /** The tools that may still join this agent's ([`needed`]), for a sub-agent whose work may come to need them. */
+  private notJoined(): ToolSpec[] {
+    if (this.options.tools || this.options.callService?.()) return [];
+    const names = new Set(this.usable.map((t) => t.name));
+    return (this.usableCache?.all ?? []).filter((t) => !names.has(t.name));
   }
 
   /**
@@ -1855,6 +2003,14 @@ export class Agent {
       return lines.join('\n');
     };
     const recipeOf = (name: string) => (VIDEO_TOOL_RECIPES[name] ? `\n${VIDEO_TOOL_RECIPES[name]}` : '');
+    // An app's or a page's tools are of use with their guide's rules, which this request may not have read.
+    const guideNote = (specs: ToolSpec[]) => {
+      const given = this.guidesGiven();
+      return ([['app', SOFTN_TOOLS], ['web', WEB_TOOLS]] as Array<[GuideTopic, Set<string>]>)
+        .filter(([topic, tools]) => !given.has(topic) && specs.some((t) => tools.has(t.name)))
+        .map(([topic]) => `\n\nBefore you use the ${topic === 'app' ? 'app tools (softn_, sqlite_)' : 'page tools (page_)'}, read the ${topic} guide first (guide, topic "${topic}").`)
+        .join('');
+    };
     const query = typeof call.input.query === 'string' ? call.input.query.trim().toLowerCase() : '';
     const words = query.split(/[^a-z0-9]+/).filter((w) => w.length > 1 && !QUERY_STOP.has(w));
     const said = (content: string): ToolResult => ({ id: call.id, name: call.name, content, isError: false });
@@ -1870,7 +2026,7 @@ export class Agent {
     const named = usable.find((t) => t.name === query.replace(/\s+/g, '_'));
     if (named) {
       return said(
-        `${defaultsBanner([named])}${named.name}: ${named.description}\nParameters: ${JSON.stringify(named.parameters)}${recipeOf(named.name)}${listed.has(named.name) ? '' : '\n\nRun it with use_tool: {"name": "…", "arguments": {…}}.'}`,
+        `${defaultsBanner([named])}${named.name}: ${named.description}\nParameters: ${JSON.stringify(named.parameters)}${recipeOf(named.name)}${guideNote([named])}${listed.has(named.name) ? '' : '\n\nRun it with use_tool: {"name": "…", "arguments": {…}}.'}`,
       );
     }
     const expanded = new Set(words);
@@ -1908,14 +2064,21 @@ export class Agent {
       })
       .filter((x) => x.score > 0)
       .sort((a, b) => b.score - a.score);
-    const scored = allScored.slice(0, 6);
+    // The best six; and where nothing is an app or a page yet, the best six of the other tools too: "check image
+    // consistency" finds page_check and softn_check by their name, and must not lose review_frame to them.
+    const loaded = this.loadedGuides();
+    const apps = loaded.has('app') || findApps(this.options.vfs).length > 0;
+    const web = loaded.has('web') || findPages(this.options.vfs).length > 0;
+    const early = (name: string) => (!apps && SOFTN_TOOLS.has(name)) || (!web && WEB_TOOLS.has(name)) || (!apps && !web && PREVIEW_TOOLS.has(name));
+    const best = new Set([...allScored.slice(0, 6), ...allScored.filter((x) => !early(x.t.name)).slice(0, 6)]);
+    const scored = allScored.filter((x) => best.has(x));
     if (!scored.length) return said(`No tool matches "${query}".\n\nYour other tools:\n${formatCatalog(others)}`);
     const found = scored
       .map(({ t }) => `${t.name}: ${t.description}\nParameters: ${JSON.stringify(t.parameters)}${recipeOf(t.name)}`)
       .join('\n\n');
-    const more = allScored.slice(6).map((x) => x.t.name);
+    const more = allScored.filter((x) => !best.has(x)).map((x) => x.t.name);
     const moreNote = more.length ? `\n\nAlso matched (call find_tools with exact name for parameters & recipes): ${more.join(', ')}.` : '';
-    return said(`${defaultsBanner(scored.map((x) => x.t))}${found}${moreNote}\n\nRun one with use_tool: {"name": "…", "arguments": {…}}.`);
+    return said(`${defaultsBanner(scored.map((x) => x.t))}${found}${moreNote}${guideNote(scored.map((x) => x.t))}\n\nRun one with use_tool: {"name": "…", "arguments": {…}}.`);
   }
 
   /** A use_tool call as the call of the tool it names (its arguments a JSON text too: some models write them so). */
@@ -1960,6 +2123,25 @@ export class Agent {
     for (const g of loaded) this.persistentGuides.add(g);
     this.guideCache = { turns: this.turns, length: this.turns.length, persistentSize: this.persistentGuides.size, loaded };
     return loaded;
+  }
+
+  /**
+   * The guides whose text the model has before it. In the instructions, that is every guide read. Where the tools are
+   * found, a guide is text in a request or a result, so it is those still in view (and in `results`, this step's so
+   * far): not one whose turn was summarized away, nor a sub-agent's parent's, which it was never sent.
+   */
+  private guidesGiven(results: ToolResult[] = []): Set<GuideTopic> {
+    if (!this.discovering) return this.loadedGuides();
+    const given = new Set<GuideTopic>();
+    const read = (text: string) => {
+      for (const m of text.matchAll(GUIDE_TEXT_MARK)) given.add(m[1] as GuideTopic);
+    };
+    for (const t of this.view()) {
+      if (t.role === 'user') read(t.text);
+      else if (t.role === 'tool') for (const r of t.results) read(r.content);
+    }
+    for (const r of results) read(r.content);
+    return given;
   }
 
   /** Topics offered by this agent's `guide` tool (includes unlockable domains whose tools load on demand). */
@@ -2047,18 +2229,23 @@ export class Agent {
   /**
    * The first picture, clip or sound made without its guide read: not made
    * yet, the guide is read (the right way to make it, for this video or
-   * picture), and the call is made again.
+   * picture), and the call is made again. `held`: the guides this step's
+   * earlier calls waited for (four pictures in a reply bring it once).
    */
-  private guideFirst(call: ToolCall): string | null {
+  private guideFirst(call: ToolCall, held: Set<GuideTopic>): string | null {
     if (!MAKE_TOOLS.has(call.name) || !this.usable.some((t) => t.name === 'guide')) return null;
-    const loaded = this.loadedGuides();
+    const loaded = this.guidesGiven();
     const names = new Set(this.usable.map((t) => t.name));
-    const video = names.has('generate_video') && (call.name === 'generate_video' || GUIDE_WORDS[0][1].test(this.requestText()));
+    const video = names.has('generate_video') && (call.name === 'generate_video' || this.guidesAsked(this.requestText()).includes('video'));
     // Reading `media` alone must NOT skip the `video` guide on a video request or generate_video call!
     if (video ? loaded.has('video') : (loaded.has('video') || loaded.has('media'))) return null;
     const topic: GuideTopic = video ? 'video' : 'media';
     const how = `how ${video ? 'a video (its script, pictures, voices and clips) is' : 'pictures and sounds are'} made here. Follow it: ${video ? 'if the script it asks for is not written yet, write it first; then ' : ''}call ${call.name} again as the guide says.`;
-    if (this.discovering) return `Not made yet. The ${topic} guide below says ${how}\n\n${this.guideGivenText(topic, names)}`;
+    if (this.discovering) {
+      if (held.has(topic)) return `Not made yet. The ${topic} guide is with this step's other calls, and says ${how}`;
+      held.add(topic);
+      return `Not made yet. The ${topic} guide below says ${how}\n\n${this.guideGivenText(topic, names)}`;
+    }
     return `Not made yet. ${guideLoaded(topic)}: ${how}`;
   }
 
@@ -2231,6 +2418,8 @@ ${personInstructionsText(own)}` : ''}`;
     const files = new Set<string>();
     // The person's own instructions, framed for a helper that cannot ask them anything (helperInstructionsText).
     const own = this.options.personInstructions?.().trim() ?? '';
+    // (its own window's: a small one holds its work and the core tools, not the editing ones too)
+    const forChild = (tools: ToolSpec[]) => tools.filter((t) => !MAIN_AGENT_ONLY.has(t.name) && (contextTokens >= EDIT_TOOLS_WINDOW || !EDIT_TOOLS.has(t.name)));
     const child = new Agent({
       ...this.options,
       // (every file it wrote, whichever tool wrote it: code it ran, a picture it made, as well as write_file's; skip internal .oaiy/ spill files)
@@ -2238,7 +2427,8 @@ ${personInstructionsText(own)}` : ''}`;
         if (path && path !== '.oaiy' && !path.startsWith('.oaiy/') && this.options.vfs.stat(`/${path}`)?.type !== 'dir') files.add(path);
       }),
       provider: () => provider,
-      tools: this.usable.filter((t) => !MAIN_AGENT_ONLY.has(t.name) && (contextTokens >= EDIT_TOOLS_WINDOW || !EDIT_TOOLS.has(t.name))),
+      tools: forChild(this.usable),
+      laterTools: forChild(this.notJoined()),
       guides: [...this.loadedGuides()],
       role: `${SUB_AGENT_ROLE}\n\nYour task: ${task.title}${own ? `\n\n${helperInstructionsText(own)}` : ''}`,
       personInstructions: undefined,
@@ -2264,8 +2454,8 @@ ${personInstructionsText(own)}` : ''}`;
         emit(e);
       } else if (e.type === 'compact') {
         activity(`compacted its context (${e.turns} turns)`);
-      } else if (e.type === 'status' && calls.size) {
-        // A long tool's progress (a video being made).
+      } else if (e.type === 'status' && (calls.size || e.message.startsWith(CONNECTION_LOST))) {
+        // A long tool's progress (a video being made); and a connection lost, waited for before its first call too.
         activity(e.message);
       } else if (e.type === 'done') {
         final = e.text;
@@ -2481,6 +2671,7 @@ ${personInstructionsText(own)}` : ''}`;
       ...this.options,
       provider: () => provider,
       tools: [...this.usable.filter((t) => REVIEW_TOOLS.has(t.name)), VERDICT_TOOL],
+      laterTools: undefined,
       // None of the conversation's own tools: they act (a flow's tool, a message sent, OAIY's controls), and a reviewer
       // only looks; a misreading, or words written into a picture, could make it use them. (The person's flows in front of
       // its looking tools still apply: they are the person's rules for those tools, a guard on read_file among them.)
@@ -2878,6 +3069,7 @@ ${personInstructionsText(own)}` : ''}`;
       ...this.options,
       provider: () => provider,
       tools: [...this.usable.filter((t) => REVIEW_TOOLS.has(t.name)), VIDEO_VERDICT_TOOL],
+      laterTools: undefined,
       sessionTools: [],
       role: VIDEO_REVIEWER_ROLE,
       personInstructions: undefined,
@@ -3247,11 +3439,14 @@ ${personInstructionsText(own)}` : ''}`;
       const stripped = summary.replace(/\n*Verified state snapshot:[\s\S]*$/i, '').trim();
       if (stripped) summary = stripped;
     }
+    // The project's own rules (AGENTS.md) were in the turns summarized: given again as they are now, in up to a tenth of
+    // the room, as a summary keeps them only by chance.
+    const rules = this.options.conversation ? null : this.workspaceInstructions.current(this.options.vfs, Math.floor(b.prompt * 0.1 * this.charsPerToken));
     const note: Turn = {
       role: 'user',
       automatic: true,
       summary: true,
-      text: `[OAIY] The conversation before this point (${old.length} turns) was summarized to fit the model's context.\n<project>\n${this.options.projectSummary()}\n</project>\n\n${summary}${anchor ? `\n\n${anchor}` : ''}`,
+      text: `[OAIY] The conversation before this point (${old.length} turns) was summarized to fit the model's context.\n<project>\n${this.options.projectSummary()}\n</project>\n\n${rules ? `${rules}\n\n` : ''}${summary}${anchor ? `\n\n${anchor}` : ''}`,
     };
     this.turns.splice(start + keepFrom, 0, note);
     // Earlier read_file results are now summarized out of view — allow fresh full reads if requested again.
@@ -3273,6 +3468,7 @@ ${personInstructionsText(own)}` : ''}`;
    */
   private async summarize(old: Turn[], provider: ProviderConfig, b: { window: number; reply: number }, signal?: AbortSignal, prefixOld?: Turn[]): Promise<string> {
     const maxSummaryTokens = Math.min(2048, b.reply);
+    const begin = isLocalLike(provider) ? { beginMs: LOCAL_BEGIN_MS } : {};
     const silentSink = { text: () => {}, thinking: () => {}, toolStart: () => {}, toolArgs: () => {} };
 
     // Fast path: prefix-aligned compaction reusing the warm systemPrompt + tools + conversation prefix (including kept images).
@@ -3293,6 +3489,7 @@ ${personInstructionsText(own)}` : ''}`;
         const reply = await sendTurn(provider, this.systemPrompt, prefixTurns, this.listed, {
           signal,
           maxOutputTokens: maxSummaryTokens,
+          ...begin,
           reasoning: 'none',
           plainProse: true,
           stripAnthropicThinking: provider.type === 'anthropic',
@@ -3327,7 +3524,7 @@ ${personInstructionsText(own)}` : ''}`;
       const prompt = `${summary ? `The summary so far:\n${summary}\n\n` : ''}The conversation to ${summary ? 'add to it' : 'summarize'}:\n${chunk}\nWrite the ${summary ? 'updated ' : ''}summary.`;
       // (no thinking first: an engine that thinks by default spent the summary's whole reply thinking, and it came back
       // empty; and no repeat penalty on its prose, which made a summary word salad three times as long as asked)
-      const reply = await sendTurn(provider, SUMMARIZER_PROMPT, [{ role: 'user', text: prompt }], [], { signal, maxOutputTokens: maxSummaryTokens, reasoning: 'none', plainProse: true, sink: silentSink });
+      const reply = await sendTurn(provider, SUMMARIZER_PROMPT, [{ role: 'user', text: prompt }], [], { signal, maxOutputTokens: maxSummaryTokens, ...begin, reasoning: 'none', plainProse: true, sink: silentSink });
       if (!reply.text.trim()) throw new Error('the summary came back empty');
       summary = reply.text.trim();
     }
@@ -3513,7 +3710,7 @@ ${personInstructionsText(own)}` : ''}`;
     let earlierProse = '';
     if (earlier) {
       earlierProse = earlier.text
-        .replace(/^\[(?:OAIY|bot\.computer)\][^\n]*\n(?:<project>[\s\S]*?<\/project>\n\n)?/, '')
+        .replace(SUMMARY_HEAD, '')
         .replace(/^(?:Earlier summary:\n)+/i, '')
         .replace(/\n*Verified state snapshot:[\s\S]*$/i, '')
         .replace(/\n*\(A model-written summary could not be made; read files again where details matter\.\)\s*$/i, '')
@@ -3539,6 +3736,8 @@ ${personInstructionsText(own)}` : ''}`;
 
   /** The finishing tool alone, once it is time for it (see AgentOptions.finish). */
   private finishing = false;
+  /** Whether the provider answered a request of this run: a connection lost after that is waited for. */
+  private answered = false;
 
   private async request(provider: ProviderConfig, emit: (e: AgentEvent) => void, signal?: AbortSignal): Promise<Reply> {
     let lastError: unknown;
@@ -3546,9 +3745,11 @@ ${personInstructionsText(own)}` : ''}`;
     // (a call the server could not read is asked again twice, told each time what was wrong: Nanbeige 4.3 33B with its
     // thinking on left a call's path out twice in a row, and wrote it whole on a third try about half the time)
     let callRetries = 0;
-    let repeatRetried = false;
+    let repeatRetries = 0;
     let rateRetries = 0;
     let networkRetries = 0;
+    let timeoutRetries = 0;
+    const local = isLocalLike(provider);
     let serverRetries = 0;
     let stripAnthropicThinking = provider.type === 'anthropic' && this.prunedToolCount > 0;
     let imageKeepCap: number | null = null;
@@ -3575,6 +3776,7 @@ ${personInstructionsText(own)}` : ''}`;
       );
       this.trimmedToolCallIds = nextTrimmed;
       this.streamed = '';
+      let silent: ReturnType<typeof setTimeout> | undefined;
       try {
         const finish = this.options.finish;
         // (finishing, the finishing tool alone; and for a reviewer view_image beside it while a pass still needs a look it
@@ -3593,10 +3795,14 @@ ${personInstructionsText(own)}` : ''}`;
         let readingTotal = 0;
         let readingReused = 0;
         const markFirstToken = () => {
+          clearTimeout(silent);
           if (firstTokenMs === null) firstTokenMs = nowMs();
         };
+        // A local server says nothing while it loads a model or reads a long prompt (OAIY's engine says how far it is).
+        silent = local ? setTimeout(() => emit({ type: 'status', message: 'The model is still loading or reading the prompt…' }), SILENT_MS) : undefined;
         const reply = await sendTurn(provider, this.systemPrompt, sent, tools, {
           maxOutputTokens: b.reply,
+          ...(local ? { beginMs: LOCAL_BEGIN_MS } : {}),
           signal,
           varied,
           stripAnthropicThinking,
@@ -3628,6 +3834,7 @@ ${personInstructionsText(own)}` : ''}`;
               emit({ type: 'thinking', delta });
             },
             thinkingCount: (used, budget, done) => {
+              clearTimeout(silent);
               hadPartialStream = true;
               thoughtCounted = true;
               emit({ type: 'thinking_count', used, budget, done });
@@ -3652,6 +3859,7 @@ ${personInstructionsText(own)}` : ''}`;
             },
             // (a local model reading its prompt: said as that, not as thinking)
             reading: (done, total, reused) => {
+              clearTimeout(silent);
               readingTotal = Math.max(readingTotal, total);
               readingReused = Math.max(readingReused, reused ?? 0);
               if (total > 0 && done >= total && prefillDoneMs === null) prefillDoneMs = nowMs();
@@ -3702,8 +3910,10 @@ ${personInstructionsText(own)}` : ''}`;
           }
           emit({ type: 'context', used: reply.usage.inputTokens + reply.usage.outputTokens, window: b.window });
         }
+        this.answered = true;
         return reply;
       } catch (error) {
+        clearTimeout(silent);
         lastError = error;
         if (!(error instanceof AIProviderError)) throw error;
         // Too long for the server: it often says how long it can take. Compact and try again (up to twice when images can still be shed).
@@ -3755,13 +3965,13 @@ ${personInstructionsText(own)}` : ''}`;
           emit({ type: 'status', message: 'The model wrote a tool call the server could not read; asking again' });
           continue;
         }
-        // A reply OAIY's engine stopped because it kept repeating itself (generation_repetition): asked again once, told
-        // what it repeated. (Asked again as it was, Nanbeige 4.3 33B with its thinking off wrote the same file into the
-        // same `dirs.indexOf(dirs.indexOf(…` again.)
-        if (/generation_repetition/.test(said) && !repeatRetried) {
-          repeatRetried = true;
+        // A reply OAIY's engine stopped because it kept repeating itself (generation_repetition): asked again, twice at
+        // most, told what it repeated. (Asked again as it was, Nanbeige 4.3 33B with its thinking off wrote the same file
+        // into the same `dirs.indexOf(dirs.indexOf(…` again.)
+        if (/generation_repetition/.test(said) && repeatRetries < 2) {
+          repeatRetries++;
           this.varyNext = true;
-          this.turns.push({ role: 'user', text: repetitionNote(said), automatic: true });
+          this.turns.push({ role: 'user', text: repetitionNote(said, this.discovering), automatic: true });
           emit({ type: 'status', message: 'The model got stuck repeating itself; asking again' });
           continue;
         }
@@ -3787,8 +3997,20 @@ ${personInstructionsText(own)}` : ''}`;
           await sleep(wait, signal);
           continue;
         }
-        if ((error.kind === 'timeout' || error.kind === 'network') && networkRetries < 1) {
-          networkRetries++;
+        // A connection lost in the middle of the work (the Wi-Fi, an engine started again) often comes back in seconds: a
+        // run the provider has answered (a helper's was) waits for it. A first request is tried again at once, once, so a
+        // server that is not running is said so; and in a conversation, where someone waits for the words.
+        const lost = error.kind === 'network';
+        if (lost && !this.options.conversation && (this.answered || this.options.role)) {
+          if (networkRetries < NETWORK_WAITS_MS.length) {
+            const wait = jitter(NETWORK_WAITS_MS[networkRetries++]);
+            emit({ type: 'status', message: `${CONNECTION_LOST}; trying again in ${Math.max(1, Math.round(wait / 1000))} s (${networkRetries} of ${NETWORK_WAITS_MS.length})` });
+            await sleep(wait, signal);
+            continue;
+          }
+        } else if ((lost && networkRetries < 1) || (error.kind === 'timeout' && timeoutRetries < 1)) {
+          if (lost) networkRetries++;
+          else timeoutRetries++;
           const wait = jitter(250);
           emit({ type: 'status', message: 'The request failed; retrying once' });
           await sleep(wait, signal);
@@ -3813,6 +4035,8 @@ ${personInstructionsText(own)}` : ''}`;
           continue;
         }
         throw error;
+      } finally {
+        clearTimeout(silent);
       }
     }
     throw lastError;
@@ -3851,6 +4075,7 @@ ${personInstructionsText(own)}` : ''}`;
     try {
       await sendTurn(provider, this.systemPrompt, sent, this.listed, {
         maxOutputTokens: WARM_TOKENS,
+        beginMs: LOCAL_BEGIN_MS,
         signal: signal ? AbortSignal.any([signal, read.signal]) : read.signal,
         // (asked as the step will be, so the prompt read is the one it is sent)
         ...this.thinking(b.reply),
@@ -3987,13 +4212,20 @@ ${personInstructionsText(own)}` : ''}`;
     }
   }
 
+  /** The guides a request plainly calls for, in this project (one with a video in it is worked on as one). */
+  private guidesAsked(request: string): GuideTopic[] {
+    const vfs = this.options.vfs;
+    const inApp = () => findApps(vfs).length > 0;
+    return guidesAsked(request, () => findProjectFiles(vfs).length === 0 && (findPages(vfs).length > 0 || inApp()), inApp);
+  }
+
   /** The guides a request plainly calls for, not read yet. */
   private guidesFor(prompt: string): GuideTopic[] {
     const names = new Set(this.usable.map((t) => t.name));
     if (!names.has('guide')) return [];
     const topics = this.availableGuideTopics();
-    const loaded = this.loadedGuides();
-    const wanted = GUIDE_WORDS.filter(([t, words]) => topics.includes(t) && !loaded.has(t) && words.test(prompt)).map(([t]) => t);
+    const loaded = this.guidesGiven();
+    const wanted = this.guidesAsked(prompt).filter((t) => topics.includes(t) && !loaded.has(t));
     // In a workspace that already holds a video `project.json`, follow-up revision prompts
     // ("make her sound more sarcastic, change the ending, punch in closer") auto-load the video guide too.
     if (
@@ -4297,6 +4529,9 @@ ${personInstructionsText(own)}` : ''}`;
       }
       let failures = 0;
       let lastFailure = '';
+      // The same with every number aside (see ALIKE_FAILURES).
+      let alike = 0;
+      let lastAlike = '';
       // What each step changes, by the index of the call that changed it.
       let callIndex = -1;
       let changes: Array<{ path: string; index: number }> = [];
@@ -4309,7 +4544,9 @@ ${personInstructionsText(own)}` : ''}`;
       unwatch = () => {
         this.onWrite = null;
       };
-      this.sameCheck = { signature: '', count: 0 };
+      this.answered = false;
+      this.sameCheck = { signature: '', count: 0, steps: 0 };
+      this.checkedFiles.clear();
       this.sameStep = { signature: '', count: 0 };
       let planThisRun = false;
       let planNoted = false;
@@ -4339,7 +4576,10 @@ ${personInstructionsText(own)}` : ''}`;
       let startedCalls = false;
       // How many times it was asked to say what it started (its own limit: a tool call in between is not progress).
       let speakNudges = 0;
-      let emptyThinkNudged = false;
+      // The last reply was empty, or was cut off, and was asked about: not asked twice in a row.
+      let emptyNudged = false;
+      let cutNudged = false;
+      let emptyNudges = 0;
       const maxSteps = this.options.maxSteps ?? MAX_STEPS;
       const runStartMs = Date.now();
       const trackDeliverables = !this.options.role && !this.options.conversation;
@@ -4372,14 +4612,15 @@ ${personInstructionsText(own)}` : ''}`;
         if (this.readInbox(emit)) {
           repeatGuard.reset();
           this.sameStep = { signature: '', count: 0 };
-          this.sameCheck = { signature: '', count: 0 };
+          this.sameCheck = { signature: '', count: 0, steps: 0 };
           failures = 0;
           lastFailure = '';
+          alike = 0;
           cutOff = 0;
           idleNudges = 0;
           lastSaid = '';
           repeatNudged = false;
-          emptyThinkNudged = false;
+          emptyNudged = false;
           unchangedWrites.clear();
         }
         if (this.pendingPlanNotice) {
@@ -4397,6 +4638,11 @@ ${personInstructionsText(own)}` : ''}`;
         const reply = await this.request(provider, emit, signal);
         this.streamed = '';
         emit({ type: 'usage', usage: reply.usage });
+        // (a reply declined in the middle of its calls: what there is of them is not run; the call service's own check, below, is)
+        if (reply.refused && reply.calls.length) {
+          reply.calls = [];
+          reply.anthropicContent = reply.anthropicContent?.filter((b) => !(b && typeof b === 'object' && (b as { type?: unknown }).type === 'tool_use'));
+        }
         const service = this.options.callService?.();
         if (service && !reply.calls.length && !this.inbox.length && !signal?.aborted) {
           // A model can describe a check without issuing one. Route a safe
@@ -4454,7 +4700,8 @@ ${personInstructionsText(own)}` : ''}`;
             if (name && service.tools.some((t) => t.spec.name === name)) call.name = name;
           }
         }
-        if (reply.text.trim() || reply.calls.length > 0) emptyThinkNudged = false;
+        if (reply.text.trim() || reply.calls.length > 0) emptyNudged = false;
+        if (!reply.truncated || reply.calls.length > 0) cutNudged = false;
         this.turns.push({ role: 'assistant', text: reply.text, calls: reply.calls, anthropicContent: provider.type === 'anthropic' ? reply.anthropicContent : undefined, ...(reply.thinking ? { thinking: reply.thinking.length > MAX_KEPT_THINKING ? `${reply.thinking.slice(0, MAX_KEPT_THINKING)} […]` : reply.thinking } : {}) });
         if (!reply.calls.length) {
           // A message came in while it answered: not done until it has read it.
@@ -4462,8 +4709,8 @@ ${personInstructionsText(own)}` : ''}`;
           // A flag fixed: the next is given, or it goes back to its work (one not fixed is nudged below).
           if (this.flagStep(emit)) continue;
           // A thinking model that emitted only internal reasoning and stopped (or hit max_tokens mid-thought) with no visible reply or tool call: ask once for a concise answer or tool call.
-          if (!reply.text.trim() && reply.thinking.trim() && !emptyThinkNudged && !finish && !this.options.conversation) {
-            emptyThinkNudged = true;
+          if (!reply.text.trim() && reply.thinking.trim() && !reply.refused && !emptyNudged && !finish && !this.options.conversation) {
+            emptyNudged = true;
             const msg = reply.truncated
               ? 'Your last reply hit the token limit while thinking before giving a visible answer. Respond concisely right now with the direct answer or your next tool call.'
               : 'Your last reply contained only internal reasoning with no visible response or tool call. Give your concise direct answer or call the next tool now.';
@@ -4473,6 +4720,14 @@ ${personInstructionsText(own)}` : ''}`;
           }
           // In a conversation its words are the answer.
           if (this.options.conversation) {
+            emit({ type: 'done', text: reply.text, steps: step });
+            return;
+          }
+          // Declined: asking it to carry on gets the same. Its words say so, where it gave any.
+          if (reply.refused && !finish) {
+            const stopped = reply.refused === 'filter';
+            if (stopped || !reply.text.trim()) emit({ type: 'notice', message: `${stopped ? "The provider's content filter declined this reply" : 'The model declined to answer this'}. Put the request another way, or start a new conversation.` });
+            emitDeliverables();
             emit({ type: 'done', text: reply.text, steps: step });
             return;
           }
@@ -4505,7 +4760,6 @@ ${personInstructionsText(own)}` : ''}`;
             this.turns.push({ role: 'user', text: `[OAIY] ${finish.say}`, automatic: true });
             continue;
           }
-          if (reply.truncated) emit({ type: 'notice', message: 'The reply was cut off at the output limit.' });
           // Stopping short of the goal: ask once or twice to carry on.
           // A call this run started is going on: its result comes here by itself, and polling for it would take the engine from the call.
           const unfinished = this.unfinished(planThisRun, announcesWork(reply.text), startedCalls && !!this.options.waitingOnCall?.(), !!said);
@@ -4519,6 +4773,27 @@ ${personInstructionsText(own)}` : ''}`;
             emit({ type: 'nudge', message: unfinished.split('\n')[0] });
             this.turns.push({ role: 'user', text: `[OAIY] ${unfinished}`, automatic: true });
             continue;
+          }
+          // Cut off with work still open: asked to carry on, not twice in a row (cut off again, it has not written less).
+          if (reply.truncated && said && unfinished && !finish && !cutNudged && nudges < MAX_NUDGES && idleNudges < MAX_IDLE_NUDGES) {
+            cutNudged = true;
+            nudges++;
+            emit({ type: 'nudge', message: 'Its reply was cut off at the output limit; asked to carry on in smaller parts.' });
+            this.turns.push({ role: 'user', text: `[OAIY] ${CUT_OFF_NUDGE}\n${unfinished}`, automatic: true });
+            continue;
+          }
+          if (reply.truncated) emit({ type: 'notice', message: 'The reply was cut off at the output limit.' });
+          // Nothing at all came back: asked for its answer, and the person told where it still gives none (a run whose calls
+          // are going on says what came of them by itself).
+          if (!said && !finish) {
+            if (!unfinished && !emptyNudged && emptyNudges < MAX_EMPTY_NUDGES) {
+              emptyNudged = true;
+              emptyNudges++;
+              emit({ type: 'nudge', message: 'It returned an empty reply; asked for its answer.' });
+              this.turns.push({ role: 'user', text: `[OAIY] ${EMPTY_NUDGE}`, automatic: true });
+              continue;
+            }
+            if (!speak) emit({ type: 'notice', message: 'The model returned an empty reply, so the run ended here. Say "continue" to let it go on, or choose another model.' });
           }
           emitDeliverables();
           emit({ type: 'done', text: reply.text, steps: step });
@@ -4553,11 +4828,20 @@ ${personInstructionsText(own)}` : ''}`;
         // (Counted once a step: three of the same write in one reply were "told each time" when they were told nothing.)
         const unchangedStopRef: { value: { path: string; times: number } | null } = { value: null };
         const unchangedHere = new Set<string>();
+        const guidesHeld = new Set<GuideTopic>();
         // The errors this step's calls got (normalized so changing line numbers / spill paths still match): one counts once
         // a step toward the same failure in a row, and trailing read-only calls in a mixed step do not mask a repeat failure.
         const stepErrors: string[] = [];
-        const normFail = (s: string) =>
-          s.replace(/\/\.oaiy\/spill\/[^\s\]]+/g, '/.oaiy/spill/<file>').replace(/\d+/g, '#').trim();
+        // (the numbers in the names a call gave stay: chapter-1.md and chapter-2.md, each missing, are two failures)
+        const normFail = (call: ToolCall, s: string) => {
+          const names = ['path', 'from', 'to', 'file', 'app', 'url'].map((k) => call.input[k]).filter((v): v is string => typeof v === 'string' && v.length <= MAX_NAME_CHARS && /\d/.test(v));
+          // (as given, and as a tool's error writes it: ./notes/1.md is /notes/1.md there)
+          const kept = names.flatMap((v) => [v.trim().replace(/^\/+/, ''), plainPath(v)]).filter(Boolean).map((v) => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).sort((a, b) => b.length - a.length);
+          return s
+            .replace(/\/\.oaiy\/spill\/[^\s\]]+/g, '/.oaiy/spill/<file>')
+            .replace(new RegExp([...kept, '\\d+'].join('|'), 'g'), (m) => (/^\d+$/.test(m) ? '#' : m))
+            .trim();
+        };
         const touchedPaths: string[] = [];
 
         type PreparedOutcome = {
@@ -4657,7 +4941,7 @@ ${personInstructionsText(own)}` : ''}`;
             if (!stopped && this.planModeActive && isToolBlockedInPlanMode(call.name, call.input, sessionToolNames)) {
               stopped = { id: call.id, name: call.name, content: planModeBlockedMessage(call.name), isError: true };
             }
-            const guideNote = allowed && !stopped ? this.guideFirst(call) : null;
+            const guideNote = allowed && !stopped ? this.guideFirst(call, guidesHeld) : null;
             const unchanged = allowed && !stopped && !guideNote ? this.writtenAlready(call, appended) : null;
             const scriptCheck = guideNote ?? unchanged ?? (allowed && !stopped ? this.scriptCheck(call, changedThisRun) : null);
             if (unchanged && typeof call.input.path === 'string' && !unchangedHere.has(normalizePath(call.input.path))) {
@@ -4761,12 +5045,13 @@ ${personInstructionsText(own)}` : ''}`;
                   : !result.isError && call.name === 'apply_patch'
                     ? changes.filter((c) => c.index === _spec.index).map((c) => c.path)
                     : [];
-            if (writtenPaths.some((p) => APP_FILE.test(p)) && !this.loadedGuides().has('app') && this.usable.some((t) => t.name === 'guide')) {
+            // (`results`: a guide given earlier in this step is not given again)
+            if (writtenPaths.some((p) => APP_FILE.test(p)) && !this.guidesGiven(results).has('app') && this.usable.some((t) => t.name === 'guide')) {
               this.persistentGuides.add('app');
               this.guideCache = null;
               result.content += this.discovering ? `\n\n${this.guideGivenText('app', new Set(this.usable.map((t) => t.name)))}` : `\n\n${guideLoaded('app')}: follow it from your next step. The app tools (softn_docs, softn_check, softn_interact, …) are yours now too.`;
             }
-            if (writtenPaths.some((p) => WEB_FILE.test(p) && softnAppOf(this.options.vfs, p) === null) && !this.loadedGuides().has('web') && this.usable.some((t) => t.name === 'guide')) {
+            if (writtenPaths.some((p) => WEB_FILE.test(p) && softnAppOf(this.options.vfs, p) === null) && !this.guidesGiven(results).has('web') && this.usable.some((t) => t.name === 'guide')) {
               this.persistentGuides.add('web');
               this.guideCache = null;
               result.content += this.discovering ? `\n\n${this.guideGivenText('web', new Set(this.usable.map((t) => t.name)))}` : `\n\n${guideLoaded('web')}: follow it from your next step. The page tools (page_check, page_interact, preview_screenshot, preview_viewport, …) are yours now too.`;
@@ -4791,7 +5076,7 @@ ${personInstructionsText(own)}` : ''}`;
             }
             emit({ type: 'tool_result', result });
             if (result.isError) {
-              const key = normFail(result.content);
+              const key = normFail(call, result.content);
               if (!stepErrors.includes(key)) stepErrors.push(key);
             }
           },
@@ -4803,11 +5088,21 @@ ${personInstructionsText(own)}` : ''}`;
         if (stepErrors.length === 0 || changes.length > 0) {
           failures = 0;
           lastFailure = '';
-        } else if (lastFailure && stepErrors.includes(lastFailure)) {
-          failures++;
+          alike = 0;
         } else {
-          failures = 1;
-          lastFailure = stepErrors[stepErrors.length - 1]!;
+          if (lastFailure && stepErrors.includes(lastFailure)) {
+            failures++;
+          } else {
+            failures = 1;
+            lastFailure = stepErrors[stepErrors.length - 1]!;
+          }
+          const aside = stepErrors.map((e) => e.replace(/\d+/g, '#'));
+          if (alike && aside.includes(lastAlike)) {
+            alike++;
+          } else {
+            alike = 1;
+            lastAlike = aside[aside.length - 1]!;
+          }
         }
         for (const c of changes) {
           changedThisRun.add(c.path);
@@ -4822,7 +5117,10 @@ ${personInstructionsText(own)}` : ''}`;
         // (read from what the tools and the automatic check said, before the notes below are added to it: a step
         // given the plan's reminder read as another step, and a call repeated with the same result 11 times was
         // stopped only at the 11th)
-        const same = this.repeatedStep(ran, results, changes.length > 0 || ran.some((c) => c.name === 'update_plan'));
+        // (a wait for what is still going on is another each time: a flow of half an hour was given up on after six. The
+        // guard's limit for the same few calls still holds)
+        const gave = this.resultSignatures(ran, results).map((g, i) => (results[i]!.waited ? `${g} (step ${step})` : g));
+        const same = this.repeatedStep(ran, gave, changes.length > 0 || ran.some((c) => c.name === 'update_plan'));
         let lastReminder: RepeatReminder | null = null;
         if (results.length) {
           // Always observe every call + outcome so consecutive repeat, error-repeat, target-error, and Period-2/3/4 cycle detectors stay in sync.
@@ -4832,7 +5130,7 @@ ${personInstructionsText(own)}` : ''}`;
             const mutated =
               changes.some((ch) => ch.index === i) ||
               (c.name === 'generate_image' && !res?.isError && batchSpecs[i]?.parallel === true);
-            const rem = repeatGuard.observe(c, res ? { isError: res.isError, errorText: res.isError ? res.content : undefined, mutated } : undefined);
+            const rem = repeatGuard.observe(c, res ? { isError: res.isError, errorText: res.isError ? res.content : undefined, mutated, result: gave[i] } : undefined);
             if (rem && (!lastReminder?.hardStop || rem.hardStop)) lastReminder = rem;
           }
         }
@@ -4888,6 +5186,8 @@ ${personInstructionsText(own)}` : ''}`;
                 ? `${lastReminder.count} identical consecutive calls on ${lastReminder.toolName}`
                 : lastReminder.kind === 'read-repeat'
                   ? `${lastReminder.count} repeated unchanged reads via ${lastReminder.toolName}`
+                  : lastReminder.kind === 'few-calls'
+                  ? `only the same few calls ${lastReminder.count} times in a row`
                   : `${lastReminder.count} identical failing calls on ${lastReminder.toolName}`;
           emit({ type: 'error', message: `The agent got stuck in a repeating tool loop (${reason}), so the run stopped. Say how to proceed, or "continue" to let it try again.` });
           return;
@@ -4906,6 +5206,11 @@ ${personInstructionsText(own)}` : ''}`;
         if (failures >= 3) {
           emitDeliverables();
           emit({ type: 'error', message: 'The same step failed three times in a row, so the run stopped. Say how to proceed.' });
+          return;
+        }
+        if (alike >= ALIKE_FAILURES) {
+          emitDeliverables();
+          emit({ type: 'error', message: 'Ten steps in a row failed the same way, so the run stopped. Say how to proceed.' });
           return;
         }
       }

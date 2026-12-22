@@ -97,6 +97,12 @@ const TOOLS: Record<string, [string, string]> = {
   flow_read: ['Read a flow', 'flow'],
   flow_write: ['Wrote a flow', 'flow'],
   flow_run: ['Ran a flow', 'flow'],
+  flow_runs: ['Looked at flow runs', 'flow'],
+  flow_run_status: ['Checked a flow run', 'flow'],
+  flow_run_stop: ['Stopped a flow run', 'stop'],
+  triggers_list: ['Looked at what starts flows', 'flow'],
+  trigger_set: ['Set what starts a flow', 'flow'],
+  trigger_delete: ['Removed what starts a flow', 'flow'],
   transcribe: ['Transcribed', 'mic'],
   transcribe_audio: ['Transcribed', 'mic'],
   // OAIY itself, through OAIY Desktop's control API.
@@ -342,6 +348,7 @@ export function summarizeCall(call: ToolCall): string {
     case 'network_pin': return [modelWords(s('model')), i.pin === false ? 'let go' : 'kept loaded'].filter(Boolean).join(' · ');
     case 'flows_list': return s('node') ? `on ${computer(s('node'))}` : '';
     case 'flow_create': case 'flow_update': return s('id') || (i.flow && typeof i.flow === 'object' && typeof (i.flow as Record<string, unknown>).name === 'string' ? String((i.flow as Record<string, unknown>).name) : '');
+    case 'flow_run_status': case 'flow_run_stop': case 'trigger_delete': return s('id');
     case 'flow_run': return [s('id'), s('node') && `on ${computer(s('node'))}`].filter(Boolean).join(' ');
     case 'ui_open': return [s('view'), s('contact')].filter(Boolean).join(' · ');
     case 'contacts_list': return s('q');

@@ -20,6 +20,8 @@ export const INSTRUCTION_CANDIDATES = [
 
 const DEFAULT_MAX_BYTES = 24_576;
 const DEFAULT_MAX_SOURCE_BYTES = 10_240;
+/** The least of a file worth giving where it must be cut. */
+const MIN_CUT_CHARS = 400;
 
 /** Deterministic FNV-1a 64-bit hex digest of trimmed instruction text (dedup & change tracking). */
 export function trimmedInstructionDigest(text: string): string {
@@ -79,6 +81,7 @@ function ancestorDirs(filePath: string): string[] {
  *  - Baseline project root instructions are injected once at turn 0.
  *  - Nested instructions in subdirectories are injected the first time a file there is touched.
  *  - Edited or deleted instruction files emit concise incremental updates on the next step.
+ *  - All of them are given again with a summary, which takes the turns that held them out of view (`current`).
  */
 export class WorkspaceInstructions {
   private seen = new Map<string, string>(); // path -> digest
@@ -128,6 +131,36 @@ export class WorkspaceInstructions {
 
     if (!found.length) return null;
     return formatInstructionsBlock(found, 'Workspace instructions loaded from this project:');
+  }
+
+  /**
+   * The instruction files given so far, as they are now, for the summary that takes their turns out of view; null when
+   * there are none. In at most `maxChars` (and the byte budget): one that does not fit is cut, or named to be read.
+   */
+  current(vfs: Vfs, maxChars = this.maxBytes): string | null {
+    const given: DiscoveredInstruction[] = [];
+    const left: string[] = [];
+    const digests = new Set<string>();
+    let budget = Math.min(maxChars, this.maxBytes);
+    for (const path of this.seen.keys()) {
+      const item = readCandidate(vfs, path, this.maxSourceBytes);
+      // (one removed since is for `reconcile` to say)
+      if (!item) continue;
+      this.seen.set(path, item.digest);
+      if (digests.has(item.digest)) continue;
+      digests.add(item.digest);
+      if (item.content.length <= budget) {
+        given.push(item);
+      } else if (budget >= MIN_CUT_CHARS) {
+        given.push({ ...item, content: `${item.content.slice(0, budget)}\n…[cut to fit; read /${path} for the rest]`, truncated: true });
+      } else {
+        left.push(path);
+      }
+      budget = Math.max(0, budget - item.content.length);
+    }
+    if (!given.length && !left.length) return null;
+    const more = left.length ? `Also in force, left out to save room (read each before you work in its folder): ${left.map((p) => `/${p}`).join(', ')}` : '';
+    return formatInstructionsBlock(given, "This project's workspace instructions, still in force:", more);
   }
 
   /**
@@ -194,7 +227,7 @@ export class WorkspaceInstructions {
   }
 }
 
-function formatInstructionsBlock(items: readonly DiscoveredInstruction[], heading: string): string {
+function formatInstructionsBlock(items: readonly DiscoveredInstruction[], heading: string, more = ''): string {
   const sections = items.map((item) => `--- /${item.path} ---\n${item.content}`);
-  return `<workspace-instructions>\n${heading}\n\n${sections.join('\n\n')}\n</workspace-instructions>`;
+  return `<workspace-instructions>\n${[heading, ...sections, ...(more ? [more] : [])].join('\n\n')}\n</workspace-instructions>`;
 }

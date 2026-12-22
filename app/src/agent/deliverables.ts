@@ -49,6 +49,8 @@ export interface CheckpointEntry {
   kind: ChangeKind;
   /** Original pre-turn bytes, or `null` when the file did not exist before the turn (was created). */
   beforeBytes: Uint8Array | null;
+  /** What the turn left (`null`: it deleted the file), to tell what has been changed since, and to put it back. */
+  afterBytes: Uint8Array | null;
 }
 
 export interface TurnCheckpoint {
@@ -340,8 +342,9 @@ export function diffSnapshots(before: VfsSnapshot, after: VfsSnapshot): Delivera
 }
 
 /**
- * Capture a compact turn-level undo checkpoint storing only the pre-turn bytes of net-changed files
- * (or `null` for files created during the turn). Returns `null` if no files changed.
+ * Capture a compact turn-level undo checkpoint storing only the bytes of net-changed files, before the turn and after it
+ * (`null` where there was no file). References, not copies: the VFS makes a new array on every write. Returns `null` if
+ * no files changed.
  */
 export function createCheckpoint(
   id: string,
@@ -355,17 +358,52 @@ export function createCheckpoint(
     const prev = before.get(path);
     const next = after.get(path);
     if (!prev && next) {
-      files.push({ path, kind: 'created', beforeBytes: null });
+      files.push({ path, kind: 'created', beforeBytes: null, afterBytes: next.bytes });
     } else if (prev && !next) {
-      files.push({ path, kind: 'deleted', beforeBytes: prev.bytes });
+      files.push({ path, kind: 'deleted', beforeBytes: prev.bytes, afterBytes: null });
     } else if (prev && next) {
       if (prev.version === next.version) continue;
       if (prev.size === next.size && bytesEqual(prev.bytes, next.bytes)) continue;
-      files.push({ path, kind: 'modified', beforeBytes: prev.bytes });
+      files.push({ path, kind: 'modified', beforeBytes: prev.bytes, afterBytes: next.bytes });
     }
   }
   if (!files.length) return null;
   return { id, at: Date.now(), label, files };
+}
+
+/**
+ * The files whose words a revert of `checkpoint` would throw away: the ones written since the turn ended, by the person
+ * or by a later turn. A file removed since is not one (putting back what was there loses nothing).
+ */
+export function changedSince(vfs: Vfs, checkpoint: TurnCheckpoint): string[] {
+  const entries = new Map(checkpoint.files.map((f) => [f.path, f]));
+  const changed = new Set<string>();
+  for (const entry of checkpoint.files) {
+    const now = vfs.stat(`/${entry.path}`);
+    if (now?.type === 'file') {
+      if (!entry.afterBytes || !bytesEqual(vfs.readBytes(`/${entry.path}`), entry.afterBytes)) changed.add(entry.path);
+    } else if (now?.type === 'dir') {
+      // A folder where the revert puts a file, or takes one away: it goes with all that is in it.
+      for (const inside of vfs.walk(`/${entry.path}`, { includeIgnored: true }).entries) {
+        if (inside.type === 'file' && !entries.has(inside.path)) changed.add(inside.path);
+      }
+    }
+    if (entry.beforeBytes === null) continue;
+    // A file where the revert needs a folder goes too.
+    for (let dir = parentOf(entry.path); dir; dir = parentOf(dir)) {
+      if (vfs.stat(`/${dir}`)?.type === 'file' && !entries.has(dir)) changed.add(dir);
+    }
+  }
+  return [...changed].sort();
+}
+
+/** The same turn the other way round: reverting this puts back what reverting `checkpoint` took away. */
+export function reversed(checkpoint: TurnCheckpoint): TurnCheckpoint {
+  const kinds: Record<ChangeKind, ChangeKind> = { created: 'deleted', deleted: 'created', modified: 'modified' };
+  return {
+    ...checkpoint,
+    files: checkpoint.files.map((f) => ({ path: f.path, kind: kinds[f.kind], beforeBytes: f.afterBytes, afterBytes: f.beforeBytes })),
+  };
 }
 
 /**
