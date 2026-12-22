@@ -70,6 +70,11 @@ pub fn should_restart(attempts_so_far: u32) -> bool {
 /// phone's link keys, texts and transcripts) keeps its key there, as on a Mac
 /// in the Keychain, and without them could reach none and stored nothing.
 /// Neither is a credential (the bus is the user's, behind its own permissions).
+///
+/// The person's folders (`USERPROFILE` and the rest; `HOME` elsewhere) and the GPU choices are the ones standalone
+/// Studio gives a plugin (`oaiy-studio`'s own list): one plugin runs in both, and with no `USERPROFILE` or `APPDATA`
+/// Python on Windows found no home folder and none of the packages installed for this user alone. They are paths and
+/// device numbers, which any program of the person's can ask Windows for, and no credential.
 #[cfg(windows)]
 const OS_ENV_ALLOW_LIST: &[&str] = &[
     "PATH",
@@ -82,10 +87,33 @@ const OS_ENV_ALLOW_LIST: &[&str] = &[
     "PATHEXT",
     "NUMBER_OF_PROCESSORS",
     "PROCESSOR_ARCHITECTURE",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "ProgramData",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "CUDA_PATH",
+    "CUDA_VISIBLE_DEVICES",
+    "VULKAN_SDK",
+    "VK_ICD_FILENAMES",
+    "WGPU_BACKEND",
 ];
 
 #[cfg(not(windows))]
-const OS_ENV_ALLOW_LIST: &[&str] = &["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
+const OS_ENV_ALLOW_LIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "CUDA_VISIBLE_DEVICES",
+    "ROCR_VISIBLE_DEVICES",
+    "WGPU_BACKEND",
+];
 
 /// Variables forwarded to one plugin only, named by its id: an operator's opt-in that plugin documents, set on the
 /// machine before OAIY starts. Aokie's managed-beta build installs the dongle's driver from a catalog it signs itself
@@ -109,6 +137,7 @@ pub(crate) const NEVER_FORWARD: &[&str] = &[
     "OAIY_HF_TOKEN",
     "HF_TOKEN",
     "HUGGINGFACE_TOKEN",
+    "HUGGING_FACE_HUB_TOKEN",
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
     "AWS_SECRET_ACCESS_KEY",
@@ -173,6 +202,13 @@ where
     if dev_mode {
         env.insert("OAIY_DEV_MODE".into(), "1".into());
     }
+    // The plugin runs in its own folder, whose files are what was signed or trusted. Python writes `__pycache__` beside
+    // each module it imports, and one new file there made the package another one: a trusted plugin was refused ("It
+    // changed since you trusted it") and a signed one quarantined, for having run once.
+    env.insert("PYTHONDONTWRITEBYTECODE".into(), "1".into());
+    // And its pipes are UTF-8, which JSON-RPC is, where Windows would have it use the system's code page. (Standalone
+    // Studio sets both too.)
+    env.insert("PYTHONIOENCODING".into(), "utf-8".into());
     // The names FormLogic's plugin contract gives the same things (Aokie reads
     // these), and the token for the voice gateway on 17872, where the phone's
     // realtime calls reach the agent: only for the plugin that provides the
@@ -347,6 +383,12 @@ mod tests {
             ("SystemRoot", r"C:\Windows"),
             ("TEMP", r"C:\Temp"),
             ("HOME", "/home/u"),
+            ("USERPROFILE", r"C:\Users\u"),
+            ("APPDATA", r"C:\Users\u\AppData\Roaming"),
+            ("LOCALAPPDATA", r"C:\Users\u\AppData\Local"),
+            ("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+            ("CUDA_VISIBLE_DEVICES", "0"),
+            ("WGPU_BACKEND", "vulkan"),
         ]
     }
 
@@ -420,6 +462,36 @@ mod tests {
         {
             assert!(env.contains_key("HOME"));
         }
+    }
+
+    #[test]
+    fn a_plugin_is_told_the_persons_folders_and_the_gpu_choice_and_no_secret() {
+        // The same list standalone Studio gives a plugin (`oaiy-studio`'s `plugins::OS_ENV_ALLOW_LIST`), as one plugin
+        // runs in both: without the first three, Python on Windows finds no home folder and none of the packages
+        // installed for this user alone.
+        let env = env_for_test();
+        #[cfg(windows)]
+        {
+            assert_eq!(env.get("USERPROFILE").map(String::as_str), Some(r"C:\Users\u"));
+            assert_eq!(env.get("APPDATA").map(String::as_str), Some(r"C:\Users\u\AppData\Roaming"));
+            assert_eq!(env.get("LOCALAPPDATA").map(String::as_str), Some(r"C:\Users\u\AppData\Local"));
+            assert!(env.contains_key("ProgramFiles(x86)"));
+        }
+        assert_eq!(env.get("CUDA_VISIBLE_DEVICES").map(String::as_str), Some("0"));
+        assert_eq!(env.get("WGPU_BACKEND").map(String::as_str), Some("vulkan"));
+        for name in NEVER_FORWARD {
+            assert!(!OS_ENV_ALLOW_LIST.iter().any(|allow| allow.eq_ignore_ascii_case(name)), "{name} is a credential");
+            assert!(!env.keys().any(|k| k.eq_ignore_ascii_case(name)), "{name} reached the plugin");
+        }
+    }
+
+    #[test]
+    fn python_writes_no_bytecode_into_a_plugins_own_folder() {
+        // `__pycache__` beside plugin.py is a file nobody signed or trusted: the package no longer matched, and the
+        // plugin was held back ("It changed since you trusted it") because it had run once.
+        let env = env_for_test();
+        assert_eq!(env.get("PYTHONDONTWRITEBYTECODE").map(String::as_str), Some("1"));
+        assert_eq!(env.get("PYTHONIOENCODING").map(String::as_str), Some("utf-8"), "a caller's name is not all ASCII");
     }
 
     #[test]
@@ -543,7 +615,19 @@ mod tests {
     fn the_environment_is_small() {
         // If this grows unexpectedly, something started inheriting again.
         let env = env_for_test();
-        assert!(env.len() <= OS_ENV_ALLOW_LIST.len() + 5, "{env:?}");
+        let own = [
+            "OAIY_PLUGIN_ID",
+            "OAIY_PLUGIN_DATA_DIR",
+            "OAIY_DESKTOP_VERSION",
+            "OAIY_PLUGIN_API_VERSION",
+            "FORMLOGIC_PLUGIN_DATA_DIR",
+            "FORMLOGIC_AI_GATEWAY_TOKEN",
+            "PYTHONDONTWRITEBYTECODE",
+            "PYTHONIOENCODING",
+        ];
+        for name in env.keys() {
+            assert!(own.contains(&name.as_str()) || OS_ENV_ALLOW_LIST.iter().any(|allow| allow.eq_ignore_ascii_case(name)), "{name}: {env:?}");
+        }
     }
 
     #[cfg(not(windows))]

@@ -100,6 +100,13 @@ describe('DeadLetters', () => {
     expect(text()).toContain('a loop guard refused it: depth 17');
   });
 
+  it('says what can be done about them, and sends nobody to a setting that is not there', async () => {
+    await mount();
+    // (the section above the runs on this page, FlowTriggers, by its own name; or the Agent, with its trigger_set)
+    expect(text()).toContain('Look at What starts your flows, at the top of this page: switch on or add what each one should start, or ask the Agent to, then try again.');
+    expect(text()).not.toContain('in the editor');
+  });
+
   it('shows prior attempts, so a repeatedly-failing entry is obvious, and what the last one did in its details', async () => {
     await mount();
     expect(text()).toContain('tried again 2 times');

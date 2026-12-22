@@ -41,6 +41,8 @@ import {
   setUpByChecks,
   type PluginFacts,
 } from './setupFlow';
+// @ts-expect-error (the host's own list, read as text: the page's build has no types for that)
+import manifestRs from '../src-tauri/src/plugins/manifest.rs?raw';
 import type { SetupInput } from './setupGuide';
 
 const AOKIE_SETUP = {
@@ -582,6 +584,33 @@ describe('capabilities in plain words', () => {
     ]);
     expect(groups[3].names).toEqual(['call.answer', 'call.dial']);
     expect(describeCapabilities(['flow.run'])[0].text).toBe('Run your flows');
+  });
+
+  it('has words for everything the host lets a plugin ask for', () => {
+    const list = /pub const HOST_CAPABILITIES: &\[&str\] = &\[([^\]]*)\]/.exec(manifestRs)?.[1] ?? '';
+    const names = [...list.matchAll(/"(oaiy\.[^"]+)"/g)].map((m) => m[1]);
+    expect(names).toContain('oaiy.gateway.call');
+    for (const name of names) expect(describeCapabilities([name]).map((g) => g.text).join(), name).not.toContain('oaiy.');
+  });
+
+  it('says what a plugin with its own models may do, its models as one line', () => {
+    expect(describeCapabilities(['oaiy.api.route', 'oaiy.gateway.call', 'oaiy.gpu.lease', 'oaiy.inference.llm', 'oaiy.inference.image', 'oaiy.inference.reranker']).map((g) => g.text)).toEqual([
+      "Add its own addresses to OAIY's gateway",
+      'Use your OAIY models through the gateway, with its key',
+      'Reserve graphics memory',
+      'Add its own models to OAIY: language models, pictures, reranker',
+    ]);
+  });
+
+  it('spells out a wildcard, as far as the host lets one reach', () => {
+    // (a package not trusted yet is shown as its manifest writes it: nothing has resolved its names)
+    expect(describeCapabilities(['oaiy.*', 'connector.acme.*']).map((g) => g.text)).toEqual([
+      'Run your flows',
+      'Send events to your flows',
+      'See the services this computer runs',
+      'Let the phones you approve join its calls',
+      'Run its acme commands',
+    ]);
   });
 });
 

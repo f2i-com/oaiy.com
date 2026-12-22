@@ -1057,11 +1057,13 @@ async fn set_plugin_enabled(
         // plugin would keep serving commands the user just declined.
         let host = st.host.clone();
         let id2 = id.clone();
-        let _ = tokio::task::spawn_blocking(move || host.stop(&id2)).await;
+        let _ = tokio::task::spawn_blocking(move || host.turn_off(&id2)).await;
     }
     match st.plugins.lock() {
         Ok(mut reg) => {
-            reg.set_user_disabled(&id, !body.enabled);
+            if body.enabled {
+                reg.set_user_disabled(&id, false);
+            }
             // Turned off, its modules go now (and their leases with them); turned on, they are back.
             crate::modules::refresh(&reg);
             crate::modules::poke();
@@ -1369,7 +1371,8 @@ async fn install_plugin(
     let installed = tokio::task::spawn_blocking(move || {
         let mut was_running = None;
         let installed = crate::plugins::install::install_from_path_stopping(&source, &root, &trust, |id| {
-            if host.running_ids().iter().any(|r| r == id) {
+            // (or was about to: one between a crash and its restart, which this stop takes away, as well)
+            if host.kept_running(id) {
                 was_running = Some(id.to_string());
             }
             let _ = host.stop(id);
@@ -1803,6 +1806,10 @@ async fn list_triggers(State(st): State<BridgeState>) -> axum::response::Respons
 /// REACHED is different — that is our problem, not the author's — so the binding
 /// is saved and the answer says it went unchecked. Nothing unsafe follows:
 /// dispatch decides every condition on ZIPP too, and fails closed.
+///
+/// One that is switched off is saved whatever its condition is, and the answer
+/// says what is wrong with it: a trigger stored with one that does not parse
+/// could not be switched off otherwise.
 async fn upsert_trigger(
     State(st): State<BridgeState>,
     Json(mut binding): Json<crate::bridge::triggers::TriggerBinding>,
@@ -1825,22 +1832,23 @@ async fn upsert_trigger(
         })
         .await
         .unwrap_or_else(|e| CheckOutcome::Unchecked(format!("the check did not run: {e}")));
-        match checked {
-            CheckOutcome::Parses => {}
-            CheckOutcome::Rejected(why) => {
+        let unsure = match checked {
+            CheckOutcome::Parses => None,
+            CheckOutcome::Rejected(why) if binding.enabled => {
                 return bridge_error(
                     StatusCode::BAD_REQUEST,
                     "invalid_request",
                     format!("condition cannot be evaluated ({why}): {expr}"),
                 )
             }
-            CheckOutcome::Unchecked(why) => {
-                let unchecked = format!("condition not checked: {why}");
-                warning = Some(match warning.take() {
-                    Some(w) => format!("{w}; {unchecked}"),
-                    None => unchecked,
-                })
-            }
+            CheckOutcome::Rejected(why) => Some(format!("condition cannot be evaluated ({why}), so it cannot be switched on")),
+            CheckOutcome::Unchecked(why) => Some(format!("condition not checked: {why}")),
+        };
+        if let Some(unsure) = unsure {
+            warning = Some(match warning.take() {
+                Some(w) => format!("{w}; {unsure}"),
+                None => unsure,
+            })
         }
     }
 
@@ -2468,6 +2476,28 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_trigger_whose_condition_the_engine_refuses_can_still_be_switched_off() {
+            // Stored before conditions were checked, or by an engine that read them otherwise: it is on, starts nothing, and
+            // every way to switch it off sends it back with its condition.
+            let refusing = Arc::new(FakeHost::by_source(|_| Err(guest("expected one expression"))));
+            let (_sb, st) = state("refused-off", refusing);
+            st.host.triggers.lock().unwrap().upsert(binding(Some("1); x = (1"))).unwrap();
+
+            let mut off = binding(Some("1); x = (1"));
+            off.enabled = false;
+            let (status, body) = read(upsert_trigger(State(st.clone()), Json(off)).await).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(body["warning"].as_str().unwrap().contains("expected one expression"), "and it is still told: {body}");
+            let stored = st.host.triggers.lock().unwrap().list()[0].clone();
+            assert_eq!((stored.enabled, stored.condition.as_deref()), (false, Some("1); x = (1")));
+
+            // On again is refused as ever.
+            let (status, _) = read(upsert_trigger(State(st.clone()), Json(binding(Some("1); x = (1")))).await).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(!st.host.triggers.lock().unwrap().list()[0].enabled);
+        }
+
+        #[tokio::test]
         async fn an_engine_that_cannot_be_reached_saves_and_says_so() {
             // Not the author's fault, so not the author's 400. Saving is safe:
             // dispatch decides every condition on ZIPP too, and fails closed, so
@@ -2944,6 +2974,29 @@ done
             assert!(why.starts_with("probe was not started again: its new package does not run until you trust it in Plugins ("), "{reply}");
             assert!(!why.contains(".)"), "{why}");
             assert!(st.host.running_ids().is_empty(), "the untrusted package was not started");
+        }
+
+        /// Updated between a crash and its restart, a plugin is started again as one that was running is: the install's
+        /// stop took the restart away, and the update that was to mend the plugin left it stopped, and did not say so.
+        #[tokio::test]
+        async fn an_update_starts_again_a_plugin_that_waits_for_its_restart() {
+            let (sb, st) = state_under("update-waiting", TrustPolicy::developer(), Publishers::default());
+            unsigned_plugin(&sb, "demo");
+            // (its program is a stand-in that cannot run: OAIY's start at boot fails, and is to be tried again)
+            st.host.spawn_autostart();
+            let reason = || st.plugins.lock().unwrap().get("demo").and_then(|r| r.reason.clone()).unwrap_or_default();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !reason().contains("Trying again in") {
+                assert!(std::time::Instant::now() < until, "{}", reason());
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let newer = sb.0.join("newer");
+            std::fs::create_dir_all(&newer).unwrap();
+            fill(&newer);
+            let reply = install_plugin(State(st.clone()), Json(InstallBody { source: newer.display().to_string() })).await;
+            let (status, reply) = read(reply).await;
+            assert_eq!(status, StatusCode::OK, "{reply}");
+            assert!(reply["notRestarted"].as_str().unwrap_or_default().starts_with("demo was not started again: "), "{reply}");
         }
 
         #[tokio::test]

@@ -305,6 +305,22 @@ pub(crate) fn defs() -> &'static [ToolDef] {
             def("flow_delete", "Delete a flow", Remove,
                 "Delete a stored flow.",
                 object(json!({ "id": flow_id() }), &["id"])),
+            def("triggers_list", "What starts flows", Read,
+                "The triggers: each starts a flow by itself when an event happens (id, event, flowId, enabled, condition, inputs; flowMissing: its flow was deleted, so it starts nothing). events are the ones a trigger can use, each with where it comes from: an installed plugin (a call that ended, a text that came), or flows (another flow's end). There is no trigger for a time of day.",
+                none()),
+            def("trigger_set", "Start a flow on an event", Change,
+                "Make a flow start by itself when an event happens, or change such a trigger. A new one: event (one of triggers_list's events) and flowId. To change one: its id and only what changes (enabled false switches it off and keeps it). The flow runs on its own from then on, each time, until it is switched off or removed: say so to the person.",
+                object(json!({
+                    "id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "The trigger to change, as triggers_list shows it. Left out for a new one." },
+                    "event": { "type": "string", "minLength": 1, "description": "The event that starts the flow, by its name in triggers_list's events." },
+                    "flowId": flow_id(),
+                    "inputs": { "type": "object", "description": "What the flow is given: each of its inputs by the name flows_list shows, with $event.data.<field> for a field of the event (or $event.data for all of it), or a plain text. These replace the ones there." },
+                    "condition": { "type": "string", "description": "Start the flow only when this JavaScript expression over the event is true, such as event.data.durationSeconds > 30. Empty: every time." },
+                    "enabled": { "type": "boolean", "description": "Whether it starts the flow (default true)." }
+                }), &[])),
+            def("trigger_delete", "Remove a trigger", Remove,
+                "Remove a trigger, so its event no longer starts the flow. The flow itself stays.",
+                object(json!({ "id": { "type": "string", "minLength": 1, "description": "The trigger's id, as triggers_list shows it." } }), &["id"])),
             // Calendar
             def("calendar_settings_get", "Calendar settings", Read,
                 "The calendar's settings: business (its name), receptionist (the name the receptionist calls itself on calls and texts; empty means Aokie, and receptionistName is the name it goes by either way), hours (seven days, Monday first, each a list of {open, close} like 09:00), services ({id, name, minutes, description, price}), slotMinutes, noticeMinutes, horizonDays, textConfirmations; available says whether a plugin provides the calendar.",
@@ -942,6 +958,15 @@ async fn run(d: &Desk, control: &Control, name: &str, a: &Args<'_>) -> Result<Do
             let id = a.req("id");
             d.delete(&format!("/api/bridge/flows/{}", seg(id))).await?;
             done(format!("Deleted flow {id}."), json!({ "id": id }))
+        }
+        "triggers_list" => triggers_list(d).await,
+        "trigger_set" => trigger_set(d, a).await,
+        "trigger_delete" => {
+            let id = a.req("id");
+            let v = d.get("/api/bridge/triggers").await?;
+            let trigger = arr(&v, "bindings").iter().find(|b| s(b, "id") == id).cloned().ok_or_else(|| format!("There is no trigger {id:?}: triggers_list shows them."))?;
+            d.delete(&format!("/api/bridge/triggers/{}", seg(id))).await?;
+            done(format!("{} no longer starts flow {}.", s(&trigger, "event"), s(&trigger, "flowId")), json!({ "id": id }))
         }
         "calendar_settings_get" => {
             let v = d.get("/api/calendar").await?;
@@ -2290,6 +2315,159 @@ async fn flow_create(d: &Desk, id: Option<&str>, flow: Value) -> Result<Done, St
     d.put_json_body(&format!("/api/bridge/flows/{}", seg(&id)), flow).await?;
     let shown = if name.is_empty() { id.clone() } else { format!("{id} ({name})") };
     done(format!("Stored the flow {shown}."), json!({ "id": id, "name": name }))
+}
+
+/// The events a flow's end raises (`plugins::host::outcome_event`): one per way a run ends.
+pub(crate) const FLOW_EVENTS: [&str; 4] = ["flow.succeeded", "flow.failed", "flow.timed_out", "flow.cancelled"];
+
+/// The events a trigger can be made for, each with where it comes from: the ones the installed plugins declare (a plugin
+/// that is switched off raises none until it is on, which is said), and a flow's end.
+fn events_of(plugins: &Value) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    for p in arr(plugins, "plugins") {
+        let off = p.get("userDisabled").and_then(Value::as_bool) == Some(true);
+        for event in p.pointer("/manifest/events").and_then(Value::as_array).into_iter().flatten() {
+            let mut entry = json!({ "event": event, "from": plugin_name(p) });
+            if off {
+                entry["pluginOff"] = json!(true);
+            }
+            out.push(entry);
+        }
+    }
+    out.extend(FLOW_EVENTS.iter().map(|e| json!({ "event": e, "from": "flows" })));
+    out
+}
+
+/// A trigger as the tools show it, in the words `trigger_set` takes.
+fn trigger_view(b: &Value) -> Value {
+    let mut out = json!({
+        "id": b.get("id"),
+        "event": b.get("event"),
+        "flowId": b.get("flowId"),
+        "enabled": b.get("enabled"),
+        "condition": b.get("condition"),
+        "inputs": b.get("inputMap"),
+    });
+    // (one made through the API as a button: no event starts it)
+    if s(b, "mode") == "manual" {
+        out["manual"] = json!(true);
+    }
+    out
+}
+
+async fn triggers_list(d: &Desk) -> Result<Done, String> {
+    let (triggers, flows, plugins) = tokio::join!(d.get("/api/bridge/triggers"), flow_ids(d), d.get("/api/plugins"));
+    let triggers = triggers?;
+    let rows: Vec<Value> = arr(&triggers, "bindings")
+        .iter()
+        .map(|b| {
+            let mut row = trigger_view(b);
+            if flows.as_ref().is_ok_and(|ids| !ids.contains(&s(b, "flowId"))) {
+                row["flowMissing"] = json!(true);
+            }
+            row
+        })
+        .collect();
+    data(json!({ "triggers": rows, "events": part(plugins, |p| Value::Array(events_of(&p))) }))
+}
+
+/// Make a trigger, or change what is given of one. What would leave it looking right and never doing its job is refused
+/// here, where it can be put right: an event nothing raises, a flow that is not there, an input that reads nothing.
+async fn trigger_set(d: &Desk, a: &Args<'_>) -> Result<Done, String> {
+    let v = d.get("/api/bridge/triggers").await?;
+    let all = arr(&v, "bindings");
+    let existing = a.str("id").and_then(|id| all.iter().find(|b| s(b, "id") == id));
+    let mut b = existing.cloned().unwrap_or_else(|| json!({ "mode": "async", "enabled": true, "inputMap": {} }));
+    if existing.is_none() && (a.str("event").is_none() || a.str("flowId").is_none()) {
+        return Err(match a.str("id") {
+            Some(id) => format!("There is no trigger {id:?} to change: triggers_list shows them. A new one needs event and flowId."),
+            None => "A new trigger needs event (one of triggers_list's events) and flowId (from flows_list); to change one, give its id.".into(),
+        });
+    }
+    if let Some(event) = a.str("event") {
+        // (with the plugins unread there is no telling: it is let through rather than refused for that)
+        if let Ok(plugins) = d.get("/api/plugins").await {
+            let known: Vec<String> = events_of(&plugins).iter().map(|e| s(e, "event")).collect();
+            if !known.iter().any(|k| k == event) {
+                return Err(format!("Nothing here raises the event {event:?}. The events are: {}.", known.join(", ")));
+            }
+        }
+        b["event"] = json!(event);
+    }
+    if let Some(flow) = a.str("flowId") {
+        if !flow_ids(d).await?.iter().any(|f| f == flow) {
+            return Err(format!("There is no flow {flow:?}: flows_list shows them."));
+        }
+        b["flowId"] = json!(flow);
+    }
+    if let Some(condition) = a.value("condition").and_then(Value::as_str) {
+        b["condition"] = if condition.trim().is_empty() { Value::Null } else { json!(condition.trim()) };
+    }
+    if let Some(inputs) = a.value("inputs").and_then(Value::as_object) {
+        for (name, from) in inputs {
+            let from = from.as_str().map(str::trim).ok_or_else(|| format!("inputs: {name} must be a text: $event.data.<field>, or the text itself in quotes."))?;
+            // Read as text, or as nothing at all: either way the flow would run on the wrong words.
+            if from.starts_with("event.") || (from.starts_with('$') && from != "$event" && !from.starts_with("$event.")) {
+                return Err(format!("inputs: {name} is {from:?}, which reads nothing from the event: write $event.data.<field>."));
+            }
+        }
+        b["inputMap"] = Value::Object(inputs.clone());
+    }
+    if let Some(on) = a.bool("enabled") {
+        b["enabled"] = json!(on);
+    }
+    let (event, flow) = (s(&b, "event"), s(&b, "flowId"));
+    // Another trigger that does the same: the two would run the flow twice for one event. (One made as a button answers
+    // no event.)
+    let same = all.iter().find(|t| s(t, "event") == event && s(t, "flowId") == flow && s(t, "mode") != "manual" && existing.is_none_or(|e| s(e, "id") != s(t, "id")));
+    if let Some(was) = existing {
+        if let Some(same) = same.filter(|_| s(was, "event") != event || s(was, "flowId") != flow) {
+            return Err(format!("{event} starts flow {flow} already (trigger {}): change that one, or remove it first.", s(same, "id")));
+        }
+    } else {
+        let id = match a.str("id") {
+            Some(id) => id.to_string(),
+            None => {
+                if let Some(same) = same {
+                    return Err(format!("{event} starts flow {flow} already (trigger {}): give that id to change it, or a new id for a second one.", s(same, "id")));
+                }
+                let base = slug(&format!("{flow} {event}"));
+                let taken = |id: &str| all.iter().any(|t| s(t, "id") == id);
+                std::iter::once(base.clone()).chain((2..).map(|n| format!("{base}-{n}"))).find(|id| !taken(id)).unwrap_or(base)
+            }
+        };
+        b["id"] = json!(id);
+    }
+    let id = s(&b, "id");
+    let saved = d.post("/api/bridge/triggers", b.clone()).await?;
+    let stored = arr(&saved, "bindings").iter().find(|t| s(t, "id") == id).cloned().unwrap_or(b);
+    // (its flow was deleted since it was made)
+    let flow_missing = flow_ids(d).await.is_ok_and(|ids| !ids.contains(&flow));
+    let mut said = match (stored.get("enabled").and_then(Value::as_bool), condition_text(&stored)) {
+        _ if s(&stored, "mode") == "manual" => format!("Trigger {id} is a button (its mode is manual): {event} does not start flow {flow}. For that, make a new trigger."),
+        (Some(false), _) => format!("Trigger {id} is switched off: {event} does not start flow {flow}."),
+        _ if flow_missing => format!("Trigger {id} is switched on, but there is no flow {flow} any more: each {event} is a failed run. Give it another flowId, or remove it with trigger_delete."),
+        (_, Some(when)) => format!("Flow {flow} now starts by itself on {event}, when {when}."),
+        _ => format!("Flow {flow} now starts by itself on every {event}."),
+    };
+    if let Some(warning) = saved.get("warning").and_then(Value::as_str) {
+        said.push_str(&format!(" Note: {warning}."));
+    }
+    // A name the flow does not have is not refused (a flow may be changed later), but it is said.
+    if let Ok(doc) = d.get(&format!("/api/bridge/flows/{}", seg(&flow))).await {
+        let takes: Vec<String> = crate::bridge::flow_connector::inputs_of(&doc).iter().map(|i| s(i, "name")).collect();
+        let strange: Vec<&str> = stored.get("inputMap").and_then(Value::as_object).into_iter().flatten().map(|(k, _)| k.as_str()).filter(|k| !takes.iter().any(|t| t == k)).collect();
+        if !strange.is_empty() {
+            let has = if takes.is_empty() { "it takes none".to_string() } else { format!("its inputs are {}", takes.join(", ")) };
+            said.push_str(&format!(" The flow has no input called {}: {has}.", strange.join(", ")));
+        }
+    }
+    done(said, json!({ "trigger": trigger_view(&stored) }))
+}
+
+/// A stored trigger's condition, when it has one.
+fn condition_text(b: &Value) -> Option<&str> {
+    b.get("condition").and_then(Value::as_str).map(str::trim).filter(|c| !c.is_empty())
 }
 
 /// The caller a flow run is kept under when the Agent's tools run it for a page paired with OAIY: not the Agent's own

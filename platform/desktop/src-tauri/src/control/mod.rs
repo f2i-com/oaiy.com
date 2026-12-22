@@ -54,7 +54,7 @@ pub mod audit;
 pub mod engines;
 mod mcp;
 mod tools;
-pub(crate) use tools::McpDispatch;
+pub(crate) use tools::{McpDispatch, PAIRED_AGENT_PRODUCT};
 #[cfg(test)]
 mod tests;
 

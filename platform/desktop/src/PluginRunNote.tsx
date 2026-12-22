@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Loader2, Play, ShieldCheck, TriangleAlert } from 'lucide-react';
 import { plugins as pluginsApi, type PluginRecord } from './api';
 import { ask } from './ask';
+import { describeCapabilities } from './setupFlow';
 
 /**
  * A plugin that is not running, said once where something needs it (a setup
@@ -17,13 +18,16 @@ export function trustQuestion(p: Pick<PluginRecord, 'id' | 'manifest' | 'declare
   // (a package not trusted yet may have no manifest here: what it says of itself is shown instead, never acted on)
   const name = p.manifest?.name ?? p.declared?.name ?? p.id;
   const capabilities = p.manifest?.capabilities ?? p.declared?.capabilities ?? [];
-  const declaresAi = capabilities.includes('oaiy.ai.complete');
-  const declaresVoice = capabilities.includes('oaiy.voice.session');
+  // (what it asks for, in the words its setup uses: without a setup, this is the only place it is said)
+  const may = describeCapabilities(capabilities).map((g) => `• ${g.text}`);
   return (
     `Trust the "${name}" plugin?\n\nIt is not signed, so OAIY cannot tell who made it. Trusting it lets it run as native code with your permissions. ` +
     'The trust is for this exact package only: if any of its files change, you are asked again.\n\n' +
-    (declaresAi ? 'This package declares AI completion access to your configured providers. Trusting it enables that access.\n\n' : '') +
-    (declaresVoice ? 'This package declares local voice session access. Trusting it permits ready local speech; microphone capture still requires explicit consent in each session and native microphone permission.\n\n' : '') +
+    (may.length ? `It will be able to:\n${may.join('\n')}\n\n` : '') +
+    (capabilities.includes('oaiy.ai.complete') ? 'It gets AI completion access to your configured providers only once you trust it, even if it is running now.\n\n' : '') +
+    (capabilities.includes('oaiy.voice.session')
+      ? 'With local voice session access it still cannot use the microphone unasked: that needs your explicit consent in each session and native microphone permission.\n\n'
+      : '') +
     'Only trust a plugin you built yourself or got from someone you trust.'
   );
 }

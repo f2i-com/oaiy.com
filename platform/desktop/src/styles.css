@@ -1962,6 +1962,32 @@ input.is-mono { font-family: var(--font-mono); font-size: 12px; }
   word-break: break-word;
 }
 
+/* What starts the flows: a sentence a row, what holds for it under that, its switch and Remove at the right. */
+.trigger-row { display: flex; align-items: center; gap: 8px 14px; padding: 9px 10px 9px 12px; }
+.trigger-text { display: flex; min-width: 0; flex: 1 1 auto; flex-direction: column; gap: 3px; }
+.trigger-text p { margin: 0; }
+.trigger-says { color: var(--muted); font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
+.trigger-says strong { color: var(--text); font-weight: 600; }
+/* (one switched off is quieter, and still to be read) */
+.trigger-row.is-off .trigger-says strong { color: var(--muted); }
+.trigger-notes { display: flex; flex-direction: column; gap: 3px; }
+.trigger-notes:empty { display: none; }
+/* (a long condition runs on to a second line, each line in a frame of its own) */
+.trigger-notes code { color: var(--muted); font-family: var(--font-mono); font-size: 11px; overflow-wrap: anywhere; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+.trigger-trouble { color: var(--danger); }
+/* What could not be read, and Try again beside it. */
+.trigger-unread { align-items: center; }
+.trigger-unread > svg { margin-top: 0; }
+.trigger-unread > span { min-width: 0; }
+.trigger-unread > .btn-tiny { flex: none; margin-left: 4px; }
+.trigger-tools { display: flex; flex: none; align-items: center; gap: 10px; }
+.trigger-all { align-self: flex-start; }
+.trigger-form .form-row { min-width: min(220px, 100%); }
+.trigger-form .form-hint { max-width: 76ch; }
+.trigger-form > p { margin: 0; }
+/* (its list or its empty box goes on under the form) */
+.trigger-form:not(:last-child) { border-bottom: 1px solid var(--border); padding-bottom: 16px; }
+
 /* Narrow: a run's facts on two lines, its state and flow above, who, how long and when below. */
 @media (max-width: 700px) {
   .run-head,
@@ -1988,6 +2014,9 @@ input.is-mono { font-family: var(--font-mono); font-size: 12px; }
   .run-tools .seg > button { flex: 1 1 auto; padding: 0 4px; }
   .run-fields { grid-template-columns: minmax(0, 1fr); }
   .run-field dt { margin-top: 4px; }
+  /* What starts a flow: its Remove is the bin alone (its name is still said), so the sentence keeps the row's width. */
+  .trigger-tools .btn-tiny { width: 34px; padding: 0; }
+  .trigger-tools .btn-tiny > span { display: none; }
 }
 
 /* Deliberately quiet — a dismissed guide should be findable, not insistent. */

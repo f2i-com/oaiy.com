@@ -110,7 +110,7 @@ Beside the engines' relay, the desktop also has the routes the engine tools use:
 
 ## The tools
 
-Fifty tools, in these groups. "Read" tools only look; the others change something and
+Sixty-one tools, in these groups. "Read" tools only look; the others change something and
 are logged. The engine's groups are its own: `llm`, `image`, `video`, `speech`, `music`,
 `sound`, `model3d`, `background` and `upscale`. No tool names a model of its own: the
 models are the ones installed, and the one chosen is the person's.
@@ -124,6 +124,7 @@ models are the ones installed, and the one chosen is the person's.
 | Services | `services_list`, `service_logs` | `service_install`, `service_start`, `service_stop`, `service_uninstall` |
 | Plugins | `plugins_list`, `plugin_catalog`, `plugin_settings_get`, `plugin_setup_status` | `plugin_install` (from a folder or archive on this computer, never a URL), `plugin_enable`, `plugin_disable`, `plugin_restart`, `plugin_uninstall`, `plugin_settings_set`, `plugin_command` (a declared connector command, through the same gate as the dashboard), `plugin_setup_open`, `plugin_setup_step_done`, `plugin_setup_finish` |
 | Flows | `flows_list` (each flow's description, the inputs it takes by name, and whether it is shared with apps), `flow_get` | `flow_create`, `flow_update`, `flow_run` (answers the run's output, and the pictures its answer names as images: at most four, each as it is or a JPEG under 3.5 MB), `flow_delete` |
+| What starts flows | `triggers_list` (each trigger's event, flow, inputs, condition and whether it is on, and the events there are to choose from: the installed plugins', and a flow's end) | `trigger_set` (makes a trigger, or changes only what is given of one: `enabled` false switches it off and keeps it), `trigger_delete` |
 | Calendar | `calendar_settings_get` | `calendar_settings_set` (the business's name, the receptionist's name, hours, services, booking rules) |
 | Contacts | `contacts_list`, `contact_get` | `contact_set` (a name or the person's notes for the receptionist), `contact_forget_fact` |
 | FormLogic | `link_status` | `link_sync_now` |
@@ -131,10 +132,29 @@ models are the ones installed, and the one chosen is the person's.
 | The dashboard | | `ui_open` (show a page, or one contact) |
 | Diagnostics | `logs_tail` (the desktop's log, a service's, a plugin's or the engine's) | |
 
-`chatgpt_sign_out`, `network_unpair`, `service_uninstall`, `plugin_uninstall`, `flow_delete`
-and `contact_forget_fact` carry `destructiveHint`. `plugin_command` really does what the
+`chatgpt_sign_out`, `network_unpair`, `service_uninstall`, `plugin_uninstall`, `flow_delete`,
+`trigger_delete` and `contact_forget_fact` carry `destructiveHint`. `plugin_command` really does what the
 command says: a call is dialled, a text is sent. The Agent asks the person before each of
 these (see [Who may use which tools](#who-may-use-which-tools)).
+
+In the Agent app, its own flow tools stand in for five of these (`flow_list`, `flow_read`,
+`flow_write` and `flow_run`, for `flows_list`, `flow_get`, `flow_create`, `flow_update` and
+`flow_run`; `app/src/desktop/flowBuilder.ts`). They check a flow against the flow editor's node
+types, taking what the stored flow already has, give a new node's left-out settings the editor's
+defaults and OAIY's own service, and lay it out. `flow_write` keeps to the same switch, and is
+offered in a project and in "Set up OAIY" only. Beside them, `flow_run_status` and `flow_run_stop`
+follow and stop a run by its id, and `flow_runs` (in the same two) lists the latest runs and why
+one failed. A run that has not started when the Agent stops waiting for it (10 minutes) is taken
+back; one that is going is left to finish.
+
+A trigger starts its flow by itself each time its event happens, until it is switched off or
+removed. Its runs are confined, whoever made it, as a run on a plugin's or an app's input always is:
+file paths stay in the flows' own folders, and of this computer and its network a run reaches
+only OAIY itself. `trigger_set`
+refuses what would look right and never work: an event nothing here raises, a flow that is not
+there, an input that reads nothing from the event, a condition that does not parse, and the same
+event and flow a second time (one event would run it twice). There is no trigger for a time of
+day.
 
 Some steps are the person's to do on screen. `plugin_setup_open` and `ui_open` show them
 the right page in the OAIY window (the desktop emits `oaiy://navigate {view, pluginId?,

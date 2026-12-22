@@ -34,6 +34,34 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+// Both hash every file of the package, and a start waits for an earlier stop, the engines and the plugin's own answer:
+// more than the 15 s a call is given otherwise, with nothing wrong.
+describe('how long a start and a trust are waited for', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it.each(['start', 'trust'] as const)('%s is not called a failure while it is still going after 20 seconds', async (call) => {
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        (_url: string, init?: RequestInit) =>
+          new Promise<Response>((done, failed) => {
+            init?.signal?.addEventListener('abort', () => failed(new DOMException('aborted', 'AbortError')));
+            setTimeout(() => done(new Response(JSON.stringify(TRUSTED), { status: 200 })), 20_000);
+          }),
+      ),
+    );
+    const outcome = plugins[call]('aokie').then(
+      () => 'done',
+      (e: Error) => e.message,
+    );
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await outcome).toBe('done');
+  });
+});
+
 describe('plugins.trust', () => {
   it('posts to the plugin’s own trust route and sends no body', async () => {
     await plugins.trust('aokie');

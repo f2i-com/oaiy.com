@@ -499,11 +499,11 @@ fn every_tool_is_declared_for_a_model() {
         "plugin_setup_step_done", "flows_list", "flow_get", "flow_create", "flow_update", "flow_run", "flow_delete", "calendar_settings_get",
         "calendar_settings_set", "link_status", "link_sync_now", "setup_status", "setup_finish", "logs_tail",
         "contacts_list", "contact_get", "contact_set", "contact_forget_fact", "ui_open", "network_status", "network_setup", "network_pair",
-        "network_approve", "network_unpair", "network_use_service", "network_pin",
+        "network_approve", "network_unpair", "network_use_service", "network_pin", "triggers_list", "trigger_set", "trigger_delete",
     ] {
         assert!(names.contains(&want), "{want} is declared");
     }
-    let removals = ["chatgpt_sign_out", "service_uninstall", "plugin_uninstall", "flow_delete", "contact_forget_fact", "network_unpair"];
+    let removals = ["chatgpt_sign_out", "service_uninstall", "plugin_uninstall", "flow_delete", "contact_forget_fact", "network_unpair", "trigger_delete"];
     for d in defs {
         let l = d.listing();
         assert_eq!(l["inputSchema"]["type"], "object", "{}", d.name);
@@ -685,6 +685,134 @@ async fn a_read_and_a_change_go_through_the_desktops_router_and_its_gate() {
     // (first of all, the examples deleted)
     expect.extend(listed.iter().map(|_| ("flow_delete".to_string(), true)));
     assert_eq!(log, expect);
+}
+
+#[tokio::test]
+async fn the_trigger_tools_make_list_change_and_remove_what_starts_a_flow() {
+    let sb = Sandbox::new("triggers");
+    let bridge = crate::build_bridge_state(sb.0.join("plugins"), sb.0.clone(), "device".into(), None);
+    let control = Control::with_navigator(&sb.0, None);
+    // The desktop's own triggers and flows, with a phone plugin's record in the plugins' list.
+    let installed = axum::middleware::from_fn(|req: axum::extract::Request, next: axum::middleware::Next| async move {
+        if req.uri().path() != "/api/plugins" {
+            return next.run(req).await;
+        }
+        axum::response::IntoResponse::into_response(Json(json!({ "plugins": [
+            { "id": "aokie", "userDisabled": false, "manifest": { "name": "Aokie", "events": ["aokie.call.ended", "aokie.sms.received"] } },
+            { "id": "mail", "userDisabled": true, "manifest": { "name": "Mail", "events": ["mail.received"] } },
+        ] })))
+    });
+    let app = crate::bridge::bridge_router(bridge).layer(installed).merge(super::router(control.clone()));
+    control.set_router(app.clone());
+    let flow = json!({ "name": "Summary", "nodes": [{ "id": "n1", "type": "input_text", "data": { "label": "caller" } }], "edges": [] });
+    let r = call(&app, None, "flow_create", json!({ "id": "summary", "flow": flow })).await;
+    assert!(!is_error(&r), "{r}");
+
+    // Nothing starts anything yet, and the events there are to choose from are named.
+    let r = call(&app, Some("runner"), "triggers_list", json!({})).await;
+    assert_eq!(r["structuredContent"]["triggers"], json!([]), "{r}");
+    let events = r["structuredContent"]["events"].as_array().unwrap().clone();
+    assert!(events.contains(&json!({ "event": "aokie.call.ended", "from": "Aokie" })), "{events:?}");
+    assert!(events.contains(&json!({ "event": "mail.received", "from": "Mail", "pluginOff": true })), "{events:?}");
+    assert!(events.contains(&json!({ "event": "flow.failed", "from": "flows" })), "{events:?}");
+
+    // What could never do its job is refused in words that say what to do.
+    for (args, why) in [
+        (json!({}), "needs event"),
+        (json!({ "id": "nope", "enabled": false }), "no trigger \"nope\""),
+        (json!({ "event": "aokie.call.finished", "flowId": "summary" }), "aokie.call.ended, aokie.sms.received"),
+        (json!({ "event": "aokie.call.ended", "flowId": "sumary" }), "no flow \"sumary\""),
+        (json!({ "event": "aokie.call.ended", "flowId": "summary", "inputs": { "caller": "event.data.callerNumber" } }), "$event.data"),
+        (json!({ "event": "aokie.call.ended", "flowId": "summary", "inputs": { "caller": 5 } }), "must be a text"),
+    ] {
+        let r = call(&app, None, "trigger_set", args.clone()).await;
+        assert!(is_error(&r) && text(&r).contains(why), "{args}: {r}");
+    }
+
+    let r = call(&app, None, "trigger_set", json!({ "event": "aokie.call.ended", "flowId": "summary", "inputs": { "caller": "$event.data.callerNumber" } })).await;
+    assert!(!is_error(&r) && text(&r).contains("starts by itself on every aokie.call.ended"), "{r}");
+    let made = json!({ "id": "summary-aokie-call-ended", "event": "aokie.call.ended", "flowId": "summary", "enabled": true, "condition": null, "inputs": { "caller": "$event.data.callerNumber" } });
+    assert_eq!(r["structuredContent"]["trigger"], made, "{r}");
+    let r = call(&app, None, "trigger_set", json!({ "event": "aokie.call.ended", "flowId": "summary" })).await;
+    assert!(is_error(&r) && text(&r).contains("already (trigger summary-aokie-call-ended)"), "one event would run it twice: {r}");
+
+    // Only what is given changes.
+    let r = call(&app, None, "trigger_set", json!({ "id": "summary-aokie-call-ended", "enabled": false })).await;
+    assert!(!is_error(&r) && text(&r).contains("switched off"), "{r}");
+    let r = call(&app, None, "triggers_list", json!({})).await;
+    let mut off = made.clone();
+    off["enabled"] = json!(false);
+    assert_eq!(r["structuredContent"]["triggers"], json!([off]), "{r}");
+    // An input the flow does not take is said.
+    let r = call(&app, None, "trigger_set", json!({ "id": "summary-aokie-call-ended", "inputs": { "who": "$event.data.callerNumber" } })).await;
+    assert!(!is_error(&r) && text(&r).contains("no input called who: its inputs are caller"), "{r}");
+
+    // Changed into what another does already is refused as a new one is: one event would run the flow twice.
+    let r = call(&app, None, "trigger_set", json!({ "event": "aokie.sms.received", "flowId": "summary" })).await;
+    assert!(!is_error(&r), "{r}");
+    let r = call(&app, None, "trigger_set", json!({ "id": "summary-aokie-sms-received", "event": "aokie.call.ended" })).await;
+    assert!(is_error(&r) && text(&r).contains("already (trigger summary-aokie-call-ended)"), "{r}");
+    let r = call(&app, None, "trigger_delete", json!({ "id": "summary-aokie-sms-received" })).await;
+    assert!(!is_error(&r), "{r}");
+
+    // One made through the API as a button never answers an event, and is not said to.
+    let button = json!({ "id": "button", "event": "aokie.sms.received", "flowId": "summary", "mode": "manual", "enabled": true });
+    let made_so = axum::http::Request::post("/api/bridge/triggers").header("content-type", "application/json").body(axum::body::Body::from(button.to_string())).unwrap();
+    let r = tower::ServiceExt::oneshot(app.clone(), made_so).await.unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    let r = call(&app, None, "trigger_set", json!({ "id": "button", "enabled": true })).await;
+    assert!(!is_error(&r) && text(&r).contains("does not start flow summary"), "{r}");
+    // ... and does not stand in the way of a trigger that does.
+    let r = call(&app, None, "trigger_set", json!({ "event": "aokie.sms.received", "flowId": "summary" })).await;
+    assert!(!is_error(&r) && text(&r).contains("starts by itself on every aokie.sms.received"), "{r}");
+    for id in ["button", "summary-aokie-sms-received"] {
+        let r = call(&app, None, "trigger_delete", json!({ "id": id })).await;
+        assert!(!is_error(&r), "{r}");
+    }
+
+    // A trigger whose flow is gone says so.
+    let r = call(&app, None, "flow_delete", json!({ "id": "summary" })).await;
+    assert!(!is_error(&r), "{r}");
+    let r = call(&app, None, "triggers_list", json!({})).await;
+    assert_eq!(r["structuredContent"]["triggers"][0]["flowMissing"], true, "{r}");
+    // ... and is not said to start it when it is switched on.
+    let r = call(&app, None, "trigger_set", json!({ "id": "summary-aokie-call-ended", "enabled": true })).await;
+    assert!(!is_error(&r) && text(&r).contains("there is no flow summary") && !text(&r).contains("starts by itself"), "{r}");
+
+    // They are changes: a session that may only read may not, nor may anyone with the switch off; each is logged.
+    let r = call(&app, Some("runner"), "trigger_delete", json!({ "id": "summary-aokie-call-ended" })).await;
+    assert!(is_error(&r) && text(&r).contains("may only read"), "{r}");
+    control.set_agent_may_change(false).unwrap();
+    for (tool, args) in [("trigger_set", json!({ "id": "summary-aokie-call-ended", "enabled": true })), ("trigger_delete", json!({ "id": "summary-aokie-call-ended" }))] {
+        let r = call(&app, None, tool, args).await;
+        assert_eq!(text(&r), SWITCHED_OFF);
+        let entry = &control.audit().read(1)[0];
+        assert_eq!((entry["tool"].as_str(), entry["ok"].as_bool()), (Some(tool), Some(false)));
+    }
+    let r = call(&app, None, "triggers_list", json!({})).await;
+    assert_eq!(r["structuredContent"]["triggers"].as_array().unwrap().len(), 1, "read with the switch off, and still there: {r}");
+    control.set_agent_may_change(true).unwrap();
+
+    let r = call(&app, None, "trigger_delete", json!({ "id": "summary-aokie-call-ended" })).await;
+    assert!(!is_error(&r) && text(&r).contains("no longer starts"), "{r}");
+    let entry = &control.audit().read(1)[0];
+    assert_eq!((entry["tool"].as_str(), entry["ok"].as_bool()), (Some("trigger_delete"), Some(true)));
+    let r = call(&app, None, "trigger_delete", json!({ "id": "summary-aokie-call-ended" })).await;
+    assert!(is_error(&r) && text(&r).contains("triggers_list"), "{r}");
+    let r = call(&app, None, "triggers_list", json!({})).await;
+    assert_eq!(r["structuredContent"]["triggers"], json!([]), "{r}");
+}
+
+/// The events `triggers_list` names for a flow's end are the ones a run's end raises.
+#[test]
+fn a_flows_end_is_named_as_it_is_raised() {
+    use crate::bridge::ledger::RunStatus;
+    let ends: Vec<String> = [RunStatus::Succeeded, RunStatus::Failed, RunStatus::TimedOut, RunStatus::Cancelled]
+        .iter()
+        .inspect(|s| assert!(s.is_terminal()))
+        .map(|s| format!("flow.{}", serde_json::to_value(s).unwrap().as_str().unwrap()))
+        .collect();
+    assert_eq!(ends, tools::FLOW_EVENTS);
 }
 
 #[tokio::test]

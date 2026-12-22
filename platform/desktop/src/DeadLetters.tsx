@@ -143,8 +143,9 @@ export default function DeadLetters() {
         </h3>
       </div>
       <p className="form-hint">
-        These came from your plugins, but no flow ran for them. Check the flow that should start on each one (its
-        trigger, in the editor), then try again. Trying again can still start nothing, for the same reason.
+        These came from your plugins, but no flow ran for them. Look at What starts your flows, at the top of this page:
+        switch on or add what each one should start, or ask the Agent to, then try again. Trying again can still start
+        nothing, for the same reason.
       </p>
       {noteLine}
 

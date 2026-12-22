@@ -636,6 +636,8 @@ const TOOL_WORDS: Record<string, string> = {
   flow_update: 'Changed a flow',
   flow_run: 'Ran a flow',
   flow_delete: 'Deleted a flow',
+  trigger_set: 'Set what starts a flow',
+  trigger_delete: 'Removed what starts a flow',
   calendar_settings_set: 'Changed the business, its hours or services',
   link_sync_now: 'Synced with FormLogic',
   setup_finish: 'Finished setup',
@@ -725,6 +727,28 @@ const HOST_WORDS: Record<string, string> = {
   'events.publish': 'Send events to your flows',
   'services.read': 'See the services this computer runs',
   'companion.admission': 'Let the phones you approve join its calls',
+  'ai.complete': 'Send text to the AI providers you set up',
+  'voice.session': "Listen and speak with OAIY's voice on this computer",
+  'browser.open': 'Open web pages in your browser',
+  'api.route': "Add its own addresses to OAIY's gateway",
+  // (the host hands it the gateway's address and, where one is set, its key)
+  'gateway.call': 'Use your OAIY models through the gateway, with its key',
+  'gpu.lease': 'Reserve graphics memory',
+};
+
+/** What a host wildcard (`oaiy.*`) reaches: a plugin has to ask for the others by name. */
+const BY_WILDCARD = ['flow.run', 'events.publish', 'services.read', 'companion.admission'];
+
+/** The kinds of model a plugin may add (`oaiy.inference.<kind>`), as a person names them; its own kinds as it does. */
+const MODEL_KINDS: Record<string, string> = {
+  llm: 'language models',
+  image: 'pictures',
+  video: 'video',
+  speech: 'speech',
+  music: 'music',
+  sound: 'sound effects',
+  model3d: '3D models',
+  embeddings: 'embeddings',
 };
 
 export interface CapabilityGroup {
@@ -745,7 +769,16 @@ export function describeCapabilities(capabilities: string[]): CapabilityGroup[] 
   // What it may do in OAIY first, then its own commands.
   const host = capabilities.filter((c) => !c.startsWith('connector.'));
   const connectors = capabilities.filter((c) => c.startsWith('connector.'));
+  const kinds = host.map((cap) => /^oaiy\.inference\.(.+)$/.exec(cap)?.[1]).filter((kind) => kind !== undefined);
   for (const cap of host) {
+    if (cap === 'oaiy.*') {
+      for (const bare of BY_WILDCARD) add(`host:${bare}`, HOST_WORDS[bare], cap);
+      continue;
+    }
+    if (cap.startsWith('oaiy.inference.')) {
+      add('host:inference', `Add its own models to OAIY: ${kinds.map((kind) => MODEL_KINDS[kind] ?? kind).join(', ')}`, cap);
+      continue;
+    }
     const bare = cap.replace(/^oaiy\./, '');
     add(`host:${bare}`, HOST_WORDS[bare] ?? `Use OAIY's ${cap}`, cap);
   }

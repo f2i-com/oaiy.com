@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { ChevronDown, CircleAlert, Loader2, RefreshCw, RotateCcw, Search, Square, Trash2, Workflow, X } from 'lucide-react';
 import { bridge, network, type RunHistory, type RunPage, type RunRecord, type RunStatus } from './api';
 import DeadLetters from './DeadLetters';
+import FlowTriggers from './FlowTriggers';
 import LoadError, { loadErrorText } from './LoadError';
 import { capital } from './words';
 import { ask } from './ask';
@@ -25,7 +26,8 @@ export { errorText };
  * Failures are the default filter for the same reason — a list dominated by
  * successes buries the one row anyone opened this screen to find. A row opens to
  * what the run was asked with and what it answered, and a finished run can be
- * run again, one in progress stopped.
+ * run again, one in progress stopped. Above them is what starts flows by itself
+ * (FlowTriggers).
  *
  * The newest runs are asked for again every few seconds; older ones are paged
  * back through, past the 200 one answer holds (`before`, the last run shown),
@@ -408,22 +410,24 @@ export default function RunsPanel({ onOpenEditor }: { onOpenEditor?: (flowId: st
   }, [data, listedRuns, expanded]);
 
   // The flows' names (a run names its flow by id), and the paired computers' (a run one asked for names it by its id).
-  const readNames = useCallback(() => {
-    Promise.resolve()
-      .then(() => bridge.flows())
-      .then((r) => {
-        const m = new Map(r.flows.map((f) => [f.flowId, f.name] as const));
-        const kept = new Set(r.flows.filter((f) => f.macro).map((f) => f.flowId));
-        put('flowNames', m);
-        put('flowMacros', kept);
-        if (alive.current) {
-          setNames(m);
-          setMacros(kept);
-        }
-      })
-      .catch(() => {});
+  // Whether they were read, for what starts the flows: one that names a flow not among them asks for them again.
+  const readNames = useCallback(async (): Promise<boolean> => {
+    try {
+      const r = await bridge.flows();
+      const m = new Map(r.flows.map((f) => [f.flowId, f.name] as const));
+      const kept = new Set(r.flows.filter((f) => f.macro).map((f) => f.flowId));
+      put('flowNames', m);
+      put('flowMacros', kept);
+      if (alive.current) {
+        setNames(m);
+        setMacros(kept);
+      }
+      return true;
+    } catch {
+      return false;
+    }
   }, []);
-  useEffect(readNames, [readNames]);
+  useEffect(() => void readNames(), [readNames]);
   const askComputers = rows.some((r) => r.callerProduct.startsWith('oaiy-network:'));
   useEffect(() => {
     if (!askComputers) return;
@@ -474,7 +478,7 @@ export default function RunsPanel({ onOpenEditor }: { onOpenEditor?: (flowId: st
 
   const refreshNow = async () => {
     setRefreshing(true);
-    readNames();
+    void readNames();
     await refresh();
     setRefreshing(false);
   };
@@ -621,6 +625,9 @@ export default function RunsPanel({ onOpenEditor }: { onOpenEditor?: (flowId: st
   return (
     <div className="panel">
       {error && <LoadError error={`${error}${data && readFailed ? ' Showing what was read last.' : ''}`} onRetry={readFailed ? refreshNow : undefined} />}
+
+      {/* Above the runs, which it makes: under a list of fifty of them nobody would see what starts by itself here. */}
+      <FlowTriggers names={names} macros={macros} onReadNames={readNames} />
 
       <section className="service-section run-history">
         <div className="section-title-row">

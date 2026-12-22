@@ -307,6 +307,13 @@ describe('RunsPanel', () => {
     expect(text()).toContain('The Agent');
   });
 
+  it('says what each end of a flow started in a sentence', async () => {
+    const after = (event: string) => ({ ...FAILED, runId: event, callerProduct: 'oaiy-trigger:flow', triggerEvent: event });
+    runsMock.mockResolvedValue({ runs: ['flow.succeeded', 'flow.failed', 'flow.timed_out', 'flow.cancelled'].map(after), total: 4, byStatus: { failed: 4 } });
+    await mount();
+    for (const said of ['When a flow finished', 'When a flow failed', 'When a flow ran out of time', 'When a flow was cancelled']) expect(text()).toContain(said);
+  });
+
   it('shows what a run was asked with and what it answered, reading its pictures at this desktop alone', async () => {
     const picture = 'http://127.0.0.1:17999/api/ai/engine/gateway/files/images/fox.png';
     runsMock.mockResolvedValue({

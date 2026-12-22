@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const m = vi.hoisted(() => {
   const push = vi.fn();
   // One object, as the real useToast's memoised context value is: a new one each render would re-create the panel's poll.
-  return { list: vi.fn(), setupGet: vi.fn(), check: vi.fn(), push, toast: { push } };
+  return { list: vi.fn(), setupGet: vi.fn(), check: vi.fn(), modules: vi.fn(), push, toast: { push } };
 });
 
 vi.mock('./api', async (importOriginal) => {
@@ -19,12 +19,14 @@ vi.mock('./api', async (importOriginal) => {
     plugins: { ...real.plugins, list: m.list },
     serviceDefinitions: { list: vi.fn().mockResolvedValue({ definitions: [] }) },
     setup: { ...real.setup, get: m.setupGet, check: m.check },
+    modules: { list: m.modules },
   };
 });
 vi.mock('./Toasts', () => ({ useToast: () => m.toast }));
 
 import PluginsPanel from './PluginsPanel';
 import { invalidate } from './useCached';
+import { resetModules } from './useModules';
 import { resetSetupState } from './useSetupState';
 import type { PluginRecord } from './api';
 
@@ -73,11 +75,13 @@ async function render() {
 
 beforeEach(() => {
   resetSetupState();
+  resetModules();
   invalidate('pluginsSnapshot');
   m.list.mockReset().mockResolvedValue({ root: 'C:/plugins', plugins: [AOKIE] });
   // No setup version recorded for it: the wizard never ran on this desktop.
   m.setupGet.mockReset().mockResolvedValue({ firstRun: { finished: true, skipped: [], chosenPlugins: [] }, plugins: {} });
   m.check.mockReset();
+  m.modules.mockReset().mockResolvedValue(null);
   m.push.mockReset();
   host = document.createElement('div');
   document.body.appendChild(host);
@@ -166,4 +170,41 @@ describe('a plugin unhealthy only because its setup is not done', () => {
     expect(badge?.className).toContain('badge-err');
     expect(unhealthyToast()).toHaveLength(1);
   }, 10_000);
+});
+
+// What the desktop left out of a plugin, and why, was served with the modules and shown nowhere.
+describe('what could not be used of a plugin', () => {
+  const warned = (warnings: unknown[]) =>
+    m.modules.mockResolvedValue({ snapshot: { revision: 1, modules: [], contributions: {}, warnings }, etag: '"1"' });
+  const DEMO: PluginRecord = { ...AOKIE, id: 'demo', manifest: { name: 'Demo', version: '1.0.0' } };
+  const card = (name: string) => [...host.querySelectorAll('.service-card')].find((c) => c.querySelector('.card-title')?.textContent === name)!;
+
+  beforeEach(() => {
+    m.check.mockResolvedValue({ passed: true, detail: '' });
+    m.list.mockResolvedValue({ root: 'C:/plugins', plugins: [AOKIE, DEMO] });
+  });
+
+  it('is on that plugin’s card, closed: it is for the plugin’s author', async () => {
+    warned([{ pluginId: 'demo', message: 'demo: ui.nav[0]: there is no screen "hom", so it is left out.' }]);
+    await render();
+    const more = card('Demo').querySelector('details')!;
+    expect(more.open).toBe(false);
+    expect(more.querySelector('summary')?.textContent).toBe('For the plugin’s author');
+    expect(more.textContent).toContain('there is no screen "hom", so it is left out.');
+    expect(card('Aokie Phone Bridge').querySelector('details')).toBeNull();
+    expect(host.querySelector('[data-testid="plugin-warnings"]')).toBeNull();
+  });
+
+  it('is said openly when it is about no single plugin: two of them provide the phone', async () => {
+    warned([{ message: 'aokie and demo both provide the phone: aokie is used (the lowest plugin id).' }]);
+    await render();
+    expect(host.querySelector('[data-testid="plugin-warnings"]')?.textContent).toContain('aokie and demo both provide the phone: aokie is used');
+    expect(host.querySelector('.service-card details')).toBeNull();
+  });
+
+  it('is still said where a desktop sends the sentence alone', async () => {
+    warned(['demo names a module this version of OAIY does not know: "fax".']);
+    await render();
+    expect(host.querySelector('[data-testid="plugin-warnings"]')?.textContent).toContain('does not know: "fax"');
+  });
 });

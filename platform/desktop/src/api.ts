@@ -654,13 +654,20 @@ export interface Contributions {
   setup: Array<{ pluginId: string; title: string; version: number; steps: number }>;
 }
 
+/** Something of a plugin that could not be used, and why. `pluginId` is left out when it is about more than one plugin. */
+export interface ModuleWarning {
+  message: string;
+  pluginId?: string;
+}
+
 export interface ModulesSnapshot {
   /** Moves only when something here changes (it is the ETag). */
   revision: number;
   modules: ModuleRecord[];
   /** Partial from an older desktop (step 1's was `{}`): read each list with `?? []`. */
   contributions: Partial<Contributions>;
-  warnings: string[];
+  /** (an older desktop sends the sentence alone) */
+  warnings: Array<ModuleWarning | string>;
 }
 
 export const modules = {
@@ -941,8 +948,10 @@ export const link = {
 
 export const plugins = {
   list: () => request<PluginsSnapshot>('/api/plugins'),
+  /** Its answer comes once the plugin runs: after an earlier stop, its files checked, the engines up and its handshake,
+   *  which together can pass the 15 s default with nothing wrong. */
   start: (id: string) =>
-    request<void>(`/api/plugins/${encodeURIComponent(id)}/start`, { method: 'POST' }),
+    request<void>(`/api/plugins/${encodeURIComponent(id)}/start`, { method: 'POST' }, 60_000),
   stop: (id: string) =>
     request<void>(`/api/plugins/${encodeURIComponent(id)}/stop`, { method: 'POST' }),
   setEnabled: (id: string, enabled: boolean) =>
@@ -977,9 +986,9 @@ export const plugins = {
     ),
   /** Trust this exact, unsigned package (bound to a digest of its files: a change to
    *  any file needs it again). Takes the plugin's id and nothing else; Desktop-window
-   *  only, like install. */
+   *  only, like install. Every file is read for it, which takes a while for a large package. */
   trust: (id: string) =>
-    request<PluginRecord>(`/api/plugins/${encodeURIComponent(id)}/trust`, { method: 'POST' }),
+    request<PluginRecord>(`/api/plugins/${encodeURIComponent(id)}/trust`, { method: 'POST' }, 60_000),
   /** Stop a plugin and remove it from disk. */
   uninstall: (id: string) =>
     request<void>(`/api/plugins/${encodeURIComponent(id)}`, { method: 'DELETE' }, 60_000),
@@ -1107,6 +1116,27 @@ export interface FlowName {
   macro?: boolean;
 }
 
+/**
+ * What starts a flow by itself: its event happens, and the flow runs (`GET /api/bridge/triggers`, a trigger's binding).
+ * A save replaces the whole trigger, so one is always sent back with every field it was read with, those this page has
+ * no name for among them.
+ */
+export interface FlowTrigger {
+  id: string;
+  /** The event's name: a plugin's (`aokie.call.ended`), or a flow's end (`flow.succeeded`). */
+  event: string;
+  flowId: string;
+  /** `manual`: made as a button; no event starts it, whatever its `event` says. */
+  mode: string;
+  enabled: boolean;
+  /** JavaScript over the event; the flow starts only when it is true. */
+  condition?: string | null;
+  /** The flow's inputs, each from the event (`$event.data.<field>`) or a text. */
+  inputMap?: Record<string, string>;
+  sortOrder?: number;
+  [field: string]: unknown;
+}
+
 /** A key no other request has, for a run asked for from here. */
 function freshKey(): string {
   try {
@@ -1195,6 +1225,13 @@ export const bridge = {
   },
   /** The flows stored on this desktop, each by its id and name. */
   flows: () => request<{ flows: FlowName[] }>('/api/bridge/flows'),
+  /** What starts the flows by itself, in the order it was made. */
+  triggers: () => request<{ bindings: FlowTrigger[] }>('/api/bridge/triggers'),
+  /** Store a trigger whole (a new id adds one, a known one is replaced). A condition is checked by the flows' own
+   *  engine first, which may have to start for it: longer than the 15 s default with nothing wrong. */
+  saveTrigger: (trigger: FlowTrigger) =>
+    request<{ bindings: FlowTrigger[]; warning?: string }>('/api/bridge/triggers', { method: 'POST', body: JSON.stringify(trigger) }, 60_000),
+  deleteTrigger: (id: string) => request<void>(`/api/bridge/triggers/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   /** Invoke a connector command on a plugin, exactly as a flow would.
    *  `idempotencyKey` is required by the gateway for the plugin's journalled
    *  (physically side-effecting) commands, so callers should always pass one. */

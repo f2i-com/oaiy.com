@@ -28,7 +28,7 @@ import {
   serviceDefinitions,
   type ServiceDefinition,
 } from './api';
-import { refetchModules } from './useModules';
+import { refetchModules, useModules } from './useModules';
 import { pluginSetupStatus, readSetup, waitingForSetup, type PluginSetupStatus } from './setupFlow';
 import { useLiveSetup } from './useLiveSetup';
 import { openSetup, refetchSetup, useSetupState } from './useSetupState';
@@ -184,6 +184,7 @@ export default function PluginsPanel() {
   );
 
   const list = useMemo(() => snapshot?.plugins ?? [], [snapshot]);
+  const warnings = (useModules()?.warnings ?? []).map((w) => (typeof w === 'string' ? { message: w, pluginId: undefined } : w));
   const setupState = useSetupState();
   // A plugin set up by hand (or before the wizard) counts as set up once its steps' checks all pass.
   const live = useLiveSetup(snapshot?.plugins ?? null, setupState);
@@ -288,12 +289,23 @@ export default function PluginsPanel() {
               Installed plugins <span className="section-count">{list.length}</span>
             </h3>
           </div>
+          {/* About no single plugin (two of them provide the phone, and one is used): the person may want to remove one. */}
+          {warnings.some((w) => !w.pluginId) && (
+            <div data-testid="plugin-warnings">
+              {warnings.filter((w) => !w.pluginId).map((w) => (
+                <p key={w.message} className="card-meta card-warn">
+                  <TriangleAlert size={12} /> {w.message}
+                </p>
+              ))}
+            </div>
+          )}
           {list.map((p) => {
             const name = p.manifest?.name ?? declaredOf(p)?.name ?? p.id;
             return (
               <PluginCard
                 key={p.id}
                 plugin={p}
+                leftOut={warnings.filter((w) => w.pluginId === p.id).map((w) => w.message)}
                 setupTitle={readSetup(p)?.title ?? null}
                 setupStatus={p.userDisabled ? 'none' : pluginSetupStatus(p, setupState, live)}
                 onSetup={() => openSetup({ plugin: p.id })}
@@ -459,6 +471,8 @@ export default function PluginsPanel() {
 
 interface CardProps {
   plugin: PluginRecord;
+  /** What of it could not be used, and why, in the host's words. */
+  leftOut: string[];
   /** Its setup wizard's title, when it declares one. */
   setupTitle: string | null;
   /**
@@ -480,6 +494,7 @@ interface CardProps {
 
 function PluginCard({
   plugin: p,
+  leftOut,
   setupTitle,
   setupStatus,
   onSetup,
@@ -573,6 +588,18 @@ function PluginCard({
         <p className="card-meta">This developer build lets the unsigned plugin run. Its AI access requires you to trust this exact package.</p>
       )}
       {unsignedDev && p.manifest?.capabilities?.includes('oaiy.voice.session') && <p className="card-meta">Its local voice access requires you to trust this exact package. Microphone capture needs explicit consent in each session.</p>}
+
+      {/* (what its manifest got wrong, for whoever wrote the plugin: closed until asked for) */}
+      {leftOut.length > 0 && (
+        <details className="setup-more">
+          <summary>For the plugin’s author</summary>
+          {leftOut.map((why) => (
+            <p key={why} className="form-hint">
+              {why}
+            </p>
+          ))}
+        </details>
+      )}
 
       <div className="card-actions">
         {/* A package the host holds back until it is trusted: trusting it is the next step, so it comes first. */}

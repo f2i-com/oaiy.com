@@ -875,7 +875,7 @@ impl Ledger {
             // the terminal check alone left open: a caller that never claimed the
             // run could journal an outcome for work nothing had run, and because
             // the record was then terminal it dropped out of
-            // `claimable_by_worker` — so nothing ever would. `protocol/README.md`
+            // `next_for_worker` — so nothing ever would. `protocol/README.md`
             // draws every terminal edge off `running`; the single exception,
             // `queued -> cancelled`, belongs to `request_cancel` and is
             // implemented there. Cancellation of a running run deliberately
@@ -939,20 +939,16 @@ impl Ledger {
         self.runs.get(run_id).cloned()
     }
 
-    /// Runs the DESKTOP'S OWN worker may claim: queued status, and not
-    /// `mode: "queued"` — those are reserved for an external claimer, and
-    /// auto-claiming them would race the very consumer that asked for
-    /// reserve-without-execution.
-    pub fn claimable_by_worker(&self, limit: usize) -> Vec<RunRecord> {
-        let mut q: Vec<_> = self
-            .runs
+    /// The oldest run the DESKTOP'S OWN worker may claim, of those `takes`
+    /// says yes to: queued status, and not `mode: "queued"` — those are
+    /// reserved for an external claimer, and auto-claiming them would race the
+    /// very consumer that asked for reserve-without-execution.
+    pub fn next_for_worker(&self, takes: impl Fn(&RunRecord) -> bool) -> Option<RunRecord> {
+        self.runs
             .values()
-            .filter(|r| r.status == RunStatus::Queued && r.mode != "queued")
+            .filter(|r| r.status == RunStatus::Queued && r.mode != "queued" && takes(r))
+            .min_by_key(|r| r.reserved_at_ms)
             .cloned()
-            .collect();
-        q.sort_by_key(|r| r.reserved_at_ms);
-        q.truncate(limit);
-        q
     }
 
     /// Claimable runs, oldest first — a worker polls this then claims.
@@ -1709,7 +1705,7 @@ mod tests {
         // The write-side half of the single-winner claim. Without it the claim
         // bought nothing: anyone reaching /finish could journal an outcome for a
         // run that had never executed, and the now-terminal record dropped out of
-        // claimable_by_worker, so nothing ever would execute it.
+        // next_for_worker, so nothing ever would execute it.
         let mut l = Ledger::new();
         let r = match l.reserve(&req("k")) {
             ReserveOutcome::Reserved(r) => r,

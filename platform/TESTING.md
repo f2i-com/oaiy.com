@@ -272,6 +272,15 @@ Two nodes were in exactly that state — `text_chunker`, and `input_folder`'s
 documented "optional dynamic path". Nothing else catches this class of bug: it
 type-checks, it builds, and it produces a green run.
 
+It also checks that every handle a node's card draws is in the node's
+definition. The Agent's flow check, quick connect and the wire types read the
+definitions, so a handle that is only drawn is one the Agent refuses in a flow
+the editor made.
+
+That a setting left out does what the definition says is its default is checked
+by `cli/test/node-defaults.ts` (in `npm test` in `cli/`): each node is compiled
+with no settings and with its defaults, and the two scripts must be the same.
+
 Nodes whose inputs are consumed somewhere other than their own module compiler
 (loop, macro and subflow boundaries) are listed explicitly in the test, each with
 the reason, so an exemption can be re-checked rather than trusted forever.

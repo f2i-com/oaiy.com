@@ -2,7 +2,7 @@
 //! finalise the ledger.
 //!
 //! ```text
-//!   ledger.claimable_by_worker() ──► claim ──► resolve flow file
+//!   ledger.next_for_worker() ──► claim ──► resolve flow file
 //!                                               ──► spawn `oaiy run <flow> --inputs …`
 //!                                                     ──► parse output / watch cancel
 //!                                                           ──► ledger.finish(...)
@@ -15,6 +15,18 @@
 //! parsing it is the first step towards reimplementing it, and a second engine
 //! kept "in sync" by a parity test is exactly the FormLogic failure mode this
 //! architecture exists to avoid (see `bridge/mod.rs`).
+//!
+//! # Two lanes
+//!
+//! Runs go one at a time, oldest first, in the worker's main lane. Beside it one more lane takes only the runs the Agent
+//! is waiting on ([`agent_waits`]: its flow tools, and the flows that guard or follow its tools). With one lane they
+//! waited behind whatever ran: a long run held up every tool a flow guards, and a flow with an "Ask the Agent" step held
+//! up the flow the Agent used to answer it, each waiting for the other until a time limit ended both.
+//!
+//! The lanes do not collide. A run is claimed once (the ledger compares and sets under its lock), the same flow never
+//! runs in both, and what both may reach takes them one after the other or apart by itself: the engines queue their
+//! GPU jobs, a browser step has a session of its own. The `oaiy-flows` connector and the provider's lane have always run
+//! flows beside this worker on the same terms.
 //!
 //! # Flow storage
 //!
@@ -899,19 +911,53 @@ pub fn cli_status() -> Option<CliInvocation> {
     resolved
 }
 
+/// Whether the Agent waits on this run: one of its flow tools', or a flow's that guards or follows its tools (the app's
+/// page, `oaiy-app`), this desktop's tools for it ([`AGENT_PRODUCT`]) or for a paired page's Agent. Only which lane may
+/// take the run is decided by this, never what the run may reach: an app that calls itself one of these gains nothing
+/// but its turn.
+fn agent_waits(run: &RunRecord) -> bool {
+    [AGENT_PRODUCT, "oaiy-app", crate::control::PAIRED_AGENT_PRODUCT].contains(&run.caller_product.as_str())
+}
+
+/// Which runs a lane of the worker takes (see the module's "Two lanes").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lane {
+    /// Every run, oldest first.
+    Main,
+    /// Only those the Agent waits on.
+    Agent,
+}
+
+/// The flow a lane is running, taken off the list when its run ends, however it ends.
+struct Busy {
+    flows: Arc<Mutex<Vec<String>>>,
+    flow: String,
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = flows.iter().position(|f| *f == self.flow) {
+            flows.swap_remove(at);
+        }
+    }
+}
+
 pub struct Worker {
     ledger: LedgerHandle,
     flows: Arc<FlowStore>,
     device_label: String,
     stop: Arc<AtomicBool>,
+    /// The flows the lanes are running now: one flow is never run beside itself.
+    busy: Arc<Mutex<Vec<String>>>,
     /// Resolves the Node runtime per run, so installing one mid-session is
     /// picked up without restarting the app.
     node: Option<crate::services::node_runtime::NodeHandle>,
 }
 
 impl Worker {
-    /// Start the claim loop on a background thread. Returns a stop flag the app
-    /// flips on exit.
+    /// Start the claim loops, one background thread a lane. Returns a stop flag
+    /// the app flips on exit.
     pub fn start(
         ledger: LedgerHandle,
         flows: Arc<FlowStore>,
@@ -919,53 +965,65 @@ impl Worker {
         node: Option<crate::services::node_runtime::NodeHandle>,
     ) -> Arc<AtomicBool> {
         let stop = Arc::new(AtomicBool::new(false));
-        let worker = Worker {
+        let worker = Arc::new(Worker {
             ledger,
             flows,
             device_label,
             stop: stop.clone(),
+            busy: Arc::default(),
             node,
-        };
-        thread::spawn(move || worker.run_loop());
+        });
+        for lane in [Lane::Main, Lane::Agent] {
+            let worker = worker.clone();
+            thread::spawn(move || worker.run_loop(lane));
+        }
         stop
     }
 
-    fn run_loop(&self) {
+    fn run_loop(&self, lane: Lane) {
         // Ask the CLI what it runs before the first claim, off the UI's path:
         // the readiness endpoint reads the cached answer, and a fresh start
         // should say "ready" (or why not) before anyone queues a run.
-        if let Some(cli) = cli_status() {
-            let node_exe = self.node.as_ref().and_then(|n| n.resolve());
-            let _ = engine_probe(&cli, node_exe.as_deref());
+        if lane == Lane::Main {
+            if let Some(cli) = cli_status() {
+                let node_exe = self.node.as_ref().and_then(|n| n.resolve());
+                let _ = engine_probe(&cli, node_exe.as_deref());
+            }
         }
         while !self.stop.load(Ordering::Relaxed) {
-            let claimable = match self.ledger.lock() {
-                Ok(l) => l.claimable_by_worker(3),
-                Err(_) => Vec::new(),
-            };
-            for run in claimable {
-                if self.stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                // Claim under the lock; execute outside it. Losing the claim is
-                // normal — another worker or a browser got there first.
-                let claimed = match self.ledger.lock() {
-                    Ok(mut l) => l.claim(
-                        &run.run_id,
-                        super::ledger::Runtime::Desktop,
-                        &self.device_label,
-                    ),
-                    Err(_) => continue,
-                };
-                if let ClaimOutcome::Claimed(rec) = claimed {
-                    let outcome = self.execute(&rec);
-                    let (status, output, error) = outcome;
-                    if let Ok(mut l) = self.ledger.lock() {
-                        let _ = l.finish(&rec.run_id, status, output, error);
-                    }
-                }
+            if !self.run_next(lane, |run| self.execute(run)) {
+                thread::sleep(POLL_INTERVAL);
             }
-            thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    /// Claim the oldest run this lane may take and run it. False when there is none.
+    fn run_next(&self, lane: Lane, execute: impl FnOnce(&RunRecord) -> (RunStatus, Option<Value>, Option<RunError>)) -> bool {
+        let Some((run, _busy)) = self.claim_next(lane) else { return false };
+        let (status, output, error) = execute(&run);
+        if let Ok(mut l) = self.ledger.lock() {
+            let _ = l.finish(&run.run_id, status, output, error);
+        }
+        true
+    }
+
+    /// Claimed under the ledger's lock, to be executed outside it: another lane, a browser or an external worker that
+    /// asks for the same run is refused it.
+    fn claim_next(&self, lane: Lane) -> Option<(RunRecord, Busy)> {
+        // (held until the flow is on the list, so the other lane cannot take a second run of it in between; the ledger's
+        // lock is always taken inside this one)
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ledger = self.ledger.lock().ok()?;
+        let run = ledger.next_for_worker(|run| {
+            (lane == Lane::Main || agent_waits(run)) && !run.flow_id.as_ref().is_some_and(|flow| busy.contains(flow))
+        })?;
+        match ledger.claim(&run.run_id, super::ledger::Runtime::Desktop, &self.device_label) {
+            ClaimOutcome::Claimed(run) => {
+                let flow = run.flow_id.clone().unwrap_or_default();
+                busy.push(flow.clone());
+                Some((run, Busy { flows: self.busy.clone(), flow }))
+            }
+            _ => None,
         }
     }
 
@@ -1892,6 +1950,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A long run (or one that waits for the Agent) held up every flow the Agent waited on, and with it the Agent.
+    #[test]
+    fn a_run_the_agent_waits_on_does_not_wait_behind_another() {
+        use crate::bridge::ledger::{ReserveOutcome, RunRequest};
+        let ledger = crate::bridge::ledger::new_handle();
+        let reserve = |key: &str, product: &str, flow: &str, mode: &str| {
+            let asked = RunRequest {
+                caller_product: product.into(),
+                flow_id: Some(flow.into()),
+                inline_graph: false,
+                input: None,
+                timeout_ms: None,
+                mode: mode.into(),
+                correlation_id: String::new(),
+                idempotency_key: key.into(),
+                lineage: Default::default(),
+                trigger_event: None,
+                caller_label: None,
+            };
+            match ledger.lock().unwrap().reserve(&asked) {
+                ReserveOutcome::Reserved(run) => run.run_id,
+                other => panic!("{other:?}"),
+            }
+        };
+        let state = |id: &str| ledger.lock().unwrap().get(id).unwrap().status;
+        let worker = Arc::new(Worker {
+            ledger: ledger.clone(),
+            flows: Arc::new(FlowStore::new(std::env::temp_dir().join("oaiy-two-lanes-no-flows"))),
+            device_label: "device".into(),
+            stop: Arc::default(),
+            busy: Arc::default(),
+            node: None,
+        });
+        let fine = |_: &RunRecord| (RunStatus::Succeeded, None, None);
+
+        // The main lane is busy with a run that will not end until it is let.
+        let long = reserve("1", "oaiy-trigger:aokie", "report", "async");
+        let (started, has_started) = std::sync::mpsc::channel();
+        let (let_go, may_end) = std::sync::mpsc::channel::<()>();
+        let main = {
+            let worker = worker.clone();
+            thread::spawn(move || {
+                worker.run_next(Lane::Main, |_| {
+                    started.send(()).unwrap();
+                    let _ = may_end.recv();
+                    (RunStatus::Succeeded, None, None)
+                })
+            })
+        };
+        has_started.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        // Another event's run waits its turn; so does a second run of the flow that is running, whoever asks, and one an
+        // outside worker is to claim.
+        let event = reserve("2", "oaiy-trigger:aokie", "tidy", "async");
+        let same = reserve("3", "oaiy-app", "report", "async");
+        let external = reserve("4", "oaiy-app", "guard", "queued");
+        assert!(!worker.run_next(Lane::Agent, fine));
+        // What the Agent waits on runs now: a flow that guards a tool, and one it was asked to run.
+        let guard = reserve("5", "oaiy-app", "guard", "async");
+        let asked = reserve("6", AGENT_PRODUCT, "logo", "async");
+        assert!(worker.run_next(Lane::Agent, fine) && worker.run_next(Lane::Agent, fine));
+        assert_eq!((state(&guard), state(&asked)), (RunStatus::Succeeded, RunStatus::Succeeded));
+        assert_eq!((state(&long), state(&event), state(&same)), (RunStatus::Running, RunStatus::Queued, RunStatus::Queued));
+
+        // The long one done, its flow may run again, in either lane, and the main one goes on with the rest.
+        let_go.send(()).unwrap();
+        assert!(main.join().unwrap());
+        assert!(worker.run_next(Lane::Agent, fine));
+        assert_eq!(state(&same), RunStatus::Succeeded);
+        assert!(worker.run_next(Lane::Main, fine) && !worker.run_next(Lane::Main, fine));
+        assert_eq!((state(&event), state(&external)), (RunStatus::Succeeded, RunStatus::Queued));
+    }
+
     /// Only the Agent's own runs are the person's; every other caller's is confined, and so is the window's Run again
     /// of a confined run. A confined run gets a data folder of its own inside the CLI's: a server's, whose data folder
     /// the child would inherit, and the desktop's, which names none (the CLI's `~/.oaiy` was the run's whole root).
@@ -1991,7 +2122,7 @@ mod tests {
         // rename or a new provider key is a conscious decision, and assert the
         // engine-relevant ones are present.
         let deny = crate::plugins::runner::NEVER_FORWARD;
-        for expected in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OAIY_HF_TOKEN", "AWS_SECRET_ACCESS_KEY"] {
+        for expected in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OAIY_HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "AWS_SECRET_ACCESS_KEY"] {
             assert!(deny.contains(&expected), "{expected} must be denied to the CLI child");
         }
     }

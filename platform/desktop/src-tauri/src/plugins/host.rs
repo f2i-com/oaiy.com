@@ -9,8 +9,8 @@
 //!        │                                  │                     │
 //!   PluginHost ──── start/stop ────► PluginProcess (per plugin)
 //!        │                                  │
-//!        │  health/crash supervisor         │ event.emit (validated)
-//!        └──── one thread, all plugins ◄────┴──► event thread → ring + triggers → ack
+//!        │  exits + restarts, and health    │ event.emit (validated)
+//!        └──── a thread each, all plugins ◄─┴──► event thread → ring + triggers → ack
 //! ```
 //!
 //! # Lock discipline
@@ -41,7 +41,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -50,7 +50,7 @@ use serde_json::{json, Value};
 use super::process::{CallError, PluginProcess, SpawnOptions};
 use super::registry::{GateRefusal, PluginRegistryHandle, PluginState};
 use super::runner::{restart_delay, should_restart, HealthTracker, HealthVerdict, HEALTH_INTERVAL};
-use super::trust::LaunchRefusal;
+use super::trust::{LaunchRefusal, TrustService};
 use crate::bridge::deadletters::{DeadLetterHandle, DeadReason};
 use crate::bridge::ledger::{LedgerHandle, LineageRef, ReserveOutcome, RunRecord, RunRequest, RunStatus};
 use crate::bridge::triggers::{dispatch, DispatchOutcome, Event, SkipReason, TriggerBinding};
@@ -231,6 +231,41 @@ const EVENT_RING_CAPACITY: usize = 500;
 /// that conflation is what made [`super::runner::MAX_RESTART_ATTEMPTS`]
 /// unreachable.
 const STABLE_UPTIME: Duration = Duration::from_secs(60);
+/// How often plugins that exited are looked for, and restarts that are due begun. Apart from the health probes
+/// ([`HEALTH_INTERVAL`]), which each wait up to five seconds for an answer: on their tick a crash was seen up to ten
+/// seconds late and its restart, due a second after, begun ten seconds after that. Looking costs a lock and a
+/// question to the system for each plugin.
+const WATCH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How a plugin's health probes have gone, for the process they were asked of: a process that took its place starts
+/// again with none missed.
+struct Probed {
+    process: Weak<PluginProcess>,
+    tracker: HealthTracker,
+}
+
+/// What OAIY does about a plugin that is down, as its card says it.
+#[derive(Clone, Copy)]
+enum Down {
+    /// It was running, and exited.
+    Exited,
+    /// OAIY started it (at boot, or after a crash) and it did not come up.
+    NotUp,
+}
+
+impl Down {
+    /// `reason`, with when it is started next (`next`: in how long, and which attempt) or that OAIY has stopped trying
+    /// after `tried` starts.
+    fn said(self, reason: &str, next: Option<(Duration, u32)>, tried: u32) -> String {
+        let reason = reason.trim_end().trim_end_matches('.');
+        match (self, next) {
+            (Down::Exited, Some((delay, attempt))) => format!("{reason}. Restarting in {}s (attempt {attempt}).", delay.as_secs()),
+            (Down::NotUp, Some((delay, attempt))) => format!("{reason}. Trying again in {}s (attempt {attempt}).", delay.as_secs()),
+            (Down::Exited, None) => format!("{reason}. Restarted {tried} times without staying up; start it manually once the cause is fixed."),
+            (Down::NotUp, None) => format!("{reason}. OAIY tried {tried} more times and has stopped trying; start it manually once the cause is fixed."),
+        }
+    }
+}
 
 /// One received event, as the polling endpoint returns it.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -582,6 +617,13 @@ struct ProcTable {
     shutting_down: bool,
 }
 
+impl ProcTable {
+    /// Whether `id` is on its way out: being stopped, or a start of it was stopped and has not let go yet.
+    fn ending(&self, id: &str) -> bool {
+        self.stopping.contains_key(id) || (self.starting.contains(id) && self.stop_during_start.contains(id))
+    }
+}
+
 pub struct PluginHost {
     pub registry: PluginRegistryHandle,
     pub ledger: LedgerHandle,
@@ -846,15 +888,26 @@ impl PluginHost {
             });
         }
 
-        // Supervisor thread: health probes, crash detection, bounded restarts.
+        // Watch thread: crash detection, bounded restarts.
+        {
+            let host = Arc::downgrade(&host);
+            thread::spawn(move || loop {
+                thread::sleep(WATCH_INTERVAL);
+                let Some(host) = host.upgrade() else { break };
+                host.notice_exits();
+                host.begin_due_restarts();
+            });
+        }
+
+        // Health thread: the probes, each of which may wait out its whole deadline.
         {
             let host = Arc::downgrade(&host);
             thread::spawn(move || {
-                let mut trackers: HashMap<String, HealthTracker> = HashMap::new();
+                let mut probed: HashMap<String, Probed> = HashMap::new();
                 loop {
                     thread::sleep(HEALTH_INTERVAL);
                     let Some(host) = host.upgrade() else { break };
-                    host.supervise(&mut trackers);
+                    host.probe_health(&mut probed);
                 }
             });
         }
@@ -870,7 +923,7 @@ impl PluginHost {
     /// which for something like a phone bridge means it quietly answers nothing
     /// until a human remembers it exists. `autostart_ids` already knew which
     /// ones qualify (loadable, not user-disabled); nothing called it.
-    fn spawn_autostart(self: &Arc<Self>) {
+    pub(crate) fn spawn_autostart(self: &Arc<Self>) {
         let host = Arc::downgrade(self);
         thread::spawn(move || {
             let Some(host) = host.upgrade() else { return };
@@ -895,19 +948,41 @@ impl PluginHost {
                 // Sequential: two plugins loading model weights at once on a
                 // laptop is worse than one after the other, and boot is not
                 // waiting on this thread anyway.
-                if let Err(e) = host.start(&id) {
-                    // Not fatal. The supervisor and the UI both surface plugin
-                    // state, and a plugin that will not start at boot will not
-                    // start on a click either — the reason is what matters, and
-                    // `start` has already recorded it on the record.
+                if let Err(e) = host.start_keeping_on(&id) {
+                    // Not fatal: the reason is on its record, and one that
+                    // did not come up is tried again as a crashed one is. A cold
+                    // boot is when the disk is busiest and the engines are
+                    // still starting, so a plugin that missed its handshake
+                    // then, and nobody was there to press Start for, left the
+                    // phone unanswered.
                     eprintln!("[plugins] autostart {id}: {e}");
                 }
             }
         });
     }
 
-    /// Start a plugin: spawn, handshake, mark `Running`.
+    /// Start a plugin: spawn, handshake, mark `Running`. One that does not come up is left there with the reason: the
+    /// caller is told, and whoever asked can ask again.
     pub fn start(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        self.start_as(id, false)
+    }
+
+    /// [`Self::start`] for a start OAIY makes itself (at boot, and after a crash), with nobody there to ask again: a
+    /// plugin that could not be launched, or did not finish its handshake, is tried again as one that crashed is
+    /// ([`Self::restart_later`]). One that was refused (turned off, its package or manifest) is not: the answer would
+    /// be the same.
+    fn start_keeping_on(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        self.start_as(id, true)
+    }
+
+    fn start_as(self: &Arc<Self>, id: &str, keep_on: bool) -> Result<(), String> {
+        let (dir, trust) = self.may_start(id)?;
+        let Some(claim) = self.claim_start(id)? else { return Ok(()) };
+        self.start_claimed(claim, &dir, &trust, keep_on)
+    }
+
+    /// Where the plugin is and what decides whether its package runs, or why it may not be started at all.
+    fn may_start(&self, id: &str) -> Result<(PathBuf, Arc<TrustService>), String> {
         // Before anything that could spawn. Every caller of `start` outlives
         // `stop_all` — the autostart loop, a due crash-restart, a POST
         // /api/plugins/:id/start already sitting in a blocking task — and a
@@ -918,7 +993,7 @@ impl PluginHost {
         }
         // Copy what spawn needs out of the registry, then release the lock —
         // spawning and handshaking take seconds.
-        let (dir, trust) = {
+        {
             let mut reg = self.registry.lock().map_err(|_| "registry lock poisoned")?;
             // Scan first: "drop a folder in plugins/, then POST start" is the
             // documented install flow, and without this it failed with "no plugin
@@ -947,45 +1022,58 @@ impl PluginHost {
                     rec.reason.clone().unwrap_or_else(|| "its manifest is invalid".into())
                 ));
             }
-            (rec.dir.clone(), reg.trust())
-        };
+            Ok((rec.dir.clone(), reg.trust()))
+        }
+    }
 
+    /// The start of `id`, claimed: nobody else starts it until the claim is dropped. `None`: it runs, or a start of
+    /// it is in flight, so there is nothing to do.
+    fn claim_start(self: &Arc<Self>, id: &str) -> Result<Option<StartClaim>, String> {
         // Claim the start ATOMICALLY. "Check the map, then spawn" is a
         // check-then-act race across a seconds-long handshake: two concurrent
         // starts both pass an empty-map check and spawn rival processes onto the
         // same hardware (the review traced it end to end). Inserting into
         // `starting` under the same lock that reads `running` makes the second
         // caller's outcome deterministic: idempotent success.
-        // A stop still under way finishes first (its process exits, or is killed, within the shutdown grace).
+        // A stop still under way finishes first (its process exits, or is killed, within the shutdown grace), and so
+        // does a start that was stopped: joined to one being given up, this one said "started" and nothing was.
         let stop_waited_until = Instant::now() + super::runner::SHUTDOWN_GRACE + Duration::from_secs(2);
-        while self.procs.lock().map_err(|_| "process table poisoned")?.stopping.contains_key(id) {
+        while self.procs.lock().map_err(|_| "process table poisoned")?.ending(id) {
             if Instant::now() > stop_waited_until {
                 return Err(format!("{id} is still stopping: try again in a moment"));
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        {
-            let mut t = self.procs.lock().map_err(|_| "process table poisoned")?;
-            if t.stopping.contains_key(id) {
-                return Err(format!("{id} is still stopping: try again in a moment"));
-            }
-            if let Some(existing) = t.running.get(id) {
-                if existing.check_exited().is_none() {
-                    return Ok(());
-                }
-                t.running.remove(id);
-            }
-            if !t.starting.insert(id.to_string()) {
-                // A start is already in flight; joining it is what the caller
-                // wanted anyway.
-                return Ok(());
-            }
-            // A manual start supersedes any scheduled crash-restart.
-            t.restarts.remove(id);
-            t.stop_during_start.remove(id);
+        let mut t = self.procs.lock().map_err(|_| "process table poisoned")?;
+        if t.ending(id) {
+            return Err(format!("{id} is still stopping: try again in a moment"));
         }
+        // Looked at again: it may have been turned off while the stop was waited for.
+        if self.registry.lock().map_err(|_| "registry lock poisoned")?.get(id).is_some_and(|rec| rec.user_disabled) {
+            return Err(format!("{id} was not started: it was turned off meanwhile"));
+        }
+        if let Some(existing) = t.running.get(id) {
+            if existing.check_exited().is_none() {
+                return Ok(None);
+            }
+            t.running.remove(id);
+        }
+        if !t.starting.insert(id.to_string()) {
+            // A start is already in flight; joining it is what the caller
+            // wanted anyway.
+            return Ok(None);
+        }
+        // A manual start supersedes any scheduled crash-restart.
+        t.restarts.remove(id);
+        t.stop_during_start.remove(id);
         // From here on, every return path must clear the `starting` claim.
-        let claim = StartClaim { host: self, id: id.to_string() };
+        Ok(Some(StartClaim { host: Arc::clone(self), id: id.to_string() }))
+    }
+
+    /// The start itself: check the package, spawn, handshake, mark `Running`. The claim is let go as it returns.
+    fn start_claimed(self: &Arc<Self>, claim: StartClaim, dir: &std::path::Path, trust: &TrustService, keep_on: bool) -> Result<(), String> {
+        let id = claim.id.clone();
+        let id = id.as_str();
 
         // Verify the package again, from its bytes, immediately before the launch.
         // The scan a moment ago (and the one at boot, and the one on install) only ever
@@ -994,7 +1082,7 @@ impl PluginHost {
         // `PluginProcess::spawn` requires, so this is the one way a plugin starts, and it
         // carries the manifest parsed from the very bytes that were hashed: what is
         // started is what was verified, not a later read of the file.
-        let permit = match trust.authorize_launch(&dir, id) {
+        let permit = match trust.authorize_launch(dir, id) {
             Ok(permit) => permit,
             Err(LaunchRefusal::Untrusted(verdict)) => {
                 let why = verdict.reason.clone().unwrap_or_else(|| "its package is not trusted".into());
@@ -1012,6 +1100,10 @@ impl PluginHost {
                 return Err(format!("{id} cannot start: {why}"));
             }
         };
+        // Stopped already (the bytes of a large package take a while to check): it is not launched at all.
+        if self.procs.lock().map_err(|_| "process table poisoned")?.stop_during_start.contains(id) {
+            return Err(format!("{id} was stopped while it was starting"));
+        }
         // The record follows what is about to run: what its gate, its events and its
         // capabilities allow (and the companion seed below is handed on) is what this
         // process was started from.
@@ -1070,7 +1162,7 @@ impl PluginHost {
         let process = match spawn_result {
             Ok(p) => Arc::new(p),
             Err(e) => {
-                self.set_state(id, PluginState::Crashed, Some(e.clone()));
+                self.did_not_come_up(id, &e, keep_on);
                 return Err(e);
             }
         };
@@ -1090,7 +1182,8 @@ impl PluginHost {
             Ok(mut t) => {
                 if t.shutting_down {
                     Some("OAIY Desktop is shutting down")
-                } else if t.stop_during_start.remove(id) {
+                } else if t.stop_during_start.contains(id) {
+                    // (left there for the claim to take: until it goes, a new start waits)
                     Some("stopped while it was starting")
                 } else {
                     // Published BEFORE the handshake, which can take
@@ -1125,7 +1218,7 @@ impl PluginHost {
         let companion_bootstrap = self.init_bootstrap(id, plugin_api_version);
         match process.init(
             plugin_api_version,
-            &super::runner::plugin_data_dir(&dir),
+            &super::runner::plugin_data_dir(dir),
             self.dev_mode,
             companion_bootstrap,
         ) {
@@ -1163,7 +1256,7 @@ impl PluginHost {
                 let stopped_by_request = self
                     .procs
                     .lock()
-                    .map(|mut t| t.stop_during_start.remove(id))
+                    .map(|t| t.stop_during_start.contains(id))
                     .unwrap_or(false);
                 process.kill();
                 if stopped_by_request {
@@ -1172,7 +1265,7 @@ impl PluginHost {
                     return Err(format!("{id} was stopped while it was starting"));
                 }
                 let reason = format!("did not complete the init handshake: {e}");
-                self.set_state(id, PluginState::Crashed, Some(reason.clone()));
+                self.did_not_come_up(id, &reason, keep_on);
                 return Err(reason);
             }
         }
@@ -1182,7 +1275,7 @@ impl PluginHost {
             // A stop() that arrived during the handshake wins: registering the
             // process now would leave it Running seconds after the user was told
             // the stop succeeded. Kill it instead — it never served anything.
-            if t.stop_during_start.remove(id) {
+            if t.stop_during_start.contains(id) {
                 drop(t);
                 process.kill();
                 drop(claim);
@@ -1193,10 +1286,41 @@ impl PluginHost {
             // The clock the restart budget is refilled from. NOT refilled here:
             // see `refill_restart_budget_if_stable`.
             t.started_at.insert(id.to_string(), Instant::now());
+            // Said while the table is held: one that exits this moment is found
+            // by the watch thread, whose "Crashed" must come after this.
+            self.set_state(id, PluginState::Running, None);
         }
         drop(claim);
-        self.set_state(id, PluginState::Running, None);
         Ok(())
+    }
+
+    /// A start that did not bring `id` up (it could not be launched, or missed its handshake). Called while the start
+    /// still holds its claim, so a stop meanwhile is either seen here or finds the restart to cancel.
+    fn did_not_come_up(&self, id: &str, reason: &str, keep_on: bool) {
+        if keep_on {
+            if let Ok(mut t) = self.procs.lock() {
+                if !t.shutting_down && !t.stop_during_start.contains(id) {
+                    self.restart_later(&mut t, id, reason, Down::NotUp);
+                    drop(t);
+                    crate::modules::poke();
+                    return;
+                }
+            }
+        }
+        self.set_state(id, PluginState::Crashed, Some(reason.to_string()));
+    }
+
+    /// Have `id`, which is down for `reason`, started again after its backoff, or say that its attempts are used up.
+    /// Under the caller's lock on the table, so that a stop comes before all of it or after all of it: one that came
+    /// between left the plugin "Stopped" with a restart still to come.
+    fn restart_later(&self, t: &mut ProcTable, id: &str, reason: &str, down: Down) {
+        let Ok(mut reg) = self.registry.lock() else { return };
+        let attempts = reg.note_restart(id);
+        let next = should_restart(attempts.saturating_sub(1)).then(|| (restart_delay(attempts), attempts));
+        if let Some((delay, _)) = next {
+            t.restarts.insert(id.to_string(), Instant::now() + delay);
+        }
+        reg.set_state(id, PluginState::Crashed, Some(down.said(reason, next, attempts.saturating_sub(1))));
     }
 
     /// The private bootstrap `plugin.init` hands a broker plugin (its endpoint identity and its roster of phones),
@@ -1290,10 +1414,42 @@ impl PluginHost {
         }
     }
 
-    /// The ids of the plugins running now (an update notes them before it stops everything).
+    /// Turn a plugin off: stopped first, so that what it still says as it ends is taken, and marked. A start made
+    /// between the two is stopped as well; one made later is refused, and one that waited is ([`Self::claim_start`]).
+    pub fn turn_off(&self, id: &str) {
+        let mark = || {
+            if let Ok(mut reg) = self.registry.lock() {
+                reg.set_user_disabled(id, true);
+            }
+        };
+        let _ = self.stop(id);
+        mark();
+        if self.kept_running(id) {
+            let _ = self.stop(id);
+            mark();
+        }
+    }
+
+    /// The ids of the plugins running now.
     pub fn running_ids(&self) -> Vec<String> {
         let table = self.procs.lock().unwrap_or_else(|e| e.into_inner());
         table.running.keys().cloned().collect()
+    }
+
+    /// The ids of the plugins running now, starting, or waiting to be started again after a crash: what is to run
+    /// again after an update that stops it.
+    pub fn kept_running_ids(&self) -> Vec<String> {
+        let table = self.procs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ids: Vec<String> = table.running.keys().chain(table.restarts.keys()).cloned().collect();
+        ids.extend(table.starting.iter().filter(|id| !table.stop_during_start.contains(*id)).cloned());
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    /// Whether `id` is one of [`Self::kept_running_ids`].
+    pub fn kept_running(&self, id: &str) -> bool {
+        self.kept_running_ids().iter().any(|kept| kept == id)
     }
 
     /// Let plugins start again after [`Self::stop_all`]: for an update that stopped everything and then could
@@ -2374,12 +2530,13 @@ impl PluginHost {
         }))
     }
 
-    /// One supervisor tick: probe, detect exits, schedule bounded restarts.
-    fn supervise(self: &Arc<Self>, trackers: &mut HashMap<String, HealthTracker>) {
-        // Fire due restarts. They live in the table so stop() can cancel them;
-        // remove-then-start keeps each one at-most-once.
+    /// Begin the restarts that are due. They live in the table so stop() can cancel them, and each goes from there to
+    /// a claimed start in one step: a stop finds the one or the other. (One that came between found neither, and the
+    /// plugin came up after it.) Each on a thread of its own: a start waits out a whole handshake, and another plugin
+    /// that crashes meanwhile must not wait for it.
+    fn begin_due_restarts(self: &Arc<Self>) {
         let now = Instant::now();
-        let due: Vec<String> = match self.procs.lock() {
+        let due: Vec<StartClaim> = match self.procs.lock() {
             Ok(mut t) => {
                 let due: Vec<String> = t
                     .restarts
@@ -2387,83 +2544,80 @@ impl PluginHost {
                     .filter(|(_, at)| **at <= now)
                     .map(|(id, _)| id.clone())
                     .collect();
-                for id in &due {
-                    t.restarts.remove(id);
-                }
-                due
+                due.into_iter()
+                    .filter_map(|id| {
+                        t.restarts.remove(&id);
+                        // (running, being stopped, or being started already: not this restart's to start)
+                        if t.running.contains_key(&id) || t.stopping.contains_key(&id) || !t.starting.insert(id.clone()) {
+                            return None;
+                        }
+                        t.stop_during_start.remove(&id);
+                        Some(StartClaim { host: Arc::clone(self), id })
+                    })
+                    .collect()
             }
             Err(_) => Vec::new(),
         };
-        for id in due {
-            // start() re-checks user_disabled and manifest validity; a plugin
-            // stopped or disabled while the restart was pending was already
-            // cancelled out of the map by stop().
-            let _ = self.start(&id);
+        for claim in due {
+            // may_start() checks again that it is turned on and that its manifest is valid.
+            let host = Arc::clone(self);
+            thread::spawn(move || {
+                let id = claim.id.clone();
+                if let Err(e) = host.may_start(&id).and_then(|(dir, trust)| host.start_claimed(claim, &dir, &trust, true)) {
+                    log::warn!("plugin {id} was not restarted: {e}");
+                }
+            });
         }
+    }
 
-        let snapshot: Vec<(String, Arc<PluginProcess>)> = match self.procs.lock() {
+    /// The plugins running now, as the table says.
+    fn running(&self) -> Vec<(String, Arc<PluginProcess>)> {
+        match self.procs.lock() {
             Ok(t) => t.running.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-            Err(_) => return,
-        };
+            Err(_) => Vec::new(),
+        }
+    }
 
-        for (id, process) in snapshot {
-            // Exit first: probing a dead process would just add a 5s timeout to
-            // what check_exited answers instantly.
-            if let Some(code) = process.check_exited() {
-                // The snapshot is stale by up to a whole tick, and stop() may
-                // have removed — or a new start() replaced — this entry while we
-                // were probing another plugin. Only treat the exit as a crash if
-                // the table still holds THIS process (`Arc::ptr_eq`); otherwise
-                // the exit was a graceful stop already accounted for, and
-                // "crashing" it would overwrite Stopped, burn a restart attempt,
-                // and resurrect a plugin the user shut down.
-                let still_ours = match self.procs.lock() {
-                    Ok(mut t) => match t.running.get(&id) {
-                        Some(current) if Arc::ptr_eq(current, &process) => {
-                            t.running.remove(&id);
-                            t.started_at.remove(&id);
-                            true
-                        }
-                        _ => false,
-                    },
-                    Err(_) => false,
-                };
-                if !still_ours {
-                    trackers.remove(&id);
+    /// Find the plugins that exited, and schedule their bounded restarts.
+    fn notice_exits(&self) {
+        for (id, process) in self.running() {
+            let Some(code) = process.check_exited() else { continue };
+            // (one OAIY ended itself, for a line over the protocol's limit, says so: "killed or crashed" sent
+            // the person looking for a crash)
+            let reason = process.ended_by_host().unwrap_or_else(|| match code {
+                Some(c) => format!("Exited with code {c}."),
+                None => "Exited (killed or crashed with no code).".into(),
+            });
+            {
+                let Ok(mut t) = self.procs.lock() else { return };
+                // stop() may have removed — or a new start() replaced — this
+                // entry since the look at the table. Only treat the exit as a
+                // crash if the table still holds THIS process (`Arc::ptr_eq`);
+                // otherwise the exit was a graceful stop already accounted for,
+                // and "crashing" it would overwrite Stopped, burn a restart
+                // attempt, and resurrect a plugin the user shut down.
+                if !t.running.get(&id).is_some_and(|current| Arc::ptr_eq(current, &process)) {
                     continue;
                 }
-                trackers.remove(&id);
-                // (one OAIY ended itself, for a line over the protocol's limit, says so: "killed or crashed" sent
-                // the person looking for a crash)
-                let reason = process.ended_by_host().unwrap_or_else(|| match code {
-                    Some(c) => format!("Exited with code {c}."),
-                    None => "Exited (killed or crashed with no code).".into(),
-                });
-                let attempts = self
-                    .registry
-                    .lock()
-                    .map(|mut reg| reg.note_restart(&id))
-                    .unwrap_or(u32::MAX);
-                if should_restart(attempts.saturating_sub(1)) {
-                    let delay = restart_delay(attempts);
-                    self.set_state(
-                        &id,
-                        PluginState::Crashed,
-                        Some(format!("{reason} Restarting in {}s (attempt {attempts}).", delay.as_secs())),
-                    );
-                    if let Ok(mut t) = self.procs.lock() {
-                        t.restarts.insert(id.clone(), Instant::now() + delay);
-                    }
-                } else {
-                    self.set_state(
-                        &id,
-                        PluginState::Crashed,
-                        Some(format!(
-                            "{reason} Restarted {} times without staying up; start it manually once the cause is fixed.",
-                            attempts.saturating_sub(1)
-                        )),
-                    );
-                }
+                t.running.remove(&id);
+                t.started_at.remove(&id);
+                self.restart_later(&mut t, &id, &reason, Down::Exited);
+            }
+            log::warn!("plugin {id} exited: {reason}");
+            // After the locks are let go: the modules name their provider's state.
+            crate::modules::poke();
+        }
+    }
+
+    /// One round of health probes, one plugin after another.
+    fn probe_health(&self, probed: &mut HashMap<String, Probed>) {
+        let running = self.running();
+        probed.retain(|id, p| running.iter().any(|(i, process)| i == id && std::ptr::eq(p.process.as_ptr(), Arc::as_ptr(process))));
+
+        for (id, process) in running {
+            // Exit first: probing a dead process would just add a 5s timeout to
+            // what check_exited answers instantly. (`notice_exits` sees to it.)
+            if process.check_exited().is_some() {
                 continue;
             }
 
@@ -2479,13 +2633,15 @@ impl PluginHost {
                 Err(_) => continue,
             };
             if !processes.running.get(&id).is_some_and(|current| Arc::ptr_eq(current, &process)) {
-                trackers.remove(&id);
                 continue;
             }
             if let Ok(mut registry) = self.registry.lock() {
                 registry.note_health(&id, health.as_ref().map_err(|error| error.to_string()));
             }
-            let tracker = trackers.entry(id.clone()).or_default();
+            let tracker = &mut probed
+                .entry(id.clone())
+                .or_insert_with(|| Probed { process: Arc::downgrade(&process), tracker: HealthTracker::new() })
+                .tracker;
             match health {
                 Ok(v) if v.get("status").and_then(Value::as_str) == Some("ok") => {
                     if tracker.record_ok() == HealthVerdict::Ok {
@@ -2841,12 +2997,12 @@ impl PluginHost {
 /// exit paths and a forgotten one would leave the id permanently "starting" —
 /// every later start() would return Ok while doing nothing, an unstartable
 /// plugin that reports success.
-struct StartClaim<'a> {
-    host: &'a PluginHost,
+struct StartClaim {
+    host: Arc<PluginHost>,
     id: String,
 }
 
-impl Drop for StartClaim<'_> {
+impl Drop for StartClaim {
     fn drop(&mut self) {
         if let Ok(mut t) = self.host.procs.lock() {
             t.starting.remove(&self.id);
@@ -4467,6 +4623,51 @@ sleep 300
         assert!(!host.refill_restart_budget_if_stable("aokie"));
     }
 
+    fn reason_of(host: &PluginHost, id: &str) -> String {
+        host.registry.lock().unwrap().get(id).and_then(|r| r.reason.clone()).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_plugin_oaiy_started_that_did_not_come_up_is_tried_again_until_its_attempts_are_used() {
+        // A boot start that missed one handshake was never tried again: the phone stayed unanswered until somebody
+        // opened Plugins and pressed Start.
+        let (_sb, host) = host_with("not-up", vec![]);
+        record_with_restarts(&host, "aokie", 0);
+        let due = |host: &Arc<PluginHost>| host.procs.lock().unwrap().restarts.remove("aokie").is_some();
+        for (attempt, secs) in [(1, 1), (2, 4), (3, 16)] {
+            host.did_not_come_up("aokie", "did not complete the init handshake: it was slow", true);
+            assert_eq!(reason_of(&host, "aokie"), format!("did not complete the init handshake: it was slow. Trying again in {secs}s (attempt {attempt})."));
+            assert!(due(&host), "attempt {attempt} is scheduled");
+        }
+        host.did_not_come_up("aokie", "did not complete the init handshake: it was slow", true);
+        assert!(!due(&host), "and no more after those");
+        assert!(reason_of(&host, "aokie").contains("OAIY tried 3 more times and has stopped trying"), "{}", reason_of(&host, "aokie"));
+
+        // A person who pressed Start is told, and asks again themselves.
+        record_with_restarts(&host, "aokie", 0);
+        host.did_not_come_up("aokie", "cannot launch it", false);
+        assert!(!due(&host));
+        assert_eq!(reason_of(&host, "aokie"), "cannot launch it");
+    }
+
+    #[test]
+    fn a_stop_while_a_plugin_is_starting_leaves_no_restart_behind() {
+        let (_sb, host) = host_with("not-up-stopped", vec![]);
+        record_with_restarts(&host, "aokie", 0);
+        host.procs.lock().unwrap().stop_during_start.insert("aokie".into());
+        host.did_not_come_up("aokie", "cannot launch it", true);
+        assert!(host.procs.lock().unwrap().restarts.is_empty(), "stopped is stopped");
+        // Nor while OAIY is quitting; and a stop after the fact takes the restart away.
+        host.procs.lock().unwrap().stop_during_start.clear();
+        host.did_not_come_up("aokie", "cannot launch it", true);
+        assert_eq!(host.procs.lock().unwrap().restarts.len(), 1);
+        host.stop("aokie").unwrap();
+        assert!(host.procs.lock().unwrap().restarts.is_empty());
+        host.stop_all();
+        host.did_not_come_up("aokie", "cannot launch it", true);
+        assert!(host.procs.lock().unwrap().restarts.is_empty(), "nobody is left to stop what a restart would start");
+    }
+
     // --- logs outlive the process --------------------------------------------
 
     #[test]
@@ -5278,6 +5479,176 @@ process.stdin.on("data", (chunk) => {
         std::fs::write(dir.join("plugin.cmd"), "@echo off\r\nnode \"%~dp0plugin.mjs\" %*\r\n").unwrap();
         std::fs::write(dir.join("manifest.json"), plugin_manifest(id, "plugin.cmd")).unwrap();
         Some(dir)
+    }
+
+    /// [`node_plugin`] that runs `first` as it starts the first time; every later life is an ordinary plugin's. Its
+    /// lives are counted in its data folder ([`lives_of`]).
+    #[cfg(windows)]
+    fn node_plugin_with_a_first_life(sb: &Sandbox, id: &str, first: &str) -> Option<PathBuf> {
+        let dir = node_plugin(sb, id)?;
+        let script = std::fs::read_to_string(dir.join("plugin.mjs")).unwrap();
+        let begins = format!(
+            r#"
+import fs from "node:fs";
+const counted = process.env.OAIY_PLUGIN_DATA_DIR + "/lives";
+let lives = 0; try {{ lives = Number(fs.readFileSync(counted, "utf8")); }} catch {{}}
+lives += 1; fs.writeFileSync(counted, String(lives));
+if (lives === 1) {{ {first} }}
+"#
+        );
+        std::fs::write(dir.join("plugin.mjs"), begins + &script).unwrap();
+        Some(dir)
+    }
+
+    #[cfg(windows)]
+    fn lives_of(dir: &std::path::Path) -> u32 {
+        std::fs::read_to_string(crate::plugins::runner::plugin_data_dir(dir).join("lives")).ok().and_then(|n| n.trim().parse().ok()).unwrap_or(0)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_plugin_that_crashes_is_back_in_seconds() {
+        // Its restart is due a second after the crash. The crash was looked for, and the restart begun, on the health
+        // probes' ten second tick: 10 to 20 seconds without the phone, the first of them under a card saying "Running".
+        let (sb, host, _trust) = trusting_host("crash-back", TrustPolicy::developer(), Publishers::default());
+        let Some(dir) = node_plugin_with_a_first_life(&sb, "probe", "setTimeout(() => process.exit(7), 1500);") else { return };
+        host.start("probe").expect("it starts");
+        wait_until("the plugin to exit", || host.procs.lock().unwrap().running.get("probe").is_none_or(|p| p.check_exited().is_some()));
+        let crashed = Instant::now();
+        wait_until("the second life", || lives_of(&dir) == 2 && state_of(&host, "probe") == PluginState::Running);
+        assert!(crashed.elapsed() < Duration::from_secs(8), "back after {:?}", crashed.elapsed());
+        host.stop("probe").unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_plugin_that_misses_its_first_handshake_at_boot_comes_up_without_a_click() {
+        let (sb, host, _trust) = trusting_host("boot-again", TrustPolicy::developer(), Publishers::default());
+        let Some(dir) = node_plugin_with_a_first_life(&sb, "probe", "process.exit(3);") else { return };
+        host.spawn_autostart();
+        wait_until("the second life", || lives_of(&dir) == 2);
+        wait_running(&host, "probe");
+        host.stop("probe").unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_stop_as_a_restart_comes_due_is_not_undone_by_it() {
+        // The restart had left the table and its start had not claimed the plugin yet: the stop found neither, said
+        // "Was not running", and the plugin came up after it (turned off or being uninstalled, as well).
+        let (sb, host, _trust) = trusting_host("due-stop", TrustPolicy::developer(), Publishers::default());
+        let Some(dir) = node_plugin_with_a_first_life(&sb, "probe", "") else { return };
+        host.registry.lock().unwrap().scan();
+        let stopping = {
+            // Held here, the restart gets no further than its first look at the plugin, and the stop no further than
+            // recording what it did.
+            let _registry = host.registry.lock().unwrap();
+            host.procs.lock().unwrap().restarts.insert("probe".into(), Instant::now());
+            host.begin_due_restarts();
+            let host = Arc::clone(&host);
+            let stopping = thread::spawn(move || host.stop("probe"));
+            thread::sleep(Duration::from_millis(500));
+            stopping
+        };
+        stopping.join().unwrap().unwrap();
+        thread::sleep(Duration::from_secs(3));
+        assert_eq!((state_of(&host, "probe"), lives_of(&dir)), (PluginState::Stopped, 0), "stopped is stopped");
+        // And asked for again, it starts.
+        host.start("probe").unwrap();
+        wait_running(&host, "probe");
+        host.stop("probe").unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_start_after_a_stopped_start_is_a_new_one() {
+        // Joined to the start that was being abandoned, it said the plugin was started, and nothing was.
+        let (sb, host, _trust) = trusting_host("start-stop-start", TrustPolicy::developer(), Publishers::default());
+        let Some(_dir) = node_plugin(&sb, "probe") else { return };
+        {
+            let mut t = host.procs.lock().unwrap();
+            t.starting.insert("probe".into());
+            t.stop_during_start.insert("probe".into());
+        }
+        let again = {
+            let host = Arc::clone(&host);
+            thread::spawn(move || host.start("probe"))
+        };
+        thread::sleep(Duration::from_millis(500));
+        {
+            let mut t = host.procs.lock().unwrap();
+            t.starting.remove("probe");
+            t.stop_during_start.remove("probe");
+        }
+        again.join().unwrap().unwrap();
+        assert_eq!(state_of(&host, "probe"), PluginState::Running);
+        host.stop("probe").unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_plugin_turned_off_while_a_start_waits_for_its_stop_does_not_come_up() {
+        // Stop, Start, and the switch: the start had seen the plugin turned on, waited out its stop, and started it.
+        let (sb, host, _trust) = trusting_host("off-waiting", TrustPolicy::developer(), Publishers::default());
+        // (its first life does not end when asked to, so its stop takes the whole grace)
+        let Some(dir) = node_plugin_with_a_first_life(&sb, "probe", "process.exit = () => {}; setInterval(() => {}, 1000);") else { return };
+        host.start("probe").unwrap();
+        wait_running(&host, "probe");
+        let on_its_own = |act: fn(&Arc<PluginHost>) -> Result<(), String>| {
+            let host = Arc::clone(&host);
+            thread::spawn(move || act(&host))
+        };
+        let stopping = on_its_own(|host| host.stop("probe"));
+        wait_until("its stop is under way", || host.procs.lock().unwrap().stopping.contains_key("probe"));
+        let starting = on_its_own(|host| host.start("probe"));
+        thread::sleep(Duration::from_millis(500));
+        host.turn_off("probe");
+        stopping.join().unwrap().unwrap();
+        let _ = starting.join().unwrap();
+        // (looked at as a listing does: the first stop may have said "Stopped" last)
+        host.registry.lock().unwrap().scan();
+        assert_eq!((state_of(&host, "probe"), lives_of(&dir)), (PluginState::Disabled, 1), "{:?}", host.running_ids());
+        assert!(host.running_ids().is_empty());
+    }
+
+    #[test]
+    fn a_refused_plugin_is_not_tried_again_on_its_own() {
+        // Not signed, and nobody trusted it: every try would be answered the same.
+        let (sb, host, _trust) = trusting_host("refused-once", TrustPolicy::release(), Publishers::default());
+        stub_plugin(&sb, "probe");
+        assert!(host.start_keeping_on("probe").is_err());
+        assert_eq!(state_of(&host, "probe"), PluginState::Disabled);
+        assert!(host.procs.lock().unwrap().restarts.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_trusted_python_plugin_of_more_than_one_file_is_still_trusted_after_it_ran() {
+        // Python wrote `__pycache__` beside plugin.py as it imported the second file, and the package was no longer the
+        // one the person had trusted.
+        let has_python = std::process::Command::new("python").arg("--version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
+        if !has_python {
+            return;
+        }
+        let (sb, host, trust) = trusting_host("python-files", TrustPolicy::release(), Publishers::default());
+        let dir = sb.0.join("plugins").join("probe");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("helper.py"), "def answer(method):\n    return {'status': 'ok'} if method == 'plugin.health' else {'ok': True}\n").unwrap();
+        std::fs::write(
+            dir.join("plugin.py"),
+            "import json, sys\nfrom helper import answer\nfor line in sys.stdin:\n    msg = json.loads(line)\n    if msg.get('method') == 'plugin.shutdown':\n        break\n    if 'id' in msg:\n        print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': answer(msg.get('method'))}), flush=True)\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("plugin.cmd"), "@echo off\r\npython -u \"%~dp0plugin.py\"\r\n").unwrap();
+        std::fs::write(dir.join("manifest.json"), plugin_manifest("probe", "plugin.cmd")).unwrap();
+        trust.trust_local(&dir, "probe").unwrap();
+        host.start("probe").expect("trusted, so it starts");
+        assert!(!dir.join("__pycache__").exists(), "nothing is written into the plugin's own folder");
+        host.registry.lock().unwrap().scan();
+        assert_eq!(trust_of(&host, "probe"), Some(TrustState::TrustedLocal));
+        host.stop("probe").unwrap();
+        host.start("probe").expect("and it starts again");
+        host.stop("probe").unwrap();
     }
 
     /// A stand-in for the phone plugin, in a real child process: on `test.ring` it asks this host who may be rung

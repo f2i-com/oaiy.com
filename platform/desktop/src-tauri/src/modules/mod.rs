@@ -239,11 +239,28 @@ pub struct Module {
     pub store: Vec<String>,
 }
 
+/// Something of a plugin's that could not be used, and why.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Warning {
+    /// The plugin it is about, for a page to show it with that plugin; left out when it is about more than one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin_id: Option<String>,
+    /// The whole sentence, which names the plugin too.
+    pub message: String,
+}
+
+impl Warning {
+    fn of(rec: &PluginRecord, message: String) -> Self {
+        Self { plugin_id: Some(rec.id.clone()), message }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Resolved {
     pub modules: Vec<Module>,
     pub contributions: Contributions,
-    pub warnings: Vec<String>,
+    pub warnings: Vec<Warning>,
 }
 
 /// A plugin that claims a module, as `resolve` weighs it.
@@ -296,7 +313,7 @@ pub fn resolve(records: &[PluginRecord]) -> Resolved {
     let mut warnings = Vec::new();
     for (rec, c) in &claimed {
         for unknown in c.iter().flat_map(|c| c.unknown.iter()) {
-            warnings.push(format!("{} names a module this version of OAIY does not know: \"{unknown}\".", rec.id));
+            warnings.push(Warning::of(rec, format!("{} names a module this version of OAIY does not know: \"{unknown}\".", rec.id)));
         }
     }
 
@@ -315,17 +332,18 @@ pub fn resolve(records: &[PluginRecord]) -> Resolved {
             Some(winner) => {
                 if eligible.len() > 1 {
                     let others: Vec<&str> = eligible[1..].iter().map(|c| c.record.id.as_str()).collect();
-                    warnings.push(format!(
+                    let message = format!(
                         "{} and {} {} provide {}: {} is used (the lowest plugin id).",
                         winner.record.id,
                         others.join(", "),
                         if others.len() == 1 { "both" } else { "all" },
                         def.noun,
                         winner.record.id
-                    ));
+                    );
+                    warnings.push(Warning { plugin_id: None, message });
                 }
                 for c in candidates.iter().filter(|c| !c.eligible() && c.claim.as_ref().is_some_and(|x| x.refused.is_some())) {
-                    warnings.push(c.why_not(def));
+                    warnings.push(Warning::of(c.record, c.why_not(def)));
                 }
                 (true, None, Some(winner.provider()))
             }
@@ -858,7 +876,7 @@ fn group_of(o: &serde_json::Map<String, Value>, at: &str, warn: &mut Vec<String>
 }
 
 /// What the enabled plugins in `records` (sorted by id) add, with what is wrong with it.
-fn contribute(records: &[&PluginRecord], on: &dyn Fn(&str) -> bool) -> (Contributions, Vec<String>) {
+fn contribute(records: &[&PluginRecord], on: &dyn Fn(&str) -> bool) -> (Contributions, Vec<Warning>) {
     let mut out = Contributions::default();
     let mut warnings = Vec::new();
     let mut builtin: Vec<(&'static str, PageContribution)> = Vec::new();
@@ -889,7 +907,7 @@ fn contribute(records: &[&PluginRecord], on: &dyn Fn(&str) -> bool) -> (Contribu
                 steps: setup.steps.len(),
             });
         }
-        warnings.extend(warn.into_iter().map(|w| format!("{}: {w}", rec.id)));
+        warnings.extend(warn.into_iter().map(|w| Warning::of(rec, format!("{}: {w}", rec.id))));
     }
     // The built-in sections' extra tabs, in the sidebar's order, before the plugins' own sections.
     let mut extended: Vec<SectionContribution> = Vec::new();
@@ -926,7 +944,7 @@ pub struct Snapshot {
     pub modules: Vec<Module>,
     /// What the plugins add to the dashboard and the Agent app.
     pub contributions: Contributions,
-    pub warnings: Vec<String>,
+    pub warnings: Vec<Warning>,
 }
 
 impl Snapshot {
@@ -1319,7 +1337,7 @@ mod tests {
         let r = resolve(&[record(m, PluginState::Running, false)]);
         assert!(!module(&r, PHONE).enabled);
         assert!(module(&r, CALENDAR).provider.as_ref().unwrap().declared);
-        assert!(r.warnings.iter().any(|w| w.contains("\"fax\"")), "{:?}", r.warnings);
+        assert!(r.warnings.iter().any(|w| w.message.contains("\"fax\"") && w.plugin_id.as_deref() == Some("aokie")), "{:?}", r.warnings);
     }
 
     #[test]
@@ -1332,7 +1350,8 @@ mod tests {
         let phone = module(&r, PHONE);
         assert!(phone.enabled);
         assert_eq!(phone.provider.as_ref().unwrap().plugin_id, "aokie");
-        assert!(r.warnings.iter().any(|w| w.contains("aokie") && w.contains("zed-phone")), "{:?}", r.warnings);
+        let two = r.warnings.iter().find(|w| w.message.contains("aokie") && w.message.contains("zed-phone")).unwrap_or_else(|| panic!("{:?}", r.warnings));
+        assert_eq!(serde_json::to_value(two).unwrap(), json!({ "message": two.message }), "about both, so neither is named as its own");
         // With Aokie turned off, the other one is used, and there is nothing to warn about.
         let r = resolve(&[record(zed, PluginState::Running, false), record(aokie_manifest(), PluginState::Disabled, true)]);
         assert_eq!(module(&r, PHONE).provider.as_ref().unwrap().plugin_id, "zed-phone");
@@ -1597,7 +1616,7 @@ mod tests {
                           { "id": "stats-tile", "kind": "tile", "title": "Stats", "bind": { "value": "$poll.stats.count", "caption": "counted" } } ]
         });
         let r = resolve(&[record(acme(ui), PluginState::Running, false)]);
-        let said = |needle: &str| assert!(r.warnings.iter().any(|w| w.starts_with("acme: ") && w.contains(needle)), "{needle}: {:#?}", r.warnings);
+        let said = |needle: &str| assert!(r.warnings.iter().any(|w| w.message.starts_with("acme: ") && w.message.contains(needle) && w.plugin_id.as_deref() == Some("acme")), "{needle}: {:#?}", r.warnings);
         said("ui.sections \"empty\" has no pages");
         said("ui.sections[1] (\"agent\"): the id \"agent\" is taken");
         said("ui.nav[0] (\"ok\") is in the group \"Sideways\"");
@@ -1632,7 +1651,9 @@ mod tests {
         let mut rec = loaded_record(aokie_v4(), PluginState::Running, false);
         rec.manifest.as_mut().unwrap().warnings.push("setup.steps[3] (\"answer\"): the host step \"phone.hologram\" needs a newer OAIY, so it is left out.".into());
         let r = resolve(&[rec]);
-        assert!(r.warnings.iter().any(|w| w.starts_with("aokie: setup.steps[3]") && w.contains("newer OAIY")), "{:?}", r.warnings);
+        let left_out = r.warnings.iter().find(|w| w.message.starts_with("aokie: setup.steps[3]") && w.message.contains("newer OAIY")).unwrap_or_else(|| panic!("{:?}", r.warnings));
+        // With whose it is, so that it can be shown with that plugin.
+        assert_eq!(serde_json::to_value(left_out).unwrap(), json!({ "pluginId": "aokie", "message": left_out.message }));
     }
 
     #[test]
@@ -1649,7 +1670,7 @@ mod tests {
         ]);
         let names: Vec<(&str, &str)> = r.contributions.agent.tools.iter().map(|t| (t.plugin_id.as_str(), t.name.as_str())).collect();
         assert_eq!(names, vec![("aokie", "phone_sms_threads"), ("aokie", "phone_call")]);
-        assert!(r.warnings.iter().any(|w| w.starts_with("zed-phone: its agent tool \"phone_sms_threads\" is left out: aokie")), "{:?}", r.warnings);
+        assert!(r.warnings.iter().any(|w| w.message.starts_with("zed-phone: its agent tool \"phone_sms_threads\" is left out: aokie") && w.plugin_id.as_deref() == Some("zed-phone")), "{:?}", r.warnings);
     }
 
     #[test]

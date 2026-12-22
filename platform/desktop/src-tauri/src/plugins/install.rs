@@ -381,6 +381,31 @@ fn clear_readonly_tree(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// [`remove_dir_all_writable`] of a plugin's folder that a program of its may still be letting go ([`once_let_go`]).
+fn remove_once_let_go(dir: &Path) -> std::io::Result<()> {
+    once_let_go(|| match remove_dir_all_writable(dir) {
+        // (gone with the last program that held it)
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        done => done,
+    })
+}
+
+/// `change` to a plugin's folder, tried again for up to two seconds while Windows says something in it is in use: the
+/// programs a plugin had started end a moment after the plugin that was just stopped, and hold its folder until then.
+fn once_let_go(mut change: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    // (access denied, and a sharing violation)
+    const IN_USE: [i32; 2] = [5, 32];
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match change() {
+            Err(e) if cfg!(windows) && e.raw_os_error().is_some_and(|c| IN_USE.contains(&c)) && std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            done => return done,
+        }
+    }
+}
+
 /// Remove a directory tree, clearing read-only attributes first on permission errors.
 fn remove_dir_all_writable(dir: &Path) -> std::io::Result<()> {
     match std::fs::remove_dir_all(dir) {
@@ -553,7 +578,7 @@ pub fn install_from_path_stopping(source: &Path, plugins_root: &Path, trust: &Tr
             // Preserve every old byte until the validated replacement is live.
             // (the plugin was stopped just now, by `stop`, so "stop it first" asked for what had been done: what still
             // holds the folder is something else, a file of it open in another program, or the folder's permissions)
-            std::fs::rename(&dest, &backup).map_err(|e| {
+            once_let_go(|| std::fs::rename(&dest, &backup)).map_err(|e| {
                 format!(
                     "cannot replace the existing {:?} plugin: its folder could not be moved aside ({e}). It may be open in another program",
                     manifest.id
@@ -601,14 +626,14 @@ pub fn uninstall(id: &str, plugins_root: &Path) -> Result<(), String> {
     if !dir.exists() {
         return Err(format!("no plugin {id:?} is installed"));
     }
-    remove_dir_all_writable(&dir)
+    remove_once_let_go(&dir)
         .map_err(|e| format!("cannot remove the {id:?} plugin: its folder could not be removed ({e}). It may be open in another program"))?;
     // The writable dir lives outside the bundle now, so removing the bundle no
     // longer takes it along. Delete it explicitly: a plugin's state outliving
     // its uninstall surprises people, and Aokie's includes phone pairing keys.
     let data = super::runner::plugin_data_dir(&dir);
     if data.exists() {
-        remove_dir_all_writable(&data)
+        remove_once_let_go(&data)
             .map_err(|e| format!("removed the {id:?} plugin but not its data at {} ({e})", data.display()))?;
     }
     Ok(())
@@ -899,6 +924,37 @@ mod tests {
 
         uninstall("demo", &root).unwrap();
         assert!(!data.exists(), "{} outlived its uninstall", data.display());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_plugin_whose_helpers_are_still_ending_is_replaced_and_removed() {
+        // The plugin was stopped, and a program it had started ends a moment after it, holding the folder until then. An
+        // update failed for that, and a removal took the files and left the folder and the plugin's data.
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let base = tmp("ending");
+        let src = base.join("src");
+        let root = base.join("plugins");
+        write_plugin(&src, "demo");
+        let trust = dev_trust(&base);
+        install_from_path(&src, &root, &trust).unwrap();
+        let held = root.join("demo").join("x.exe");
+        let ends_soon = || {
+            let file = std::fs::OpenOptions::new().read(true).share_mode(0).open(&held).unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                drop(file);
+            })
+        };
+
+        let helper = ends_soon();
+        assert!(install_from_path(&src, &root, &trust).unwrap().replaced);
+        helper.join().unwrap();
+        let helper = ends_soon();
+        uninstall("demo", &root).unwrap();
+        helper.join().unwrap();
+        assert!(!root.join("demo").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -108,6 +108,8 @@ const EVENT_WORDS: Record<string, string> = {
   'appointment.requested': 'an appointment was asked for',
   'flow.succeeded': 'a flow finished',
   'flow.failed': 'a flow failed',
+  'flow.timed_out': 'a flow ran out of time',
+  'flow.cancelled': 'a flow was cancelled',
 };
 
 /**

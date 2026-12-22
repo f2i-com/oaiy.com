@@ -521,7 +521,7 @@ impl Part for PluginsPart {
 
     fn stop(&self) -> Result<(), String> {
         if let Some(host) = &self.host {
-            *self.was_running.lock().unwrap_or_else(|e| e.into_inner()) = host.running_ids();
+            *self.was_running.lock().unwrap_or_else(|e| e.into_inner()) = host.kept_running_ids();
             log::info!("stopping all plugins on exit");
             host.stop_all();
         }

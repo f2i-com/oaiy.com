@@ -186,7 +186,7 @@ const PAGE: Record<BuiltinView, { tab: string; icon: LucideIcon; copy: string }>
     copy: 'Chat with the Agent, work on projects and use tools from your flows.',
   },
   flows: { tab: 'Editor', icon: Workflow, copy: 'Build and run flows, then share them with the Agent as tools.' },
-  runs: { tab: 'Run history', icon: History, copy: 'Review past runs, inspect results and find out why a flow failed.' },
+  runs: { tab: 'Run history', icon: History, copy: 'See what starts your flows, review past runs and find out why one failed.' },
   calendar: {
     tab: 'Calendar',
     icon: CalendarDays,

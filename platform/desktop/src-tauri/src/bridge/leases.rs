@@ -87,6 +87,40 @@ pub fn release(leases: &mut HashMap<String, Lease>, name: &str, holder: &str) ->
     }
 }
 
+/// Who was last told that a lease is another's: (lease, asker) and whose it was. A page that is refused asks again every
+/// ten seconds for as long as it is open, and each time was a warning in the log: six a minute, a tab, that said nothing new.
+#[derive(Default)]
+struct Refusals(HashMap<(String, String), String>);
+
+impl Refusals {
+    /// The most kept (a page's name is new each time it loads): past it, all are forgotten and said once more.
+    const MOST: usize = 200;
+
+    /// Whether refusing `asker` the lease `name` for `why` (its holder, or the module that is off) is news: said the
+    /// first time, and again when who has it changed.
+    fn is_news(&mut self, name: &str, asker: &str, why: &str) -> bool {
+        let key = (name.to_string(), asker.to_string());
+        if self.0.get(&key).is_some_and(|before| before == why) {
+            return false;
+        }
+        if self.0.len() >= Self::MOST {
+            self.0.clear();
+        }
+        self.0.insert(key, why.to_string());
+        true
+    }
+
+    /// `asker` was granted it: a refusal after this is news.
+    fn granted(&mut self, name: &str, asker: &str) {
+        self.0.remove(&(name.to_string(), asker.to_string()));
+    }
+}
+
+fn refusals() -> std::sync::MutexGuard<'static, Refusals> {
+    static REFUSALS: OnceLock<Mutex<Refusals>> = OnceLock::new();
+    REFUSALS.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TakeLease {
@@ -113,7 +147,9 @@ pub async fn take_lease(Path(name): Path<String>, Json(body): Json<TakeLease>) -
     // A module's lease (answering calls or texts: the phone's) is not granted while the module is off.
     if let Some(module) = crate::modules::lease_module(&name) {
         if !body.release && !crate::modules::is_enabled(module.id) {
-            log::warn!("lease {name} refused for {}: module {} is disabled", body.holder, module.id);
+            if refusals().is_news(&name, &body.holder, module.id) {
+                log::info!("lease {name} refused for {}: module {} is disabled", body.holder, module.id);
+            }
             return crate::modules::disabled_response(module.id);
         }
     }
@@ -121,10 +157,17 @@ pub async fn take_lease(Path(name): Path<String>, Json(body): Json<TakeLease>) -
     let leases = guard.get_or_insert_with(HashMap::new);
     if body.release {
         let released = release(leases, &name, &body.holder);
+        drop(guard);
         if released {
             log::info!("lease {name} released by {}", body.holder);
         }
+        if name == crate::agent_tasks::ANSWER_TASKS {
+            crate::agent_tasks::page_closed(&body.holder);
+        }
         return (StatusCode::OK, Json(json!({"name": name, "released": released}))).into_response();
+    }
+    if name == crate::agent_tasks::ANSWER_TASKS {
+        crate::agent_tasks::page_asked(&body.holder);
     }
     let now = now_ms();
     let prior_active_holder = leases
@@ -142,8 +185,11 @@ pub async fn take_lease(Path(name): Path<String>, Json(body): Json<TakeLease>) -
             remaining_ms,
             if prior_active_holder.is_some() { ", taken over" } else { "" },
         );
-    } else if !granted {
-        log::warn!("lease {name} denied for {}: currently held by {}", body.holder, lease.holder);
+    }
+    if granted {
+        refusals().granted(&name, &body.holder);
+    } else if refusals().is_news(&name, &body.holder, &lease.holder) {
+        log::info!("lease {name} not given to {}: {} has it", body.holder, lease.holder);
     }
     (StatusCode::OK, Json(json!({"name": name, "granted": granted, "holder": lease.holder, "expiresAtMs": wall_expires_at_ms}))).into_response()
 }
@@ -169,6 +215,22 @@ mod tests {
         assert!(take(&mut l, "answer-texts", "tab", 30_000, true, 62_000).0);
         assert!(release(&mut l, "answer-texts", "tab"));
         assert!(!release(&mut l, "answer-texts", "tab"));
+    }
+
+    #[test]
+    fn a_page_refused_again_and_again_is_said_once() {
+        let mut r = Refusals::default();
+        assert!(r.is_news("answer-texts", "tab", "window"));
+        assert!(!r.is_news("answer-texts", "tab", "window"), "ten seconds later, nothing new");
+        assert!(r.is_news("answer-calls", "tab", "window"), "another lease");
+        assert!(r.is_news("answer-texts", "tab two", "window"), "another page");
+        assert!(r.is_news("answer-texts", "tab", "window two"), "another holder");
+        r.granted("answer-texts", "tab");
+        assert!(r.is_news("answer-texts", "tab", "window two"), "it had it in between");
+        for n in 0..3 * Refusals::MOST {
+            r.is_news("answer-texts", &format!("page {n}"), "window");
+        }
+        assert!(r.0.len() <= Refusals::MOST, "a page's name is new each time it loads: not kept for ever");
     }
 
     #[test]
@@ -207,6 +269,7 @@ mod tests {
             // A core lease is granted whatever is off, and letting go is always allowed.
             let (status, body) = ask("answer-tasks", &holder, false).await;
             assert_eq!((status, body["granted"].clone()), (StatusCode::OK, serde_json::json!(true)));
+            assert_eq!(crate::agent_tasks::times_asked(&holder), 1, "the page is heard: it is there");
             let (status, _) = ask("answer-calls", &holder, true).await;
             assert_eq!(status, StatusCode::OK);
         }
@@ -215,6 +278,7 @@ mod tests {
         assert_eq!((status, body["granted"].clone()), (StatusCode::OK, serde_json::json!(true)));
         ask("answer-calls", &holder, true).await;
         ask("answer-tasks", &holder, true).await;
+        assert_eq!(crate::agent_tasks::times_asked(&holder), 1, "letting go is not asking");
     }
 
     #[test]

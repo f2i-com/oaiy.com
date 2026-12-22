@@ -236,6 +236,34 @@ describe('an unsigned plugin in a developer build', () => {
   });
 });
 
+describe('what a plugin may do once it is trusted', () => {
+  it('is named before the person answers: OAIY’s gateway and its key, its addresses there, graphics memory', async () => {
+    const declared = { name: 'Fast Models', version: '1.0.0', capabilities: ['oaiy.api.route', 'oaiy.inference.llm', 'oaiy.gateway.call', 'oaiy.gpu.lease'] };
+    await render([{ ...held(UNSIGNED), id: 'fast', declared }]);
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    await act(async () => {
+      button('Trust this plugin')!.click();
+    });
+    const question = String(confirmSpy.mock.calls[0][0]);
+    expect(question).toContain('Trust the "Fast Models" plugin?');
+    expect(question).toContain('Use your OAIY models through the gateway, with its key');
+    expect(question).toContain("Add its own addresses to OAIY's gateway");
+    expect(question).toContain('Reserve graphics memory');
+    expect(question).not.toContain('oaiy.');
+    expect(question).not.toContain('microphone');
+    expect(m.trust).not.toHaveBeenCalled();
+  });
+
+  it('says nothing of a list for a plugin that asks for nothing', async () => {
+    await render([held(UNSIGNED)]);
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    await act(async () => {
+      button('Trust this plugin')!.click();
+    });
+    expect(confirmSpy.mock.calls[0][0]).not.toContain('It will be able to');
+  });
+});
+
 describe('installing a plugin that will not start until it is trusted', () => {
   it('says so, instead of "Click Start to run it"', async () => {
     await render([]);
