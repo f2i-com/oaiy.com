@@ -5,7 +5,7 @@
 ## From portrait to talking website
 
 1. Install the Windows ZIP from `dist/` in **Studio → Plugins → Install plugin (.zip)** and select **Open UI**. The default address is [Avatar Studio](http://127.0.0.1:8080/v1/avatars/ui/). If the gateway requires a key, enter it in Avatar Studio.
-2. For a new pack, install a generator in **Get models → Avatars**. Choose **LongCat Avatar**, **Vidu-S3** or **Automatic**, then select a model and a portrait. Create the pack. Generation uses the host GPU. **Free GPU VRAM** releases the worker after baking.
+2. For a new pack, install a generator in **Get models → Avatars**. Choose **LongCat Avatar**, **Vidu-S3** or **Automatic**, then select a model and a portrait. Create the pack. Generation uses the host GPU. **Free GPU VRAM** releases the worker after baking. The pack goes on being made when you close or reload the page, which shows it again when you come back, and **Cancel** beside the bar stops it.
 3. Select **Use** on a saved pack, or choose **Load File** for a local `.avpack`. Type a line and click **Speak**. The browser reads the pack and synthesizes speech locally. **Save to OAIY** explicitly imports a local file into the connected library.
 4. In **Embed**, select **Phoneme frames (.avpack)** and **Neural + SFX**, then download the ZIP. Extract it and serve the directory over HTTP or HTTPS. For a local check run `python -m http.server 8000` from the extracted folder and open `http://localhost:8000/`. The ZIP includes its own player, voice, license and demo page. It has no dependency on the Studio gateway.
 
@@ -83,9 +83,12 @@ Studio uses `plugin-data/avatar/config.json` for plugin-local overrides. The fol
   "models_dir": "D:/ai/models",
   "default_model": "longcat-video-avatar-q4_k_m",
   "device": 1,
-  "packs_dir": "packs"
+  "packs_dir": "packs",
+  "worker_idle_unload_secs": 300
 }
 ```
+
+The worker gives its GPU memory back when it has done nothing for `worker_idle_unload_secs` seconds (300 unless set). `0` keeps it loaded until something else asks for the GPU.
 
 Use the model ID from `GET /v1/avatars/models`. Paths in this file are relative to its directory. The plugin also reads legacy `media.avatar` settings. When upgrading, disable the old `vidu-s3-avatar` plugin to avoid duplicate routes. The new ID is `avatar`. The plugin reuses the old sibling data directory's config or packs if the corresponding new paths are absent. Explicit pack paths take precedence.
 
@@ -106,12 +109,16 @@ All paths below are relative to `/v1/avatars`. Send the gateway key as a bearer 
 }
 ```
 
-Send this body to `POST /packs?async=1` and poll `GET /packs/jobs/{id}` until completed. To use Vidu-S3 change `generator` to `vidu`, remove the LongCat settings, and optionally supply `references` or `use_refiner` when supported.
+Send this body to `POST /packs?async=1` and poll `GET /packs/jobs/{id}` until its `status` is `completed`, `failed` or `cancelled`. To use Vidu-S3 change `generator` to `vidu`, remove the LongCat settings, and optionally supply `references` or `use_refiner` when supported.
+
+Pictures and sound (`portrait`, `references`, `audio`) travel in the request, as a `data:` URL or as base64. A path to a file on the computer is refused.
 
 | Method and path | Purpose |
 |---|---|
 | `GET /models` | Current model IDs, generator, default, frame rate and missing files. |
 | `GET /packs`, `POST /packs` | List packs or bake one. Omit `async` to wait for the result. |
+| `GET /packs/jobs`, `GET /packs/jobs/{id}` | The latest pack jobs, or one: its `status`, `stage` and `elapsed_secs`. |
+| `DELETE /packs/jobs/{id}` | Cancel a queued or running job. Nothing of it is saved. A job that has ended answers `409`. |
 | `POST /packs/import` | Save an uploaded pack from `data_b64` and an optional `name`. |
 | `GET /packs/{id}/bundle` | Download the frame pack. Add `?download=1` to save it as a file. |
 | `GET /packs/{id}/embed-bundle` | Download the static website. Defaults to `format=avpack&voice_mode=neural`. |
@@ -125,19 +132,20 @@ Send this body to `POST /packs?async=1` and poll `GET /packs/jobs/{id}` until co
 | `POST /sessions/{id}/chat` | Send messages to an OAIY LLM and queue sentence-level speech. |
 | `POST /sessions/{id}/interrupt` | Stop queued speech and return to idle. |
 | `POST /sessions/{id}/mode`, `/prompt`, `/references` | Switch a live session between Smart Idle and Live, update direction or provide Vidu references. |
-| `POST /generations` | Queue an MP4 clip using a portrait, generator and `audio` or `text`. Supplied audio takes precedence. With text only, the duration follows the synthesized speech unless `seconds` is specified. |
+| `POST /generations` | Queue an MP4 clip using a portrait, generator and `audio` or `text`. Supplied audio takes precedence. With text only, the duration follows the synthesized speech unless `seconds` is specified. Answers `409` while a live session has the GPU. |
 | `GET /generations/{id}`, `GET /generations/{id}/content` | Poll the job and fetch its MP4. |
-| `POST /unload` | Release the idle GPU worker. |
+| `POST /unload` | Release the idle GPU worker. Answers `409` and says why while a live session, a pack or a clip needs it. |
 
 ## Verification
 
-Run from the OAIY root. The browser smoke test requires Python Playwright with Chromium. It installs the ZIP in a temporary Studio with a gateway key, checks the catalog and both generator requests, imports a synthetic frame pack and verifies local and server speech. It then stops Studio and tests both a local file and the static export with GPU acceleration disabled. Rendering a new portrait requires a separate test with the model weights.
+Run from the OAIY root. The browser smoke test requires Python Playwright with Chromium. It installs the ZIP in a temporary Studio with a gateway key, checks the catalog and both generator requests, imports a synthetic frame pack and verifies local and server speech. It then stops Studio and tests both a local file and the static export with GPU acceleration disabled. Rendering a new portrait requires a separate test with the model weights. `browser_packs.py` checks making, cancelling and deleting packs in the page against a stand-in gateway, and needs only Playwright.
 
 ```powershell
 cargo build -p oaiy-studio
 cargo test -p oaiy-studio
 cargo test --manifest-path plugins/avatar/src/Cargo.toml --workspace --locked
 node --test examples/avatar-studio/tests/*.test.mjs
+python examples/avatar-studio/tests/browser_packs.py
 .\scripts\build-avatar-plugin.ps1
 python examples/avatar-studio/tests/browser_smoke.py
 ```

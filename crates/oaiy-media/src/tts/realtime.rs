@@ -8,10 +8,12 @@
 use crate::tts::webgpu::codec::{StreamState, WgpuCodec};
 use crate::tts::webgpu::{FramesEnd, WgpuTalker};
 use candle_core::{Device, Result};
+use oaiy_engine::json::Json;
 use oaiy_tts::codec::SAMPLE_RATE;
 use oaiy_tts::talker::FRAMES_PER_SECOND;
 use oaiy_tts::voice::Voice;
 use oaiy_tts::{clone, Finish, LeadIn, SpeakOptions, SpeakReport};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -432,8 +434,6 @@ impl WgpuTts {
 ///   synthesis on the very next 12 Hz codec frame)
 /// - `unload`, `ping`
 pub fn serve_tts() -> Result<()> {
-    use oaiy_engine::json::Json;
-    use std::collections::HashMap;
     use std::io::{BufRead, Write};
     use std::sync::atomic::AtomicU64;
     use std::sync::Arc;
@@ -492,7 +492,7 @@ pub fn serve_tts() -> Result<()> {
 
     let mut loaded: Option<(PathBuf, usize, WgpuTts)> = None;
     let mut clone_cache: HashMap<(u64, String), CachedClone> = HashMap::new();
-    let mut voice_file_cache: HashMap<PathBuf, Voice> = HashMap::new();
+    let mut voice_files = VoiceFiles::default();
 
     let mut out = std::io::stdout().lock();
     let mut send = |j: &Json| -> Result<()> {
@@ -555,10 +555,7 @@ pub fn serve_tts() -> Result<()> {
                     ("ok", Json::Bool(true)),
                     ("loaded", Json::Bool(true)),
                 ]))?,
-                Err(e) => send(&Json::obj([
-                    ("event", Json::str("error")),
-                    ("error", Json::str(e.to_string())),
-                ]))?,
+                Err(e) => send(&failed(&e, true))?,
             }
             continue;
         }
@@ -586,6 +583,7 @@ pub fn serve_tts() -> Result<()> {
             cancel.store(true, Ordering::SeqCst);
         }
 
+        let not_loaded = std::cell::Cell::new(false);
         let res: Result<SpeakReport> = (|| {
             let model_dir = req
                 .get("model_dir")
@@ -619,7 +617,7 @@ pub fn serve_tts() -> Result<()> {
                 // Drop old model first so VRAM never doubles when switching between VoiceDesign and Base.
                 loaded = None;
                 clone_cache.clear();
-                let mut tts = WgpuTts::load_any(&model_dir, device)?;
+                let mut tts = WgpuTts::load_any(&model_dir, device).inspect_err(|_| not_loaded.set(true))?;
                 tts.ffmpeg = ffmpeg.clone();
                 loaded = Some((model_dir.clone(), device, tts));
             }
@@ -627,6 +625,7 @@ pub fn serve_tts() -> Result<()> {
             tts.ffmpeg = ffmpeg;
             tts.options.language = if language.is_empty() { "auto".into() } else { language };
             tts.options.sampling.seed = seed;
+            tts.options.max_seconds = req.get("max_seconds").and_then(Json::as_f64).unwrap_or_else(|| SpeakOptions::default().max_seconds).clamp(1., 600.);
             tts.options.trim_leading_silence = true;
 
             let cancel_ref = &cancel;
@@ -686,16 +685,7 @@ pub fn serve_tts() -> Result<()> {
                     }
                 }
             } else if let Some(vf) = req.get("voice_file").and_then(Json::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                let p = PathBuf::from(vf);
-                if !voice_file_cache.contains_key(&p) {
-                    let bytes = std::fs::read(&p).map_err(|e| err(format!("voice file {vf}: {e}")))?;
-                    let v = Voice::from_json(&Json::parse(&bytes).map_err(|e| err(format!("voice file {vf}: {e}")))?).map_err(err)?;
-                    if voice_file_cache.len() >= 16 {
-                        voice_file_cache.clear();
-                    }
-                    voice_file_cache.insert(p.clone(), v);
-                }
-                let v = voice_file_cache.get(&p).expect("cached above").clone();
+                let v = voice_files.open(Path::new(vf))?;
                 tts.speak(text, &v, cancel_ref, emit_pcm)
             } else {
                 let instructions = req.get("instructions").and_then(Json::as_str).unwrap_or("");
@@ -717,15 +707,42 @@ pub fn serve_tts() -> Result<()> {
                     ("total_ms", Json::Int((report.total_seconds * 1000.0).round() as i64)),
                 ]))?;
             }
-            Err(e) => {
-                send(&Json::obj([
-                    ("event", Json::str("error")),
-                    ("error", Json::str(e.to_string())),
-                ]))?;
-            }
+            Err(e) => send(&failed(&e, not_loaded.get()))?,
         }
     }
     Ok(())
+}
+
+/// A request that failed, for the studio: where the model could not be loaded it says so (`stage`), as that is not the
+/// request's fault and another try may do.
+fn failed(e: &candle_core::Error, loading: bool) -> Json {
+    let mut fields = vec![("event", Json::str("error")), ("error", Json::str(e.to_string()))];
+    if loading {
+        fields.push(("stage", Json::str("load")));
+    }
+    Json::obj(fields)
+}
+
+/// The saved voices spoken lately, by what their files hold: a voice made again under the same name keeps its path, and
+/// one sent with each request comes in a new file every time.
+#[derive(Default)]
+struct VoiceFiles(HashMap<u64, Voice>);
+
+impl VoiceFiles {
+    fn open(&mut self, path: &Path) -> Result<Voice> {
+        let bad = |e: String| err(format!("voice file {}: {e}", path.display()));
+        let bytes = std::fs::read(path).map_err(|e| bad(e.to_string()))?;
+        let key = hash_bytes(&bytes);
+        if let Some(voice) = self.0.get(&key) {
+            return Ok(voice.clone());
+        }
+        let voice = Voice::from_json(&Json::parse(&bytes).map_err(|e| bad(e.to_string()))?).map_err(bad)?;
+        if self.0.len() >= 16 {
+            self.0.clear();
+        }
+        self.0.insert(key, voice.clone());
+        Ok(voice)
+    }
 }
 
 fn hash_bytes(bytes: &[u8]) -> u64 {
@@ -847,6 +864,25 @@ impl<'a> Stream<'a> {
 mod tests {
     use super::*;
     use oaiy_tts::codec::LEFT_CONTEXT;
+
+    /// A saved voice made again (`replace`) keeps its file's name, and is spoken as it is now.
+    #[test]
+    fn a_voice_made_again_under_the_same_name_is_the_new_one() {
+        let path = std::env::temp_dir().join(format!("oaiy-tts-voice-{}.json", std::process::id()));
+        let write = |code: u32| {
+            let voice = Voice { name: "Gary".into(), description: String::new(), language: "english".into(), ref_text: "hi".into(), ref_codes: vec![[code; 16]], speaker: Vec::new() };
+            voice.save(&path).unwrap();
+        };
+        let mut voices = VoiceFiles::default();
+        write(5);
+        assert_eq!(voices.open(&path).unwrap().ref_codes, [[5; 16]]);
+        assert_eq!(voices.open(&path).unwrap().ref_codes, [[5; 16]]);
+        assert_eq!(voices.0.len(), 1);
+        write(7);
+        assert_eq!(voices.open(&path).unwrap().ref_codes, [[7; 16]]);
+        std::fs::remove_file(&path).unwrap();
+        assert!(voices.open(&path).is_err(), "a voice that was deleted is not spoken from memory");
+    }
 
     /// A server loads the engine on one thread and speaks on another.
     #[test]

@@ -725,7 +725,7 @@ textarea { resize: vertical; width: 100%; }
   gap: 8px;
   font-size: 12px;
 }
-.progress-head span { color: var(--muted); }
+.progress-head span { color: var(--muted); flex: 1; }
 .progress-head strong { color: var(--accent); font-variant-numeric: tabular-nums; }
 .progress-track {
   height: 7px;
@@ -740,6 +740,12 @@ textarea { resize: vertical; width: 100%; }
   border-radius: 999px;
   transition: width 0.35s ease;
 }
+/* The longest step, on the GPU, says nothing of how far it is: the bar shows only that it goes on. */
+.progress-wrap.working .progress-fill { animation: progress-working 1.6s ease-in-out infinite alternate; }
+@keyframes progress-working { to { opacity: 0.45; } }
+@media (prefers-reduced-motion: reduce) {
+  .progress-wrap.working .progress-fill { animation: none; }
+}
 .pack-row {
   grid-template-columns: 52px minmax(0, 1fr);
   grid-template-rows: auto auto;
@@ -752,6 +758,8 @@ textarea { resize: vertical; width: 100%; }
   grid-column: 2;
   flex-wrap: wrap;
 }
+/* "Delete?" takes the place of the small x and the button beside it, so it is asked under the pointer. */
+.pack-row .pack-actions:has([data-pack-delete].danger) [data-pack-download] { display: none !important; }
 .embed-preview-box {
   width: 100%;
   aspect-ratio: 16 / 9;

@@ -12,6 +12,8 @@
 mod api;
 mod detect;
 mod engine;
+#[cfg(test)]
+mod lifecycle_tests;
 mod pack;
 mod util;
 
@@ -169,10 +171,10 @@ fn handle_connector(mgr: &Arc<AvatarManager>, params: &Json) -> Result<Json, Str
             ("data", mgr.list_packs("http://127.0.0.1:8080")),
         ])),
         "avatar.unload" => {
-            let unloaded = mgr.unload_gpu_worker();
+            mgr.unload_gpu_worker(api::UNLOAD_WAIT)?;
             Ok(Json::obj([
                 ("ok", Json::Bool(true)),
-                ("data", Json::obj([("unloaded", Json::Bool(unloaded))])),
+                ("data", Json::obj([("unloaded", Json::Bool(true))])),
             ]))
         }
         other => Err(format!("unknown connector command {other:?}")),
@@ -206,6 +208,7 @@ fn main() {
                     .or_else(|| json_str_field(&params, "httpToken"))
                     .unwrap_or_default();
                 let m = build_manager(&params);
+                m.watch_idle_worker(std::time::Duration::from_secs(5));
                 let res = spawn_http_server(Arc::clone(&m), token, Arc::clone(&stop))
                     .map_err(|e| format!("failed to bind plugin HTTP server: {e}"))
                     .map(|addr| {
@@ -274,7 +277,6 @@ fn main() {
         let _ = std::net::TcpStream::connect(addr);
     }
     if let Some(m) = mgr {
-        m.unload_gpu_worker();
         m.shutdown();
     }
 }

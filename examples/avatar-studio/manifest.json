@@ -10,6 +10,7 @@
     "ui": ["index.html", "embed/index.html"],
     "logic": [
       "transport.js",
+      "pack-actions.js",
       "audio-player.js",
       "pack-player.js",
       "speech-motion.js",

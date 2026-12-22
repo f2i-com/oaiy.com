@@ -49,7 +49,7 @@ export class LocalOaiyTransport {
     }
     if (!res.ok) {
       const msg = data?.error?.message || data?.message || `HTTP ${res.status}`;
-      throw new Error(msg);
+      throw Object.assign(new Error(msg), { status: res.status });
     }
     return data;
   }
@@ -138,6 +138,14 @@ export class LocalOaiyTransport {
 
   async getPackJob(jobId) {
     return this.requestJson(`/v1/avatars/packs/jobs/${encodeURIComponent(jobId)}`);
+  }
+
+  async listPackJobs() {
+    return this.requestJson("/v1/avatars/packs/jobs");
+  }
+
+  async cancelPackJob(jobId) {
+    return this.requestJson(`/v1/avatars/packs/jobs/${encodeURIComponent(jobId)}`, { method: "DELETE" });
   }
 
   async importPack(payload) {

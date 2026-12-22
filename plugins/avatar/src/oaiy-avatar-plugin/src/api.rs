@@ -17,6 +17,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const UPSTREAM_READ: Duration = Duration::from_secs(30 * 60);
+/// How long an unload waits for a short command to end. A bake runs for minutes, and OAIY asks this on its way
+/// to starting something else, so a longer wait only delays the same answer.
+pub const UNLOAD_WAIT: Duration = Duration::from_millis(300);
 
 struct Reply {
     status: u16,
@@ -122,15 +125,17 @@ pub fn handle_request(
             )
         }
         ("POST", "/internal/unload") => {
-            let unloaded = mgr.unload_gpu_worker();
-            json_reply(
-                w,
-                200,
-                &Json::obj([
-                    ("ok", Json::Bool(true)),
-                    ("unloaded", Json::Bool(unloaded)),
+            // OAIY reads the answer, not the status: busy is an answer here.
+            let reply = match mgr.unload_gpu_worker(UNLOAD_WAIT) {
+                Ok(()) => Json::obj([("ok", Json::Bool(true)), ("unloaded", Json::Bool(true))]),
+                Err(why) => Json::obj([
+                    ("ok", Json::Bool(false)),
+                    ("unloaded", Json::Bool(false)),
+                    ("busy", Json::Bool(true)),
+                    ("error", Json::str(why)),
                 ]),
-            )
+            };
+            json_reply(w, 200, &reply)
         }
         _ => {
             let rest = if route == "/v1/avatars" {
@@ -192,14 +197,14 @@ fn avatars_openai(
             serve_plugin_ui_file(mgr, w, &rel)
         }
         ("POST", ["unload"]) => {
-            let unloaded = mgr.unload_gpu_worker();
-            json_reply(
+            send(
                 w,
-                200,
-                &Json::obj([
-                    ("ok", Json::Bool(true)),
-                    ("unloaded", Json::Bool(unloaded)),
-                ]),
+                mgr.unload_gpu_worker(UNLOAD_WAIT)
+                    .map(|()| Reply {
+                        status: 200,
+                        body: Json::obj([("ok", Json::Bool(true)), ("unloaded", Json::Bool(true))]),
+                    })
+                    .map_err(|why| fail(409, why)),
             )
         }
         ("GET", ["packs"]) => json_reply(w, 200, &mgr.list_packs(&base)),
@@ -209,6 +214,12 @@ fn avatars_openai(
             mgr.get_bake_pack_job(job_id, &base)
                 .map(|j| Reply { status: 200, body: j })
                 .ok_or_else(|| fail(404, format!("no avatar pack job {job_id}"))),
+        ),
+        ("DELETE", ["packs", "jobs", job_id]) => send(
+            w,
+            mgr.cancel_bake_pack_job(job_id, &base)
+                .map(|j| Reply { status: 200, body: j })
+                .map_err(|(s, m)| fail(s, m)),
         ),
         ("POST", ["packs", "import"]) => send(
             w,
@@ -415,7 +426,7 @@ fn avatars_openai(
             }
         }
         ("POST", ["sessions", id, "speak"]) => {
-            send(w, parse_body(req).and_then(|b| avatar_speak(mgr, id, &b)))
+            send(w, parse_body(req).and_then(|b| avatar_speak(mgr, id, &b, trusted)))
         }
         ("POST", ["sessions", id, "chat"]) => {
             let caller = w.try_clone().ok();
@@ -449,7 +460,7 @@ fn avatars_openai(
                     .filter_map(Json::as_str)
                     .map(String::from)
                     .collect();
-                mgr.set_references(id, refs)
+                mgr.set_references(id, refs, trusted)
                     .map(|j| Reply { status: 200, body: j })
                     .map_err(|(s, m)| fail(s, m))
             }),
@@ -547,7 +558,7 @@ fn serve_static_file(w: &mut TcpStream, path: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-fn avatar_speak(mgr: &Arc<AvatarManager>, id: &str, body: &Json) -> Result<Reply, Reply> {
+fn avatar_speak(mgr: &Arc<AvatarManager>, id: &str, body: &Json, trusted: bool) -> Result<Reply, Reply> {
     if let Some(p) = body
         .get("prompt")
         .and_then(Json::as_str)
@@ -557,7 +568,7 @@ fn avatar_speak(mgr: &Arc<AvatarManager>, id: &str, body: &Json) -> Result<Reply
     }
     if let Some(arr) = body.get("references").and_then(Json::as_array) {
         let refs: Vec<String> = arr.iter().filter_map(Json::as_str).map(String::from).collect();
-        mgr.set_references(id, refs).map_err(|(s, m)| fail(s, m))?;
+        mgr.set_references(id, refs, trusted).map_err(|(s, m)| fail(s, m))?;
     }
     let ffmpeg = mgr.env.ffmpeg_bin();
 
@@ -978,6 +989,7 @@ fn serve_plugin_ui_file(mgr: &Arc<AvatarManager>, w: &mut TcpStream, asset: &str
         ("audio-player.js", "text/javascript; charset=utf-8"),
         ("tts-engine.js", "text/javascript; charset=utf-8"),
         ("transport.js", "text/javascript; charset=utf-8"),
+        ("pack-actions.js", "text/javascript; charset=utf-8"),
         ("icon.svg", "image/svg+xml"),
         ("manifest.json", "application/json; charset=utf-8"),
         ("permission.json", "application/json; charset=utf-8"),

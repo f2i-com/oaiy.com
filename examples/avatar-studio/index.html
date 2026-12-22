@@ -252,8 +252,9 @@
           <!-- Live Async Bake Progress Bar -->
           <div id="bake-progress-wrap" class="progress-wrap" hidden>
             <div class="progress-head">
-              <span id="bake-stage-text">Preparing…</span>
-              <strong id="bake-pct-text">0%</strong>
+              <span id="bake-stage-text" role="status">Preparing…</span>
+              <strong id="bake-elapsed-text"></strong>
+              <button id="bake-cancel-btn" class="btn ghost small" type="button" hidden>Cancel</button>
             </div>
             <div class="progress-track">
               <div id="bake-progress-fill" class="progress-fill" style="width:0%"></div>

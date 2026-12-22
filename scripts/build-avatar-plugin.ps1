@@ -72,6 +72,7 @@ $UiFiles = @(
     "index.html",
     "style.css",
     "transport.js",
+    "pack-actions.js",
     "audio-player.js",
     "pack-player.js",
     "speech-motion.js",

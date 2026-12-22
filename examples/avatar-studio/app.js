@@ -1,4 +1,5 @@
 import { createTransport } from "./transport.js";
+import { confirmByPressingTwice, followPackJob, formatElapsed, unfinishedPackJob } from "./pack-actions.js";
 import { PcmStreamPlayer, encodeWavMonoPcm16, bytesToBase64 } from "./audio-player.js";
 import { ClientAvatarPackPlayer } from "./pack-player.js";
 import { ClientAvatarMicroPlayer } from "./avatar-micro-player.js";
@@ -29,6 +30,7 @@ const state = {
   packs: [],
   selectedPackId: "",
   bakingPack: false,
+  bakeJobId: "", // the pack job shown beside its Cancel button
   background: { kind: "original", id: "studio-dark", color: "#1e293b", imageSrc: "", blurPx: 4 },
   generatingBg: false,
   cropFocus: 0.25,
@@ -224,6 +226,9 @@ async function connect() {
     refreshEmbedUi();
     setPill($("#conn-pill"), "Connected", "on");
     toast("Connected to OAIY Studio");
+
+    // An avatar being made goes on in the plugin when the page is closed or loaded again.
+    resumePackJobs();
 
     // Auto-load the newest saved Zero-GPU avatar pack on first connect so the stage is immediately alive!
     if (!state.autoLoadedInitial && !isStageReady() && state.packs.length > 0) {
@@ -445,7 +450,7 @@ function renderPacksList() {
           ${isV4 ? `<button type="button" class="btn ghost small" data-pack-embed="${escapeAttr(p.id)}" title="Embed this avatar on any website with tts.computer">Embed</button>` : ""}
           <button type="button" class="btn ghost small" data-pack-visemes="${escapeAttr(p.id)}" title="${isV4 ? "Inspect multi-pose full-frame contact sheet" : `Inspect all ${totalPos} baked mouth positions`}">${isV4 ? "Poses" : "Visemes"}</button>
           <a class="btn ghost small" href="${escapeAttr(dlUrl)}" download="${escapeAttr(p.id)}.avpack" data-pack-download="${escapeAttr(p.id)}" title="Download compact .avpack (${escapeAttr(String(p.size_mb ?? "?"))} MB)" style="text-decoration:none;display:inline-flex;align-items:center">↓</a>
-          <button type="button" class="btn ghost small" data-pack-delete="${escapeAttr(p.id)}" title="Delete pack">×</button>
+          <button type="button" class="btn ghost small" data-pack-delete="${escapeAttr(p.id)}" title="Delete pack" aria-label="Delete ${escapeAttr(p.name)}">×</button>
         </div>
       </div>`;
     })
@@ -499,8 +504,7 @@ function renderPacksList() {
     });
   });
   box.querySelectorAll("[data-pack-delete]").forEach((btn) => {
-    btn.addEventListener("click", async (e) => {
-      if (typeof e?.stopPropagation === "function") e.stopPropagation();
+    confirmByPressingTwice(btn, async () => {
       const pid = btn.dataset.packDelete;
       if (!state.transport) return;
       try {
@@ -756,9 +760,99 @@ $("#instant-photo-btn")?.addEventListener("click", () => {
 
 $("#bake-transparent")?.addEventListener("change", () => updateRenderModeUi());
 
+/** How a pack job goes, beside its Cancel button; `null`: nothing is being made any more. */
+function showBakeProgress(job, { stage = job?.stage || "Creating avatar…" } = {}) {
+  const wrap = $("#bake-progress-wrap");
+  const elapsed = job ? formatElapsed(job.elapsed_secs) : "";
+  state.bakeJobId = job?.id || "";
+  wrap.classList.toggle("working", Boolean(job));
+  $("#bake-cancel-btn").hidden = !state.bakeJobId;
+  $("#bake-elapsed-text").textContent = elapsed;
+  if (!job) return;
+  wrap.hidden = false;
+  // (written only as it changes: a screen reader says it each time it is)
+  if ($("#bake-stage-text").textContent !== stage) $("#bake-stage-text").textContent = stage;
+  $("#bake-progress-fill").style.width = `${Math.max(0, Math.min(100, Math.round(job.progress || 0)))}%`;
+  $("#bake-pack-btn").textContent = `Creating avatar… ${elapsed}`;
+}
+
+/** Follow `job` to its end with its progress shown: the pack it made, or null where it was cancelled. */
+async function packFromJob(transport, job) {
+  $("#bake-cancel-btn").disabled = false;
+  const ended = await followPackJob(transport, job, {
+    onProgress: (now) => showBakeProgress(now),
+    onReconnecting: (last) => showBakeProgress(last, { stage: "Reconnecting to OAIY…" }),
+  });
+  if (ended.status === "cancelled") return null;
+  if (ended.status !== "completed" || !ended.pack) throw new Error(ended.error || "Avatar Pack job failed");
+  return ended.pack;
+}
+
+/** The bar's last word, and the page ready for another pack. */
+function endBake(words, { full = false } = {}) {
+  showBakeProgress(null);
+  $("#bake-stage-text").textContent = words;
+  $("#bake-progress-fill").style.width = full ? "100%" : "0%";
+  state.bakingPack = false;
+  updateRenderModeUi();
+  setTimeout(() => { if (!state.bakingPack) $("#bake-progress-wrap").hidden = true; }, 3500);
+}
+
+function showBakeError(err) {
+  const words = err.lost ? err.message : `Pack creation failed: ${err.message}`;
+  $("#setup-note").textContent = words;
+  endBake(words);
+  toast(words, true);
+}
+
+function showBakeCancelled() {
+  $("#setup-note").textContent = "Avatar cancelled. Nothing was saved.";
+  endBake("Cancelled");
+}
+
+$("#bake-cancel-btn").addEventListener("click", async () => {
+  if (!state.bakeJobId || !state.transport) return;
+  $("#bake-cancel-btn").disabled = true;
+  try {
+    // (the job's next check finds it cancelled)
+    await state.transport.cancelPackJob(state.bakeJobId);
+  } catch (err) {
+    $("#bake-cancel-btn").disabled = false;
+    toast(`Could not cancel: ${err.message}`, true);
+  }
+});
+
+/** Show the packs the plugin is still making, one after another, as the page connects. */
+async function resumePackJobs() {
+  const transport = state.transport;
+  if (state.bakingPack) return;
+  let job = await unfinishedPackJob(transport);
+  // (one may have been started here meanwhile)
+  while (job && !state.bakingPack) {
+    state.bakingPack = true;
+    updateRenderModeUi();
+    try {
+      const pack = await packFromJob(transport, job);
+      if (!pack) {
+        showBakeCancelled();
+      } else {
+        await refreshPacks();
+        endBake("Avatar Pack ready!", { full: true });
+        $("#setup-note").textContent = `"${pack.name}" is ready. Select Use on it to talk to it.`;
+        toast(`Avatar "${pack.name}" is ready`);
+      }
+    } catch (err) {
+      showBakeError(err);
+      if (err.lost) return;
+    }
+    job = await unfinishedPackJob(transport);
+  }
+}
+
 $("#bake-pack-btn")?.addEventListener("click", async () => {
   if (!state.transport) return toast("Connect to OAIY first", true);
   if (!state.portraitDataUrl) return toast("Upload or generate a portrait image first", true);
+  const transport = state.transport;
 
   const payload = {
     ...generationOptions(),
@@ -771,48 +865,13 @@ $("#bake-pack-btn")?.addEventListener("click", async () => {
 
   state.bakingPack = true;
   updateRenderModeUi();
-  const progWrap = $("#bake-progress-wrap");
-  const progFill = $("#bake-progress-fill");
-  const stageEl = $("#bake-stage-text");
-  const pctEl = $("#bake-pct-text");
-  if (progWrap) progWrap.hidden = false;
-  const setProg = (stage, pct) => {
-    const clamped = Math.max(0, Math.min(100, Math.round(pct)));
-    if (stageEl) stageEl.textContent = stage;
-    if (pctEl) pctEl.textContent = `${clamped}%`;
-    if (progFill) progFill.style.width = `${clamped}%`;
-  };
-  const bakeStart = Date.now();
-  setProg("Submitting Avatar Pack job…", 4);
+  showBakeProgress({ elapsed_secs: 0, progress: 0 }, { stage: "Sending the portrait…" });
 
   try {
-    let pack = null;
     // Use async job queue (`POST /v1/avatars/packs?async=1`) with live stage progress (zero timeout risk!).
-    const job = await state.transport.bakePackAsync(payload);
-    if (job?.object === "avatar.pack.job" && job.id) {
-      let cur = job;
-      while (cur.status === "queued" || cur.status === "running") {
-        const sec = Math.floor((Date.now() - bakeStart) / 1000);
-        // Gently advance progress bar smoothly within the GPU baking phase so it feels alive.
-        let displayPct = cur.progress || 5;
-        if (displayPct >= 35 && displayPct < 88) {
-          displayPct = Math.min(88, 35 + Math.floor((sec / 240) * 53));
-        }
-        $("#bake-pack-btn").textContent = `Creating Avatar Pack… ${sec}s`;
-        setProg(`${cur.stage || "Baking…"} (${sec}s)`, displayPct);
-        $("#setup-note").textContent = `${cur.stage || "Baking Avatar Pack…"} (${sec}s elapsed)`;
-        await new Promise((r) => setTimeout(r, 1200));
-        cur = await state.transport.getPackJob(job.id);
-      }
-      if (cur.status !== "completed" || !cur.pack) {
-        throw new Error(cur.error || "Avatar Pack job failed");
-      }
-      pack = cur.pack;
-      setProg("Avatar Pack & Micro-Model ready!", 100);
-    } else {
-      pack = job;
-      setProg("Avatar Pack ready!", 100);
-    }
+    const job = await transport.bakePackAsync(payload);
+    const pack = job?.object === "avatar.pack.job" ? await packFromJob(transport, job) : job;
+    if (!pack) return showBakeCancelled();
 
     $("#pack-name").value = "";
     state.selectedPackId = pack.id;
@@ -821,20 +880,12 @@ $("#bake-pack-btn")?.addEventListener("click", async () => {
     await refreshPacks();
     showPackVisemesPreview(pack);
     const isAlpha = Boolean(pack.transparent || pack.codec === "webp_alpha");
+    endBake("Avatar Pack & Micro-Model ready!", { full: true });
     $("#setup-note").textContent = `Created "${pack.name}" (${pack.width}×${pack.height}, ${isAlpha ? "Transparent RGBA " : ""}${pack.pose_count} poses, ${pack.pool_frame_count} frames, ${pack.size_mb} MB in ${(pack.bake_ms / 1000).toFixed(1)}s) — ready to talk or embed!`;
     toast(`Avatar "${pack.name}" ready (${pack.size_mb} MB) — ready to use or embed!`);
-    state.bakingPack = false;
-    updateRenderModeUi();
     await launchSavedPack(pack.id);
-    return;
   } catch (err) {
-    $("#setup-note").textContent = `Pack creation failed: ${err.message}`;
-    setProg(`Failed: ${err.message}`, 0);
-    toast(`Pack creation failed: ${err.message}`, true);
-  } finally {
-    state.bakingPack = false;
-    updateRenderModeUi();
-    setTimeout(() => { if (!state.bakingPack && progWrap) progWrap.hidden = true; }, 3500);
+    showBakeError(err);
   }
 });
 

@@ -288,4 +288,5 @@ const server = http.createServer((req, res) => {
 server.listen(PORT, "127.0.0.1", () => {
   console.log(`OAIY Avatar Studio (SoftN v2 Container) listening at http://127.0.0.1:${server.address().port}/`);
   console.log(`SoftN runtime: ${RUNTIME_DIR}`);
+  console.log(`To let this page call OAIY, add "http://127.0.0.1:${server.address().port}" to gateway.cors_origins in OAIY's settings file while you develop.`);
 });

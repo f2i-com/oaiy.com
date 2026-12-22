@@ -15,7 +15,7 @@ The script fetches and verifies the MediaPipe face landmark model if needed, bui
 ## Create and play an avatar
 
 1. In **Get models → Avatars**, install a LongCat Avatar or Vidu-S3 model.
-2. In **Plugins → Avatar → Open UI**, choose a portrait, generator and model. Create the pack once on the GPU host.
+2. In **Plugins → Avatar → Open UI**, choose a portrait, generator and model. Create the pack once on the GPU host. You can close the page meanwhile, or press **Cancel** to stop.
 3. Select **Use** and type a line. The browser plays saved frames in sync with TTS.computer v1.6.0 on the CPU.
 4. To use the avatar without Studio, select **Embed → Phoneme frames (.avpack)** and download the static website bundle. Serve the extracted files over HTTP or HTTPS.
 

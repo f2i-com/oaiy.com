@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -110,7 +110,7 @@ pub fn avatar_clip_request(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or("portrait (or image / input_reference) is required")?;
-    check_media_ref(portrait, allow_local, "portrait")?;
+    let portrait = media_ref(portrait, allow_local, "portrait")?;
 
     let prompt = body
         .get("prompt")
@@ -135,7 +135,7 @@ pub fn avatar_clip_request(
     };
     req_fields.push(("kind".into(), Json::str("avatar")));
     req_fields.push(("model".into(), Json::str(&resolved.name)));
-    req_fields.push(("portrait".into(), Json::str(portrait)));
+    req_fields.push(("portrait".into(), Json::str(&portrait)));
     req_fields.push(("prompt".into(), Json::str(prompt)));
     req_fields.push(("output_dir".into(), Json::str(output_dir.to_string_lossy().into_owned())));
     req_fields.push(("width".into(), Json::Int(w as i64)));
@@ -148,8 +148,7 @@ pub fn avatar_clip_request(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        check_media_ref(audio, allow_local, "audio")?;
-        req_fields.push(("audio".into(), Json::str(audio)));
+        req_fields.push(("audio".into(), Json::str(media_ref(audio, allow_local, "audio")?)));
     } else if let Some(text) = body.get("text").and_then(Json::as_str).map(str::trim).filter(|s| !s.is_empty()) {
         let engine = str_or(body, "tts_engine", "").trim();
         if !engine.is_empty() && !engine.eq_ignore_ascii_case("tts_computer") {
@@ -174,15 +173,9 @@ pub fn avatar_clip_request(
         .or_else(|| body.get("images"))
         .and_then(Json::as_array)
     {
-        let mut clean = Vec::new();
-        for r in refs.iter().take(MAX_REFERENCES) {
-            if let Some(s) = r.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                check_media_ref(s, allow_local, "reference")?;
-                clean.push(Json::str(s));
-            }
-        }
+        let clean = reference_refs(refs.iter().filter_map(Json::as_str), allow_local)?;
         if !clean.is_empty() {
-            req_fields.push(("references".into(), Json::Arr(clean)));
+            req_fields.push(("references".into(), Json::Arr(clean.iter().map(Json::str).collect())));
         }
     }
 
@@ -190,27 +183,39 @@ pub fn avatar_clip_request(
     Ok((resolved.worker_bin, Json::Obj(req_fields), resolved.name, size_label, duration))
 }
 
-fn check_media_ref(s: &str, allow_local: bool, field: &str) -> Result<(), String> {
-    if s.starts_with("data:") {
-        return Ok(());
-    }
+/// What the worker may be handed for the picture or sound `s`. The worker opens any text that names a file, so a
+/// caller who may not name files only gets through what carries its own bytes, and always as a data: URL.
+fn media_ref(s: &str, allow_local: bool, field: &str) -> Result<String, String> {
     if allow_local {
-        return Ok(());
+        return Ok(s.to_string());
     }
-    // Untrusted gateway callers must pass data: URLs or raw base64 (never arbitrary local file paths!).
-    if s.contains('/') || s.contains('\\') || s.contains(':') || s.starts_with('.') {
-        // Distinguish raw base64 (which contains `/`) from filesystem paths by checking length & prefix.
-        let looks_like_path = s.len() < 512
-            && (s.starts_with('/')
-                || s.starts_with('\\')
-                || s.starts_with('.')
-                || s.as_bytes().get(1) == Some(&b':')
-                || s.contains('\\'));
-        if looks_like_path {
-            return Err(format!("{field}: send a data: URL (local file paths are allowed only from the Studio UI)"));
-        }
+    let inline = match s.strip_prefix("data:") {
+        Some(rest) => rest.split_once(";base64,").map(|(_, b64)| b64),
+        None => Some(s),
+    };
+    let bytes = inline
+        .and_then(|b64| base64_decode(b64).ok())
+        .filter(|b| !b.is_empty())
+        .ok_or_else(|| format!("{field}: send a data: URL with base64 (local file paths are allowed only from the Studio UI)"))?;
+    if s.starts_with("data:") {
+        return Ok(s.to_string());
     }
-    Ok(())
+    let mime = match bytes.as_slice() {
+        [0x89, b'P', b'N', b'G', ..] => "image/png",
+        [0xff, 0xd8, ..] => "image/jpeg",
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => "image/webp",
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'A', b'V', b'E', ..] => "audio/wav",
+        _ => "application/octet-stream",
+    };
+    Ok(format!("data:{mime};base64,{}", base64_encode(&bytes)))
+}
+
+fn reference_refs<'a>(refs: impl Iterator<Item = &'a str>, allow_local: bool) -> Result<Vec<String>, String> {
+    refs.take(MAX_REFERENCES)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| media_ref(s, allow_local, "reference"))
+        .collect()
 }
 
 fn parse_size_or_default(body: &Json, def_w: usize, def_h: usize) -> Result<(usize, usize), String> {
@@ -291,8 +296,34 @@ pub enum StreamEvent {
     Ended(String),
 }
 
+/// How long a worker that was asked to stop gets to free its GPU memory in order before it is ended.
+const WORKER_GRACE: Duration = Duration::from_secs(3);
+/// The same when the plugin itself closes. OAIY gives the whole plugin three seconds, then ends it and only it:
+/// a worker still running then would be left behind with the model on the card.
+const CLOSING_GRACE: Duration = Duration::from_millis(1000);
+
+/// Waits up to `grace` for `child` to leave on its own, then ends it.
+fn stop_process(child: &Mutex<Child>, grace: Duration) {
+    let deadline = Instant::now() + grace;
+    loop {
+        {
+            let mut c = child.lock().unwrap_or_else(|p| p.into_inner());
+            if matches!(c.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            if Instant::now() >= deadline {
+                let _ = c.kill();
+                let _ = c.wait();
+                return;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 struct WorkerProc {
-    child: Child,
+    /// Shared with [`ManagerInner::process`], so the process can be ended while a command is waiting for its reply.
+    child: Arc<Mutex<Child>>,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     load_key: String,
@@ -346,7 +377,7 @@ impl WorkerProc {
             });
         }
         Ok(Self {
-            child,
+            child: Arc::new(Mutex::new(child)),
             stdin,
             stdout,
             load_key: String::new(),
@@ -382,10 +413,11 @@ impl WorkerProc {
         Ok(j)
     }
 
-    fn kill(mut self) {
-        let _ = self.call(&Json::obj([("op", Json::str("shutdown"))]));
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    /// Asks the worker to stop, and ends it if it has not after `grace`. Its reply is not waited for: a worker
+    /// that hangs never sends one.
+    fn kill(mut self, grace: Duration) {
+        let _ = self.stdin.write_all(b"{\"op\":\"shutdown\"}\n").and_then(|()| self.stdin.flush());
+        stop_process(&self.child, grace);
     }
 }
 
@@ -528,13 +560,50 @@ impl LiveSession {
     }
 }
 
+/// What the worker is doing while its pipes are in use.
+#[derive(Clone, Debug)]
+enum WorkerTask {
+    /// An Avatar Pack, with the flag that cancels its job.
+    Pack(Arc<AtomicBool>),
+    Clip,
+    Session,
+}
+
+impl WorkerTask {
+    /// Why the worker cannot be let go, in words for the person who asked.
+    fn busy(&self) -> &'static str {
+        match self {
+            Self::Pack(_) => "An avatar pack is being created. Wait for it to finish or cancel it, then try again.",
+            Self::Clip => "An avatar clip is being created. Wait for it to finish, then try again.",
+            Self::Session => LIVE_SESSION_BUSY,
+        }
+    }
+}
+
+const LIVE_SESSION_BUSY: &str = "A live avatar session is using the GPU. End it, then try again.";
+
 struct ManagerInner {
+    /// The loaded worker between two commands. Whoever holds `worker_io` takes it out for a command.
     worker: Option<WorkerProc>,
+    /// The worker process that is running, between commands or in the middle of one, warm or for a single clip.
+    process: Option<Arc<Mutex<Child>>>,
     session: Option<Arc<Mutex<LiveSession>>>,
-    /// Dedicated lock serializing worker IPC calls so `start_session`/`end_session` and the
-    /// background chunk pump never interleave stdin/stdout lines.
-    worker_busy: bool,
+    /// Live GPU sessions the worker has begun and that are not in `session` yet.
+    starting: usize,
+    task: Option<WorkerTask>,
     last_worker_use: Instant,
+}
+
+impl ManagerInner {
+    /// Whether a live session holds state on the worker, or is about to. Not one that was told to end: it may be in
+    /// its last step still, which `worker_io` waits for.
+    fn live_session(&self) -> bool {
+        self.starting > 0
+            || self.session.as_ref().is_some_and(|s| {
+                let s = s.lock().unwrap_or_else(|p| p.into_inner());
+                s.has_gpu_session && !s.stop_requested
+            })
+    }
 }
 
 /// Background Avatar Pack creation job (`POST /v1/avatars/packs?async=1`) with live stages.
@@ -550,9 +619,14 @@ pub struct BakePackJob {
     pub completed_at: Option<u64>,
     pub pack: Option<PackMeta>,
     pub error: Option<String>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl BakePackJob {
+    fn finished(&self) -> bool {
+        matches!(self.status.as_str(), "completed" | "failed" | "cancelled")
+    }
+
     pub fn to_json(&self, base_url: &str) -> Json {
         let elapsed = self
             .completed_at
@@ -586,12 +660,18 @@ impl BakePackJob {
     }
 }
 
+const PACK_CANCELLED: &str = "Avatar Pack creation was cancelled";
+
 /// Supervises the co-packaged `oaiy-avatar-worker` subprocess, active streaming session,
 /// saved Zero-GPU Avatar Packs, and offline clip jobs.
 pub struct AvatarManager {
     pub env: PluginEnv,
     inner: Mutex<ManagerInner>,
+    /// Held for each use of the worker, so `start_session`, `end_session`, a bake, a clip and the
+    /// background chunk pump never interleave lines on its pipes. The GPU lease changes hands under it.
     worker_io: Mutex<()>,
+    /// Whether OAIY was told that this plugin uses the GPU.
+    leased: AtomicBool,
     jobs: Mutex<Vec<OfflineClipJob>>,
     pack_jobs: Mutex<Vec<BakePackJob>>,
     wake: Condvar,
@@ -605,11 +685,14 @@ impl AvatarManager {
             env,
             inner: Mutex::new(ManagerInner {
                 worker: None,
+                process: None,
                 session: None,
-                worker_busy: false,
+                starting: 0,
+                task: None,
                 last_worker_use: Instant::now(),
             }),
             worker_io: Mutex::new(()),
+            leased: AtomicBool::new(false),
             jobs: Mutex::new(Vec::new()),
             pack_jobs: Mutex::new(Vec::new()),
             wake: Condvar::new(),
@@ -618,15 +701,18 @@ impl AvatarManager {
         }
     }
 
-    pub fn notify_gpu_broker_acquire(&self, device: usize, vram_gb: f64, policy: &str) {
+    fn acquire_gpu(&self, device: usize) {
         let Some((addr, prefix, token)) = &self.env.gpu_broker else {
             return;
         };
+        let policy = self.gpu_lease_policy(device);
+        // Before the call: an answer that never arrives may still have taken the lease.
+        self.leased.store(true, Ordering::SeqCst);
         let path = format!("{}/acquire", prefix.trim_end_matches('/'));
         let body = Json::obj([
             ("plugin_id", Json::str("avatar")),
             ("device", Json::str(format!("gpu{device}"))),
-            ("vram_gb", Json::Num(vram_gb)),
+            ("vram_gb", Json::Num(8.0)),
             ("device_policy", Json::str(policy)),
         ])
         .to_json();
@@ -640,7 +726,11 @@ impl AvatarManager {
         );
     }
 
-    pub fn notify_gpu_broker_release(&self) {
+    /// Tell OAIY the GPU is free again. Call it whenever no worker is left, however the worker ended.
+    fn release_gpu(&self) {
+        if !self.leased.swap(false, Ordering::SeqCst) {
+            return;
+        }
         let Some((addr, prefix, token)) = &self.env.gpu_broker else {
             return;
         };
@@ -656,11 +746,12 @@ impl AvatarManager {
         );
     }
 
+    /// Ends the session and the worker, also a worker that is in the middle of a bake: OAIY does not wait for one.
     pub fn shutdown(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        let (sess, worker) = {
+        let (sess, worker, process) = {
             let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            (g.session.take(), g.worker.take())
+            (g.session.take(), g.worker.take(), g.process.take())
         };
         if let Some(s) = sess {
             let mut sg = s.lock().unwrap_or_else(|p| p.into_inner());
@@ -669,39 +760,124 @@ impl AvatarManager {
             sg.broadcast(StreamEvent::Ended("avatar plugin shutting down".into()));
         }
         self.wake.notify_all();
-        if let Some(w) = worker {
-            w.kill();
-            self.notify_gpu_broker_release();
+        match (worker, process) {
+            (Some(w), _) => w.kill(CLOSING_GRACE),
+            // It is busy with a command and would not read another one.
+            (None, Some(p)) => stop_process(&p, Duration::ZERO),
+            (None, None) => {}
+        }
+        self.release_gpu();
+    }
+
+    /// The worker's pipes, or `None` when something else still uses them after `wait`.
+    fn worker_io_within(&self, wait: Duration) -> Option<MutexGuard<'_, ()>> {
+        let deadline = Instant::now() + wait;
+        loop {
+            match self.worker_io.try_lock() {
+                Ok(guard) => return Some(guard),
+                Err(TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+                Err(TryLockError::WouldBlock) if Instant::now() >= deadline => return None,
+                Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
+            }
         }
     }
 
-    /// Explicitly unload the Avatar GPU worker (if no live GPU session is pinned to it) so GPU
-    /// VRAM drops straight to 0 MB and the host GPU broker lease is released.
-    pub fn unload_gpu_worker(&self) -> bool {
-        let _io_guard = self.worker_io.lock().unwrap_or_else(|p| p.into_inner());
-        let taken = {
+    /// End the Avatar GPU worker and give the GPU back to OAIY. Says why not when a pack, a clip or a live
+    /// session is using it, and does so within `wait`: OAIY asks this before it starts something else.
+    pub fn unload_gpu_worker(&self, wait: Duration) -> Result<(), String> {
+        let io_guard = self.worker_io_within(wait);
+        let worker = {
             let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            let session_uses_gpu = g
-                .session
-                .as_ref()
-                .is_some_and(|s| s.lock().unwrap_or_else(|p| p.into_inner()).has_gpu_session);
-            if !session_uses_gpu && !g.worker_busy {
-                g.worker.take()
-            } else {
-                None
+            if io_guard.is_none() {
+                return Err(g.task.as_ref().map_or("The avatar worker is busy. Try again in a moment.", WorkerTask::busy).into());
             }
+            if g.live_session() {
+                return Err(LIVE_SESSION_BUSY.into());
+            }
+            g.worker.take()
         };
-        if let Some(w) = taken {
+        if let Some(w) = worker {
             self.log.push(format!(
                 "avatar: unloaded GPU worker on GPU {} (0 MB VRAM)",
                 w.device
             ));
-            w.kill();
-            self.notify_gpu_broker_release();
-            true
+            self.retire_worker(w);
         } else {
-            false
+            // Nothing is loaded. OAIY may still think so, for example after the plugin was restarted.
+            self.leased.store(true, Ordering::SeqCst);
+            self.release_gpu();
         }
+        Ok(())
+    }
+
+    /// End `w` and give the GPU back. Call with `worker_io` held and `inner` free.
+    fn retire_worker(&self, w: WorkerProc) {
+        w.kill(WORKER_GRACE);
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).process = None;
+        self.release_gpu();
+    }
+
+    /// Make `child` the process that shutdown and cancel end. An error when it is already too late to start one.
+    fn watch_process(&self, child: &Arc<Mutex<Child>>) -> Result<(), String> {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        // Under the lock that `shutdown` and `cancel_bake_pack_job` take, so one of the two sees the other.
+        if self.closed.load(Ordering::SeqCst) {
+            return Err("avatar plugin is shutting down".into());
+        }
+        if matches!(&g.task, Some(WorkerTask::Pack(cancelled)) if cancelled.load(Ordering::SeqCst)) {
+            return Err(PACK_CANCELLED.into());
+        }
+        g.process = Some(Arc::clone(child));
+        Ok(())
+    }
+
+    /// How long a loaded worker may sit unused (`worker_idle_unload_secs`), or `None` to keep it.
+    fn worker_idle_limit(&self) -> Option<Duration> {
+        let secs = self
+            .env
+            .read_plugin_config()
+            .and_then(|c| c.get("worker_idle_unload_secs").and_then(Json::as_i64))
+            .or_else(|| {
+                let host = self.env.read_host_config()?;
+                host.get("media")?.get("avatar")?.get("worker_idle_unload_secs")?.as_i64()
+            })
+            .unwrap_or(300)
+            .clamp(0, 86_400) as u64;
+        (secs > 0).then(|| Duration::from_secs(secs))
+    }
+
+    /// Let a worker go that nobody has used for a while, so the models OAIY keeps on that card get it back.
+    fn unload_if_idle(&self) {
+        let Some(_io_guard) = self.worker_io_within(Duration::ZERO) else { return };
+        let idle = {
+            let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if g.worker.is_none() || g.live_session() {
+                return;
+            }
+            g.last_worker_use.elapsed()
+        };
+        if self.worker_idle_limit().is_none_or(|limit| idle < limit) {
+            return;
+        }
+        // Nothing else takes the worker or begins a session on it while `worker_io` is held.
+        let worker = self.inner.lock().unwrap_or_else(|p| p.into_inner()).worker.take();
+        if let Some(w) = worker {
+            self.log.push(format!("avatar: unloaded the GPU worker after {} s without use", idle.as_secs()));
+            self.retire_worker(w);
+        }
+    }
+
+    /// Look every `every` for a worker nobody uses, for as long as the manager lives.
+    pub fn watch_idle_worker(self: &Arc<Self>, every: Duration) {
+        let mgr = Arc::downgrade(self);
+        let _ = thread::Builder::new().name("avatar-idle".into()).spawn(move || loop {
+            thread::sleep(every);
+            let Some(mgr) = mgr.upgrade() else { return };
+            if mgr.closed.load(Ordering::SeqCst) {
+                return;
+            }
+            mgr.unload_if_idle();
+        });
     }
 
     /// Submit an offline avatar MP4 clip job (`POST /v1/avatars/generations`) executed on a
@@ -715,6 +891,9 @@ impl AvatarManager {
         let _ = std::fs::create_dir_all(&out_dir);
         let (worker_bin, req_json, model, size, seconds) =
             avatar_clip_request(&self.env, &out_dir, body, allow_local).map_err(|e| (400, e))?;
+        if self.inner.lock().unwrap_or_else(|p| p.into_inner()).live_session() {
+            return Err((409, LIVE_SESSION_BUSY.into()));
+        }
         let prompt = str_or(&req_json, "prompt", "").to_string();
         let device = int_or(&req_json, "device", 0).max(0) as usize;
         let id = random_id("avclip_");
@@ -746,15 +925,8 @@ impl AvatarManager {
         let _ = thread::Builder::new()
             .name(format!("avatar-clip-{jid}"))
             .spawn(move || {
-                mgr.set_job_status(&jid, "in_progress", 5, None, None, None);
                 let _io_guard = mgr.worker_io.lock().unwrap_or_else(|p| p.into_inner());
-                let policy = mgr.gpu_lease_policy(device);
-                mgr.notify_gpu_broker_acquire(device, 8.0, policy);
-                let res = run_oneshot_worker(&worker_bin, &req_json, &mgr.log, |pct| {
-                    mgr.set_job_status(&jid, "in_progress", pct, None, None, None);
-                });
-                mgr.notify_gpu_broker_release();
-                match res {
+                match mgr.run_clip(&jid, &worker_bin, &req_json, device) {
                     Ok(done) => {
                         let path = str_or(&done, "path", "");
                         let preview = str_or(&done, "preview", "");
@@ -768,6 +940,34 @@ impl AvatarManager {
                 }
             });
         Ok(job)
+    }
+
+    /// Render one clip in a worker of its own. Call with `worker_io` held.
+    fn run_clip(&self, id: &str, bin: &Path, req: &Json, device: usize) -> Result<Json, String> {
+        let warm = {
+            let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if g.live_session() {
+                return Err(LIVE_SESSION_BUSY.into());
+            }
+            g.task = Some(WorkerTask::Clip);
+            g.worker.take()
+        };
+        self.set_job_status(id, "in_progress", 5, None, None, None);
+        // The clip's process loads the model itself, and two copies do not fit on a card.
+        if let Some(w) = warm {
+            w.kill(WORKER_GRACE);
+        }
+        self.acquire_gpu(device);
+        let res = run_oneshot_worker(bin, req, &self.log, |child| self.watch_process(child), |pct| {
+            self.set_job_status(id, "in_progress", pct, None, None, None);
+        });
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            g.process = None;
+            g.task = None;
+        }
+        self.release_gpu();
+        res
     }
 
     fn set_job_status(
@@ -832,7 +1032,10 @@ impl AvatarManager {
                 ("has_refiner", Json::Bool(w.has_refiner)),
                 ("device", Json::Int(w.device as i64)),
             ]),
-            None => Json::obj([("loaded", Json::Bool(false))]),
+            None => Json::obj([
+                ("loaded", Json::Bool(false)),
+                ("busy", g.task.as_ref().map_or(Json::Null, |t| Json::str(t.busy()))),
+            ]),
         };
         let active = g.session.as_ref().map(|s| {
             let sg = s.lock().unwrap_or_else(|p| p.into_inner());
@@ -863,27 +1066,70 @@ impl AvatarManager {
         ])
     }
 
-    /// Ensure the persistent `oaiy-avatar-worker --serve-avatar` worker is spawned and loaded for `resolved`.
-    fn run_on_worker<F>(&self, resolved: &ResolvedAvatarModel, f: F) -> Result<Json, (u16, String)>
+    /// Ensure the persistent `oaiy-avatar-worker --serve-avatar` worker is spawned and loaded for `resolved`,
+    /// then run `f` on it. The GPU lease is taken here and given back when no worker is left afterwards.
+    fn run_on_worker<F>(&self, resolved: &ResolvedAvatarModel, task: WorkerTask, f: F) -> Result<Json, (u16, String)>
     where
         F: FnOnce(&mut WorkerProc) -> Result<Json, WorkerErr>,
     {
         let _io_guard = self.worker_io.lock().unwrap_or_else(|p| p.into_inner());
-        let mut worker = {
+        let is_cancelled = || matches!(&task, WorkerTask::Pack(c) if c.load(Ordering::SeqCst));
+        // Cancelled or closed while it waited its turn: leave the worker as it is.
+        if self.closed.load(Ordering::SeqCst) {
+            return Err((503, "avatar plugin is shutting down".into()));
+        }
+        let worker = {
             let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            g.worker_busy = true;
+            if is_cancelled() {
+                return Err((409, PACK_CANCELLED.into()));
+            }
+            g.task = Some(task.clone());
             g.worker.take()
         };
-        let res = (|| -> Result<(WorkerProc, Json), (Option<WorkerProc>, String)> {
-            let mut w = match worker.take() {
-                Some(existing) if existing.load_key == resolved.load_key => existing,
-                Some(old) => {
-                    old.kill();
-                    WorkerProc::spawn(&resolved.worker_bin, &self.log).map_err(|e| (None, e))?
+        self.acquire_gpu(resolved.device);
+        let (kept, res) = self.use_worker(worker, resolved, f);
+        let cancelled = {
+            let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            g.task = None;
+            g.last_worker_use = Instant::now();
+            is_cancelled()
+        };
+        match kept {
+            // A cancel may have ended the process right after its last reply.
+            Some(w) if !cancelled && !self.closed.load(Ordering::SeqCst) => {
+                self.inner.lock().unwrap_or_else(|p| p.into_inner()).worker = Some(w);
+            }
+            Some(w) => self.retire_worker(w),
+            None => {
+                self.inner.lock().unwrap_or_else(|p| p.into_inner()).process = None;
+                self.release_gpu();
+            }
+        }
+        if cancelled {
+            return Err((409, PACK_CANCELLED.into()));
+        }
+        res.map_err(|e| (500, e))
+    }
+
+    /// Load `resolved` on `worker`, or on a new one, and run `f`. Returns the worker if it can go on being used.
+    fn use_worker<F>(&self, worker: Option<WorkerProc>, resolved: &ResolvedAvatarModel, f: F) -> (Option<WorkerProc>, Result<Json, String>)
+    where
+        F: FnOnce(&mut WorkerProc) -> Result<Json, WorkerErr>,
+    {
+        let mut w = match worker {
+            Some(w) if w.load_key == resolved.load_key => w,
+            old => {
+                if let Some(old) = old {
+                    old.kill(WORKER_GRACE);
                 }
-                None => WorkerProc::spawn(&resolved.worker_bin, &self.log).map_err(|e| (None, e))?,
-            };
-            if w.load_key != resolved.load_key {
+                let mut w = match WorkerProc::spawn(&resolved.worker_bin, &self.log) {
+                    Ok(w) => w,
+                    Err(e) => return (None, Err(e)),
+                };
+                if let Err(e) = self.watch_process(&w.child) {
+                    w.kill(Duration::ZERO);
+                    return (None, Err(e));
+                }
                 self.log.push(format!(
                     "avatar: loading {} on GPU {} (refiner={})",
                     resolved.name, resolved.device, resolved.use_refiner
@@ -891,8 +1137,8 @@ impl AvatarManager {
                 let loaded = match w.call(&resolved.load_payload) {
                     Ok(v) => v,
                     Err(e) => {
-                        w.kill();
-                        return Err((None, e.into_message()));
+                        w.kill(WORKER_GRACE);
+                        return (None, Err(e.into_message()));
                     }
                 };
                 w.load_key = resolved.load_key.clone();
@@ -901,29 +1147,15 @@ impl AvatarManager {
                 w.vram_mb = int_or(&loaded, "vram_mb", 0);
                 w.has_refiner = bool_or(&loaded, "has_refiner", false);
                 w.device = resolved.device;
+                w
             }
-            match f(&mut w) {
-                Ok(reply) => Ok((w, reply)),
-                Err(WorkerErr::Logic(msg)) => Err((Some(w), msg)),
-                Err(WorkerErr::Fatal(msg)) => {
-                    w.kill();
-                    Err((None, msg))
-                }
-            }
-        })();
-        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        g.worker_busy = false;
-        g.last_worker_use = Instant::now();
-        match res {
-            Ok((w, reply)) => {
-                g.worker = Some(w);
-                Ok(reply)
-            }
-            Err((kept_worker, e)) => {
-                if let Some(w) = kept_worker {
-                    g.worker = Some(w);
-                }
-                Err((500, e))
+        };
+        match f(&mut w) {
+            Ok(reply) => (Some(w), Ok(reply)),
+            Err(WorkerErr::Logic(msg)) => (Some(w), Err(msg)),
+            Err(WorkerErr::Fatal(msg)) => {
+                w.kill(WORKER_GRACE);
+                (None, Err(msg))
             }
         }
     }
@@ -1111,7 +1343,7 @@ impl AvatarManager {
         allow_local: bool,
     ) -> Result<Json, (u16, String)> {
         let resolved = detect::resolve_avatar_model(&self.env, body).map_err(|e| (400, e))?;
-        let (meta, _) = self.bake_pack_internal(&resolved, body, allow_local, true, None)?;
+        let (meta, _) = self.bake_pack_internal(&resolved, body, allow_local, true, &Arc::default(), None)?;
         Ok(meta.to_api_json(base_url))
     }
 
@@ -1135,7 +1367,7 @@ impl AvatarManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| (400, "portrait (image data URL or path) is required to bake an Avatar Pack".into()))?;
-        check_media_ref(portrait, allow_local, "portrait").map_err(|e| (400, e))?;
+        media_ref(portrait, allow_local, "portrait").map_err(|e| (400, e))?;
 
         let job_id = random_id("pjob_");
         let name = body
@@ -1156,6 +1388,7 @@ impl AvatarManager {
             completed_at: None,
             pack: None,
             error: None,
+            cancelled: Arc::default(),
         };
         {
             let mut g = self.pack_jobs.lock().unwrap_or_else(|p| p.into_inner());
@@ -1167,6 +1400,7 @@ impl AvatarManager {
         let mgr = Arc::clone(self);
         let body_owned = body.clone();
         let jid = job_id.clone();
+        let cancelled = Arc::clone(&job.cancelled);
         let _ = thread::Builder::new()
             .name(format!("avatar-pack-bake-{jid}"))
             .spawn(move || {
@@ -1176,9 +1410,14 @@ impl AvatarManager {
                 let progress_cb = move |stage: &str, pct: i64| {
                     cb_mgr.update_pack_job(&cb_jid, "running", stage, pct, None, None);
                 };
-                match mgr.bake_pack_internal(&resolved, &body_owned, allow_local, true, Some(&progress_cb)) {
+                match mgr.bake_pack_internal(&resolved, &body_owned, allow_local, true, &cancelled, Some(&progress_cb)) {
                     Ok((meta, _)) => {
+                        let id = meta.id.clone();
                         mgr.update_pack_job(&jid, "completed", "Avatar Pack ready!", 100, Some(meta), None);
+                        // Cancelled in the last moment: the person was told it is gone.
+                        if cancelled.load(Ordering::SeqCst) {
+                            let _ = mgr.delete_pack(&id);
+                        }
                     }
                     Err((_, err)) => {
                         mgr.update_pack_job(&jid, "failed", "Pack creation failed", 0, None, Some(err));
@@ -1198,7 +1437,8 @@ impl AvatarManager {
         error: Option<String>,
     ) {
         let mut g = self.pack_jobs.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(j) = g.iter_mut().find(|j| j.id == id) {
+        // A cancelled job stays cancelled, whatever its thread still reports.
+        if let Some(j) = g.iter_mut().find(|j| j.id == id && !j.finished()) {
             j.status = status.to_string();
             j.stage = stage.to_string();
             j.progress = progress;
@@ -1225,12 +1465,37 @@ impl AvatarManager {
         g.iter().find(|j| j.id == id).map(|j| j.to_json(base_url))
     }
 
+    /// Cancel a queued or running pack job (`DELETE /v1/avatars/packs/jobs/{id}`). A worker in the middle of
+    /// it cannot be interrupted, so its process is ended; the next job starts a new one.
+    pub fn cancel_bake_pack_job(&self, id: &str, base_url: &str) -> Result<Json, (u16, String)> {
+        let (flag, reply) = {
+            let mut g = self.pack_jobs.lock().unwrap_or_else(|p| p.into_inner());
+            let job = g.iter_mut().find(|j| j.id == id).ok_or_else(|| (404, format!("no avatar pack job {id}")))?;
+            if job.finished() {
+                return Err((409, format!("this avatar pack job is already {}", job.status)));
+            }
+            job.cancelled.store(true, Ordering::SeqCst);
+            job.status = "cancelled".into();
+            job.stage = "Cancelled".into();
+            job.completed_at = Some(now());
+            (Arc::clone(&job.cancelled), job.to_json(base_url))
+        };
+        let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(&g.task, Some(WorkerTask::Pack(running)) if Arc::ptr_eq(running, &flag)) {
+            if let Some(process) = &g.process {
+                let _ = process.lock().unwrap_or_else(|p| p.into_inner()).kill();
+            }
+        }
+        Ok(reply)
+    }
+
     fn bake_pack_internal(
         self: &Arc<Self>,
         resolved: &ResolvedAvatarModel,
         body: &Json,
         allow_local: bool,
         persist: bool,
+        cancelled: &Arc<AtomicBool>,
         progress_cb: Option<&dyn Fn(&str, i64)>,
     ) -> Result<(PackMeta, LoadedPack), (u16, String)> {
         if self.closed.load(Ordering::SeqCst) {
@@ -1243,9 +1508,8 @@ impl AvatarManager {
             .and_then(Json::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| (400, "portrait (image data URL or path) is required to bake an Avatar Pack".into()))?
-            .to_string();
-        check_media_ref(&portrait, allow_local, "portrait").map_err(|e| (400, e))?;
+            .ok_or_else(|| (400, "portrait (image data URL or path) is required to bake an Avatar Pack".into()))?;
+        let portrait = media_ref(portrait, allow_local, "portrait").map_err(|e| (400, e))?;
 
         let prompt = body
             .get("prompt")
@@ -1277,15 +1541,8 @@ impl AvatarManager {
         let transparent = body.get("transparent").and_then(Json::as_bool).unwrap_or(pack_format != "v3");
         let unload_after = body.get("unload_gpu_after_bake").and_then(Json::as_bool).unwrap_or(true);
 
-        let mut references = Vec::new();
-        if let Some(arr) = body.get("references").or_else(|| body.get("images")).and_then(Json::as_array) {
-            for r in arr.iter().take(MAX_REFERENCES) {
-                if let Some(s) = r.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    check_media_ref(s, allow_local, "reference").map_err(|e| (400, e))?;
-                    references.push(s.to_string());
-                }
-            }
-        }
+        let references = body.get("references").or_else(|| body.get("images")).and_then(Json::as_array).unwrap_or(&[]);
+        let references = reference_refs(references.iter().filter_map(Json::as_str), allow_local).map_err(|e| (400, e))?;
 
         // Stop any active GPU-pinned session so the avatar worker has clean exclusive state during baking.
         // (Zero-GPU Avatar Pack sessions stay completely undisturbed!)
@@ -1307,9 +1564,6 @@ impl AvatarManager {
             pg.broadcast(StreamEvent::Ended("ended to bake new Avatar Pack".into()));
             self.wake.notify_all();
         }
-
-        let gpu_policy = self.gpu_lease_policy(resolved.device);
-        self.notify_gpu_broker_acquire(resolved.device, 8.0, gpu_policy);
 
         let pack_id = random_id("pack_");
         let name = body
@@ -1393,52 +1647,64 @@ impl AvatarManager {
             calib_pcm.is_some()
         ));
         if let Some(cb) = progress_cb {
-            cb(&format!("Baking {idle_loops} idle loops and viseme clips with {}…", resolved.generator.as_str()), 35);
+            cb("Waiting for the GPU and loading the avatar model…", 30);
         }
-        let reply = self.run_on_worker(resolved, |w| w.call(&bake_cmd))?;
-        if let Some(cb) = progress_cb {
-            cb("Saving pack & compiling tiny client-CPU micro-model…", 90);
+        let reply = self.run_on_worker(resolved, WorkerTask::Pack(Arc::clone(cancelled)), |w| {
+            if let Some(cb) = progress_cb {
+                cb(&format!("Baking {idle_loops} idle loops and viseme clips with {}…", resolved.generator.as_str()), 35);
+            }
+            w.call(&bake_cmd)
+        });
+        // Also after a failure. When the next bake already has the worker, that one lets it go.
+        if unload_after {
+            let _ = self.unload_gpu_worker(Duration::from_millis(300));
         }
-
-        let reply_codec = str_or(&reply, "codec", "jpeg").to_string();
-        let reply_transparent = bool_or(&reply, "transparent", reply_codec == "webp_alpha");
-        let meta = PackMeta {
-            id: pack_id.clone(),
-            name,
-            model: resolved.name.clone(),
-            generator: Some(resolved.generator),
-            prompt,
-            width: int_or(&reply, "width", width as i64).max(16) as usize,
-            height: int_or(&reply, "height", height as i64).max(16) as usize,
-            fps: int_or(&reply, "fps", resolved.fps as i64).max(1) as usize,
-            idle_loops: int_or(&reply, "idle_loops", idle_loops).max(1) as usize,
-            loop_frames: int_or(&reply, "loop_frames", loop_chunks * 12).max(12) as usize,
-            viseme_count: int_or(&reply, "viseme_count", 12).max(1) as usize,
-            variants_per_viseme: int_or(&reply, "variants_per_viseme", 1).max(1) as usize,
-            pose_count: int_or(&reply, "pose_count", 0).max(0) as usize,
-            pool_frame_count: int_or(&reply, "pool_frame_count", 0).max(0) as usize,
-            codec: reply_codec,
-            transparent: reply_transparent,
-            speaking_frames: int_or(&reply, "speaking_frames", loop_chunks * 12).max(12) as usize,
-            speaking_loop_count: int_or(&reply, "speaking_loop_count", idle_loops.min(3)).max(1) as usize,
-            size_bytes: int_or(&reply, "size_bytes", 0).max(0) as u64,
-            bake_ms: int_or(&reply, "bake_ms", 0).max(0) as u64,
-            created_at: now(),
-            used_tts_calibration: reply.get("used_tts_calibration").and_then(Json::as_bool),
-            frame_matching: reply.get("frame_matching").and_then(Json::as_str).map(str::to_owned),
-        };
-        if persist {
-            avatar_pack::save_pack_meta(&out_dir, &meta).map_err(|e| (500, e))?;
-            // Pre-compile the ultra-compact `OAIYAVM1` client-CPU micro-model (~220 KB) in < 0.5 s!
-            let _ = self.ensure_micro_model(&pack_id);
-        }
-        let loaded = avatar_pack::load_pack_from_dir(&out_dir, &pack_id).map_err(|e| (500, e))?;
-        if !persist {
+        let saved = reply.and_then(|reply| {
+            if let Some(cb) = progress_cb {
+                cb("Saving pack & compiling tiny client-CPU micro-model…", 90);
+            }
+            let reply_codec = str_or(&reply, "codec", "jpeg").to_string();
+            let reply_transparent = bool_or(&reply, "transparent", reply_codec == "webp_alpha");
+            let meta = PackMeta {
+                id: pack_id.clone(),
+                name,
+                model: resolved.name.clone(),
+                generator: Some(resolved.generator),
+                prompt,
+                width: int_or(&reply, "width", width as i64).max(16) as usize,
+                height: int_or(&reply, "height", height as i64).max(16) as usize,
+                fps: int_or(&reply, "fps", resolved.fps as i64).max(1) as usize,
+                idle_loops: int_or(&reply, "idle_loops", idle_loops).max(1) as usize,
+                loop_frames: int_or(&reply, "loop_frames", loop_chunks * 12).max(12) as usize,
+                viseme_count: int_or(&reply, "viseme_count", 12).max(1) as usize,
+                variants_per_viseme: int_or(&reply, "variants_per_viseme", 1).max(1) as usize,
+                pose_count: int_or(&reply, "pose_count", 0).max(0) as usize,
+                pool_frame_count: int_or(&reply, "pool_frame_count", 0).max(0) as usize,
+                codec: reply_codec,
+                transparent: reply_transparent,
+                speaking_frames: int_or(&reply, "speaking_frames", loop_chunks * 12).max(12) as usize,
+                speaking_loop_count: int_or(&reply, "speaking_loop_count", idle_loops.min(3)).max(1) as usize,
+                size_bytes: int_or(&reply, "size_bytes", 0).max(0) as u64,
+                bake_ms: int_or(&reply, "bake_ms", 0).max(0) as u64,
+                created_at: now(),
+                used_tts_calibration: reply.get("used_tts_calibration").and_then(Json::as_bool),
+                frame_matching: reply.get("frame_matching").and_then(Json::as_str).map(str::to_owned),
+            };
+            if persist {
+                avatar_pack::save_pack_meta(&out_dir, &meta).map_err(|e| (500, e))?;
+                // Pre-compile the ultra-compact `OAIYAVM1` client-CPU micro-model (~220 KB) in < 0.5 s!
+                let _ = self.ensure_micro_model(&pack_id);
+            }
+            let loaded = avatar_pack::load_pack_from_dir(&out_dir, &pack_id).map_err(|e| (500, e))?;
+            if cancelled.load(Ordering::SeqCst) {
+                return Err((409, PACK_CANCELLED.into()));
+            }
+            Ok((meta, loaded))
+        });
+        if saved.is_err() || !persist {
             let _ = std::fs::remove_dir_all(&out_dir);
         }
-        if unload_after {
-            self.unload_gpu_worker();
-        }
+        let (meta, loaded) = saved?;
         self.log.push(format!(
             "avatar: baked pack {pack_id} ({}x{}, {} idle loops, {} visemes, {:.2} MB in {} ms)",
             meta.width,
@@ -1903,7 +2169,7 @@ impl AvatarManager {
             } else {
                 let save_pack = body.get("save_pack").and_then(Json::as_bool).unwrap_or(true);
                 let resolved = detect::resolve_avatar_model(&self.env, body).map_err(|e| (400, e))?;
-                let (meta, pack) = self.bake_pack_internal(&resolved, body, allow_local, save_pack, None)?;
+                let (meta, pack) = self.bake_pack_internal(&resolved, body, allow_local, save_pack, &Arc::default(), None)?;
                 let pid = if save_pack { Some(meta.id.clone()) } else { None };
                 let bms = meta.bake_ms as i64;
                 (pack, pid, bms)
@@ -1914,15 +2180,12 @@ impl AvatarManager {
                 let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
                 g.session.take()
             };
-            if let Some(p) = prev {
-                let mut pg = p.lock().unwrap_or_else(|p| p.into_inner());
-                pg.stop_requested = true;
-                pg.status = "ended".into();
-                pg.broadcast(StreamEvent::Ended("replaced by new session".into()));
-            }
-            self.wake.notify_all();
+            let ended_gpu = self.end_replaced(prev);
             if unload_gpu {
-                self.unload_gpu_worker();
+                // The session that was just told to stop may be in the middle of a step. A bake or a clip is not
+                // this session's to wait for: playing a pack needs no GPU.
+                let wait = if ended_gpu { Duration::from_secs(10) } else { Duration::ZERO };
+                let _ = self.unload_gpu_worker(wait);
             }
 
             let id = random_id("avt_");
@@ -1977,10 +2240,8 @@ impl AvatarManager {
             }));
 
             let json_out = live.lock().unwrap_or_else(|p| p.into_inner()).to_json(base_url);
-            {
-                let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                g.session = Some(Arc::clone(&live));
-            }
+            let meanwhile = self.inner.lock().unwrap_or_else(|p| p.into_inner()).session.replace(Arc::clone(&live));
+            self.end_replaced(meanwhile);
             self.log.push(format!(
                 "avatar: Zero-GPU pack session {id} started ({w}x{h}@{fps}fps, pack={:?}, 0% GPU)",
                 used_pack_id
@@ -2004,9 +2265,8 @@ impl AvatarManager {
             .and_then(Json::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| (400, "portrait (image data URL or path) is required".into()))?
-            .to_string();
-        check_media_ref(&portrait, allow_local, "portrait").map_err(|e| (400, e))?;
+            .ok_or_else(|| (400, "portrait (image data URL or path) is required".into()))?;
+        let portrait = media_ref(portrait, allow_local, "portrait").map_err(|e| (400, e))?;
 
         let prompt = body
             .get("prompt")
@@ -2028,35 +2288,16 @@ impl AvatarManager {
             0
         };
 
-        let mut references = Vec::new();
-        if let Some(arr) = body
-            .get("references")
-            .or_else(|| body.get("images"))
-            .and_then(Json::as_array)
-        {
-            for r in arr.iter().take(MAX_REFERENCES) {
-                if let Some(s) = r.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    check_media_ref(s, allow_local, "reference").map_err(|e| (400, e))?;
-                    references.push(s.to_string());
-                }
-            }
-        }
-
-        let gpu_policy = self.gpu_lease_policy(resolved.device);
-        self.notify_gpu_broker_acquire(resolved.device, 8.0, gpu_policy);
+        let references = body.get("references").or_else(|| body.get("images")).and_then(Json::as_array).unwrap_or(&[]);
+        let references = reference_refs(references.iter().filter_map(Json::as_str), allow_local).map_err(|e| (400, e))?;
 
         // End any previous active session cleanly before starting the new one.
         let prev = {
             let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            g.starting += 1;
             g.session.take()
         };
-        if let Some(p) = prev {
-            let mut pg = p.lock().unwrap_or_else(|p| p.into_inner());
-            pg.stop_requested = true;
-            pg.status = "ended".into();
-            pg.broadcast(StreamEvent::Ended("replaced by new session".into()));
-        }
-        self.wake.notify_all();
+        self.end_replaced(prev);
 
         let mut start_fields: Vec<(String, Json)> = vec![
             ("op".into(), Json::str("start_session")),
@@ -2073,7 +2314,13 @@ impl AvatarManager {
             start_fields.push(("steps".into(), Json::Int(st as i64)));
         }
         let start_cmd = Json::Obj(start_fields);
-        let start_reply = self.run_on_worker(&resolved, |w| w.call(&start_cmd))?;
+        let start_reply = match self.run_on_worker(&resolved, WorkerTask::Session, |w| w.call(&start_cmd)) {
+            Ok(reply) => reply,
+            Err(e) => {
+                self.inner.lock().unwrap_or_else(|p| p.into_inner()).starting -= 1;
+                return Err(e);
+            }
+        };
 
         let out_w = int_or(&start_reply, "width", width as i64).max(16) as usize;
         let out_h = int_or(&start_reply, "height", height as i64).max(16) as usize;
@@ -2127,10 +2374,13 @@ impl AvatarManager {
         }));
 
         let json_out = live.lock().unwrap_or_else(|p| p.into_inner()).to_json(base_url);
-        {
+        let meanwhile = {
             let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            g.session = Some(Arc::clone(&live));
-        }
+            g.starting -= 1;
+            g.session.replace(Arc::clone(&live))
+        };
+        // (one started while this one loaded: nobody could end it any more)
+        self.end_replaced(meanwhile);
         self.log.push(format!(
             "avatar: session {id} started ({out_w}x{out_h}@{fps}fps, mode={}, refined={refined}, prefill={prefill_ms}ms)",
             render_mode.as_str()
@@ -2144,6 +2394,20 @@ impl AvatarManager {
             .spawn(move || mgr.pump_loop(sess_ref));
 
         Ok(json_out)
+    }
+
+    /// End `prev`, whose place another session takes. Whether it was a live one on the GPU.
+    fn end_replaced(&self, prev: Option<Arc<Mutex<LiveSession>>>) -> bool {
+        let Some(prev) = prev else { return false };
+        let on_gpu = {
+            let mut pg = prev.lock().unwrap_or_else(|p| p.into_inner());
+            pg.stop_requested = true;
+            pg.status = "ended".into();
+            pg.broadcast(StreamEvent::Ended("replaced by new session".into()));
+            pg.has_gpu_session
+        };
+        self.wake.notify_all();
+        on_gpu
     }
 
     /// Switch an active session's `render_mode` live (e.g. toggle `smart_idle` <-> `live` without
@@ -2817,66 +3081,47 @@ impl AvatarManager {
         // `end_session` here would wipe the newer session's live state on the worker.)
         let used_gpu = session.lock().unwrap_or_else(|p| p.into_inner()).has_gpu_session;
         let _io_guard = self.worker_io.lock().unwrap_or_else(|p| p.into_inner());
-        let mut worker = {
+        {
             let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            let is_current = g
-                .session
-                .as_ref()
-                .is_some_and(|cur| Arc::ptr_eq(cur, &session));
-            if is_current {
-                g.session = None;
-                if used_gpu {
-                    g.worker_busy = true;
-                    g.worker.take()
-                } else {
-                    None
-                }
-            } else {
-                None
+            if !g.session.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &session)) {
+                return;
             }
-        };
-        if let Some(mut w) = worker.take() {
-            let res = w.call(&Json::obj([("op", Json::str("end_session"))]));
-            let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            g.worker_busy = false;
-            g.last_worker_use = Instant::now();
-            match res {
-                Ok(_) | Err(WorkerErr::Logic(_)) => g.worker = Some(w),
-                Err(WorkerErr::Fatal(_)) => w.kill(),
-            }
+            g.session = None;
+        }
+        if used_gpu {
+            let _ = self.call_loaded_worker(&Json::obj([("op", Json::str("end_session"))]));
         }
     }
 
     fn call_worker(&self, cmd: &Json) -> Result<Json, String> {
         let _io_guard = self.worker_io.lock().unwrap_or_else(|p| p.into_inner());
-        let mut worker = {
+        self.call_loaded_worker(cmd)
+    }
+
+    /// Run one command of a live session on the worker that is loaded. Call with `worker_io` held.
+    fn call_loaded_worker(&self, cmd: &Json) -> Result<Json, String> {
+        let mut w = {
             let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            g.worker_busy = true;
-            g.worker.take()
-        };
-        let Some(mut w) = worker.take() else {
-            let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            g.worker_busy = false;
-            return Err("avatar worker is not running".into());
+            let w = g.worker.take().ok_or("avatar worker is not running")?;
+            g.task = Some(WorkerTask::Session);
+            w
         };
         let res = w.call(cmd);
-        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        g.worker_busy = false;
-        g.last_worker_use = Instant::now();
-        match res {
-            Ok(v) => {
+        let dead = {
+            let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            g.task = None;
+            g.last_worker_use = Instant::now();
+            if matches!(res, Err(WorkerErr::Fatal(_))) || self.closed.load(Ordering::SeqCst) {
+                Some(w)
+            } else {
                 g.worker = Some(w);
-                Ok(v)
+                None
             }
-            Err(WorkerErr::Logic(msg)) => {
-                g.worker = Some(w);
-                Err(msg)
-            }
-            Err(WorkerErr::Fatal(msg)) => {
-                w.kill();
-                Err(msg)
-            }
+        };
+        if let Some(w) = dead {
+            self.retire_worker(w);
         }
+        res.map_err(WorkerErr::into_message)
     }
 
     fn find_session(&self, id: &str) -> Option<Arc<Mutex<LiveSession>>> {
@@ -3235,25 +3480,29 @@ impl AvatarManager {
         let mut chunks_queued: usize = 0;
         let mut aborted = false;
 
-        let push_full_chunks = |pending: &mut Vec<u8>,
-                                chunks_queued: &mut usize,
-                                aborted: &mut bool| {
-            while pending.len() >= CHUNK_PCM_BYTES && !*aborted {
-                let chunk: Vec<u8> = pending.drain(..CHUNK_PCM_BYTES).collect();
-                let mut sg = session.lock().unwrap_or_else(|p| p.into_inner());
-                if sg.stop_requested || sg.interrupt_requested || sg.speech_gen != start_gen {
-                    *aborted = true;
-                    break;
+        // Queue one chunk, waiting for room: the gateway makes speech faster than it is spoken, so a long text
+        // runs ahead of playback by more than the queue holds. `false` once the speech was interrupted.
+        let queue_chunk = |chunk: Vec<u8>| -> bool {
+            loop {
+                {
+                    let mut sg = session.lock().unwrap_or_else(|p| p.into_inner());
+                    if sg.stop_requested || sg.interrupt_requested || sg.speech_gen != start_gen {
+                        return false;
+                    }
+                    if sg.audio_queue.len() < MAX_QUEUED_CHUNKS {
+                        sg.audio_queue.push_back(chunk);
+                        sg.last_activity = Instant::now();
+                        break;
+                    }
                 }
-                if sg.audio_queue.len() >= MAX_QUEUED_CHUNKS {
-                    break;
+                if self.closed.load(Ordering::SeqCst) {
+                    return false;
                 }
-                sg.audio_queue.push_back(chunk);
-                sg.last_activity = Instant::now();
-                *chunks_queued += 1;
-                drop(sg);
-                self.wake.notify_all();
+                let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = self.wake.wait_timeout(g, Duration::from_millis(50));
             }
+            self.wake.notify_all();
+            true
         };
 
         let meta_res = self.stream_gateway_tts_pcm(body, text, |pcm_24k_mono| {
@@ -3263,7 +3512,13 @@ impl AvatarManager {
             let up = upsample_24k_mono_to_48k_stereo(pcm_24k_mono, &mut prev_sample);
             total_bytes_48k += up.len();
             pending_48k.extend_from_slice(&up);
-            push_full_chunks(&mut pending_48k, &mut chunks_queued, &mut aborted);
+            while pending_48k.len() >= CHUNK_PCM_BYTES {
+                if !queue_chunk(pending_48k.drain(..CHUNK_PCM_BYTES).collect()) {
+                    aborted = true;
+                    break;
+                }
+                chunks_queued += 1;
+            }
             !aborted
         })?;
         let done_json = match meta_res {
@@ -3274,17 +3529,16 @@ impl AvatarManager {
         // Flush final partial chunk (< 0.5 s) right-padded with silence so the end of the utterance
         // plays cleanly without clipping the last syllable, then immediately run exact Global
         // Utterance Viterbi Forced Alignment across all remaining queued chunks of this utterance!
+        if !aborted && !pending_48k.is_empty() {
+            pending_48k.resize(CHUNK_PCM_BYTES, 0);
+            aborted = !queue_chunk(pending_48k);
+            chunks_queued += usize::from(!aborted);
+        }
         if !aborted {
             let mut sg = session.lock().unwrap_or_else(|p| p.into_inner());
             let still_active =
                 !sg.stop_requested && !sg.interrupt_requested && sg.speech_gen == start_gen;
             if still_active {
-                if !pending_48k.is_empty() && sg.audio_queue.len() < MAX_QUEUED_CHUNKS {
-                    pending_48k.resize(CHUNK_PCM_BYTES, 0);
-                    sg.audio_queue.push_back(pending_48k);
-                    sg.last_activity = Instant::now();
-                    chunks_queued += 1;
-                }
                 if sg.meta.render_mode == RenderMode::AvatarPack && chunks_queued > 0 && !sg.audio_queue.is_empty() {
                     let queued_refs: Vec<Vec<u8>> = sg.audio_queue.iter().cloned().collect();
                     let slices: Vec<&[u8]> = queued_refs.iter().map(Vec::as_slice).collect();
@@ -3340,17 +3594,18 @@ impl AvatarManager {
         ]))
     }
 
-    pub fn set_references(&self, id: &str, refs: Vec<String>) -> Result<Json, (u16, String)> {
+    pub fn set_references(&self, id: &str, refs: Vec<String>, allow_local: bool) -> Result<Json, (u16, String)> {
+        let refs = reference_refs(refs.iter().map(String::as_str), allow_local).map_err(|e| (400, e))?;
         let Some(s) = self.find_session(id) else {
             return Err((404, format!("no active avatar session {id}")));
         };
-        let count = refs.len().min(MAX_REFERENCES);
+        let count = refs.len();
         {
             let mut sg = s.lock().unwrap_or_else(|p| p.into_inner());
             if sg.meta.generator == Some(Generator::LongCat) && !refs.is_empty() {
                 return Err((400, "additional reference images require the Vidu generator".into()));
             }
-            sg.pending_refs = Some(refs.into_iter().take(MAX_REFERENCES).collect());
+            sg.pending_refs = Some(refs);
             sg.last_activity = Instant::now();
         }
         self.wake.notify_all();
@@ -3968,6 +4223,7 @@ fn run_oneshot_worker(
     bin: &Path,
     req: &Json,
     log: &Arc<LogRing>,
+    on_start: impl FnOnce(&Arc<Mutex<Child>>) -> Result<(), String>,
     mut on_progress: impl FnMut(i64),
 ) -> Result<Json, String> {
     let mut cmd = oaiy_host_env::command(bin);
@@ -3982,14 +4238,13 @@ fn run_oneshot_worker(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("could not spawn {}: {e}", bin.display()))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let payload = req.to_json();
-        stdin
-            .write_all(payload.as_bytes())
-            .and_then(|_| stdin.write_all(b"\n"))
-            .map_err(|e| format!("failed writing clip job to worker: {e}"))?;
+    let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    let child = Arc::new(Mutex::new(child));
+    if let Err(e) = on_start(&child) {
+        stop_process(&child, Duration::ZERO);
+        return Err(e);
     }
-    if let Some(stderr) = child.stderr.take() {
+    if let Some(stderr) = stderr {
         let log = Arc::clone(log);
         let _ = thread::Builder::new().name("avatar-clip-err".into()).spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
@@ -3999,9 +4254,14 @@ fn run_oneshot_worker(
             }
         });
     }
-    let stdout = child.stdout.take().ok_or("worker stdout unavailable")?;
     let mut final_res: Result<Json, String> = Err("avatar worker exited without result".into());
-    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+    if let Some(mut stdin) = stdin {
+        let sent = stdin.write_all(req.to_json().as_bytes()).and_then(|()| stdin.write_all(b"\n"));
+        if let Err(e) = sent {
+            final_res = Err(format!("failed writing clip job to worker: {e}"));
+        }
+    }
+    for line in stdout.into_iter().flat_map(|out| BufReader::new(out).lines().map_while(Result::ok)) {
         let t = line.trim();
         if t.is_empty() {
             continue;
@@ -4027,7 +4287,7 @@ fn run_oneshot_worker(
             }
         }
     }
-    let _ = child.wait();
+    stop_process(&child, WORKER_GRACE);
     final_res
 }
 
@@ -4399,5 +4659,155 @@ mod tests {
             }
             assert!(counts[1..].iter().all(|&n| n >= 2), "viseme counts {counts:?}");
         }
+    }
+
+    /// A plugin folder of its own with one model of each generator and no weights.
+    fn quiet_env(name: &str) -> PluginEnv {
+        let root = std::env::temp_dir().join(random_id(&format!("oaiy-avatar-{name}-")));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("config.json"), br#"{"default_model":"right","models":{"left":{"generator":"vidu"},"right":{"generator":"longcat"}}}"#).unwrap();
+        PluginEnv {
+            plugin_dir: root.clone(),
+            data_dir: root.clone(),
+            config_root: root,
+            config_path: None,
+            models_dir: None,
+            engines_dir: None,
+            gateway: None,
+            gpu_broker: None,
+        }
+    }
+
+    #[test]
+    fn an_untrusted_caller_cannot_name_a_file_on_this_computer() {
+        let env = quiet_env("paths");
+        let photo = env.plugin_dir.join("portrait.png");
+        std::fs::write(&photo, b"private").unwrap();
+        let long = format!("C:/{}/portrait.png", "x".repeat(600));
+        let paths = ["portrait.png", "private", "x/../../a.png", "x\\..\\a.png", "\\\\server\\share\\a.png", "//server/share/a.png",
+            "file:///C:/a.png", "data:x", "data:C:/a.png", "data:image/png;base64,", "data:image/png;base64,C:/a.png", "DATA:image/png;base64,AA==", long.as_str()];
+        let good = "data:image/png;base64,iVBORw0KGgo=";
+        let mgr = Arc::new(AvatarManager::new(env, Arc::new(LogRing::new(16))));
+        let clip = |portrait: &str, audio: &str, reference: &str, trusted: bool| {
+            let body = Json::obj([
+                ("model", Json::str("left")),
+                ("portrait", Json::str(portrait)),
+                ("audio", Json::str(audio)),
+                ("references", Json::Arr(vec![Json::str(reference)])),
+            ]);
+            avatar_clip_request(&mgr.env, &mgr.env.data_dir, &body, trusted)
+        };
+        for path in paths {
+            // What reaches the worker never names a file: refused, or bytes in a data: URL.
+            for (field, res) in [
+                ("portrait", clip(path, good, good, false)),
+                ("audio", clip(good, path, good, false)),
+                ("references", clip(good, good, path, false)),
+            ] {
+                match res {
+                    Err(e) => assert!(e.contains("data: URL"), "{field} {path}: {e}"),
+                    Ok((_, req, ..)) => {
+                        let sent = req.get(field).unwrap();
+                        let sent = sent.as_array().map_or(sent, |a| &a[0]).as_str().unwrap();
+                        assert!(sent.starts_with("data:") && sent.contains(";base64,") && !sent.contains(path), "{field} {path}: {sent}");
+                    }
+                }
+            }
+            let ask = Json::obj([("model", Json::str("left")), ("portrait", Json::str(path)), ("render_mode", Json::str("live"))]);
+            if path != "private" {
+                assert_eq!(mgr.submit_bake_pack_job(&ask, "", false).unwrap_err().0, 400, "pack {path}");
+                assert_eq!(mgr.start_session(&ask, "", false).unwrap_err().0, 400, "session {path}");
+            }
+        }
+        // Raw base64 is still a picture, and Studio's own page may still name a file.
+        let (_, req, ..) = clip("iVBORw0KGgo=", good, good, false).unwrap();
+        assert_eq!(str_or(&req, "portrait", ""), good);
+        let (_, req, ..) = clip(&photo.to_string_lossy(), good, "portrait.png", true).unwrap();
+        assert_eq!(str_or(&req, "portrait", ""), photo.to_string_lossy());
+        let _ = std::fs::remove_dir_all(&mgr.env.plugin_dir);
+    }
+
+    #[test]
+    fn speech_longer_than_the_queue_waits_for_room_and_loses_nothing() {
+        // The gateway makes 130 seconds of speech at once, ten more than the queue holds.
+        let seconds = 130;
+        let pcm: Vec<u8> = (0..24_000 * seconds).flat_map(|i| ((i % 30_011) as i16).to_le_bytes()).collect();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let gateway = listener.local_addr().unwrap().to_string();
+        let body = pcm.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                oaiy_engine::http::serve(stream, |_, w| {
+                    oaiy_engine::http::respond(w, 200, "audio/pcm", &body, true)?;
+                    Ok(true)
+                });
+            }
+        });
+        let mut env = quiet_env("speech");
+        env.gateway = Some((gateway, String::new()));
+        let pack = env.plugin_dir.join("packs/pack_a");
+        std::fs::create_dir_all(&pack).unwrap();
+        let mut frames = avatar_pack::PACK_MAGIC_V1.to_vec();
+        for v in [448u32, 256, 24, 2, 12, 6, 12] {
+            frames.extend_from_slice(&v.to_le_bytes());
+        }
+        for i in 0..(2 * 12 + 5 * 12) {
+            frames.extend_from_slice(&5u32.to_le_bytes());
+            frames.extend_from_slice(&[0xFF, 0xD8, i, 0xFF, 0xD9]);
+        }
+        std::fs::write(pack.join("frames.bin"), &frames).unwrap();
+        let mgr = Arc::new(AvatarManager::new(env, Arc::new(LogRing::new(16))));
+        let started = mgr.start_session(&Json::parse(br#"{"pack_id":"pack_a"}"#).unwrap(), "", false).unwrap();
+        let id = str_or(&started, "id", "").to_string();
+        // End the playback thread and play here, so the test need not take 130 seconds.
+        let session = mgr.find_session(&id).unwrap();
+        mgr.end_session(&id).unwrap();
+        while mgr.find_session(&id).is_some() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        session.lock().unwrap().stop_requested = false;
+        mgr.inner.lock().unwrap().session = Some(Arc::clone(&session));
+
+        let speaker = Arc::clone(&mgr);
+        let sid = id.clone();
+        let speech = thread::spawn(move || {
+            speaker.speak_streaming_tts(&sid, &Json::parse(br#"{"voice":"alloy"}"#).unwrap(), "A long text.").unwrap().unwrap()
+        });
+        let mut played: Vec<u8> = Vec::new();
+        let mut seen_full = false;
+        while !speech.is_finished() || !session.lock().unwrap().audio_queue.is_empty() {
+            let mut sg = session.lock().unwrap();
+            assert!(sg.audio_queue.len() <= MAX_QUEUED_CHUNKS);
+            // Play only once the queue has filled up or everything is in it.
+            seen_full |= sg.audio_queue.len() == MAX_QUEUED_CHUNKS;
+            if seen_full || speech.is_finished() {
+                played.extend(sg.audio_queue.pop_front().unwrap_or_default());
+            }
+            drop(sg);
+            if !speech.is_finished() {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let reply = speech.join().unwrap();
+        let mut whole = upsample_24k_mono_to_48k_stereo(&pcm, &mut None);
+        whole.resize(whole.len().div_ceil(CHUNK_PCM_BYTES) * CHUNK_PCM_BYTES, 0);
+        assert!(seen_full);
+        assert_eq!(played.len(), whole.len());
+        assert!(played == whole, "every sample, in order");
+        assert_eq!(int_or(&reply, "chunks_queued", 0) as usize, whole.len() / CHUNK_PCM_BYTES);
+
+        // Interrupting ends a speech that waits for room.
+        let speaker = Arc::clone(&mgr);
+        let sid = id.clone();
+        let speech = thread::spawn(move || {
+            speaker.speak_streaming_tts(&sid, &Json::parse(br#"{"voice":"alloy"}"#).unwrap(), "A long text.").unwrap().unwrap()
+        });
+        while session.lock().unwrap().audio_queue.len() < MAX_QUEUED_CHUNKS {
+            thread::sleep(Duration::from_millis(2));
+        }
+        mgr.interrupt(&id).unwrap();
+        assert!(bool_or(&speech.join().unwrap(), "cancelled", false));
+        mgr.shutdown();
+        let _ = std::fs::remove_dir_all(&mgr.env.plugin_dir);
     }
 }

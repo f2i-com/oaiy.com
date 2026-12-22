@@ -218,11 +218,15 @@ pub fn resolve_file(root: &Path, rel: &str) -> Option<PathBuf> {
 
 /// How media shares the GPU with chat: while a media job holds a device the LLM
 /// also uses, the LLM is stopped, so new chat requests wait (bounded) and a job
-/// waits for chats already running to end.
+/// waits for chats already running to end. A line streamed as it is spoken
+/// ([`Media::speech_turn`]) starts beside neither, and both wait for it to end.
 struct Broker {
     chats: usize,
     media: bool,
     waiting_media: bool,
+    speaking: usize,
+    /// The chats held back by any of these: the next line waits for them.
+    waiting_chats: usize,
 }
 
 /// The image worker kept between pictures (`oaiy-media --serve`), on the eGPU's card or on this computer's GPU: it keeps
@@ -347,6 +351,19 @@ pub struct Media {
     /// unpinned a model: past one, what it kept is not loaded again by itself ([`pins::tend`]). A worker that crashes
     /// as it waits was loaded again within 3 s, for ever.
     ended_by_itself: std::sync::atomic::AtomicU32,
+    /// The worker that speaks lines as they are streamed (the studio's `tts_stream`): let go with the kept picture
+    /// worker as a language model starts, and by the runner where no line has come for the keep time.
+    pub(crate) speech_stream: Arc<speech::TtsStreamManager>,
+}
+
+/// The media GPU for a line streamed as it is spoken ([`Media::speech_turn`]); released on drop.
+pub(crate) struct SpeechTurn<'a>(&'a Media);
+
+impl Drop for SpeechTurn<'_> {
+    fn drop(&mut self) {
+        self.0.broker.lock().unwrap_or_else(|p| p.into_inner()).speaking -= 1;
+        self.0.broker_changed.notify_all();
+    }
 }
 
 /// A chat request's hold on the LLM; released on drop.
@@ -1040,6 +1057,44 @@ pub(crate) fn reference_image(value: &Json, output_root: &Path, allow_local: boo
     Ok(Some(p.to_string_lossy().into_owned()))
 }
 
+/// `bytes` a caller sent as a sound or a video, refused where they begin as a playlist does. FFmpeg opens them, and goes
+/// by what a file holds, whatever its name: a playlist (DASH, HLS, ffconcat) opens the files and network shares written in
+/// it, which only this machine may name. One is text, and FFmpeg takes it for one by its first characters only. What
+/// begins otherwise is FFmpeg's to read: it knows many more kinds than could be named here, and reads an MP3 cut out of a
+/// longer one, which begins in the middle of a frame.
+pub(crate) fn sound_or_video(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    let mut start = &bytes[..];
+    // (an MP3's tags, behind which FFmpeg finds a playlist too, and the zeros some writers leave after them)
+    while let [b'I', b'D', b'3', _, _, flags, a, b, c, d, rest @ ..] = start {
+        let len = [a, b, c, d].iter().fold(0, |n, v| n << 7 | usize::from(**v & 0x7F)) + if flags & 0x10 != 0 { 10 } else { 0 };
+        start = rest.get(len..).unwrap_or_default();
+        start = &start[start.iter().take_while(|b| **b == 0).count()..];
+    }
+    // Two that begin with a length or a time, whose bytes can be any character's. MP4, M4A and MOV: a box's length, then its
+    // name (a `<` in the length is UTF-16 text). A camera's MTS: the time in four bytes, then a packet, which begins with G.
+    let a_box = matches!(start, [0..=2, b, _, _, name @ ..] if *b != b'<' && [b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip"].iter().any(|n| name.starts_with(*n)));
+    // (nor `<` and what follows it in EBCDIC, which libxml2 reads)
+    let ebcdic = start.starts_with(&[0x4C, 0x6F, 0xA7, 0x94]);
+    let packets = start.get(4) == Some(&b'G') && start.get(196) == Some(&b'G') && !start[..4].contains(&b'<') && !ebcdic;
+    // (zeros are UTF-16's, or were left before a sound)
+    let begins = &start[start.iter().take_while(|b| **b == 0).count()..];
+    let playlist = match begins {
+        [] => true,
+        // MP3 and AAC (not layer I: it has the mark UTF-16 text begins with)
+        [0xFF, b, ..] => b & 0xE0 != 0xE0 || b & 0x06 == 0x06,
+        // XML, which DASH is, after spaces or the mark of its encoding, and the same in EBCDIC
+        [b'<' | b' ' | b'\t' | b'\r' | b'\n' | 0xEF | 0xFE, ..] => true,
+        _ if begins.starts_with(&[0x4C, 0x6F, 0xA7, 0x94]) => true,
+        // `#EXTM3U` and `ffconcat`, and not AMR or FLAC
+        [b'#' | b'f', ..] => !begins.starts_with(b"#!AMR") && !begins.starts_with(b"fLaC"),
+        _ => false,
+    };
+    if playlist && !a_box && !packets {
+        return Err("the data sent is not a sound or a video file (WAV, MP3, AAC, OGG, FLAC, M4A, MP4, MOV, WebM or MKV), but a text or a playlist".into());
+    }
+    Ok(bytes)
+}
+
 /// Decode an `input_audio` value into a file the worker can read: a `data:`
 /// URL, `{"data": base64, "format": "wav"}` (OpenAI's audio input), `{"url"}`
 /// / `{"audio_url"}`, or a local path when `allow_local`.
@@ -1050,6 +1105,7 @@ fn reference_audio(value: &Json, output_root: &Path, allow_local: bool) -> Resul
         if bytes.len() > 45 << 20 {
             return Err("uploaded soundtracks are limited to 45 MiB".into());
         }
+        let bytes = sound_or_video(bytes)?;
         let dir = output_root.join("inputs");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let path = dir.join(format!("{}.{ext}", random_id("audio_")));
@@ -1101,6 +1157,7 @@ fn reference_video(value: &Json, output_root: &Path, allow_local: bool) -> Resul
         if bytes.len() > 45 << 20 {
             return Err("uploaded videos are limited to 45 MiB (pass video_id or a local path for larger files)".into());
         }
+        let bytes = sound_or_video(bytes)?;
         let dir = output_root.join("inputs");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let path = dir.join(format!("{}.{ext}", random_id("video_")));
@@ -1958,14 +2015,16 @@ fn progress_of(kind: Kind, n: usize, e: &Json) -> Option<(f64, String)> {
 
 impl Media {
     pub fn new() -> Media {
+        let log = Arc::new(LogRing::new(2000));
         Media {
+            speech_stream: Arc::new(speech::TtsStreamManager::new(Arc::clone(&log))),
             jobs: Mutex::new(VecDeque::new()),
             changed: Condvar::new(),
-            broker: Mutex::new(Broker { chats: 0, media: false, waiting_media: false }),
+            broker: Mutex::new(Broker { chats: 0, media: false, waiting_media: false, speaking: 0, waiting_chats: 0 }),
             broker_changed: Condvar::new(),
             queue_signal: Condvar::new(),
             serving: Mutex::new(None),
-            log: Arc::new(LogRing::new(2000)),
+            log,
             card_used: Mutex::new(None),
             memory_probe: Mutex::new(None),
             releasing: AtomicBool::new(false),
@@ -2334,6 +2393,7 @@ impl Media {
     /// /api/resources/release`), whatever the keep time.
     pub fn release_now(&self) {
         self.releasing.store(true, Ordering::Relaxed);
+        self.speech_stream.let_go("asked");
         crate::resources::event("release", "", "", "asked: the picture worker and the lent card let go once the queue is empty");
         self.queue_signal.notify_all();
     }
@@ -2353,21 +2413,67 @@ impl Media {
         *self.memory_probe.lock().unwrap_or_else(|p| p.into_inner()) = Some(probe);
     }
 
+    /// The runner told to look again at what is kept and what waits to come back.
+    pub(crate) fn wake(&self) {
+        // (under the queue's lock, so a runner about to wait does not miss it)
+        let _jobs = self.lock();
+        self.queue_signal.notify_all();
+    }
+
+    /// The media GPU for a line streamed as it is spoken, where nothing else has it: no media job on it or waiting for
+    /// it, no chat on it, no language model there (one running, or one a job paused) and no pinned picture model. `None`
+    /// otherwise: the line is a queued job's, which waits for the chats and pauses the language model. A job, and a chat
+    /// whose model shares the GPU, wait until it is dropped; a chat that waits so goes before the next line, or callers
+    /// whose lines overlap held it back for as long as they spoke.
+    pub(crate) fn speech_turn(&self, studio: &crate::Studio, cfg: &Json) -> Option<SpeechTurn<'_>> {
+        {
+            let mut b = self.broker.lock().unwrap_or_else(|p| p.into_inner());
+            while b.waiting_chats > 0 && !b.media && !b.waiting_media {
+                b = self.broker_changed.wait(b).unwrap_or_else(|p| p.into_inner());
+            }
+        }
+        let llm_here = (studio.llm.is_running() || studio.llm.paused()) && needs_media_gpu(cfg, studio.llm.resident().as_deref());
+        if self.closed() || llm_here || self.holds_pinned_where(cfg, Some(false)).is_some() {
+            return None;
+        }
+        // (a language model started since: the chat it is for holds its lease)
+        let mut b = self.broker.lock().unwrap_or_else(|p| p.into_inner());
+        if b.media || b.waiting_media || b.chats > 0 {
+            return None;
+        }
+        b.speaking += 1;
+        Some(SpeechTurn(self))
+    }
+
     /// Hold the LLM for one chat request. With `exclusive` (its model shares the
     /// media GPU), waits (up to `timeout`) while a media job is queued to start or
-    /// running, and a media job waits for it.
+    /// running, or a line is streamed there, and a media job waits for it.
     pub fn chat_lease(&self, exclusive: bool, timeout: Duration) -> Result<ChatLease<'_>, String> {
         let mut b = self.broker.lock().unwrap_or_else(|p| p.into_inner());
         let deadline = std::time::Instant::now() + timeout;
-        while exclusive && (b.media || b.waiting_media) {
+        let mut waited = false;
+        while exclusive && (b.media || b.waiting_media || b.speaking > 0) {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
-                return Err("a media job is using the GPU the language model needs; try again when it finishes".into());
+                if waited {
+                    b.waiting_chats -= 1;
+                    self.broker_changed.notify_all();
+                }
+                return Err(format!("{} is using the GPU the language model needs; try again when it finishes", if b.media || b.waiting_media { "a media job" } else { "speech" }));
+            }
+            if !waited {
+                waited = true;
+                b.waiting_chats += 1;
             }
             b = self.broker_changed.wait_timeout(b, left).unwrap_or_else(|p| p.into_inner()).0;
         }
         if exclusive {
             b.chats += 1;
+        }
+        if waited {
+            b.waiting_chats -= 1;
+            // (the lines that waited for it)
+            self.broker_changed.notify_all();
         }
         Ok(ChatLease(self, exclusive))
     }
@@ -2392,6 +2498,13 @@ impl Media {
                         j.note_stage();
                         self.releasing.store(false, Ordering::Relaxed);
                         break j.clone();
+                    }
+                    // (the speech worker, once no line has come for it for the keep time)
+                    if self.speech_stream.idle_for().is_some_and(|idle| idle >= keep_for(&studio.config())) {
+                        drop(jobs);
+                        self.speech_stream.let_go("no line came for the keep time");
+                        jobs = self.lock();
+                        continue;
                     }
                     // Nothing queued: bring back an LLM that media paused. Here
                     // rather than after each job, so a batch does not reload it
@@ -2447,10 +2560,16 @@ impl Media {
                         jobs = self.lock();
                         continue;
                     }
-                    if studio.llm.paused() {
+                    // (once a line being spoken on its GPU is done, which wakes this)
+                    let speaking = self.broker.lock().unwrap_or_else(|p| p.into_inner()).speaking > 0;
+                    if studio.llm.paused() && !speaking {
                         drop(jobs);
                         self.resume_llm(studio);
                         jobs = self.lock();
+                        continue;
+                    }
+                    if self.speech_stream.idle_for().is_some() {
+                        jobs = self.queue_signal.wait_timeout(jobs, Duration::from_secs(1)).unwrap_or_else(|p| p.into_inner()).0;
                         continue;
                     }
                     jobs = self.queue_signal.wait(jobs).unwrap_or_else(|p| p.into_inner());
@@ -2609,15 +2728,15 @@ impl Media {
             let mut b = self.broker.lock().unwrap_or_else(|p| p.into_inner());
             // Chats whose model shares this GPU finish first (and no new ones start),
             // or their streams time out on a client that stopped reading; either way,
-            // not forever. Chats on other GPUs carry on.
+            // not forever. Chats on other GPUs carry on. A line being streamed the same.
             b.waiting_media = true;
             let deadline = std::time::Instant::now() + Duration::from_secs(10 * 60);
             // (and the job's cancel heard meanwhile, each half second: a job cancelled as it waited went on to stop
             // the language model once the chats were done, and only then was told)
-            while b.chats > 0 && !job.cancel.load(Ordering::Relaxed) {
+            while (b.chats > 0 || b.speaking > 0) && !job.cancel.load(Ordering::Relaxed) {
                 let left = deadline.saturating_duration_since(std::time::Instant::now());
                 if left.is_zero() {
-                    self.log.push("chat requests still running after 10 minutes; starting the media job anyway");
+                    self.log.push("chat or speech requests still running after 10 minutes; starting the media job anyway");
                     break;
                 }
                 b = self.broker_changed.wait_timeout(b, left.min(Duration::from_millis(500))).unwrap_or_else(|p| p.into_inner()).0;
@@ -2689,8 +2808,17 @@ impl Media {
     }
 
     /// The picture worker kept on this computer's GPU let go, where it is waiting for a picture (one making a picture
-    /// is let go after it): what the language model calls as it starts ([`crate::llm::Llm::before_start`]).
+    /// is let go after it), and the speech worker there (one speaking, after its line): what the language model calls as
+    /// it starts ([`crate::llm::Llm::before_start`]).
     pub fn let_go_local(&self) {
+        self.let_go_kept("the language model is starting");
+        if self.speech_stream.on_media_gpu() {
+            self.speech_stream.let_go("the language model is starting");
+        }
+    }
+
+    /// The kept picture worker of [`Self::let_go_local`] alone, for `why`.
+    pub(crate) fn let_go_kept(&self, why: &str) {
         // (a pinned model's worker stays: the language model starts beside it. The pins are read before the kept worker
         // is locked: `pins::tend` locks the pins and then the jobs, and the runner the jobs and then the kept worker)
         let pinned: Vec<String> = self.pins.lock().unwrap_or_else(|p| p.into_inner()).keys().cloned().collect();
@@ -2700,8 +2828,8 @@ impl Media {
             if should_drop { slot.take() } else { None }
         };
         if let Some(s) = taken {
-            self.log.push("letting the kept image worker go: the language model is starting");
-            self.end_worker(s, false, "the language model is starting");
+            self.log.push(format!("letting the kept image worker go: {why}"));
+            self.end_worker(s, false, why);
         }
     }
 
