@@ -1398,6 +1398,12 @@
   function remaining(stdin) { return feed.text === (stdin || "") ? () => feed.text : () => stdin; }
   // A command that reads all of its input leaves nothing for the next one.
   function drained(stdin) { if (stdin && feed.text === stdin) feed.text = ""; }
+  function readUntil(delimiter) {
+    const end = feed.text.indexOf(delimiter);
+    const line = end < 0 ? feed.text : feed.text.slice(0, end);
+    feed.text = end < 0 ? "" : feed.text.slice(end + 1);
+    return line;
+  }
 
   function runList(list, stdin) {
     const acc = Acc(), left = remaining(stdin);
@@ -2064,13 +2070,10 @@
     const names = o.a.length ? o.a : ["REPLY"];
     // (-d '' reads up to a NUL, as after find -print0)
     const ends = o.f.d === undefined ? "\n" : o.f.d === "" ? "\0" : o.f.d[0];
-    let line;
     // (at the end the names are emptied, so that `while read -r l || [ -n "$l" ]` ends)
     const nothing = () => { for (const n of o.f.a !== undefined ? [] : names) state.env[n] = ""; return R("", "", 1); };
     if (feed.text === "") return nothing();
-    const nl = feed.text.indexOf(ends);
-    line = nl < 0 ? feed.text : feed.text.slice(0, nl);
-    feed.text = nl < 0 ? "" : feed.text.slice(nl + 1);
+    let line = readUntil(ends);
     if (o.f.n !== undefined) line = line.slice(0, Number(o.f.n));
     if (!o.f.r) line = line.replace(/\\(.)/g, "$1");
     // Blanks at either end are dropped where IFS holds them (IFS= read keeps the line as it is).
@@ -2605,7 +2608,7 @@
     }
     return R("", err, code);
   });
-  B("rm", (args, stdin) => {
+  B("rm", (args) => {
     const o = opts(args);
     const rec = o.f.r || o.f.R || o.f.recursive, force = o.f.f || o.f.force;
     let err = "", code = 0;
@@ -2618,7 +2621,7 @@
       if (!st) { if (!force) { err += "rm: cannot remove '" + t + "': No such file or directory\n"; code = 1; } continue; }
       if (st.type === "dir" && !rec) { err += "rm: cannot remove '" + t + "': Is a directory\n"; code = 1; continue; }
       if (st.type !== "dir" && t.endsWith("/")) { err += "rm: cannot remove '" + t + "': Not a directory\n"; code = 1; continue; }
-      if (asksFirst(o.f, stdin)) { err += "rm: '" + t + "' is kept: -i asks first, and the answer was not yes\n"; continue; }
+      if (declined(o.f)) { err += "rm: '" + t + "' is kept: -i asks first, and the answer was not yes\n"; continue; }
       try { fs.remove(t, !!rec); } catch (e) { err += "rm: cannot remove '" + t + "': " + errText(e) + "\n"; code = 1; }
     }
     return R("", err, code);
@@ -2633,9 +2636,12 @@
     }
     return R("", err, code);
   }, "touch files");
-  // rm -i, cp -i, mv -i: the answer is what is piped in (yes | rm -i ...). Nothing there is a no.
-  function asksFirst(f, stdin) { return !!(f.i || (f.interactive && f.interactive !== "never")) && !f.f && !f.force && !/^\s*y/i.test(stdin || ""); }
-  function copyOrMove(args, move, stdin) {
+  // Each interactive prompt consumes one answer. A single yes never approves the rest of the files.
+  function declined(f) {
+    if (f.f || f.force || !(f.i || (f.interactive && f.interactive !== "never"))) return false;
+    return !/^\s*y/i.test(readUntil("\n"));
+  }
+  function copyOrMove(args, move) {
     const o = opts(args, { withValue: "t", long: { "target-directory": "value" } });
     // A flag that would change which file is written is not passed over.
     const known = "f i n u v t T force interactive no-clobber update verbose target-directory no-target-directory".split(" ")
@@ -2650,6 +2656,7 @@
     const name = dest.replace(/\/+$/, "") || "/";
     const missing = (fs.stat(name) ? ": Not a directory" : ": No such directory (make it first: mkdir -p " + name + ")") + "\n";
     if ((ops.length > 1 || into !== undefined || o.f.parents) && !destIsDir) return R("", state.cmd + ": target '" + dest + "'" + missing, 1);
+    const written = new Set();
     let out = "", err = "", code = 0;
     for (const src of ops) {
       const st = fs.stat(src);
@@ -2661,19 +2668,22 @@
       const target = destIsDir ? dest.replace(/\/$/, "") + "/" + (o.f.parents ? normPath("/" + src).slice(1) : baseName(src)) : dest;
       const old = fs.stat(target);
       if (old && (o.f.n || o.f["no-clobber"])) continue;
+      // Two sources can share a basename. Never replace the first file we just copied or moved into this folder.
+      if (written.has(resolve(target))) { err += state.cmd + ": will not overwrite just-created '" + target + "' with '" + src + "'\n"; code = 1; continue; }
       if (old && (o.f.u || o.f.update) && old.type !== "dir" && old.mtime_ms >= st.mtime_ms) continue;
       if (old && resolve(src) === resolve(target)) { err += (move ? "mv" : "cp") + ": '" + src + "' and '" + target + "' are the same file\n"; code = 1; continue; }
-      if (old && old.type !== "dir" && asksFirst(o.f, stdin)) { err += (move ? "mv" : "cp") + ": '" + target + "' is kept: -i asks first, and the answer was not yes\n"; continue; }
+      if (old && old.type !== "dir" && declined(o.f)) { err += (move ? "mv" : "cp") + ": '" + target + "' is kept: -i asks first, and the answer was not yes\n"; continue; }
       // A folder is never moved over one that has something in it: the files of one name in both would be lost.
       if (move && old && old.type === "dir" && st.type === "dir" && fs.list(target).length) { err += "mv: cannot move '" + src + "' to '" + target + "': Directory not empty\n"; code = 1; continue; }
       try { if (o.f.parents) fs.mkdir(dirName(target), true); (move ? fs.rename : fs.copy)(src, target); }
       catch (e) { err += (move ? "mv" : "cp") + ": " + errText(e) + "\n"; code = 1; continue; }
+      if (st.type === "file") written.add(resolve(target));
       if (o.f.v || o.f.verbose) out += (move ? "renamed " : "") + "'" + src + "' -> '" + target + "'\n";
     }
     return R(out, err, code);
   }
-  B("cp", (args, stdin) => copyOrMove(args, false, stdin), "cp [-r] src... dest");
-  B("mv", (args, stdin) => copyOrMove(args, true, stdin), "mv src... dest");
+  B("cp", (args) => copyOrMove(args, false), "cp [-r] src... dest");
+  B("mv", (args) => copyOrMove(args, true), "mv src... dest");
   B("ln", () => R("", "ln: links are not available in the sandbox; copy the file instead\n", 1));
   B("chmod chown chgrp", () => R());
   B("stat", (args) => {

@@ -390,6 +390,10 @@ export class OpenProject {
     }
     const batch = [...this.pending.values()];
     this.pending.clear();
+    return this.flushBatch(batch);
+  }
+
+  private flushBatch(batch: VfsChange[]): Promise<void> {
     if (!batch.length) return this.flushing;
     this.writing++;
     this.flushing = this.flushing.then(async () => {
@@ -674,13 +678,20 @@ export class OpenProject {
     this.closing = true;
     const tried = new Set(this.pending.keys());
     await this.flush();
-    // Once more, as nothing tries again after this: its folder could not be opened, which passes; or a save already on
-    // its way as it was closed failed, and what that one held has not been tried since.
+    // Retry an unavailable folder or a pending save that failed while this project was closing.
     if (this.unreached || [...this.pending.keys()].some((key) => !tried.has(key))) await this.flush();
+    // The old project can still receive edits while a write is in flight. Save those changes before detaching
+    // without starting new timers or retrying unrelated files that just failed.
+    for (;;) {
+      await this.metaQueue;
+      await this.chatQueue;
+      if (!late.length || this.unreached) break;
+      await this.flushBatch(late.splice(0));
+    }
     this.closing = false;
     const away = this.unreached && this.stayed && (await root().then(() => false, () => true));
     stop();
-    if (this.unreached && (!this.stayed || away)) {
+    if (this.unreached && (!this.stayed || away || late.length)) {
       this.unsubscribe = this.vfs.onChange((change) => this.queue(change));
       for (const change of late) this.queue(change);
       this.stayed = true;
@@ -689,8 +700,6 @@ export class OpenProject {
       throw new Error(why);
     }
     this.left = this.unreached;
-    await this.metaQueue;
-    await this.chatQueue;
     this.closed = true;
     if (this.timer) {
       clearTimeout(this.timer);

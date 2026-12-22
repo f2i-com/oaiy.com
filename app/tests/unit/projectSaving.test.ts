@@ -154,6 +154,23 @@ describe('a project kept in the browser: what is written behind', () => {
     expect(onDisk(opfs)).toEqual({ 'a.txt': 'kept' });
   });
 
+  it('saves changes made while the last writes are in progress, including edits to the same path', async () => {
+    let project: OpenProject;
+    let edit = true;
+    const opfs = useStore({ writing: async (name) => {
+      if (edit && name === 'a.txt') {
+        edit = false;
+        project.vfs.writeFile('/a.txt', 'newer');
+        project.vfs.writeFile('/b.txt', 'late');
+      }
+    } });
+    project = await OpenProject.open(meta);
+    project.vfs.writeFile('/a.txt', 'before');
+    await project.close();
+    expect(onDisk(opfs)).toEqual({ 'a.txt': 'newer', 'b.txt': 'late' });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('closes with all of them saved when a save before had failed as it was closed', async () => {
     let fail = 0;
     const opfs = useStore({ failing: (name) => name === 'files' && fail-- > 0 });

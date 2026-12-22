@@ -41,6 +41,8 @@ const SECTIONS: Record<string, Case[]> = {
     { run: "find . -size huge -delete", err: 'huge', code: 2, after: {} },
   ],
   'cp and mv never put a file in the place of a folder that is not there': [
+    { run: 'mkdir out; echo second > keep/a.js; mv a.js keep/a.js out', err: 'will not overwrite', code: 1, after: { 'a.js': null, 'out/a.js': FILES['a.js'], 'keep/a.js': 'second\n' } },
+    { run: 'mkdir out; echo second > keep/a.js; cp a.js keep/a.js out', err: 'will not overwrite', code: 1, after: { 'out/a.js': FILES['a.js'], 'keep/a.js': 'second\n' } },
     { run: 'mv a.js out/; mv b.tmp out/', err: 'out/', code: 1, after: {} },
     { run: 'cp a.js backup/ && cp b.tmp backup/', err: 'backup/', code: 1, after: {} },
     { run: 'cp a.js b.tmp nowhere', err: 'nowhere', code: 1, after: {} },
@@ -104,6 +106,10 @@ const SECTIONS: Record<string, Case[]> = {
     { run: "awk 'BEGIN{FPAT=\"[a-z]+\"} {print NF}' a.js; awk -i inplace '{print 1}' a.js", err: 'FPAT is not available here; use code_run (or `python -c`) for what this awk cannot do\nawk: -i is not available here', code: 2, after: {} },
   ],
   'what deletes or replaces files takes no more than bash takes': [
+    { run: 'echo y | rm -i a.js b.tmp', err: "'b.tmp' is kept", after: { 'a.js': null } },
+    { run: "printf 'n\\ny\\nkept\\n' | { rm -i a.js b.tmp; read answer; echo \"$answer\"; }", out: 'kept\n', err: "'a.js' is kept", after: { 'b.tmp': null } },
+    { run: "mkdir out; touch out/a.js out/b.tmp; echo y | cp -i a.js b.tmp out", err: "'out/b.tmp' is kept", after: { 'out/a.js': FILES['a.js'], 'out/b.tmp': '' } },
+    { run: "mkdir out; touch out/a.js out/b.tmp; echo y | mv -i a.js b.tmp out", err: "'out/b.tmp' is kept", after: { 'a.js': null, 'out/a.js': FILES['a.js'], 'out/b.tmp': '' } },
     { run: 'rm -rf */; ls -d */; echo k*/ n*/', out: 'k*/ n*/\n', err: "cannot access '*/'", after: { 'keep/c.js': null, 'keep/x.tmp': null } },
     { run: 'cd keep; rm -rf .; rm -rf ../keep/..; rm c.js/; rm; echo $?', out: '2\n', err: "refusing to remove '.' or '..' directory: skipping '.'", after: {} },
     { run: 'find . -mtime +0 -delete; find . -type f -mtime 0 | wc -l', out: '7\n', after: {} },
