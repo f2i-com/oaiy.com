@@ -14,7 +14,10 @@ import {
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import { createLogger } from '../utils/logger';
-import { isCanvasTarget } from '../lib/canvasTarget';
+import { dropsOnCanvas, isCanvasTarget, isTextTarget } from '../lib/canvasTarget';
+import type { Restriction } from '../lib/restricted';
+import { stepName } from '../lib/stepName';
+import type { NotKept } from '../utils/savedGraph';
 import { sanitizeSandboxUpdates } from '../lib/sandboxData';
 import { Respacer } from '../lib/respace';
 
@@ -30,6 +33,7 @@ import { useWorkflow } from '../hooks/useWorkflow';
 import { useStableHandlers } from '../hooks/useStableHandlers';
 import { useQuickConnect } from '../hooks/useQuickConnect';
 import { useWorkflowExecution } from '../hooks/useWorkflowExecution';
+import { useTrustFlow } from '../hooks/useTrustFlow';
 import { useModuleNodes } from '../hooks/useModuleNodes';
 import { useEdgeScrolling } from '../hooks/useEdgeScrolling';
 import { useNodeGrouping } from '../hooks/useNodeGrouping';
@@ -107,6 +111,15 @@ const humanizeNodeType = (type: string | undefined): string => {
     .filter(Boolean)
     .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
     .join(' ');
+};
+
+/** What is said of something in a step that is too big to be saved with the flow (utils/savedGraph.ts). */
+const notKeptWords = (lost: NotKept, nodes: readonly Node[]): string => {
+  const node = nodes.find((n) => n.id === lost.nodeId);
+  const step = `“${node ? stepName(node) : lost.type}”`;
+  return lost.field === 'fileContent'
+    ? `The file in ${step} is too big to be saved with the flow (about 3 MB is the most). It is there until you leave this flow: pick it again after that.`
+    : `The text in ${step} is too long to be saved with the flow (about 4 million characters is the most). It is there until you leave this flow: shorten it, or read it from a file.`;
 };
 
 const miniMapNodeColor = (node: Node): string => {
@@ -235,6 +248,14 @@ interface OAIYBuilderProps {
   onRevertMacro?: () => void;
   /** Run macro callback - opens the macro runner modal */
   onRunMacro?: () => void;
+  /** Why this flow runs restricted, if it does (lib/restricted.ts) */
+  restriction?: Restriction | null;
+  /** The person trusts this flow (they are asked first, here) */
+  onTrustFlow?: () => void;
+  /** Open another flow of the project */
+  onOpenFlow?: (flowId: string) => void;
+  /** Bring the canvas up, where another section of the editor is over it */
+  onShowCanvas?: () => void;
   /** Create a new reusable macro flow from selected nodes */
   onCreateMacro?: (flow: Flow) => void;
   /**
@@ -291,6 +312,10 @@ export default function OAIYBuilder({
   onRevertMacro,
   onRunMacro,
   onCreateMacro,
+  restriction = null,
+  onTrustFlow,
+  onOpenFlow,
+  onShowCanvas,
   active = true,
   onShowToast,
   packageMode,
@@ -377,6 +402,7 @@ export default function OAIYBuilder({
     deleteSelected,
     copySelected,
     pasteClipboard,
+    duplicateSelected,
     hasClipboard,
     autoLayout,
     getWorkflowGraph,
@@ -385,13 +411,17 @@ export default function OAIYBuilder({
     availableFlows,
     initialGraph,
     onGraphChange,
+    // (it runs with what it has, here and now; the saved flow, which OAIY's Agent runs too, does not have it)
+    onNotKept: (fields) => {
+      for (const lost of fields) onShowToast?.(notKeptWords(lost, nodesRef.current), 'warning', 0, undefined, `not-kept:${lost.nodeId}:${lost.field}`);
+    },
     onMarkUntrusted,
     projectSettings,
     onUpdateSettings,
   });
 
   // Undo and redo (⌘Z, ⇧⌘Z): a delete offers its undo as it happens, as nothing asks before it.
-  const { undo, redo, canUndo, canRedo } = useUndoHistory({
+  const { undo: undoBase, redo: redoBase, canUndo, canRedo } = useUndoHistory({
     nodes,
     edges,
     setNodes,
@@ -399,8 +429,20 @@ export default function OAIYBuilder({
     onRemoved: (count) =>
       onShowToast?.(`Deleted ${count} node${count === 1 ? '' : 's'}`, 'info', 6000, { label: 'Undo', onClick: () => undoRef.current() }),
   });
+  // What had the focus is gone after a delete, an undo or a redo of the step it was in (or a menu's item with its menu):
+  // the focus then went to the page, and the next key, ⌘Z among them, to nothing. The builder takes it instead.
+  const builderRef = useRef<HTMLDivElement>(null);
+  const keepFocus = useCallback(() => {
+    requestAnimationFrame(() => {
+      const at = document.activeElement;
+      if (!at || at === document.body || (at instanceof HTMLButtonElement && at.disabled)) builderRef.current?.focus({ preventScroll: true });
+    });
+  }, []);
+  const undo = useCallback(() => { undoBase(); keepFocus(); }, [undoBase, keepFocus]);
+  const redo = useCallback(() => { redoBase(); keepFocus(); }, [redoBase, keepFocus]);
   const undoRef = useRef(undo);
   undoRef.current = undo;
+  const handleDeleteSelected = useCallback(() => { deleteSelected(); keepFocus(); }, [deleteSelected, keepFocus]);
 
   // Ref to hold quick connect close function (set after hook initialization)
   const quickConnectCloseRef = useRef<(() => void) | null>(null);
@@ -422,6 +464,8 @@ export default function OAIYBuilder({
     [nodes, edges],
   );
 
+  const askTrust = useTrustFlow();
+
   // Workflow execution hook - manages job submission, running, stopping, and completion
   const {
     isRunning,
@@ -430,6 +474,7 @@ export default function OAIYBuilder({
     showRunModal,
     showServiceDialog,
     flowTransitioning,
+    failure,
     runWorkflow,
     stopWorkflow,
     clearLogs,
@@ -452,7 +497,13 @@ export default function OAIYBuilder({
     packageMode,
     packagePermissionContext,
     onShowLog: () => showLogRef.current?.(),
+    onShowStep: (nodeId) => showStepRef.current?.(nodeId),
+    restriction,
+    onTrustFlow: onTrustFlow ? () => void askTrust({ name: flowName }, onTrustFlow) : undefined,
+    onOpenFlow,
   });
+  /** Goes to a step (set below, with the canvas and its panels). */
+  const showStepRef = useRef<((nodeId: string) => void) | null>(null);
   /** Opens the log (set below, where the panels are). */
   const showLogRef = useRef<(() => void) | null>(null);
 
@@ -562,7 +613,6 @@ export default function OAIYBuilder({
   // a time, so the canvas keeps its room; under 760px a panel lies over the
   // canvas's edge. The toolbar at the foot of the canvas opens and closes all
   // three.
-  const builderRef = useRef<HTMLDivElement>(null);
   const [builderWidth, setBuilderWidth] = useState(0);
   const compact = builderWidth > 0 ? builderWidth < COMPACT_WIDTH : isCompactNow();
   const narrow = builderWidth > 0 && builderWidth < NARROW_WIDTH;
@@ -622,7 +672,16 @@ export default function OAIYBuilder({
       saveBoolPref('oaiy.ui.logPanelVisible', open);
     }
   }, [compact]);
-  showLogRef.current = () => setLog(true);
+  showLogRef.current = () => { onShowCanvas?.(); setLog(true); };
+  // To one step: chosen, in view, and its Properties open.
+  showStepRef.current = (nodeId) => {
+    onShowCanvas?.();
+    setNodes((nds) => nds.map((n) => (!!n.selected === (n.id === nodeId) ? n : { ...n, selected: n.id === nodeId })));
+    setEdges((eds) => eds.map((e) => (e.selected ? { ...e, selected: false } : e)));
+    setProps(true);
+    requestAnimationFrame(() => requestAnimationFrame(() => reactFlowInstance.current?.fitView({ nodes: [{ id: nodeId }], padding: fitPaddingRef.current, duration: 300, maxZoom: 1 })));
+  };
+  const showFailedStep = useMemo(() => (failure ? () => showStepRef.current?.(failure.nodeId) : undefined), [failure]);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
   const [showMiniMap, setShowMiniMap] = useState(true); // Toggle minimap visibility
   // The canvas's own width: the map gives way to the toolbar when it is
@@ -706,6 +765,16 @@ export default function OAIYBuilder({
     event.preventDefault();
     setContextMenu({ x: event.clientX, y: event.clientY });
   }, []);
+
+  // On a step or a wire: it is what the menu is for, so it is selected first (one already selected keeps the rest of the
+  // selection with it). In a text field on a card the browser's own menu opens, with its Copy and Paste.
+  const handleItemContextMenu = useCallback((event: React.MouseEvent, item: { id: string; selected?: boolean }) => {
+    if (isTextTarget(event.target as Element)) return;
+    handlePaneContextMenu(event);
+    if (item.selected) return;
+    setNodes((nds) => nds.map((n) => (!!n.selected === (n.id === item.id) ? n : { ...n, selected: n.id === item.id })));
+    setEdges((eds) => eds.map((e) => (!!e.selected === (e.id === item.id) ? e : { ...e, selected: e.id === item.id })));
+  }, [handlePaneContextMenu, setNodes, setEdges]);
 
   // Kept as the canvas click hook: the floating workflow menu it used to
   // close is gone, and nothing else opens on canvas click today.
@@ -1094,9 +1163,16 @@ export default function OAIYBuilder({
     [addNode]
   );
 
+  // Whether what was dragged from the palette was let go on the canvas, and not on something over it
+  const landsOnCanvas = useCallback((x: number, y: number) => {
+    const canvas = reactFlowWrapper.current;
+    return !!canvas && dropsOnCanvas({ x, y }, canvas.getBoundingClientRect(), overRef.current) && canvas.contains(document.elementFromPoint(x, y));
+  }, []);
+
   // Handle adding node at specific screen position (from drag and drop)
   const handleAddNodeAtPosition = useCallback(
     (type: NodeType, screenX: number, screenY: number) => {
+      if (!landsOnCanvas(screenX, screenY)) return;
       if (reactFlowInstance.current) {
         const position = reactFlowInstance.current.screenToFlowPosition({
           x: screenX,
@@ -1107,7 +1183,7 @@ export default function OAIYBuilder({
         addNode(type);
       }
     },
-    [addNode]
+    [addNode, landsOnCanvas]
   );
 
   // Filter macros from available flows
@@ -1144,6 +1220,7 @@ export default function OAIYBuilder({
   // Handle adding macro at specific screen position (from drag and drop)
   const handleAddMacroAtPosition = useCallback(
     (macroData: MacroNodeData, screenX: number, screenY: number) => {
+      if (!landsOnCanvas(screenX, screenY)) return;
       const extraData = {
         _macroWorkflowId: macroData._macroWorkflowId,
         _macroName: macroData._macroName,
@@ -1161,12 +1238,38 @@ export default function OAIYBuilder({
         addNode('macro' as NodeType, undefined, extraData);
       }
     },
-    [addNode]
+    [addNode, landsOnCanvas]
   );
 
-  // Keyboard shortcuts
+  const handleDuplicateSelected = useCallback(() => {
+    if (!duplicateSelected()) onShowToast?.('Select a step to duplicate it', 'info');
+    keepFocus();
+  }, [duplicateSelected, onShowToast, keepFocus]);
+
+  // Keyboard shortcuts (the list the person reads is lib/shortcuts.ts: keep the two together)
+  // Run: ⌘Enter, from a text field too, so a prompt can be changed and tried without the mouse. (Not from a dialog
+  // opened here: it is drawn outside the builder, and its keys come up to it all the same.)
+  const onRunKey = useCallback(
+    (event: React.KeyboardEvent): boolean => {
+      if (!(event.ctrlKey || event.metaKey) || event.key !== 'Enter' || !active || event.repeat || event.nativeEvent.isComposing || event.defaultPrevented || !event.currentTarget.contains(event.target as globalThis.Node)) return false;
+      event.preventDefault();
+      if (isMacro) onRunMacro?.();
+      else if (nodes.length > 0 && !isRunning && !isWaiting) void runWorkflow();
+      return true;
+    },
+    [active, isMacro, onRunMacro, nodes.length, isRunning, isWaiting, runWorkflow],
+  );
+  // (a code editor takes these keys for a new line in the code, and lets nobody after it have them: heard before it is)
+  const onKeyDownCapture = useCallback(
+    (event: React.KeyboardEvent) => {
+      if ((event.target as HTMLElement).closest('.monaco-editor') && onRunKey(event)) event.stopPropagation();
+    },
+    [onRunKey],
+  );
   const onKeyDown = useCallback(
     (event: React.KeyboardEvent) => {
+      if (onRunKey(event)) return;
+
       // Don't handle shortcuts when typing in inputs, textareas, or contenteditable elements
       const target = event.target as HTMLElement;
       const isEditing =
@@ -1222,6 +1325,14 @@ export default function OAIYBuilder({
         return;
       }
 
+      // Duplicate: Ctrl+D / Cmd+D (canvas only)
+      if ((event.ctrlKey || event.metaKey) && key === 'd') {
+        if (!onCanvas) return;
+        event.preventDefault();
+        handleDuplicateSelected();
+        return;
+      }
+
       // Select All: Ctrl+A / Cmd+A
       if ((event.ctrlKey || event.metaKey) && key === 'a') {
         event.preventDefault();
@@ -1242,10 +1353,10 @@ export default function OAIYBuilder({
       if (event.key === 'Delete' || event.key === 'Backspace') {
         if (!onCanvas) return;
         event.preventDefault();
-        deleteSelected();
+        handleDeleteSelected();
       }
     },
-    [active, deleteSelected, copySelected, pasteClipboard, setNodes, setEdges, handleGroupSelected, nodes, onShowToast, undo, redo]
+    [active, handleDeleteSelected, handleDuplicateSelected, copySelected, pasteClipboard, setNodes, setEdges, handleGroupSelected, nodes, onShowToast, undo, redo, onRunKey]
   );
 
   // Handle ComfyUI workflow dialog confirmation
@@ -1271,16 +1382,8 @@ export default function OAIYBuilder({
     setComfyWorkflowDialogState(null);
   }, []);
 
-  // Multi-select batch actions: duplicate & convert selection to a macro
+  // Multi-select batch action: convert selection to a macro
   const [macroAnalysis, setMacroAnalysis] = useState<SelectionAnalysis | null>(null);
-
-  const handleDuplicateSelected = useCallback(() => {
-    if (copySelected()) {
-      pasteClipboard();
-    } else {
-      onShowToast?.('Could not duplicate selection', 'error');
-    }
-  }, [copySelected, pasteClipboard, onShowToast]);
 
   const handleOpenMakeMacro = useCallback(() => {
     if (selectedNodes.length < 2) return;
@@ -1423,6 +1526,7 @@ export default function OAIYBuilder({
       ref={builderRef}
       className={`oaiy-builder${narrow ? ' narrow' : ''}${paletteOver ? ' palette-over' : ''}${paletteOpen ? ' left-open' : ''}${propsOpen || logOpen ? ' right-open' : ''}`}
       onKeyDown={onKeyDown}
+      onKeyDownCapture={onKeyDownCapture}
       tabIndex={0}
     >
       {/* Left: the node palette, docked beside the canvas. */}
@@ -1447,7 +1551,7 @@ export default function OAIYBuilder({
         ref={reactFlowWrapper}
         className={`relative h-full min-w-0 flex-1${liftControls ? ' lift-controls' : ''}`}
         onClick={handleCanvasClick}
-        onContextMenu={(e) => e.preventDefault()}
+        onContextMenu={(e) => { if (!isTextTarget(e.target as Element)) e.preventDefault(); }}
       >
         {/* Loading overlay for flow transitions */}
         {flowTransitioning && (
@@ -1502,6 +1606,9 @@ export default function OAIYBuilder({
           proOptions={PRO_OPTIONS}
           onPaneClick={handlePaneClick}
           onPaneContextMenu={handlePaneContextMenu}
+          onNodeContextMenu={handleItemContextMenu}
+          onEdgeContextMenu={handleItemContextMenu}
+          onSelectionContextMenu={handlePaneContextMenu}
           onConnectStart={handleConnectStart}
           onConnectEnd={handleConnectEnd}
           // Both Delete and Backspace are handled by OAIYBuilder's onKeyDown (gated on
@@ -1590,6 +1697,9 @@ export default function OAIYBuilder({
             onCopy={() => {
               if (!copySelected()) onShowToast?.('Not copied: this browser’s storage is full or unavailable', 'error');
             }}
+            onDuplicate={handleDuplicateSelected}
+            onDelete={handleDeleteSelected}
+            hasSelectedEdges={edges.some((e) => e.selected)}
             onPaste={pasteClipboard}
             onGroupSelected={handleGroupSelected}
             onUngroupSelected={handleUngroupSelected}
@@ -1597,7 +1707,7 @@ export default function OAIYBuilder({
             onAutoLayoutVertical={handleAutoLayoutVertical}
             onCollapseAll={handleCollapseAll}
             onExpandAll={handleExpandAll}
-            onClose={() => setContextMenu(null)}
+            onClose={() => { setContextMenu(null); keepFocus(); }}
             screenToFlowPosition={reactFlowInstance.current?.screenToFlowPosition}
             onUndo={undo}
             onRedo={redo}
@@ -1727,7 +1837,7 @@ export default function OAIYBuilder({
               disabled={!onRunMacro}
               className="btn btn-primary"
               aria-label="Run Macro"
-              title="Run this macro with inputs of your own"
+              title={`Run this macro with inputs of your own (${shortcut('Enter')})`}
             >
               <Play size={13} fill="currentColor" /> Run macro
             </button>
@@ -1738,7 +1848,7 @@ export default function OAIYBuilder({
               disabled={nodes.length === 0}
               className="btn btn-primary"
               aria-label={nodes.length === 0 ? 'Run the flow (it has no nodes yet)' : 'Run the flow'}
-              title={nodes.length === 0 ? 'Add at least one node before running' : 'Run the flow'}
+              title={nodes.length === 0 ? 'Add at least one node before running' : `Run the flow (${shortcut('Enter')})`}
             >
               <Play size={13} fill="currentColor" /> Run
             </button>
@@ -1823,13 +1933,13 @@ export default function OAIYBuilder({
                           type="button"
                           onClick={handleDuplicateSelected}
                           className="btn btn-sm justify-center"
-                          title="Duplicate selected nodes"
+                          title={`Duplicate selected nodes (${shortcut('D')})`}
                         >
                           <Copy size={13} /> Duplicate
                         </button>
                         <button
                           type="button"
-                          onClick={deleteSelected}
+                          onClick={handleDeleteSelected}
                           className="btn btn-danger btn-sm justify-center"
                           title="Delete selected nodes (Delete)"
                         >
@@ -1872,6 +1982,10 @@ export default function OAIYBuilder({
                     <PropertiesPanel
                       selectedNode={selectedNodes[0] || null}
                       updateNodeData={updateNodeData}
+                      onDuplicate={handleDuplicateSelected}
+                      onDelete={handleDeleteSelected}
+                      failure={failure && failure.nodeId === selectedNodes[0]?.id ? failure.error : null}
+                      onShowLog={logOpen ? undefined : () => setLog(true)}
                     />
                   )}
                 </div>
@@ -1879,7 +1993,7 @@ export default function OAIYBuilder({
             )}
             {logOpen && (
               <section className={`log${propsOpen ? '' : ' alone'}`}>
-                <LogConsole logs={logs} onClear={clearLogs} onClose={() => setLog(false)} />
+                <LogConsole logs={logs} onClear={clearLogs} onClose={() => setLog(false)} onShowFailedStep={showFailedStep} />
               </section>
             )}
           </div>

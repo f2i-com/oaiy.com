@@ -2,6 +2,7 @@ import { useRef, useState } from 'react';
 import { Download, FilePlus2, FolderInput, FolderPlus, Upload } from 'lucide-react';
 import { useConfirmDialog } from '../hooks/useConfirmDialog';
 import { parseImportedProject } from '../utils/ProjectIO';
+import { IMPORTED_RESTRICTED } from '../lib/restricted';
 import Menu, { MenuItem } from './ui/Menu';
 
 interface ImportMenuProps {
@@ -73,9 +74,7 @@ export default function ImportMenu({
     try {
       const { servicesAdded } = await importProject(file);
       onShowToast(
-        servicesAdded > 0
-          ? `Project imported · re-added ${servicesAdded} service${servicesAdded === 1 ? '' : 's'}`
-          : 'Project imported',
+        `Project imported${servicesAdded > 0 ? `, with ${servicesAdded} service${servicesAdded === 1 ? '' : 's'} added` : ''}. ${IMPORTED_RESTRICTED}`,
         'success',
       );
     } catch (err) {

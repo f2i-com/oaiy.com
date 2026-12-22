@@ -286,12 +286,29 @@ export function applyAutoLayout(nodes: Node[], edges: Edge[], direction: 'LR' | 
   const dagreGraph = new dagre.graphlib.Graph();
   dagreGraph.setDefaultEdgeLabel(() => ({}));
 
+  // A group is laid out as one card, its box, and moves with what is in it: a grouped node's place is counted from the
+  // box's corner, and laid out by itself as well it hung outside the box, over its neighbours.
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const cardOf = (id: string): string => {
+    const seen = new Set([id]);
+    for (let parent = byId.get(id)?.parentId; parent && byId.has(parent) && !seen.has(parent); parent = byId.get(id)?.parentId) {
+      id = parent;
+      seen.add(id);
+    }
+    return id;
+  };
+  const cards = nodes.filter((n) => cardOf(n.id) === n.id);
+  const wires = edges
+    .map((e) => ({ source: cardOf(e.source), target: cardOf(e.target) }))
+    .filter((w) => w.source !== w.target);
+
   // Each node at the size it is drawn (React Flow measures it), so compact cards sit close and expanded ones get
-  // their room; a node not drawn yet at its type's usual size.
+  // their room; a node not drawn yet at its type's usual size, and a box at the size it is saved with.
   const sizeOf = (node: Node) => {
     const measured = (node as Node & { measured?: { width?: number; height?: number } }).measured;
+    const box = (node.type === 'group' ? node.style : undefined) as { width?: number; height?: number } | undefined;
     const fallback = getNodeDimensions(node.type || 'default');
-    return { width: measured?.width ?? node.width ?? fallback.width, height: measured?.height ?? node.height ?? fallback.height };
+    return { width: measured?.width ?? node.width ?? box?.width ?? fallback.width, height: measured?.height ?? node.height ?? box?.height ?? fallback.height };
   };
 
   dagreGraph.setGraph({
@@ -302,20 +319,20 @@ export function applyAutoLayout(nodes: Node[], edges: Edge[], direction: 'LR' | 
     marginy: 40,
   });
 
-  nodes.forEach((node) => {
+  cards.forEach((node) => {
     dagreGraph.setNode(node.id, sizeOf(node));
   });
 
-  edges.forEach((edge) => {
-    dagreGraph.setEdge(edge.source, edge.target);
+  wires.forEach((wire) => {
+    dagreGraph.setEdge(wire.source, wire.target);
   });
 
   // The flow's inputs (its input nodes nothing feeds) all in the first column, where a reader looks for them, rather
   // than each beside the step that takes it: one invisible root before them all, taken out after. Another node nothing
   // feeds (a loop's start) stays beside the steps it leads to.
   const ROOT = '__oaiy_layout_root__';
-  const fed = new Set(edges.map((e) => e.target));
-  const sources = nodes.filter((n) => !fed.has(n.id) && !n.parentId && /^(input_|macro_input$)/.test(n.type || ''));
+  const fed = new Set(wires.map((w) => w.target));
+  const sources = cards.filter((n) => !fed.has(n.id) && /^(input_|macro_input$)/.test(n.type || ''));
   if (sources.length > 1) {
     dagreGraph.setNode(ROOT, { width: 1, height: 1 });
     sources.forEach((n) => dagreGraph.setEdge(ROOT, n.id, { weight: 10 }));
@@ -324,6 +341,7 @@ export function applyAutoLayout(nodes: Node[], edges: Edge[], direction: 'LR' | 
   dagre.layout(dagreGraph);
 
   return nodes.map((node) => {
+    if (cardOf(node.id) !== node.id) return node;
     const nodeWithPosition = dagreGraph.node(node.id);
     const { width, height } = sizeOf(node);
 

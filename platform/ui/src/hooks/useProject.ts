@@ -22,7 +22,10 @@ import {
 } from '../utils/userMacroStorage';
 import { createLogger } from '../utils/logger';
 import { withoutProviderSeeds } from '../utils/NodeDefaults';
+import { macroMetadataOf, withFlowGraph, withMacroPorts } from '../utils/macroPorts';
+import { savedGraphKey } from '../utils/savedGraph';
 import { forgetDesktopSync, markDeletedHere, projectWritten, useDesktopFlows } from './useDesktopFlows';
+import { dropClipboard } from './useClipboard';
 
 const logger = createLogger('Project');
 import {
@@ -50,24 +53,6 @@ async function loadMacrosFromFolder(): Promise<Flow[]> {
       const nodes = (macro.nodes as Flow['graph']['nodes']) || [];
       const edges = (macro.edges as Flow['graph']['edges']) || [];
 
-      // Extract macroMetadata from macro_input and macro_output nodes
-      const macroInputNodes = nodes.filter(n => n.type === 'macro_input');
-      const macroOutputNodes = nodes.filter(n => n.type === 'macro_output');
-
-      const inputs = macroInputNodes.map(node => ({
-        id: node.id,
-        name: String(node.data?.name || 'input'),
-        type: String(node.data?.inputType || 'any'),
-        required: Boolean(node.data?.required),
-        defaultValue: node.data?.defaultValue ? String(node.data.defaultValue) : undefined,
-      }));
-
-      const outputs = macroOutputNodes.map(node => ({
-        id: node.id,
-        name: String(node.data?.name || 'output'),
-        type: String(node.data?.outputType || 'any'),
-      }));
-
       return {
         id: macro.id as string,
         name: macro.name as string,
@@ -79,10 +64,7 @@ async function loadMacrosFromFolder(): Promise<Flow[]> {
         updatedAt: (macro.updatedAt as string) || new Date().toISOString(),
         graph: { nodes, edges },
         // Populate macroMetadata for NodePalette display
-        macroMetadata: {
-          inputs,
-          outputs,
-        },
+        macroMetadata: macroMetadataOf(nodes),
       } as Flow;
     });
   } catch (error) {
@@ -284,27 +266,10 @@ export function useProject() {
             updatedFlows = updatedFlows.map(flow => {
               if (flow.isBuiltIn && overrides[flow.id]) {
                 const override = overrides[flow.id];
-                // Extract macroMetadata if not present (for backwards compatibility)
-                let macroMetadata = override.macroMetadata;
-                if (!macroMetadata && override.graph) {
-                  const nodes = override.graph.nodes || [];
-                  const macroInputNodes = nodes.filter(n => n.type === 'macro_input');
-                  const macroOutputNodes = nodes.filter(n => n.type === 'macro_output');
-                  macroMetadata = {
-                    inputs: macroInputNodes.map(node => ({
-                      id: node.id,
-                      name: String(node.data?.name || 'input'),
-                      type: String(node.data?.inputType || 'any'),
-                      required: Boolean(node.data?.required),
-                      defaultValue: node.data?.defaultValue ? String(node.data.defaultValue) : undefined,
-                    })),
-                    outputs: macroOutputNodes.map(node => ({
-                      id: node.id,
-                      name: String(node.data?.name || 'output'),
-                      type: String(node.data?.outputType || 'any'),
-                    })),
-                  };
-                }
+                // (its inputs and outputs as its nodes have them: an override saved before they followed an edit has older ones)
+                const macroMetadata = override.graph
+                  ? { ...override.macroMetadata, ...macroMetadataOf(override.graph.nodes || []) }
+                  : override.macroMetadata;
                 // Merge override with isBuiltIn flag preserved
                 return { ...override, isBuiltIn: true, macroMetadata };
               }
@@ -374,7 +339,14 @@ export function useProject() {
         flows: flowsToSave,
         constants: redactConstantsForStorage(proj.constants ?? []),
       };
-      localStorage.setItem(PROJECT_STORAGE_KEY, JSON.stringify(projectToSave));
+      const text = JSON.stringify(projectToSave);
+      try {
+        localStorage.setItem(PROJECT_STORAGE_KEY, text);
+      } catch (error) {
+        // (no room: the steps last copied, which are in this storage too, give up theirs, and the project is saved)
+        if (!dropClipboard()) throw error;
+        localStorage.setItem(PROJECT_STORAGE_KEY, text);
+      }
       markStorageWriteSucceeded(); // re-arm the quota warning for a later failure
       // (what the editor and the desktop last agreed is saved with the project, never ahead of it)
       projectWritten();
@@ -652,28 +624,14 @@ export function useProject() {
       };
     }
 
-    // Extract input port definitions
-    const inputs = macroInputNodes.map((node) => ({
-      id: node.id,
-      name: String(node.data.name || 'input'),
-      type: String(node.data.inputType || 'any'),
-      required: Boolean(node.data.required),
-      defaultValue: node.data.defaultValue ? String(node.data.defaultValue) : undefined,
-    }));
+    const { inputs, outputs } = macroMetadataOf(flow.graph.nodes);
 
-    // Extract output port definitions
-    const outputs = macroOutputNodes.map((node) => ({
-      id: node.id,
-      name: String(node.data.name || 'output'),
-      type: String(node.data.outputType || 'any'),
-    }));
-
-    // Update the flow with macro metadata
+    // Update the flow with macro metadata (and the steps that use it: it may have been a macro before, and changed since)
     const now = new Date().toISOString();
     setProject((prev) => ({
       ...prev,
       updatedAt: now,
-      flows: prev.flows.map((f) =>
+      flows: withMacroPorts(prev.flows.map((f) =>
         f.id === flowId
           ? {
               ...f,
@@ -691,7 +649,7 @@ export function useProject() {
               updatedAt: now,
             }
           : f
-      ),
+      ), new Set([flowId])),
     }));
 
     return {
@@ -732,46 +690,8 @@ export function useProject() {
     const originalState = originalMacroStates.get(flowId);
     if (!originalState) return false;
 
-    // Fields to ignore when comparing - these are auto-populated defaults
-    const defaultProviderFields = new Set([
-      'endpoint', 'model', 'apiKeyConstant', 'provider', 'apiFormat', 'comfyuiUrl'
-    ]);
-
-    // Helper to normalize a graph for comparison (strip positions, temp fields, and default provider fields)
-    const normalizeGraph = (graph: WorkflowGraph) => {
-      const normalizedNodes = graph.nodes.map(n => ({
-        id: n.id,
-        type: n.type,
-        // Strip position, underscore fields, and default provider fields for comparison
-        data: Object.fromEntries(
-          Object.entries(n.data || {}).filter(([key]) =>
-            !key.startsWith('_') && !defaultProviderFields.has(key)
-          )
-        ),
-      }));
-      // Sort nodes by id for consistent comparison
-      normalizedNodes.sort((a, b) => a.id.localeCompare(b.id));
-
-      const normalizedEdges = graph.edges.map(e => ({
-        source: e.source,
-        target: e.target,
-        sourceHandle: e.sourceHandle,
-        targetHandle: e.targetHandle,
-      }));
-      // Sort edges for consistent comparison
-      normalizedEdges.sort((a, b) => {
-        const srcCmp = a.source.localeCompare(b.source);
-        if (srcCmp !== 0) return srcCmp;
-        return a.target.localeCompare(b.target);
-      });
-
-      return { nodes: normalizedNodes, edges: normalizedEdges };
-    };
-
-    // Compare normalized graphs (ignoring positions and temp fields)
-    const currentNormalized = normalizeGraph(currentFlow.graph);
-    const originalNormalized = normalizeGraph(originalState.graph);
-    return JSON.stringify(currentNormalized) !== JSON.stringify(originalNormalized);
+    // (another model or address in a step is a change; where a step stands on the canvas is not)
+    return savedGraphKey(currentFlow.graph, { layout: false }) !== savedGraphKey(originalState.graph, { layout: false });
   }, [project.flows, originalMacroStates]);
 
   /**
@@ -939,7 +859,7 @@ export function useProject() {
       const flow = prev.flows.find((f) => f.id === flowId);
       if (flow && JSON.stringify(flow.graph) === JSON.stringify(graph)) return prev;
       const now = new Date().toISOString();
-      return { ...prev, updatedAt: now, flows: prev.flows.map((f) => (f.id === flowId ? { ...f, graph, updatedAt: now } : f)) };
+      return { ...prev, updatedAt: now, flows: withFlowGraph(prev.flows, flowId, graph, now) };
     });
   }, []);
 
@@ -1306,6 +1226,9 @@ export function useProject() {
     if (importedProject.flows.length > 0) {
       setActiveFlowId(importedProject.flows[0].id);
     }
+    // (the canvas draws a flow once, when it opens: the flow of the same id in the file, a backup of the one open, is
+    // another, and what the canvas still showed went over it at the next edit)
+    setResetCounter((c) => c + 1);
     return { servicesAdded: services.added, servicesSkipped: services.skipped };
   }, []);
 

@@ -191,7 +191,16 @@ function NodePalette({ onAddNode, onAddNodeAtPosition, onClose, closeOnAdd = fal
         document.removeEventListener('mousemove', handleMouseMove);
         document.addEventListener('mousemove', handleDragMove);
         document.addEventListener('mouseup', handleMouseUp);
+        document.addEventListener('keydown', handleKeyDown, true);
       }
+    };
+
+    // Escape gives the drag up: nothing is added.
+    const handleKeyDown = (keyEvent: KeyboardEvent) => {
+      if (keyEvent.key !== 'Escape') return;
+      keyEvent.preventDefault();
+      keyEvent.stopPropagation();
+      endDrag();
     };
 
     const handleDragMove = (moveEvent: MouseEvent) => {
@@ -208,6 +217,11 @@ function NodePalette({ onAddNode, onAddNodeAtPosition, onClose, closeOnAdd = fal
         }
       }
 
+      endDrag();
+    };
+
+    const endDrag = () => {
+      cleanup();
       setDraggingType(null);
       setDragPosition(null);
       dragStartPos.current = null;
@@ -219,6 +233,7 @@ function NodePalette({ onAddNode, onAddNodeAtPosition, onClose, closeOnAdd = fal
       document.removeEventListener('mousemove', handleMouseMove);
       document.removeEventListener('mousemove', handleDragMove);
       document.removeEventListener('mouseup', handleMouseUp);
+      document.removeEventListener('keydown', handleKeyDown, true);
       cleanupRef.current = null;
     };
 
@@ -395,7 +410,16 @@ function NodePalette({ onAddNode, onAddNodeAtPosition, onClose, closeOnAdd = fal
         document.removeEventListener('mousemove', handleMouseMove);
         document.addEventListener('mousemove', handleDragMove);
         document.addEventListener('mouseup', handleMouseUp);
+        document.addEventListener('keydown', handleKeyDown, true);
       }
+    };
+
+    // Escape gives the drag up: nothing is added.
+    const handleKeyDown = (keyEvent: KeyboardEvent) => {
+      if (keyEvent.key !== 'Escape') return;
+      keyEvent.preventDefault();
+      keyEvent.stopPropagation();
+      endDrag();
     };
 
     const handleDragMove = (moveEvent: MouseEvent) => {
@@ -411,6 +435,11 @@ function NodePalette({ onAddNode, onAddNodeAtPosition, onClose, closeOnAdd = fal
         }
       }
 
+      endDrag();
+    };
+
+    const endDrag = () => {
+      cleanup();
       setDraggingMacro(null);
       setDragPosition(null);
       dragStartPos.current = null;
@@ -421,6 +450,7 @@ function NodePalette({ onAddNode, onAddNodeAtPosition, onClose, closeOnAdd = fal
       document.removeEventListener('mousemove', handleMouseMove);
       document.removeEventListener('mousemove', handleDragMove);
       document.removeEventListener('mouseup', handleMouseUp);
+      document.removeEventListener('keydown', handleKeyDown, true);
       cleanupRef.current = null;
     };
 

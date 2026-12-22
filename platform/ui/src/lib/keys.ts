@@ -5,7 +5,7 @@ export const isMac: boolean =
   typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
 
 /** A shortcut as this computer writes it: `shortcut('C')` is ⌘C on a Mac and Ctrl+C elsewhere; `shift` adds Shift. */
-export function shortcut(key: string, options: { shift?: boolean } = {}): string {
-  if (isMac) return `${options.shift ? '⇧' : ''}⌘${key}`;
+export function shortcut(key: string, options: { shift?: boolean; mac?: boolean } = {}): string {
+  if (options.mac ?? isMac) return `${options.shift ? '⇧' : ''}⌘${key}`;
   return `Ctrl+${options.shift ? 'Shift+' : ''}${key}`;
 }

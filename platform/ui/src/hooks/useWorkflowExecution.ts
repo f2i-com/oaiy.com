@@ -17,9 +17,11 @@ import {
   useJobImageUpdates,
 } from '../contexts/JobQueueContext';
 import type { WorkflowGraph, LogEntry, OAIYPackageManifest } from 'oaiy-core';
-import { getModuleLoader } from 'oaiy-core';
 import { createLogger } from '../utils/logger';
 import { afterUnfinishedRun, beforeRun, type NodeRunStatus } from '../lib/runResults';
+import { stepName } from '../lib/stepName';
+import { isRefusal, runFailure } from '../lib/runFailure';
+import type { Restriction } from '../lib/restricted';
 import { getNodeNotice } from 'oaiy-ui-components';
 
 const logger = createLogger('WorkflowExecution');
@@ -34,8 +36,15 @@ export interface UseWorkflowExecutionOptions {
   setNodes: React.Dispatch<React.SetStateAction<Node[]>>;
   updateNodeData: (nodeId: string, data: Record<string, unknown>) => void;
   onShowToast?: (message: string, type?: 'success' | 'error' | 'info' | 'warning', duration?: number, action?: { label: string; onClick: () => void }, key?: string) => void;
-  /** Open the log (a failed run's toast offers it). */
+  /** Open the log (a failed run's toast offers it where it has no step to go to). */
   onShowLog?: () => void;
+  /** Go to a step of the canvas: the one that failed (its toast offers it). */
+  onShowStep?: (nodeId: string) => void;
+  /** Why this flow runs restricted, if it does (lib/restricted.ts): what a refusal is said with. */
+  restriction?: Restriction | null;
+  /** Ask whether to trust this flow, and open the one it uses that is to be trusted. */
+  onTrustFlow?: () => void;
+  onOpenFlow?: (flowId: string) => void;
   /** Check if workflow has input nodes that need configuration */
   hasInputNodes: (nodes: Node[]) => boolean;
   /** Package mode for service checking */
@@ -72,6 +81,8 @@ export interface WorkflowExecutionState {
   showServiceDialog: boolean;
   /** Whether we're transitioning between flows (for loading state) */
   flowTransitioning: boolean;
+  /** The step the last run failed at, while it is on the canvas, and what it said */
+  failure: { nodeId: string; error: string } | null;
 }
 
 export interface WorkflowExecutionActions {
@@ -107,9 +118,15 @@ export function useWorkflowExecution({
   packageMode,
   packagePermissionContext,
   onShowLog,
+  onShowStep,
+  restriction = null,
+  onTrustFlow,
+  onOpenFlow,
 }: UseWorkflowExecutionOptions): WorkflowExecutionState & WorkflowExecutionActions {
   const showLogRef = useRef(onShowLog);
   showLogRef.current = onShowLog;
+  const failureRef = useRef({ nodes, restriction, onShowStep, onTrustFlow, onOpenFlow });
+  failureRef.current = { nodes, restriction, onShowStep, onTrustFlow, onOpenFlow };
   const toastRef = useRef(onShowToast);
   toastRef.current = onShowToast;
   // Job queue integration
@@ -360,17 +377,20 @@ export function useWorkflowExecution({
         const failedNodeId = (job as { failedNodeId?: string }).failedNodeId;
         setNodes((nds) => nds.map((node) => afterUnfinishedRun(node, stopped, failedNodeId)));
         if (job.status === 'failed') {
-          const full = String((job as { error?: unknown }).error ?? '').replace(/^(Error:\s*)+/, '').trim();
-          // Its first sentence (the rest, advice that can run to a paragraph, is in the log the toast opens); one
-          // run's failure in place of the last one's, not one toast more for each run.
-          const why = full.match(/^.+?[.!?](?=\s|$)/s)?.[0] ?? full;
-          toastRef.current?.(
-            why ? `The run failed: ${why.length > 220 ? `${why.slice(0, 220)}…` : why}` : 'The run failed.',
-            'error',
-            9000,
-            showLogRef.current ? { label: 'Show log', onClick: () => showLogRef.current?.() } : undefined,
-            `run-failed:${flowId}`,
-          );
+          // Said in one sentence, with the button that helps most (lib/runFailure.ts); one run's failure in place of the
+          // last one's, not one toast more for each run.
+          const now = failureRef.current;
+          const { message, action } = runFailure((job as { error?: unknown }).error, failedNodeId, now.nodes, now.restriction);
+          const showLog = showLogRef.current ? { label: 'Show log', onClick: () => showLogRef.current?.() } : undefined;
+          const button =
+            action.kind === 'step' && now.onShowStep
+              ? { label: 'Show step', onClick: () => failureRef.current.onShowStep?.(action.nodeId) }
+              : action.kind === 'trust' && now.onTrustFlow
+                ? { label: 'Trust this flow…', onClick: () => failureRef.current.onTrustFlow?.() }
+                : action.kind === 'open' && now.onOpenFlow
+                  ? { label: `Open “${action.name}”`, onClick: () => failureRef.current.onOpenFlow?.(action.flowId) }
+                  : showLog;
+          toastRef.current?.(message, 'error', 9000, button, `run-failed:${flowId}`);
         }
       }
     }
@@ -546,11 +566,8 @@ export function useWorkflowExecution({
         .filter((b): b is { node: Node; notice: string } => !!b.notice);
       if (blocked.length) {
         const { node, notice } = blocked[0];
-        // (by its name on the canvas, else its kind's: "Image Gen", not "image_gen")
-        const data = node.data as { label?: unknown };
-        const name = (typeof data.label === 'string' && data.label.trim()) || getModuleLoader().getNodeDefinition(String(node.type))?.name || node.type;
         onShowToast?.(
-          `“${name}” cannot run now: ${notice}${blocked.length > 1 ? ` (and ${blocked.length - 1} more step${blocked.length > 2 ? 's' : ''})` : ''}`,
+          `“${stepName(node)}” cannot run now: ${notice}${blocked.length > 1 ? ` (and ${blocked.length - 1} more step${blocked.length > 2 ? 's' : ''})` : ''}`,
           'warning',
           12000,
           { label: 'Run anyway', onClick: () => void runRef.current(true) },
@@ -586,6 +603,17 @@ export function useWorkflowExecution({
     setManualJobId(null);
   }, []);
 
+  // The step the last run failed at, for its Properties: until the next run starts, or the log is cleared. A restricted
+  // flow's refusal is said as its toast says it, and is over once the flow is trusted.
+  const ended = currentJobId ? (jobs.find((j) => j.id === currentJobId) as { status: string; failedNodeId?: string; error?: unknown } | undefined) : undefined;
+  const failedAt = ended?.status === 'failed' && nodes.some((n) => n.id === ended.failedNodeId) ? ended.failedNodeId : undefined;
+  const failedWith = failedAt ? String(ended?.error ?? '') : '';
+  const failure = useMemo(() => {
+    if (!failedAt) return null;
+    if (!isRefusal(failedWith)) return { nodeId: failedAt, error: failedWith };
+    return restriction ? { nodeId: failedAt, error: runFailure(failedWith, failedAt, failureRef.current.nodes, restriction).message } : null;
+  }, [failedAt, failedWith, restriction]);
+
   // Modal controls
   const closeRunModal = useCallback(() => {
     setShowRunModal(false);
@@ -613,6 +641,7 @@ export function useWorkflowExecution({
     showRunModal,
     showServiceDialog,
     flowTransitioning,
+    failure,
     // Actions
     runWorkflow,
     stopWorkflow,

@@ -12,6 +12,8 @@ interface LogConsoleProps {
   logs: LogEntry[];
   onClear?: () => void;
   onClose: () => void;
+  /** Goes to the step the run failed at, where it is on the canvas: offered on the run's last error line. */
+  onShowFailedStep?: () => void;
 }
 
 type LogFilter = 'all' | 'errors' | 'output';
@@ -19,10 +21,11 @@ type LogFilter = 'all' | 'errors' | 'output';
 interface LogEntryRowProps {
   log: LogEntry;
   formatTime: (timestamp: number) => string;
+  onShowStep?: () => void;
 }
 
 // Memoized log entry component for better performance with large log lists
-const LogEntryRow = memo(function LogEntryRow({ log, formatTime }: LogEntryRowProps) {
+const LogEntryRow = memo(function LogEntryRow({ log, formatTime, onShowStep }: LogEntryRowProps) {
   const isOutput = log.source === 'Output';
   const isNode = log.source !== 'System' && !isOutput;
   // Where the line came from, as a pill: the run's output, a node, or the system.
@@ -40,12 +43,17 @@ const LogEntryRow = memo(function LogEntryRow({ log, formatTime }: LogEntryRowPr
         {log.message}
         {/* Blinking cursor for streaming */}
         {log.isStreaming && <span className="oaiy-log-cursor" />}
+        {onShowStep && (
+          <button type="button" className="oaiy-log-step" onClick={onShowStep}>
+            Show step
+          </button>
+        )}
       </span>
     </div>
   );
 });
 
-function LogConsole({ logs, onClear, onClose }: LogConsoleProps) {
+function LogConsole({ logs, onClear, onClose, onShowFailedStep }: LogConsoleProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const [filter, setFilter] = useState<LogFilter>('all');
@@ -65,6 +73,7 @@ function LogConsole({ logs, onClear, onClose }: LogConsoleProps) {
   }, []);
 
   const errorCount = useMemo(() => logs.filter((l) => l.type === 'error').length, [logs]);
+  const lastErrorId = useMemo(() => logs.filter((l) => l.type === 'error').at(-1)?.id, [logs]);
   const outputCount = useMemo(() => logs.filter((l) => l.source === 'Output').length, [logs]);
 
   const filteredLogs = useMemo(() => {
@@ -212,7 +221,9 @@ function LogConsole({ logs, onClear, onClose }: LogConsoleProps) {
               <p className="oaiy-empty-text">Try another filter or clear the search.</p>
             </div>
           ) : (
-            filteredLogs.map((log) => <LogEntryRow key={log.id} log={log} formatTime={formatTime} />)
+            filteredLogs.map((log) => (
+              <LogEntryRow key={log.id} log={log} formatTime={formatTime} onShowStep={log.id === lastErrorId ? onShowFailedStep : undefined} />
+            ))
           )}
         </div>
         {isScrolledUp && filteredLogs.length > 0 && (

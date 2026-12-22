@@ -1,5 +1,5 @@
 import { memo, useMemo } from 'react';
-import { MousePointerClick } from 'lucide-react';
+import { CopyPlus, MousePointerClick, Trash2 } from 'lucide-react';
 import type { Node } from '@xyflow/react';
 import { PropertyField, shouldShowProperty } from 'oaiy-ui-components/nodes/fields/PropertyField';
 import { useNodeNotice } from 'oaiy-ui-components';
@@ -9,6 +9,10 @@ import { getCustomNodeDefinition } from '../../services/customNodeRegistry';
 import { getService, listAllServices } from '../../utils/serviceRegistry';
 import { listDesktopServices } from '../../lib/desktopServices';
 import { CARD_HELP } from '../../lib/nodeHelp';
+import { editorRunNotice } from '../../lib/nodeAvailability';
+import { currentCaps } from '../../lib/caps';
+import { readableError } from '../../lib/readableError';
+import { shortcut } from '../../lib/keys';
 
 import { SWATCH_CLASS } from './nodeSwatches';
 
@@ -17,10 +21,16 @@ export { SWATCH_CLASS };
 interface PropertiesPanelProps {
     selectedNode: Node | null;
     updateNodeData: (id: string, data: Record<string, unknown>) => void;
+    /** Duplicate and delete the node shown (it is the one selected). */
+    onDuplicate?: () => void;
+    onDelete?: () => void;
+    /** What the last run said when it failed at this node, and the way to its log. */
+    failure?: string | null;
+    onShowLog?: () => void;
     className?: string;
 }
 
-const PropertiesPanel = memo(({ selectedNode, updateNodeData, className = '' }: PropertiesPanelProps) => {
+const PropertiesPanel = memo(({ selectedNode, updateNodeData, onDuplicate, onDelete, failure, onShowLog, className = '' }: PropertiesPanelProps) => {
     // Get definition from node data, or fallback to looking it up in the registry
     // This handles legacy nodes or nodes that lost their definition reference
     // NOTE: Hooks must be called unconditionally before any early returns
@@ -106,7 +116,25 @@ const PropertiesPanel = memo(({ selectedNode, updateNodeData, className = '' }: 
     }, [definition, selectedNode, serviceFallbacks]);
 
     // What the node's card says of it (its model offline or not installed), said here too, above its settings.
-    const notice = useNodeNotice(selectedNode?.type, (selectedNode?.data ?? {}) as Record<string, unknown>);
+    const cardNotice = useNodeNotice(selectedNode?.type, (selectedNode?.data ?? {}) as Record<string, unknown>);
+    const notice = cardNotice ?? editorRunNotice(selectedNode?.type, currentCaps().features);
+
+    // One node's Duplicate and Delete, as several selected have them: with no keyboard (a touch screen) there was no way
+    // to delete a single one.
+    const actions = (
+        <div className="oaiy-props-actions">
+            {onDuplicate && (
+                <button type="button" className="oaiy-icon-btn sm" onClick={onDuplicate} aria-label="Duplicate this node" title={`Duplicate (${shortcut('D')})`}>
+                    <CopyPlus size={14} />
+                </button>
+            )}
+            {onDelete && (
+                <button type="button" className="oaiy-icon-btn sm danger" onClick={onDelete} aria-label="Delete this node" title="Delete (Delete)">
+                    <Trash2 size={14} />
+                </button>
+            )}
+        </div>
+    );
 
     // If no node selected, say how to pick one.
     if (!selectedNode) {
@@ -121,6 +149,18 @@ const PropertiesPanel = memo(({ selectedNode, updateNodeData, className = '' }: 
         );
     }
 
+    if (selectedNode.type === 'group') {
+        return (
+            <div className={`p-3 ${className}`}>
+                <div className="oaiy-note">
+                    <strong>Group</strong>
+                    <p className="mt-1 mb-0">The nodes in it move together. Deleting it deletes them too: to keep them, right-click it and choose Ungroup.</p>
+                    {actions}
+                </div>
+            </div>
+        );
+    }
+
     if (!definition) {
         return (
             <div className={`p-3 ${className}`}>
@@ -129,9 +169,10 @@ const PropertiesPanel = memo(({ selectedNode, updateNodeData, className = '' }: 
                     <p className="mt-1 mb-0">
                         This editor has no <code className="oaiy-code">{selectedNode.type}</code> node. The flow
                         was saved with a node from a plugin that is not installed here, one only OAIY Desktop
-                        runs, or one renamed in an update. It is the dashed card on the canvas: press Delete to
-                        remove it, or replace it with a current one.
+                        runs, or one renamed in an update. It is the dashed card on the canvas: delete it, or
+                        replace it with a current one.
                     </p>
+                    {actions}
                 </div>
             </div>
         );
@@ -278,7 +319,21 @@ const PropertiesPanel = memo(({ selectedNode, updateNodeData, className = '' }: 
                     />
                     <div className="oaiy-props-id">{selectedNode.id}</div>
                 </div>
+                {actions}
             </div>
+
+            {/* Why the last run stopped at this step: where "Show step" leads. */}
+            {failure && (
+                <div role="alert" className="oaiy-note danger oaiy-props-failure">
+                    <strong>The last run failed here</strong>
+                    <p>{readableError(failure) || 'It did not say why.'}</p>
+                    {onShowLog && (
+                        <button type="button" className="btn btn-sm" onClick={onShowLog}>
+                            Show log
+                        </button>
+                    )}
+                </div>
+            )}
 
             {/* What the node does: its own line, and the help that used to stand on its card in small print. */}
             {(definition.description || CARD_HELP[definition.id]) && (

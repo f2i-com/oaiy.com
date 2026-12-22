@@ -30,9 +30,10 @@ export default function ConfirmDialog({
   const confirmButtonRef = useRef<HTMLButtonElement>(null);
   const cancelButtonRef = useRef<HTMLButtonElement>(null);
 
-  // Initial focus: for `danger` (delete / discard) Cancel, so Enter does not
-  // confirm the destructive action; for `info` / `warning` the action itself.
-  const initialFocusRef = variant === 'danger' ? cancelButtonRef : confirmButtonRef;
+  // Initial focus: for `danger` (delete / discard) and `warning` (trust an
+  // imported flow) Cancel, so an Enter still held from the button that asked
+  // does not answer yes; for `info` the action itself.
+  const initialFocusRef = variant === 'info' ? confirmButtonRef : cancelButtonRef;
 
   const icon = variant === 'danger' ? <Trash2 size={16} /> : variant === 'warning' ? <AlertTriangle size={16} /> : <Info size={16} />;
   const tone = variant === 'danger' ? 'danger' : variant === 'warning' ? 'warning' : 'accent';

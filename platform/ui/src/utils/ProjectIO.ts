@@ -292,6 +292,17 @@ const getSchemaFields = (nodeType: string): { secret: Set<string>; plain: Set<st
 };
 
 /**
+ * Whether a node's own field holds a secret: its schema says so, its name does (`named`) and it is no count of tokens or
+ * constant's name, or a key was pasted where a constant's name goes.
+ */
+export const isSecretField = (nodeType: string, field: string, value: unknown, named: (field: string) => boolean = sensitiveName): boolean => {
+  const schema = getSchemaFields(nodeType);
+  return schema.secret.has(field)
+    || (named(field) && !onlySoundsSecret(field, value, schema.plain))
+    || (typeof value === 'string' && holdsLiteralKey(field, value));
+};
+
+/**
  * Sanitize a single node's data using its schema (when `nodeType` is known) plus
  * heuristic secret detection. Shared by both project export and single-workflow export.
  */

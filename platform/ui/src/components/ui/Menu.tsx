@@ -22,6 +22,13 @@ export interface MenuProps {
 export default function Menu({ open, onClose, anchor, at, align = 'end', label, children }: MenuProps) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
+  /** What had the focus as it opened. */
+  const openedFrom = useRef<HTMLElement | null>(null);
+
+  const restoreFocus = () => {
+    if (anchor?.isConnected) anchor.focus();
+    else if (openedFrom.current?.isConnected) openedFrom.current.focus();
+  };
 
   useLayoutEffect(() => {
     if (!open) { setPos(null); return; }
@@ -46,16 +53,10 @@ export default function Menu({ open, onClose, anchor, at, align = 'end', label, 
 
   useEffect(() => {
     if (!open) return;
-    const prevFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const focused = document.activeElement;
+    if (!ref.current?.contains(focused)) openedFrom.current = focused instanceof HTMLElement ? focused : null;
     const items = () => Array.from(ref.current?.querySelectorAll<HTMLButtonElement>('button:not([disabled])') ?? []);
     const raf = requestAnimationFrame(() => items()[0]?.focus());
-    const restoreFocus = () => {
-      if (anchor && anchor.isConnected) {
-        anchor.focus();
-      } else if (prevFocused && prevFocused.isConnected) {
-        prevFocused.focus();
-      }
-    };
     const onDown = (e: MouseEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node) && !(anchor && anchor.contains(e.target as Node))) onClose();
     };
@@ -80,6 +81,7 @@ export default function Menu({ open, onClose, anchor, at, align = 'end', label, 
       document.removeEventListener('keydown', onKey, true);
       window.removeEventListener('resize', onClose);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, onClose, anchor]);
 
   if (!open) return null;
@@ -90,8 +92,13 @@ export default function Menu({ open, onClose, anchor, at, align = 'end', label, 
       role="menu"
       aria-label={label}
       style={pos ? { left: pos.left, top: pos.top } : { left: -9999, top: -9999 }}
-      // Every item closes the menu after doing its job.
-      onClick={(e) => { if ((e.target as HTMLElement).closest('button')) onClose(); }}
+      // Every item closes the menu after doing its job. The focus goes back first: a dialog the item opens gives it
+      // back, as it closes, to what had it then, and that was the item, gone with the menu.
+      onClick={(e) => {
+        if (!(e.target as HTMLElement).closest('button')) return;
+        restoreFocus();
+        onClose();
+      }}
     >
       {children}
     </div>,

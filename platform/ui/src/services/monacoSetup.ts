@@ -59,6 +59,10 @@ export function setupMonaco(): void {
 
   // The important line: use the local module graph, never loader's default CDN.
   loader.config({ monaco });
+
+  // The canvas leaves the keys typed in a code editor alone (`nokey`, React Flow's own name for it). Chrome's Monaco types
+  // into an element that is no field, and the canvas took each space as its "hold Space to pan": code lost its spaces.
+  monaco.editor.onDidCreateEditor((editor) => editor.getContainerDomNode().classList.add('nokey'));
 }
 
 setupMonaco();

@@ -32,6 +32,13 @@
  *   and its node marked, as a step's own throw is (the step marks in
  *   oaiy-core's compiler, runtime and zipp-executor.ts). Run on the real engine.
  *
+ * And what the audit of 2026-12-22 found (what the hooks save is in flow-editor-hooks.mjs):
+ * - A failed run leads to the step that failed, or to trusting an imported flow, with the refusal in plain words
+ *   (lib/runFailure.ts, on the real refusal of oaiy-core).
+ * - Something dragged from the palette and let go beside the canvas adds nothing (lib/canvasTarget.ts).
+ * - The header's tick is for what is saved (lib/savedLabel.ts); the keys have a list (lib/shortcuts.ts); Folder Input
+ *   says that Run in the editor cannot read a folder (lib/nodeAvailability.ts).
+ *
  * The modules are TypeScript with aliases only the bundler resolves, so they are
  * bundled for Node with esbuild (as flow-services.mjs does).
  */
@@ -102,7 +109,11 @@ await esbuild.build({
   stdin: {
     contents: `export { getDefaultNodeData, withoutProviderSeeds } from './src/utils/NodeDefaults.ts';
 export { beforeRun, afterUnfinishedRun } from './src/lib/runResults.ts';
-export { isCanvasTarget } from './src/lib/canvasTarget.ts';
+export { isCanvasTarget, isTextTarget, dropsOnCanvas } from './src/lib/canvasTarget.ts';
+export { runFailure, isRefusal } from './src/lib/runFailure.ts';
+export { savedLabelOf, savedMark } from './src/lib/savedLabel.ts';
+export { shortcutGroups } from './src/lib/shortcuts.ts';
+export { editorRunNotice } from './src/lib/nodeAvailability.ts';
 export { parseImportedProject, parseJsonFile, sanitizeProjectForExport } from './src/utils/ProjectIO.ts';
 export { toastError, readableError } from './src/lib/readableError.ts';
 export { withModelsHere, exampleFrom, flowFromExample } from './src/lib/exampleFlows.ts';
@@ -285,6 +296,84 @@ await check('a key is the canvas\'s on the canvas and on the builder around it (
   assert.equal(M.isCanvasTarget(el(true), builder), true, 'inside the canvas');
   assert.equal(M.isCanvasTarget(el(false), builder), false, 'the log or the properties: their own copy');
   assert.equal(M.isCanvasTarget(null, builder), false);
+});
+
+await check('a drag let go on the canvas adds its node; on the palette, the Properties, the bars or outside, nothing', () => {
+  const canvas = { left: 300, top: 88, right: 1100, bottom: 860 };
+  const at = (x, y, covered) => M.dropsOnCanvas({ x, y }, canvas, covered);
+  assert.equal(at(700, 400), true);
+  assert.deepEqual([at(120, 400), at(1200, 400), at(700, 40), at(700, 900)], [false, false, false, false]);
+  assert.deepEqual([at(420, 400, 272), at(600, 400, 272)], [false, true], 'the palette lying over the canvas');
+});
+
+await check("a right click in a text field is the browser's own menu; on a card's words or a switch it is the canvas's", () => {
+  const asked = [];
+  const target = (found) => ({ closest: (sel) => { asked.push(sel); return found; } });
+  assert.equal(M.isTextTarget(target({})), true);
+  assert.equal(M.isTextTarget(target(null)), false);
+  assert.equal(M.isTextTarget(null), false);
+  assert.match(asked[0], /textarea/);
+  assert.match(asked[0], /contenteditable/);
+  assert.match(asked[0], /input:not\([^)]*checkbox/);
+});
+
+// ---------------------------------------------------------------------------
+// 8. A failed run, and what its toast does about it.
+// ---------------------------------------------------------------------------
+
+await check('a failed run goes to its step; one that failed inside a macro, or before any step, to the log', () => {
+  const nodes = [{ id: 'blk', type: 'logic_block', data: { label: 'Check' } }];
+  const error = "Error: Logic Block 'Check': nope. It was told to say so.";
+  assert.deepEqual(M.runFailure(error, 'blk', nodes, null), { message: "The run failed: Logic Block 'Check': nope.", action: { kind: 'step', nodeId: 'blk' } });
+  assert.deepEqual(M.runFailure(error, 'inside-a-macro', nodes, null).action, { kind: 'log' });
+  assert.deepEqual(M.runFailure('', undefined, nodes, null), { message: 'The run failed.', action: { kind: 'log' } });
+  assert.ok(M.runFailure('x'.repeat(900), undefined, nodes, null).message.length < 260, 'a paragraph with no full stop is cut');
+});
+
+await check("an imported flow's code, refused by the runtime itself, is said in plain words with the way to trust it", async () => {
+  store.set('oaiy_project', JSON.stringify({ untrusted: true }));
+  const run = await runBlock('return input');
+  store.delete('oaiy_project');
+  assert.equal(run.status, 'failed');
+  assert.equal(M.isRefusal(run.error), true);
+  assert.equal(M.isRefusal("Logic Block 'Check': nope"), false);
+  assert.match(run.error, /__untrusted_imported__/, 'the runtime’s words changed: lib/runFailure.ts reads them');
+  const nodes = [{ id: 'blk', type: 'logic_block', data: { label: 'Check' } }];
+  const imported = M.runFailure(run.error, run.failed, nodes, { why: 'imported' });
+  assert.match(imported.message, /was not run: this flow came from outside, so it may not run code until you trust it\.$/);
+  assert.deepEqual(imported.action, { kind: 'trust' });
+  const uses = M.runFailure(run.error, run.failed, nodes, { why: 'uses', flow: { id: 'x', name: 'Inner' } });
+  assert.match(uses.message, /uses “Inner”/);
+  assert.deepEqual(uses.action, { kind: 'open', flowId: 'x', name: 'Inner' });
+  assert.notEqual(M.runFailure(run.error, run.failed, nodes, { why: 'project' }).action.kind, 'trust', 'a whole project is not trusted by a toast');
+  for (const f of [imported, uses]) assert.ok(!f.message.includes('__'), f.message);
+  // (a flow that is not restricted never gets the offer, whatever its error says)
+  assert.equal(M.runFailure(run.error, 'blk', nodes, null).action.kind, 'step');
+});
+
+await check('the tick beside the saved state is for what is saved', () => {
+  const mark = (o) => M.savedMark(M.savedLabelOf({ inOaiy: true, shared: true, storage: 'saved', desktop: 'saved', ...o }));
+  assert.equal(mark({}), 'saved');
+  assert.equal(mark({ storage: 'saving' }), 'saving');
+  assert.equal(mark({ desktop: 'saving' }), 'saving');
+  assert.equal(mark({ desktop: 'not-saved' }), 'problem');
+  assert.equal(mark({ inOaiy: false, storage: 'not-saved' }), 'problem');
+});
+
+await check('the list of keys is written as this computer writes them, each once', () => {
+  for (const [mac, run] of [[true, '⌘Enter'], [false, 'Ctrl+Enter']]) {
+    const keys = M.shortcutGroups(mac).flatMap((g) => g.keys.map((k) => k.keys));
+    assert.ok(keys.includes(run));
+    assert.equal(new Set(keys).size, keys.length);
+    assert.equal(keys.some((k) => (mac ? /Ctrl/ : /[⌘⇧]/).test(k)), false);
+  }
+});
+
+await check('Folder Input says where it runs, and only where it can be had', () => {
+  assert.match(M.editorRunNotice('input_folder', undefined), /not when you press Run here/);
+  assert.match(M.editorRunNotice('input_folder', undefined), /for a folder among the flow’s own files, the Agent or a trigger/, 'the runs of both are refused any other folder');
+  assert.equal(M.editorRunNotice('input_folder', { inputFolder: false }), null, 'its card says it cannot be had');
+  assert.equal(M.editorRunNotice('input_file', undefined), null);
 });
 
 // ---------------------------------------------------------------------------

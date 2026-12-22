@@ -19,12 +19,19 @@ export interface SavedLabelInput {
   desktop: DesktopSaveState;
 }
 
+const SAVING = 'Saving…';
+
+/** The mark beside the label: a tick is for what is saved, and "Saving…" is not. */
+export function savedMark({ label, problem }: { label: string; problem: boolean }): 'saved' | 'saving' | 'problem' {
+  return problem ? 'problem' : label === SAVING ? 'saving' : 'saved';
+}
+
 export function savedLabelOf({ inOaiy, shared, storage, desktop }: SavedLabelInput): { label: string; problem: boolean } {
   if (storage === 'not-saved') return { label: 'Not saved: storage full', problem: true };
-  if (storage === 'saving') return { label: 'Saving…', problem: false };
+  if (storage === 'saving') return { label: SAVING, problem: false };
   if (!inOaiy) return { label: 'Saved in this browser', problem: false };
   if (!shared) return { label: 'Saved in this window', problem: false };
   if (desktop === 'not-saved') return { label: 'Not saved yet', problem: true };
-  if (desktop === 'saving') return { label: 'Saving…', problem: false };
+  if (desktop === 'saving') return { label: SAVING, problem: false };
   return { label: 'Saved in OAIY', problem: false };
 }

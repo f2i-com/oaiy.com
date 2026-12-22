@@ -47,7 +47,7 @@ export interface ConfirmOptions {
   message: string;
   confirmLabel?: string;
   cancelLabel?: string;
-  /** `danger` focuses Cancel by default; `info`/`warning` focus Confirm. */
+  /** `danger` and `warning` focus Cancel; `info` focuses Confirm. */
   variant?: 'danger' | 'warning' | 'info';
 }
 

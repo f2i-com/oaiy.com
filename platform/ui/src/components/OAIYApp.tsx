@@ -21,7 +21,7 @@ import { JobQueueProvider, useJobQueue } from '../contexts/JobQueueContext';
 import { ConfirmDialogProvider } from '../hooks/useConfirmDialog';
 import ImportMenu from './ImportMenu';
 import { ShellSidebar, ShellTopbar, ShellIconAction, ShellDock, ShellQuietTabs, shellNavItems, CANVAS_LABEL, type EditorSection } from './chrome/ShellChrome';
-import { Bot, HelpCircle, PanelLeft, Plus, Share2, Wrench } from 'lucide-react';
+import { Bot, PanelLeft, Plus, Share2, Wrench } from 'lucide-react';
 import AgentToolDialog from './dialogs/AgentToolDialog';
 import NewFlowDialog from './dialogs/NewFlowDialog';
 import { useTheme } from '../contexts/ThemeContext';
@@ -43,13 +43,18 @@ import ShareFlowDialog from './dialogs/ShareFlowDialog';
 import { useBackendIntegration } from '../hooks/useBackendIntegration';
 import type { QueuedRun, RunOutcome, FlowSnapshot } from '../lib/backendDispatcher';
 import WelcomeWizard from './wizards/WelcomeWizard';
+import HelpMenu from './HelpMenu';
+import ShortcutsDialog from './ui/ShortcutsDialog';
+import RestrictedChip from './chrome/RestrictedChip';
 import FlowStart from './FlowStart';
 import { hasCompletedWizard } from '../lib/wizardPrefs';
 import { saveService, deleteService, listAllServices } from '../utils/serviceRegistry';
 import { listDesktopServices } from '../lib/desktopServices';
 import { inOaiyWindow } from '../lib/oaiyWindow';
 import { desktopSaveState, shared as sharedWithDesktop, subscribeDesktopFlowUnsaved, subscribeDesktopSaveState, type DesktopSaveState } from '../hooks/useDesktopFlows';
-import { savedLabelOf } from '../lib/savedLabel';
+import { savedLabelOf, savedMark } from '../lib/savedLabel';
+import { restrictionOf } from '../lib/restricted';
+import { isTextTarget } from '../lib/canvasTarget';
 import { sanitizeProjectForExport } from '../utils/ProjectIO';
 import { PermissionRequestQueue } from '../lib/permissionQueue';
 import type { CustomService } from 'oaiy-core/modules/core-service/examples';
@@ -205,6 +210,7 @@ export default function OAIYApp() {
   const [agentToolOpen, setAgentToolOpen] = useState(false);
   // A tab opens straight onto the canvas, with guided setup among the
   // choices there. Desktop can start with models and examples already set up.
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [wizardOpen, setWizardOpen] = useState(() => inOaiyWindow() && !hasCompletedWizard());
   const [editingFlowName, setEditingFlowName] = useState(false);
   const [flowNameValue, setFlowNameValue] = useState('');
@@ -229,6 +235,11 @@ export default function OAIYApp() {
     return subscribeDesktopSaveState(update);
   }, [activeFlow?.id]);
   const saved = savedLabelOf({ inOaiy: inOaiyWindow(), shared: !!activeFlow && sharedWithDesktop(activeFlow), storage: saveState, desktop: desktopState });
+  // Whether the open flow runs restricted, said beside its name with the way to trust it.
+  const restriction = useMemo(
+    () => restrictionOf(activeFlow, project.flows, project.untrusted === true),
+    [activeFlow, project],
+  );
   const [showNewProjectDialog, setShowNewProjectDialog] = useState(false);
 
   // Package management hook
@@ -687,6 +698,12 @@ export default function OAIYApp() {
         e.preventDefault();
         setRailOpen((open) => !open);
       }
+      // "?" lists the keys (not over a dialog, which is what the keys are for then, nor in a Logic Block's code: its
+      // editor takes the typing in an element that says it is not editable, and the `?` of `a ? b : c` was lost)
+      if (e.key === '?' && !isTextTarget(t) && !e.ctrlKey && !e.metaKey && !e.altKey && !document.querySelector('[role="dialog"], [role="alertdialog"]')) {
+        e.preventDefault();
+        setShortcutsOpen(true);
+      }
     };
 
     window.addEventListener('keydown', handleKeyDown);
@@ -799,13 +816,21 @@ export default function OAIYApp() {
           // (where it is kept: in OAIY's window a flow goes to OAIY Desktop a moment after each change, hooks/useDesktopFlows.ts,
           // where the agent and the CLI find it; a macro, an example or one kept in the window only stays in the window)
           savedLabel={section === 'workflows' ? saved.label : undefined}
-          savedProblem={saved.problem}
+          savedMark={savedMark(saved)}
           chips={
             section === 'workflows' ? (
               <>
                 {activePackageFlowData && activePackage ? (
                   <em className="oaiy-chip accent">{activePackage.manifest.name}</em>
                 ) : null}
+                {!activePackageFlow && activeFlow && restriction && (
+                  <RestrictedChip
+                    restriction={restriction}
+                    flowName={activeFlow.name}
+                    onTrust={() => updateFlow(activeFlow.id, { untrusted: false })}
+                    onOpenFlow={handleSelectUserFlow}
+                  />
+                )}
                 {activeFlow?.localOnly && <em className="oaiy-chip ok" title="Kept in this window only: not in OAIY Desktop">This window only</em>}
                 {backend.share && (
                   <em className="oaiy-chip accent">Shared · {backend.dispatchState}</em>
@@ -862,13 +887,7 @@ export default function OAIYApp() {
                 projectName={project.name}
                 onShowToast={addToast}
               />
-              <ShellIconAction
-                label="Open the welcome wizard"
-                title={'Welcome wizard / help\n\nShortcuts:\n  Ctrl/\u2318 + S \u2014 Save now\n  Ctrl/\u2318 + N \u2014 New flow\n  Ctrl/\u2318 + B \u2014 Show or hide the flows\n  Ctrl/\u2318 + Z, Shift + Ctrl/\u2318 + Z \u2014 Undo, redo\n  Ctrl/\u2318 + A, C, V \u2014 Select all, copy, paste nodes\n  Delete \u2014 Delete the selected nodes'}
-                onClick={() => setWizardOpen(true)}
-              >
-                <HelpCircle size={16} />
-              </ShellIconAction>
+              <HelpMenu onOpenWizard={() => setWizardOpen(true)} onOpenShortcuts={() => setShortcutsOpen(true)} />
               {/* In OAIY's window the window has a Settings of its own (its sidebar's foot): the editor's is named
                   for what it is and has another icon, here among the editor's own buttons. */}
               {compactShell && (
@@ -1056,6 +1075,10 @@ export default function OAIYApp() {
               initialGraph={activeFlow.graph}
               onGraphChange={handleGraphChange}
               onMarkUntrusted={() => updateFlow(activeFlow.id, { untrusted: true })}
+              restriction={restriction}
+              onTrustFlow={restriction?.why === 'imported' ? () => updateFlow(activeFlow.id, { untrusted: false }) : undefined}
+              onOpenFlow={handleSelectUserFlow}
+              onShowCanvas={() => setSection('workflows')}
               availableFlows={getAllFlows().filter(f => f.id !== activeFlowId)}
               llmEndpoints={project.llmEndpoints}
               projectConstants={project.constants}
@@ -1193,6 +1216,8 @@ export default function OAIYApp() {
         snapshot={flowSnapshotForShare}
         defaultTitle={project.name}
       />
+
+      <ShortcutsDialog open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
 
       {/* Guided setup is also available from Help in the header. */}
       <WelcomeWizard

@@ -1,23 +1,24 @@
 /**
  * Canvas Context Menu Component
  *
- * Renders the right-click context menu for the workflow canvas.
- * Provides quick access to copy/paste, grouping, and layout operations.
+ * Renders the right-click context menu for the workflow canvas: on a step (then it is the one selected), on the
+ * selection, or on the empty canvas. Copy, duplicate and delete, paste, grouping, and layout operations.
  */
 
 import { useCallback, type ReactNode } from 'react';
-import { ClipboardPaste, Copy, FoldVertical, Group, LayoutGrid, Redo2, Rows3, Undo2, UnfoldVertical, Ungroup } from 'lucide-react';
+import { ClipboardPaste, Copy, CopyPlus, FoldVertical, Group, LayoutGrid, Redo2, Rows3, Trash2, Undo2, UnfoldVertical, Ungroup } from 'lucide-react';
 import { shortcut } from '../../lib/keys';
 import Menu from '../ui/Menu';
 import type { Node } from '@xyflow/react';
 
 /** One item: the editor's menu row, with its shortcut at the end. */
-function Item({ icon, label, shortcut: keyHint, onClick, disabled = false }: {
+function Item({ icon, label, shortcut: keyHint, onClick, disabled = false, danger = false }: {
   icon: ReactNode;
   label: string;
   shortcut?: string;
   onClick: () => void;
   disabled?: boolean;
+  danger?: boolean;
 }) {
   return (
     <button
@@ -25,7 +26,7 @@ function Item({ icon, label, shortcut: keyHint, onClick, disabled = false }: {
       role="menuitem"
       onClick={onClick}
       disabled={disabled}
-      className="items-center"
+      className={`items-center${danger ? ' danger' : ''}`}
     >
       {icon}
       <span>{label}</span>
@@ -43,6 +44,12 @@ export interface CanvasContextMenuProps {
   hasClipboard: boolean;
   /** Copy selected nodes */
   onCopy: () => void;
+  /** Put a copy of the selected nodes beside them */
+  onDuplicate: () => void;
+  /** Delete what is selected, nodes and connections */
+  onDelete: () => void;
+  /** Whether a connection is selected (it can be deleted) */
+  hasSelectedEdges?: boolean;
   /** Paste clipboard content at position */
   onPaste: (position?: { x: number; y: number }) => void;
   /** Group selected nodes */
@@ -73,6 +80,9 @@ export function CanvasContextMenu({
   nodes,
   hasClipboard,
   onCopy,
+  onDuplicate,
+  onDelete,
+  hasSelectedEdges = false,
   onPaste,
   onGroupSelected,
   onUngroupSelected,
@@ -109,7 +119,9 @@ export function CanvasContextMenu({
 
       {/* Copy/Paste Section */}
       <Item icon={<Copy size={14} />} label="Copy" shortcut={shortcut('C')} onClick={onCopy} disabled={!hasSelectedNodes} />
+      <Item icon={<CopyPlus size={14} />} label="Duplicate" shortcut={shortcut('D')} onClick={onDuplicate} disabled={!hasSelectedNodes} />
       <Item icon={<ClipboardPaste size={14} />} label="Paste" shortcut={shortcut('V')} onClick={handlePaste} disabled={!hasClipboard} />
+      <Item icon={<Trash2 size={14} />} label="Delete" shortcut="Delete" onClick={onDelete} disabled={!hasSelectedNodes && !hasSelectedEdges} danger />
 
       <hr />
 

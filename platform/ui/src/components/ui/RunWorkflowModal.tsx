@@ -18,6 +18,9 @@ function shownPath(value: string): string {
   }
 }
 import Dialog from './Dialog';
+import { shortcut } from '../../lib/keys';
+import { editorRunNotice } from '../../lib/nodeAvailability';
+import { currentCaps } from '../../lib/caps';
 
 // Input node types that should appear in the run modal
 const INPUT_NODE_TYPES = ['input_text', 'input_file', 'input_video', 'input_audio', 'input_folder'];
@@ -100,7 +103,6 @@ export default function RunWorkflowModal({
   const handleFilePick = useCallback(async (nodeId: string, nodeType: string) => {
     try {
       let filters: { name: string; extensions: string[] }[] = [];
-      let directory = false;
 
       if (nodeType === 'input_file') {
         filters = [
@@ -118,14 +120,11 @@ export default function RunWorkflowModal({
           { name: 'Audio Files', extensions: ['mp3', 'wav', 'ogg', 'flac', 'm4a', 'aac', 'wma'] },
           { name: 'All Files', extensions: ['*'] },
         ];
-      } else if (nodeType === 'input_folder') {
-        directory = true;
       }
 
       const result = await open({
         multiple: false,
-        directory,
-        filters: directory ? undefined : filters,
+        filters,
       });
 
       if (result) {
@@ -166,6 +165,19 @@ export default function RunWorkflowModal({
 
     onRun(updates);
   }, [inputNodes, formValues, onRun]);
+
+  // ⌘Enter runs it from any of its fields (Enter alone is a new line in a text).
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Enter' || !(e.ctrlKey || e.metaKey) || e.repeat || e.isComposing) return;
+      e.preventDefault();
+      e.stopPropagation();
+      handleRun();
+    };
+    document.addEventListener('keydown', onKey, true);
+    return () => document.removeEventListener('keydown', onKey, true);
+  }, [isOpen, handleRun]);
 
   if (!isOpen) return null;
 
@@ -242,7 +254,7 @@ export default function RunWorkflowModal({
           <button type="button" onClick={onCancel} className="btn btn-secondary">
             Cancel
           </button>
-          <button type="button" onClick={handleRun} className="btn btn-primary">
+          <button type="button" onClick={handleRun} className="btn btn-primary" title={`Run (${shortcut('Enter')})`}>
             <Play size={13} fill="currentColor" />
             Run
           </button>
@@ -331,20 +343,26 @@ export default function RunWorkflowModal({
                     // (a file picked in a browser is a blob: URL: shown by its name)
                     value={shownPath(formValues.get(node.id) ?? node.value)}
                     onChange={(e) => handleValueChange(node.id, e.target.value)}
-                    placeholder={node.type === 'input_folder' ? 'Pick or type a folder path…' : 'Pick or type a file path…'}
+                    placeholder={node.type === 'input_folder' ? 'Type the folder’s full path…' : 'Pick or type a file path…'}
                     className="oaiy-input mono flex-1"
                     aria-label={node.label}
                   />
-                  <button
-                    type="button"
-                    onClick={() => handleFilePick(node.id, node.type)}
-                    className="btn"
-                    title="Browse…"
-                    aria-label={`Browse for ${node.label}`}
-                  >
-                    <FolderOpen size={15} />
-                  </button>
+                  {/* (not for a folder: a page is told only its name, and the step needs where it is) */}
+                  {node.type !== 'input_folder' && (
+                    <button
+                      type="button"
+                      onClick={() => handleFilePick(node.id, node.type)}
+                      className="btn"
+                      title="Browse…"
+                      aria-label={`Browse for ${node.label}`}
+                    >
+                      <FolderOpen size={15} />
+                    </button>
+                  )}
                 </div>
+                {editorRunNotice(node.type, currentCaps().features) && (
+                  <p className="oaiy-note warn">{editorRunNotice(node.type, currentCaps().features)}</p>
+                )}
                 {/* When the saved workflow embedded the file as a data
                     URL (fileContent + fileName but no filePath), the
                     text input stays empty — the thumbnail above is the

@@ -8,27 +8,24 @@
 import { useCallback, useRef, type CSSProperties } from 'react';
 import { v4 as uuidv4 } from 'uuid';
 import type { Node, Edge } from '@xyflow/react';
-import { RUN_OUTPUT_FIELDS } from '../utils/runOutputs';
+import { isSecretField } from '../utils/ProjectIO';
+import { INHERITED, isMedia, whyNotKept } from '../utils/savedGraph';
+import { PERSISTENT_UNDERSCORE_FIELDS } from '../utils/WorkflowIO';
 
-/** A node's field holding a key, password or token (not the NAME of a project constant: `apiKeyConstant`). */
-const SECRET_FIELD = /api_?key|password|secret|token|authorization/i;
-
-/** A value too large or too media-like to copy: a picture, a clip, a big blob. */
-function heavy(value: unknown): boolean {
-  if (Array.isArray(value)) return value.some(heavy) || JSON.stringify(value).length > 64 * 1024;
-  return typeof value === 'string' && (value.length > 64 * 1024 || /^data:(image|video|audio)\//i.test(value));
-}
+/**
+ * A node's field named as a key, password or token. Fewer names than an export goes by: a copy stays in this browser, and
+ * a field of a plugin's node that only has `key` in its name (`keywords`) would be missing from it with no word said.
+ */
+const namedAsSecret = (field: string) => /api_?key|password|secret|token|authorization/i.test(field);
 
 const CLIPBOARD_KEY = 'oaiy_workflow_clipboard';
 
-/** Persistent underscore fields that should be preserved during copy */
-const PERSISTENT_UNDERSCORE_FIELDS = [
-  '_macroWorkflowId',
-  '_macroName',
-  '_macroInputs',
-  '_macroOutputs',
-  '_collapsed',
-];
+/** Forget the steps last copied, for the room they take in this browser's storage; whether there were any. */
+export function dropClipboard(): boolean {
+  const had = localStorage.getItem(CLIPBOARD_KEY) !== null;
+  localStorage.removeItem(CLIPBOARD_KEY);
+  return had;
+}
 
 /** Clipboard data structure */
 export interface ClipboardData {
@@ -76,6 +73,8 @@ export interface UseClipboardResult {
   getClipboardData: () => ClipboardData | null;
   /** Paste nodes from clipboard at a given position */
   pasteClipboard: (pastePosition?: { x: number; y: number }) => boolean;
+  /** Put a copy of the selected nodes and their connecting edges beside them; the clipboard stays as it was */
+  duplicateSelected: () => boolean;
 }
 
 /**
@@ -93,12 +92,13 @@ export function useClipboard({
   const pasteCounterRef = useRef(0);
 
   /**
-   * Copy selected nodes and their connecting edges to clipboard.
+   * The selected nodes and the edges between them, as a copy. `stored`: for the clipboard, which is this browser's
+   * storage; a duplicate goes nowhere and has everything its original has.
    */
-  const copySelected = useCallback((): boolean => {
+  const collectSelected = useCallback((stored: boolean): ClipboardData | null => {
     const selectedNodes = nodes.filter((n) => n.selected);
     if (selectedNodes.length === 0) {
-      return false;
+      return null;
     }
 
     const selectedNodeIds = new Set(selectedNodes.map((n) => n.id));
@@ -138,19 +138,23 @@ export function useClipboard({
           Object.entries(n.data as Record<string, unknown>).filter(([key, value]) => {
             // Keep persistent underscore fields
             if (PERSISTENT_UNDERSCORE_FIELDS.includes(key)) return true;
+            // (a duplicate follows the project's default provider where its original does)
+            if (key === INHERITED && !stored) return true;
             // Strip other underscore-prefixed fields (like _status)
             if (key.startsWith('_')) return false;
-            // Not a run's outputs, pictures or large values (they filled this browser's storage, and the paste was
-            // then the clipboard before), nor a key or password typed into the node (kept in storage with no end).
-            if (RUN_OUTPUT_FIELDS.has(key) || heavy(value)) return false;
-            if (SECRET_FIELD.test(key) && !key.endsWith('Constant')) return false;
-            return true;
+            // Not a run's outputs (a copy has not run)
+            const type = n.type || 'unknown';
+            if (whyNotKept(type, key, value, n.data) === 'run') return false;
+            if (!stored) return true;
+            // Nor, in storage, a picture or a clip (they filled it, and the paste was then the clipboard before), or a
+            // key or password typed into the node (it would stay there with no end). Text is copied whatever its length.
+            return !isMedia(value) && !isSecretField(type, key, value, namedAsSecret);
           })
         ),
       };
     });
 
-    const clipboardData: ClipboardData = {
+    return {
       nodes: cleanedNodes,
       edges: selectedEdges.map((e) => ({
         source: e.source,
@@ -160,19 +164,28 @@ export function useClipboard({
       })),
       copiedAt: Date.now(),
     };
+  }, [nodes, edges]);
+
+  /**
+   * Copy selected nodes and their connecting edges to clipboard.
+   */
+  const copySelected = useCallback((): boolean => {
+    const clipboardData = collectSelected(true);
+    if (!clipboardData) return false;
+    const { nodes: copiedNodes, edges: copiedEdges } = clipboardData;
 
     try {
       localStorage.setItem(CLIPBOARD_KEY, JSON.stringify(clipboardData));
       addLog?.({
         source: 'System',
-        message: `Copied ${selectedNodes.length} node${selectedNodes.length > 1 ? 's' : ''} and ${selectedEdges.length} connection${selectedEdges.length !== 1 ? 's' : ''}`,
+        message: `Copied ${copiedNodes.length} node${copiedNodes.length > 1 ? 's' : ''} and ${copiedEdges.length} connection${copiedEdges.length !== 1 ? 's' : ''}`,
         type: 'info',
       });
       return true;
     } catch {
       return false;
     }
-  }, [nodes, edges, addLog]);
+  }, [collectSelected, addLog]);
 
   /**
    * Check if clipboard has valid data.
@@ -202,15 +215,11 @@ export function useClipboard({
   }, []);
 
   /**
-   * Paste nodes from clipboard at a given position.
+   * Put copied nodes on the canvas, selected, at a given position or beside where they were copied.
    */
-  const pasteClipboard = useCallback(
-    (pastePosition?: { x: number; y: number }): boolean => {
+  const putCopy = useCallback(
+    (clipboardData: ClipboardData, pastePosition?: { x: number; y: number }): boolean => {
       try {
-        const data = localStorage.getItem(CLIPBOARD_KEY);
-        if (!data) return false;
-
-        const clipboardData = JSON.parse(data) as ClipboardData;
         if (!clipboardData.nodes || clipboardData.nodes.length === 0) return false;
 
         // Anchor bounds on TOP-LEVEL nodes only — a child's position is relative to
@@ -283,8 +292,25 @@ export function useClipboard({
     [setNodes, setEdges, addLog]
   );
 
+  /**
+   * Paste nodes from clipboard at a given position.
+   */
+  const pasteClipboard = useCallback(
+    (pastePosition?: { x: number; y: number }): boolean => {
+      const data = getClipboardData();
+      return !!data && putCopy(data, pastePosition);
+    },
+    [getClipboardData, putCopy]
+  );
+
+  const duplicateSelected = useCallback((): boolean => {
+    const data = collectSelected(false);
+    return !!data && putCopy(data);
+  }, [collectSelected, putCopy]);
+
   return {
     copySelected,
+    duplicateSelected,
     hasClipboard,
     getClipboardData,
     pasteClipboard,

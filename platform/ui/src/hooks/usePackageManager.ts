@@ -21,6 +21,7 @@ import type {
 import { createLogger } from '../utils/logger';
 import { parseJsonFile, registerImportedServices } from '../utils/ProjectIO';
 import { rewriteFlowRefs } from '../lib/flowIds';
+import { IMPORTED_RESTRICTED } from '../lib/restricted';
 import { withoutRunOutputs } from '../utils/runOutputs';
 import { withoutProviderSeeds } from '../utils/NodeDefaults';
 
@@ -634,9 +635,9 @@ export function usePackageManager(options: UsePackageManagerOptions) {
         setActivePackageFlow(null);
 
         if (flowsToImport.length === 1) {
-          onShowToast(`Flow "${lastFlow?.name || fileName}" imported successfully`, 'success');
+          onShowToast(`Flow "${lastFlow?.name || fileName}" imported. ${IMPORTED_RESTRICTED}`, 'success');
         } else {
-          onShowToast(`${flowsToImport.length} flows imported successfully`, 'success');
+          onShowToast(`${flowsToImport.length} flows imported. ${IMPORTED_RESTRICTED}`, 'success');
         }
         return;
       }

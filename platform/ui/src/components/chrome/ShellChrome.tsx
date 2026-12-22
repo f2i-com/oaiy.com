@@ -7,6 +7,7 @@ import {
   Copy,
   Database,
   Download,
+  Ellipsis,
   ListChecks,
   LockKeyhole,
   Moon,
@@ -273,7 +274,7 @@ export function ShellTopbar({
   children,
   chips,
   savedLabel,
-  savedProblem = false,
+  savedMark = 'saved',
   theme,
   onSetTheme,
   actions,
@@ -290,8 +291,8 @@ export function ShellTopbar({
   children: ReactNode;
   chips?: ReactNode;
   savedLabel?: string;
-  /** The label says it is not saved: a warning, not a tick. */
-  savedProblem?: boolean;
+  /** What stands beside it: a tick once it is saved, dots while it is being saved, a warning when it is not. */
+  savedMark?: 'saved' | 'saving' | 'problem';
   theme: 'light' | 'dark';
   /** Absent in OAIY's window, where the theme is OAIY's (its sidebar switches it). */
   onSetTheme?: (t: 'light' | 'dark') => void;
@@ -331,8 +332,8 @@ export function ShellTopbar({
           {children}
           {chips}
           {savedLabel && (
-            <small className={`oaiy-saved${savedProblem ? ' problem' : ''}`} role={savedProblem ? 'alert' : undefined}>
-              {savedProblem ? <AlertTriangle size={13} /> : <Check size={13} />}
+            <small className={`oaiy-saved ${savedMark}`} role={savedMark === 'problem' ? 'alert' : undefined}>
+              {savedMark === 'problem' ? <AlertTriangle size={13} /> : savedMark === 'saving' ? <Ellipsis size={13} /> : <Check size={13} />}
               {savedLabel}
             </small>
           )}

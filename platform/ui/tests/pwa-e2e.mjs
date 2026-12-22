@@ -328,10 +328,10 @@ section('the shell opens offline after ONE visit');
   }
   ok('reloading with the server down still renders the editor', rendered);
   ok('served by the worker', net.seen.filter((r) => r.url === `${site.origin}/app.html`).some((r) => r.fromWorker));
-  ok('the sidebar and canvas are there', rendered && (await page.locator('.oaiy-nav button').count()) === 4);
+  ok('the sidebar and canvas are there', rendered && (await page.locator('.oaiy-nav button').count()) === 3);
   // The fonts are fetched while the worker is still installing on a first visit: the page tells the worker
   // what it has loaded, so they come from the cache too.
-  const fonts = await page.evaluate(async () => { await document.fonts.ready; return document.fonts.check('16px "Inter Variable"') && document.fonts.check('16px "JetBrains Mono Variable"'); });
+  const fonts = await page.waitForFunction(() => document.fonts.check('16px "Inter Variable"') && document.fonts.check('16px "JetBrains Mono Variable"'), null, { timeout: 10000 }).then(() => true, () => false);
   const offlineFonts = net.seen.slice(mark).filter((r) => /\.woff2$/.test(r.url));
   ok('and the self-hosted fonts are there too, from the cache', fonts && offlineFonts.length > 0 && offlineFonts.every((r) => r.status === 200 && r.fromWorker), JSON.stringify(offlineFonts.map((r) => [r.status, r.fromWorker])));
   await sleep(1500);
@@ -427,8 +427,9 @@ section('a shell file answered with the front page is never kept, and the editor
     deploy.v2 = true;
     await page.evaluate(async () => { const [reg] = await navigator.serviceWorker.getRegistrations(); await reg.update().catch(() => undefined); });
     await sleep(4000);
+    // (its cache of what the page loaded besides the shell may have come only now: the fonts, on a slow computer)
     const after = Object.keys(await cacheReport(page)).sort();
-    ok('the update did not install: no message, the build in charge keeps its caches and none of the new build is left', (await page.locator('[data-testid="update-notice"]').count()) === 0 && JSON.stringify(after) === JSON.stringify(before), `${before.join(',')} -> ${after.join(',')}`);
+    ok('the update did not install: no message, the build in charge keeps its caches and none of the new build is left', (await page.locator('[data-testid="update-notice"]').count()) === 0 && before.length > 0 && before.every((n) => after.includes(n)) && after.every((n) => n.startsWith(`oaiy-web-${builtConfig.buildId}-`)), `${before.join(',')} -> ${after.join(',')}`);
     ok('and the page is still under the build in charge', (await workers(page)).controlled === `${site.origin}/sw.js`);
     await page.reload({ waitUntil: 'networkidle' });
     await page.locator('.app-shell').waitFor({ timeout: 20000 }).catch(() => undefined);

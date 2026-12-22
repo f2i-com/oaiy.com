@@ -16,6 +16,10 @@ try {
     if (message.type() === 'error') errors.push(message.text().slice(0, 160));
   });
   page.on('request', request => requested.push(new URL(request.url()).pathname));
+  // The site asks nothing of this machine's own OAIY. One may be running here, so if that changes it is refused
+  // before it leaves (and the error in the console fails this test).
+  const OWN_PORTS = new Set(['17972', '17872', '17973', '8080', '7860', '8783', '9333']);
+  await page.context().route(url => ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) && OWN_PORTS.has(url.port), route => route.abort());
   await page.goto('/');
   const openAgent = page.getByRole('link', { name: 'Open Agent', exact: true }).first();
   await openAgent.waitFor();

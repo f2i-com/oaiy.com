@@ -21,64 +21,17 @@ import {
   workflowToReactFlow,
   reactFlowToWorkflowGraph,
 } from '../utils/WorkflowIO';
-import { getDefaultNodeData, withoutProviderSeeds } from '../utils/NodeDefaults';
+import { getDefaultNodeData } from '../utils/NodeDefaults';
+import { savedGraphKey, savedGraphOf, whyNotKept, withInheritedDefaults, type NotKept } from '../utils/savedGraph';
 import { getService } from '../utils/serviceRegistry';
 import { SERVICE_NODE_TYPES, initialServiceFor, nodeTypeForService } from '../lib/nodeAvailability';
 import { currentAvailabilityEnv } from '../lib/availabilityEnv';
 import { useClipboard } from './useClipboard';
 import { workflowLogger } from '../utils/logger';
-import { RUN_OUTPUT_FIELDS } from '../utils/runOutputs';
 import { notifyStorageQuotaExceeded, markStorageWriteSucceeded } from '../lib/storageQuota';
 
 const AUTOSAVE_KEY = 'oaiy_workflow_autosave';
 const AUTOSAVE_DEBOUNCE_MS = 2000;
-
-/**
- * A node-data value too big / too media-like to PERSIST. These are transient
- * RUN outputs — a generated image's base64 (the Output node's `result`), a
- * data: URL, etc. Persisting them is what blows the localStorage quota after a
- * couple of image generations; the flow STRUCTURE is what we keep, and results
- * regenerate on the next Run. The in-memory node keeps the value (the image
- * stays on screen for the session) — only the persisted/synced copy drops it.
- */
-const isHeavyRunOutput = (value: unknown): boolean => {
-  // An Output node's value is `string | string[]` — multi-image / multi-clip
-  // runs surface an ARRAY of base64 data: URLs. Treat the array as heavy if
-  // ANY element is heavy OR the combined length crosses the 64KB threshold,
-  // so a wall of small-but-numerous base64 strings can't blow the quota.
-  if (Array.isArray(value)) {
-    let total = 0;
-    for (const v of value) {
-      if (isHeavyRunOutput(v)) return true;
-      if (typeof v === 'string') total += v.length;
-    }
-    return total > 64 * 1024;
-  }
-  if (typeof value !== 'string') return false;
-  if (value.length > 64 * 1024) return true; // >64KB
-  if (/^data:(image|video|audio)\//i.test(value)) return true;
-  // Raw base64 media payload with no data: prefix (e.g. OpenAI gpt-image
-  // returns data[0].b64_json) — match by the format's magic-byte prefix.
-  if (value.length > 4096 && /^(iVBORw0KGgo|\/9j\/|R0lGOD|UklGR)/.test(value)) return true;
-  return false;
-};
-
-/** The largest file an input node keeps with the flow (as the characters of its content): about 3 MB of picture. */
-const INPUT_FILE_KEPT_CHARS = 4 * 1024 * 1024;
-
-/** What of a canvas node's layout is kept with the flow: the group box it sits in, and a box's size. */
-function layoutOf(n: Node): { parentId?: string; extent?: 'parent'; style?: { width?: number; height?: number } } {
-  const out: { parentId?: string; extent?: 'parent'; style?: { width?: number; height?: number } } = {};
-  if (n.parentId) out.parentId = n.parentId;
-  if (n.extent === 'parent') out.extent = 'parent';
-  if (n.type === 'group') {
-    const style = (n.style ?? {}) as { width?: unknown; height?: unknown };
-    const width = typeof n.width === 'number' ? n.width : typeof style.width === 'number' ? style.width : n.measured?.width;
-    const height = typeof n.height === 'number' ? n.height : typeof style.height === 'number' ? style.height : n.measured?.height;
-    if (typeof width === 'number' && typeof height === 'number') out.style = { width, height };
-  }
-  return out;
-}
 
 // Initial demo nodes - ComfyUI Image Generation
 // Demonstrates: Text Input -> Image Gen (ComfyUI) -> Output
@@ -249,6 +202,8 @@ interface UseWorkflowOptions {
   availableFlows?: Flow[];
   initialGraph?: WorkflowGraph;
   onGraphChange?: (graph: WorkflowGraph) => void;
+  /** Called with what the person put into a step that is too big to be saved with the flow, once for each. */
+  onNotKept?: (fields: NotKept[]) => void;
   /** Called when an external JSON workflow file is loaded onto the canvas so the active flow can be marked untrusted. */
   onMarkUntrusted?: (flowId?: string) => void;
   projectSettings?: ProjectSettings;
@@ -256,7 +211,7 @@ interface UseWorkflowOptions {
 }
 
 export function useWorkflow(options: UseWorkflowOptions = {}) {
-  const { availableFlows = [], initialGraph, onGraphChange, onMarkUntrusted, projectSettings, flowId } = options;
+  const { availableFlows = [], initialGraph, onGraphChange, onNotKept, onMarkUntrusted, projectSettings, flowId } = options;
   const flowIdRef = useRef(flowId);
   flowIdRef.current = flowId;
   const onMarkUntrustedRef = useRef(onMarkUntrusted);
@@ -266,174 +221,13 @@ export function useWorkflow(options: UseWorkflowOptions = {}) {
     loadedUntrustedRef.current = false;
   }, [flowId]);
 
-  // Store project settings in a ref for use in save logic
-  const projectSettingsRef = useRef(projectSettings);
-  projectSettingsRef.current = projectSettings;
-
-  // Apply default providers to a graph for DISPLAY purposes
-  // These are shown in the UI but stripped when saving
-  const applyDefaultProviders = (graph: WorkflowGraph): WorkflowGraph => {
-    if (!projectSettings) return graph;
-
-    const updatedNodes = graph.nodes.map(node => {
-      // A node with a service picked (OAIY's engine, one of the desktop's or the person's own) takes its address and
-      // model from it: given the project's default endpoint here as well, that endpoint won over the service when the
-      // flow compiled, and a flow on `engine:llm` called Ollama on localhost:11434.
-      // (and an AI LLM node saved with Ollama's defaults under its service has them left out: utils/NodeDefaults.ts)
-      if ((node.type === 'ai_llm' || node.type === 'image_gen' || node.type === 'video_gen')
-        && typeof node.data.service === 'string' && node.data.service.trim()) {
-        return withoutProviderSeeds([node])[0];
-      }
-      // AI LLM nodes - apply default AI settings if not configured
-      if (node.type === 'ai_llm') {
-        const hasEndpoint = node.data.endpoint && String(node.data.endpoint).trim();
-        const hasModel = node.data.model && String(node.data.model).trim();
-        const hasProvider = node.data.provider && String(node.data.provider).trim();
-
-        // Only apply defaults if the node doesn't have configured values
-        if (!hasEndpoint && !hasModel && !hasProvider) {
-          return {
-            ...node,
-            data: {
-              ...node.data,
-              endpoint: projectSettings.defaultAIEndpoint || '',
-              model: projectSettings.defaultAIModel || '',
-              apiKeyConstant: projectSettings.defaultAIApiKeyConstant || '',
-              provider: projectSettings.defaultAIProvider || 'huggingface',
-              _hasInheritedDefaults: true, // Mark as having inherited defaults
-            },
-          };
-        }
-      }
-
-      // Image Gen nodes - apply default image settings if not configured
-      if (node.type === 'image_gen') {
-        const hasEndpoint = node.data.endpoint && String(node.data.endpoint).trim();
-        const hasProvider = node.data.apiFormat && String(node.data.apiFormat).trim();
-
-        if (!hasEndpoint && !hasProvider) {
-          return {
-            ...node,
-            data: {
-              ...node.data,
-              endpoint: projectSettings.defaultImageEndpoint || '',
-              model: projectSettings.defaultImageModel || '',
-              apiKeyConstant: projectSettings.defaultImageApiKeyConstant || '',
-              apiFormat: projectSettings.defaultImageProvider || 'wan2gp',
-              _hasInheritedDefaults: true,
-            },
-          };
-        }
-      }
-
-      // Video Gen nodes - apply default video endpoint if not configured
-      if (node.type === 'video_gen') {
-        const hasEndpoint = node.data.endpoint && String(node.data.endpoint).trim();
-
-        if (!hasEndpoint) {
-          // Use different defaults based on the selected backend
-          const isWan2gp = node.data.apiFormat === 'wan2gp';
-          const defaultEndpoint = isWan2gp
-            ? 'http://127.0.0.1:8773'
-            : (projectSettings.defaultVideoEndpoint || 'http://localhost:8188');
-          return {
-            ...node,
-            data: {
-              ...node.data,
-              endpoint: defaultEndpoint,
-              _hasInheritedDefaults: true,
-            },
-          };
-        }
-      }
-
-      // ComfyUI Free Memory - apply default ComfyUI URL if not configured
-      if (node.type === 'comfyui_free_memory') {
-        const hasUrl = node.data.comfyuiUrl && String(node.data.comfyuiUrl).trim();
-
-        if (!hasUrl) {
-          return {
-            ...node,
-            data: {
-              ...node.data,
-              comfyuiUrl: projectSettings.defaultVideoEndpoint || 'http://127.0.0.1:8188',
-              _hasInheritedDefaults: true,
-            },
-          };
-        }
-      }
-
-      // Terminal AI Control nodes - apply default AI settings if not configured
-      if (node.type === 'terminal_ai_control') {
-        const hasEndpoint = node.data.endpoint && String(node.data.endpoint).trim();
-        const hasModel = node.data.model && String(node.data.model).trim();
-        const hasProvider = node.data.provider && String(node.data.provider).trim();
-
-        // Only apply defaults if the node doesn't have configured values
-        if (!hasEndpoint && !hasModel && !hasProvider) {
-          return {
-            ...node,
-            data: {
-              ...node.data,
-              endpoint: projectSettings.defaultAIEndpoint || '',
-              model: projectSettings.defaultAIModel || '',
-              apiKeyConstant: projectSettings.defaultAIApiKeyConstant || '',
-              provider: projectSettings.defaultAIProvider || 'huggingface',
-              _hasInheritedDefaults: true,
-            },
-          };
-        }
-      }
-
-      return node;
-    });
-
-    return { ...graph, nodes: updatedNodes };
-  };
-
-  // Strip inherited defaults from node data before saving
-  // This ensures we only save explicitly set values
-  const stripInheritedDefaults = (nodeData: Record<string, unknown>, nodeType: string): Record<string, unknown> => {
-    const settings = projectSettingsRef.current;
-    if (!settings || !nodeData._hasInheritedDefaults) {
-      return nodeData;
-    }
-
-    const result = { ...nodeData };
-    delete result._hasInheritedDefaults;
-
-    // Strip fields that match project defaults
-    if (nodeType === 'ai_llm') {
-      if (result.endpoint === settings.defaultAIEndpoint) delete result.endpoint;
-      if (result.model === settings.defaultAIModel) delete result.model;
-      if (result.apiKeyConstant === settings.defaultAIApiKeyConstant) delete result.apiKeyConstant;
-      if (result.provider === settings.defaultAIProvider) delete result.provider;
-    } else if (nodeType === 'image_gen') {
-      if (result.endpoint === settings.defaultImageEndpoint) delete result.endpoint;
-      if (result.model === settings.defaultImageModel) delete result.model;
-      if (result.apiKeyConstant === settings.defaultImageApiKeyConstant) delete result.apiKeyConstant;
-      if (result.apiFormat === settings.defaultImageProvider) delete result.apiFormat;
-    } else if (nodeType === 'video_gen') {
-      if (result.endpoint === settings.defaultVideoEndpoint) delete result.endpoint;
-    } else if (nodeType === 'comfyui_free_memory') {
-      if (result.comfyuiUrl === settings.defaultVideoEndpoint) delete result.comfyuiUrl;
-    } else if (nodeType === 'terminal_ai_control') {
-      if (result.endpoint === settings.defaultAIEndpoint) delete result.endpoint;
-      if (result.model === settings.defaultAIModel) delete result.model;
-      if (result.apiKeyConstant === settings.defaultAIApiKeyConstant) delete result.apiKeyConstant;
-      if (result.provider === settings.defaultAIProvider) delete result.provider;
-    }
-
-    return result;
-  };
-
   // Determine initial state: prefer initialGraph if provided, else fall back to autosave/demo
   const getStartingState = () => {
     if (initialGraph) {
       // If initialGraph is provided (even if empty), use it
       if (initialGraph.nodes.length > 0) {
-        // Apply default providers for display
-        const graphWithDefaults = applyDefaultProviders(initialGraph);
+        // The project's default providers, shown on the steps that have none of their own and not saved with them
+        const graphWithDefaults = withInheritedDefaults(initialGraph, projectSettings);
         // Auto-layout ONLY when the saved graph lacks usable positions —
         // otherwise we honor the user's arrangement instead of clobbering it
         // with a fresh dagre layout on every open. A graph "has usable
@@ -525,8 +319,8 @@ export function useWorkflow(options: UseWorkflowOptions = {}) {
               ([key, value]) => {
                 // Always strip sensitive fields
                 if (sensitiveFields.includes(key)) return false;
-                // Drop heavy run outputs (generated images, large blobs)
-                if (isHeavyRunOutput(value)) return false;
+                // Drop a run's outputs, and what storage has no room for
+                if (whyNotKept(String(n.type), key, value, n.data)) return false;
                 // Allow persistent underscore fields
                 if (persistentUnderscoreFields.includes(key)) return true;
                 // Strip other underscore-prefixed fields (like _status, _sourceFormat, etc.)
@@ -569,114 +363,19 @@ export function useWorkflow(options: UseWorkflowOptions = {}) {
   const onGraphChangeRef = useRef(onGraphChange);
   onGraphChangeRef.current = onGraphChange;
 
-  // Fields to ignore when comparing graphs - these are auto-populated defaults
-  const defaultProviderFields = new Set([
-    'endpoint', 'model', 'apiKeyConstant', 'provider', 'apiFormat', 'comfyuiUrl'
-  ]);
-  // Transient RUN outputs — written into the live nodes by the job-queue run path,
-  // but they must NEVER be persisted into the saved flow graph. (The isRunning guard
-  // that was meant to suppress this is dead in the integrated app, so without this a
-  // pure run churns the project's updatedAt and revives stale outputs on reload.)
-  // Excluded from BOTH the change-comparison and the saved node data.
-  // (The set is utils/runOutputs.ts: a flow that comes in from outside arrives without them too.)
+  const onNotKeptRef = useRef(onNotKept);
+  onNotKeptRef.current = onNotKept;
+  // What the person was told is not kept, so an edit elsewhere does not say it again
+  const toldNotKeptRef = useRef<ReadonlySet<string>>(new Set());
 
-  // Normalize a graph for comparison (temp fields + default provider fields are
-  // stripped). Node POSITIONS are included (rounded to whole pixels) so a pure
-  // drag / auto-layout — with no structural change — is detected and persisted;
-  // previously position-only edits were dropped and reverted on reload.
-  const normalizeGraphForComparison = useCallback((graph: WorkflowGraph): string => {
-    const normalizedNodes = graph.nodes.map(n => ({
-      id: n.id,
-      type: n.type,
-      position: n.position
-        ? { x: Math.round(n.position.x), y: Math.round(n.position.y) }
-        : undefined,
-      parentId: n.parentId,
-      size: n.style ? [Math.round(n.style.width ?? 0), Math.round(n.style.height ?? 0)] : undefined,
-      data: Object.fromEntries(
-        Object.entries(n.data || {}).filter(([key]) =>
-          !key.startsWith('_') && !defaultProviderFields.has(key) && !RUN_OUTPUT_FIELDS.has(key)
-        )
-      ),
-    }));
-    normalizedNodes.sort((a, b) => a.id.localeCompare(b.id));
-
-    const normalizedEdges = graph.edges.map(e => ({
-      source: e.source,
-      target: e.target,
-      sourceHandle: e.sourceHandle || null,
-      targetHandle: e.targetHandle || null,
-    }));
-    normalizedEdges.sort((a, b) => {
-      const srcCmp = a.source.localeCompare(b.source);
-      if (srcCmp !== 0) return srcCmp;
-      return a.target.localeCompare(b.target);
-    });
-
-    return JSON.stringify({ nodes: normalizedNodes, edges: normalizedEdges });
-  }, []);
-
-  // The graph saved with the flow from what is on the canvas: run outputs, temporary fields and inherited
-  // defaults left out. (The same for what was opened, so an unchanged flow compares equal and is not rewritten.)
-  const canvasToGraph = (nodes: Node[], edges: Edge[]): WorkflowGraph => {
-    // Allow persistent underscore fields through (macro data, collapsed state)
-    const persistentUnderscoreFields = ['_macroWorkflowId', '_macroName', '_macroInputs', '_macroOutputs', '_collapsed'];
-
-    // Convert React Flow state back to WorkflowGraph
-    return {
-      nodes: nodes.map((n) => {
-        // First strip inherited defaults (before filtering underscore fields)
-        // This ensures auto-applied defaults aren't saved, preventing false modifications
-        const strippedData = stripInheritedDefaults(n.data, n.type as string);
-
-        // An input node's file (a picture dropped on Input: File) is what the person gave the flow, not a run
-        // output: kept, up to a size this browser's storage can hold; its preview is the same picture, not kept twice.
-        const inputFile = String(n.type).startsWith('input_');
-        // Then filter out temporary underscore fields + heavy run outputs
-        const cleanedData = Object.fromEntries(
-          Object.entries(strippedData).filter(([key, value]) => {
-            // Drop transient run outputs so they're never baked into the saved flow
-            // (re-applied live each run; persisting them revives stale outputs on reload).
-            if (RUN_OUTPUT_FIELDS.has(key)) return false;
-            if (inputFile && key === 'imagePreview' && value === strippedData.fileContent) return false;
-            if (inputFile && key === 'fileContent') return typeof value !== 'string' || value.length <= INPUT_FILE_KEPT_CHARS;
-            // Drop heavy run outputs (generated images, large blobs) so they
-            // don't bloat the persisted project or blow the localStorage quota.
-            if (isHeavyRunOutput(value)) return false;
-            // Allow persistent underscore fields
-            if (persistentUnderscoreFields.includes(key)) return true;
-            // Strip temporary underscore-prefixed fields (like _status)
-            if (key.startsWith('_')) return false;
-            return true;
-          })
-        );
-
-        return {
-          id: n.id,
-          type: n.type as NodeType,
-          data: cleanedData,
-          position: n.position, // Preserve position for re-loading
-          // A grouped node's box (Ctrl+G), and a box's size: kept, or the group falls apart on reload.
-          ...layoutOf(n),
-        };
-      }),
-      edges: edges.map((e) => ({
-        source: e.source,
-        target: e.target,
-        sourceHandle: e.sourceHandle || undefined,
-        targetHandle: e.targetHandle || undefined,
-      })),
-    };
-  };
-
-  // Store normalized original graph for comparison
+  // The flow last saved, to compare with: at first what was opened, as it would be saved
   // We use startingState (which has migrations applied) rather than initialGraph
   // This ensures the comparison accounts for edge handle migrations
   // (as it is saved, positions and groups included: the baseline once lacked the positions, so it never matched and
   // every open rewrote the flow; after each save it is the graph last saved)
   const originalGraphRef = useRef<string | null>(null);
   if (originalGraphRef.current === null && startingState.nodes.length > 0) {
-    originalGraphRef.current = normalizeGraphForComparison(canvasToGraph(startingState.nodes, startingState.edges));
+    originalGraphRef.current = savedGraphKey(savedGraphOf(startingState.nodes, startingState.edges).graph);
   }
 
   // Notify parent of graph changes (for project persistence)
@@ -690,17 +389,22 @@ export function useWorkflow(options: UseWorkflowOptions = {}) {
     // this effect, so the settled position is persisted exactly once.
     if (nodes.some((n) => n.dragging)) return;
 
-    const graph = canvasToGraph(nodes, edges);
+    const { graph, notKept } = savedGraphOf(nodes, edges);
 
-    // Compare with original - only notify if actually changed
-    const currentNormalized = normalizeGraphForComparison(graph);
-    if (currentNormalized === originalGraphRef.current) {
+    const nameOf = (lost: NotKept) => `${lost.nodeId}:${lost.field}`;
+    const news = notKept.filter((lost) => !toldNotKeptRef.current.has(nameOf(lost)));
+    toldNotKeptRef.current = new Set(notKept.map(nameOf));
+    if (news.length > 0) onNotKeptRef.current?.(news);
+
+    // Compare with what was saved last - only notify if actually changed
+    const key = savedGraphKey(graph);
+    if (key === originalGraphRef.current) {
       return;
     }
 
-    originalGraphRef.current = currentNormalized;
+    originalGraphRef.current = key;
     onGraphChangeRef.current(graph);
-  }, [nodes, edges, isRunning, normalizeGraphForComparison]);
+  }, [nodes, edges, isRunning]);
 
   // A wire's end dragged to another handle (the canvas lets wires be picked up): moved there, the input it lands on
   // taking only it, as a new wire does.
@@ -1452,7 +1156,7 @@ export function useWorkflow(options: UseWorkflowOptions = {}) {
   }, [nodes, edges, onEdgesChange, setNodes]);
 
   // Clipboard operations (copy/paste nodes and edges)
-  const { copySelected, hasClipboard, getClipboardData, pasteClipboard } = useClipboard({
+  const { copySelected, duplicateSelected, hasClipboard, getClipboardData, pasteClipboard } = useClipboard({
     nodes,
     edges,
     setNodes,
@@ -1608,6 +1312,7 @@ export function useWorkflow(options: UseWorkflowOptions = {}) {
     clearLogs,
     deleteSelected,
     copySelected,
+    duplicateSelected,
     pasteClipboard,
     hasClipboard,
     getClipboardData,

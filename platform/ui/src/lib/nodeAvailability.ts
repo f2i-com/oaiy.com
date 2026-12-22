@@ -177,6 +177,17 @@ export function nodeNoticeDetail(nodeType: string, data: Record<string, unknown>
 }
 
 /**
+ * What a node says that works in the flow and not in a run started here, or null: a run from the editor is the page's
+ * own, and a page cannot list a folder. (Folder Input was offered in OAIY's window, and its run failed telling the person
+ * to use the desktop app they were in.) The Agent's runs and a trigger's list only what is in the flow's own files: they
+ * have outside input (the node host's `confineAbsolute`). Not where the node cannot be had at all: `nodeNotice` says that.
+ */
+export function editorRunNotice(nodeType: string | undefined, features: AvailabilityEnv['features']): string | null {
+  if (nodeType !== 'input_folder' || features?.inputFolder === false) return null;
+  return 'Folder Input works when the oaiy command runs this flow, or, for a folder among the flow’s own files, the Agent or a trigger, not when you press Run here. Type the folder’s full path: Browse gives only its name.';
+}
+
+/**
  * The service a node dropped from the palette starts with (in OAIY): the
  * engine's default for its kind, else the first service offered for it, else
  * none (the node's own default).

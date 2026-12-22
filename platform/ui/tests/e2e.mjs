@@ -10,6 +10,8 @@
  * Asserts the things a typecheck cannot: that all three pages boot with a clean
  * console, that the shell actually renders, that navigation works ACROSS pages,
  * that a flow can be created, that both themes resolve every token they use,
+ * that steps are deleted, undone, copied and dragged in by hand and keyboard, that
+ * a failed run leads to its step and an imported flow runs restricted until trusted,
  * that the desktop page's links and library states are right, and that a flow's
  * API keys are sealed in IndexedDB rather than left in plaintext localStorage.
  *
@@ -642,6 +644,213 @@ section('flows rail collapse');
   await page.waitForTimeout(450);
   ok('the rail button restores the panel', (await state()).panel > 200);
 
+  await ctx.close();
+}
+
+// ---------------------------------------------------------------------------
+// Working on the canvas: the keys, the menus, a drag thought better of, a failed run, and an imported flow.
+//
+// Each was found by hand (the audit of 2026-12-22): after a delete ⌘Z did nothing, for the focus had gone with the
+// step; a right click on a step opened the empty canvas's menu; a node dragged back onto the palette was added under
+// it; and an imported flow's code was refused for good, in the name of an internal package.
+section('working on the canvas');
+{
+  const block = (code) => ({ id: 'blk', type: 'logic_block', position: { x: 420, y: 80 }, data: { label: 'Greeting', code } });
+  const flowOf = (id, name, code, extra = {}) => ({
+    id, name, createdAt: '2026-12-01T00:00:00.000Z', updatedAt: '2026-12-01T00:00:00.000Z', ...extra,
+    graph: {
+      nodes: [
+        { id: 'who', type: 'input_text', position: { x: 60, y: 80 }, data: { label: 'Who', value: 'Ada' } },
+        block(code),
+        { id: 'out', type: 'output', position: { x: 780, y: 80 }, data: { label: 'Result' } },
+      ],
+      edges: [
+        { id: 'e1', source: 'who', sourceHandle: 'text', target: 'blk', targetHandle: 'input' },
+        { id: 'e2', source: 'blk', sourceHandle: 'output', target: 'out', targetHandle: 'result' },
+      ],
+    },
+  });
+  const project = {
+    version: '1.0.0', name: 'Mine', description: '', createdAt: '2026-12-01T00:00:00.000Z', updatedAt: '2026-12-01T00:00:00.000Z',
+    flows: [
+      flowOf('backup', 'Backup', 'return "Hello, " + input + "!"', { untrusted: true }),
+      flowOf('fails', 'Fails', 'throw new Error("nobody is home")'),
+      flowOf('shared', 'Shared', 'return input', { untrusted: true }),
+    ],
+    constants: [], llmEndpoints: [], imageGenEndpoints: [], httpPresets: [],
+  };
+  const { ctx, page, errors } = await open('dark', { skipBoot: true });
+  await page.addInitScript((seed) => {
+    if (!localStorage.getItem('oaiy_project')) localStorage.setItem('oaiy_project', seed);
+  }, JSON.stringify(project));
+  await page.goto(`${BASE}/app.html`, { waitUntil: 'domcontentloaded' });
+  const node = (id) => page.locator(`.react-flow__node[data-id="${id}"]`);
+  const nodes = page.locator('.react-flow__node');
+  const count = () => nodes.count();
+  /** Whether `what` came to be. */
+  const soon = (what) => what.then(() => true, () => false);
+  const seen = (locator, ms = 6000) => soon(locator.first().waitFor({ state: 'visible', timeout: ms }));
+  const gone = (locator, ms = 6000) => soon(locator.first().waitFor({ state: 'hidden', timeout: ms }));
+  const counts = (n) => soon(page.waitForFunction((k) => document.querySelectorAll('.react-flow__node').length === k, n, { timeout: 4000 }));
+  /** Clicks a step by its card's head, so no field of it takes the keys. */
+  const pick = (id, options = {}) => node(id).locator('.oaiy-node-head, .oaiy-node-kind').first().click(options);
+  await nodes.first().waitFor();
+
+  // an imported flow: restricted, said, and trusted only by its own dialog
+  const chip = page.getByRole('button', { name: 'Imported: restricted' });
+  ok('an imported flow says it runs restricted', await seen(chip));
+  await pick('blk');
+  await page.keyboard.press('Control+Enter');
+  const run = page.getByRole('dialog', { name: 'Run this flow' });
+  ok('Ctrl+Enter asks for the inputs, as Run does', await seen(run));
+  await page.keyboard.press('Control+Enter');
+  const trust = page.getByRole('button', { name: 'Trust this flow…' });
+  ok('its code is refused, with the way to trust it', await seen(trust, 20000));
+  ok('in words, not the runtime’s', !(await page.locator('body').innerText()).includes('__untrusted_imported__') && await page.getByText('may not run code until you trust it').first().isVisible());
+  await trust.click();
+  const asks = page.getByRole('alertdialog');
+  ok('trusting it says first what it allows', /use your saved keys, and reach files and services/.test(await asks.innerText()));
+  await asks.getByRole('button', { name: 'Keep it restricted' }).click();
+  ok('and “Keep it restricted” leaves it so', await seen(chip) && (await count()) === 3);
+  await chip.focus();
+  await page.keyboard.down('Enter');
+  await seen(asks);
+  await page.waitForTimeout(100);
+  await page.keyboard.down('Enter');
+  await page.keyboard.up('Enter');
+  ok('an Enter held on the mark does not trust it', await gone(asks) && await seen(chip));
+  await chip.click();
+  await asks.getByRole('button', { name: 'Trust this flow' }).click();
+  ok('trusted, the mark is gone', await gone(chip));
+  await page.keyboard.press('Control+Enter');
+  ok('and the editor has the keys at once', await seen(run));
+  await page.keyboard.press('Escape');
+  await gone(run);
+  await pick('blk');
+  await page.keyboard.press('Control+Enter');
+  await run.getByLabel('Who', { exact: true }).fill('Grace');
+  await page.keyboard.press('Control+Enter');
+  ok('and its code runs, on the input typed in the dialog', await seen(node('out').getByText('Hello, Grace!', { exact: true }), 20000));
+
+  // the keys after a delete, whatever had the focus
+  await pick('blk');
+  await page.keyboard.press('Delete');
+  ok('Delete takes the step', await counts(2));
+  await page.keyboard.press('Control+z');
+  ok('and Ctrl+Z, at once, gives it back', await counts(3));
+  await pick('blk');
+  await page.keyboard.press('Control+d');
+  ok('Ctrl+D duplicates it', await counts(4));
+  await page.keyboard.press('Control+z');
+  ok('and is undone like any edit', await counts(3));
+
+  // the menu on a step is the step's
+  await pick('who', { button: 'right' });
+  const menu = page.getByRole('menu');
+  ok('a right click on a step selects it and opens its menu', await seen(menu) && (await node('who').getAttribute('class')).includes('selected'));
+  await menu.getByText('Duplicate', { exact: true }).click();
+  ok('Duplicate from it', await counts(4));
+  await page.keyboard.press('Control+z');
+  await counts(3);
+  await pick('who', { button: 'right' });
+  await menu.getByText('Delete', { exact: true }).first().click();
+  ok('Delete from it', await counts(2));
+  await page.keyboard.press('Control+z');
+  ok('and Ctrl+Z after a menu', await counts(3));
+  await pick('blk');
+  await page.locator('.oaiy-tool', { hasText: 'Properties' }).click();
+  await page.getByRole('button', { name: 'Delete this node' }).click();
+  ok('one step can be deleted without a keyboard, from its Properties', await counts(2));
+  await page.keyboard.press('Control+z');
+  await counts(3);
+
+  // dragging from the palette
+  await page.locator('.oaiy-tool', { hasText: 'Nodes' }).click();
+  await page.getByLabel('Search nodes').fill('Text Input');
+  const source = page.getByRole('button', { name: 'Add Text Input node' }).first();
+  const drag = async (to, { escape = false } = {}) => {
+    const from = await source.boundingBox();
+    await page.mouse.move(from.x + 40, from.y + 10);
+    await page.mouse.down();
+    await page.mouse.move(from.x + 80, from.y + 40, { steps: 4 });
+    await page.mouse.move(to.x, to.y, { steps: 6 });
+    if (escape) await page.keyboard.press('Escape');
+    await page.mouse.up();
+    await page.waitForTimeout(300);
+  };
+  const palette = await page.getByTestId('node-palette').boundingBox();
+  const canvas = await page.locator('.react-flow__pane').boundingBox();
+  await drag({ x: palette.x + palette.width / 2, y: palette.y + palette.height - 60 });
+  ok('a node dragged back onto the palette is not added', (await count()) === 3, String(await count()));
+  const middle = { x: canvas.x + canvas.width / 2, y: canvas.y + canvas.height - 140 };
+  await drag(middle, { escape: true });
+  ok('nor one given up with Escape', (await count()) === 3, String(await count()));
+  await drag(middle);
+  ok('one let go on the canvas is', await counts(4), String(await count()));
+
+  // the keys, listed
+  await page.locator('.react-flow__pane').click({ position: { x: canvas.width / 2, y: 60 } });
+  await page.keyboard.press('?');
+  const keys = page.getByRole('dialog', { name: 'Keyboard shortcuts' });
+  ok('“?” lists the keys', await seen(keys) && (await keys.innerText()).includes('Ctrl+Enter'));
+  await page.keyboard.press('Escape');
+  await gone(keys);
+  const help = page.getByRole('button', { name: 'Help', exact: true });
+  await help.click();
+  await page.getByRole('menuitem', { name: /Keyboard shortcuts/ }).click();
+  await seen(keys);
+  await page.keyboard.press('Escape');
+  await gone(keys);
+  ok('listed from Help, and closed, the focus is on Help again', await help.evaluate((el) => el === document.activeElement));
+
+  // what is typed in a step's code is the code's (the canvas took each space, and the list of keys each “?”)
+  const openFlow = (name) => page.getByTestId('flows-rail').getByText(name, { exact: true }).click();
+  await openFlow('Shared');
+  await node('blk').getByRole('button', { name: /^Expand/ }).click();
+  const code = node('blk').locator('.monaco-editor .view-lines');
+  await code.waitFor({ timeout: 30000 });
+  await code.click();
+  await page.keyboard.press('Control+End');
+  // (the editor takes these keys for a new line in the code, and had them: nothing ran)
+  await page.keyboard.press('Control+Enter');
+  ok('Ctrl+Enter runs the flow from the code too', await seen(run));
+  await page.keyboard.press('Escape');
+  await gone(run);
+  await code.click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.type(' ? 1 : 2');
+  const typed = await soon(page.waitForFunction(() => JSON.parse(localStorage.getItem('oaiy_project')).flows.find((f) => f.id === 'shared').graph.nodes.find((n) => n.id === 'blk').data.code === 'return input ? 1 : 2', null, { timeout: 6000 }));
+  ok('code typed on the canvas is saved as it was typed', typed && await gone(keys, 500));
+
+  // a failed run leads to its step
+  await openFlow('Fails');
+  await seen(node('blk').getByText('Greeting'));
+  ok('a flow made here has no such mark', await gone(chip));
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Run the flow' }).click();
+  await run.getByRole('button', { name: 'Run', exact: true }).click();
+  const showStep = page.getByRole('button', { name: 'Show step' });
+  ok('a failed run offers the step', await seen(showStep, 20000));
+  await showStep.first().click();
+  const said = page.locator('.oaiy-props-failure');
+  ok('which is selected, with what it said', await seen(said) && /nobody is home/.test(await said.innerText()) && (await node('blk').getAttribute('class')).includes('selected'));
+  ok('all of it with a clean console', errors.length === 0, errors.slice(0, 2).join(' | '));
+
+  // on a phone: one row for the header, and everything in it in reach, an imported flow's mark too
+  await openFlow('Shared');
+  await seen(chip);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForTimeout(500);
+  const bar = await page.evaluate(() => {
+    const top = document.querySelector('.oaiy-topbar').getBoundingClientRect();
+    const outside = [...document.querySelectorAll('.oaiy-topbar button, .oaiy-topbar input')].filter((el) => {
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && (r.left < 0 || r.right > window.innerWidth + 1 || r.bottom > top.bottom + 1);
+    });
+    return { height: Math.round(top.height), outside: outside.map((el) => el.ariaLabel || el.title), names: document.querySelector('.oaiy-name-project').getBoundingClientRect().width, wide: document.documentElement.scrollWidth };
+  });
+  ok('an imported flow says so on a phone', await chip.isVisible());
+  ok('the header is one row at 390px, nothing of it out of reach', bar.height <= 64 && bar.outside.length === 0 && bar.names >= 100 && bar.wide <= 391, JSON.stringify(bar));
   await ctx.close();
 }
 

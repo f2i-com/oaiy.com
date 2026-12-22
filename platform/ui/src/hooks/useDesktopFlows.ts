@@ -38,6 +38,7 @@ import type { Flow, OAIYProject } from 'oaiy-core';
 import { hookFlowId, isUntrustedOrPkgFlow, oaiyDesktop, toolFlowId } from '../lib/oaiyAgentTools';
 import { withNodeServices, withoutNodeServices } from '../bundled-modules/core-service/contract';
 import { withoutProviderSeeds } from '../utils/NodeDefaults';
+import { macroMetadataOf, withMacroPorts } from '../utils/macroPorts';
 
 const PULL_MS = 15_000;
 const SETTLE_MS = 1_200;
@@ -56,9 +57,26 @@ type Doc = {
   oaiyToolHook?: unknown;
 };
 
-/** What of a flow the desktop keeps: a change to any of it is sent. */
+/**
+ * A short name for `text`, another for another text (its length, and 53 bits of its hash). What the two sides agreed on is
+ * kept in the storage the project is in, and each flow whole was there twice: a long text saved in a browser was not in
+ * OAIY's window, and with no room for it what was agreed stayed as it was days ago.
+ */
+function digest(text: string): string {
+  let [a, b] = [0xdeadbeef, 0x41c6ce57];
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    a = Math.imul(a ^ c, 2654435761);
+    b = Math.imul(b ^ c, 1597334677);
+  }
+  a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
+  b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
+  return `${text.length}-${(4294967296 * (b & 0x1fffff) + (a >>> 0)).toString(36)}`;
+}
+
+/** What of a flow the desktop keeps, as a short key: a change to any of it is sent. */
 export function flowKey(f: Pick<Flow, 'name' | 'graph' | 'description' | 'tags' | 'remote' | 'isMacro'>): string {
-  return JSON.stringify([f.name, f.description ?? '', f.tags ?? [], !!f.remote, !!f.isMacro, f.graph?.nodes ?? [], f.graph?.edges ?? []]);
+  return digest(JSON.stringify([f.name, f.description ?? '', f.tags ?? [], !!f.remote, !!f.isMacro, f.graph?.nodes ?? [], f.graph?.edges ?? []]));
 }
 
 /** A flow as the desktop's document of it: `doc` (as it is stored there) with this flow's part put in. */
@@ -80,20 +98,6 @@ export function toDoc(f: Flow, doc: Doc | null = null): Doc {
  * run there, the Agent's to run, unsandboxed). */
 export function shared(f: Flow): boolean {
   return !f.isDemo && !f.isBuiltIn && !f.localOnly && (f as { untrusted?: unknown }).untrusted !== true;
-}
-
-/** A macro's inputs and outputs, from its Macro Input and Macro Output nodes (what the palette shows of it). */
-export function macroMetadataOf(nodes: Flow['graph']['nodes']): NonNullable<Flow['macroMetadata']> {
-  const named = (n: Flow['graph']['nodes'][number], field: string, fallback: string) => String((n.data as Record<string, unknown> | undefined)?.[field] || fallback);
-  return {
-    inputs: nodes
-      .filter((n) => n.type === 'macro_input')
-      .map((n) => {
-        const data = (n.data ?? {}) as Record<string, unknown>;
-        return { id: n.id, name: named(n, 'name', 'input'), type: named(n, 'inputType', 'any'), required: Boolean(data.required), defaultValue: data.defaultValue ? String(data.defaultValue) : undefined };
-      }),
-    outputs: nodes.filter((n) => n.type === 'macro_output').map((n) => ({ id: n.id, name: named(n, 'name', 'output'), type: named(n, 'outputType', 'any') })),
-  };
 }
 
 /**
@@ -285,7 +289,8 @@ export function reconcile(
 function loadSynced(): Map<string, string> {
   try {
     const saved = JSON.parse(localStorage.getItem(SYNCED_KEY) || '{}') as Record<string, unknown>;
-    return new Map(Object.entries(saved).filter((e): e is [string, string] => typeof e[1] === 'string'));
+    // (one kept by an earlier version is the flow's whole text, a list)
+    return new Map(Object.entries(saved).filter((e): e is [string, string] => typeof e[1] === 'string').map(([id, key]) => [id, key.startsWith('[') ? digest(key) : key]));
   } catch {
     return new Map();
   }
@@ -376,6 +381,17 @@ export function useDesktopFlows(project: OAIYProject, setProject: Dispatch<SetSt
     unsaved = new Map(synced.current);
   };
 
+  /**
+   * Flows here that were not the desktop's to have and now are (an imported one the person trusted), until each is there:
+   * this side's goes there. Nothing says the two agreed on one, and the desktop's own of that id came in over it.
+   */
+  const nowShared = useRef(new Set<string>());
+  const sharedBefore = useRef(new Map<string, boolean>());
+  /** Each of them taken for changed here (`reconcile` leaves it for the push). */
+  const markNowShared = () => {
+    for (const id of nowShared.current) if (!synced.current.has(id)) synced.current.set(id, '');
+  };
+
   /** The desktop did not answer the last look at its flows: a change here is not saved there, not being saved. */
   const unreachable = useRef(false);
   /** Each shared flow's state with the desktop, as the header shows it. */
@@ -425,6 +441,7 @@ export function useDesktopFlows(project: OAIYProject, setProject: Dispatch<SetSt
               continue;
             }
             toldUnsaved.delete(id);
+            nowShared.current.delete(id);
             synced.current.set(id, key);
             there.current.add(id);
             // Made a tool, or put in front of one: each copy follows the flow, keeping what it is to the agent.
@@ -500,6 +517,7 @@ export function useDesktopFlows(project: OAIYProject, setProject: Dispatch<SetSt
             forgetAsked = false;
             synced.current = new Map();
           }
+          markNowShared();
           // (left as they are: flows deleted here, for the push to remove there, and flows here that are not the
           // desktop's, a local-only one of the same id, which a flow there must not come in over)
           const leave = new Set([...deletedHere, ...latest.current.flows.filter((f) => !shared(f)).map((f) => f.id)]);
@@ -511,13 +529,20 @@ export function useDesktopFlows(project: OAIYProject, setProject: Dispatch<SetSt
           pulledOnce.current = true;
           refreshStates();
           if (put.length || remove.length) {
-            setProject((prev) => {
+            const pulledInto = (flows: Flow[]): Flow[] => {
               const replaced = new Map(put.map((f) => [f.id, f]));
-              const kept = prev.flows.filter((f) => !remove.includes(f.id)).map((f) => replaced.get(f.id) ?? f);
-              const added = put.filter((f) => !prev.flows.some((p) => p.id === f.id));
-              return { ...prev, flows: [...kept, ...added] };
-            });
-            const replaced = put.filter((f) => latest.current.flows.some((p) => p.id === f.id)).map((f) => f.id);
+              const kept = flows.filter((f) => !remove.includes(f.id)).map((f) => replaced.get(f.id) ?? f);
+              const added = put.filter((f) => !flows.some((p) => p.id === f.id));
+              // (a macro changed there: the steps that use it here have its inputs and outputs as they are now)
+              return withMacroPorts([...kept, ...added], new Set(put.filter((f) => f.isMacro).map((f) => f.id)));
+            };
+            const before = new Map(latest.current.flows.map((f) => [f.id, f]));
+            const after = pulledInto(latest.current.flows);
+            const replaced = after.filter((f) => before.has(f.id) && before.get(f.id) !== f).map((f) => f.id);
+            setProject((prev) => ({ ...prev, flows: pulledInto(prev.flows) }));
+            // (the push after this comes before React has drawn it, and sent the flow as it was here back over the change
+            // that had just come in: a run of it on the desktop in the next second ran the old one)
+            latest.current = { ...latest.current, flows: after };
             if (replaced.length) onChanged.current?.(replaced);
           }
         } finally {
@@ -549,6 +574,12 @@ export function useDesktopFlows(project: OAIYProject, setProject: Dispatch<SetSt
   // A moment after the last edit, what changed is sent (and until then the header says it is being saved).
   useEffect(() => {
     if (!desktop) return;
+    for (const f of project.flows) if (shared(f) && sharedBefore.current.get(f.id) === false) nowShared.current.add(f.id);
+    sharedBefore.current = new Map(project.flows.map((f) => [f.id, shared(f)]));
+    if (nowShared.current.size) {
+      markNowShared();
+      keep();
+    }
     refreshRef.current();
     const timer = window.setTimeout(() => void pushRef.current(), SETTLE_MS);
     return () => window.clearTimeout(timer);

@@ -2015,6 +2015,16 @@ select,
   background: rgb(var(--accent-primary) / 0.14);
   color: rgb(var(--accent-hover));
 }
+/* An imported flow's: a button where the flow can be trusted, plain words where it cannot (RestrictedChip). */
+.oaiy-chip.restricted {
+  border-color: rgb(var(--signal-amber) / 0.5);
+  background: rgb(var(--signal-amber) / 0.14);
+  color: rgb(var(--color-text-primary));
+}
+.oaiy-chip.restricted > svg { flex: none; color: rgb(var(--signal-amber)); }
+.oaiy-chip.restricted > .short { display: none; }
+button.oaiy-chip.restricted { cursor: pointer; transition: background 0.14s; }
+button.oaiy-chip.restricted:hover { background: rgb(var(--signal-amber) / 0.26); }
 .oaiy-saved {
   display: inline-flex;
   flex: none;
@@ -2025,6 +2035,7 @@ select,
   white-space: nowrap;
 }
 .oaiy-saved svg { color: rgb(var(--signal-green)); }
+.oaiy-saved.saving svg { color: rgb(var(--color-text-faint)); }
 .oaiy-saved.problem { color: rgb(var(--signal-danger-ink)); }
 .oaiy-saved.problem svg { color: rgb(var(--signal-danger-ink)); }
 
@@ -2110,6 +2121,7 @@ select,
 .oaiy-icon-btn.on:hover {
   background: rgb(var(--accent-primary) / 0.24);
 }
+.oaiy-icon-btn.danger:hover { background: rgb(var(--signal-danger) / 0.14); color: rgb(var(--signal-danger-ink)); }
 
 /* Buttons in the shell reuse the .btn / .btn-primary utilities above rather
    than a parallel .oaiy-btn family — the duplicate set was unused. */
@@ -2618,6 +2630,10 @@ select,
   white-space: nowrap;
 }
 .oaiy-props-id { overflow: hidden; color: rgb(var(--color-text-faint)); font-family: var(--font-mono); font-size: 10.5px; text-overflow: ellipsis; white-space: nowrap; }
+.oaiy-props-actions { display: flex; flex: none; gap: 2px; margin-left: auto; }
+.oaiy-note > .oaiy-props-actions { margin: 6px 0 0 -4px; }
+.oaiy-props .oaiy-note.oaiy-props-failure { margin: 12px 14px 0; overflow-wrap: anywhere; }
+.oaiy-props-failure p { max-height: 220px; margin: 4px 0 8px; overflow-y: auto; white-space: pre-wrap; }
 .oaiy-props-fields { display: flex; flex-direction: column; gap: 15px; padding: 14px; }
 .oaiy-props-fields.more { padding: 12px 0 0; }
 .oaiy-props-fields > div,
@@ -3209,6 +3225,12 @@ button.oaiy-row:focus-visible,
 .oaiy-menu > button.danger > svg { color: currentColor; }
 .oaiy-menu > button.danger:hover,
 .oaiy-menu > button.danger:focus-visible { background: rgb(var(--signal-danger) / 0.1); }
+/* The list of keys: a name for each group, and each key beside what it does. */
+.oaiy-shortcuts > h3 { margin: 0 0 6px; color: rgb(var(--color-text-faint)); font-size: 11.5px; font-weight: 650; }
+.oaiy-shortcuts > dl { display: grid; gap: 6px; margin: 0; }
+.oaiy-shortcuts > dl > div { display: grid; grid-template-columns: 132px minmax(0, 1fr); align-items: center; gap: 10px; }
+.oaiy-shortcuts dd { margin: 0; color: rgb(var(--color-text-secondary)); font-size: 13px; }
+.oaiy-shortcuts kbd { display: inline-block; border: 1px solid rgb(var(--color-border-primary)); border-bottom-width: 2px; border-radius: 5px; background: rgb(var(--color-bg-tertiary) / 0.7); color: rgb(var(--color-text-primary)); padding: 1px 7px; font-family: var(--font-body); font-size: 11.5px; font-weight: 600; white-space: nowrap; }
 .oaiy-menu > hr { margin: 4px 2px; border: 0; border-top: 1px solid rgb(var(--color-border-secondary)); }
 
 /* ---------- the flows rail ---------- */
@@ -3704,6 +3726,7 @@ button.oaiy-row:focus-visible,
 .oaiy-log-line.error > span:last-child { color: rgb(var(--signal-danger-ink)); }
 .oaiy-log-line.success > span:last-child,
 .oaiy-log-line.output > span:last-child { color: rgb(var(--signal-green)); }
+.oaiy-log-step { margin-left: 8px; border: 0; background: transparent; color: rgb(var(--accent-primary)); padding: 0; font: inherit; font-weight: 600; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
 .oaiy-log-source {
   display: inline-block;
   max-width: 112px;
@@ -4815,19 +4838,29 @@ body:has(.oaiy-dock) .oaiy-toasts { bottom: 142px; }
   .oaiy-name-sep { display: none; }
 }
 
-/* Phones need the document name as well as the actions. Give each its own
-   row instead of collapsing the name to make room for a hidden action strip. */
+/* Phones need the document name as well as the actions, and the canvas needs the
+   height: one row, the menu button, the project's name over the flow's, and the
+   icon buttons. (The names and the buttons had a row each, three lines before
+   the canvas began.) Where the buttons leave the names under 104 px, as with
+   Share among them on a narrow phone, they go to a row of their own. */
 @media (width <= 700px) {
   .oaiy-workspace { grid-template-rows: auto minmax(0, 1fr) auto; }
-  .oaiy-topbar { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 4px 8px; padding: 8px 12px 4px; }
+  .oaiy-topbar { display: flex; flex-wrap: wrap; justify-content: flex-start; gap: 0 4px; padding: 4px 6px; }
   .oaiy-nav-open { margin: 0; }
-  .oaiy-title > div { display: flex; align-items: stretch; flex-direction: column; gap: 0; }
-  .oaiy-title .oaiy-name-project { display: block; width: 100%; max-width: none; font-size: 16px; font-weight: 400; color: rgb(var(--color-text-secondary)); }
-  .oaiy-title .oaiy-name-flow, .oaiy-title input.oaiy-name { max-width: 100%; width: 100%; min-height: 28px; text-align: left; font-size: 16px; }
-  .oaiy-actions { grid-column: 1 / -1; width: 100%; gap: 4px; padding: 0 0 4px; scrollbar-width: thin; scrollbar-color: rgb(var(--color-border-strong)) transparent; mask-image: none; -webkit-mask-image: none; }
-  .oaiy-actions::-webkit-scrollbar { display: block; height: 4px; }
-  .oaiy-actions::-webkit-scrollbar-thumb { background: rgb(var(--color-border-strong)); border-radius: 4px; }
+  .oaiy-title { min-width: 104px; flex: 1 1 104px; }
+  .oaiy-title > div { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0 4px; }
+  .oaiy-title > div > * { grid-column: 1; }
+  .oaiy-title > div > .oaiy-saved { grid-column: 1 / -1; }
+  /* (its shield, at the names' right over both lines: what it says is its label, and in the dialog it opens) */
+  .oaiy-title .oaiy-chip.restricted { display: inline-flex; width: 32px; height: 40px; border-radius: 9px; grid-row: 1 / span 2; grid-column: 2; justify-content: center; padding: 0; }
+  .oaiy-title .oaiy-chip.restricted > span { display: none; }
+  .oaiy-title .oaiy-chip.restricted > svg { width: 16px; height: 16px; }
+  /* (16 px: under that an iPhone zooms the page in when the name is tapped to change it) */
+  .oaiy-title .oaiy-name-flow, .oaiy-title input.oaiy-name { max-width: 100%; width: 100%; min-height: 26px; padding-block: 0; text-align: left; font-size: 16px; line-height: 24px; }
+  .oaiy-title input.oaiy-name-project:has(~ .oaiy-name-sep) { font-weight: 400; color: rgb(var(--color-text-secondary)); }
+  .oaiy-actions { flex: none; max-width: 100%; margin-left: auto; gap: 0; padding: 0; mask-image: none; -webkit-mask-image: none; }
   .oaiy-actions .oaiy-icon-btn, .oaiy-nav-open, .oaiy-nav-close { width: 44px; height: 44px; flex-shrink: 0; }
+  .oaiy-topbar .oaiy-actions .oaiy-icon-btn { width: 40px; }
   .oaiy-nav-close { align-self: flex-end; }
   .oaiy-sidebar .oaiy-new, .oaiy-sidebar .oaiy-nav button, .oaiy-sidebar .oaiy-settings-btn { min-height: 44px; }
   .oaiy-sidebar { padding-bottom: max(14px, env(safe-area-inset-bottom)); }
@@ -4994,7 +5027,9 @@ body:has(.oaiy-dock) .oaiy-toasts { bottom: 142px; }
   .oaiy-quiet-tabs { margin-left: 0; padding-left: 4px; }
   .oaiy-quiet-tabs > button { padding: 0 7px; }
   .oaiy-quiet-tabs > button.active::after { right: 7px; left: 7px; }
-  .oaiy-topbar.one-row .oaiy-chip { display: none; }
+  .oaiy-topbar.one-row .oaiy-chip:not(.restricted) { display: none; }
+  .oaiy-topbar.one-row .oaiy-chip.restricted > .long { display: none; }
+  .oaiy-topbar.one-row .oaiy-chip.restricted > .short { display: inline; }
 }
 
 /* ---------- in OAIY's window the editor is never a phone ----------
@@ -5006,8 +5041,12 @@ body:has(.oaiy-dock) .oaiy-toasts { bottom: 142px; }
   .app-shell.in-oaiy-shell .oaiy-rail { position: static; z-index: auto; width: 232px; box-shadow: none; }
   .app-shell.in-oaiy-shell .oaiy-rail-collapsed { display: flex; }
   .app-shell.in-oaiy-shell .oaiy-rail-scrim { display: none; }
-  .app-shell.in-oaiy-shell .oaiy-topbar.one-row > .oaiy-actions { width: auto; flex: none; grid-column: auto; gap: 0; padding: 0; scrollbar-width: none; }
-  .app-shell.in-oaiy-shell .oaiy-actions .oaiy-icon-btn { width: 30px; height: 30px; }
+  .app-shell.in-oaiy-shell .oaiy-topbar.one-row { flex-wrap: nowrap; }
+  .app-shell.in-oaiy-shell .oaiy-topbar.one-row > .oaiy-title { min-width: 0; flex: 0 1 auto; }
+  .app-shell.in-oaiy-shell .oaiy-topbar.one-row .oaiy-chip.restricted { width: 26px; height: 24px; }
+  .app-shell.in-oaiy-shell .oaiy-topbar.one-row .oaiy-chip.restricted > span { display: none; }
+  .app-shell.in-oaiy-shell .oaiy-topbar.one-row > .oaiy-actions { width: auto; flex: none; gap: 0; padding: 0; scrollbar-width: none; }
+  .app-shell.in-oaiy-shell .oaiy-topbar .oaiy-actions .oaiy-icon-btn { width: 30px; height: 30px; }
   .app-shell.in-oaiy-shell .oaiy-topbar.one-row .oaiy-title .oaiy-name-flow,
   .app-shell.in-oaiy-shell .oaiy-topbar.one-row .oaiy-title input.oaiy-name { width: auto; max-width: 168px; min-height: 0; font-size: 14px; font-weight: 620; color: rgb(var(--color-text-primary)); }
   .app-shell.in-oaiy-shell .oaiy-topbar.one-row .oaiy-title .oaiy-name-flow { max-width: 130px; }
