@@ -144,14 +144,17 @@ const cacheReport = (page) =>
 const waitControlled = (page) => page.waitForFunction(() => navigator.serviceWorker.controller !== null, null, { timeout: 30000 });
 
 /** Wait until the runtime cache has stopped growing (the worker keeps what the first load fetched, a few seconds after it). */
-async function settleCaches(page) {
+async function settleCaches(page, { waitForFonts = false } = {}) {
   let last = -1;
   let steady = 0;
   for (let i = 0; i < 60 && steady < 3; i++) {
     await sleep(700);
     const report = await cacheReport(page);
     const count = Object.values(report).reduce((n, list) => n + list.length, 0);
-    steady = count === last ? steady + 1 : 0;
+    // Four 700 ms polls can finish before the first visit's cache-urls
+    // message at 3 s. Wait for both local fonts before disconnecting.
+    const ready = !waitForFonts || Object.values(report).flat().filter((entry) => /\.woff2$/.test(entry.url)).length >= 2;
+    steady = ready && count === last ? steady + 1 : 0;
     last = count;
   }
   return last;
@@ -314,7 +317,7 @@ section('the shell opens offline after ONE visit');
   const net = watch(page);
   await page.goto(`${site.origin}/app.html`, { waitUntil: 'networkidle' });
   await waitControlled(page);
-  await settleCaches(page);
+  await settleCaches(page, { waitForFonts: true });
   await site.close(); // the site is gone: not a switch in the browser, the server itself
   const mark = net.seen.length;
   const consoleErrors = [];
@@ -331,7 +334,12 @@ section('the shell opens offline after ONE visit');
   ok('the sidebar and canvas are there', rendered && (await page.locator('.oaiy-nav button').count()) === 3);
   // The fonts are fetched while the worker is still installing on a first visit: the page tells the worker
   // what it has loaded, so they come from the cache too.
-  const fonts = await page.waitForFunction(() => document.fonts.check('16px "Inter Variable"') && document.fonts.check('16px "JetBrains Mono Variable"'), null, { timeout: 10000 }).then(() => true, () => false);
+  const fonts = await page.waitForFunction(async () => {
+    const faces = await Promise.all(['Inter Variable', 'JetBrains Mono Variable'].map(
+      (family) => document.fonts.load('16px "' + family + '"', 'OAIY'),
+    ));
+    return faces.every((matches) => matches.some((face) => face.status === 'loaded'));
+  }, null, { timeout: 10000 }).then(() => true, () => false);
   const offlineFonts = net.seen.slice(mark).filter((r) => /\.woff2$/.test(r.url));
   ok('and the self-hosted fonts are there too, from the cache', fonts && offlineFonts.length > 0 && offlineFonts.every((r) => r.status === 200 && r.fromWorker), JSON.stringify(offlineFonts.map((r) => [r.status, r.fromWorker])));
   await sleep(1500);
