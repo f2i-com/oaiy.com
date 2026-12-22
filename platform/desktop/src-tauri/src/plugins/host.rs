@@ -3341,7 +3341,9 @@ mod tests {
         let path = sb.0.join("triggers.json");
         std::fs::write(&path, serde_json::to_string(&bindings).unwrap()).unwrap();
         let triggers: TriggerStoreHandle = Arc::new(Mutex::new(TriggerStore::load(path)));
-        let host = PluginHost::new(
+        // These tests populate the registry themselves. A delayed boot scan would
+        // remove in-memory records that have no corresponding plugin on disk.
+        let host = PluginHost::assemble(
             crate::plugins::registry::new_handle(sb.0.join("plugins")),
             crate::bridge::ledger::new_handle(),
             triggers,
