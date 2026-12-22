@@ -1,9 +1,7 @@
 import { memo, useRef, useEffect, useCallback, useMemo, type ChangeEvent } from 'react';
-import { Position, useStore } from '@xyflow/react';
+import { Position } from '@xyflow/react';
 import { CollapsibleNodeWrapper, type HandleConfig, type ValidationIssue } from 'oaiy-ui-components';
-
-
-type LoopMode = 'count' | 'foreach' | 'while_true';
+import { useLoopMode, type LoopMode } from '../../../hooks/useLoopMode';
 
 interface LoopStartNodeData {
   iterations?: number;
@@ -58,15 +56,10 @@ function LoopStartNode({ id, data }: LoopStartNodeProps) {
     onCollapsedChangeRef.current?.(collapsed);
   }, []);
 
-  // (with no mode set, a list wired in is gone over, as the run does it: the card said "3 times" and drew no wire)
-  const listWired = useStore((st) => {
-    const into = st.edges.filter((e) => e.target === id).map((e) => e.targetHandle);
-    return into.some((h) => h === 'array' || h === 'items') && !into.includes('count');
-  });
-  const loopMode = data.loopMode || (listWired ? 'foreach' : 'count');
-  const rawIterations = data.iterations ?? 3;
-  const ceiling = loopMode === 'while_true' ? 1000 : 50;
-  const iterations = Math.max(1, Math.min(ceiling, rawIterations));
+  const loopMode = useLoopMode(id, data.loopMode);
+  const rawIterations = Number(data.iterations);
+  const ceiling = 1000;
+  const iterations = Number.isFinite(rawIterations) && rawIterations >= 1 ? Math.min(ceiling, Math.floor(rawIterations)) : 3;
   const isWarning = loopMode === 'count' && rawIterations > 20;
   const showBodyProperties = data.showBodyProperties !== false;
 
@@ -171,13 +164,13 @@ function LoopStartNode({ id, data }: LoopStartNodeProps) {
               <input
                 type="number"
                 min={1}
-                max={50}
+                max={ceiling}
                 className={`nodrag nowheel w-full bg-white dark:bg-slate-900 border rounded px-2 py-1.5 text-sm text-slate-800 dark:text-slate-200 focus:outline-none font-mono ${isWarning ? 'border-orange-500 focus:border-orange-400' : 'border-slate-300 dark:border-slate-600 focus:border-amber-500'
                   }`}
                 value={iterations}
                 onChange={(e: ChangeEvent<HTMLInputElement>) => {
                   const val = parseInt(e.target.value) || 1;
-                  onIterationsChangeRef.current?.(Math.max(1, Math.min(50, val)));
+                  onIterationsChangeRef.current?.(Math.max(1, Math.min(ceiling, val)));
                 }}
                 onMouseDown={(e) => e.stopPropagation()}
               />
@@ -190,12 +183,12 @@ function LoopStartNode({ id, data }: LoopStartNodeProps) {
               <input
                 type="number"
                 min={1}
-                max={1000}
+                max={ceiling}
                 className="nodrag nowheel w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded px-2 py-1.5 text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:border-purple-500 font-mono"
                 value={iterations}
                 onChange={(e: ChangeEvent<HTMLInputElement>) => {
                   const val = parseInt(e.target.value) || 100;
-                  onIterationsChangeRef.current?.(Math.max(1, Math.min(1000, val)));
+                  onIterationsChangeRef.current?.(Math.max(1, Math.min(ceiling, val)));
                 }}
                 onMouseDown={(e) => e.stopPropagation()}
               />

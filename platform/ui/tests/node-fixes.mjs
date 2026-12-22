@@ -475,6 +475,9 @@ await check('a loop with a list wired in and no mode set is shown going over the
   assert.deepEqual(card([]), ['count', '3 times']);
   assert.deepEqual(card(['array', 'count']), ['count', '3 times']);
   assert.deepEqual(card(['array'], { loopMode: 'count', iterations: 5 }), ['count', '5 times'], 'a mode set is the mode');
+  assert.deepEqual(card(['items']), ['array', 'once for each item'], 'an older list handle follows the same rule');
+  assert.deepEqual(card([], { iterations: 175 }), ['count', '175 times'], 'the card reflects the saved number of runs');
+  assert.deepEqual(card([], { iterations: 1200 }), ['count', '1000 times'], 'the card follows the engine limit');
 });
 
 // ---------------------------------------------------------------------------

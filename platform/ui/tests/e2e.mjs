@@ -676,6 +676,20 @@ section('working on the canvas');
       flowOf('backup', 'Backup', 'return "Hello, " + input + "!"', { untrusted: true }),
       flowOf('fails', 'Fails', 'throw new Error("nobody is home")'),
       flowOf('shared', 'Shared', 'return input', { untrusted: true }),
+      {
+        ...flowOf('per-item', 'Per item', ''),
+        graph: {
+          nodes: [
+            { id: 'list', type: 'input_text', position: { x: 60, y: 80 }, data: { value: '["a", "b"]' } },
+            { id: 'loop', type: 'loop_start', position: { x: 420, y: 80 }, data: { iterations: 175 } },
+            { id: 'end', type: 'loop_end', position: { x: 780, y: 80 }, data: {} },
+          ],
+          edges: [
+            { source: 'list', sourceHandle: 'text', target: 'loop', targetHandle: 'array' },
+            { source: 'loop', sourceHandle: 'loop', target: 'end', targetHandle: 'loop' },
+          ],
+        },
+      },
     ],
     constants: [], llmEndpoints: [], imageGenEndpoints: [], httpPresets: [],
   };
@@ -834,6 +848,17 @@ section('working on the canvas');
   await showStep.first().click();
   const said = page.locator('.oaiy-props-failure');
   ok('which is selected, with what it said', await seen(said) && /nobody is home/.test(await said.innerText()) && (await node('blk').getAttribute('class')).includes('selected'));
+
+  // A saved loop with a wired list and no explicit mode inherits For Each in both views.
+  await openFlow('Per item');
+  await pick('loop');
+  const openProperties = page.locator('.oaiy-toolbar button[aria-label="Show the properties"]');
+  if (await openProperties.isVisible()) await openProperties.click();
+  const mode = page.locator('.oaiy-props select#loopMode');
+  const iterations = page.locator('.oaiy-props input#iterations');
+  ok('Properties recognises a wired list and hides the unused count', await seen(mode) && await mode.inputValue() === 'foreach' && await iterations.count() === 0);
+  await mode.selectOption('count');
+  ok('Count restores the saved iterations in both views', await seen(iterations) && await iterations.inputValue() === '175' && await seen(node('loop').getByText('175 times')));
   ok('all of it with a clean console', errors.length === 0, errors.slice(0, 2).join(' | '));
 
   // on a phone: one row for the header, and everything in it in reach, an imported flow's mark too

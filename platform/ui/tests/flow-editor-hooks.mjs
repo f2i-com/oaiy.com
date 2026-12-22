@@ -227,6 +227,28 @@ await check('a model picked on a step that had the defaults is saved with the pr
   await again.close();
 });
 
+await check('a saved key choice survives inherited models, an unrelated edit and a reload', async () => {
+  const flow = await openFlow({ nodes: [
+    node('ai', 'ai_llm', { apiKeyConstant: 'TEAM_KEY' }),
+    node('pic', 'image_gen', { apiKeyConstant: 'PICTURE_KEY' }, 300),
+    node('terminal', 'terminal_ai_control', { apiKeyConstant: 'SHELL_KEY' }, 600),
+    node('legacy', 'ai_llm', { apiKey: 'LEGACY_KEY' }, 900),
+  ], edges: [] }, SETTINGS);
+  assert.equal(flow.data('ai').model, 'house-model');
+  assert.equal(flow.data('ai').apiKeyConstant, 'TEAM_KEY');
+  assert.equal(flow.data('pic').apiKeyConstant, 'PICTURE_KEY');
+  assert.equal(flow.data('terminal').apiKeyConstant, 'SHELL_KEY');
+  assert.equal(flow.data('legacy').apiKeyConstant, undefined);
+  await flow.edit('ai', { systemPrompt: 'Hello' });
+  assert.deepEqual(flow.savedData('ai'), { systemPrompt: 'Hello', apiKeyConstant: 'TEAM_KEY' });
+  assert.deepEqual(flow.savedData('pic'), { apiKeyConstant: 'PICTURE_KEY' });
+  assert.deepEqual(flow.savedData('terminal'), { apiKeyConstant: 'SHELL_KEY' });
+  const again = await openFlow(flow.saved.at(-1), SETTINGS);
+  assert.equal(again.data('pic').apiKeyConstant, 'PICTURE_KEY');
+  await again.close();
+  await flow.close();
+});
+
 await check('a picture model saved alone (by the editor before this) is not replaced by the default when the flow opens', async () => {
   const flow = await openFlow({ nodes: [node('pic', 'image_gen', { model: 'mine' })], edges: [] }, SETTINGS);
   assert.equal(flow.data('pic').model, 'mine');

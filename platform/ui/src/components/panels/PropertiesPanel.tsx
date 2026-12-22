@@ -13,6 +13,7 @@ import { editorRunNotice } from '../../lib/nodeAvailability';
 import { currentCaps } from '../../lib/caps';
 import { readableError } from '../../lib/readableError';
 import { shortcut } from '../../lib/keys';
+import { useLoopMode } from '../../hooks/useLoopMode';
 
 import { SWATCH_CLASS } from './nodeSwatches';
 
@@ -96,6 +97,9 @@ const PropertiesPanel = memo(({ selectedNode, updateNodeData, onDuplicate, onDel
         return fb;
     }, [selectedNode]);
 
+    const loopId = selectedNode?.type === 'loop_start' ? selectedNode.id : undefined;
+    const loopMode = useLoopMode(loopId, selectedNode?.data.loopMode);
+
     // Calculate all current values for conditional visibility logic.
     // Resolution order: explicit node-data override → service fallback
     // → property-schema default. Conditional-visibility predicates
@@ -112,8 +116,9 @@ const PropertiesPanel = memo(({ selectedNode, updateNodeData, onDuplicate, onDel
             const own = selectedNode.data[prop.id];
             values[prop.id] = own ?? serviceFallbacks[prop.id] ?? prop.default;
         }
+        if (loopId) values.loopMode = loopMode;
         return values;
-    }, [definition, selectedNode, serviceFallbacks]);
+    }, [definition, selectedNode, serviceFallbacks, loopId, loopMode]);
 
     // What the node's card says of it (its model offline or not installed), said here too, above its settings.
     const cardNotice = useNodeNotice(selectedNode?.type, (selectedNode?.data ?? {}) as Record<string, unknown>);
@@ -276,6 +281,7 @@ const PropertiesPanel = memo(({ selectedNode, updateNodeData, onDuplicate, onDel
     // Count BOTH the user's saved services AND any the OAIY Desktop is currently exposing; otherwise a running
     // companion service is unpickable for a user who hasn't saved one of their own.
     const shown = (definition.properties || []).filter((prop) => {
+        if (loopId && loopMode === 'foreach' && prop.id === 'iterations') return false;
         if (prop.id !== 'service') return true;
         return listAllServices().length > 0 || listDesktopServices().length > 0;
     });
@@ -286,7 +292,7 @@ const PropertiesPanel = memo(({ selectedNode, updateNodeData, onDuplicate, onDel
         // is read-only — the user typing anything into the field calls handleFieldChange and stores the new value in
         // node data, which then wins over the fallback on the next render.
         const own = selectedNode.data[prop.id];
-        const displayValue = own ?? serviceFallbacks[prop.id];
+        const displayValue = loopId && prop.id === 'loopMode' ? loopMode : own ?? serviceFallbacks[prop.id];
         return (
             <PropertyField
                 key={prop.id}

@@ -32,7 +32,9 @@ function defaultsFor(type: string, data: Record<string, unknown>, settings: Proj
       return {
         endpoint: settings.defaultAIEndpoint || '',
         model: settings.defaultAIModel || '',
-        apiKeyConstant: settings.defaultAIApiKeyConstant || '',
+        // A flow can inherit its provider while naming its own key. The compiler
+        // also accepts the older apiKey field when there is no key constant.
+        ...(blank(data.apiKeyConstant) && blank(data.apiKey) ? { apiKeyConstant: settings.defaultAIApiKeyConstant || '' } : {}),
         provider: settings.defaultAIProvider || 'huggingface',
       };
     case 'image_gen':
@@ -41,7 +43,7 @@ function defaultsFor(type: string, data: Record<string, unknown>, settings: Proj
         endpoint: settings.defaultImageEndpoint || '',
         // (a model alone is one the person picked, saved without the provider it was picked for: kept)
         ...(blank(data.model) ? { model: settings.defaultImageModel || '' } : {}),
-        apiKeyConstant: settings.defaultImageApiKeyConstant || '',
+        ...(blank(data.apiKeyConstant) ? { apiKeyConstant: settings.defaultImageApiKeyConstant || '' } : {}),
         apiFormat: settings.defaultImageProvider || 'wan2gp',
       };
     case 'video_gen':
