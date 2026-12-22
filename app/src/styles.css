@@ -191,6 +191,11 @@
 
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 14px/1.45 var(--sans); -webkit-font-smoothing: antialiased; }
+.storage-recovery { display: flex; height: 100%; overflow: auto; padding: 20px; }
+.storage-recovery section { margin: auto; max-width: 32rem; background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: clamp(18px, 5vw, 30px); }
+.storage-recovery h1 { font-size: 1.45rem; line-height: 1.25; margin: 0; }
+.storage-recovery p { color: var(--muted); line-height: 1.55; }
+.storage-recovery button.primary { margin-top: 6px; min-height: 40px; padding-inline: 18px; }
 /* The app fills the window and never scrolls as a page: each pane scrolls on its own, so the chat box stays in view. */
 html, body { overflow: hidden; overscroll-behavior: none; }
 #app { height: 100%; display: flex; flex-direction: column; }

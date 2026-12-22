@@ -68,7 +68,7 @@ import { flagPicture } from './agent/review';
 import { FileTree } from './ui/tree';
 import { ProjectPicker } from './ui/projectPicker';
 import { icon } from './ui/icons';
-import { FRONT_DESK, FRONT_DESK_BRIEF, OpenProject, SETUP_NOTE, SETUP_PROJECT, SETUP_README, clearIncognito, createProject, deleteProject, listProjects, renameProject, setupProject, type ProjectMeta } from './vfs/projects';
+import { FRONT_DESK, FRONT_DESK_BRIEF, OpenProject, ProjectStorageError, SETUP_NOTE, SETUP_PROJECT, SETUP_README, clearIncognito, createProject, deleteProject, listProjects, renameProject, setupProject, type ProjectMeta } from './vfs/projects';
 import { addOaiyOrigin, setIncognito } from './privacy';
 import { addEnginesGateway, useEnginesKey } from './desktop/enginesKey';
 import { providerEndpoints, providerHeaders } from './agent/providers/providerConnection';
@@ -4455,5 +4455,16 @@ With that done, Settings → Images, video and audio → Find OAIY sets it up.`)
 }
 
 main().catch((error: unknown) => {
+  if (error instanceof ProjectStorageError) {
+    document.body.replaceChildren(h('main.storage-recovery', h('section', { role: 'alert' },
+      h('h1', 'Agent can’t open project storage'),
+      h('p', DESKTOP
+        ? 'Check that OAIY can access local storage and that your computer has free space.'
+        : 'Open OAIY in a regular browser window and allow site storage. To reach an existing project, use the same browser and profile where you saved it.'),
+      h('p', 'Avoid clearing site data. That can erase projects stored on this device.'),
+      h('button.primary', { onclick: () => location.reload() }, 'Try again'),
+    )));
+    return;
+  }
   document.body.textContent = `OAIY failed to start: ${(error as Error).message}`;
 });

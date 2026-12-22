@@ -53,8 +53,20 @@ export interface ProjectInstructions {
   text: string;
 }
 
+export class ProjectStorageError extends Error {}
+
+// Some private windows expose the API but refuse to open the origin's file system.
+// Keep this distinct from an empty directory or a failure to read a particular project.
+async function projectStorage(): Promise<FileSystemDirectoryHandle> {
+  try {
+    return await navigator.storage.getDirectory();
+  } catch (cause) {
+    throw new ProjectStorageError(`Cannot open project storage in ${HERE}.`, { cause });
+  }
+}
+
 async function root(): Promise<FileSystemDirectoryHandle> {
-  const opfs = await navigator.storage.getDirectory();
+  const opfs = await projectStorage();
   return opfs.getDirectoryHandle('projects', { create: true });
 }
 
@@ -303,7 +315,7 @@ export class OpenProject {
    * before it existed (see `adoptSessions`).
    */
   static async openFrontDesk(): Promise<OpenProject> {
-    const opfs = await navigator.storage.getDirectory();
+    const opfs = await projectStorage();
     const dir = await opfs.getDirectoryHandle(FRONT_DESK.id, { create: true });
     const meta = (await readJson<ProjectMeta>(dir, 'project.json')) ?? { ...FRONT_DESK, created: Date.now(), updated: Date.now() };
     const fresh = !(await readJson<ProjectMeta>(dir, 'project.json'));

@@ -117,6 +117,29 @@ async function terminal(page, command, waitFor) {
 }
 
 try {
+  await check('Agent explains unavailable project storage and can retry without clearing data', async () => {
+    const isolated = await browser.createBrowserContext();
+    try {
+      const tab = await isolated.newPage();
+      await tab.setViewport({ width: 360, height: 640 });
+      const block = await tab.evaluateOnNewDocument(() => {
+        navigator.storage.getDirectory = async () => { throw new DOMException('Storage unavailable', 'UnknownError'); };
+      });
+      await tab.goto(base);
+      await tab.waitForSelector('.storage-recovery button');
+      const text = await tab.$eval('.storage-recovery', (el) => el.innerText);
+      expect(text.includes('regular browser window') && text.includes('Avoid clearing site data'), text);
+      await tab.removeScriptToEvaluateOnNewDocument(block.identifier);
+      await tab.click('.storage-recovery button');
+      await tab.waitForFunction(() => Array.from(document.querySelectorAll('.tree-row .name'))
+        .some(row => row.textContent === 'hello.py'));
+      expect(await tab.evaluate(() => navigator.storage.getDirectory()
+        .then(root => root.getDirectoryHandle('projects')).then(dir => dir.kind === 'directory')), 'Project storage reopened');
+    } finally {
+      await isolated.close();
+    }
+  });
+
   await check('Agent starts and saves on WebKit-style OPFS without createWritable', async () => {
     const isolated = await browser.createBrowserContext();
     try {
