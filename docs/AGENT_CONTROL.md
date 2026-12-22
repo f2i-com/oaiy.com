@@ -77,8 +77,9 @@ desktop only through these tools.
 
 The conversations that do get the change tools also read web pages and imported files,
 and the words in those can ask the model for anything. So the Agent app asks the person
-before it runs a tool with `destructiveHint`, and before every `plugin_command` and
-`plugin_settings_set`, whatever
+before it runs a tool with `destructiveHint`, before `trigger_set` (a trigger goes on
+starting its flow by itself; a call that only switches one off, `id` and `enabled` false, is
+not asked about), and before every `plugin_command` and `plugin_settings_set`, whatever
 the command: the question says what would be sent (the plugin, the command and its
 payload) or removed, and nothing reaches the desktop until they allow it. If they do not,
 the model is told so and that it should not try again unless they ask. This is the app's
@@ -135,7 +136,7 @@ models are the ones installed, and the one chosen is the person's.
 `chatgpt_sign_out`, `network_unpair`, `service_uninstall`, `plugin_uninstall`, `flow_delete`,
 `trigger_delete` and `contact_forget_fact` carry `destructiveHint`. `plugin_command` really does what the
 command says: a call is dialled, a text is sent. The Agent asks the person before each of
-these (see [Who may use which tools](#who-may-use-which-tools)).
+these, and before `trigger_set` makes or changes a trigger (see [Who may use which tools](#who-may-use-which-tools)).
 
 In the Agent app, its own flow tools stand in for five of these (`flow_list`, `flow_read`,
 `flow_write` and `flow_run`, for `flows_list`, `flow_get`, `flow_create`, `flow_update` and
