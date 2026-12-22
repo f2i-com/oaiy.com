@@ -25,6 +25,10 @@ const FEW = 5;
 /** The events a flow's end raises on this desktop (`FLOW_EVENTS` in `control/tools.rs`). */
 const FLOW_EVENTS = ['flow.succeeded', 'flow.failed', 'flow.timed_out', 'flow.cancelled'];
 
+// Trigger IDs and event names come from outside the dashboard. Even "constructor" is a valid ID.
+const own = <T,>(values: Record<string, T>, key: string): T | undefined =>
+  Object.hasOwn(values, key) ? values[key] : undefined;
+
 /** What happened, as `eventWords` says it of a run, and as it is said of every time it happens. */
 const EACH_TIME: Record<string, string> = {
   'a call came in': 'a call comes in',
@@ -46,7 +50,7 @@ const EACH_TIME: Record<string, string> = {
 /** An event as "When …" says it. One with no words of its own is its name in words, quoted: “hardware error” happens. */
 function whenWords(event: string): string {
   const said = eventWords(event);
-  return EACH_TIME[said] ?? `“${said}” happens`;
+  return own(EACH_TIME, said) ?? `“${said}” happens`;
 }
 
 /** A trigger as one sentence, the name of its flow in it. */
@@ -167,7 +171,7 @@ export default function FlowTriggers({ names, macros, onReadNames }: Props) {
   const nameOf = (flowId: string) => names?.get(flowId) ?? flowId;
 
   const flip = async (t: FlowTrigger, on: boolean) => {
-    if (busy[t.id]) return;
+    if (own(busy, t.id)) return;
     setBusy((was) => ({ ...was, [t.id]: { on } }));
     setFailed((was) => without(was, t.id));
     try {
@@ -304,8 +308,8 @@ export default function FlowTriggers({ names, macros, onReadNames }: Props) {
               flow={nameOf(t.flowId)}
               flowGone={names !== null && !names.has(t.flowId) && gone.has(t.flowId)}
               sources={sources}
-              busy={busy[t.id]}
-              failed={failed[t.id]}
+              busy={own(busy, t.id)}
+              failed={own(failed, t.id)}
               onFlip={(on) => void flip(t, on)}
               onRemove={() => void remove(t)}
             />
@@ -438,11 +442,11 @@ function AddTrigger({ names, macros, sources, onReadNames, onReadSources, onAdd,
   for (const [, name] of flows) called.set(name, (called.get(name) ?? 0) + 1);
   const words = (e: string) => {
     const said = eventWords(e);
-    return capital(EACH_TIME[said] ?? said);
+    return capital(own(EACH_TIME, said) ?? said);
   };
   // (what a person would start a flow on before the plugin's own workings, which have no words but their names)
   const ordered = (events: string[]) => {
-    const plain = (e: string) => eventWords(e) in EACH_TIME;
+    const plain = (e: string) => Object.hasOwn(EACH_TIME, eventWords(e));
     return [...events.filter(plain), ...events.filter((e) => !plain(e))];
   };
 

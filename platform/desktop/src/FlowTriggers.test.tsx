@@ -108,6 +108,26 @@ afterEach(() => {
 });
 
 describe('what starts your flows', () => {
+  it.each(['constructor', '__proto__', 'toString'])('keeps trigger %s editable when its id matches an object property', async (id) => {
+    triggersMock.mockResolvedValue({ bindings: [{ ...ENDED, id }] });
+    await mount();
+    expect(toggle().checked).toBe(true);
+    expect(toggle().disabled).toBe(false);
+    expect(button('Remove', rows()[0]).disabled).toBe(false);
+    await click(toggle());
+    expect(sent()).toMatchObject({ id, enabled: false });
+    expect(toggle().disabled).toBe(false);
+  });
+
+  it('shows unfamiliar plugin events as words even when the name matches an object property', async () => {
+    pluginsMock.mockResolvedValue({ plugins: [{ ...AOKIE, manifest: { ...AOKIE.manifest, events: ['constructor'] } }] });
+    triggersMock.mockResolvedValue({ bindings: [{ ...ENDED, event: 'constructor' }] });
+    await mount();
+    expect(text()).toContain('When “constructor” happens');
+    await click(button('Add'));
+    expect(section().querySelector('option[value="constructor"]')?.textContent).toBe('Constructor');
+  });
+
   it('says each in words, with its condition and whether it is on, above the runs it makes', async () => {
     await mount();
     expect(text()).toContain('What starts your flows2');

@@ -118,8 +118,8 @@ const EVENT_WORDS: Record<string, string> = {
  */
 export function eventWords(event: string): string {
   const parts = event.split('.').filter(Boolean);
-  const known = EVENT_WORDS[parts.slice(-2).join('.')];
-  if (known) return known;
+  const key = parts.slice(-2).join('.');
+  if (Object.hasOwn(EVENT_WORDS, key)) return EVENT_WORDS[key];
   const words = (parts.length > 2 ? parts.slice(1) : parts).join(' ').replace(/[_-]+/g, ' ').trim();
   return words || event;
 }
