@@ -71,6 +71,10 @@ const TOOLS: Record<string, [string, string]> = {
   send_text_message: ['Texted', 'message'],
   end_call: ['Ended the call', 'phone-off'],
   request_appointment: ['Requested a booking', 'calendar'],
+  check_dog_walk: ['Checked walk availability', 'calendar'],
+  book_dog_walk: ['Submitted a walk booking', 'calendar'],
+  check_appointment: ['Checked appointment availability', 'calendar'],
+  book_appointment: ['Submitted an appointment booking', 'calendar'],
   lookup_business_data: ['Looked up', 'search'],
   remember: ['Remembered', 'user'],
   earlier_conversations: ['Looked back', 'clock'],
@@ -289,6 +293,10 @@ export function summarizeCall(call: ToolCall): string {
     }
     case 'exit_plan_mode': return s('title');
     case 'lookup_business_data': return s('question');
+    case 'check_dog_walk':
+    case 'book_dog_walk': return [s('dogName'), s('date'), s('time')].filter(Boolean).join(' · ');
+    case 'check_appointment':
+    case 'book_appointment': return [s('date'), s('time')].filter(Boolean).join(' · ');
     case 'request_appointment': return [s('service'), s('date'), s('time')].filter(Boolean).join(' · ');
     case 'remember': return s('name') || s('fact');
     case 'earlier_conversations': return s('words');

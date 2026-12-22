@@ -327,7 +327,7 @@ async function main(): Promise<void> {
   /** Flows in front of the agents' tools. */
   let toolHooks: ToolHook[] = [];
   /** The names the agents' own tools go by: a flow or a plugin's tool with one of them gets a prefix. */
-  const builtInToolNames = new Set([...TOOLS.map((t) => t.name), 'send_text_message', 'end_call', 'request_appointment', 'lookup_business_data', 'guide', 'update_plan', 'delegate', TRANSCRIBE_TOOL, 'calendar_free_times', 'calendar_list', 'calendar_book', 'calendar_change', 'flow_nodes', 'flow_list', 'flow_read', 'flow_write', 'flow_run', ...OUTREACH_TOOL_NAMES]);
+  const builtInToolNames = new Set([...TOOLS.map((t) => t.name), 'send_text_message', 'end_call', 'request_appointment', 'lookup_business_data', 'check_dog_walk', 'book_dog_walk', 'check_appointment', 'book_appointment', 'guide', 'update_plan', 'delegate', TRANSCRIBE_TOOL, 'calendar_free_times', 'calendar_list', 'calendar_book', 'calendar_change', 'flow_nodes', 'flow_list', 'flow_read', 'flow_write', 'flow_run', ...OUTREACH_TOOL_NAMES]);
   /**
    * The desktop's modules: the phone (calls, texts and the Front desk) and the
    * calendar are there only while a plugin provides them (Aokie, the AI

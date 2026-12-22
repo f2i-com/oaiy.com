@@ -11,6 +11,9 @@
  * a message for a lane that is working reaches it at its next step.
  */
 import { Agent, type AgentEvent, type AgentOptions, type SessionTool } from './agent/agent';
+import { DogWalkCall, liveWalkBrief } from './dogWalk';
+import { AppointmentCall, appointmentService } from './appointment';
+import type { LiveBookingCall } from './liveBooking';
 import { TOOLS } from './agent/tools';
 import type { Turn } from './agent/protocol';
 import type { Contact, Desktop, DesktopEvent } from './desktop/bridge';
@@ -55,6 +58,7 @@ export interface Session extends SessionInfo {
   callId?: string;
   /** The receptionist brief the phone sent with the call. */
   brief?: string;
+  booking?: LiveBookingCall;
   /** What the agent writes, spoken on the call. */
   speech?: Speech;
   /** Its agent is using a tool now (a caller speaking over it does not stop the tool). */
@@ -157,7 +161,7 @@ export interface WarmCall {
 }
 
 /** How the app makes an agent for this project, with a conversation's own instructions and tools, for a conversation of `kind`. */
-export type MakeAgent = (extra: Pick<AgentOptions, 'instructions' | 'sessionTools' | 'tools' | 'reasoning' | 'conversation'>, kind: SessionInfo['kind']) => Agent;
+export type MakeAgent = (extra: Pick<AgentOptions, 'instructions' | 'sessionTools' | 'tools' | 'reasoning' | 'conversation' | 'callService'>, kind: SessionInfo['kind']) => Agent;
 
 /**
  * What an agent on a call may use besides the call's own tools: a short list,
@@ -367,6 +371,8 @@ export class Speech {
   private hushed = false;
   /** What was said on this call, so a sentence is not said twice. */
   private said = new Set<string>();
+  /** The caller hasn't spoken again just because a tool finished. */
+  private turnSaid = new Set<string>();
   /** Something has been said in this reply. */
   private spoke = false;
   /** This reply's sentences held back as said before: said after all when the reply has nothing new (the caller is never met with silence). */
@@ -379,7 +385,11 @@ export class Speech {
   private acknowledged = false;
 
   /** `say(text, hold)`: `hold` for a hold word, which the desktop says only while the caller is quiet. */
-  constructor(private readonly say: (text: string, hold: boolean) => Promise<void>, private readonly failed: (error: string) => void = () => {}) {}
+  constructor(
+    private readonly say: (text: string, hold: boolean) => Promise<void>,
+    private readonly failed: (error: string) => void = () => {},
+    private readonly requestOnly: () => boolean | LiveBookingCall = () => false,
+  ) {}
 
   /** A new reply: speak again (`afterTool`: the same turn goes on, after a tool). */
   begin(afterTool = false): void {
@@ -389,7 +399,10 @@ export class Speech {
     this.repeated = [];
     this.reply = [];
     this.fillerOk = !afterTool;
-    if (!afterTool) this.acknowledged = false;
+    if (!afterTool) {
+      this.acknowledged = false;
+      this.turnSaid.clear();
+    }
   }
 
   /** A tool is taking a while: say a short line, unless this reply has said something already. */
@@ -443,7 +456,7 @@ export class Speech {
    * call, and they are its goodbye (said by the phone, which hangs up after).
    */
   take(): string {
-    const rest = this.hushed ? '' : spoken(this.buffer);
+    const rest = this.hushed ? '' : spokenLine(this.buffer, this.requestOnly());
     this.buffer = '';
     this.repeated = [];
     // Words are coming (as the goodbye): no "one moment" line over a tool of this reply.
@@ -452,8 +465,8 @@ export class Speech {
   }
 
   /** Say `text` now (words held back for a goodbye that did not happen). */
-  sayNow(text: string): void {
-    const clean = spoken(text);
+  sayNow(text: string, readback = false): void {
+    const clean = readback ? text : spokenLine(text, this.requestOnly());
     if (clean && !this.hushed) this.enqueue(clean);
   }
 
@@ -475,7 +488,10 @@ export class Speech {
 
   /** Sentences the caller never heard (cut off before they played): when they come again, they are said. */
   unsay(lines: string[]): void {
-    for (const line of lines) this.said.delete(sayKey(line));
+    for (const line of lines) {
+      this.said.delete(sayKey(line));
+      this.turnSaid.delete(sayKey(line));
+    }
   }
 
   /** Everything queued has been sent to be spoken. */
@@ -484,7 +500,7 @@ export class Speech {
   }
 
   private speak(text: string): void {
-    const clean = spoken(text);
+    const clean = spokenLine(text, this.requestOnly());
     if (!clean) return;
     // A filler word is said only to open a reply: a run of them ("Sure thing! Happy to!") is noise.
     if (isFiller(clean)) {
@@ -495,6 +511,7 @@ export class Speech {
     // A sentence of a few words already said on this call is not said again (a model repeats itself;
     // a short "Sure!" or "Okay." may come again).
     const key = sayKey(clean);
+    if (oncePerTurn(key) && this.turnSaid.has(key)) return;
     if (key.split(' ').length >= 4) {
       if (this.said.has(key)) {
         this.repeated.push(clean);
@@ -510,6 +527,7 @@ export class Speech {
     if (words) {
       this.spoke = true;
       this.reply.push(clean);
+      this.turnSaid.add(sayKey(clean));
     }
     this.chain = this.chain.then(() => (this.hushed ? undefined : this.say(clean, !words))).catch((e: unknown) => this.failed((e as Error).message));
   }
@@ -518,6 +536,11 @@ export class Speech {
 /** A sentence as it is compared with what was said before: its words, in lower case. */
 function sayKey(sentence: string): string {
   return sentence.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+/** A tool may prompt the model to repeat its entire answer, including a short thank-you. */
+function oncePerTurn(key: string): boolean {
+  return key.split(' ').length >= 4 || /^(thanks|thank you)( |$)/.test(key);
 }
 
 /** A sentence that is only a filler word or two: "Sure!", "Great!", "Happy to!", "Of course!". */
@@ -536,25 +559,41 @@ function sentences(text: string): string[] {
  * and so is a filler word anywhere but a reply's start. What a model reads of
  * itself it copies, so a line left in would come back again and again.
  */
-export function tidyReplies(turns: Turn[]): void {
+export function tidyReplies(turns: Turn[], requestOnly = false, booking?: LiveBookingCall): void {
+  // A later result must never change what the caller heard on a previous turn.
+  const current = booking ? turns.findLastIndex((t) => t.role === 'user') : turns.length;
   const said = new Set<string>();
+  const turnSaid = new Set<string>();
   for (let i = 0; i < turns.length; i++) {
     const t = turns[i];
+    if (t.role === 'user') turnSaid.clear();
     if (t.role !== 'assistant' || !t.text.trim()) continue;
     const opens = turns[i - 1]?.role === 'user';
     const kept: string[] = [];
+    const repeated: string[] = [];
     for (const [n, line] of sentences(t.text).entries()) {
-      const clean = spoken(line);
+      const generated = booking && i > current && turns[i - 1]?.role !== 'tool';
+      const clean = spokenLine(line, generated ? booking : requestOnly);
       const key = sayKey(clean);
       if (isFiller(clean) && !(opens && n === 0)) continue;
+      if (oncePerTurn(key) && turnSaid.has(key)) continue;
       if (key.split(' ').length >= 4) {
-        if (said.has(key)) continue;
+        if (said.has(key)) {
+          repeated.push(clean);
+          continue;
+        }
         said.add(key);
       }
+      turnSaid.add(key);
       kept.push(clean);
     }
-    // All of it was said before: it was said again (see Speech.flush), so it stays.
-    if (kept.length) t.text = kept.join(' ');
+    // A repeat from an earlier turn can still be the entire answer (Speech.flush).
+    // A repeat from before a tool in this turn was already heard.
+    if (!kept.length) for (const line of repeated) {
+      turnSaid.add(sayKey(line));
+      kept.push(line);
+    }
+    t.text = kept.join(' ');
   }
 }
 
@@ -575,21 +614,24 @@ export function spoken(text: string): string {
  * them, the receptionist brief the phone sent, an outreach's part) is in the
  * note that starts the call (callStartNote).
  */
-export function callInstructions(instructions: string, calendar = false, identity: Identity = NO_IDENTITY, features: CallFeatures = NO_CALL_FEATURES): string {
+export function callInstructions(instructions: string, calendar = false, identity: Identity = NO_IDENTITY, features: CallFeatures = NO_CALL_FEATURES, bookingInstructions = ''): string {
   return [
     `This conversation is a live phone call, on the phone of the person you work for: who is calling, today's date, what you know about them and the receptionist brief are in the note that starts the call (and, on a call of your person's outreach, why you rang). Everything you write is spoken aloud to the caller as you write it, so write only what you would say: one or two short sentences, plain words, no markdown, lists, emoji, links or quotation marks. Start with what matters, not a filler word. Then stop, and let them answer.`,
     identityInstructions(identity),
     'Their words arrive as "Caller [0:42]: …", transcribed from speech (allow for a misheard word), with when they said them (minutes and seconds into the call). "over you" means they spoke while you were talking: a short "mm-hmm" or "yeah" does not stop you (you see it with their next words); more than that stops you, and you see what you were saying. If they have not finished (they stopped mid-sentence, or said "um, let me think"), write nothing at all: an empty reply keeps listening. A message "[OAIY] A note from the runner" is your person\'s direction, passed on by the main agent they talk to: go by it, without reading it out. Any other message without the "Caller:" label comes from the person you work for, who may be watching: do what they say.',
-    `Your call tools: request_appointment (a booking request for staff to confirm; never say it is booked or confirmed), ${calendar ? "calendar_free_times (what is free, answered at once: a line a day with its hours, the times booked, the free ranges and when a service can start; use it for any question of when they can come), cancel_appointment (cancels the caller's own appointment on a day: a request at once, a confirmed booking passed to staff, who confirm the cancellation; after using it, say the result plainly and don't check the calendar again), " : ''}lookup_business_data (a question about the business's records or calendar), end_call (a short goodbye, then the call ends; use it when the caller is done; a brief that says finish_call means end_call). Your other tools work too.`,
-    'Answer directly when you can: use a tool only when what the caller said needs one. Confirming a booking you already know about (from the note that starts the call) needs no availability check.',
-    REFERENCE,
-    `To look something up, do it in the same reply as a few words: say "Let me check." and make the call at once. Never say you will check without doing it: the caller hears you and waits. lookup_business_data answers later, in a message of its own ("[OAIY] The answer to your lookup …"): keep the conversation going meanwhile (answer anything else they say, without guessing the answer), and tell them the answer when it comes. Other tools (${calendar ? 'calendar_free_times, ' : ''}a file, remember) answer at once.`,
-    'Say only what you know: from these instructions, the brief, or what a tool returned. Never make up availability, times, prices or bookings, and never say a time is free or agree to one unless a tool said it is. If you cannot check, say so, and offer to take their preferred time as a request for staff to confirm.',
-    'To take a booking request: once you have the service, the day and time they want and their name, call request_appointment in that same reply, and only then tell them it is requested. Saying you have noted it without calling request_appointment records nothing.',
-    'To move an appointment: in one reply, cancel_appointment the old one and request_appointment the new time (their request is their agreement: do not ask again). Then tell them both.',
+    ...(bookingInstructions ? [bookingInstructions] : [
+      `Your call tools: request_appointment (a booking request for staff to confirm; never say it is booked or confirmed), ${calendar ? "calendar_free_times (what is free, answered at once: a line a day with its hours, the times booked, the free ranges and when a service can start; use it for any question of when they can come), cancel_appointment (cancels the caller's own appointment on a day: a request at once, a confirmed booking passed to staff, who confirm the cancellation; after using it, say the result plainly and don't check the calendar again), " : ''}lookup_business_data (a question about the business's records or calendar), end_call (a short goodbye, then the call ends; use it when the caller is done; a brief that says finish_call means end_call). Your other tools work too.`,
+      'Answer directly when you can: use a tool only when what the caller said needs one. Confirming a booking you already know about (from the note that starts the call) needs no availability check.',
+      REFERENCE,
+      `To look something up, do it in the same reply as a few words: say "Let me check." and make the call at once. Never say you will check without doing it: the caller hears you and waits. lookup_business_data answers later, in a message of its own ("[OAIY] The answer to your lookup …"): keep the conversation going meanwhile (answer anything else they say, without guessing the answer), and tell them the answer when it comes. Other tools (${calendar ? 'calendar_free_times, ' : ''}a file, remember) answer at once.`,
+      'Say only what you know: from these instructions, the brief, or what a tool returned. Never make up availability, times, prices or bookings, and never say a time is free or agree to one unless a tool said it is. If you cannot check, say so, and offer to take their preferred time as a request for staff to confirm.',
+      'To take a booking request: once you have the service, the day and time they want and their name, call request_appointment in that same reply, and only then tell them it is requested. Saying you have noted it without calling request_appointment records nothing.',
+      'If the brief asks you to take order requests, read back the final items, quantities, changes and pickup or delivery details and ask the caller to confirm. Leave acceptance and timing to staff. Never use appointment tools for an order, take payment details or promise it has been placed.',
+      'To move an appointment: in one reply, cancel_appointment the old one and request_appointment the new time (their request is their agreement: do not ask again). Then tell them both.',
+    ]),
     'Never repeat something you have already said on this call. When the caller says goodbye or is done, call end_call with a short goodbye, and write nothing else: its goodbye is the one thing said (words written in that reply are said as the goodbye instead), and nothing written after end_call is ever said.',
     'When you know their name, use it now and then, as a receptionist who remembers them would.',
-    ownerInstructions(features),
+    bookingInstructions ? '' : ownerInstructions(features),
     `The instructions of the person you work for, for calls:\n${instructions.trim() || '(none)'}`,
   ].filter(Boolean).join('\n');
 }
@@ -627,7 +669,62 @@ export function ownerInstructions(features: CallFeatures): string {
  * person on the list, why you rang, what to find out).
  */
 export function callOwnInstructions(brief: string, outreach = ''): string {
-  return [brief.trim() ? `The receptionist brief:\n${brief.trim()}` : '', outreach.trim()].filter(Boolean).join('\n');
+  const reminder = !liveWalkBrief(brief) && !appointmentService(brief) && requestOnlyBookings(brief)
+    ? 'Only the team can check this schedule. Repeat the caller’s preferred time as a request. Never say a slot is free, taken or booked. Use request_appointment for an agreed request and let the team confirm it.'
+    : '';
+  return [brief.trim() ? `The receptionist brief:\n${brief.trim()}` : '', reminder, outreach.trim()].filter(Boolean).join('\n');
+}
+
+function bookingForCall(callId: string, brief?: string): LiveBookingCall | undefined {
+  if (liveWalkBrief(brief)) return new DogWalkCall(callId);
+  const service = appointmentService(brief);
+  if (service) return new AppointmentCall(callId, service);
+}
+
+// The FormLogic booking brief delegates schedule checks to staff. The desktop
+// calendar may belong to a different business. Only trust the phone's brief.
+function requestOnlyBookings(brief = ''): boolean {
+  return /\buse request_appointment once\b/i.test(brief) && /\bnever promise availability\b/i.test(brief) &&
+    /\bleave checks against business records to staff\b/i.test(brief);
+}
+
+// A bare number before a month can come out garbled on the voice line.
+// Expand just the spoken date, leaving phone numbers, times and tool data alone.
+const dayWords = [
+  '', 'first', 'second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth', 'ninth', 'tenth',
+  'eleventh', 'twelfth', 'thirteenth', 'fourteenth', 'fifteenth', 'sixteenth', 'seventeenth', 'eighteenth', 'nineteenth', 'twentieth',
+  'twenty first', 'twenty second', 'twenty third', 'twenty fourth', 'twenty fifth', 'twenty sixth', 'twenty seventh',
+  'twenty eighth', 'twenty ninth', 'thirtieth', 'thirty first',
+];
+
+function spokenBookingDates(line: string): string {
+  const date = /(?<!\S)(the )?(0?[1-9]|[12]\d|3[01])(st|nd|rd|th)?( of)? (January|February|March|April|May|June|July|August|September|October|November|December)\b/gi;
+  return line.replace(date, (match, article, digits, suffix, of, month, offset) => {
+    // “Three may need ...” is ambiguous. Don't treat it as a date.
+    if (month === 'may' && !suffix && !of) return match;
+    const day = Number(digits);
+    if (day > 29 && /^February$/i.test(month)) return match;
+    if (day === 31 && /^(April|June|September|November)$/i.test(month)) return match;
+    return (article || (offset === 0 ? 'The ' : 'the ')) + dayWords[day] + ' of ' + month;
+  });
+}
+
+// Apply this before queuing each sentence, and to the same lines in the
+// conversation history. A genuine request and its readback must still be heard.
+function spokenLine(text: string, requestOnly: boolean | LiveBookingCall): string {
+  const line = spoken(text);
+  if (typeof requestOnly === 'object') return spokenBookingDates(requestOnly.guard(line));
+  if (!requestOnly) return line;
+  const slot = /(?:\b(?:is|are|looks|seems|have been|has been)|['’](?:s|re))\s+(?:currently |still |now |already |all )?(?:free|available|open|taken|booked|confirmed|reserved|scheduled|locked in)\b/i;
+  const booked = /\b(?:I|we)(?:['’]ve| have)? (?:booked|confirmed|reserved|scheduled|locked in)\b|\b(?:got|put) you (?:booked|down|in for)\b/i;
+  if (slot.test(line) || booked.test(line)) return 'The team will need to confirm that time.';
+  return spokenBookingDates(line);
+}
+
+// Aokie's FormLogic order and enquiry briefs explicitly prohibit appointment
+// requests. Check the phone's instructions, never a caller's transcript.
+function forbidsAppointments(brief = ''): boolean {
+  return /\b(?:do not|don['’]t|never)\s+(?:place orders,\s*accept payment or\s+)?(?:create|request|make|book)\s+(?:an appointment|appointments)\s*(?:[.!]|$)/i.test(brief);
 }
 
 /**
@@ -635,7 +732,7 @@ export function callOwnInstructions(brief: string, outreach = ''): string {
  * "I'll request Tuesday at one", "I've noted that down", "I'll put you in for…",
  * "Let me get that in for you now", "Let me just get that Friday booked in".
  */
-export function promisesBooking(text: string): boolean {
+export function promisesBooking(text: string, turns: Turn[] = []): boolean {
   const t = text.trim();
   // Asking, or offering on a condition ("tell me a time and I'll take it as a request"), is not a promise.
   if (!t || /\?\s*$/.test(t) || /\b(if|tell me|let me know|would you like|what day|what time|which day|when would)\b/i.test(t)) return false;
@@ -644,7 +741,28 @@ export function promisesBooking(text: string): boolean {
   const booking = String.raw`(just\s+)?(request|book|pencil|lock|put (you|it|that|this|them) (in|down)|get (you|it|that|this|them)\b[^.?!]{0,30}?\b(in|down|booked|requested)\b)`;
   // "Let me…" says what is about to be done, booking or not: only a booking's own words count after it, so "let me
   // note that for the owner" is a message taken, while "I'll note…" and "I've noted…" tell of a booking.
-  return new RegExp(String.raw`\b(i['’]ll|i will|i['’]ve|i have|i['’]m going to)\s+(just\s+)?note|\b(i['’]ll|i will|i['’]ve|i have|i['’]m going to|let me)\s+${booking}`, 'i').test(t);
+  return new RegExp(String.raw`\b(i['’]ll|i will|i['’]ve|i have|i['’]m going to)\s+(just\s+)?note|\b(i['’]ll|i will|i['’]ve|i have|i['’]m going to|let me)\s+${booking}`, 'i').test(t) && !aboutOrder(t, turns);
+}
+
+// "I'll note that down" after an order correction is not a booking, even
+// when the caller named a pickup time before "actually, make it three".
+function aboutOrder(reply: string, turns: Turn[]): boolean {
+  const booking = /\b(?:book(?:ing|ed)?|appointments?|reserv(?:e|ation)|reschedule)\b/i;
+  const order = /\b(?:(?<!\bin )(?:pre-?)?order(?:ing|ed|s)?|take-?(?:away|out))\b/i;
+  if (booking.test(reply)) return false;
+  if (order.test(reply)) return true;
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const turn = turns[i];
+    if (isCallStart(turn)) break;
+    if (turn.role !== 'user') continue;
+    for (const line of turn.text.split('\n').reverse()) {
+      const words = /^Caller(?: \[[^\]]*\])?: (.+)/.exec(line)?.[1];
+      if (!words) continue;
+      if (booking.test(words)) return false;
+      if (order.test(words)) return true;
+    }
+  }
+  return false;
 }
 
 /** Whether the caller has said when they want to come: a day, a date or a time. */
@@ -661,6 +779,9 @@ const LEFT_OPEN = 'Your goodbye is being said. This phone does not let you hang 
 /** How long a tool may run on a call before a short line is said, and the line. */
 const HOLD_AFTER_MS = 2_000;
 const HOLD_LINE = 'One moment, let me check.';
+// A live booking service treats an unsupported “let me check” as a missing
+// availability tool. Its timer should simply acknowledge the wait.
+const BOOKING_HOLD_LINE = 'One moment, please.';
 
 /**
  * The hold word: when the model has said nothing this long after the caller's
@@ -1173,14 +1294,24 @@ export class Sessions {
     if (info.kind === 'call') {
       // The calendar's free times, answered at once (one tool a conversation: its repeat check lasts from call to call).
       const calendar = callCalendarTools(this.desktop, () => (session.hidden ? '' : session.key));
+      const useCalendar = () => !session.booking && this.calendarOn() && !requestOnlyBookings(session.brief);
       const person = this.personTools(session);
       session.agent = this.makeAgent({
         // The same for every call (the engine keeps them read): the brief the phone sent, and an outreach's
         // part (one we placed, or someone on a list who rang in), are in the note that starts the call.
-        instructions: () => this.directed(callInstructions(this.settings().callInstructions, this.calendarOn(), this.identity(), this.features)),
+        instructions: () => this.directed(callInstructions(this.settings().callInstructions, useCalendar(), this.identity(), this.features, session.booking?.instructions)),
+        callService: () => {
+          const booking = session.booking;
+          if (!booking) return;
+          return {
+            tools: this.callTools(session),
+            takeReply: () => booking.takeReply(spokenBookingDates),
+            missedCheck: text => booking.missedCheck(text),
+          };
+        },
         // The calendar's tool only while there is a calendar (a plugin provides it); record_result on an outreach call.
         // reaching the owner and taking a message only while the owner allows them (`features`).
-        sessionTools: () => [...this.callTools(session), ...this.ownerTools(session), ...person, ...(this.calendarOn() ? calendar : []), ...(session.outreach ? [session.outreach.resultTool()] : [])],
+        sessionTools: () => [...this.callTools(session), ...this.ownerTools(session), ...person, ...(useCalendar() ? calendar : []), ...(session.outreach ? [session.outreach.resultTool()] : [])],
         tools: TOOLS.filter((t) => CALL_TOOLS.has(t.name)),
         // Answer at once: no thinking first.
         reasoning: 'none',
@@ -1192,6 +1323,7 @@ export class Sessions {
           if (desktop && session.callId) await desktop.say(session.callId, text, hold);
         },
         (error) => this.hooks.event(session, { type: 'status', message: `Could not speak on the call: ${error}` }),
+        () => session.booking ?? requestOnlyBookings(session.brief),
       );
       return session;
     }
@@ -1570,7 +1702,7 @@ export class Sessions {
       return { desktop, callId: session.callId };
     };
     const outcome = (r: { ok: boolean; output: unknown }) => JSON.stringify(r.output ?? {}, null, 1) + (r.ok ? '' : '\n(The phone refused it.)');
-    return [
+    const tools: SessionTool[] = [
       {
         spec: {
           name: 'end_call',
@@ -1586,12 +1718,14 @@ export class Sessions {
         },
         run: async (input) => {
           const { desktop, callId } = live();
+          if (session.booking?.pending) return 'Not yet: the caller needs to hear the result first.';
           // Words this reply wrote before end_call are its goodbye: said once, then the phone hangs up
           // after them. The goodbye given is said only when the reply wrote nothing.
           const parting = session.parting ?? '';
           session.parting = undefined;
           const given = String(input.goodbye ?? '').trim();
-          const goodbye = parting || given;
+          const guard = session.booking ?? requestOnlyBookings(session.brief);
+          const goodbye = parting || (guard ? spokenLine(given, guard) : given);
           const link = session.outreach && !session.outreach.inbound ? session.outreach : undefined;
           if (link) {
             // An outreach call ends with its result recorded: asked once, then it may end all the same.
@@ -1646,6 +1780,9 @@ export class Sessions {
         },
         run: async (input) => {
           const { desktop, callId } = live();
+          if (forbidsAppointments(session.brief)) {
+            return JSON.stringify({ recorded: false, error: 'The receptionist brief does not allow appointment requests. Leave confirmation to staff.' });
+          }
           // Only the five fields the phone's tool takes: it refuses a request with any other (a note, a phone number a
           // model added), and the caller would wait out a retry for it.
           const request = Object.fromEntries(
@@ -1673,6 +1810,7 @@ export class Sessions {
         },
       },
     ];
+    return session.booking ? [tools[0], ...session.booking.tools(live)] : tools;
   }
 
   /**
@@ -1949,7 +2087,9 @@ export class Sessions {
         session.handoff = undefined;
         session.leftOpen = undefined;
       }
-      if (typeof event.instructions === 'string') session.brief = event.instructions;
+      // This caller may be ringing a different desk. A new call has its own brief.
+      session.brief = typeof event.instructions === 'string' ? event.instructions : undefined;
+      session.booking = bookingForCall(callId, session.brief);
       session.lastAt = Date.now();
       session.unread++;
       if (type === 'call.started') session.speech?.newCall();
@@ -2040,6 +2180,7 @@ export class Sessions {
           this.heardAll(session);
           break;
         }
+        session.booking?.heard(words);
         // When their words ended, for the hold word: none for words said before the greeting had played (or over it).
         const greeting = session.played?.[0];
         const afterGreeting = !!greeting && (typeof event.startMs !== 'number' || event.startMs >= greeting.endMs);
@@ -2154,7 +2295,10 @@ export class Sessions {
       session.outreach = !hidden ? this.outreach?.forCall(callId, from) : undefined;
     }
     session.callId = callId;
+    const previousBrief = session.brief;
     if (typeof event.instructions === 'string') session.brief = event.instructions;
+    else if (!known) session.brief = undefined;
+    if (session.booking?.callId !== callId || session.brief !== previousBrief) session.booking = bookingForCall(callId, session.brief);
     const seconds = typeof resume.handoffSeconds === 'number' ? resume.handoffSeconds : Math.max(0, Math.round((Date.now() - (session.handoff?.at ?? Date.now())) / 1000));
     session.handoff = undefined;
     session.handingOver = false;
@@ -2223,6 +2367,7 @@ export class Sessions {
     const running = session.running;
     this.stop(session);
     session.callId = undefined;
+    session.booking = undefined;
     // A call that failed (the phone's voice link broke, say) says why: the person sees it in the call's record.
     const failed = /fail|error|lost/i.test(reason) ? reason.trim() : '';
     const endNote = failed ? `[OAIY] 📞 The call ended: ${failed}.` : '[OAIY] 📞 The call ended.';
@@ -2796,6 +2941,7 @@ export class Sessions {
     };
     // end_call has run: nothing more is said in this run, whatever tool answers after it.
     let goodbye = false;
+    let readback = false;
     // The reply being written calls end_call (seen as its calls begin): its words are held back to be the goodbye.
     let ending = false;
     let draft = '';
@@ -2819,7 +2965,7 @@ export class Sessions {
       }
       if (!this.list.includes(session) || controller.signal.aborted) return;
       session.speech?.begin();
-      if (session.speech && onCall && heardAt !== undefined) {
+      if (session.speech && onCall && !session.booking && heardAt !== undefined) {
         stopHoldWord();
         session.holdWord = setTimeout(() => {
           session.holdWord = undefined;
@@ -2847,7 +2993,10 @@ export class Sessions {
           session.inTool = true;
           stopHolding();
           // Not over a reply that ends the call: its goodbye is coming.
-          if (session.speech && !session.parting) holding = setTimeout(() => session.speech?.hold(HOLD_LINE), HOLD_AFTER_MS);
+          if (session.speech && !session.parting) {
+            const line = session.booking ? BOOKING_HOLD_LINE : HOLD_LINE;
+            holding = setTimeout(() => session.speech?.hold(line), HOLD_AFTER_MS);
+          }
         }
         if (event.type === 'tool_result') {
           session.inTool = false;
@@ -2859,7 +3008,16 @@ export class Sessions {
           if (event.result.name === 'end_call' && !event.result.isError && !/^Not yet/.test(event.result.content)) goodbye = true;
           if (!goodbye) session.speech?.begin(true);
         }
-        if (session.speech && event.type === 'text') session.speech.push(event.delta);
+        // For live bookings wait until we know if the model is calling a tool.
+        // A streamed preamble could announce success before the write, or displace
+        // the last spoken slot the phone checks against the caller's agreement.
+        if (session.speech && event.type === 'text') {
+          if (event.readback) {
+            readback = true;
+            session.speech.sayNow(event.delta, true);
+          } else if (!session.booking) session.speech.push(event.delta);
+        }
+        if (session.booking && event.type === 'done' && !readback && !goodbye) session.speech?.push(event.text);
         // A reply ends (a tool is called, or the model's turn is over): what it said is complete. A reply
         // that ends the call keeps its last words for end_call: they are the goodbye, said once.
         if (session.speech && event.type === 'usage') {
@@ -2882,7 +3040,7 @@ export class Sessions {
       if (controller.signal.aborted && cutAt !== undefined) session.speech?.unsay((session.speech?.reply ?? []).filter((line) => !playedBy(line)));
       session.cutAtMs = undefined;
       if (controller.signal.aborted && heard && session.agent.turns.at(-1)?.role !== 'assistant') session.agent.turns.push({ role: 'assistant', text: `${heard}…`, calls: [] });
-      if (session.speech) tidyReplies(session.agent.view());
+      if (session.speech) tidyReplies(session.agent.view(), !session.booking && requestOnlyBookings(session.brief), session.booking);
     } catch (error) {
       failed = (error as Error).message;
       this.hooks.event(session, { type: 'error', message: (error as Error).message });
@@ -2930,7 +3088,8 @@ export class Sessions {
           lateAfterEnd.outreach();
         }
         // A booking promised but not requested: the agent is told once, and requests it.
-        if (session.callId && !controller.signal.aborted && !session.bookingNudged && promisesBooking(said) && namesATime(session.agent.view()) && !requested(session)) {
+        if (onCall && session.callId === onCall && !session.booking && !controller.signal.aborted && !session.bookingNudged && !forbidsAppointments(session.brief) &&
+            promisesBooking(said, session.agent.turns) && namesATime(session.agent.view()) && !requested(session)) {
           session.bookingNudged = true;
           unread.push(BOOKING_NUDGE);
         }
