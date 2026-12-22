@@ -653,7 +653,12 @@ fn attach(cfg: &mut Json, d: &Detected, target: Option<(&str, &str)>, picked: &P
             }
         }
     }
-    Ok(Added { section: if section == "image" { "image" } else { "video" }, name, missing, enabled })
+    Ok(Added {
+        section: if section == "image" { "image" } else { "video" },
+        name,
+        missing,
+        enabled,
+    })
 }
 
 /// Whether MOSS-Image's text encoder at `te` brings its own tokenizer: a GGUF's, or a tokenizer.json beside its weights
@@ -824,7 +829,7 @@ pub fn add(cfg: &mut Json, path: &Path, name: Option<&str>, target: Option<(&str
             backfill(cfg, section, &name);
             ensure_route(cfg, if section == "image" { "images" } else { "videos" });
             ensure_route(cfg, "files");
-            Added { section: if section == "image" { "image" } else { "video" }, name, missing, enabled }
+            Added { section, name, missing, enabled }
         }
     };
     config::validate(cfg)?;

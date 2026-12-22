@@ -35,7 +35,7 @@ pub enum Role {
     Llm,
     /// A text-to-image model; `architecture` is qwen-image or sdxl.
     Image { architecture: &'static str },
-    /// A text/image-to-video model of an LTX family.
+    /// A text/image-to-video model of an LTX or MiniMax-H3 family.
     Video { family: &'static str },
     /// A part another model needs: `vision_projector`, `adapter`, `text_encoder`,
     /// `video_text_encoder`, `vae`, `tokenizer`, `clip_tokenizer`, `image_base`;
@@ -1371,6 +1371,7 @@ fn directory(dir: &Path) -> Result<Detected, String> {
         if model_type.starts_with("qwen3_5") && !model_type.contains("moe") && width == Some(4096) && has_ext(dir, "safetensors") {
             return Ok(detected(Role::Component { kind: "moss_text_encoder" }, "safetensors", format!("Qwen3.5-9B text encoder for MOSS-Image ({label})"), vec![("text_encoder", path_json(dir))]));
         }
+        // Qwen3-VL text encoder (8B/4B)
         // (the 4B, 2,560 wide, is FLUX 3 Image Klein's; Qwen Image's is the 8B)
         if model_type == "qwen3_vl" && has_ext(dir, "safetensors") && config.get("text_config").and_then(|t| t.get("hidden_size")).and_then(Json::as_i64) == Some(2560) {
             if !dir.join("tokenizer.json").is_file() {

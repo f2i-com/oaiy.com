@@ -54,6 +54,274 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 }
 "#;
 
+/// Vectorized `vec4<f32>` + `subgroupAdd` [`LAYERNORM_MOD_ROWS`] for `n % 4 == 0` and 4-aligned mod offsets
+/// on 32-lane subgroup GPUs: replaces the 8-barrier reduction tree with a single barrier.
+pub(in crate::chain) const LAYERNORM_MOD_ROWS4_SG: &str = r#"
+@group(0) @binding(0) var<storage, read> x4: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> mods4: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read_write> y4: array<vec4<f32>>;
+@group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
+var<workgroup> wpart: array<f32, 8>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32, @builtin(subgroup_invocation_id) lane: u32, @builtin(subgroup_id) sgi: u32) {
+    let n = p[0].x;
+    let n4 = n / 4u;
+    let r = wg.x + wg.y * 65535u;
+    if (r >= p[1].x) { return; }
+    let at = r * n4;
+    let mode = p[1].y & 3u;
+    let second4 = select(0u, (p[1].y >> 2u) / 4u, r < p[1].z || r >= p[1].w);
+    let scale4 = second4 + p[0].z / 4u;
+    let shifted = p[0].w != 0xffffffffu;
+    let shift4 = select(0u, second4 + p[0].w / 4u, shifted);
+    var mean = 0.0;
+    if (mode == 2u) {
+        var s = vec4<f32>(0.0);
+        for (var i = li; i < n4; i += 256u) { s += x4[at + i]; }
+        let ws = subgroupAdd(s.x + s.y + s.z + s.w);
+        if (lane == 0u) { wpart[sgi] = ws; }
+        workgroupBarrier();
+        let total = ((wpart[0] + wpart[1]) + (wpart[2] + wpart[3])) + ((wpart[4] + wpart[5]) + (wpart[6] + wpart[7]));
+        mean = total / f32(n);
+    }
+    var inv = 1.0;
+    if (mode != 0u) {
+        var q = vec4<f32>(0.0);
+        let mv = vec4<f32>(mean);
+        for (var i = li; i < n4; i += 256u) {
+            let d = x4[at + i] - mv;
+            q += d * d;
+        }
+        let wq = subgroupAdd(q.x + q.y + q.z + q.w);
+        if (lane == 0u) { wpart[sgi] = wq; }
+        workgroupBarrier();
+        let total = ((wpart[0] + wpart[1]) + (wpart[2] + wpart[3])) + ((wpart[4] + wpart[5]) + (wpart[6] + wpart[7]));
+        inv = 1.0 / sqrt(total / f32(n) + bitcast<f32>(p[0].y));
+    }
+    let mv = vec4<f32>(mean);
+    for (var i = li; i < n4; i += 256u) {
+        var v = (x4[at + i] - mv) * inv * (vec4<f32>(1.0) + mods4[scale4 + i]);
+        if (shifted) { v += mods4[shift4 + i]; }
+        y4[at + i] = v;
+    }
+}
+"#;
+
+/// Fused [`LAYERNORM_MOD_ROWS4_SG`] writing directly into tiled FP16 `X_F16_TILED` layout (`n % 32 == 0`,
+/// 4-aligned mod offsets, 32-lane subgroup GPUs): eliminates both the FP32 intermediate write/read and
+/// `chain-x-f16-tiled`, zeroing padding rows `rows..padded` inline.
+/// `p[0]`: `[n, eps.to_bits(), scale_at, shift_at_or_MAX]`; `p[1]`: `[rows, mode, padded, 0]`.
+pub(in crate::chain) const LAYERNORM_MOD_X16_ROWS4_SG: &str = r#"
+@group(0) @binding(0) var<storage, read> x4: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> mods4: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read_write> q2: array<vec2<u32>>;
+@group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
+var<workgroup> wpart: array<f32, 8>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32, @builtin(subgroup_invocation_id) lane: u32, @builtin(subgroup_id) sgi: u32) {
+    let n = p[0].x;
+    let n4 = n / 4u;
+    let rows = p[1].x;
+    let padded = p[1].z;
+    let r = wg.x + wg.y * 65535u;
+    if (r >= padded) { return; }
+    if (r >= rows) {
+        for (var i = li; i < n4; i += 256u) {
+            q2[((i >> 3u) * padded + r) * 8u + (i & 7u)] = vec2<u32>(0u, 0u);
+        }
+        return;
+    }
+    let at = r * n4;
+    let mode = p[1].y & 3u;
+    let scale4 = p[0].z / 4u;
+    let shifted = p[0].w != 0xffffffffu;
+    let shift4 = select(0u, p[0].w / 4u, shifted);
+    var mean = 0.0;
+    if (mode == 2u) {
+        var s = vec4<f32>(0.0);
+        for (var i = li; i < n4; i += 256u) { s += x4[at + i]; }
+        let ws = subgroupAdd(s.x + s.y + s.z + s.w);
+        if (lane == 0u) { wpart[sgi] = ws; }
+        workgroupBarrier();
+        let total = ((wpart[0] + wpart[1]) + (wpart[2] + wpart[3])) + ((wpart[4] + wpart[5]) + (wpart[6] + wpart[7]));
+        mean = total / f32(n);
+    }
+    var inv = 1.0;
+    if (mode != 0u) {
+        var q = vec4<f32>(0.0);
+        let mv = vec4<f32>(mean);
+        for (var i = li; i < n4; i += 256u) {
+            let d = x4[at + i] - mv;
+            q += d * d;
+        }
+        let wq = subgroupAdd(q.x + q.y + q.z + q.w);
+        if (lane == 0u) { wpart[sgi] = wq; }
+        workgroupBarrier();
+        let total = ((wpart[0] + wpart[1]) + (wpart[2] + wpart[3])) + ((wpart[4] + wpart[5]) + (wpart[6] + wpart[7]));
+        inv = 1.0 / sqrt(total / f32(n) + bitcast<f32>(p[0].y));
+    }
+    let mv = vec4<f32>(mean);
+    for (var i = li; i < n4; i += 256u) {
+        var v = (x4[at + i] - mv) * inv * (vec4<f32>(1.0) + mods4[scale4 + i]);
+        if (shifted) { v += mods4[shift4 + i]; }
+        q2[((i >> 3u) * padded + r) * 8u + (i & 7u)] = vec2<u32>(pack2x16float(v.xy), pack2x16float(v.zw));
+    }
+}
+"#;
+
+/// Fused `x[r, i] += rmsnorm(y[r], eps)[i] * mods[gate_at + i]` (`n % 4 == 0`, `gate_at % 4 == 0`,
+/// 32-lane subgroup GPUs): eliminates the intermediate `norm_out` write/read and merges 2 dispatches into 1.
+/// `p[0]`: `n`, `eps.to_bits()`, `gate_at / 4`, `rows`.
+pub(in crate::chain) const RMSNORM_ADD_GATED_ROWS4_SG: &str = r#"
+@group(0) @binding(0) var<storage, read> yv: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> mods4: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read_write> x4: array<vec4<f32>>;
+@group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
+var<workgroup> wpart: array<f32, 8>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32, @builtin(subgroup_invocation_id) lane: u32, @builtin(subgroup_id) sgi: u32) {
+    let n = p[0].x;
+    let n4 = n / 4u;
+    let r = wg.x + wg.y * 65535u;
+    if (r >= p[0].w) { return; }
+    let at = r * n4;
+    let g4 = p[0].z;
+    var s = vec4<f32>(0.0);
+    for (var i = li; i < n4; i += 256u) {
+        let v = yv[at + i];
+        s += v * v;
+    }
+    let ws = subgroupAdd(s.x + s.y + s.z + s.w);
+    if (lane == 0u) { wpart[sgi] = ws; }
+    workgroupBarrier();
+    let total = ((wpart[0] + wpart[1]) + (wpart[2] + wpart[3])) + ((wpart[4] + wpart[5]) + (wpart[6] + wpart[7]));
+    let inv = 1.0 / sqrt(total / f32(n) + bitcast<f32>(p[0].y));
+    for (var i = li; i < n4; i += 256u) {
+        x4[at + i] = x4[at + i] + yv[at + i] * inv * mods4[g4 + i];
+    }
+}
+"#;
+
+/// Fused DiT QKV preparation for `head_dim = 128` on 32-lane subgroup GPUs (0 barriers, 0 shared memory):
+/// 1 subgroup per head (8 heads/workgroup), 4 elements per lane (`vec4<f32>`). Splits fused `qkv`,
+/// applies per-head RMSNorm to Q & K, optionally saves unrotated packed-f16 K (`flags & 2`), applies
+/// NeoX RoPE (`subgroupShuffleXor(..., 16u)`) and optional `r_embed` bias (`flags & 1`), writes
+/// packed-f16 `q16` (zeroing padding rows `rows..rows_pad`), writes rotated K + V as packed f16 directly
+/// into `kv_buf` at `kv_row_off`, and optionally mirrors V into `v_ring_row_off` (`flags & 4`).
+/// `p[0]`: `[rows, heads, kv_row_off, rows_pad]`; `p[1]`: `[flags, eps.to_bits(), v_ring_row_off, 0]`.
+pub(in crate::chain) const QKV_NORM_ROPE_BIAS_KV_HALVED_128_SG: &str = r#"
+@group(0) @binding(0) var<storage, read> qkv: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> q_norm: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> k_norm: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> rope: array<vec2<f32>>;
+@group(0) @binding(4) var<storage, read> r_embed: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read_write> k_save: array<vec2<u32>>;
+@group(0) @binding(6) var<storage, read_write> q16: array<vec2<u32>>;
+@group(0) @binding(7) var<storage, read_write> kv_buf: array<vec2<u32>>;
+@group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(subgroup_invocation_id) lane: u32, @builtin(subgroup_id) sgi: u32) {
+    let rows = p[0].x;
+    let heads = p[0].y;
+    let kv_row_off = p[0].z;
+    let rows_pad = p[0].w;
+    let flags = p[1].x;
+    let eps = bitcast<f32>(p[1].y);
+    let v_ring_off = p[1].z;
+    let head = wg.x * 8u + sgi;
+    let r = wg.y;
+    if (head >= heads || r >= rows_pad) { return; }
+    let h32 = heads * 32u;
+    let head_off = head * 32u + lane;
+    if (r >= rows) {
+        q16[r * h32 + head_off] = vec2<u32>(0u, 0u);
+        return;
+    }
+    let qkv_base = r * 3u * h32;
+    let q_raw = qkv[qkv_base + head_off];
+    let q_sq = subgroupAdd(dot(q_raw, q_raw));
+    let qn = q_raw * (1.0 / sqrt(q_sq / 128.0 + eps)) * q_norm[lane];
+
+    let k_raw = qkv[qkv_base + h32 + head_off];
+    let k_sq = subgroupAdd(dot(k_raw, k_raw));
+    let kn = k_raw * (1.0 / sqrt(k_sq / 128.0 + eps)) * k_norm[lane];
+    if ((flags & 2u) != 0u) {
+        k_save[r * h32 + head_off] = vec2<u32>(pack2x16float(kn.xy), pack2x16float(kn.zw));
+    }
+
+    let pair0 = r * 64u + (lane & 15u) * 4u;
+    let sc0 = rope[pair0];
+    let sc1 = rope[pair0 + 1u];
+    let sc2 = rope[pair0 + 2u];
+    let sc3 = rope[pair0 + 3u];
+    let s = vec4<f32>(sc0.x, sc1.x, sc2.x, sc3.x);
+    let c = vec4<f32>(sc0.y, sc1.y, sc2.y, sc3.y);
+
+    let q_other = subgroupShuffleXor(qn, 16u);
+    let k_other = subgroupShuffleXor(kn, 16u);
+    var qr = select(q_other * s + qn * c, qn * c - q_other * s, lane < 16u);
+    var kr = select(k_other * s + kn * c, kn * c - k_other * s, lane < 16u);
+    if ((flags & 1u) != 0u) {
+        let rb = r_embed[head_off];
+        qr += rb;
+        kr += rb;
+    }
+    q16[r * h32 + head_off] = vec2<u32>(pack2x16float(qr.xy), pack2x16float(qr.zw));
+    let kv_row = (kv_row_off + r) * 2u * h32;
+    kv_buf[kv_row + head_off] = vec2<u32>(pack2x16float(kr.xy), pack2x16float(kr.zw));
+    let vv = qkv[qkv_base + 2u * h32 + head_off];
+    let vp = vec2<u32>(pack2x16float(vv.xy), pack2x16float(vv.zw));
+    kv_buf[kv_row + h32 + head_off] = vp;
+    if ((flags & 4u) != 0u) {
+        kv_buf[(v_ring_off + r) * 2u * h32 + h32 + head_off] = vp;
+    }
+}
+"#;
+
+/// Fused unhalve + NeoX RoPE + optional `r_embed` bias + packed-f16 K store into `kv_buf` (`head_dim = 128`,
+/// 0 barriers, 0 shared memory): re-rotates cached unrotated FP16 history K directly into `kv_buf`.
+/// `p[0]`: `[rows, heads, rope_row_off, dst_row_off]`; `p[1]`: `[has_bias, 0, 0, 0]`.
+pub(in crate::chain) const UNHALVE_ROPE_BIAS_STORE_KV_HALVED_128_SG: &str = r#"
+@group(0) @binding(0) var<storage, read> src_k: array<vec2<u32>>;
+@group(0) @binding(1) var<storage, read> rope: array<vec2<f32>>;
+@group(0) @binding(2) var<storage, read> r_embed: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read_write> kv_buf: array<vec2<u32>>;
+@group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(subgroup_invocation_id) lane: u32, @builtin(subgroup_id) sgi: u32) {
+    let rows = p[0].x;
+    let heads = p[0].y;
+    let rope_row_off = p[0].z;
+    let dst_row_off = p[0].w;
+    let has_bias = p[1].x;
+    let head = wg.x * 8u + sgi;
+    let r = wg.y;
+    if (head >= heads || r >= rows) { return; }
+    let h32 = heads * 32u;
+    let head_off = head * 32u + lane;
+    let pk = src_k[r * h32 + head_off];
+    let kn = vec4<f32>(unpack2x16float(pk.x), unpack2x16float(pk.y));
+    let pair0 = (rope_row_off + r) * 64u + (lane & 15u) * 4u;
+    let sc0 = rope[pair0];
+    let sc1 = rope[pair0 + 1u];
+    let sc2 = rope[pair0 + 2u];
+    let sc3 = rope[pair0 + 3u];
+    let s = vec4<f32>(sc0.x, sc1.x, sc2.x, sc3.x);
+    let c = vec4<f32>(sc0.y, sc1.y, sc2.y, sc3.y);
+    let k_other = subgroupShuffleXor(kn, 16u);
+    var kr = select(k_other * s + kn * c, kn * c - k_other * s, lane < 16u);
+    if (has_bias != 0u) {
+        kr += r_embed[head_off];
+    }
+    kv_buf[(dst_row_off + r) * 2u * h32 + head_off] = vec2<u32>(pack2x16float(kr.xy), pack2x16float(kr.zw));
+}
+"#;
+
 /// `y[i] *= 2 sigmoid(logits[i / p[0].x])` for `i < p[0].y` (`p[0].x` a head's width): a gated attention's heads.
 /// [`ChainRecorder::group_norm_rows`]'s sums: a workgroup a (group, 256 pixels), each thread a pixel's values of the
 /// group (their sum and their squares' less the group's first value: sums of what is near zero keep their digits),
@@ -607,8 +875,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
-/// [`ChainRecorder::shuffle_up_add_rows`]: `y` (`[2h * 2w, cout]`) gets `x` (`[h * w, cin]`) shuffled up. `p[0]`:
-/// cin, cout, ft, repeats; `p[1]`: h, w.
+/// [`ChainRecorder::shuffle_up_add_rows`] / [`ChainRecorder::shuffle_up_add_rows_slot`]: `y` (`[2h * 2w, cout]`)
+/// gets `x` (`[h * w, cin]`) shuffled up for temporal slot `t_slot`. `p[0]`: cin, cout, ft, repeats; `p[1]`: h, w, t_slot.
 pub(in crate::chain) const SHUFFLE_UP_ADD_ROWS: &str = r#"
 @group(0) @binding(0) var<storage, read> x: array<f32>;
 @group(0) @binding(6) var<storage, read_write> y: array<f32>;
@@ -622,6 +890,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let repeats = p[0].w;
     let h = p[1].x;
     let w = p[1].y;
+    let t_slot = p[1].z;
     let i = id.x + id.y * 16776960u;
     if (i >= 4u * h * w * cout) { return; }
     let co = i % cout;
@@ -630,8 +899,67 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let oy = px / (2u * w);
     let a = oy % 2u;
     let b = ox % 2u;
-    let ci = (4u * co * ft + 4u * (ft - 1u) + 2u * a + b) / repeats;
+    let ci = (4u * co * ft + 4u * t_slot + 2u * a + b) / repeats;
     y[i] += x[((oy / 2u) * w + ox / 2u) * cin + ci];
+}
+"#;
+
+/// Batched [`SHUFFLE_UP_ADD_ROWS`] across `frames` input frames (`x`: `[frames, h, w, cin]`,
+/// `y`: `[frames * ft, 2*h, 2*w, cout]`): adds all temporal slots `0..ft` in one dispatch.
+/// `p[0]`: `[cin, cout, ft, repeats]`; `p[1]`: `[h, w, frames, 0]`.
+pub(in crate::chain) const SHUFFLE_UP_ADD_ROWS_BATCHED: &str = r#"
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(6) var<storage, read_write> y: array<f32>;
+@group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let cin = p[0].x;
+    let cout = p[0].y;
+    let ft = p[0].z;
+    let repeats = p[0].w;
+    let h = p[1].x;
+    let w = p[1].y;
+    let frames = p[1].z;
+    let out_plane = 4u * h * w;
+    let i = id.x + id.y * 16776960u;
+    if (i >= frames * ft * out_plane * cout) { return; }
+    let co = i % cout;
+    let px = i / cout;
+    let out_f = px / out_plane;
+    let op = px % out_plane;
+    let in_f = out_f / ft;
+    let t_slot = out_f % ft;
+    let ox = op % (2u * w);
+    let oy = op / (2u * w);
+    let a = oy % 2u;
+    let b = ox % 2u;
+    let ci = (4u * co * ft + 4u * t_slot + 2u * a + b) / repeats;
+    y[i] += x[((in_f * h + oy / 2u) * w + ox / 2u) * cin + ci];
+}
+"#;
+
+/// Temporal 2x channel-to-frame deinterleave: `x` (`[frames, rows, 2*c]`) -> `y` (`[2*frames, rows, c]`).
+/// `p[0]`: `[frames, rows, c, 0]`.
+pub(in crate::chain) const DEINTERLEAVE_TIME2_ROWS: &str = r#"
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(6) var<storage, read_write> y: array<f32>;
+@group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let frames = p[0].x;
+    let rows = p[0].y;
+    let c = p[0].z;
+    let i = id.x + id.y * 16776960u;
+    if (i >= 2u * frames * rows * c) { return; }
+    let ch = i % c;
+    let rem = i / c;
+    let r = rem % rows;
+    let out_f = rem / rows;
+    let fi = out_f >> 1u;
+    let slot = out_f & 1u;
+    y[i] = x[(fi * rows + r) * 2u * c + slot * c + ch];
 }
 "#;
 

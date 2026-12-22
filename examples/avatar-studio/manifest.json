@@ -1,0 +1,34 @@
+{
+  "engine": 2,
+  "id": "oaiy-avatar-studio",
+  "name": "OAIY Avatar Studio",
+  "version": "2.2.0",
+  "description": "Create, preview, speak with, and website-embed Zero-GPU transparent talking avatars powered by LongCat 1.6, Vidu-S3, OAIYAVM1 micro-models, and tts.computer neural voice.",
+  "main": "index.html",
+  "icon": "icon.svg",
+  "files": {
+    "ui": ["index.html", "embed/index.html"],
+    "logic": [
+      "transport.js",
+      "pack-actions.js",
+      "audio-player.js",
+      "pack-player.js",
+      "speech-motion.js",
+      "speech-blink.js",
+      "avatar-micro-player.js",
+      "tts-engine.js",
+      "embed/oaiy-avatar-embed.js",
+      "app.js",
+      "tts/tts.js"
+    ],
+    "assets": [
+      "style.css",
+      "icon.svg",
+      "tts/LICENSE",
+      "tts/tts.wasm",
+      "tts/overlays/neural.ttsn",
+      "tts/overlays/female.ttso",
+      "tts/overlays/male.ttso"
+    ]
+  }
+}

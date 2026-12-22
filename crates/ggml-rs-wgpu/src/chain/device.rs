@@ -224,6 +224,14 @@ impl DeviceChain for WgpuBackend {
         self.attention_halves(n_h, n_kv, head_dim) && attention_group_wide_for(g, head_dim, self.gpu.limits.max_compute_workgroup_storage_size)
     }
 
+    fn x16_tiled_words(&self, rows: usize, k: usize) -> usize {
+        if rows > 0 && k > 0 && k % 32 == 0 && self.gpu.coop16() && self.gpu.subgroups32() {
+            crate::quant::shaders::x_f16_tiled_words(rows, k)
+        } else {
+            0
+        }
+    }
+
     fn attention_halves(&self, n_h: usize, n_kv: usize, head_dim: usize) -> bool {
         // (OAIY_ATTENTION_F32: a step's attention over the cache as it is)
         static F32: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

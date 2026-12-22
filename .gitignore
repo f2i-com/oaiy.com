@@ -35,4 +35,7 @@ desktop.ini
 # OAIY: per-machine configuration & staged plugin binaries/zips
 /oaiy-studio.json
 /plugins/*/*.exe
+/plugins/avatar/ui/
+/plugins/avatar/src/target/
+/plugins/avatar/src/oaiy-avatar-worker/src/landmarks/face_landmarks_detector.tflite
 /dist/

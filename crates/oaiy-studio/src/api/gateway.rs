@@ -1016,9 +1016,37 @@ fn multipart(req: &Request) -> bool {
     req.header("content-type").is_some_and(|c| c.to_ascii_lowercase().starts_with("multipart/form-data"))
 }
 
-/// OpenAI audio.speech: speak `input` in a saved or described voice, wait,
-/// and answer with the audio itself (converted by FFmpeg as asked).
+/// OpenAI audio.speech: speak `input` in a saved, cloned, or described voice.
+/// When `response_format: "pcm"` at `speed: 1.0` on Qwen3-TTS (and not a music model), streams raw
+/// 24 kHz 16-bit mono LE PCM over HTTP `Transfer-Encoding: chunked` directly from the persistent
+/// warm `--serve-tts` WebGPU worker (first audio in ~200 ms, cancelling immediately if the client
+/// disconnects — borrowing `oaiy-voice`'s streaming architecture). Otherwise falls back to the
+/// standard job queue + FFmpeg conversion.
 fn speech_openai(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream) -> io::Result<bool> {
+    if req.method == "POST" {
+        if let Ok(body) = parse_body(req) {
+            let format = body.get("response_format").and_then(Json::as_str).unwrap_or("mp3");
+            let speed = match body.get("speed") {
+                None | Some(Json::Null) => Some(1.0),
+                Some(v) => v.as_f64().filter(|s| (0.25..=4.0).contains(s)),
+            };
+            let cfg = studio.config();
+            let music = crate::media::music::names_music_model(&cfg, &body);
+            let input = body
+                .get("input")
+                .or_else(|| body.get("text"))
+                .and_then(Json::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if format == "pcm" && speed == Some(1.0) && !music {
+                if let Some(text) = input {
+                    if let Some(handled) = stream_speech_pcm_http(studio, &body, text, w)? {
+                        return Ok(handled);
+                    }
+                }
+            }
+        }
+    }
     // (the connection asking, whose hanging up cancels the job: the GPU is not held for a clip nobody will take)
     let caller = w.try_clone().ok();
     match speech_audio(studio, req, caller.as_ref()) {
@@ -1027,6 +1055,79 @@ fn speech_openai(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream) -> io::
             Ok(true)
         }
         Err(e) => send(w, Err(e)),
+    }
+}
+
+/// Stream 24 kHz mono signed-16-bit LE PCM over HTTP/1.1 chunked transfer encoding straight from
+/// `TtsStreamManager::stream_qwen_tts_pcm` (`oaiy-media --serve-tts`).
+/// Returns `Ok(None)` if the active speech model is not Qwen3-TTS so `speech_openai` falls back.
+fn stream_speech_pcm_http(
+    studio: &Arc<Studio>,
+    body: &Json,
+    text: &str,
+    w: &mut TcpStream,
+) -> io::Result<Option<bool>> {
+    use std::io::Write as _;
+    const SPEECH_RATE: usize = 24_000;
+    let started = std::time::Instant::now();
+    let mut streaming = false;
+    let mut gone_writing = false;
+    let mut first: Option<Duration> = None;
+
+    let Some(res) = studio.tts_stream.stream_qwen_tts_pcm(studio, body, text, |pcm_bytes| {
+        if gone_writing || pcm_bytes.is_empty() {
+            return !gone_writing;
+        }
+        let sent = (|| -> io::Result<()> {
+            if !streaming {
+                write!(
+                    w,
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nX-Sample-Rate: {SPEECH_RATE}\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
+                )?;
+                streaming = true;
+                first = Some(started.elapsed());
+            }
+            write!(w, "{:x}\r\n", pcm_bytes.len())?;
+            w.write_all(pcm_bytes)?;
+            w.write_all(b"\r\n")?;
+            w.flush()
+        })();
+        gone_writing = sent.is_err();
+        !gone_writing
+    }) else {
+        return Ok(None);
+    };
+
+    if gone_writing {
+        studio.log.push("speech stream: client disconnected mid-stream; cancelled TTS");
+        return Ok(Some(false));
+    }
+    match (streaming, res) {
+        (false, Err((status, msg))) => Ok(Some(send(w, Err(fail(status, msg)))?)),
+        (true, Err((_, msg))) => {
+            // Partial chunked stream already sent: close without terminating chunk so client sees truncation.
+            studio.log.push(format!("speech stream failed mid-stream: {msg}"));
+            Ok(Some(false))
+        }
+        (streaming, Ok(_)) => {
+            if !streaming {
+                write!(
+                    w,
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nX-Sample-Rate: {SPEECH_RATE}\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
+                )?;
+            }
+            w.write_all(b"0\r\n\r\n")?;
+            w.flush()?;
+            if let Some(fa) = first {
+                studio.log.push(format!(
+                    "speech stream: {} chars, first audio {:.0}ms, total {:.0}ms",
+                    text.len(),
+                    fa.as_secs_f64() * 1e3,
+                    started.elapsed().as_secs_f64() * 1e3
+                ));
+            }
+            Ok(Some(true))
+        }
     }
 }
 

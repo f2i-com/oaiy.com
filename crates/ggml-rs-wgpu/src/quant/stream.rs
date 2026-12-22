@@ -130,9 +130,9 @@ impl WgpuBackend {
     /// where the budget has no room for it on the card and the host's memory has (its reserve kept): counted as
     /// [`Self::streamed`]. None otherwise (it stays in the file, for the CPU).
     pub(crate) fn upload_to_host(&self, bytes: &[u8], row_bytes: usize, dtype: GgmlType, shape: &[usize]) -> Option<QuantizedTensor> {
-        // (only with OAIY_STREAM_PIN=1: from its file is as fast for a prompt, faster for a step, and takes no memory
-        // of the system's for itself)
-        if !streaming_on() || !std::env::var("OAIY_STREAM_PIN").is_ok_and(|v| v == "1") {
+        // (only with `with_pin_overflow(true)` or `OAIY_STREAM_PIN=1`: from its file is as fast for a prompt,
+        // faster for a step, and takes no memory of the system's for itself)
+        if !streaming_on() || (!self.pin_overflow && !std::env::var("OAIY_STREAM_PIN").is_ok_and(|v| v == "1")) {
             return None;
         }
         self.pin_to_host(bytes, row_bytes, dtype, shape)

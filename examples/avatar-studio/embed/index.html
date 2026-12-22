@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OAIY Talking Avatar Embed</title>
+  <script type="module" src="./oaiy-avatar-embed.js"></script>
+  <style>
+    html, body {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      background: transparent;
+      display: grid;
+      place-items: center;
+    }
+    oaiy-avatar {
+      width: 100%;
+      height: 100%;
+      border-radius: 0;
+    }
+  </style>
+</head>
+<body>
+  <oaiy-avatar id="avatar"></oaiy-avatar>
+  <script type="module">
+    const q = new URLSearchParams(location.search);
+    const av = document.getElementById("avatar");
+
+    const packId = q.get("pack_id") || "";
+    const format = (q.get("format") || "avpack").toLowerCase();
+    const packUrl = q.get("pack") || (packId && format !== "avm" ? `/v1/avatars/packs/${encodeURIComponent(packId)}/bundle` : "");
+    const microUrl = q.get("micro") || (packId && format === "avm" ? `/v1/avatars/packs/${encodeURIComponent(packId)}/micro-model` : "");
+    const imageUrl = q.get("image") || "";
+
+    av.setAttribute("tts-base", q.get("tts_base") || "../tts");
+    av.setAttribute("background", q.get("bg") || "transparent");
+    av.setAttribute("voice-gender", q.get("gender") || "female");
+    av.setAttribute("voice-mode", q.get("mode") || "neural");
+    if (q.get("speed")) av.setAttribute("voice-speed", q.get("speed"));
+    if (q.get("expr")) av.setAttribute("voice-expressiveness", q.get("expr"));
+    av.setAttribute("controls", q.get("controls") ?? "true");
+    av.setAttribute(
+      "greeting",
+      q.get("greeting") || "Hello! I run 100% locally in your browser with tts.computer! [laugh]"
+    );
+
+    if (microUrl) av.setAttribute("micro-model", microUrl);
+    else if (packUrl) av.setAttribute("pack", packUrl);
+    else if (imageUrl) av.setAttribute("image", imageUrl);
+
+    const post = (type, detail = {}) => {
+      try {
+        window.parent?.postMessage({ type, ...detail }, "*");
+      } catch {}
+    };
+    av.addEventListener("oaiy-ready", (e) => post("oaiy:ready", e.detail));
+    av.addEventListener("oaiy-speakstart", (e) => post("oaiy:speakstart", e.detail));
+    av.addEventListener("oaiy-speakend", (e) => post("oaiy:speakend", e.detail));
+    av.addEventListener("oaiy-error", (e) => post("oaiy:error", e.detail));
+
+    window.addEventListener("message", async (ev) => {
+      if (ev.source !== window.parent) return;
+      const msg = ev?.data;
+      if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return;
+      try {
+        if (msg.type === "oaiy:preview" && q.has("preview_id") && msg.bytes instanceof ArrayBuffer) {
+          if (format === "avm") await av.loadMicroModel(msg.bytes);
+          else await av.loadPack(msg.bytes);
+        } else if (msg.type === "oaiy:speak" && msg.text) {
+          await av.speak(msg.text, msg.voice || {});
+        } else if (msg.type === "oaiy:stop") {
+          av.stop();
+        } else if (msg.type === "oaiy:setBackground" && msg.background) {
+          await av.setBackground(msg.background);
+        } else if (msg.type === "oaiy:setVoice") {
+          av.setVoice(msg);
+        } else if (msg.type === "oaiy:setMuted") {
+          av.setMuted(Boolean(msg.muted));
+        }
+      } catch (err) {
+        post("oaiy:error", { message: err?.message || String(err) });
+      }
+    });
+  </script>
+</body>
+</html>

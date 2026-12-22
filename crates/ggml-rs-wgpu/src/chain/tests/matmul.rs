@@ -1286,3 +1286,216 @@ fn ranged_matmuls_handle_normal_and_huge_strided_outliers() {
         }
     }
 }
+
+/// Verifies:
+/// 1. Subgroup-shared `unpack4x8unorm`+`fma` `Q4_0` tensor-core matmul (`coop_tiled_q4_0_sg`)
+///    matches reference `f32` `Q4_0` matmul across exact-tile, edge-tile, and `k = 4096` shapes.
+/// 2. Fused `x16` producers (`norm_mod_x16_rows`, `silu_mul_split_x16_rows`,
+///    `attention_rows_full_halved_q16_x16`) + `matmul_rows_x16` match unfused chains bit-for-bit.
+/// 3. Batched LightVAE ops (`conv2d_batched_rows`, `shuffle_up_add_rows_batched`,
+///    `deinterleave_time2_rows`) match per-frame loops with zero cross-frame bleed.
+#[test]
+fn q4_0_coop_sg_fused_x16_and_batched_vae_ops_match_reference() {
+    let Ok(b) = WgpuBackend::new(Some(2 << 30)) else { return };
+    if !b.gpu.coop16() || !b.gpu.subgroups32() {
+        return;
+    }
+    let make_q4_0 = |n: usize, k: usize, seed: u32| -> QuantizedTensor {
+        let mut next = rng(seed);
+        let blocks = n * (k / 32);
+        let mut raw = vec![0u8; blocks * 18];
+        for blk in raw.chunks_exact_mut(18) {
+            let d = half::f16::from_f32(0.015 + next().abs() * 0.03).to_bits().to_le_bytes();
+            blk[0] = d[0];
+            blk[1] = d[1];
+            for byte in &mut blk[2..18] {
+                *byte = ((next() + 1.0) * 127.5).clamp(0.0, 255.0) as u8;
+            }
+        }
+        ggml_rs::Backend::to_device_quant(&b, QuantizedTensor::from_bytes_cpu(raw, vec![n, k], GgmlType::Q4_0))
+    };
+
+    // 1. Q4_0 coop_sg vs F32 reference
+    for (n, k, m) in [(256usize, 512usize, 128usize), (170, 512, 135), (128, 4096, 140)] {
+        let mut next = rng((n * 13 + k * 7 + m * 3) as u32);
+        let w = make_q4_0(n, k, (n * 17 + k) as u32);
+        let xs: Vec<f32> = (0..m * k).map(|_| next()).collect();
+        let (x, y_ref, y_sg) = (b.vec(m * k), b.vec(m * n), b.vec(m * n));
+        DeviceChain::upload(&b, &x, &xs);
+
+        let mut rec = Recorder::new(&b);
+        rec.matmul_rows_f32(&w, &x, &y_ref, m);
+        rec.read(&y_ref);
+        let want = Box::new(rec).finish().pop().unwrap();
+
+        let mut rec = Recorder::new(&b);
+        assert!(rec.matmul_rows_coop(&w, &x, &y_sg, m));
+        rec.read(&y_sg);
+        let got = Box::new(rec).finish().pop().unwrap();
+
+        let rms = (want.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / want.len() as f64).sqrt();
+        let dot: f64 = got.iter().zip(&want).map(|(a, e)| *a as f64 * *e as f64).sum();
+        let norm = |v: &[f32]| v.iter().map(|a| (*a as f64).powi(2)).sum::<f64>().sqrt();
+        let cos = dot / (norm(&got) * norm(&want));
+        let rel_rms = (got.iter().zip(&want).map(|(a, e)| ((*a - *e) as f64).powi(2)).sum::<f64>() / want.len() as f64).sqrt() / rms;
+        assert!(got.iter().all(|v| v.is_finite()) && cos > 0.9999 && rel_rms < 5e-3, "Q4_0 [{n},{k}]x{m}: cos={cos} rel_rms={rel_rms}");
+    }
+
+    // 2. Fused norm_mod_x16 + matmul_rows_x16 AND silu_mul_split_x16 + matmul_rows_x16
+    for (rows, n, k) in [(25usize, 256usize, 512usize), (135, 256, 512)] {
+        let mut next = rng((rows * 29 + k) as u32);
+        let w = make_q4_0(n, k, 901 + rows as u32);
+        let xv: Vec<f32> = (0..rows * k).map(|_| next()).collect();
+        let mods_v: Vec<f32> = (0..2 * k).map(|_| next() * 0.25).collect();
+        let (x, mods) = (b.vec(xv.len()), b.vec(mods_v.len()));
+        DeviceChain::upload(&b, &x, &xv);
+        DeviceChain::upload(&b, &mods, &mods_v);
+
+        let x_norm = b.vec(rows * k);
+        let x16 = b.vec(b.x16_tiled_words(rows, k));
+        let (y_ref, y_fused) = (b.vec(rows * n), b.vec(rows * n));
+        let mut rec = b.begin();
+        rec.norm_mod_rows(&x, &x_norm, rows, k, &mods, 0, Some(k), ggml_rs::RowNorm::Rms, 1e-6);
+        rec.matmul_rows(&w, &x_norm, &y_ref, rows);
+        assert!(rec.norm_mod_x16_rows(&x, &x16, rows, k, &mods, 0, Some(k), ggml_rs::RowNorm::Rms, 1e-6));
+        assert!(rec.matmul_rows_x16(&w, &x16, &y_fused, rows));
+        rec.read(&y_ref);
+        rec.read(&y_fused);
+        let out = rec.finish();
+        assert_eq!(out[0].iter().map(|v| v.to_bits()).collect::<Vec<_>>(), out[1].iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "norm_mod_x16 + matmul_rows_x16 mismatch for rows={rows}");
+
+        // SwiGLU x16
+        let fused_v: Vec<f32> = (0..rows * 2 * k).map(|_| next()).collect();
+        let fused = b.vec(fused_v.len());
+        DeviceChain::upload(&b, &fused, &fused_v);
+        let act = b.vec(rows * k);
+        let mut rec = b.begin();
+        rec.silu_mul_split_rows(&fused, &act, rows);
+        rec.matmul_rows(&w, &act, &y_ref, rows);
+        assert!(rec.silu_mul_split_x16_rows(&fused, &x16, rows, k));
+        assert!(rec.matmul_rows_x16(&w, &x16, &y_fused, rows));
+        rec.read(&y_ref);
+        rec.read(&y_fused);
+        let out = rec.finish();
+        assert_eq!(out[0].iter().map(|v| v.to_bits()).collect::<Vec<_>>(), out[1].iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "silu_mul_split_x16 + matmul_rows_x16 mismatch for rows={rows}");
+    }
+
+    // 3. Fused attention_rows_full_halved_q16_x16 + matmul_rows_x16 vs unfused
+    for rows in [25usize, 70usize, 140usize] {
+        let (heads, hd, kv_len) = (4usize, 128usize, 200usize);
+        let h = heads * hd; // 512
+        let mut next = rng(400 + rows as u32);
+        let w = make_q4_0(256, h, 450 + rows as u32);
+        let rp = rows.div_ceil(64) * 64;
+        let kp = kv_len.div_ceil(128) * 128;
+        let pack_h = |vals: &[f32]| -> Vec<f32> {
+            vals.chunks_exact(2)
+                .map(|p| f32::from_bits(half::f16::from_f32(p[0]).to_bits() as u32 | ((half::f16::from_f32(p[1]).to_bits() as u32) << 16)))
+                .collect()
+        };
+        let mut qv = vec![0.0f32; rp * h];
+        for v in &mut qv[..rows * h] { *v = next() * 0.5; }
+        let mut kvv = vec![0.0f32; kp * 2 * h];
+        for v in &mut kvv[..kv_len * 2 * h] { *v = next() * 0.5; }
+        let q16 = b.vec(rp * h / 2);
+        let kv16 = b.vec(kp * h);
+        DeviceChain::upload(&b, &q16, &pack_h(&qv));
+        DeviceChain::upload(&b, &kv16, &pack_h(&kvv));
+        let att_ref = b.vec(rp * h);
+        let att_scratch = b.vec(rp * h);
+        let x16_words = b.x16_tiled_words(rows, h);
+        let out_x16 = b.vec(x16_words);
+        DeviceChain::upload(&b, &out_x16, &vec![0.0f32; x16_words]);
+        let (y_ref, y_fused) = (b.vec(rows * 256), b.vec(rows * 256));
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut rec = b.begin();
+        assert!(rec.attention_rows_full_halved_q16(&q16, &kv16, &att_ref, rows, heads, heads, hd, kv_len, scale));
+        rec.matmul_rows(&w, &att_ref, &y_ref, rows);
+        assert!(rec.attention_rows_full_halved_q16_x16(&q16, &kv16, &att_scratch, &out_x16, rows, heads, heads, hd, kv_len, scale));
+        assert!(rec.matmul_rows_x16(&w, &out_x16, &y_fused, rows));
+        rec.read(&y_ref);
+        rec.read(&y_fused);
+        let out = rec.finish();
+        let max_diff = out[0].iter().zip(&out[1]).map(|(a, e)| (a - e).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff <= 1e-5, "attention_x16 + matmul_x16 rows={rows}: max_diff={max_diff}");
+    }
+
+    // 4. Batched LightVAE ops: conv2d_batched_rows, shuffle_up_add_rows_batched, deinterleave_time2_rows
+    {
+        let mut next = rng(777);
+        let (frames, h, wd, cin, cout) = (3usize, 6usize, 8usize, 32usize, 32usize);
+        let wv: Vec<f32> = (0..cout * cin * 9).map(|_| next() * 0.2).collect();
+        let bv: Vec<f32> = (0..cout).map(|_| next() * 0.1).collect();
+        let cw = b.conv_weights(&wv, cout, cin, 3).unwrap();
+        let cb = b.vec(cout);
+        DeviceChain::upload(&b, &cb, &bv);
+        let xv: Vec<f32> = (0..frames * h * wd * cin).map(|_| next()).collect();
+        let xd = b.vec(xv.len());
+        DeviceChain::upload(&b, &xd, &xv);
+        let y_batch = b.vec(frames * h * wd * cout);
+        let y_loop = b.vec(frames * h * wd * cout);
+        let f_in = b.vec(h * wd * cin);
+        let f_out = b.vec(h * wd * cout);
+        let mut rec = b.begin();
+        rec.conv2d_batched_rows(&cw, &cb, cout, cin, 3, &xd, frames, h, wd, &y_batch);
+        for fi in 0..frames {
+            rec.copy(&xd, fi * h * wd * cin, &f_in, 0, h * wd * cin);
+            rec.conv_rows(&cw, &cb, cout, cin, 3, &f_in, h, wd, &f_out);
+            rec.copy(&f_out, 0, &y_loop, fi * h * wd * cout, h * wd * cout);
+        }
+        rec.read(&y_batch);
+        rec.read(&y_loop);
+        let out = rec.finish();
+        let max_diff = out[0].iter().zip(&out[1]).map(|(a, e)| (a - e).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "conv2d_batched_rows max_diff={max_diff}");
+
+        // shuffle_up_add_rows_batched (ft = 2)
+        let (sh_cin, sh_cout, ft) = (64usize, 32usize, 2usize);
+        let sxv: Vec<f32> = (0..frames * h * wd * sh_cin).map(|_| next()).collect();
+        let init_y: Vec<f32> = (0..frames * ft * 4 * h * wd * sh_cout).map(|_| next()).collect();
+        let sx = b.vec(sxv.len());
+        let sy_batch = b.vec(init_y.len());
+        let sy_loop = b.vec(init_y.len());
+        DeviceChain::upload(&b, &sx, &sxv);
+        DeviceChain::upload(&b, &sy_batch, &init_y);
+        DeviceChain::upload(&b, &sy_loop, &init_y);
+        let bf = b.vec(h * wd * sh_cin);
+        let df = b.vec(4 * h * wd * sh_cout);
+        let mut rec = b.begin();
+        rec.shuffle_up_add_rows_batched(&sx, &sy_batch, frames, h, wd, sh_cin, sh_cout, ft);
+        for fi in 0..frames {
+            rec.copy(&sx, fi * h * wd * sh_cin, &bf, 0, h * wd * sh_cin);
+            for slot in 0..ft {
+                let di = fi * ft + slot;
+                rec.copy(&sy_loop, di * 4 * h * wd * sh_cout, &df, 0, 4 * h * wd * sh_cout);
+                rec.shuffle_up_add_rows_slot(&bf, &df, h, wd, sh_cin, sh_cout, ft, slot);
+                rec.copy(&df, 0, &sy_loop, di * 4 * h * wd * sh_cout, 4 * h * wd * sh_cout);
+            }
+        }
+        rec.read(&sy_batch);
+        rec.read(&sy_loop);
+        let out = rec.finish();
+        assert_eq!(out[0], out[1], "shuffle_up_add_rows_batched mismatch");
+
+        // deinterleave_time2_rows
+        let (dt_rows, dt_c) = (h * wd, 48usize);
+        let dv: Vec<f32> = (0..frames * dt_rows * 2 * dt_c).map(|_| next()).collect();
+        let dx = b.vec(dv.len());
+        let dy = b.vec(dv.len());
+        DeviceChain::upload(&b, &dx, &dv);
+        let mut rec = b.begin();
+        rec.deinterleave_time2_rows(&dx, &dy, frames, dt_rows, dt_c);
+        rec.read(&dy);
+        let got = rec.finish().pop().unwrap();
+        let mut want = vec![0.0f32; dv.len()];
+        for fi in 0..frames {
+            for r in 0..dt_rows {
+                for ch in 0..dt_c {
+                    want[((2 * fi) * dt_rows + r) * dt_c + ch] = dv[(fi * dt_rows + r) * 2 * dt_c + ch];
+                    want[((2 * fi + 1) * dt_rows + r) * dt_c + ch] = dv[(fi * dt_rows + r) * 2 * dt_c + dt_c + ch];
+                }
+            }
+        }
+        assert_eq!(got, want, "deinterleave_time2_rows mismatch");
+    }
+}

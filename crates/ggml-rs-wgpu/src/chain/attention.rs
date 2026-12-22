@@ -420,10 +420,20 @@ impl Recorder<'_> {
                 ["chain-attention-grouped-64-2", "chain-attention-grouped-128-2", "chain-attention-grouped-256-2"],
                 ["chain-attention-grouped-64-4", "chain-attention-grouped-128-4", "chain-attention-grouped-256-4"],
             ];
+            const FULL64_NAMES: [&str; 3] = [
+                "chain-attention-grouped-full64-128-1",
+                "chain-attention-grouped-full64-128-2",
+                "chain-attention-grouped-full64-128-4",
+            ];
             let at = match head_dim { 64 => 0, 128 => 1, _ => 2 };
-            let pipeline = self.gpu().named_pipeline(NAMES[g / 2][at], || attention_coop_grouped(head_dim, g));
+            let use_full64 = full && window.is_none() && head_dim == 128 && self.gpu().subgroups32() && full64_on();
+            let pipeline = if use_full64 {
+                self.gpu().named_pipeline(FULL64_NAMES[g / 2], || attention_coop_grouped_full64(g))
+            } else {
+                self.gpu().named_pipeline(NAMES[g / 2][at], || attention_coop_grouped(head_dim, g))
+            };
             let per = 64 / g;
-            self.dispatch_kept(&pipeline, kv16.as_ref().map_or(buffer(kv), buffer), buffer(&q16), buffer(out), &words, ((n_kv * dup) as u32, rows.div_ceil(per) as u32, 1));
+            self.dispatch_kept(&pipeline, kv16.as_ref().map_or(buffer(kv), buffer), buffer(&q16), buffer(out), &words, (rows.div_ceil(per) as u32, (n_kv * dup) as u32, 1));
             match kv16 {
                 Some(kv16) => self.att16 = Some((q16, kv16)),
                 // (the next layer's queries in it again)
@@ -457,6 +467,110 @@ impl Recorder<'_> {
         });
         self.dispatch_kept(&pipeline, buffer(&kv16), buffer(&q16), buffer(out), &words, (n_h as u32, (rows.div_ceil(32)) as u32, 1));
         self.att16 = Some((q16, kv16));
+        self.weigh(4.0 * rows as f64 * kv_len as f64 * (n_h * head_dim) as f64);
+        true
+    }
+
+    /// Full (non-causal) attention over BOTH pre-packed f16 queries `q16` (padded to 64 rows)
+    /// and a pre-packed f16 KV cache `kv` (padded to 128 positions) directly in place.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attention_rows_coop_full_halved_q16(&mut self, q16: &DeviceVec, kv: &DeviceVec, out: &DeviceVec, rows: usize, n_h: usize, n_kv: usize, head_dim: usize, kv_len: usize, scale: f32) -> bool {
+        if rows < 16 || n_kv == 0 || n_h % n_kv != 0 || !matches!(head_dim, 64 | 128 | 256) || !self.gpu().coop16() || !grouped_on() || !halves_in_place() || self.gpu().limits.max_compute_workgroup_storage_size < 48 << 10 {
+            return false;
+        }
+        let g = n_h / n_kv;
+        let (g, dup) = if g > 4 && g % 4 == 0 { (4, g / 4) } else { (g, 1) };
+        if !matches!(g, 1 | 2 | 4) {
+            return false;
+        }
+        let (qs, row) = (n_h * head_dim, 2 * n_kv * head_dim);
+        let rp = rows.div_ceil(64) * 64;
+        if q16.len * 2 < rp * qs || kv.len * 2 < kv_len.div_ceil(128) * 128 * row || out.len < rp * qs {
+            return false;
+        }
+        let words = [n_h as u32, (n_kv * dup) as u32, kv_len as u32, rows as u32, kv_len as u32, scale.to_bits(), 0, dup as u32];
+        const NAMES: [[&str; 3]; 3] = [
+            ["chain-attention-grouped-64-1", "chain-attention-grouped-128-1", "chain-attention-grouped-256-1"],
+            ["chain-attention-grouped-64-2", "chain-attention-grouped-128-2", "chain-attention-grouped-256-2"],
+            ["chain-attention-grouped-64-4", "chain-attention-grouped-128-4", "chain-attention-grouped-256-4"],
+        ];
+        const FULL64_NAMES: [&str; 3] = [
+            "chain-attention-grouped-full64-128-1",
+            "chain-attention-grouped-full64-128-2",
+            "chain-attention-grouped-full64-128-4",
+        ];
+        let at = match head_dim { 64 => 0, 128 => 1, _ => 2 };
+        let use_full64 = head_dim == 128 && self.gpu().subgroups32() && full64_on();
+        let pipeline = if use_full64 {
+            self.gpu().named_pipeline(FULL64_NAMES[g / 2], || attention_coop_grouped_full64(g))
+        } else {
+            self.gpu().named_pipeline(NAMES[g / 2][at], || attention_coop_grouped(head_dim, g))
+        };
+        let per = 64 / g;
+        self.dispatch_kept(&pipeline, buffer(kv), buffer(q16), buffer(out), &words, (rows.div_ceil(per) as u32, (n_kv * dup) as u32, 1));
+        self.weigh(4.0 * rows as f64 * kv_len as f64 * (n_h * head_dim) as f64);
+        true
+    }
+
+    /// Full (non-causal) attention over pre-packed f16 `q16` and halved `kv` (`head_dim = 128`),
+    /// writing normalized outputs directly into tiled FP16 `X_F16_TILED` `out_x16` (zero scaled FP32
+    /// writeback, zero `chain-x-f16-tiled` pass). Caller must ensure padding rows beyond `rp` (if any)
+    /// in `out_x16` are zeroed.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attention_rows_coop_full_halved_q16_x16(
+        &mut self,
+        q16: &DeviceVec,
+        kv: &DeviceVec,
+        scratch_f32: &DeviceVec,
+        out_x16: &DeviceVec,
+        rows: usize,
+        n_h: usize,
+        n_kv: usize,
+        head_dim: usize,
+        kv_len: usize,
+        scale: f32,
+    ) -> bool {
+        if rows < 16
+            || head_dim != 128
+            || n_kv == 0
+            || n_h % n_kv != 0
+            || !self.gpu().coop16()
+            || !self.gpu().subgroups32()
+            || !grouped_on()
+            || !halves_in_place()
+            || !full64_on()
+            || self.gpu().limits.max_compute_workgroup_storage_size < 48 << 10
+        {
+            return false;
+        }
+        let g = n_h / n_kv;
+        let (g, dup) = if g > 4 && g % 4 == 0 { (4, g / 4) } else { (g, 1) };
+        if !matches!(g, 1 | 2 | 4) {
+            return false;
+        }
+        let (qs, row) = (n_h * head_dim, 2 * n_kv * head_dim);
+        let rp = rows.div_ceil(64) * 64;
+        let need_x16 = crate::quant::shaders::x_f16_tiled_words(rows, qs);
+        if q16.len * 2 < rp * qs || kv.len * 2 < kv_len.div_ceil(128) * 128 * row || scratch_f32.len < rp * qs || out_x16.len < need_x16 {
+            return false;
+        }
+        const FULL64_X16_NAMES: [&str; 3] = [
+            "chain-attention-grouped-full64-x16-128-1",
+            "chain-attention-grouped-full64-x16-128-2",
+            "chain-attention-grouped-full64-x16-128-4",
+        ];
+        let words = [n_h as u32, (n_kv * dup) as u32, kv_len as u32, rows as u32, kv_len as u32, scale.to_bits(), 0, dup as u32];
+        let name = FULL64_X16_NAMES[g / 2];
+        let src = attention_coop_grouped_full64_x16(g);
+        let d = self.gpu().dummy().clone();
+        let per = 64 / g;
+        self.dispatch_wide(
+            name,
+            &src,
+            [buffer(kv), buffer(q16), &d, &d, &d, &d, buffer(scratch_f32), buffer(out_x16)],
+            &words,
+            (rows.div_ceil(per) as u32, (n_kv * dup) as u32, 1),
+        );
         self.weigh(4.0 * rows as f64 * kv_len as f64 * (n_h * head_dim) as f64);
         true
     }
@@ -613,6 +727,12 @@ fn wide_on() -> bool {
 fn grouped_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("OAIY_ATTENTION_GROUPED").map_or(true, |v| v != "0"))
+}
+
+/// Whether full 128-dim grouped attention uses the 64-key FP16-accumulating kernel (OAIY_ATTENTION_FULL64=0: disable).
+fn full64_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OAIY_ATTENTION_FULL64").map_or(true, |v| v != "0"))
 }
 
 /// Whether a full attention takes [`attention_coop_rows`]'s kernel (OAIY_ATTENTION_KERNEL=rows).

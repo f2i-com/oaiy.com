@@ -772,6 +772,35 @@ const COOP_Q4_0_AHEAD_STEP: &str = r#"let at4 = buf + lr * S4 + lh * 4u;
             wt[at4 + 3u] = vec4<f16>(d * byte_less((p20w.w >> sh) & 0x0f0f0f0fu, 8.0));
         }"#;
 
+/// Subgroup-shared Q4_0 ahead-load & `unpack4x8unorm` + `fma` dequantization for 32-lane subgroup GPUs:
+/// `lh=0` loads nibble words `[+1, +2]` and `lh=1` loads `[+3, +4]`, exchanging them via
+/// `subgroupShuffleXor(..., 1u)` (branchless, 40% fewer global weight loads), then unpacks 4 nibbles
+/// per word in one `unpack4x8unorm` + `fma(u, d * 255.0, d * -8.0)` (~2.4x fewer decode ALU ops than `byte_less`).
+const COOP_Q4_0_SG_REGS: &str = r#"    var p20d = 0u;
+    var p20a = 0u;
+    var p20b = 0u;"#;
+const COOP_Q4_0_SG_LOAD: &str = r#"let lp20 = (rl * p.row_bytes + b * 20u) >> 2u;
+        p20d = w[lp20];
+        p20a = w[lp20 + 1u + lh * 2u];
+        p20b = w[lp20 + 2u + lh * 2u];"#;
+const COOP_Q4_0_SG_STEP: &str = r#"let at4 = buf + lr * S4 + lh * 4u;
+        {
+            let oa = subgroupShuffleXor(p20a, 1u);
+            let ob = subgroupShuffleXor(p20b, 1u);
+            let w0 = select(p20a, oa, lh == 1u);
+            let w1 = select(p20b, ob, lh == 1u);
+            let w2 = select(oa, p20a, lh == 1u);
+            let w3 = select(ob, p20b, lh == 1u);
+            let d = unpack2x16float(p20d & 0xffffu).x;
+            let d255 = vec4<f32>(d * 255.0);
+            let dm8 = vec4<f32>(d * -8.0);
+            let sh = lh * 4u;
+            wt[at4] = vec4<f16>(fma(unpack4x8unorm((w0 >> sh) & 0x0f0f0f0fu), d255, dm8));
+            wt[at4 + 1u] = vec4<f16>(fma(unpack4x8unorm((w1 >> sh) & 0x0f0f0f0fu), d255, dm8));
+            wt[at4 + 2u] = vec4<f16>(fma(unpack4x8unorm((w2 >> sh) & 0x0f0f0f0fu), d255, dm8));
+            wt[at4 + 3u] = vec4<f16>(fma(unpack4x8unorm((w3 >> sh) & 0x0f0f0f0fu), d255, dm8));
+        }"#;
+
 /// IQ4_NL's decode for [`coop_tiled`] (on the GPU 20-byte blocks, [`padded_block`]: the scale, a gap, 16 bytes of
 /// nibbles): a step a block, a thread's half its low nibbles' values or its high ones'.
 const COOP_IQ4_NL_STEP: &str = r#"let at4 = buf + lr * S4 + lh * 4u;
@@ -861,6 +890,33 @@ const COOP_X_CONV3D: &str = r#"        let ctap = b / cs;
         let cx = rem % p.row_bytes + ctap % 3u;
         let cin = cy >= 1u && cy <= p._pad1 && cx >= 1u && cx <= p.row_bytes;
         let cb = ((it * plane + select(0u, (cy - 1u) * p.row_bytes + cx - 1u, cin)) * cs * 32u + (b % cs) * 32u + lh * 16u) / 4u;
+        xr0 = select(vec4<f16>(), x16[cb], cin);
+        xr1 = select(vec4<f16>(), x16[cb + 1u], cin);
+        xr2 = select(vec4<f16>(), x16[cb + 2u], cin);
+        xr3 = select(vec4<f16>(), x16[cb + 3u], cin);"#;
+
+/// Causal 3x3x3 convolution gather over pre-padded `[out_frames + 2, h, w, cin_p]` input `x16`:
+/// output frame `cfr` reads input frames `cfr + dt` for `dt in 0..3` (spatial 3x3 zero-padded).
+/// Uses loop-invariant `cfr`, `gy`, `gx`, `plane`, `cs8`, `lh4` precomputed once before the `b` loop.
+const COOP_X_CONV3D_CAUSAL: &str = r#"        let ctap = b / cs;
+        let it = cfr + ctap / 9u;
+        let cy = gy + (ctap / 3u) % 3u;
+        let cx = gx + ctap % 3u;
+        let cin = cy >= 1u && cy <= p._pad1 && cx >= 1u && cx <= p.row_bytes;
+        let cb = (it * plane + select(0u, (cy - 1u) * p.row_bytes + cx - 1u, cin)) * cs8 + (b - ctap * cs) * 8u + lh4;
+        xr0 = select(vec4<f16>(), x16[cb], cin);
+        xr1 = select(vec4<f16>(), x16[cb + 1u], cin);
+        xr2 = select(vec4<f16>(), x16[cb + 2u], cin);
+        xr3 = select(vec4<f16>(), x16[cb + 3u], cin);"#;
+
+/// Batched 3x3 spatial convolution gather across `frames` independent frames `[frames, h, w, cin_p]`:
+/// applies per-frame spatial zero-padding with zero cross-frame bleed using loop-invariant `cfr_plane`,
+/// `gy`, `gx`, `cs8`, `lh4` precomputed once before the `b` loop.
+const COOP_X_CONV3X3_BATCHED: &str = r#"        let ctap = b / cs;
+        let cy = gy + ctap / 3u;
+        let cx = gx + ctap % 3u;
+        let cin = cy >= 1u && cy <= p._pad1 && cx >= 1u && cx <= p.row_bytes;
+        let cb = (cfr_plane + select(0u, (cy - 1u) * p.row_bytes + cx - 1u, cin)) * cs8 + (b - ctap * cs) * 8u + lh4;
         xr0 = select(vec4<f16>(), x16[cb], cin);
         xr1 = select(vec4<f16>(), x16[cb + 1u], cin);
         xr2 = select(vec4<f16>(), x16[cb + 2u], cin);
@@ -1487,6 +1543,47 @@ pub fn coop_conv(taps: usize) -> String {
     f32_sums(&coop_source("@group(0) @binding(0) var<storage, read> w4: array<vec4<f16>>;", "", &regs, "", COOP_F16_LOAD, COOP_F16_STEP, x_load))
 }
 
+/// Causal 3x3x3 convolution on tensor cores over pre-padded `[out_frames + 2, h, w, cin_p]` input.
+pub fn coop_conv_causal3d() -> String {
+    let regs = format!(
+        "{COOP_F16_REGS}\n\
+    let cs = p.k / 864u;\n\
+    let cpix = min(t0 + lr, p.m - 1u);\n\
+    let plane = p.row_bytes * p._pad1;\n\
+    let cfr = cpix / plane;\n\
+    let crem = cpix % plane;\n\
+    let gy = crem / p.row_bytes;\n\
+    let gx = crem % p.row_bytes;\n\
+    let cs8 = cs * 8u;\n\
+    let lh4 = lh * 4u;"
+    );
+    f32_sums(&coop_source("@group(0) @binding(0) var<storage, read> w4: array<vec4<f16>>;", "", &regs, "", COOP_F16_LOAD, COOP_F16_STEP, COOP_X_CONV3D_CAUSAL))
+}
+
+/// Batched 3x3 spatial convolution on tensor cores across `frames` independent `[h, w, cin_p]` frames.
+pub fn coop_conv_batched3x3() -> String {
+    let regs = format!(
+        "{COOP_F16_REGS}\n\
+    let cs = p.k / 288u;\n\
+    let cpix = min(t0 + lr, p.m - 1u);\n\
+    let plane = p.row_bytes * p._pad1;\n\
+    let cfr_plane = (cpix / plane) * plane;\n\
+    let crem = cpix % plane;\n\
+    let gy = crem / p.row_bytes;\n\
+    let gx = crem % p.row_bytes;\n\
+    let cs8 = cs * 8u;\n\
+    let lh4 = lh * 4u;"
+    );
+    f32_sums(&coop_source("@group(0) @binding(0) var<storage, read> w4: array<vec4<f16>>;", "", &regs, "", COOP_F16_LOAD, COOP_F16_STEP, COOP_X_CONV3X3_BATCHED))
+}
+
+/// Subgroup-shared, vectorized `Q4_0` tensor-core matmul for 32-lane subgroup GPUs.
+pub fn coop_tiled_q4_0_sg() -> String {
+    let words = "@group(0) @binding(0) var<storage, read> w: array<u32>;";
+    let fold = std::env::var("OAIY_COOP_FOLD").ok().and_then(|v| v.parse::<u32>().ok()).filter(|&f| f > 0).unwrap_or(128);
+    coop_source_with_fold(words, "", COOP_Q4_0_SG_REGS, "", COOP_Q4_0_SG_LOAD, COOP_Q4_0_SG_STEP, COOP_X_TILED, fold)
+}
+
 /// A [`COOP_KERNEL`] source with its multiply-adds into the f32 sums themselves (no f16 windows, nothing folded).
 fn f32_sums(src: &str) -> String {
     let mut out = src.to_string();
@@ -1506,9 +1603,13 @@ fn f32_sums(src: &str) -> String {
 /// [`COOP_KERNEL`] with a type's weights put in: their binding, helpers, registers, a block's loads (every 8 steps), a
 /// step's (beside its tokens'), and a step's decode into the workgroup's memory.
 fn coop_source(binding: &str, helpers: &str, regs: &str, load: &str, step_load: &str, step: &str, x_load: &str) -> String {
+    let fold = std::env::var("OAIY_COOP_FOLD").ok().and_then(|v| v.parse::<u32>().ok()).filter(|&f| f > 0).unwrap_or(COOP_FOLD);
+    coop_source_with_fold(binding, helpers, regs, load, step_load, step, x_load, fold)
+}
+
+fn coop_source_with_fold(binding: &str, helpers: &str, regs: &str, load: &str, step_load: &str, step: &str, x_load: &str, fold: u32) -> String {
     let frags = [("c00", 0u32, 0u32), ("c01", 0, 16), ("c02", 0, 32), ("c03", 0, 48), ("c10", 16, 0), ("c11", 16, 16), ("c12", 16, 32), ("c13", 16, 48)];
     let edges: String = frags.iter().map(|(cf, fr, ft)| COOP_EDGE.replace("CF", cf).replace("FR", &format!("{fr}u")).replace("FT", &format!("{ft}u"))).collect();
-    let fold = std::env::var("OAIY_COOP_FOLD").ok().and_then(|v| v.parse::<u32>().ok()).filter(|&f| f > 0).unwrap_or(COOP_FOLD);
     COOP_KERNEL
         .replace("FOLDu", &format!("{fold}u"))
         .replace("WEIGHTS_BINDING", binding)

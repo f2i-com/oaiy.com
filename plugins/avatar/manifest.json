@@ -1,0 +1,101 @@
+{
+  "schemaVersion": 5,
+  "id": "avatar",
+  "name": "Avatar",
+  "version": "2.2.0",
+  "publisher": "OAIY",
+  "description": "Generate talking avatars with LongCat Avatar or Vidu-S3. Bake a reusable frame pack for CPU-only playback with TTS.computer v1.6.0, export a static website, or stream live video from the WebGPU worker.",
+  "pluginApiVersion": 1,
+  "entry": {
+    "kind": "process",
+    "command": "oaiy-avatar-plugin.exe",
+    "args": []
+  },
+  "capabilities": [
+    "oaiy.api.route",
+    "oaiy.inference.avatar",
+    "oaiy.gateway.call",
+    "oaiy.gpu.lease",
+    "connector.avatar.*"
+  ],
+  "connectors": [
+    {
+      "id": "avatar",
+      "name": "Avatar",
+      "commands": [
+        "avatar.status",
+        "avatar.packs",
+        "avatar.unload"
+      ]
+    }
+  ],
+  "api": {
+    "transport": "loopback_http",
+    "routes": [
+      {
+        "prefix": "/v1/avatars",
+        "methods": ["GET", "POST", "PUT", "DELETE"],
+        "streaming": true,
+        "auth": "gateway",
+        "queryKeyAuth": true,
+        "description": "LongCat Avatar and Vidu-S3 generation, reusable avatar packs and live streams",
+        "operations": [
+          { "method": "GET", "path": "/v1/avatars/models", "description": "List current generator models and supported settings" },
+          { "method": "GET", "path": "/v1/avatars/sessions", "description": "List active live streaming avatar sessions" },
+          { "method": "POST", "path": "/v1/avatars/sessions", "description": "Start a session using generator auto, longcat or vidu, or play a saved pack by pack_id" },
+          { "method": "GET", "path": "/v1/avatars/sessions/{id}", "description": "Get live session status, render_mode, gpu_active, queue depth, viewers, and per-chunk timings" },
+          { "method": "GET", "path": "/v1/avatars/sessions/{id}/stream", "description": "Live synced video+audio stream (?format=mp4|webm|mjpeg|sse&frames=1&key=)" },
+          { "method": "GET", "path": "/v1/avatars/sessions/{id}/snapshot", "description": "Latest avatar frame as JPEG" },
+          { "method": "POST", "path": "/v1/avatars/sessions/{id}/speak", "description": "Speak using TTS.computer, gateway TTS or supplied audio" },
+          { "method": "POST", "path": "/v1/avatars/sessions/{id}/chat", "description": "Speak a response from an OAIY gateway language model" },
+          { "method": "POST", "path": "/v1/avatars/sessions/{id}/mode", "description": "Switch render_mode mid-session (smart_idle | live | avatar_pack)" },
+          { "method": "POST", "path": "/v1/avatars/sessions/{id}/prompt", "description": "Update live direction prompt mid-stream" },
+          { "method": "POST", "path": "/v1/avatars/sessions/{id}/references", "description": "Update live reference images mid-stream (max 3)" },
+          { "method": "POST", "path": "/v1/avatars/sessions/{id}/interrupt", "description": "Interrupt queued speech immediately and return smoothly to idle" },
+          { "method": "DELETE", "path": "/v1/avatars/sessions/{id}", "description": "End a live avatar session" },
+          { "method": "GET", "path": "/v1/avatars/packs", "description": "List saved reusable Zero-GPU Avatar Packs" },
+          { "method": "POST", "path": "/v1/avatars/packs", "description": "Bake phoneme frames from a portrait using generator auto, longcat or vidu" },
+          { "method": "GET", "path": "/v1/avatars/packs/jobs", "description": "List the latest pack bakes" },
+          { "method": "GET", "path": "/v1/avatars/packs/jobs/{id}", "description": "Check progress of an asynchronous pack bake" },
+          { "method": "DELETE", "path": "/v1/avatars/packs/jobs/{id}", "description": "Cancel a queued or running pack bake" },
+          { "method": "POST", "path": "/v1/avatars/packs/import", "description": "Save an OAIYAVP4 pack to the library" },
+          { "method": "GET", "path": "/v1/avatars/packs/{id}/embed-bundle", "description": "Export a static website with the avatar, player and TTS.computer voice" },
+          { "method": "GET", "path": "/v1/avatars/packs/{id}/micro-model", "description": "Download an optional compact OAIYAVM1 avatar" },
+          { "method": "GET", "path": "/v1/avatars/packs/{id}/thumbnail", "description": "Avatar Pack portrait thumbnail JPEG" },
+          { "method": "GET", "path": "/v1/avatars/packs/{id}/visemes", "description": "Multi-pose viseme contact sheet JPEG for an Avatar Pack" },
+          { "method": "GET", "path": "/v1/avatars/packs/{id}/bundle", "description": "Downloadable compact OAIYAVP4 WebP binary pack (.avpack) for zero-GPU local browser rendering (?download=1)" },
+          { "method": "DELETE", "path": "/v1/avatars/packs/{id}", "description": "Delete a saved Avatar Pack" },
+          { "method": "POST", "path": "/v1/avatars/unload", "description": "Unload the idle avatar worker and release VRAM" },
+          { "method": "POST", "path": "/v1/avatars/generations", "description": "Render an offline MP4 using generator auto, longcat or vidu" }
+        ]
+      },
+      {
+        "prefix": "/v1/avatars/ui",
+        "methods": ["GET"],
+        "streaming": false,
+        "auth": "open",
+        "queryKeyAuth": false,
+        "description": "Self-contained Avatar Studio web UI and downloadable SoftN v2 app bundle (.softn)",
+        "operations": [
+          { "method": "GET", "path": "/v1/avatars/ui", "description": "Open the self-contained Avatar Studio web UI hosted directly by the plugin" },
+          { "method": "GET", "path": "/v1/avatars/ui/avatar-studio.softn", "description": "Download the self-contained SoftN v2 app bundle (.softn)" }
+        ]
+      }
+    ]
+  },
+  "inference": {
+    "kinds": ["avatar"],
+    "modelCatalog": "catalog.json",
+    "gpu": {
+      "needsLease": true,
+      "defaultVramGb": 8.0,
+      "canUnload": true,
+      "devicePolicy": "auto"
+    },
+    "endpoints": {
+      "health": "/health",
+      "models": "/v1/models",
+      "unload": "/internal/unload"
+    }
+  }
+}

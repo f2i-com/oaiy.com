@@ -1,0 +1,27 @@
+[package]
+name = "oaiy-avatar-worker"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Standalone Rust WebGPU inference engine bundled inside the OAIY Live Video Avatar plugin (Vidu-S3 & LongCat-Video-Avatar)"
+
+[dependencies]
+oaiy-engine = { path = "../../../../crates/oaiy-engine" }
+oaiy-media = { path = "../../../../crates/oaiy-media", default-features = false, features = ["webgpu"] }
+candle-core = "0.11.0"
+candle-nn = "0.11.0"
+half = "2"
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+ggml-rs = { path = "../../../../crates/ggml-rs", optional = true }
+ggml-rs-wgpu = { path = "../../../../crates/ggml-rs-wgpu", optional = true }
+ggml-quants = { path = "../../../../crates/ggml-quants", optional = true }
+gguf = { path = "../../../../crates/gguf", optional = true }
+tokenizer = { path = "../../../../crates/tokenizer", optional = true }
+
+[features]
+default = ["webgpu"]
+webgpu = ["dep:ggml-rs", "dep:ggml-rs-wgpu", "dep:ggml-quants", "dep:gguf", "dep:tokenizer"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+ggml-rs-wgpu = { path = "../../../../crates/ggml-rs-wgpu", optional = true, features = ["tinygpu"] }

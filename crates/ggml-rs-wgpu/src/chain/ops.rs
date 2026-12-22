@@ -44,6 +44,95 @@ impl ChainRecorder for Recorder<'_> {
         self.weigh(2.0 * m as f64 * w.shape().iter().product::<usize>() as f64);
     }
 
+    fn matmul_rows_x16(&mut self, w: &QuantizedTensor, x16: &DeviceVec, y: &DeviceVec, m: usize) -> bool {
+        let staged = self.stage(w, m);
+        let w = staged.as_ref().unwrap_or(w);
+        if self.matmul_rows_coop_prepacked_x16(w, x16, y, m) {
+            self.weigh(2.0 * m as f64 * w.shape().iter().product::<usize>() as f64);
+            return true;
+        }
+        false
+    }
+
+    fn matmul_rows_x16_f32(&mut self, w: &QuantizedTensor, x16: &DeviceVec, y: &DeviceVec, m: usize) -> bool {
+        let staged = self.stage(w, m);
+        let w = staged.as_ref().unwrap_or(w);
+        if self.matmul_rows_coop_prepacked_x16_f32(w, x16, y, m) {
+            self.weigh(2.0 * m as f64 * w.shape().iter().product::<usize>() as f64);
+            return true;
+        }
+        false
+    }
+
+    fn norm_mod_x16_rows(&mut self, x: &DeviceVec, out_x16: &DeviceVec, rows: usize, n: usize, mods: &DeviceVec, scale_at: usize, shift_at: Option<usize>, norm: ggml_rs::RowNorm, eps: f32) -> bool {
+        if rows == 0
+            || n == 0
+            || n % 32 != 0
+            || scale_at % 4 != 0
+            || shift_at.is_some_and(|s| s % 4 != 0)
+            || !self.gpu().coop16()
+            || !self.gpu().subgroups32()
+        {
+            return false;
+        }
+        let need_x16 = crate::quant::shaders::x_f16_tiled_words(rows, n);
+        assert!(
+            x.len >= rows * n
+                && out_x16.len >= need_x16
+                && mods.len >= scale_at + n
+                && shift_at.is_none_or(|s| mods.len >= s + n),
+            "chain: norm_mod_x16_rows of {rows} rows of {n}"
+        );
+        let padded = rows.div_ceil(crate::quant::shaders::COOP_TILE as usize) * crate::quant::shaders::COOP_TILE as usize;
+        let mode = match norm {
+            ggml_rs::RowNorm::None => 0u32,
+            ggml_rs::RowNorm::Rms => 1,
+            ggml_rs::RowNorm::Layer => 2,
+        };
+        let d = self.gpu().dummy().clone();
+        let drw = self.gpu().dummy_rw().clone();
+        let words = [n as u32, eps.to_bits(), scale_at as u32, shift_at.map_or(u32::MAX, |s| s as u32), rows as u32, mode, padded as u32, 0];
+        let pr = padded as u32;
+        self.dispatch_wide(
+            "chain-layernorm-mod-x16-rows4-sg",
+            LAYERNORM_MOD_X16_ROWS4_SG,
+            [buffer(x), buffer(mods), &d, &d, &d, &d, buffer(out_x16), &drw],
+            &words,
+            (pr.min(65535), pr.div_ceil(65535), 1),
+        );
+        true
+    }
+
+    fn silu_mul_split_x16_rows(&mut self, fused: &DeviceVec, out_x16: &DeviceVec, rows: usize, ff: usize) -> bool {
+        if rows == 0 || ff == 0 || ff % 32 != 0 || !self.gpu().coop16() {
+            return false;
+        }
+        let padded = rows.div_ceil(crate::quant::shaders::COOP_TILE as usize) * crate::quant::shaders::COOP_TILE as usize;
+        let steps = ff / 32;
+        if steps > 65535 || padded / 32 > 65535 {
+            return false;
+        }
+        let need_x16 = crate::quant::shaders::x_f16_tiled_words(rows, ff);
+        assert!(
+            fused.len >= rows * 2 * ff && out_x16.len >= need_x16,
+            "chain: silu_mul_split_x16_rows of {rows} rows of {ff}"
+        );
+        let d = self.gpu().dummy().clone();
+        let drw = self.gpu().dummy_rw().clone();
+        self.dispatch_wide(
+            "chain-silu-mul-split-x16-rows4",
+            SILU_MUL_SPLIT_X16_ROWS4,
+            [buffer(fused), &d, &d, &d, &d, &d, buffer(out_x16), &drw],
+            &[(ff / 4) as u32, rows as u32, padded as u32, 0],
+            (steps as u32, (padded / 32) as u32, 1),
+        );
+        true
+    }
+
+    fn attention_rows_full_halved_q16_x16(&mut self, q16: &DeviceVec, kv: &DeviceVec, scratch_f32: &DeviceVec, out_x16: &DeviceVec, rows: usize, n_h: usize, n_kv: usize, head_dim: usize, kv_len: usize, scale: f32) -> bool {
+        self.attention_rows_coop_full_halved_q16_x16(q16, kv, scratch_f32, out_x16, rows, n_h, n_kv, head_dim, kv_len, scale)
+    }
+
     fn matmul_add(&mut self, w: &QuantizedTensor, x: &DeviceVec, acc: &DeviceVec, tmp: &DeviceVec) {
         // (a step's row from int8 activations with the k-split kernel: its sums added where they are stored, a weight on
         // the card (one in its file is written into the card's slots first: as `matmul_rows` has it))
@@ -140,6 +229,13 @@ impl ChainRecorder for Recorder<'_> {
         let ff = out.len / rows;
         assert!(rows > 0 && out.len == rows * ff && fused.len >= 2 * out.len, "chain: SwiGLU of {rows} rows");
         if rows == 1 && self.act_mul_split_q8(fused, out, false) {
+            return;
+        }
+        if ff % 4 == 0 && rows <= 65535 && (ff / 4).div_ceil(256) <= 65535 {
+            let d = self.gpu().dummy().clone();
+            let drw = self.gpu().dummy_rw().clone();
+            let ff4 = (ff / 4) as u32;
+            self.dispatch_wide("chain-silu-mul-split4", SILU_MUL_SPLIT4, [buffer(fused), &d, &d, &d, &d, &d, buffer(out), &drw], &[ff4, rows as u32], (ff4.div_ceil(256), rows as u32, 1));
             return;
         }
         let pipeline = self.named("chain-silu-mul-split", SILU_MUL_SPLIT);
@@ -461,7 +557,11 @@ impl ChainRecorder for Recorder<'_> {
         let bound = |v: usize| v.min(u32::MAX as usize) as u32;
         let words = [n as u32, eps.to_bits(), scale_at as u32, shift_at.map_or(u32::MAX, |s| s as u32), rows as u32, mode | (set as u32) << 2, bound(clean.before), bound(clean.from)];
         let r = rows as u32;
-        self.dispatch_wide("chain-layernorm-mod-rows", LAYERNORM_MOD_ROWS, [buffer(x), buffer(mods), &d, &d, &d, &d, buffer(out), &drw], &words, (r.min(65535), r.div_ceil(65535), 1));
+        if n % 4 == 0 && scale_at % 4 == 0 && shift_at.is_none_or(|s| s % 4 == 0) && set % 4 == 0 && self.gpu().subgroups32() {
+            self.dispatch_wide("chain-layernorm-mod-rows4-sg", LAYERNORM_MOD_ROWS4_SG, [buffer(x), buffer(mods), &d, &d, &d, &d, buffer(out), &drw], &words, (r.min(65535), r.div_ceil(65535), 1));
+        } else {
+            self.dispatch_wide("chain-layernorm-mod-rows", LAYERNORM_MOD_ROWS, [buffer(x), buffer(mods), &d, &d, &d, &d, buffer(out), &drw], &words, (r.min(65535), r.div_ceil(65535), 1));
+        }
     }
 
     fn add_gated_rows_clean(&mut self, x: &DeviceVec, y: &DeviceVec, rows: usize, n: usize, mods: &DeviceVec, gate_at: usize, tanh: bool, clean: ggml_rs::CleanRows) {
@@ -714,6 +814,28 @@ impl ChainRecorder for Recorder<'_> {
         }
     }
 
+    fn conv1d_strided_rows(&mut self, w: &DeviceVec, b: &DeviceVec, cout: usize, cin: usize, k: usize, stride: usize, dilation: usize, pad: usize, x: &DeviceVec, in_len: usize, out_len: usize, y: &DeviceVec) {
+        let cp = cin.div_ceil(32) * 32;
+        assert!(
+            stride > 0 && stride <= 0xffff && dilation > 0 && dilation <= 0xffff && in_len > 0 && out_len > 0
+                && w.len * 2 >= cout * k * cp && b.len >= cout && x.len >= in_len * cin && y.len >= out_len * cout,
+            "chain: a strided 1-D convolution of {in_len}->{out_len} steps (s={stride}, d={dilation}), {cin}->{cout}"
+        );
+        let (d, drw) = (self.gpu().dummy().clone(), self.gpu().dummy_rw().clone());
+        let tiles = out_len.div_ceil(64);
+        let per_tile = 2.0 * 64.0 * (cout * cin * k) as f64;
+        let chunk = ((CONV_DISPATCH_FLOPS / per_tile) as usize).clamp(1, 65535);
+        let sd = (stride as u32) | ((dilation as u32) << 16);
+        let mut first = 0;
+        while first < tiles {
+            let n = chunk.min(tiles - first);
+            let words = [cout as u32, cin as u32, out_len as u32, k as u32, sd, first as u32, pad as u32, in_len as u32];
+            self.dispatch_wide("chain-conv1d-strided-f32-tiled", CONV1D_STRIDED_F32_TILED, [buffer(w), buffer(x), buffer(b), &d, &d, &d, buffer(y), &drw], &words, ((cout as u32).div_ceil(64), n as u32, 1));
+            self.weigh(per_tile * n as f64);
+            first += n;
+        }
+    }
+
     fn conv_transpose1d_rows(&mut self, w: &DeviceVec, b: &DeviceVec, cout: usize, cin: usize, k: usize, stride: usize, pad: usize, x: &DeviceVec, len: usize, out: usize, y: &DeviceVec) {
         assert!(out + pad <= (len - 1) * stride + k + stride && cin % 4 == 0 && stride > 0 && w.len >= cout * k * cin && b.len >= cout && x.len >= len * cin && y.len >= out * cout, "chain: a transposed 1-D convolution of {len} steps, {cin} channels to {cout}");
         let (d, drw) = (self.gpu().dummy().clone(), self.gpu().dummy_rw().clone());
@@ -860,11 +982,57 @@ impl ChainRecorder for Recorder<'_> {
     }
 
     fn shuffle_up_add_rows(&mut self, x: &DeviceVec, out: &DeviceVec, h: usize, w: usize, cin: usize, cout: usize, ft: usize) {
+        self.shuffle_up_add_rows_slot(x, out, h, w, cin, cout, ft, ft.saturating_sub(1));
+    }
+
+    fn shuffle_up_add_rows_slot(&mut self, x: &DeviceVec, out: &DeviceVec, h: usize, w: usize, cin: usize, cout: usize, ft: usize, t_slot: usize) {
         let repeats = cout * ft * 4 / cin.max(1);
-        assert!(ft > 0 && repeats > 0 && repeats * cin == cout * ft * 4 && x.len >= h * w * cin && out.len >= 4 * h * w * cout, "chain: an upsampling shortcut of {cin} channels to {cout}");
+        assert!(ft > 0 && t_slot < ft && repeats > 0 && repeats * cin == cout * ft * 4 && x.len >= h * w * cin && out.len >= 4 * h * w * cout, "chain: an upsampling shortcut of {cin} channels to {cout} slot {t_slot}/{ft}");
         let d = self.gpu().dummy().clone();
         let drw = self.gpu().dummy_rw().clone();
-        self.dispatch_wide("chain-shuffle-up-add-rows", SHUFFLE_UP_ADD_ROWS, [buffer(x), &d, &d, &d, &d, &d, buffer(out), &drw], &[cin as u32, cout as u32, ft as u32, repeats as u32, h as u32, w as u32], grid(((4 * h * w * cout) as u32).div_ceil(256)));
+        self.dispatch_wide("chain-shuffle-up-add-rows", SHUFFLE_UP_ADD_ROWS, [buffer(x), &d, &d, &d, &d, &d, buffer(out), &drw], &[cin as u32, cout as u32, ft as u32, repeats as u32, h as u32, w as u32, t_slot as u32], grid(((4 * h * w * cout) as u32).div_ceil(256)));
+    }
+
+    fn conv2d_batched_rows(&mut self, w: &DeviceVec, b: &DeviceVec, cout: usize, cin: usize, k: usize, x: &DeviceVec, frames: usize, h: usize, wd: usize, y: &DeviceVec) {
+        assert!(frames > 0 && matches!(k, 1 | 3 | 7), "chain: a batched {k}x{k} convolution over {frames} frames");
+        self.conv_taps(w, b, cout, cin, k * k, x, cin, frames, h, wd, y);
+    }
+
+    fn shuffle_up_add_rows_batched(&mut self, x: &DeviceVec, out: &DeviceVec, frames: usize, h: usize, w: usize, cin: usize, cout: usize, ft: usize) {
+        let repeats = cout * ft * 4 / cin.max(1);
+        let total = frames * ft * 4 * h * w * cout;
+        assert!(
+            frames > 0 && ft > 0 && repeats > 0 && repeats * cin == cout * ft * 4
+                && x.len >= frames * h * w * cin
+                && out.len >= total,
+            "chain: batched shuffle_up_add of {frames} frames {h}x{w} {cin}->{cout} ft={ft}"
+        );
+        let d = self.gpu().dummy().clone();
+        let drw = self.gpu().dummy_rw().clone();
+        self.dispatch_wide(
+            "chain-shuffle-up-add-rows-batched",
+            SHUFFLE_UP_ADD_ROWS_BATCHED,
+            [buffer(x), &d, &d, &d, &d, &d, buffer(out), &drw],
+            &[cin as u32, cout as u32, ft as u32, repeats as u32, h as u32, w as u32, frames as u32, 0],
+            grid((total as u32).div_ceil(256)),
+        );
+    }
+
+    fn deinterleave_time2_rows(&mut self, src: &DeviceVec, dst: &DeviceVec, frames: usize, rows_per_frame: usize, c: usize) {
+        let total = 2 * frames * rows_per_frame * c;
+        assert!(
+            frames > 0 && rows_per_frame > 0 && c > 0 && src.len >= total && dst.len >= total,
+            "chain: deinterleave_time2 {frames} frames x {rows_per_frame} rows x {c} ch"
+        );
+        let d = self.gpu().dummy().clone();
+        let drw = self.gpu().dummy_rw().clone();
+        self.dispatch_wide(
+            "chain-deinterleave-time2-rows",
+            DEINTERLEAVE_TIME2_ROWS,
+            [buffer(src), &d, &d, &d, &d, &d, buffer(dst), &drw],
+            &[frames as u32, rows_per_frame as u32, c as u32, 0],
+            grid((total as u32).div_ceil(256)),
+        );
     }
 
     fn gelu_erf(&mut self, x: &DeviceVec, out: &DeviceVec, len: usize) {
@@ -945,6 +1113,170 @@ impl ChainRecorder for Recorder<'_> {
         if !self.attention_rows_coop_masked(q, kv, out, rows, n_h, n_kv, head_dim, kv_len, None, scale, true) {
             self.attention_rows_f32_masked(q, kv, out, rows, n_h, n_kv, head_dim, kv_len, None, scale, true);
         }
+    }
+
+    fn attention_rows_full_halved(&mut self, q: &DeviceVec, kv: &DeviceVec, out: &DeviceVec, rows: usize, n_h: usize, n_kv: usize, head_dim: usize, kv_len: usize, scale: f32) -> bool {
+        assert!(rows > 0 && kv_len > 0, "chain: a halved full attention of {rows} queries over {kv_len} positions");
+        self.attention_rows_coop_of(q, kv, true, out, rows, n_h, n_kv, head_dim, kv_len, None, scale, true)
+    }
+
+    fn attention_rows_full_halved_q16(&mut self, q16: &DeviceVec, kv: &DeviceVec, out: &DeviceVec, rows: usize, n_h: usize, n_kv: usize, head_dim: usize, kv_len: usize, scale: f32) -> bool {
+        assert!(rows > 0 && kv_len > 0, "chain: a q16 halved full attention of {rows} queries over {kv_len} positions");
+        self.attention_rows_coop_full_halved_q16(q16, kv, out, rows, n_h, n_kv, head_dim, kv_len, scale)
+    }
+
+    fn qkv_norm_rope_bias_kv_halved(
+        &mut self,
+        qkv: &DeviceVec,
+        q_norm: &DeviceVec,
+        k_norm: &DeviceVec,
+        rope: &DeviceVec,
+        r_embed: Option<&DeviceVec>,
+        q16: &DeviceVec,
+        kv_buf: &DeviceVec,
+        k_save_half: Option<&DeviceVec>,
+        rows: usize,
+        rows_pad: usize,
+        heads: usize,
+        head_dim: usize,
+        kv_row_off: usize,
+        v_ring_row_off: Option<usize>,
+        eps: f32,
+    ) -> bool {
+        if head_dim != 128 || heads == 0 || rows == 0 || rows_pad < rows || rows_pad > 65535 || !self.gpu().subgroups32() {
+            return false;
+        }
+        let h = heads * 128;
+        let hh = h / 2;
+        assert!(
+            qkv.len >= rows * 3 * h
+                && q_norm.len >= 128
+                && k_norm.len >= 128
+                && rope.len >= rows * 128
+                && q16.len >= rows_pad * hh
+                && kv_buf.len >= (kv_row_off + rows) * h,
+            "chain: qkv_norm_rope_bias_kv_halved buffers"
+        );
+        let d = self.gpu().dummy().clone();
+        let drw = self.gpu().dummy_rw().clone();
+        let mut flags = 0u32;
+        let rb_buf = match r_embed {
+            Some(v) => {
+                assert!(v.len >= h, "chain: qkv r_embed len");
+                flags |= 1;
+                buffer(v)
+            }
+            None => &d,
+        };
+        let ks_buf = match k_save_half {
+            Some(v) => {
+                assert!(v.len >= rows * hh, "chain: qkv k_save_half len");
+                flags |= 2;
+                buffer(v)
+            }
+            None => &drw,
+        };
+        let vr_off = match v_ring_row_off {
+            Some(off) => {
+                assert!(kv_buf.len >= (off + rows) * h, "chain: qkv v_ring_row_off");
+                flags |= 4;
+                off as u32
+            }
+            None => 0u32,
+        };
+        let words = [rows as u32, heads as u32, kv_row_off as u32, rows_pad as u32, flags, eps.to_bits(), vr_off, 0];
+        self.dispatch_wide(
+            "chain-qkv-norm-rope-bias-kv-128-sg",
+            QKV_NORM_ROPE_BIAS_KV_HALVED_128_SG,
+            [buffer(qkv), buffer(q_norm), buffer(k_norm), buffer(rope), rb_buf, ks_buf, buffer(q16), buffer(kv_buf)],
+            &words,
+            ((heads as u32).div_ceil(8), rows_pad as u32, 1),
+        );
+        true
+    }
+
+    fn unhalve_rope_bias_store_kv_halved(
+        &mut self,
+        src_k: &DeviceVec,
+        rope: &DeviceVec,
+        r_embed: Option<&DeviceVec>,
+        kv_buf: &DeviceVec,
+        rows: usize,
+        heads: usize,
+        head_dim: usize,
+        rope_row_off: usize,
+        dst_row_off: usize,
+    ) -> bool {
+        if head_dim != 128 || heads == 0 || rows == 0 || rows > 65535 || !self.gpu().subgroups32() {
+            return false;
+        }
+        let h = heads * 128;
+        let hh = h / 2;
+        assert!(
+            src_k.len >= rows * hh && rope.len >= (rope_row_off + rows) * 128 && kv_buf.len >= (dst_row_off + rows) * h,
+            "chain: unhalve_rope_bias_store_kv_halved buffers"
+        );
+        let d = self.gpu().dummy().clone();
+        let drw = self.gpu().dummy_rw().clone();
+        let (rb_buf, has_bias) = match r_embed {
+            Some(v) => {
+                assert!(v.len >= h, "chain: unhalve r_embed len");
+                (buffer(v), 1u32)
+            }
+            None => (&d, 0u32),
+        };
+        let words = [rows as u32, heads as u32, rope_row_off as u32, dst_row_off as u32, has_bias, 0, 0, 0];
+        self.dispatch_wide(
+            "chain-unhalve-rope-bias-kv-128-sg",
+            UNHALVE_ROPE_BIAS_STORE_KV_HALVED_128_SG,
+            [buffer(src_k), buffer(rope), rb_buf, &d, &d, &d, buffer(kv_buf), &drw],
+            &words,
+            ((heads as u32).div_ceil(8), rows as u32, 1),
+        );
+        true
+    }
+
+    fn rmsnorm_add_gated_rows(
+        &mut self,
+        x: &DeviceVec,
+        y: &DeviceVec,
+        mods: &DeviceVec,
+        rows: usize,
+        n: usize,
+        gate_at: usize,
+        eps: f32,
+    ) -> bool {
+        if rows == 0 || n == 0 || n % 4 != 0 || gate_at % 4 != 0 || !self.gpu().subgroups32() {
+            return false;
+        }
+        assert!(x.len >= rows * n && y.len >= rows * n && mods.len >= gate_at + n, "chain: rmsnorm_add_gated_rows buffers");
+        let d = self.gpu().dummy().clone();
+        let drw = self.gpu().dummy_rw().clone();
+        let r = rows as u32;
+        let words = [n as u32, eps.to_bits(), (gate_at / 4) as u32, r];
+        self.dispatch_wide(
+            "chain-rmsnorm-add-gated-rows4-sg",
+            RMSNORM_ADD_GATED_ROWS4_SG,
+            [buffer(y), buffer(mods), &d, &d, &d, &d, buffer(x), &drw],
+            &words,
+            (r.min(65535), r.div_ceil(65535), 1),
+        );
+        true
+    }
+
+    fn conv3d_causal_rows(
+        &mut self,
+        w: &DeviceVec,
+        b: &DeviceVec,
+        cout: usize,
+        cin: usize,
+        x: &DeviceVec,
+        out_frames: usize,
+        h: usize,
+        wd: usize,
+        y: &DeviceVec,
+    ) -> bool {
+        self.conv_taps_causal3d(w, b, cout, cin, x, out_frames, h, wd, y)
     }
 
     fn rope_split_rows(&mut self, x: &DeviceVec, rows: usize, heads: usize, head_dim: usize, table: &DeviceVec) {
@@ -1284,6 +1616,23 @@ impl ChainRecorder for Recorder<'_> {
         }
         let pipeline = self.gpu().named_pipeline("chain-halve", || HALVE.to_string());
         let params = self.uniform(&[(at / 2) as u32, (len / 2) as u32]);
+        let d = self.gpu().dummy().clone();
+        let groups = ((len / 2) as u32).div_ceil(256);
+        self.dispatch(&pipeline, &d, buffer(src), buffer(dst), &params, (groups.min(65535), groups.div_ceil(65535), 1));
+    }
+
+    fn unhalve(&mut self, src: &DeviceVec, src_at: usize, dst: &DeviceVec, dst_at: usize, len: usize) {
+        assert!(
+            src_at % 2 == 0 && dst_at % 2 == 0 && len % 2 == 0 && (src_at + len) / 2 <= src.len && dst_at + len <= dst.len,
+            "chain: unhalving {len} values from {src_at} of {} into {dst_at} of {}",
+            src.len,
+            dst.len
+        );
+        if len == 0 {
+            return;
+        }
+        let pipeline = self.gpu().named_pipeline("chain-unhalve", || UNHALVE.to_string());
+        let params = self.uniform(&[(src_at / 2) as u32, (dst_at / 2) as u32, (len / 2) as u32]);
         let d = self.gpu().dummy().clone();
         let groups = ((len / 2) as u32).div_ceil(256);
         self.dispatch(&pipeline, &d, buffer(src), buffer(dst), &params, (groups.min(65535), groups.div_ceil(65535), 1));

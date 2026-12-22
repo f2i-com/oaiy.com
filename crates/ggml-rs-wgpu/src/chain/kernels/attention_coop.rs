@@ -728,8 +728,8 @@ var<workgroup> moved: array<u32, 4>;
 
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-    let kh = wg.x;
-    let q0 = wg.y * P;
+    let q0 = wg.x * P;
+    let kh = wg.y;
     let sg = li / 32u;
     let qs = p.n_h * HD;
     let scale = bitcast<f32>(p.scale);
@@ -1101,4 +1101,309 @@ pub(in crate::chain) fn attention_coop_runs(hd: usize, g: usize) -> String {
         .replace("VALUES\n", &values)
         .replace("RESCALE\n", &rescale)
         .replace("STORES\n", &stores)
+}
+
+/// High-throughput full (non-causal, no-window) grouped FlashAttention for `head_dim = 128` on
+/// 32-lane subgroup tensor-core GPUs (e.g. Vidu-S3 DiT video attention):
+/// - **64-key blocks** with dual `kt`/`vt` staging (overlapping next K/V loads with MMAs)
+/// - **L2-friendly `(q_tile, kv_head)` grid** so all query tiles for a KV head share cached KV rows
+/// - **FP16 tensor-core accumulation** for BOTH `Q K^T` scores and `P V` values (2x tensor-core peak on Blackwell/Ada),
+///   folding `P V` FP16 accumulators into FP32 every 8 blocks (512 keys) and whenever any row's log2 softmax reference
+///   shifts by `> 4.5` (`2^4.5 = 22.6`, preventing slow global rescales while staying well below `f16::MAX = 65504`)
+/// - **Base-2 `exp2` softmax** (`scale2 = scale * LOG2E`) with interior-block bounds-mask fast path
+/// - **Subgroup shuffles** (`subgroupShuffleXor`) replace `m_sh` shared memory.
+pub(in crate::chain) const ATTENTION_COOP_GROUPED_FULL64: &str = r#"diagnostic(off, derivative_uniformity);
+enable f16;
+enable wgpu_cooperative_matrix;
+struct Params { n_h: u32, n_kv: u32, past: u32, rows: u32, kv_len: u32, scale: u32, window: u32, dup: u32, }
+BINDINGS
+
+const HD: u32 = 128u;
+const G: u32 = GROUPu;
+const P: u32 = 64u / G;
+const KS4: u32 = 34u;
+const SS4: u32 = 18u;
+var<workgroup> kt: array<vec4<f16>, 64u * KS4>;
+var<workgroup> vt: array<vec4<f16>, 64u * KS4>;
+var<workgroup> sp: array<vec4<f16>, 64u * SS4>;
+var<workgroup> moved: array<u32, 4>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let q0 = wg.x * P;
+    let kh = wg.y;
+    let sg = li / 32u;
+    let qs = p.n_h * HD;
+    let scale2 = bitcast<f32>(p.scale) * 1.4426950408889634;
+    let dup = max(p.dup, 1u);
+    let row4 = (p.n_kv / dup) * 64u;
+    let kvd4 = (p.n_kv / dup) * 32u;
+    let kho4 = (kh / dup) * 32u;
+    let rg = sg / 2u;
+    let half = sg % 2u;
+    let sh = kh * G + rg / (P / 16u);
+    let sp_row = q0 + (rg % (P / 16u)) * 16u;
+    let tr = li / 4u;
+    let tq = li % 4u;
+    let th = kh * G + (tr / 16u) / (P / 16u);
+    let tpos = q0 + ((tr / 16u) % (P / 16u)) * 16u + tr % 16u;
+    let yb = tpos * qs + th * HD + tq * 32u;
+    let blocks = (p.kv_len + 63u) / 64u;
+    let none = vec4<f32>(-1.0e30);
+    let ke = li % 32u;
+    let kr = li / 32u;
+    let sb = tr * SS4 + tq * 4u;
+DECLARE_Q
+    var o0 = coop_mat16x16<f32, C>();
+    var o1 = coop_mat16x16<f32, C>();
+    var o2 = coop_mat16x16<f32, C>();
+    var o3 = coop_mat16x16<f32, C>();
+    var h0 = coop_mat16x16<f16, C>();
+    var h1 = coop_mat16x16<f16, C>();
+    var h2 = coop_mat16x16<f16, C>();
+    var h3 = coop_mat16x16<f16, C>();
+    var s0 = vec4<f16>();
+    var s1 = vec4<f16>();
+    var s2 = vec4<f16>();
+    var s3 = vec4<f16>();
+    var s4 = vec4<f16>();
+    var s5 = vec4<f16>();
+    var s6 = vec4<f16>();
+    var s7 = vec4<f16>();
+    var c = -3.4e38;
+    var l = 0.0;
+    if (li == 0u) { moved[0] = 0u; }
+    if (li < 64u) {
+        let col = li / 4u;
+        var v = vec4<f16>(0.0h);
+        if (col / 4u == li % 4u) { v[col % 4u] = 1.0h; }
+        sp[li] = v;
+    }
+    {
+        let kb = 0u;
+STAGE_LOAD_K
+STAGE_STORE_K
+STAGE_LOAD_V
+STAGE_STORE_V
+    }
+    workgroupBarrier();
+    let i0 = 0u;
+    let s4i = 4u;
+    let ident = coopLoad<coop_mat16x16<f16, B>>(&sp[i0], s4i);
+    workgroupBarrier();
+    for (var w0 = 0u; w0 < blocks; w0 += 4u) {
+    let w1 = min(w0 + 4u, blocks);
+    for (var kb = w0; kb < w1; kb++) {
+        {
+            let kb = min(kb + 1u, blocks - 1u);
+STAGE_LOAD_K
+        }
+SCORES
+        workgroupBarrier();
+STAGE_STORE_K
+        var v0 = vec4<f32>(sp[sb]) * scale2;
+        var v1 = vec4<f32>(sp[sb + 1u]) * scale2;
+        var v2 = vec4<f32>(sp[sb + 2u]) * scale2;
+        var v3 = vec4<f32>(sp[sb + 3u]) * scale2;
+        if (kb + 1u == blocks) {
+            let k0 = vec4<u32>(kb * 64u + tq * 16u) + vec4<u32>(0u, 1u, 2u, 3u);
+            let lim = vec4<u32>(p.kv_len);
+            v0 = select(none, v0, k0 < lim);
+            v1 = select(none, v1, k0 + vec4<u32>(4u) < lim);
+            v2 = select(none, v2, k0 + vec4<u32>(8u) < lim);
+            v3 = select(none, v3, k0 + vec4<u32>(12u) < lim);
+        }
+        let bm = max(max(v0, v1), max(v2, v3));
+        let tm = max(max(bm.x, bm.y), max(bm.z, bm.w));
+        var bq = max(tm, subgroupShuffleXor(tm, 1u));
+        bq = max(bq, subgroupShuffleXor(bq, 2u));
+        if (tq == 0u && c > -1.0e29 && bq > c + 4.0) { moved[0] = 1u; }
+        workgroupBarrier();
+        let go = moved[0];
+        var factor = 1.0;
+        if (bq > -1.0e29) {
+            if (c < -1.0e29) {
+                c = bq;
+            } else if (bq > c + 4.0) {
+                factor = exp2(c - bq);
+                c = bq;
+            }
+        }
+        l *= factor;
+        if (go != 0u) {
+FOLD_H
+STORES
+            storageBarrier();
+            workgroupBarrier();
+            if (factor != 1.0) {
+                for (var d = 0u; d < 32u; d++) { y[yb + d] = y[yb + d] * factor; }
+            }
+            if (li == 0u) { moved[0] = 0u; }
+            storageBarrier();
+            workgroupBarrier();
+RELOADS
+        }
+        let on = select(0.0, 1.0, c > -1.0e29);
+        // Scale softmax weights down by 2^-5 = 1/32 inside FP16 `sp`/`h0..h3` (cancels identically
+        // in `o / l`), keeping max weight <= 0.5 even at `bq = c + 4.0` so `h0..h3` can never overflow f16::MAX.
+        let cv = vec4<f32>(c + 5.0);
+        let w0v = vec4<f16>(exp2(v0 - cv) * on);
+        let w1v = vec4<f16>(exp2(v1 - cv) * on);
+        let w2v = vec4<f16>(exp2(v2 - cv) * on);
+        let w3v = vec4<f16>(exp2(v3 - cv) * on);
+        sp[sb] = w0v;
+        sp[sb + 1u] = w1v;
+        sp[sb + 2u] = w2v;
+        sp[sb + 3u] = w3v;
+        let add = (vec4<f32>(w0v) + vec4<f32>(w1v)) + (vec4<f32>(w2v) + vec4<f32>(w3v));
+        l += add.x + add.y + add.z + add.w;
+        workgroupBarrier();
+        {
+            let kb = min(kb + 1u, blocks - 1u);
+STAGE_LOAD_V
+        }
+VALUES
+        workgroupBarrier();
+STAGE_STORE_V
+    }
+FOLD_H
+    }
+    var lq = l + subgroupShuffleXor(l, 1u);
+    lq = lq + subgroupShuffleXor(lq, 2u);
+    let inv = 1.0 / max(lq, 1.0e-30);
+STORES
+    storageBarrier();
+    workgroupBarrier();
+EPILOGUE
+}
+"#;
+
+fn attention_coop_grouped_full64_impl(g: usize, x16_out: bool) -> String {
+    assert!(matches!(g, 1 | 2 | 4), "full64 grouped attention takes g in 1|2|4");
+    let bindings = if x16_out {
+        "@group(0) @binding(0) var<storage, read> kv4: array<vec4<f16>>;\n\
+@group(0) @binding(1) var<storage, read> q16: array<f16>;\n\
+@group(0) @binding(6) var<storage, read_write> y: array<f32>;\n\
+@group(0) @binding(7) var<storage, read_write> out_x16: array<vec2<u32>>;\n\
+@group(0) @binding(8) var<uniform> p: Params;"
+    } else {
+        "@group(0) @binding(0) var<storage, read> kv4: array<vec4<f16>>;\n\
+@group(0) @binding(1) var<storage, read> q16: array<f16>;\n\
+@group(0) @binding(2) var<storage, read_write> y: array<f32>;\n\
+@group(0) @binding(3) var<uniform> p: Params;"
+    };
+    let epilogue = if x16_out {
+        "    let padded = ((p.rows + 127u) / 128u) * 128u;\n\
+    let step_s = th * 4u + tq;\n\
+    let qbase = (step_s * padded + tpos) * 8u;\n\
+    if (tpos < p.rows) {\n\
+        for (var d4 = 0u; d4 < 8u; d4++) {\n\
+            let d = yb + d4 * 4u;\n\
+            let v = vec4<f32>(y[d], y[d + 1u], y[d + 2u], y[d + 3u]) * inv;\n\
+            out_x16[qbase + d4] = vec2<u32>(pack2x16float(v.xy), pack2x16float(v.zw));\n\
+        }\n\
+    } else if (tpos < padded) {\n\
+        for (var d4 = 0u; d4 < 8u; d4++) {\n\
+            out_x16[qbase + d4] = vec2<u32>(0u, 0u);\n\
+        }\n\
+    }"
+    } else {
+        "    for (var d = 0u; d < 32u; d++) { y[yb + d] = y[yb + d] * inv; }"
+    };
+    let declare_q: String = (0..8)
+        .map(|d| format!("    let qi{d} = sp_row * qs + sh * HD + {}u;\n    let qf{d} = coopLoadT<coop_mat16x16<f16, A>>(&q16[qi{d}], qs);\n", 16 * d))
+        .collect();
+    let stage = |off: &str| -> String {
+        (0..8)
+            .map(|i| format!("        {{\n            let at = (kb * 64u + kr + {}u) * row4 + kho4 + ke{off};\n            s{i} = kv4[at];\n        }}\n", i * 8))
+            .collect()
+    };
+    let store = |buf: &str| -> String {
+        (0..8).map(|i| format!("        {buf}[(kr + {}u) * KS4 + ke] = s{i};\n", i * 8)).collect()
+    };
+    let mut scores = String::from("        {\n            var acc0 = coop_mat16x16<f16, C>();\n            var acc1 = coop_mat16x16<f16, C>();\n");
+    for d in 0..8 {
+        scores += &format!(
+            "            {{\n                let ks = KS4;\n                let ik0 = (half * 32u) * KS4 + {}u;\n                let ik1 = (half * 32u + 16u) * KS4 + {}u;\n                let kf0 = coopLoad<coop_mat16x16<f16, B>>(&kt[ik0], ks);\n                let kf1 = coopLoad<coop_mat16x16<f16, B>>(&kt[ik1], ks);\n                acc0 = coopMultiplyAdd(qf{d}, kf0, acc0);\n                acc1 = coopMultiplyAdd(qf{d}, kf1, acc1);\n            }}\n",
+            4 * d,
+            4 * d
+        );
+    }
+    scores += "            let io0 = rg * 288u + half * 8u;\n            let io1 = io0 + 4u;\n            let s18 = SS4;\n            coopStoreT(acc0, &sp[io0], s18);\n            coopStoreT(acc1, &sp[io1], s18);\n        }\n";
+
+    let mut values = String::new();
+    for kk in [0usize, 16, 32, 48] {
+        values += &format!(
+            "        {{\n            let ia = rg * 288u + {}u;\n            let s18 = SS4;\n            let pa = coopLoadT<coop_mat16x16<f16, A>>(&sp[ia], s18);\n",
+            kk / 4
+        );
+        for f in 0..4 {
+            values += &format!(
+                "            {{\n                let iv = {kk}u * KS4 + half * 16u + {}u;\n                let vs = KS4;\n                let vb = coopLoadT<coop_mat16x16<f16, B>>(&vt[iv], vs);\n                h{f} = coopMultiplyAdd(pa, vb, h{f});\n            }}\n",
+                4 * f
+            );
+        }
+        values += "        }\n";
+    }
+
+    let fold_h = r#"        {
+            let fw0 = sg * 128u;
+            let fw1 = fw0 + 64u;
+            let s4f = 4u;
+            coopStoreT(h0, &sp[fw0], s4f);
+            coopStoreT(h1, &sp[fw1], s4f);
+            workgroupBarrier();
+            let g0 = coopLoadT<coop_mat16x16<f16, A>>(&sp[fw0], s4f);
+            o0 = coopMultiplyAdd(g0, ident, o0);
+            let g1 = coopLoadT<coop_mat16x16<f16, A>>(&sp[fw1], s4f);
+            o1 = coopMultiplyAdd(g1, ident, o1);
+            workgroupBarrier();
+            coopStoreT(h2, &sp[fw0], s4f);
+            coopStoreT(h3, &sp[fw1], s4f);
+            workgroupBarrier();
+            let g2 = coopLoadT<coop_mat16x16<f16, A>>(&sp[fw0], s4f);
+            o2 = coopMultiplyAdd(g2, ident, o2);
+            let g3 = coopLoadT<coop_mat16x16<f16, A>>(&sp[fw1], s4f);
+            o3 = coopMultiplyAdd(g3, ident, o3);
+            workgroupBarrier();
+            h0 = coop_mat16x16<f16, C>();
+            h1 = coop_mat16x16<f16, C>();
+            h2 = coop_mat16x16<f16, C>();
+            h3 = coop_mat16x16<f16, C>();
+        }
+"#;
+
+    let place = |f: usize| format!("sp_row * qs + sh * HD + half * 64u + {}u", 16 * f);
+    let stores: String = (0..4)
+        .map(|f| format!("        {{\n            let io = {};\n            coopStoreT(o{f}, &y[io], qs);\n        }}\n", place(f)))
+        .collect();
+    let reloads: String = (0..4)
+        .map(|f| format!("        {{\n            let io = {};\n            o{f} = coopLoadT<coop_mat16x16<f32, C>>(&y[io], qs);\n        }}\n", place(f)))
+        .collect();
+
+    ATTENTION_COOP_GROUPED_FULL64
+        .replace("BINDINGS", bindings)
+        .replace("EPILOGUE", epilogue)
+        .replace("GROUP", &g.to_string())
+        .replace("DECLARE_Q\n", &declare_q)
+        .replace("STAGE_LOAD_K\n", &stage(""))
+        .replace("STAGE_LOAD_V\n", &stage(" + kvd4"))
+        .replace("STAGE_STORE_K\n", &store("kt"))
+        .replace("STAGE_STORE_V\n", &store("vt"))
+        .replace("SCORES\n", &scores)
+        .replace("VALUES\n", &values)
+        .replace("FOLD_H\n", fold_h)
+        .replace("STORES\n", &stores)
+        .replace("RELOADS\n", &reloads)
+}
+
+/// [`ATTENTION_COOP_GROUPED_FULL64`] for `head_dim = 128` and `g` query heads per KV head (1, 2 or 4).
+pub(in crate::chain) fn attention_coop_grouped_full64(g: usize) -> String {
+    attention_coop_grouped_full64_impl(g, false)
+}
+
+/// [`ATTENTION_COOP_GROUPED_FULL64`] writing normalized outputs directly into tiled FP16 `X_F16_TILED`
+/// layout (`binding(7)`) via `dispatch_wide` (using `binding(6)` `y` as FP32 staging with zero scaled write-back).
+pub(in crate::chain) fn attention_coop_grouped_full64_x16(g: usize) -> String {
+    attention_coop_grouped_full64_impl(g, true)
 }

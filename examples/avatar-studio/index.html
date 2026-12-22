@@ -1,0 +1,641 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OAIY Avatar Studio · Create, Talk &amp; Embed</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="./icon.svg" alt="" width="28" height="28">
+      <div>
+        <strong>OAIY Avatar Studio</strong>
+        <span class="sub">LongCat Avatar · Vidu-S3 · TTS.computer</span>
+      </div>
+    </div>
+
+    <div class="conn">
+      <a id="download-softn-link" class="btn ghost small" href="/v1/avatars/ui/avatar-studio.softn" download="avatar-studio.softn" style="text-decoration:none" title="Download self-contained SoftN v2 app bundle">↓ .softn</a>
+      <select id="transport-mode" title="Connection transport">
+        <option value="local" selected>Local OAIY</option>
+        <option value="formlogic-relay">FormLogic Relay</option>
+      </select>
+      <input id="oaiy-url" type="url" value="http://127.0.0.1:8080" placeholder="http://127.0.0.1:8080" aria-label="OAIY Gateway URL">
+      <input id="relay-node" type="text" placeholder="Node ID" aria-label="FormLogic Relay Node ID" hidden>
+      <input id="oaiy-key" type="password" placeholder="API key (optional)" aria-label="API key">
+      <button id="connect-btn" class="btn primary" type="button">Connect</button>
+      <span id="conn-pill" class="pill off">Disconnected</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- Left: Live Avatar Stage -->
+    <section class="stage-pane">
+      <div class="stage-head">
+        <div class="stage-badges">
+          <span id="session-pill" class="pill off">Idle</span>
+          <span id="gpu-pill" class="pill off" hidden>GPU: Idle</span>
+          <span id="meta-badge" class="meta">Pick or create an avatar on the right</span>
+        </div>
+        <div class="stage-actions">
+          <select id="live-mode-select" title="Switch render mode live" hidden>
+            <option value="smart_idle">Smart Idle (0% GPU)</option>
+            <option value="live">Live GPU</option>
+          </select>
+          <select id="stream-mode" title="Video stream transport" hidden>
+            <option value="synced" selected>Synced A/V</option>
+            <option value="mp4">fMP4 (&lt;video&gt;)</option>
+            <option value="webm">WebM (&lt;video&gt;)</option>
+            <option value="mjpeg">MJPEG + PCM</option>
+          </select>
+          <button id="stage-embed-btn" class="btn ghost small" type="button" hidden title="Embed this avatar on any website">Embed</button>
+          <button id="mute-btn" class="btn ghost small" type="button" disabled>Mute</button>
+          <button id="interrupt-btn" class="btn warn small" type="button" disabled>Stop</button>
+          <button id="end-btn" class="btn danger small" type="button" disabled>Close</button>
+        </div>
+      </div>
+
+      <div class="viewport" id="viewport">
+        <div id="stage-placeholder" class="placeholder">
+          <div class="placeholder-icon">◎</div>
+          <h2>Bring a portrait to life</h2>
+          <p>Preview a photo or open a saved pack. Your browser can play the frames and synthesize speech on the CPU.</p>
+          <div class="row" style="justify-content:center;margin-top:14px">
+            <label class="btn primary" style="cursor:pointer">
+              Drop / Upload Any Photo
+              <input id="hero-photo-pick" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+            </label>
+            <label class="btn ghost" style="cursor:pointer">
+              Load .avpack / .avm
+              <input id="hero-pack-pick" type="file" accept=".avpack,.avm,.bin,application/octet-stream" hidden>
+            </label>
+          </div>
+        </div>
+        <video id="avatar-video" autoplay playsinline hidden></video>
+        <img id="avatar-img" alt="Live Avatar stream" hidden>
+        <canvas id="avatar-canvas" aria-label="Live Avatar stream" hidden></canvas>
+        <div id="speaking-badge" class="speaking-badge" hidden>Speaking</div>
+      </div>
+
+      <!-- Quick Speak Bar (type & press Enter right below the avatar!) -->
+      <form id="quick-speak-form" class="quick-speak">
+        <input id="quick-speak-input" type="text" placeholder="Type anything for your avatar to say… (try adding [laugh] or [sigh])" autocomplete="off">
+        <button id="quick-laugh-btn" class="btn ghost small" type="button" title="Insert [laugh]">+[laugh]</button>
+        <button id="quick-speak-btn" class="btn primary" type="submit" disabled>Speak</button>
+      </form>
+
+      <!-- Interactive Stage Background Studio (0% GPU live compositing) -->
+      <div class="bg-bar" id="bg-bar">
+        <div class="bg-bar-row">
+          <span class="bg-label">Background</span>
+          <div class="bg-swatches" role="group" aria-label="Avatar background presets">
+            <button type="button" class="bg-swatch active" data-bg-kind="original" title="Original / Default">Orig</button>
+            <button type="button" class="bg-swatch sw-transparent" data-bg-kind="transparent" title="Transparent (alpha cutout)">Alpha</button>
+            <button type="button" class="bg-swatch sw-studio-light" data-bg-kind="preset" data-bg-id="studio-light" title="Studio Light"></button>
+            <button type="button" class="bg-swatch sw-studio-dark" data-bg-kind="preset" data-bg-id="studio-dark" title="Dark Studio"></button>
+            <button type="button" class="bg-swatch sw-midnight-glow" data-bg-kind="preset" data-bg-id="midnight-glow" title="Midnight Glow"></button>
+            <button type="button" class="bg-swatch sw-warm-sunset" data-bg-kind="preset" data-bg-id="warm-sunset" title="Warm Sunset"></button>
+            <button type="button" class="bg-swatch sw-cozy-office" data-bg-kind="preset" data-bg-id="cozy-office" title="Cozy Studio"></button>
+            <button type="button" class="bg-swatch sw-chroma-green" data-bg-kind="preset" data-bg-id="chroma-green" title="Chroma Green Screen"></button>
+            <label class="bg-swatch sw-color" title="Pick any solid background color">
+              <input id="bg-color-picker" type="color" value="#1e293b">
+            </label>
+          </div>
+          <div class="bg-tools">
+            <label class="btn ghost small file-btn" title="Upload any photo as your avatar background">
+              Photo BG
+              <input id="bg-image-file" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+            </label>
+            <button id="bg-ai-toggle" class="btn ghost small" type="button" title="Generate a custom scene with OAIY's image model">AI BG</button>
+            <label class="bg-blur-wrap" id="bg-blur-wrap" title="Background depth-of-field blur" hidden>
+              <span>Blur</span>
+              <input id="bg-blur" type="range" min="0" max="16" value="4">
+            </label>
+          </div>
+        </div>
+        <div class="bg-ai-bar" id="bg-ai-bar" hidden>
+          <input id="bg-ai-prompt" type="text" placeholder="Describe a background scene (e.g. cozy sunlit modern office with plants, soft bokeh)…">
+          <button id="bg-ai-gen-btn" class="btn primary small" type="button">Generate BG</button>
+        </div>
+      </div>
+
+      <div class="telemetry">
+        <div class="stat"><span>Mode</span><strong id="t-src">—</strong></div>
+        <div class="stat"><span>CPU / Chunk</span><strong id="t-tot">—</strong></div>
+        <div class="stat"><span>Chunks</span><strong id="t-chunks">0</strong></div>
+        <div class="stat"><span>Backbone</span><strong id="t-bb">—</strong></div>
+        <div class="stat"><span>VAE</span><strong id="t-vae">—</strong></div>
+      </div>
+    </section>
+
+    <!-- Right: Streamlined 4-Tab Control Dock -->
+    <aside class="dock">
+      <nav class="tabs tabs4" role="tablist">
+        <button role="tab" data-tab="setup" aria-selected="true">Avatars</button>
+        <button role="tab" data-tab="direct" aria-selected="false">Speak</button>
+        <button role="tab" data-tab="chat" aria-selected="false">AI Chat</button>
+        <button role="tab" data-tab="embed" aria-selected="false">Embed</button>
+      </nav>
+
+      <!-- Tab 1: Avatars (Gallery + Easy Create / Load Wizard) -->
+      <section class="panel" data-panel="setup">
+        <!-- Saved Avatars Gallery -->
+        <div id="packs-card" class="creator-card packs-card">
+          <div class="creator-head">
+            <strong>Your Avatars</strong>
+            <div class="row" style="gap:6px">
+              <button id="import-local-pack" class="btn ghost small" type="button" hidden>Save to OAIY</button>
+              <label class="btn ghost small" style="cursor:pointer;margin:0" title="Open a .avpack or .avm in this browser">
+                Load File
+                <input id="local-pack-file" type="file" accept=".avpack,.avm,.bin,application/octet-stream" hidden>
+              </label>
+              <span id="packs-count-badge" class="mini-badge">0 saved</span>
+            </div>
+          </div>
+          <div id="packs-list" class="packs-list">
+            <p class="note">No saved avatars yet. Upload a photo or generate one with AI below to create a talking avatar pack.</p>
+          </div>
+          <div id="pack-visemes-wrap" class="pack-visemes-wrap" hidden>
+            <div class="field-head">
+              <span id="pack-visemes-label">Baked Full-Frame Pose &amp; Mouth Bank</span>
+              <button id="pack-visemes-close" class="btn ghost small" type="button">Hide</button>
+            </div>
+            <img id="pack-visemes-img" alt="Baked viseme contact sheet">
+            <span id="pack-visemes-legend" class="viseme-legend"></span>
+          </div>
+        </div>
+
+        <!-- Unified Create New Avatar Wizard (Photo Upload OR AI Generation -> Instant Preview OR Bake Pack) -->
+        <div class="creator-card create-pack-hero" id="create-avatar-wizard">
+          <div class="creator-head">
+            <strong>Create New Avatar</strong>
+            <span id="crop-badge" class="mini-badge">448×256 · Transparent</span>
+          </div>
+
+          <div class="seg" role="tablist" aria-label="Portrait source">
+            <button type="button" class="seg-btn" data-source-tab="upload" aria-selected="true">1. Upload Photo</button>
+            <button type="button" class="seg-btn" data-source-tab="ai" aria-selected="false">2. Generate with AI</button>
+          </div>
+
+          <!-- Upload / Dropzone -->
+          <div id="source-upload-pane">
+            <label class="dropzone" id="portrait-drop">
+              <input id="portrait-file" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+              <img id="portrait-preview" alt="Portrait preview" hidden>
+              <span id="portrait-label">Click or drop any portrait photo here (JPG, PNG, WebP)</span>
+            </label>
+          </div>
+
+          <!-- AI Portrait Generator (Prompt or Photo Likeness using OAIY Default Image Model) -->
+          <div id="source-ai-pane" hidden>
+            <div class="field-head" style="margin-bottom:6px">
+              <span>AI Portrait Generator</span>
+              <span id="image-model-badge" class="mini-badge">OAIY Default Image</span>
+            </div>
+            <div class="seg" role="tablist" aria-label="Avatar creation mode" style="margin-bottom:6px">
+              <button type="button" class="seg-btn" data-create-mode="prompt" aria-selected="true">From Prompt</button>
+              <button type="button" class="seg-btn" data-create-mode="likeness" aria-selected="false">From Photo Likeness</button>
+            </div>
+            <div class="chips" aria-label="Style presets" style="margin-bottom:6px">
+              <button type="button" class="chip" data-style="photoreal">Photoreal</button>
+              <button type="button" class="chip" data-style="cyberpunk">Cyberpunk</button>
+              <button type="button" class="chip" data-style="anime">Anime</button>
+              <button type="button" class="chip" data-style="3d">3D Stylized</button>
+              <button type="button" class="chip" data-style="fantasy">Fantasy</button>
+            </div>
+            <textarea id="create-prompt" rows="2" placeholder="Describe a character portrait (e.g. Friendly studio host, shoulders up, looking at camera, soft lighting)…"></textarea>
+            <button id="create-avatar-btn" class="btn wide" type="button" disabled style="margin-top:6px">Generate Character Portrait</button>
+            <p id="create-note" class="note" style="margin-top:4px">Uses OAIY's default image model and auto-crops to the selected resolution.</p>
+          </div>
+
+          <div id="crop-controls" class="crop-controls" hidden>
+            <label class="crop-slider">
+              <span id="crop-axis-label">Vertical framing</span>
+              <input id="crop-focus" type="range" min="0" max="100" value="25">
+            </label>
+          </div>
+          <div id="portrait-actions" class="row portrait-actions" hidden>
+            <button id="restore-upload-btn" class="btn ghost small" type="button" hidden>Use Original Photo</button>
+            <button id="clear-portrait-btn" class="btn ghost small" type="button">Clear Photo</button>
+          </div>
+
+          <div class="row">
+            <input id="pack-name" type="text" style="flex:1;min-width:0" placeholder="Avatar name (auto-filled from photo)…">
+          </div>
+
+          <label class="field">
+            <span>Avatar generator</span>
+            <select id="avatar-generator">
+              <option value="auto">Automatic</option>
+              <option value="longcat">LongCat Avatar</option>
+              <option value="vidu">Vidu-S3</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Model</span>
+            <select id="avatar-model">
+              <option value="">Connect to OAIY first…</option>
+            </select>
+          </label>
+          <p class="note" id="generator-note">The generator uses a GPU once to bake the frames. Playback and speech run on the browser CPU.</p>
+          <label class="check">
+            <input id="bake-transparent" type="checkbox" checked>
+            <span>Transparent background (changeable scenes &amp; website overlay)</span>
+          </label>
+          <label class="check">
+            <input id="unload-after-bake" type="checkbox" checked>
+            <span>Free GPU VRAM after creating pack (0% GPU playback)</span>
+          </label>
+
+          <!-- Live Async Bake Progress Bar -->
+          <div id="bake-progress-wrap" class="progress-wrap" hidden>
+            <div class="progress-head">
+              <span id="bake-stage-text" role="status">Preparing…</span>
+              <strong id="bake-elapsed-text"></strong>
+              <button id="bake-cancel-btn" class="btn ghost small" type="button" hidden>Cancel</button>
+            </div>
+            <div class="progress-track">
+              <div id="bake-progress-fill" class="progress-fill" style="width:0%"></div>
+            </div>
+          </div>
+
+          <div class="wizard-actions">
+            <button id="bake-pack-btn" class="btn primary wide" type="button" disabled>Create Transparent Avatar Pack</button>
+            <button id="instant-photo-btn" class="btn ghost wide" type="button" disabled title="Animate this portrait immediately on client CPU at 0% GPU (no baking wait)">Try Instant 0-GPU Preview (Any Photo)</button>
+          </div>
+          <p id="setup-note" class="note"></p>
+        </div>
+
+        <!-- Advanced: Engine, Resolution & Live GPU Streaming -->
+        <details class="creator-card details-card">
+          <summary class="creator-head summary-head">
+            <strong>Advanced Engine &amp; Live GPU Mode</strong>
+            <span id="mode-summary-badge" class="mini-badge">0% GPU Browser</span>
+          </summary>
+          <div class="details-body">
+            <div class="field">
+              <div class="field-head">
+                <span>Render Efficiency Mode</span>
+              </div>
+              <div class="seg seg3" role="tablist" aria-label="Avatar render mode">
+                <button type="button" class="seg-btn mode-btn" data-render-mode="avatar_pack" aria-selected="true">Zero-GPU Pack</button>
+                <button type="button" class="seg-btn mode-btn" data-render-mode="smart_idle" aria-selected="false">Smart Idle</button>
+                <button type="button" class="seg-btn mode-btn" data-render-mode="live" aria-selected="false">Live GPU</button>
+              </div>
+              <p id="render-mode-note" class="note">Bake the frames once, then play speech and motion in the browser on the CPU.</p>
+            </div>
+            <div class="grid2">
+              <label class="field">
+                <span>Resolution</span>
+                <select id="resolution">
+                  <option value="448x256" selected>448 × 256 (16:9 HD · recommended)</option>
+                  <option value="384x224">384 × 224 (fast live streaming)</option>
+                  <option value="320x192">320 × 192 (ultra-fast 8 GB live)</option>
+                  <option value="480x288">480 × 288 (16:9 Vidu native HD)</option>
+                  <option value="832x480">832 × 480 (16:9 LongCat native HD)</option>
+                  <option value="auto">Auto (match portrait aspect)</option>
+                  <option value="288x480">288 × 480 (9:16 vertical)</option>
+                  <option value="384x384">384 × 384 (1:1 square)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Seed</span>
+                <input id="seed" type="number" value="42" min="0" step="1">
+              </label>
+            </div>
+            <label id="refiner-row" class="check">
+              <input id="use-refiner" type="checkbox">
+              <span>Enable 2× HD Refiner (Vidu-S3 only, ~24 GB VRAM)</span>
+            </label>
+            <div id="longcat-opts" class="creator-card" hidden>
+              <div class="creator-head">
+                <strong>LongCat quality &amp; VRAM</strong>
+                <span class="mini-badge">25 fps · KV-Cached</span>
+              </div>
+              <label class="field">
+                <span>Denoising Steps</span>
+                <select id="longcat-steps">
+                  <option value="4">4 steps (fastest live streaming)</option>
+                  <option value="6" selected>6 steps (balanced pack &amp; live quality)</option>
+                  <option value="8">8 steps (highest detail pack baking)</option>
+                </select>
+              </label>
+              <label class="check">
+                <input id="longcat-low-vram" type="checkbox" checked>
+                <span>8 GB GPU Mode (RTX 3070 · ≤ 7.5 GB VRAM, fast RAM streaming)</span>
+              </label>
+            </div>
+            <label class="field">
+              <span>Initial Direction Prompt</span>
+              <textarea id="init-prompt" rows="2">The person looks naturally into the camera, talking calmly and conversationally with subtle realistic lip movements, gentle blinking, and minimal relaxed head motion. Keep the camera completely stationary and the background completely static and unchanged.</textarea>
+            </label>
+            <button id="start-btn" class="btn wide" type="button" disabled>Start Live Avatar Session</button>
+          </div>
+        </details>
+      </section>
+
+      <!-- Tab 2: Speak & Voice Studio -->
+      <section class="panel" data-panel="direct" hidden>
+        <label class="field">
+          <div class="field-head">
+            <span id="speak-label">Speak Text (tts.computer Neural · Exact 200 Hz Lip-Sync)</span>
+          </div>
+          <textarea id="speak-text" rows="3" placeholder="Type what the avatar should say… (supports [laugh], [giggle], [sigh], [gasp], [hmm] in tts.computer mode!)"></textarea>
+        </label>
+
+        <div id="sfx-chips" class="chips" aria-label="Insert vocal SFX">
+          <button type="button" class="chip" data-insert-sfx=" [laugh]">+ [laugh]</button>
+          <button type="button" class="chip" data-insert-sfx=" [giggle]">+ [giggle]</button>
+          <button type="button" class="chip" data-insert-sfx=" [sigh]">+ [sigh]</button>
+          <button type="button" class="chip" data-insert-sfx=" [gasp]">+ [gasp]</button>
+          <button type="button" class="chip" data-insert-sfx=" [hmm]">+ [hmm]</button>
+        </div>
+
+        <button id="speak-text-btn" class="btn primary wide" type="button" disabled>Speak Text (Client Neural TTS)</button>
+
+        <div class="creator-card voice-card">
+          <div class="creator-head">
+            <strong>Speech Engine &amp; Voice</strong>
+            <span id="voice-mode-badge" class="mini-badge">tts.computer · Neural</span>
+          </div>
+          <div class="seg" role="tablist" aria-label="TTS Engine">
+            <button type="button" class="seg-btn tts-engine-btn" data-tts-backend="tts_computer" aria-selected="true">TTS.computer v1.6.0</button>
+            <button type="button" class="seg-btn tts-engine-btn" data-tts-backend="qwen3_tts" aria-selected="false">Qwen3-TTS (Server GPU)</button>
+          </div>
+
+          <div id="tts-computer-controls">
+            <div class="grid2">
+              <label class="field">
+                <span>Voice</span>
+                <select id="local-tts-gender">
+                  <option value="female" selected>Female</option>
+                  <option value="male">Male</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Model Mode</span>
+                <select id="local-tts-mode">
+                  <option value="neural" selected>Neural + SFX (4.74 MiB)</option>
+                  <option value="polish">Bark Polish (185 KB)</option>
+                  <option value="dsp">Vocal Tract DSP (0 B)</option>
+                </select>
+              </label>
+            </div>
+            <div class="grid2">
+              <label class="field">
+                <div class="field-head">
+                  <span>Speed</span>
+                  <span id="local-tts-speed-val" class="mini-badge">1.00×</span>
+                </div>
+                <input id="local-tts-speed" type="range" min="0.75" max="1.35" step="0.05" value="1.00">
+              </label>
+              <label class="field">
+                <div class="field-head">
+                  <span>Expressiveness</span>
+                  <span id="local-tts-expr-val" class="mini-badge">1.05</span>
+                </div>
+                <input id="local-tts-expr" type="range" min="0.4" max="1.8" step="0.05" value="1.05">
+              </label>
+            </div>
+            <p id="local-tts-note" class="note">The browser matches each phoneme to a saved mouth shape and plays the frames in sync with the voice.</p>
+          </div>
+
+          <div id="qwen-tts-controls" hidden>
+            <label class="field">
+              <span>Voice Preset / Saved Voice</span>
+              <select id="tts-voice">
+                <option value="alloy">alloy (default)</option>
+              </select>
+            </label>
+            <div class="chips" aria-label="Voice prompt presets">
+              <button type="button" class="chip" data-voice-preset="warm">Warm Host</button>
+              <button type="button" class="chip" data-voice-preset="energetic">Energetic</button>
+              <button type="button" class="chip" data-voice-preset="calm">Deep Calm</button>
+              <button type="button" class="chip" data-voice-preset="british">British Storyteller</button>
+              <button type="button" class="chip" data-voice-preset="clear">Clear Prompt</button>
+            </div>
+            <label class="field">
+              <span>Audio / Voice Prompt (optional — describes voice &amp; tone)</span>
+              <textarea id="tts-instructions" rows="2" placeholder="e.g. Warm, expressive Australian female voice, friendly conversational pace with natural energy…"></textarea>
+            </label>
+            <div class="field">
+              <span>Clone Voice from Audio File (optional — WAV / MP3 / M4A / OGG)</span>
+              <div class="row">
+                <label class="btn ghost small file-btn">
+                  Upload Voice Clip
+                  <input id="voice-clone-file" type="file" accept="audio/*,.wav,.mp3,.m4a,.ogg,.flac,.webm" hidden>
+                </label>
+                <span id="voice-clone-status" class="note">No clone clip attached</span>
+                <button id="voice-clone-clear" class="btn ghost small" type="button" hidden>Clear</button>
+              </div>
+              <input id="voice-clone-transcript" type="text" placeholder="Optional: transcript of the uploaded clip (leave blank for instant zero-shot cloning)" hidden>
+            </div>
+          </div>
+          <p class="note">Shared across Quick Speak, Direct Speak, and AI Chat.</p>
+        </div>
+
+        <details class="creator-card details-card">
+          <summary class="creator-head summary-head">
+            <strong>Audio Upload, Mic &amp; Live GPU Direction</strong>
+            <span class="mini-badge">Optional</span>
+          </summary>
+          <div class="details-body">
+            <div class="field">
+              <span>Direct Audio (WAV upload or Microphone)</span>
+              <div class="row">
+                <label class="btn ghost file-btn">
+                  Upload WAV
+                  <input id="audio-file" type="file" accept="audio/wav,audio/*" hidden>
+                </label>
+                <button id="mic-btn" class="btn ghost" type="button" disabled>Record Mic</button>
+              </div>
+              <span id="audio-note" class="note">Drives lip-sync directly from audio clips or your mic.</span>
+            </div>
+
+            <hr class="sep">
+
+            <label class="field">
+              <span>Live Direction Prompt (Live GPU mode)</span>
+              <textarea id="live-prompt" rows="2" placeholder="Steer expression, emotion, gesture, or lighting live mid-stream…"></textarea>
+            </label>
+            <button id="apply-prompt-btn" class="btn wide" type="button" disabled>Update Direction Live</button>
+
+            <div class="field" id="live-references">
+              <span>Vidu-S3 reference images (0–3)</span>
+              <div class="row">
+                <label class="btn ghost file-btn">
+                  Choose Refs
+                  <input id="refs-files" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden>
+                </label>
+                <button id="apply-refs-btn" class="btn" type="button" disabled>Apply</button>
+                <button id="clear-refs-btn" class="btn ghost" type="button" disabled>Clear</button>
+              </div>
+              <div id="refs-thumbs" class="refs-thumbs"></div>
+            </div>
+          </div>
+        </details>
+      </section>
+
+      <!-- Tab 3: Conversational AI Chat -->
+      <section class="panel chat-panel" data-panel="chat" hidden>
+        <div class="grid2">
+          <label class="field">
+            <span>Chat LLM (OAIY)</span>
+            <select id="chat-model"><option value="">OAIY Default LLM</option></select>
+          </label>
+          <label class="field" id="chat-qwen-voice-wrap" hidden>
+            <span>Qwen3-TTS Voice</span>
+            <select id="chat-voice"><option value="alloy">alloy</option></select>
+          </label>
+          <div class="field" id="chat-local-voice-wrap">
+            <span>Voice Engine</span>
+            <span id="chat-voice-badge" class="mini-badge" style="padding:7px 10px;max-width:none">tts.computer · Female · Neural</span>
+          </div>
+        </div>
+        <div class="field" id="chat-qwen-prompt-wrap" hidden>
+          <div class="field-head">
+            <span>Qwen3-TTS Prompt / Clone (optional)</span>
+          </div>
+          <div class="row">
+            <input id="chat-voice-prompt" type="text" style="flex:1;min-width:0" placeholder="Optional Qwen3-TTS voice description prompt…">
+            <label class="btn ghost small file-btn" title="Upload an audio clip to clone its voice">
+              Clone Clip
+              <input id="chat-voice-clone-file" type="file" accept="audio/*,.wav,.mp3,.m4a,.ogg,.flac,.webm" hidden>
+            </label>
+            <button id="chat-voice-clone-clear" class="btn ghost small" type="button" hidden>×</button>
+          </div>
+        </div>
+        <label class="field">
+          <span>Persona / System Prompt</span>
+          <textarea id="chat-system" rows="2">You are a friendly, expressive live video avatar assistant. Keep replies concise (1-3 natural spoken sentences) so they sound great aloud.</textarea>
+        </label>
+
+        <div id="chat-log" class="chat-log" aria-live="polite">
+          <div class="chat-empty">Load any avatar and chat here — OAIY LLM replies are spoken automatically with exact lip-sync.</div>
+        </div>
+
+        <form id="chat-form" class="chat-composer">
+          <input id="chat-input" type="text" placeholder="Ask your avatar anything…" autocomplete="off">
+          <button id="chat-send" class="btn primary" type="submit" disabled>Send</button>
+        </form>
+      </section>
+
+      <!-- Tab 4: Website Embed Builder (Web Component + iframe + Static ZIP Bundle) -->
+      <section class="panel" data-panel="embed" hidden>
+        <div class="creator-card create-pack-hero">
+          <div class="creator-head">
+            <strong>Embed Avatar on Any Website</strong>
+            <span class="mini-badge">0% GPU · tts.computer</span>
+          </div>
+          <p class="note">Host your avatar &amp; <code>tts.computer</code> voice completely on the visitor's browser CPU — zero backend or GPU server needed!</p>
+
+          <label class="field">
+            <span>Select Avatar to Embed</span>
+            <select id="embed-pack-select">
+              <option value="">Create or save an avatar first…</option>
+            </select>
+          </label>
+
+          <div class="grid2">
+            <label class="field">
+              <span>Embed Type</span>
+              <select id="embed-kind">
+                <option value="webcomponent" selected>&lt;oaiy-avatar&gt; Tag</option>
+                <option value="iframe">&lt;iframe&gt; Drop-In</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Avatar Model Format</span>
+              <select id="embed-format">
+                <option value="avpack" selected>Phoneme frames (.avpack)</option>
+                <option value="avm">Micro-model (.avm)</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="grid2">
+            <label class="field">
+              <span>Voice Bundle (tts.computer)</span>
+              <select id="embed-voice-mode">
+                <option value="neural" selected>Neural + SFX (4.74 MiB)</option>
+                <option value="polish">Bark Polish (185 KB · Ultra-Light)</option>
+                <option value="dsp">Vocal Tract DSP (0 B)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Voice Gender</span>
+              <select id="embed-voice-gender">
+                <option value="female" selected>Female</option>
+                <option value="male">Male</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="grid2">
+            <label class="field">
+              <span>Background</span>
+              <select id="embed-bg">
+                <option value="auto" selected>Use pack background</option>
+                <option value="transparent">Transparent (floats on page)</option>
+                <option value="midnight-glow">Midnight Glow</option>
+                <option value="studio-dark">Dark Studio</option>
+                <option value="studio-light">Studio Light</option>
+                <option value="warm-sunset">Warm Sunset</option>
+                <option value="cozy-office">Cozy Studio</option>
+              </select>
+            </label>
+            <label class="field" style="justify-content:flex-end">
+              <span>Visitor Controls</span>
+              <label class="check" style="padding:7px 0">
+                <input id="embed-controls" type="checkbox" checked>
+                <span>Show Speak bar</span>
+              </label>
+            </label>
+          </div>
+
+          <label class="field">
+            <span>Default Greeting Line</span>
+            <input id="embed-greeting" type="text" value="Hi! Welcome to our website. Ask me anything! [laugh]">
+          </label>
+
+          <div class="row">
+            <a id="embed-download-zip" class="btn primary" style="flex:1;text-decoration:none" href="#" download>Download Website Bundle (.zip)</a>
+            <button id="embed-preview-toggle" class="btn ghost" type="button">Live Preview</button>
+          </div>
+          <p id="embed-bundle-note" class="note">Downloads a self-contained folder (<code>index.html</code> + avatar + <code>tts.wasm</code>) ready for Cloudflare Pages, Netlify, GitHub Pages, or FormLogic.</p>
+        </div>
+
+        <!-- Inline Live Embed Preview -->
+        <div id="embed-preview-card" class="creator-card" hidden>
+          <div class="creator-head">
+            <strong>Live Website Embed Preview</strong>
+            <div class="row" style="gap:6px">
+              <button id="embed-test-speak" class="btn primary small" type="button">Test postMessage Speak</button>
+              <a id="embed-open-tab" class="btn ghost small" href="#" target="_blank" rel="noopener" style="text-decoration:none">Open Tab</a>
+            </div>
+          </div>
+          <div class="embed-preview-box">
+            <iframe id="embed-preview-frame" title="Live OAIY Avatar Embed Preview" allow="autoplay"></iframe>
+          </div>
+        </div>
+
+        <!-- Copyable HTML + JS Embed Snippet -->
+        <div class="creator-card">
+          <div class="creator-head">
+            <strong>Copy-Paste HTML Snippet</strong>
+            <button id="embed-copy-btn" class="btn ghost small" type="button">Copy HTML</button>
+          </div>
+          <textarea id="embed-snippet" class="code-box" rows="9" readonly spellcheck="false"></textarea>
+        </div>
+      </section>
+    </aside>
+  </main>
+
+  <canvas id="crop-canvas" width="480" height="288" hidden></canvas>
+  <div id="toast" class="toast" hidden role="status" aria-live="polite"></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

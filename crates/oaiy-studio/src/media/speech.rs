@@ -11,6 +11,8 @@ use crate::config;
 use crate::util::{bool_or, str_or};
 use oaiy_engine::json::Json;
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout};
+use std::sync::{Arc, Mutex};
 
 /// OpenAI's built-in voice names, as descriptions VoiceDesign can speak in.
 pub const STOCK_VOICES: [(&str, &str); 13] = [
@@ -198,11 +200,31 @@ fn seed(body: &Json) -> Result<i64, String> {
     }
 }
 
-/// A speech request as the worker's, with the model name, what the voice is
-/// (for the job list), and roughly how many 80 ms frames it will take.
-pub fn speech_request(cfg: &Json, root: &Path, output_dir: &Path, body: &Json) -> Result<(Json, String, String, usize), String> {
-    let section = section(cfg)?;
-    let (name, model) = crate::media::pick_model(section, body, "speech")?;
+/// A voice sent as a recording to clone (a data URL, or its base64), which only a line streamed as it is spoken can be
+/// in ([`TtsStreamManager`]).
+fn recording(body: &Json) -> Option<&str> {
+    body.get("voice_audio").or_else(|| body.get("clone_audio")).and_then(Json::as_str).map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// `body` with the names a streamed line's fields also go by (`text`, `voice_prompt`, `speech_model`) as the ones read
+/// here, so a line is the same whichever way it is spoken.
+fn as_asked(body: &Json) -> Json {
+    let mut asked = body.clone();
+    for (name, also) in [("input", "text"), ("instructions", "voice_prompt")] {
+        if body.get(name).is_none_or(|v| matches!(v, Json::Null)) {
+            if let Some(v) = body.get(also) {
+                crate::util::set(&mut asked, name, v.clone());
+            }
+        }
+    }
+    if let Some(model) = body.get("speech_model").filter(|m| m.as_str().is_some_and(|m| !m.trim().is_empty())) {
+        crate::util::set(&mut asked, "model", model.clone());
+    }
+    asked
+}
+
+/// What the worker is told of a line whatever its voice: its words, seed, GPU and length.
+fn line_fields(cfg: &Json, output_dir: &Path, body: &Json) -> Result<Vec<(String, Json)>, String> {
     let input = body.get("input").and_then(Json::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or("input must be the text to speak")?;
     if input.len() > 20_000 {
         return Err("input is limited to 20000 bytes".into());
@@ -220,6 +242,20 @@ pub fn speech_request(cfg: &Json, root: &Path, output_dir: &Path, body: &Json) -
     if let Some(s) = body.get("max_seconds").and_then(Json::as_f64) {
         f.push(("max_seconds".into(), Json::Num(s.clamp(1.0, 600.0))));
     }
+    Ok(f)
+}
+
+/// A speech request as the worker's, with the model name, what the voice is
+/// (for the job list), and roughly how many 80 ms frames it will take.
+pub fn speech_request(cfg: &Json, root: &Path, output_dir: &Path, body: &Json) -> Result<(Json, String, String, usize), String> {
+    let body = &as_asked(body);
+    if recording(body).is_some() {
+        return Err("a voice from a recording (voice_audio) is spoken by a Qwen3-TTS model with response_format pcm at speed 1; design and save a voice for other formats".into());
+    }
+    let section = section(cfg)?;
+    let (name, model) = crate::media::pick_model(section, body, "speech")?;
+    let mut f = line_fields(cfg, output_dir, body)?;
+    let input = str_or(body, "input", "").trim();
     let asked = voice_name(body);
     let dir = voices_dir(cfg, root);
     // A voice sent inline is written beside the job's output for the worker,
@@ -377,6 +413,535 @@ pub fn convert_args(format: &str, speed: f64) -> Vec<String> {
     };
     args.extend(codec.iter().map(|s| s.to_string()));
     args
+}
+
+enum TtsWorkerErr {
+    /// The worker is gone, or does not answer as one.
+    Fatal(String),
+    /// The request was refused.
+    Logic(String),
+    /// Its model did not load, or the GPU ran out of memory or faulted: not the request's fault.
+    Gpu(String),
+}
+
+impl TtsWorkerErr {
+    /// What an `error` event says.
+    fn said(event: &Json) -> Self {
+        let why = str_or(event, "error", "streaming TTS failed").to_string();
+        if str_or(event, "stage", "") == "load" || crate::media::out_of_memory(&why) || crate::media::gpu_fault(&why) {
+            return Self::Gpu(why);
+        }
+        Self::Logic(why)
+    }
+}
+
+/// Persistent streaming Qwen3-TTS worker (`oaiy-media --serve-tts`) kept warm across
+/// `POST /v1/audio/speech` PCM streams so VoiceDesign prompts, saved voices, and cloned audio
+/// start streaming 24 kHz mono PCM in ~120-200 ms without stopping or reloading the LLM.
+struct TtsWorkerProc {
+    child: Arc<Mutex<Child>>,
+    stdin: Arc<Mutex<ChildStdin>>,
+    stdout: std::io::BufReader<ChildStdout>,
+    worker_bin: PathBuf,
+    device: usize,
+}
+
+impl TtsWorkerProc {
+    fn spawn(bin: &Path, device: usize, log: &std::sync::Arc<crate::util::LogRing>) -> Result<Self, String> {
+        use std::io::BufRead as _;
+        use std::process::Stdio;
+        let mut cmd = oaiy_host_env::command(bin);
+        cmd.arg("--serve-tts")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("could not launch streaming TTS worker ({}): {e}", bin.display()))?;
+        let stdin = std::sync::Arc::new(std::sync::Mutex::new(
+            child.stdin.take().ok_or("streaming TTS worker stdin unavailable")?,
+        ));
+        let stdout = std::io::BufReader::new(
+            child.stdout.take().ok_or("streaming TTS worker stdout unavailable")?,
+        );
+        if let Some(stderr) = child.stderr.take() {
+            let log = std::sync::Arc::clone(log);
+            let _ = std::thread::Builder::new()
+                .name("speech-tts-stderr".into())
+                .spawn(move || {
+                    for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+                        let t = line.trim();
+                        if !t.is_empty() {
+                            log.push(format!("speech tts: {t}"));
+                        }
+                    }
+                });
+        }
+        Ok(Self {
+            child: Arc::new(Mutex::new(child)),
+            stdin,
+            stdout,
+            worker_bin: bin.to_path_buf(),
+            device,
+        })
+    }
+
+    fn write_cmd(&self, cmd: &Json) -> Result<(), TtsWorkerErr> {
+        use std::io::Write as _;
+        let line = cmd.to_json() + "\n";
+        let mut stdin = self.stdin.lock().unwrap_or_else(|p| p.into_inner());
+        stdin
+            .write_all(line.as_bytes())
+            .and_then(|()| stdin.flush())
+            .map_err(|e| TtsWorkerErr::Fatal(format!("streaming TTS worker write failed: {e}")))
+    }
+
+    fn send_cancel(&self, req_id: u64) {
+        let cmd = if req_id != 0 {
+            Json::obj([("op", Json::str("cancel")), ("req_id", Json::Int(req_id as i64))])
+        } else {
+            Json::obj([("op", Json::str("cancel"))])
+        };
+        let _ = self.write_cmd(&cmd);
+    }
+
+    fn stream_speak(
+        &mut self,
+        cmd: &Json,
+        req_id: u64,
+        mut on_pcm_24k_mono: impl FnMut(&[u8]) -> bool,
+    ) -> Result<Json, TtsWorkerErr> {
+        use std::io::BufRead as _;
+        self.write_cmd(cmd)?;
+        let mut cancelled = false;
+        loop {
+            let mut resp = String::new();
+            let n = self
+                .stdout
+                .read_line(&mut resp)
+                .map_err(|e| TtsWorkerErr::Fatal(format!("streaming TTS worker read failed: {e}")))?;
+            if n == 0 {
+                return Err(TtsWorkerErr::Fatal("streaming TTS worker exited unexpectedly".into()));
+            }
+            let j = Json::parse(resp.as_bytes())
+                .map_err(|e| TtsWorkerErr::Fatal(format!("streaming TTS worker invalid JSON: {e}")))?;
+            match str_or(&j, "event", "") {
+                "chunk" => {
+                    if !cancelled {
+                        if let Some(b64) = j.get("pcm_i16_24k_mono_b64").and_then(Json::as_str) {
+                            if let Ok(bytes) = crate::util::base64_decode(b64) {
+                                if !on_pcm_24k_mono(&bytes) {
+                                    cancelled = true;
+                                    self.send_cancel(req_id);
+                                }
+                            }
+                        }
+                    }
+                }
+                "done" => return Ok(j),
+                "error" => return Err(TtsWorkerErr::said(&j)),
+                _ => {
+                    if j.get("ok").and_then(Json::as_bool) == Some(true) {
+                        return Ok(j);
+                    }
+                    if j.get("error").and_then(Json::as_str).is_some() {
+                        return Err(TtsWorkerErr::said(&j));
+                    }
+                }
+            }
+        }
+    }
+
+    fn kill(self) {
+        use std::io::Write as _;
+        if let Ok(mut stdin) = self.stdin.lock() {
+            let _ = stdin.write_all(b"{\"op\":\"cancel\"}\n{\"op\":\"unload\"}\n");
+            let _ = stdin.flush();
+        }
+        end_child(&self.child);
+    }
+}
+
+fn end_child(child: &Mutex<Child>) {
+    let mut child = child.lock().unwrap_or_else(|p| p.into_inner());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Extract raw base64 and file extension from a `data:audio/...;base64,...` URI (or raw base64).
+fn split_audio_data_url(raw: &str) -> (&str, &'static str) {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("data:") {
+        if let Some((head, b64)) = rest.split_once(";base64,") {
+            let h = head.to_ascii_lowercase();
+            let ext = if h.contains("mpeg") || h.contains("mp3") {
+                "mp3"
+            } else if h.contains("ogg") || h.contains("opus") {
+                "ogg"
+            } else if h.contains("flac") {
+                "flac"
+            } else if h.contains("mp4") || h.contains("m4a") || h.contains("aac") {
+                "m4a"
+            } else if h.contains("webm") {
+                "webm"
+            } else {
+                "wav"
+            };
+            return (b64.trim(), ext);
+        }
+    }
+    (trimmed, "wav")
+}
+
+/// A line to stream, as the worker's ([`stream_line`]).
+struct StreamLine {
+    /// Its command, but for its number (`req_id`).
+    command: Vec<(String, Json)>,
+    device: usize,
+    voice_mode: &'static str,
+}
+
+/// `body`'s `text` as the streaming worker's line: what [`speech_request`] makes of it, so it is spoken as the same
+/// request is as a file (its voice, language, seed and limits, and what it is refused for), or in the voice of the
+/// recording sent with it, which only this worker clones. `None` where its model is not Qwen3-TTS, or there is none to
+/// tell: a queued job's to speak, or to refuse. A voice sent with the request is written to `scratch`.
+fn stream_line(cfg: &Json, root: &Path, scratch: &Path, body: &Json, text: &str) -> Option<Result<StreamLine, String>> {
+    let mut asked = as_asked(body);
+    crate::util::set(&mut asked, "input", Json::str(text));
+    let speech = section(cfg).ok()?;
+    let (name, model) = crate::media::pick_model(speech, &asked, "speech").ok()?;
+    let (design, base) = (folder(root, model, "design"), folder(root, model, "base"));
+    // Breeze TTS 2 (`breeze`) has no streaming worker.
+    if folder(root, model, "breeze").is_some() || (design.is_none() && base.is_none()) {
+        return None;
+    }
+    let media = cfg.get("media")?;
+    let own_device = model.get("device").and_then(Json::as_i64).or_else(|| speech.get("device").and_then(Json::as_i64));
+    let device = own_device.unwrap_or_else(|| crate::util::int_or(media, "device", 0)).max(0) as usize;
+    let ffmpeg = config::program(root, media.get("video").map_or("ffmpeg", |v| str_or(v, "ffmpeg", "ffmpeg")));
+    let line = || -> Result<StreamLine, String> {
+        let (fields, voice_mode) = match recording(&asked) {
+            Some(audio) => {
+                let base = base.ok_or_else(|| format!("speech model {name} has no Base model folder, which a voice from a recording needs"))?;
+                let (data, ext) = split_audio_data_url(audio);
+                crate::media::sound_or_video(crate::util::base64_decode(data)?)?;
+                let said = asked.get("voice_ref_text").or_else(|| asked.get("clone_transcript")).and_then(Json::as_str).map_or("", str::trim);
+                let mut f = line_fields(cfg, scratch, &asked)?;
+                f.push(("model_dir".into(), Json::str(base)));
+                f.push(("language".into(), Json::str(language(&asked, "auto")?)));
+                f.push(("voice_audio_b64".into(), Json::str(data)));
+                f.push(("voice_audio_ext".into(), Json::str(ext)));
+                if !said.is_empty() {
+                    f.push(("voice_ref_text".into(), Json::str(said)));
+                }
+                (f, if said.is_empty() { "clone_xvector" } else { "clone_icl" })
+            }
+            None => {
+                let (request, ..) = speech_request(cfg, root, scratch, &asked)?;
+                let mode = if request.get("voice_file").is_some() {
+                    "saved_voice"
+                } else if asked.get("instructions").and_then(Json::as_str).is_some_and(|s| !s.trim().is_empty()) {
+                    "prompt_design"
+                } else {
+                    "stock_voice"
+                };
+                let Json::Obj(f) = request else { return Err("the speech request is not an object".into()) };
+                (f, mode)
+            }
+        };
+        let mut command: Vec<(String, Json)> = vec![
+            ("op".into(), Json::str("speak")),
+            ("device".into(), Json::Int(device as i64)),
+            ("ffmpeg".into(), Json::str(ffmpeg.to_string_lossy())),
+        ];
+        // (a job's own: what it is, its words for the list, and its folder)
+        command.extend(fields.into_iter().filter(|(k, _)| !matches!(k.as_str(), "kind" | "prompt" | "output_dir" | "device")));
+        Ok(StreamLine { command, device, voice_mode })
+    };
+    Some(line())
+}
+
+/// Supervises the warm persistent `oaiy-media --serve-tts` subprocess for real-time streaming
+/// 24 kHz PCM speech synthesis on `POST /v1/audio/speech`.
+///
+/// On the GPU media jobs use, it takes turns there as they do: a line is spoken where no job, chat or language model has
+/// that GPU ([`crate::media::Media::speech_turn`]), and the worker is let go as a job or a language model starts
+/// there, and where no line has come for the keep time ([`crate::media::keep_for`]).
+pub struct TtsStreamManager {
+    worker: std::sync::Mutex<Option<TtsWorkerProc>>,
+    /// When the worker's last line ended (`None`: there is no worker, or it speaks). Beside the worker, not in it:
+    /// [`Self::leave`] takes a worker that is locked for one that speaks, and the runner reads this all the time.
+    idle_since: Mutex<Option<std::time::Instant>>,
+    cancel_stdin: std::sync::Mutex<Option<std::sync::Arc<std::sync::Mutex<ChildStdin>>>>,
+    /// The worker's process, for the studio's stop, which does not wait for the line it speaks.
+    child: Mutex<Option<Arc<Mutex<Child>>>>,
+    /// The studio stopped: no worker is started again.
+    stopped: std::sync::atomic::AtomicBool,
+    req_seq: std::sync::atomic::AtomicU64,
+    /// The worker is on the GPU media jobs use, not one the settings give speech for itself.
+    on_media_gpu: std::sync::atomic::AtomicBool,
+    /// The worker is to go as soon as the line it speaks is done ([`Self::let_go`]).
+    leaving: std::sync::atomic::AtomicBool,
+    log: std::sync::Arc<crate::util::LogRing>,
+}
+
+impl TtsStreamManager {
+    pub fn new(log: std::sync::Arc<crate::util::LogRing>) -> Self {
+        Self {
+            worker: std::sync::Mutex::new(None),
+            idle_since: Mutex::new(None),
+            cancel_stdin: std::sync::Mutex::new(None),
+            child: Mutex::new(None),
+            stopped: std::sync::atomic::AtomicBool::new(false),
+            req_seq: std::sync::atomic::AtomicU64::new(0),
+            on_media_gpu: std::sync::atomic::AtomicBool::new(false),
+            leaving: std::sync::atomic::AtomicBool::new(false),
+            log,
+        }
+    }
+
+    /// Out-of-band cancel signal for any active streaming utterance. Not waited for: a line still being written to a
+    /// worker that does not read yet has its input.
+    pub fn cancel_active(&self) {
+        use std::io::Write as _;
+        if let Some(stdin) = self.cancel_stdin.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+            if let Ok(mut s) = stdin.try_lock() {
+                let _ = s.write_all(b"{\"op\":\"cancel\"}\n");
+                let _ = s.flush();
+            }
+        }
+    }
+
+    /// Stop the warm streaming TTS worker and release its GPU memory, for good. One that speaks is told to stop, and is
+    /// killed past a few seconds: it hears nothing while its model loads.
+    pub fn shutdown(&self) {
+        use std::sync::TryLockError;
+        self.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.cancel_active();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            match self.worker.try_lock() {
+                Ok(mut slot) => return self.end(&mut slot),
+                Err(TryLockError::Poisoned(p)) => return self.end(&mut p.into_inner()),
+                Err(TryLockError::WouldBlock) if std::time::Instant::now() >= deadline => break,
+                Err(TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
+        }
+        self.leaving.store(true, std::sync::atomic::Ordering::SeqCst);
+        let child = self.child.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(child) = child {
+            self.log.push("speech tts: ending the speech worker in the middle of a line");
+            end_child(&child);
+        }
+    }
+
+    /// The worker in `slot` ended, its GPU memory given back.
+    fn end(&self, slot: &mut Option<TtsWorkerProc>) {
+        *self.cancel_stdin.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *self.child.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *self.idle_since.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        if let Some(w) = slot.take() {
+            w.kill();
+        }
+    }
+
+    /// Release an idle warm streaming TTS worker if it shares `device` with a starting media job.
+    pub fn release_if_idle_on_device(&self, device: usize) -> bool {
+        if let Ok(mut guard) = self.worker.try_lock() {
+            if guard.as_ref().is_some_and(|w| w.device == device) {
+                self.log.push(format!("speech tts: releasing idle worker on GPU {device} to free VRAM for a media job"));
+                self.end(&mut guard);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Let the worker go: now where it waits for a line, else once the line it speaks is done.
+    pub(crate) fn let_go(&self, why: &str) {
+        self.leaving.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.leave(why);
+    }
+
+    /// The worker ended where it was told to go ([`Self::let_go`]) and speaks nothing. Asked by who tells it to and
+    /// again by each line as it ends, so it is missed by neither.
+    fn leave(&self, why: &str) {
+        use std::sync::atomic::Ordering;
+        if !self.leaving.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Ok(mut guard) = self.worker.try_lock() {
+            self.leaving.store(false, Ordering::SeqCst);
+            if guard.is_some() {
+                self.log.push(format!("speech tts: letting the speech worker go: {why}"));
+                self.end(&mut guard);
+            }
+        }
+    }
+
+    /// Whether the worker is on the GPU media jobs use.
+    pub(crate) fn on_media_gpu(&self) -> bool {
+        self.on_media_gpu.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How long the worker has waited for a line (`None`: there is none, or it speaks).
+    pub(crate) fn idle_for(&self) -> Option<std::time::Duration> {
+        self.idle_since.lock().unwrap_or_else(|p| p.into_inner()).map(|since| since.elapsed())
+    }
+
+    /// Stream real-time 24 kHz mono signed-16-bit LE PCM from `oaiy-media --serve-tts`, calling
+    /// `on_pcm_24k_mono(&bytes)` as each codec chunk arrives (~120-200 ms first audio). Returning
+    /// `false` from the callback sends an out-of-band `{"op":"cancel"}`.
+    ///
+    /// The sound is taken from the worker as it is made, and kept for a caller who takes it slower (a player, an avatar
+    /// with much left to say): the GPU is given back once the line is made, not once it was heard.
+    ///
+    /// Returns `None` where a queued job is to speak it: the configured speech model is not Qwen3-TTS (e.g. Breeze
+    /// TTS 2), or something else has the GPU, which a job waits for or pauses.
+    pub fn stream_qwen_tts_pcm(
+        &self,
+        studio: &std::sync::Arc<crate::Studio>,
+        body: &Json,
+        text: &str,
+        mut on_pcm_24k_mono: impl FnMut(&[u8]) -> bool,
+    ) -> Option<Result<Json, (u16, String)>> {
+        std::thread::scope(|s| {
+            let (made, sound) = std::sync::mpsc::channel::<Vec<u8>>();
+            let line = s.spawn(move || self.make_line(studio, body, text, |pcm| made.send(pcm.to_vec()).is_ok()));
+            for pcm in sound {
+                if !on_pcm_24k_mono(&pcm) {
+                    // (nobody takes the next, which cancels the line)
+                    break;
+                }
+            }
+            line.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
+        })
+    }
+
+    /// [`Self::stream_qwen_tts_pcm`]'s line made, its sound handed on as it comes.
+    fn make_line(
+        &self,
+        studio: &std::sync::Arc<crate::Studio>,
+        body: &Json,
+        text: &str,
+        on_pcm: impl FnMut(&[u8]) -> bool,
+    ) -> Option<Result<Json, (u16, String)>> {
+        let cfg = studio.config();
+        let scratch = studio.output_root().join(".incognito").join(crate::util::random_id(""));
+        let said = match stream_line(&cfg, &studio.root, &scratch, body, text) {
+            Some(Ok(line)) => self.speak(studio, &cfg, &line, on_pcm),
+            Some(Err(e)) => Some(Err((400, e))),
+            None => None,
+        };
+        // (a voice sent with the request, written for the worker)
+        let _ = std::fs::remove_dir_all(&scratch);
+        self.leave("it was asked to go as it spoke");
+        // (the runner looks after the worker's keep time, and a language model held back meanwhile)
+        studio.media.wake();
+        said
+    }
+
+    /// [`Self::make_line`] for the line it comes to.
+    fn speak(
+        &self,
+        studio: &std::sync::Arc<crate::Studio>,
+        cfg: &Json,
+        line: &StreamLine,
+        mut on_pcm: impl FnMut(&[u8]) -> bool,
+    ) -> Option<Result<Json, (u16, String)>> {
+        use std::sync::atomic::Ordering;
+        let media = cfg.get("media")?;
+        let shared = line.device == crate::util::int_or(media, "device", 0).max(0) as usize;
+        // Taken before the worker and so let go after it. (On a GPU the settings give speech for itself, nothing takes turns.)
+        let _turn = match shared.then(|| studio.media.speech_turn(studio, cfg)) {
+            // (its voice is this worker's alone: a job would speak it in another)
+            Some(None) if line.voice_mode.starts_with("clone") => {
+                return Some(Err((503, "the GPU is in use, and a voice from a recording is spoken only while it is free; try again when it finishes".into())));
+            }
+            Some(None) => return None,
+            turn => turn,
+        };
+        let worker_bin = config::program(&studio.root, str_or(media, "worker", "oaiy-media"));
+        let req_id = self.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut command = line.command.clone();
+        command.push(("req_id".into(), Json::Int(req_id as i64)));
+        let command = Json::Obj(command);
+
+        let mut slot = self.worker.lock().unwrap_or_else(|p| p.into_inner());
+        // (asked once the worker is this line's: the studio's stop ends the worker under the same lock)
+        if studio.media.closed() {
+            return Some(Err((503, "the studio is stopping".into())));
+        }
+        *self.idle_since.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        let was_reused = slot.as_ref().is_some_and(|w| w.worker_bin == worker_bin && w.device == line.device);
+        if !was_reused {
+            self.end(&mut slot);
+            if shared {
+                // (as a job on it has: the GPU's memory is not left to a picture worker or a plugin that waits)
+                studio.media.let_go_kept("a line is spoken on this GPU");
+                studio.plugins.unload_all_unloadable("speech starting on shared GPU");
+            }
+            if let Err(e) = self.start(&mut slot, &worker_bin, line.device, shared) {
+                return Some(Err((500, e)));
+            }
+        }
+
+        let mut received_any = false;
+        let mut result = slot.as_mut().expect("started above").stream_speak(&command, req_id, |pcm| {
+            received_any = true;
+            on_pcm(pcm)
+        });
+        // If a cached persistent TTS worker pipe died before emitting any audio, transparently
+        // respawn and retry once so real-time PCM streams never silently fail.
+        if was_reused && !received_any && matches!(result, Err(TtsWorkerErr::Fatal(_))) {
+            self.end(&mut slot);
+            if self.start(&mut slot, &worker_bin, line.device, shared).is_ok() {
+                result = slot.as_mut().expect("started above").stream_speak(&command, req_id, &mut on_pcm);
+            }
+        }
+        *self.idle_since.lock().unwrap_or_else(|p| p.into_inner()) = slot.as_ref().map(|_| std::time::Instant::now());
+        let done = match result {
+            Ok(j) => j,
+            Err(TtsWorkerErr::Logic(msg)) => return Some(Err((400, msg))),
+            // (its worker is not kept: what it holds of the GPU is not known)
+            Err(TtsWorkerErr::Gpu(msg)) => {
+                self.end(&mut slot);
+                return Some(Err((503, format!("the speech model could not run on GPU {}: {msg}", line.device))));
+            }
+            Err(TtsWorkerErr::Fatal(msg)) => {
+                self.end(&mut slot);
+                return Some(Err((500, msg)));
+            }
+        };
+
+        Some(Ok(Json::obj([
+            ("voice_mode", Json::str(line.voice_mode)),
+            ("cancelled", Json::Bool(bool_or(&done, "cancelled", false))),
+            ("audio_seconds", done.get("audio_seconds").cloned().unwrap_or(Json::Num(0.0))),
+            ("first_chunk_ms", Json::Int(crate::util::int_or(&done, "first_chunk_ms", 0))),
+            ("tts_ms", Json::Int(crate::util::int_or(&done, "total_ms", 0))),
+        ])))
+    }
+
+    /// A worker started into `slot`.
+    fn start(&self, slot: &mut Option<TtsWorkerProc>, bin: &Path, device: usize, on_media_gpu: bool) -> Result<(), String> {
+        let w = TtsWorkerProc::spawn(bin, device, &self.log)?;
+        *self.child.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&w.child));
+        *self.cancel_stdin.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::sync::Arc::clone(&w.stdin));
+        // (asked once the stop can find it: one of the two ends it)
+        if self.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+            self.end(&mut Some(w));
+            return Err("the studio is stopping".into());
+        }
+        self.on_media_gpu.store(on_media_gpu, std::sync::atomic::Ordering::SeqCst);
+        *slot = Some(w);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -544,6 +1109,383 @@ mod tests {
         ] {
             assert!(refused(&playlist), "{}", String::from_utf8_lossy(&playlist));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A studio in `dir` whose speech is Qwen3-TTS, its worker a script that stands in for `oaiy-media --serve-tts`: a
+    /// sample of sound and "done" for each line it is given, which it writes to `said.txt`; where a file `no-room` is,
+    /// the model does not load, where `hold` is, a line goes on after its sound, and where `deaf` is, it reads nothing.
+    fn streaming_studio(dir: &Path, with: impl FnOnce(&mut Json)) -> Arc<crate::Studio> {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir.join("voices")).unwrap();
+        let worker = dir.join(if cfg!(windows) { "worker.cmd" } else { "worker.sh" });
+        std::fs::write(&worker, if cfg!(windows) {
+            concat!(
+                "@echo off\r\n:next\r\nif exist \"%~dp0deaf\" goto next\r\nset \"line=\"\r\nset /p \"line=\"\r\nif not defined line exit /b 0\r\n>>\"%~dp0said.txt\" echo %line%\r\n",
+                "if exist \"%~dp0no-room\" (\r\necho {\"event\":\"error\",\"stage\":\"load\",\"error\":\"it does not fit\"}\r\ngoto next\r\n)\r\n",
+                "echo {\"event\":\"chunk\",\"pcm_i16_24k_mono_b64\":\"AQACAA==\"}\r\n:held\r\nif exist \"%~dp0hold\" goto held\r\necho {\"event\":\"done\",\"ok\":true,\"audio_seconds\":0.1}\r\ngoto next\r\n",
+            )
+        } else {
+            concat!(
+                "#!/bin/sh\nhere=$(dirname \"$0\")\nwhile [ -e \"$here/deaf\" ]; do sleep 0.05; done\nwhile IFS= read -r line; do\nprintf '%s\\n' \"$line\" >> \"$here/said.txt\"\n",
+                "if [ -e \"$here/no-room\" ]; then echo '{\"event\":\"error\",\"stage\":\"load\",\"error\":\"it does not fit\"}'; continue; fi\n",
+                "echo '{\"event\":\"chunk\",\"pcm_i16_24k_mono_b64\":\"AQACAA==\"}'\nwhile [ -e \"$here/hold\" ]; do sleep 0.05; done\necho '{\"event\":\"done\",\"ok\":true,\"audio_seconds\":0.1}'\ndone\n",
+            )
+        }).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut c = config::default_json();
+        let media = crate::models::registry::obj_mut(&mut c, &["media"]).unwrap();
+        crate::util::set(media, "worker", Json::str(worker.to_string_lossy()));
+        crate::util::set(media, "output_dir", Json::str(dir.join("out").to_string_lossy()));
+        let at = dir.to_string_lossy().replace('\\', "/");
+        crate::util::set(media, "speech", Json::parse(format!(r#"{{"enabled":true,"models":{{"tts":{{"base":"{at}/base","design":"{at}/design"}}}},"voices_dir":"{at}/voices"}}"#).as_bytes()).unwrap());
+        let llm = crate::models::registry::obj_mut(&mut c, &["llm"]).unwrap();
+        for key in ["server", "server_webgpu"] {
+            crate::util::set(llm, key, Json::str(dir.join("no-such-llm-server").to_string_lossy()));
+        }
+        with(&mut c);
+        config::validate(&c).unwrap();
+        Arc::new(crate::Studio::for_test(dir, c))
+    }
+
+    /// `body`'s line streamed: how it came out, and the sound's bytes.
+    fn stream(studio: &Arc<crate::Studio>, body: &str) -> (Option<Result<Json, (u16, String)>>, usize) {
+        let body = Json::parse(body.as_bytes()).unwrap();
+        let mut heard = 0;
+        let said = studio.tts_stream.stream_qwen_tts_pcm(studio, &body, str_or(&body, "input", ""), |pcm| {
+            heard += pcm.len();
+            true
+        });
+        (said, heard)
+    }
+
+    /// The stand-in worker's line held up (`hold`) until this is dropped.
+    struct Held(PathBuf);
+
+    impl Held {
+        fn new(dir: &Path) -> Self {
+            std::fs::write(dir.join("hold"), "").unwrap();
+            Self(dir.join("hold"))
+        }
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// The last line the stand-in worker was given.
+    fn last_said(dir: &Path) -> Json {
+        let said = std::fs::read_to_string(dir.join("said.txt")).unwrap();
+        Json::parse(said.lines().rfind(|l| l.contains("\"speak\"")).expect("a line was spoken").trim().as_bytes()).unwrap()
+    }
+
+    fn has_worker(studio: &crate::Studio) -> bool {
+        studio.tts_stream.worker.lock().unwrap().is_some()
+    }
+
+    /// A line streamed as it is spoken is in the voice, the language and the length the same request gives as a file.
+    #[test]
+    fn a_streamed_line_is_spoken_as_the_same_request_is_as_a_file() {
+        let dir = std::env::temp_dir().join(format!("oaiy-speech-same-{}", std::process::id()));
+        let studio = streaming_studio(&dir, |_| {});
+        let voice = r#"{"oaiy_voice":1,"name":"Marie","language":"french","ref_text":"hi","ref_codes":[[1]],"speaker":[0.5]}"#;
+        std::fs::write(voice_file(&dir.join("voices"), "Marie"), voice).unwrap();
+        for body in [
+            r#"{"input":"Hello.","seed":7}"#.to_string(),
+            r#"{"input":"Hello.","seed":7,"voice":"onyx","max_seconds":9}"#.to_string(),
+            r#"{"input":"Hello.","seed":7,"instructions":"a sly old fox","language":"English"}"#.to_string(),
+            r#"{"input":"Hello.","seed":7,"voice_prompt":"a sly old fox"}"#.to_string(),
+            r#"{"input":"Hello.","seed":7,"voice":"Marie"}"#.to_string(),
+            format!(r#"{{"input":"Hello.","seed":7,"voice":{voice}}}"#),
+        ] {
+            let asked = Json::parse(body.as_bytes()).unwrap();
+            let (file, ..) = speech_request(&studio.config(), &studio.root, &dir.join("file"), &asked).unwrap();
+            let (said, heard) = stream(&studio, &body);
+            assert!(said.unwrap().is_ok() && heard == 4, "{body}");
+            let streamed = last_said(&dir);
+            for key in ["text", "seed", "device", "model_dir", "language", "instructions", "max_seconds"] {
+                assert_eq!(streamed.get(key).map(Json::to_json), file.get(key).map(Json::to_json), "{key} of {body}");
+            }
+            assert_eq!(streamed.get("voice_file").is_some(), file.get("voice_file").is_some(), "{body}");
+            if body.contains("ref_codes") {
+                let given = PathBuf::from(str_or(&streamed, "voice_file", ""));
+                assert!(!given.exists(), "a voice sent with the request is not kept: {}", given.display());
+            }
+        }
+        // What the file is refused for, the stream is too, in the same words, and nothing is spoken.
+        let before = std::fs::read_to_string(dir.join("said.txt")).unwrap();
+        for body in [
+            r#"{"input":"Hello.","voice":"Mary"}"#.to_string(),
+            r#"{"input":"Hello.","language":"no such-language"}"#.to_string(),
+            format!(r#"{{"input":"Hello.","instructions":"{}"}}"#, "x".repeat(4001)),
+            format!(r#"{{"input":"{}"}}"#, "x".repeat(20_001)),
+        ] {
+            let why = speech_request(&studio.config(), &studio.root, &dir.join("file"), &Json::parse(body.as_bytes()).unwrap()).unwrap_err();
+            let (said, _) = stream(&studio, &body);
+            assert_eq!(said.unwrap().unwrap_err(), (400, why));
+        }
+        // (nor is a playlist sent as a voice's recording, which FFmpeg would open the files of)
+        let playlist = crate::util::base64_encode(b"ffconcat version 1.0\nfile private.wav\n");
+        let (said, _) = stream(&studio, &format!(r#"{{"input":"Hello.","voice_audio":"data:audio/wav;base64,{playlist}"}}"#));
+        assert!(said.unwrap().is_err_and(|(status, why)| status == 400 && why.contains("not a sound or a video")));
+        assert_eq!(std::fs::read_to_string(dir.join("said.txt")).unwrap(), before);
+        studio.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A line is streamed only where the media GPU is free: a job on it, one waiting for it, a chat on it or a language
+    /// model there has it queued as any speech is, which waits for the chats and pauses the language model.
+    #[test]
+    fn a_line_streams_only_while_the_gpu_is_free() {
+        let dir = std::env::temp_dir().join(format!("oaiy-speech-turn-{}", std::process::id()));
+        // (the language model takes turns with media whichever GPU it is on: the default settings name none)
+        let studio = streaming_studio(&dir, |c| crate::util::set(crate::models::registry::obj_mut(c, &["media"]).unwrap(), "llm_policy", Json::str("pause_llm")));
+        let line = r#"{"input":"Hello.","voice":"alloy"}"#;
+        let queued = |why: &str| assert!(stream(&studio, line).0.is_none() && !has_worker(&studio), "{why}");
+        studio.media.broker.lock().unwrap().media = true;
+        queued("a media job holds the GPU");
+        // (a voice from a recording is the streaming worker's alone: said to be busy, not spoken in another voice)
+        let (said, heard) = stream(&studio, r#"{"input":"Hello.","voice_audio":"data:audio/wav;base64,UklGRg=="}"#);
+        assert!(matches!(said, Some(Err((503, _)))) && heard == 0);
+        studio.media.broker.lock().unwrap().media = false;
+        studio.media.broker.lock().unwrap().waiting_media = true;
+        queued("a media job waits for the GPU");
+        studio.media.broker.lock().unwrap().waiting_media = false;
+        let chat = studio.media.chat_lease(true, std::time::Duration::ZERO).unwrap();
+        queued("a chat's model shares the GPU");
+        drop(chat);
+        studio.llm.set_paused(true);
+        queued("the language model waits to come back to the GPU");
+        studio.llm.set_paused(false);
+        assert!(stream(&studio, line).0.unwrap().is_ok() && has_worker(&studio));
+        studio.shutdown();
+        assert!(!has_worker(&studio));
+        assert!(stream(&studio, line).0.is_none_or(|said| said.is_err()) && !has_worker(&studio), "nothing is started once the studio stopped");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// While a line is spoken, a chat whose model shares the GPU waits for it and a media job does not start; the speech
+    /// worker is let go as a language model starts there, one that starts meanwhile once the line is done.
+    #[test]
+    fn a_language_model_and_a_job_wait_for_a_line_and_have_the_worker_let_go() {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("oaiy-speech-lets-go-{}", std::process::id()));
+        let studio = streaming_studio(&dir, |_| {});
+        let line = Json::parse(br#"{"input":"Hello.","voice":"alloy"}"#).unwrap();
+        assert!(stream(&studio, &line.to_json()).0.unwrap().is_ok() && has_worker(&studio));
+        studio.media.let_go_local();
+        assert!(!has_worker(&studio), "the language model starts with the speech model's memory free");
+        let runner = Arc::clone(&studio);
+        std::thread::spawn(move || Arc::clone(&runner.media).run(&runner));
+        let mut asked = 0;
+        let mut speaking = Some(Held::new(&dir));
+        let said = studio.tts_stream.stream_qwen_tts_pcm(&studio, &line, "Hello.", |_| {
+            let _done = speaking.take();
+            asked += 1;
+            assert!(studio.media.chat_lease(true, Duration::from_millis(20)).is_err(), "the chat waits for the line");
+            assert!(studio.media.chat_lease(false, Duration::ZERO).is_ok(), "one on another GPU does not");
+            let picture = Json::parse(br#"{"prompt":"a","architecture":"sdxl"}"#).unwrap();
+            let job = studio.media.submit(crate::media::Kind::Image, picture, "anime".into(), "1x1".into(), 1, 0.0, 8, None);
+            std::thread::sleep(Duration::from_millis(300));
+            let (waits, runs) = { let b = studio.media.broker.lock().unwrap(); (b.waiting_media, b.media) };
+            assert!(waits && !runs, "the job waits for the line");
+            assert!(studio.media.cancel(&job.id));
+            studio.media.let_go_local();
+            true
+        });
+        assert!(said.unwrap().is_ok() && asked == 1, "the line was spoken to its end");
+        assert!(!has_worker(&studio), "asked to go as it spoke, it goes once the line is done");
+        assert!(studio.media.chat_lease(true, Duration::from_secs(5)).is_ok());
+        studio.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The studio stops within seconds while a line waits for a caller who stopped reading, or for its model to load: the
+    /// worker is killed then, and none is started in its place.
+    #[test]
+    fn the_studio_stops_without_waiting_for_a_line_that_is_held_up() {
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!("oaiy-speech-held-{}", std::process::id()));
+        let studio = streaming_studio(&dir, |_| {});
+        let line = Json::parse(br#"{"input":"Hello.","voice":"alloy"}"#).unwrap();
+        let (told, heard) = std::sync::mpsc::channel();
+        let (read_on, held) = std::sync::mpsc::channel::<()>();
+        // (and the worker hears nothing meanwhile)
+        let _loading = Held::new(&dir);
+        std::thread::scope(|s| {
+            let (studio, line) = (&studio, &line);
+            let speaking = s.spawn(move || {
+                studio.tts_stream.stream_qwen_tts_pcm(studio, line, "Hello.", |_| {
+                    told.send(()).unwrap();
+                    let _ = held.recv_timeout(Duration::from_secs(9));
+                    true
+                })
+            });
+            heard.recv_timeout(Duration::from_secs(10)).unwrap();
+            let asked = Instant::now();
+            studio.shutdown();
+            assert!(asked.elapsed() < Duration::from_secs(6), "the stop waited {:?} for the caller", asked.elapsed());
+            drop(read_on);
+            let _ = speaking.join().unwrap();
+        });
+        assert!(!has_worker(&studio));
+        let mut slot = studio.tts_stream.worker.lock().unwrap();
+        let program = PathBuf::from(str_or(studio.config().get("media").unwrap(), "worker", ""));
+        assert!(studio.tts_stream.start(&mut slot, &program, 0, true).is_err() && slot.is_none(), "no worker outlives the studio");
+        drop(slot);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stop is not held up by a worker that does not read what it is given yet (its program is still being loaded): a
+    /// line with a recording in it is more than its pipe holds.
+    #[test]
+    fn the_studio_stops_while_a_worker_has_not_read_its_line() {
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!("oaiy-speech-deaf-{}", std::process::id()));
+        let studio = streaming_studio(&dir, |_| {});
+        std::fs::write(dir.join("deaf"), "").unwrap();
+        let recording = crate::util::base64_encode(&[&b"RIFF"[..], &[0; 400_000]].concat());
+        let line = format!(r#"{{"input":"Hello.","voice_audio":"data:audio/wav;base64,{recording}"}}"#);
+        std::thread::scope(|s| {
+            let speaking = s.spawn(|| stream(&studio, &line).0);
+            while studio.tts_stream.child.lock().unwrap().is_none() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            let asked = Instant::now();
+            let stop = s.spawn(|| studio.shutdown());
+            while !stop.is_finished() && asked.elapsed() < Duration::from_secs(6) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let stopped = stop.is_finished();
+            let _ = std::fs::remove_file(dir.join("deaf"));
+            assert!(stopped, "the stop waited for the worker to read");
+            assert!(speaking.join().unwrap().unwrap().is_err());
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The GPU is a line's while it is made, not while it is listened to: a chat for the GPU does not wait for a caller
+    /// who plays the sound as it comes.
+    #[test]
+    fn a_line_heard_slowly_does_not_hold_the_gpu() {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("oaiy-speech-slow-{}", std::process::id()));
+        let studio = streaming_studio(&dir, |_| {});
+        let line = Json::parse(br#"{"input":"Hello.","voice":"alloy"}"#).unwrap();
+        let mut heard = 0;
+        let said = studio.tts_stream.stream_qwen_tts_pcm(&studio, &line, "Hello.", |pcm| {
+            assert!(studio.media.chat_lease(true, Duration::from_secs(3)).is_ok(), "the chat waits for the listener");
+            heard += pcm.len();
+            true
+        });
+        assert!(said.unwrap().is_ok() && heard == 4, "all of it is heard");
+        studio.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A chat that waits for the line being spoken goes before the next one: callers whose lines overlap do not hold it
+    /// back for as long as they speak.
+    #[test]
+    fn lines_that_overlap_do_not_hold_a_chat_back() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("oaiy-speech-overlap-{}", std::process::id()));
+        let studio = streaming_studio(&dir, |_| {});
+        let (over, lines) = (AtomicBool::new(false), AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| while !over.load(Ordering::SeqCst) {
+                    match stream(&studio, r#"{"input":"Hello.","voice":"alloy"}"#).0 {
+                        Some(said) => { said.unwrap(); lines.fetch_add(1, Ordering::SeqCst); }
+                        // (a queued job's to speak, once the chat is done)
+                        None => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                });
+            }
+            while lines.load(Ordering::SeqCst) < 6 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let chat = studio.media.chat_lease(true, Duration::from_secs(4)).map(drop);
+            // (and they speak on after it)
+            let before = lines.load(Ordering::SeqCst);
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while lines.load(Ordering::SeqCst) == before && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let after = lines.load(Ordering::SeqCst);
+            over.store(true, Ordering::SeqCst);
+            assert_eq!(chat, Ok(()));
+            assert!(after > before);
+        });
+        studio.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A worker that is waiting is let go though the runner looks at how long it has waited at that moment: a language
+    /// model would load beside it.
+    #[test]
+    fn a_waiting_worker_told_to_go_is_never_missed() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = std::env::temp_dir().join(format!("oaiy-speech-missed-{}", std::process::id()));
+        let studio = streaming_studio(&dir, |_| {});
+        let over = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| while !over.load(Ordering::SeqCst) {
+                std::hint::black_box(studio.tts_stream.idle_for());
+                std::thread::yield_now();
+            });
+            let mut missed = 0;
+            for _ in 0..15 {
+                assert!(stream(&studio, r#"{"input":"Hello.","voice":"alloy"}"#).0.unwrap().is_ok());
+                studio.tts_stream.let_go("asked");
+                missed += usize::from(has_worker(&studio));
+            }
+            over.store(true, Ordering::SeqCst);
+            assert_eq!(missed, 0, "of 15");
+        });
+        studio.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A speech worker no line has come to for the keep time (`media.keep_minutes`) gives its memory back.
+    #[test]
+    fn a_speech_worker_waiting_past_the_keep_time_is_let_go() {
+        let dir = std::env::temp_dir().join(format!("oaiy-speech-idle-{}", std::process::id()));
+        let studio = streaming_studio(&dir, |c| crate::util::set(crate::models::registry::obj_mut(c, &["media"]).unwrap(), "keep_minutes", Json::Num(0.02)));
+        let runner = Arc::clone(&studio);
+        std::thread::spawn(move || Arc::clone(&runner.media).run(&runner));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(stream(&studio, r#"{"input":"Hello.","voice":"alloy"}"#).0.unwrap().is_ok());
+        assert!(has_worker(&studio), "kept for the next line");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while has_worker(&studio) {
+            assert!(std::time::Instant::now() < until, "the speech worker kept its memory");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        studio.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A model that does not load is not the request's fault: 503, and its worker is not kept.
+    #[test]
+    fn a_speech_model_that_does_not_load_is_a_503_and_leaves_no_worker() {
+        let dir = std::env::temp_dir().join(format!("oaiy-speech-load-{}", std::process::id()));
+        let studio = streaming_studio(&dir, |_| {});
+        std::fs::write(dir.join("no-room"), "").unwrap();
+        let line = r#"{"input":"Hello.","voice":"alloy"}"#;
+        let (status, why) = stream(&studio, line).0.unwrap().unwrap_err();
+        assert!(status == 503 && why.contains("it does not fit"), "{status}: {why}");
+        assert!(!has_worker(&studio));
+        std::fs::remove_file(dir.join("no-room")).unwrap();
+        assert!(stream(&studio, line).0.unwrap().is_ok(), "the next line has a worker of its own");
+        studio.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

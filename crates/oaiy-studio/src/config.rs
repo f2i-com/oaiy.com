@@ -164,6 +164,15 @@ pub fn merge_defaults(v: &mut Json, defaults: &Json) {
     }
 }
 
+/// The routes of a file [`upgrade_routes`] leaves out, in words: a later OAIY's, or one whose target was mistyped, whose
+/// path answers 404 from then on.
+fn routes_left_out(v: &Json) -> Vec<String> {
+    let routes = v.get("gateway").and_then(|g| g.get("routes")).and_then(Json::as_array).unwrap_or(&[]);
+    routes.iter().filter(|r| !TARGETS.contains(&str_or(r, "target", ""))).map(|r| {
+        format!("the route {} {} is left out: its target {:?} is not one of {}", str_or(r, "method", "POST"), str_or(r, "path", ""), str_or(r, "target", ""), TARGETS.join(", "))
+    }).collect()
+}
+
 /// Routes for targets added after a file was written (`routes_version` records
 /// which it has seen). Returns whether anything changed.
 pub fn upgrade_routes(v: &mut Json) -> bool {
@@ -172,9 +181,26 @@ pub fn upgrade_routes(v: &mut Json) -> bool {
     const VERSION: i64 = 8;
     let Json::Obj(top) = v else { return false };
     let Some((_, gateway)) = top.iter_mut().find(|(k, _)| k == "gateway") else { return false };
+    let mut changed = false;
+    // Prune any obsolete non-core targets (e.g. routes now served dynamically by schemaVersion 5 plugins).
+    if let Json::Obj(fields) = gateway {
+        if let Some((_, Json::Arr(routes))) = fields.iter_mut().find(|(k, _)| k == "routes") {
+            let before = routes.len();
+            routes.retain(|r| TARGETS.contains(&str_or(r, "target", "")));
+            if routes.len() != before {
+                changed = true;
+            }
+        }
+    }
     let from = int_or(gateway, "routes_version", 1);
-    if from >= VERSION {
-        return false;
+    if from > VERSION {
+        // (a later OAIY's file, or a development build's: what it had that this one does not is pruned above, so the
+        // file is said to be at this version, or the routes the later one added would not be offered again)
+        crate::util::set(gateway, "routes_version", Json::Int(VERSION));
+        return true;
+    }
+    if from == VERSION {
+        return changed;
     }
     let defaults = default_json();
     let new_targets: Vec<&str> = ADDED.iter().filter(|(v, _)| *v > from).map(|(_, t)| *t).collect();
@@ -239,6 +265,7 @@ const SHARED_TAURI_ORIGINS: [(&str, &str); 2] = [("http://tauri.localhost", "htt
 /// ([`AGENT_HTTP_ORIGIN`]), and one before version 6 gains OAIY Agent's origins.
 /// Returns whether anything changed.
 pub fn upgrade_origins(v: &mut Json) -> bool {
+    // (7 was a development build's, so the next version is 8: a file of its would miss another 7)
     const VERSION: i64 = 6;
     let Json::Obj(top) = v else { return false };
     let Some((_, gateway)) = top.iter_mut().find(|(k, _)| k == "gateway") else { return false };
@@ -334,6 +361,9 @@ pub fn load(path: &Path) -> Result<Json, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut v = Json::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     // Before the defaults fill in, so a file without `routes_version` is seen as old.
+    for why in routes_left_out(&v) {
+        eprintln!("oaiy-studio: {}: {why}", path.display());
+    }
     let upgraded = upgrade_routes(&mut v);
     let upgraded = upgrade_origins(&mut v) || upgraded;
     let was_cuda = upgrade_backend(&mut v);
@@ -1331,10 +1361,58 @@ mod tests {
         assert_eq!(origins(&w), [&["http://localhost:3000", "http://oaiy.localhost", "oaiy://localhost", "https://oaiy.com", "http://oaiyagent.localhost", "oaiyagent://localhost"][..], agent_http()].concat());
     }
 
+    /// A file a later OAIY (or a development build) wrote: a route this one does not know is left out rather than the
+    /// whole file refused, and the file is at this one's version again, so a later OAIY offers its routes once more.
+    #[test]
+    fn a_file_from_a_later_version_loses_the_routes_unknown_here_and_its_version() {
+        let mut v = default_json();
+        *field(&mut v, &["gateway", "routes_version"]) = Json::Int(9);
+        let Json::Arr(routes) = field(&mut v, &["gateway", "routes"]) else { unreachable!() };
+        let known = routes.len();
+        routes.push(Json::parse(br#"{"path":"/v1/later","method":"POST","target":"later","spec":"openai","enabled":true}"#).unwrap());
+        assert!(upgrade_routes(&mut v));
+        assert_eq!(field(&mut v, &["gateway", "routes"]).as_array().unwrap().len(), known);
+        assert_eq!(field(&mut v, &["gateway", "routes_version"]), &Json::Int(8));
+        validate(&v).unwrap();
+        assert!(!upgrade_routes(&mut v), "once only");
+    }
+
+    /// A route left out for a mistyped target is said, with what it could be: its path would answer 404 for no reason the
+    /// person could find.
+    #[test]
+    fn a_route_left_out_for_its_target_is_said() {
+        let path = std::env::temp_dir().join(format!("oaiy-config-mistyped-{}.json", std::process::id()));
+        let mut v = default_json();
+        assert!(routes_left_out(&v).is_empty());
+        let Json::Arr(routes) = field(&mut v, &["gateway", "routes"]) else { unreachable!() };
+        let known = routes.len();
+        crate::util::set(&mut routes[0], "target", Json::str("chats"));
+        let said = routes_left_out(&v);
+        assert!(said.len() == 1 && said[0].contains("POST /v1/chat/completions") && said[0].contains("\"chats\"") && said[0].contains("chat, completions"), "{said:?}");
+        save(&path, &v).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.get("gateway").unwrap().get("routes").unwrap().len(), known - 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The gateway has no key unless one is set, so a page of whatever runs on a development server's port is not let
+    /// call it: a developer adds the origin (`examples/avatar-studio/serve-softn.mjs` says which).
+    #[test]
+    fn development_servers_ports_are_not_allowed_by_default() {
+        let mut old = Json::parse(br#"{"gateway":{"origins_version":6,"cors_origins":["https://oaiy.com"]}}"#).unwrap();
+        upgrade_origins(&mut old);
+        for v in [old, default_json()] {
+            let origins = v.get("gateway").unwrap().get("cors_origins").unwrap().to_json();
+            assert!(!origins.contains(":1420") && !origins.contains(":4830"), "{origins}");
+        }
+    }
+
     #[test]
     fn the_shipped_example_configuration_validates() {
         let mut v = Json::parse(include_bytes!("../../../config/studio.example.json")).unwrap();
         assert!(!upgrade_routes(&mut v), "the example is already at the current routes_version");
+        // (one ahead of it, a file started from the example would miss the route the next version adds)
+        assert_eq!(field(&mut v, &["gateway", "routes_version"]), field(&mut default_json(), &["gateway", "routes_version"]));
         merge_defaults(&mut v, &default_json());
         validate(&v).unwrap();
     }

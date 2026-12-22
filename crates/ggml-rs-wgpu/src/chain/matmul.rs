@@ -413,6 +413,65 @@ impl Recorder<'_> {
         true
     }
 
+    /// [`Self::matmul_rows_coop`] consuming a pre-packed `X_F16_TILED` buffer `x16` directly without
+    /// running `chain-x-f16-tiled` (used when the preceding norm/SwiGLU/attention wrote `x16` inline).
+    pub(crate) fn matmul_rows_coop_prepacked_x16(&mut self, w: &QuantizedTensor, x16: &DeviceVec, y: &DeviceVec, m: usize) -> bool {
+        if m <= crate::quant::shaders::MULTI_MAX || !self.gpu().coop16() {
+            return false;
+        }
+        let q = w.device_storage().and_then(|s| s.as_any().downcast_ref::<WgpuQuant>()).expect("a weight this adapter holds");
+        let (n, k) = (w.shape()[0], w.shape()[1]);
+        if k % 256 != 0 || x16.len < crate::quant::shaders::x_f16_tiled_words(m, k) {
+            return false;
+        }
+        use ggml_quants::GgmlType as T;
+        let names = match q.dtype {
+            T::Q3_K => ("chain-coop-Q3_K", "chain-coop8-Q3_K"),
+            T::Q4_K => ("chain-coop-Q4_K", "chain-coop8-Q4_K"),
+            T::Q5_K => ("chain-coop-Q5_K", "chain-coop8-Q5_K"),
+            T::Q6_K => ("chain-coop-Q6_K", "chain-coop8-Q6_K"),
+            T::Q8_0 => ("chain-coop-Q8_0", "chain-coop8-Q8_0"),
+            T::Q2_0 => ("chain-coop-Q2_0", "chain-coop8-Q2_0"),
+            T::Q4_0 => ("chain-coop-Q4_0", "chain-coop8-Q4_0"),
+            T::Q5_0 => ("chain-coop-Q5_0", "chain-coop8-Q5_0"),
+            T::IQ4_NL => ("chain-coop-IQ4_NL", "chain-coop8-IQ4_NL"),
+            T::IQ4_XS => ("chain-coop-IQ4_XS", "chain-coop8-IQ4_XS"),
+            _ => return false,
+        };
+        assert!(y.len >= m * n, "chain: a prepacked x16 tensor-core matmul [{n}, {k}] of {m} rows");
+        self.matmul_rows_coop_x16(q, n, k, x16, y, m, false, false, names, None);
+        true
+    }
+
+    /// Like [`Self::matmul_rows_coop_prepacked_x16`], but always accumulates in `f32` (`coop_tiled_f32`
+    /// / `coop_tiled_split`), preventing `f16` fold-window overflow when partial sums exceed `65,504`.
+    pub(crate) fn matmul_rows_coop_prepacked_x16_f32(&mut self, w: &QuantizedTensor, x16: &DeviceVec, y: &DeviceVec, m: usize) -> bool {
+        if m <= crate::quant::shaders::MULTI_MAX || !self.gpu().coop16() {
+            return false;
+        }
+        let q = w.device_storage().and_then(|s| s.as_any().downcast_ref::<WgpuQuant>()).expect("a weight this adapter holds");
+        let (n, k) = (w.shape()[0], w.shape()[1]);
+        if k % 256 != 0 || x16.len < crate::quant::shaders::x_f16_tiled_words(m, k) {
+            return false;
+        }
+        use ggml_quants::GgmlType as T;
+        let f32_name = match q.dtype {
+            T::Q3_K => "chain-coop-f32-Q3_K",
+            T::Q4_K => "chain-coop-f32-Q4_K",
+            T::Q5_K => "chain-coop-f32-Q5_K",
+            T::Q6_K => "chain-coop-f32-Q6_K",
+            T::Q8_0 => "chain-coop-f32-Q8_0",
+            T::Q4_0 => "chain-coop-f32-Q4_0",
+            T::Q5_0 => "chain-coop-f32-Q5_0",
+            T::IQ4_NL => "chain-coop-f32-IQ4_NL",
+            T::IQ4_XS => "chain-coop-f32-IQ4_XS",
+            _ => return false,
+        };
+        assert!(y.len >= m * n, "chain: a prepacked x16 f32-acc tensor-core matmul [{n}, {k}] of {m} rows");
+        self.matmul_rows_coop_x16(q, n, k, x16, y, m, false, true, (f32_name, ""), None);
+        true
+    }
+
     /// Like [`Self::matmul_rows_coop`], but scales `x` by a power of two into `f16` range first and
     /// unscales `y` afterward so activation outliers above `65,504` cannot overflow to `Inf`/`NaN`.
     ///
@@ -478,6 +537,8 @@ impl Recorder<'_> {
             }
         } else if let Some(name) = split_name(dtype).filter(|_| coop_split_for(self.backend, dtype)) {
             self.gpu().named_pipeline(name, || crate::quant::shaders::coop_tiled_split(dtype).expect("a K-quant's tensor-core kernel, its work apart"))
+        } else if dtype == ggml_quants::GgmlType::Q4_0 && self.gpu().subgroups32() && std::env::var("OAIY_Q4_0_SG").map_or(true, |v| v != "0") {
+            self.gpu().named_pipeline("chain-coop-Q4_0-sg", crate::quant::shaders::coop_tiled_q4_0_sg)
         } else {
             self.gpu().named_pipeline(names.0, || crate::quant::shaders::coop_tiled(dtype).expect("a K-quant's tensor-core kernel"))
         };

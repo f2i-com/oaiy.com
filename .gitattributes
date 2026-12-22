@@ -20,3 +20,6 @@ tools/mac/** text eol=lf
 tools/engine-smoke.sh text eol=lf
 crates/oaiy-studio/src/llm/egpu_serve.py text eol=lf
 examples/plugins/template-llm/run.sh text eol=lf
+
+# Keep the TTS.computer release assets byte-identical to the published checksums.
+examples/avatar-studio/tts/** -text

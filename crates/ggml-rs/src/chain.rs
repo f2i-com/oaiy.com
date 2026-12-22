@@ -261,6 +261,13 @@ pub trait DeviceChain: Send + Sync {
         let _ = (rows, n_h, head_dim, keep, ratio);
         0
     }
+    /// Number of `u32` words needed for a pre-packed [`X_F16_TILED`] activation buffer of `rows` tokens
+    /// of width `k` (padded to 128 tokens and steps of 32), or `0` if the device does not support direct
+    /// fused `x16` matmuls (`matmul_rows_x16`).
+    fn x16_tiled_words(&self, rows: usize, k: usize) -> usize {
+        let _ = (rows, k);
+        0
+    }
     /// Start recording.
     fn begin(&self) -> Box<dyn ChainRecorder + '_>;
 }
@@ -277,6 +284,41 @@ pub trait ChainRecorder {
     /// keeping BF16 outlier activations above `65,504` from overflowing into `Inf`/`NaN`.
     fn matmul_rows_ranged(&mut self, w: &QuantizedTensor, x: &DeviceVec, y: &DeviceVec, rows: usize) {
         self.matmul_rows(w, x, y, rows);
+    }
+    /// `y[r] = W x[r]` consuming an activation matrix `x16` already packed in the tensor-core tiled
+    /// FP16 layout (`DeviceChain::x16_tiled_words(rows, k)` words, padded rows zeroed). Returns `false`
+    /// if the device or weight format cannot execute directly from `x16`.
+    fn matmul_rows_x16(&mut self, w: &QuantizedTensor, x16: &DeviceVec, y: &DeviceVec, rows: usize) -> bool {
+        let _ = (w, x16, y, rows);
+        false
+    }
+    /// Like [`Self::matmul_rows_x16`], but always accumulates tensor-core sums in `f32` (never `f16`
+    /// fold windows), preventing `Inf`/`NaN` overflow in BF16-trained diffusion models whose partial
+    /// dot products exceed `65,504` even when pre-packed inputs fit in `f16`.
+    fn matmul_rows_x16_f32(&mut self, w: &QuantizedTensor, x16: &DeviceVec, y: &DeviceVec, rows: usize) -> bool {
+        let _ = (w, x16, y, rows);
+        false
+    }
+    /// Fused modulated row-norm (`norm_mod_rows`) writing directly into tiled FP16 `out_x16` layout
+    /// (zeroing padding rows `rows..padded`). Returns `false` if unsupported on this device.
+    #[allow(clippy::too_many_arguments)]
+    fn norm_mod_x16_rows(&mut self, x: &DeviceVec, out_x16: &DeviceVec, rows: usize, n: usize, mods: &DeviceVec, scale_at: usize, shift_at: Option<usize>, norm: RowNorm, eps: f32) -> bool {
+        let _ = (x, out_x16, rows, n, mods, scale_at, shift_at, norm, eps);
+        false
+    }
+    /// Fused SwiGLU (`silu(fused[..ff]) * fused[ff..]`) writing directly into tiled FP16 `out_x16`
+    /// layout (zeroing padding rows `rows..padded`). Returns `false` if unsupported on this device.
+    fn silu_mul_split_x16_rows(&mut self, fused: &DeviceVec, out_x16: &DeviceVec, rows: usize, ff: usize) -> bool {
+        let _ = (fused, out_x16, rows, ff);
+        false
+    }
+    /// Full (non-causal) attention over pre-packed FP16 `q16` and halved `kv` writing directly into
+    /// tiled FP16 `out_x16` (using `scratch_f32` for cooperative-matrix staging). Returns `false` if
+    /// unsupported on this device.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_rows_full_halved_q16_x16(&mut self, q16: &DeviceVec, kv: &DeviceVec, scratch_f32: &DeviceVec, out_x16: &DeviceVec, rows: usize, n_h: usize, n_kv: usize, head_dim: usize, kv_len: usize, scale: f32) -> bool {
+        let _ = (q16, kv, scratch_f32, out_x16, rows, n_h, n_kv, head_dim, kv_len, scale);
+        false
     }
     /// `acc += W x` for one row `x` (a projection into a residual stream), `tmp` (`[n]`) the matmul's where the device
     /// adds it after (its default: [`Self::matmul`] into `tmp`, then [`Self::add`]).
@@ -378,6 +420,12 @@ pub trait ChainRecorder {
     /// the halves [`Self::attention_halved`] reads. Only where [`DeviceChain::attention_halves`].
     fn halve(&mut self, src: &DeviceVec, dst: &DeviceVec, at: usize, len: usize) {
         let _ = (src, dst, at, len);
+        unreachable!("chain: no f16 halves on this device")
+    }
+    /// Unpack `len` f16 halves (even) from `src` starting at f32-equivalent index `src_at` (even, word `src_at / 2`)
+    /// into f32 `dst` starting at `dst_at` (even).
+    fn unhalve(&mut self, src: &DeviceVec, src_at: usize, dst: &DeviceVec, dst_at: usize, len: usize) {
+        let _ = (src, src_at, dst, dst_at, len);
         unreachable!("chain: no f16 halves on this device")
     }
     /// [`Self::store_rows`] into a cache held as f16 halves (`dst`'s values two a word, as [`Self::halve`] writes them):
@@ -799,6 +847,106 @@ pub trait ChainRecorder {
         let _ = (q, kv, out, rows, n_h, n_kv, head_dim, kv_len, scale);
         unimplemented!("full attention on this device")
     }
+    /// Full (non-causal) attention over a KV cache already packed as f16 halves (`[kv_len, 2 * n_kv * head_dim / 2]` u32 words).
+    /// Returns `false` if this backend does not support in-place halved full attention.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_rows_full_halved(&mut self, q: &DeviceVec, kv: &DeviceVec, out: &DeviceVec, rows: usize, n_h: usize, n_kv: usize, head_dim: usize, kv_len: usize, scale: f32) -> bool {
+        let _ = (q, kv, out, rows, n_h, n_kv, head_dim, kv_len, scale);
+        false
+    }
+    /// Full (non-causal) attention where BOTH `q16` (`[rows.div_ceil(64) * 64, n_h * head_dim / 2]` u32 words)
+    /// and `kv` (`[kv_len.div_ceil(128) * 128, 2 * n_kv * head_dim / 2]` u32 words) are already packed f16 halves.
+    /// Returns `false` if unsupported.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_rows_full_halved_q16(&mut self, q16: &DeviceVec, kv: &DeviceVec, out: &DeviceVec, rows: usize, n_h: usize, n_kv: usize, head_dim: usize, kv_len: usize, scale: f32) -> bool {
+        let _ = (q16, kv, out, rows, n_h, n_kv, head_dim, kv_len, scale);
+        false
+    }
+    /// Fused DiT QKV preparation for `head_dim = 128` on 32-lane subgroup GPUs:
+    /// splits `qkv` (`[rows, 3 * h]`), applies per-head RMSNorm (`q_norm`, `k_norm`), NeoX RoPE (`rope`),
+    /// optional additive bias (`r_embed`), writes padded packed-f16 `q16` (`[rows_pad, h / 2]` words,
+    /// zeroing rows `rows..rows_pad`), writes rotated K and V as packed f16 directly into `kv_buf` at
+    /// `kv_row_off`, optionally saves unrotated post-norm K into `k_save_half`, and optionally mirrors
+    /// V into a second row offset `v_ring_row_off` in `kv_buf`. Returns `false` if unsupported.
+    #[allow(clippy::too_many_arguments)]
+    fn qkv_norm_rope_bias_kv_halved(
+        &mut self,
+        qkv: &DeviceVec,
+        q_norm: &DeviceVec,
+        k_norm: &DeviceVec,
+        rope: &DeviceVec,
+        r_embed: Option<&DeviceVec>,
+        q16: &DeviceVec,
+        kv_buf: &DeviceVec,
+        k_save_half: Option<&DeviceVec>,
+        rows: usize,
+        rows_pad: usize,
+        heads: usize,
+        head_dim: usize,
+        kv_row_off: usize,
+        v_ring_row_off: Option<usize>,
+        eps: f32,
+    ) -> bool {
+        let _ = (qkv, q_norm, k_norm, rope, r_embed, q16, kv_buf, k_save_half, rows, rows_pad, heads, head_dim, kv_row_off, v_ring_row_off, eps);
+        false
+    }
+    /// Fused unhalve + NeoX RoPE + optional bias + packed-f16 K store into `kv_buf` (`head_dim = 128`):
+    /// reads packed f16 `src_k` (`[rows, heads * head_dim / 2]` words), applies `rope` starting at
+    /// `rope_row_off`, adds optional `r_embed`, and stores packed f16 into the K half of `kv_buf`
+    /// starting at `dst_row_off`. Returns `false` if unsupported.
+    #[allow(clippy::too_many_arguments)]
+    fn unhalve_rope_bias_store_kv_halved(
+        &mut self,
+        src_k: &DeviceVec,
+        rope: &DeviceVec,
+        r_embed: Option<&DeviceVec>,
+        kv_buf: &DeviceVec,
+        rows: usize,
+        heads: usize,
+        head_dim: usize,
+        rope_row_off: usize,
+        dst_row_off: usize,
+    ) -> bool {
+        let _ = (src_k, rope, r_embed, kv_buf, rows, heads, head_dim, rope_row_off, dst_row_off);
+        false
+    }
+    /// Fused `x[r, i] += rmsnorm(y[r], eps)[i] * mods[gate_at + i]` for `rows` rows of `n` (no weight vector,
+    /// equivalent to `rmsnorm_rows(y, ones, tmp) + add_gated_rows(x, tmp, mods, gate_at, false)`).
+    /// Returns `false` if unsupported.
+    #[allow(clippy::too_many_arguments)]
+    fn rmsnorm_add_gated_rows(
+        &mut self,
+        x: &DeviceVec,
+        y: &DeviceVec,
+        mods: &DeviceVec,
+        rows: usize,
+        n: usize,
+        gate_at: usize,
+        eps: f32,
+    ) -> bool {
+        let _ = (x, y, mods, rows, n, gate_at, eps);
+        false
+    }
+    /// Batched causal 3x3x3 convolution over `[out_frames + 2, h, wd, cin]` pre-padded input `x`
+    /// (with 2 causal history/zero frames prepended) producing `[out_frames, h, wd, cout]` into `y`,
+    /// reading temporal frames `t + dt` for `dt in 0..3` and zero-padded spatial 3x3 taps.
+    /// Returns `false` if unsupported.
+    #[allow(clippy::too_many_arguments)]
+    fn conv3d_causal_rows(
+        &mut self,
+        w: &DeviceVec,
+        b: &DeviceVec,
+        cout: usize,
+        cin: usize,
+        x: &DeviceVec,
+        out_frames: usize,
+        h: usize,
+        wd: usize,
+        y: &DeviceVec,
+    ) -> bool {
+        let _ = (w, b, cout, cin, x, out_frames, h, wd, y);
+        false
+    }
     /// A `k` x `k` convolution (`k` 1, 3 or 7; stride 1, zeros past the edge) of an image `x` held as its pixels' rows of
     /// channels (`[h * w, cin]`, a row of the image after another) into `y` (`[h * w, cout]`), the weights `w` as
     /// [`DeviceChain::conv_weights`] packs them, plus the bias `b`; `x` of any range (a VAE's reach some 230,000, past
@@ -936,6 +1084,14 @@ pub trait ChainRecorder {
         let _ = (w, b, cout, cin, k, dilation, pad, x, len, y);
         unimplemented!("a 1-D convolution on this device")
     }
+    /// Strided 1-D convolution of `x` (`[in_len, cin]`) into `y` (`[out_len, cout]`) with `stride`, `dilation`, and
+    /// left padding `pad`: output step `o` reads input taps `o * stride + t * dilation - pad` (zeros out of bounds),
+    /// weights packed as [`DeviceChain::conv1d_weights`], plus `b`.
+    #[allow(clippy::too_many_arguments)]
+    fn conv1d_strided_rows(&mut self, w: &DeviceVec, b: &DeviceVec, cout: usize, cin: usize, k: usize, stride: usize, dilation: usize, pad: usize, x: &DeviceVec, in_len: usize, out_len: usize, y: &DeviceVec) {
+        let _ = (w, b, cout, cin, k, stride, dilation, pad, x, in_len, out_len, y);
+        unimplemented!("a strided 1-D convolution on this device")
+    }
     /// A depthwise causal 1-D convolution (each channel its own `k` taps, `w` `[c, k]`, plus `b`) of `x`'s `len` steps
     /// (`[len, c]`) into `y`: step `s` from steps `s - k + 1 ..= s` (zeros before the first).
     #[allow(clippy::too_many_arguments)]
@@ -1036,6 +1192,32 @@ pub trait ChainRecorder {
     fn shuffle_up_add_rows(&mut self, x: &DeviceVec, out: &DeviceVec, h: usize, w: usize, cin: usize, cout: usize, ft: usize) {
         let _ = (x, out, h, w, cin, cout, ft);
         unimplemented!("an upsampling shortcut on this device")
+    }
+    /// Same as [`Self::shuffle_up_add_rows`], selecting temporal slot `t_slot` (`0..ft`) instead of `ft - 1`.
+    #[allow(clippy::too_many_arguments)]
+    fn shuffle_up_add_rows_slot(&mut self, x: &DeviceVec, out: &DeviceVec, h: usize, w: usize, cin: usize, cout: usize, ft: usize, t_slot: usize) {
+        let _ = (x, out, h, w, cin, cout, ft, t_slot);
+        unimplemented!("an upsampling shortcut slot on this device")
+    }
+    /// Batched 2D spatial convolution across `frames` independent frames (`[frames * h * wd, cin]` ->
+    /// `[frames * h * wd, cout]`), applying per-frame spatial zero-padding with zero cross-frame bleed.
+    #[allow(clippy::too_many_arguments)]
+    fn conv2d_batched_rows(&mut self, w: &DeviceVec, b: &DeviceVec, cout: usize, cin: usize, k: usize, x: &DeviceVec, frames: usize, h: usize, wd: usize, y: &DeviceVec) {
+        let _ = (w, b, cout, cin, k, x, frames, h, wd, y);
+        unimplemented!("batched 2D convolution on this device")
+    }
+    /// Batched `DupUp3D` shortcut across `frames` input frames (`x` `[frames, h, w, cin]` added into
+    /// `out` `[frames * ft, 2*h, 2*w, cout]` for all `t_slot in 0..ft` in a single dispatch).
+    #[allow(clippy::too_many_arguments)]
+    fn shuffle_up_add_rows_batched(&mut self, x: &DeviceVec, out: &DeviceVec, frames: usize, h: usize, w: usize, cin: usize, cout: usize, ft: usize) {
+        let _ = (x, out, frames, h, w, cin, cout, ft);
+        unimplemented!("batched shuffle_up_add on this device")
+    }
+    /// Temporal 2x channel-to-frame deinterleave: `src` `[frames, rows_per_frame, 2 * c]` ->
+    /// `dst` `[2 * frames, rows_per_frame, c]`, placing `[..c]` in frame `2*f` and `[c..]` in `2*f + 1`.
+    fn deinterleave_time2_rows(&mut self, src: &DeviceVec, dst: &DeviceVec, frames: usize, rows_per_frame: usize, c: usize) {
+        let _ = (src, dst, frames, rows_per_frame, c);
+        unimplemented!("deinterleave_time2_rows on this device")
     }
     /// Inkling-2 cross-pass gated control blend:
     /// `out[i] = (1.0 - tanh(forget[i])) * cur[cur_off + i] + tanh(gain[i]) * msg[msg_off + i]` for `i < len`.

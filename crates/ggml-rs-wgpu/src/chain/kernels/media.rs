@@ -473,6 +473,86 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
 }
 "#;
 
+/// Strided 1-D convolution ([`ChainRecorder::conv1d_strided_rows`]): same 64 x 64 f32 tiled schedule as
+/// [`CONV1D_F32_TILED`] with `stride = p[1].x & 0xffff`, `dil = p[1].x >> 16`, `first = p[1].y`, `pad = p[1].z`,
+/// `in_len = p[1].w`, `out_len = p[0].z`.
+pub(in crate::chain) const CONV1D_STRIDED_F32_TILED: &str = r#"
+@group(0) @binding(0) var<storage, read> w: array<u32>;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> bias: array<f32>;
+@group(0) @binding(6) var<storage, read_write> y: array<f32>;
+@group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
+
+var<workgroup> xs: array<f32, 1088>;
+var<workgroup> ws: array<f32, 1088>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t: u32) {
+    let n = p[0].x;
+    let cin = p[0].y;
+    let m_out = p[0].z;
+    let taps = p[0].w;
+    let stride = i32(p[1].x & 0xffffu);
+    let dil = i32(p[1].x >> 16u);
+    let cp = (cin + 31u) / 32u * 32u;
+    let kt = taps * cp;
+    let pad = i32(p[1].z);
+    let m_in = i32(p[1].w);
+    let o0 = wg.x * 64u;
+    let r0 = (p[1].y + wg.y) * 64u;
+    let tr = t / 16u;
+    let to = t % 16u;
+    let kk = t % 16u;
+    var a0 = vec4<f32>(0.0);
+    var a1 = vec4<f32>(0.0);
+    var a2 = vec4<f32>(0.0);
+    var a3 = vec4<f32>(0.0);
+    for (var kb = 0u; kb < kt; kb += 16u) {
+        let gk = kb + kk;
+        let tap = i32(gk / cp);
+        let c = gk % cp;
+        let live = gk < kt && c < cin;
+        for (var q = 0u; q < 4u; q++) {
+            let rr = tr + 16u * q;
+            let s = i32(r0 + rr) * stride + tap * dil - pad;
+            var v = 0.0;
+            if (live && r0 + rr < m_out && s >= 0 && s < m_in) { v = x[u32(s) * cin + c]; }
+            xs[kk * 68u + rr] = v;
+            var u = 0.0;
+            if (o0 + rr < n && gk < kt) {
+                let e = (o0 + rr) * kt + gk;
+                u = unpack2x16float(w[e / 2u])[e % 2u];
+            }
+            ws[kk * 68u + rr] = u;
+        }
+        workgroupBarrier();
+        for (var j = 0u; j < 16u; j++) {
+            let xi = j * 68u + tr * 4u;
+            let wi = j * 68u + to * 4u;
+            let xv = vec4<f32>(xs[xi], xs[xi + 1u], xs[xi + 2u], xs[xi + 3u]);
+            let wv = vec4<f32>(ws[wi], ws[wi + 1u], ws[wi + 2u], ws[wi + 3u]);
+            a0 += xv.x * wv;
+            a1 += xv.y * wv;
+            a2 += xv.z * wv;
+            a3 += xv.w * wv;
+        }
+        workgroupBarrier();
+    }
+    let o = o0 + to * 4u;
+    let r = r0 + tr * 4u;
+    let acc = array<vec4<f32>, 4>(a0, a1, a2, a3);
+    for (var i = 0u; i < 4u; i++) {
+        if (r + i < m_out) {
+            for (var j = 0u; j < 4u; j++) {
+                if (o + j < n) {
+                    y[(r + i) * n + o + j] = acc[i][j] + bias[o + j];
+                }
+            }
+        }
+    }
+}
+"#;
+
 /// A transposed 1-D convolution ([`ChainRecorder::conv_transpose1d_rows`]): a thread an output value, over the taps
 /// that reach it (`(o + pad - j)` a multiple of the stride: `k / stride` of them) and every input channel (vec4s).
 /// `p[0]`: `cout`, `cin`, the input's steps, `k`; `p[1]`: the stride, `pad`, the output's steps.

@@ -1,7 +1,8 @@
 # Plugins
 
 A plugin can add an inference engine, API routes, a device, connector commands,
-events for flows, dashboard pages or tools for the Agent. **Aokie Phone Bridge** brings a mobile
+events for flows, dashboard pages or tools for the Agent. [Avatar](AVATAR.md) adds
+two video generators and a browser player. **Aokie Phone Bridge** brings a mobile
 phone's calls and texts to [The AI Receptionist](RECEPTIONIST.md).
 
 This page covers what a plugin is, its manifest (schemaVersion 4 or 5), and the setup wizard
@@ -353,7 +354,7 @@ installing a driver): a check that fails meanwhile only means "not yet".
 
 ## API & Inference Extensions (`schemaVersion: 5`)
 
-`schemaVersion: 5` extends plugins with two additive sections — **`api`** and **`inference`** — so new AI engines (custom LLMs, rerankers, media pipelines) and new HTTP/streaming APIs can slot straight into both **OAIY Desktop** and standalone **`oaiy-studio`** without modifying OAIY core.
+`schemaVersion: 5` extends plugins with two additive sections — **`api`** and **`inference`** — so new AI engines (custom LLMs, avatar models, rerankers, media pipelines) and new HTTP/streaming APIs can slot straight into both **OAIY Desktop** and standalone **`oaiy-studio`** without modifying OAIY core.
 
 Both sections require `schemaVersion: 5`. Desktop registers running plugins with the Studio instance that it launches. When Desktop attaches to an independently running Studio, install API and inference plugins in that Studio.
 
@@ -361,7 +362,7 @@ Manage Desktop plugins through **Connections → Plugins**. The embedded Studio 
 
 Standalone Studio accepts plugin installation, removal, restart and rescans only from the same computer. Its local loader starts enabled programs and extracts ZIP files from `plugins.dir` on startup and rescan. Only put trusted bundles there. Standalone Studio checks manifests and archive paths but does not verify publisher signatures. Set `plugins.enabled` to `false` to disable automatic loading.
 
-Use `inference.kinds` for model discovery and the matching `oaiy.inference.<kind>` capability for each declared kind. Plugins may define a new kind such as `reranker`. The gateway routes LLM requests through the standard chat and completion endpoints. For other kinds, declare the generation API under `api.routes` and advertise its operations. A model listing alone does not add an HTTP handler.
+Use `inference.kinds` for model discovery and the matching `oaiy.inference.<kind>` capability for each declared kind. Plugins may define a new kind such as `avatar`. The gateway routes LLM requests through the standard chat and completion endpoints. For other kinds, declare the generation API under `api.routes` and advertise its operations. A model listing alone does not add an HTTP handler.
 
 ### Loopback HTTP Transport
 
@@ -383,7 +384,7 @@ Stdio JSON-RPC 2.0 handles lifecycle (`plugin.init`, `plugin.health`, `connector
 | Capability | What it permits |
 |---|---|
 | `oaiy.api.route` | Mount custom HTTP / streaming route prefixes declared in `api.routes` |
-| `oaiy.inference.<kind>` | Register models and handle inference for `<kind>` (`llm`, `image`, `video`, `reranker`, `speech`, `music`, `sound`, `model3d`, `embeddings`) |
+| `oaiy.inference.<kind>` | Register models and handle inference for `<kind>` (`llm`, `image`, `video`, `avatar`, `speech`, `music`, `sound`, `model3d`, `embeddings`) |
 | `oaiy.gateway.call` | Receive `OAIY_GATEWAY_URL` / `OAIY_GATEWAY_KEY` to call back into OAIY's default LLM, TTS, or Image endpoints |
 | `oaiy.gpu.lease` | Coordinate VRAM leases with OAIY's GPU broker (`/api/plugins/gpu/acquire` and `/release`) |
 
@@ -441,6 +442,7 @@ Stdio JSON-RPC 2.0 handles lifecycle (`plugin.init`, `plugin.health`, `connector
 ### Reference Plugins in This Repo
 
 - **`examples/plugins/template-llm/`** — minimal Python template demonstrating custom LLM inference (buffered + streaming SSE), custom `/ext/template-llm/*` routes, `catalog.json`, and `/internal/unload`.
+- **[Avatar](AVATAR.md)** in `plugins/avatar/` adds LongCat Avatar and Vidu-S3 generation, CPU-only playback of phoneme frames, TTS.computer v1.6.0, gateway LLM callbacks and GPU leases.
 
 ### Studio Control API Endpoints
 

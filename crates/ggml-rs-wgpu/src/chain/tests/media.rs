@@ -1210,3 +1210,209 @@ fn rope_3d_is_the_hosts() {
     rec.read(&xd);
     close(&rec.finish().pop().unwrap(), &want, "3D RoPE");
 }
+
+/// Verifies fused DiT QKV prep (`qkv_norm_rope_bias_kv_halved` + `attention_rows_full_halved_q16`),
+/// `unhalve_rope_bias_store_kv_halved`, `rmsnorm_add_gated_rows`, `silu_mul_split4`, and
+/// `conv3d_causal_rows` against unfused/host references.
+#[test]
+fn vidu_fused_dit_and_causal_conv3d_match_reference() {
+    let Ok(b) = WgpuBackend::new(Some(1 << 30)) else { return };
+    let mut r = rng(137);
+    let (rows, heads, hd) = (37usize, 8usize, 128usize);
+    let h = heads * hd;
+    let hh = h / 2;
+    let rows_pad = rows.div_ceil(64) * 64;
+    let kv_pad = (rows + 16).div_ceil(128) * 128;
+    let eps = 1e-6f32;
+
+    let qkv: Vec<f32> = (0..rows * 3 * h).map(|_| r()).collect();
+    let qn: Vec<f32> = (0..hd).map(|_| 0.5 + r().abs()).collect();
+    let kn: Vec<f32> = (0..hd).map(|_| 0.5 + r().abs()).collect();
+    let rope: Vec<f32> = (0..rows * hd / 2).flat_map(|i| { let a = i as f32 * 0.13; [a.sin(), a.cos()] }).collect();
+    let rb: Vec<f32> = (0..h).map(|_| r() * 0.25).collect();
+
+    let (qkv_d, qn_d, kn_d, rope_d, rb_d) = (b.vec(qkv.len()), b.vec(qn.len()), b.vec(kn.len()), b.vec(rope.len()), b.vec(rb.len()));
+    DeviceChain::upload(&b, &qkv_d, &qkv);
+    DeviceChain::upload(&b, &qn_d, &qn);
+    DeviceChain::upload(&b, &kn_d, &kn);
+    DeviceChain::upload(&b, &rope_d, &rope);
+    DeviceChain::upload(&b, &rb_d, &rb);
+
+    // Unfused reference path
+    let (q_raw, k_in, v_raw, q_ref, k_raw_ref, k_rot_ref, kv_ref, att_ref) = (
+        b.vec(rows * h), b.vec(rows * h), b.vec(rows * h), b.vec(rows * h),
+        b.vec(rows * h), b.vec(rows * h), b.vec(kv_pad * h), b.vec(b.attention_rows_full_out_len(rows, heads, hd, rows)),
+    );
+    b.zero(&kv_ref);
+    let mut rec = b.begin();
+    rec.copy_cols(&qkv_d, &q_raw, rows, h, 3 * h, 0);
+    rec.copy_cols(&qkv_d, &k_in, rows, h, 3 * h, h);
+    rec.copy_cols(&qkv_d, &v_raw, rows, h, 3 * h, 2 * h);
+    rec.rmsnorm_rows(&q_raw, &qn_d, &q_ref, rows * heads, eps);
+    rec.rmsnorm_rows(&k_in, &kn_d, &k_raw_ref, rows * heads, eps);
+    rec.copy(&k_raw_ref, 0, &k_rot_ref, 0, rows * h);
+    rec.rope_rows(&q_ref, rows, heads, hd, &rope_d, true);
+    rec.rope_rows(&k_rot_ref, rows, heads, hd, &rope_d, true);
+    rec.add_bias_rows(&q_ref, &rb_d, rows, h);
+    rec.add_bias_rows(&k_rot_ref, &rb_d, rows, h);
+    rec.store_rows_halved(&k_rot_ref, &kv_ref, rows, h, 0, 2 * h, 0);
+    rec.store_rows_halved(&v_raw, &kv_ref, rows, h, 0, 2 * h, h);
+    let scale = 1.0 / (hd as f32).sqrt();
+    assert!(rec.attention_rows_full_halved(&q_ref, &kv_ref, &att_ref, rows, heads, heads, hd, rows, scale));
+    rec.read_range(&att_ref, 0, rows * h);
+    rec.read(&k_raw_ref);
+    let mut reads = rec.finish();
+    let k_raw_want = reads.pop().unwrap();
+    let att_want = reads.pop().unwrap();
+
+    // Fused path: qkv_norm_rope_bias_kv_halved + attention_rows_full_halved_q16
+    let (q16, kv_fused, k_save, att_fused) = (
+        b.vec(rows_pad * hh),
+        b.vec(kv_pad * h),
+        b.vec(rows * hh),
+        b.vec(b.attention_rows_full_out_len(rows, heads, hd, rows)),
+    );
+    b.zero(&kv_fused);
+    let mut rec = b.begin();
+    if rec.qkv_norm_rope_bias_kv_halved(
+        &qkv_d, &qn_d, &kn_d, &rope_d, Some(&rb_d), &q16, &kv_fused, Some(&k_save),
+        rows, rows_pad, heads, hd, 0, Some(rows), eps,
+    ) {
+        assert!(rec.attention_rows_full_halved_q16(&q16, &kv_fused, &att_fused, rows, heads, heads, hd, rows, scale));
+        // Also test unhalve_rope_bias_store_kv_halved into ring slot `rows` (where V was mirrored!)
+        assert!(rec.unhalve_rope_bias_store_kv_halved(&k_save, &rope_d, Some(&rb_d), &kv_fused, rows, heads, hd, 0, rows));
+        let k_save_f32 = b.vec(rows * h);
+        rec.unhalve(&k_save, 0, &k_save_f32, 0, rows * h);
+        rec.read_range(&att_fused, 0, rows * h);
+        rec.read(&k_save_f32);
+        rec.read_range(&kv_fused, 0, rows * h);
+        rec.read_range(&kv_fused, rows * h, rows * h);
+        let mut r2 = rec.finish();
+        let kv_ring = r2.pop().unwrap();
+        let kv_cur = r2.pop().unwrap();
+        let k_save_got = r2.pop().unwrap();
+        let att_got = r2.pop().unwrap();
+        for (a, w) in att_got.iter().zip(&att_want) {
+            assert!((a - w).abs() < 2e-3, "fused qkv+attn mismatch: {a} vs {w}");
+        }
+        for (a, w) in k_save_got.iter().zip(&k_raw_want) {
+            assert!((a - w).abs() < 2e-3, "k_save mismatch: {a} vs {w}");
+        }
+        // Check that unhalve_rope_bias_store_kv_halved + v_ring mirror matches cur K/V closely!
+        let mut max_kv_diff = 0.0f32;
+        for (a_w, b_w) in kv_ring.iter().zip(&kv_cur) {
+            let (ua, ub) = (a_w.to_bits(), b_w.to_bits());
+            let lo = (half::f16::from_bits(ua as u16).to_f32() - half::f16::from_bits(ub as u16).to_f32()).abs();
+            let hi = (half::f16::from_bits((ua >> 16) as u16).to_f32() - half::f16::from_bits((ub >> 16) as u16).to_f32()).abs();
+            max_kv_diff = max_kv_diff.max(lo).max(hi);
+        }
+        assert!(max_kv_diff < 5e-3, "unhalve_rope_bias_store_kv_halved max_diff={max_kv_diff}");
+    }
+
+    // Fused rmsnorm_add_gated_rows + silu_mul_split4
+    let (x_a, y_a, mods_a, ones_a, tmp_a) = (b.vec(rows * h), b.vec(rows * h), b.vec(2 * h), b.vec(h), b.vec(rows * h));
+    let x_vals: Vec<f32> = (0..rows * h).map(|_| r()).collect();
+    let y_vals: Vec<f32> = (0..rows * h).map(|_| r()).collect();
+    let m_vals: Vec<f32> = (0..2 * h).map(|_| r()).collect();
+    let x_b = b.vec(rows * h);
+    DeviceChain::upload(&b, &x_a, &x_vals);
+    DeviceChain::upload(&b, &x_b, &x_vals);
+    DeviceChain::upload(&b, &y_a, &y_vals);
+    DeviceChain::upload(&b, &mods_a, &m_vals);
+    DeviceChain::upload(&b, &ones_a, &vec![1.0f32; h]);
+    let mut rec = b.begin();
+    rec.rmsnorm_rows(&y_a, &ones_a, &tmp_a, rows, eps);
+    rec.add_gated_rows(&x_a, &tmp_a, rows, h, &mods_a, h, false);
+    if rec.rmsnorm_add_gated_rows(&x_b, &y_a, &mods_a, rows, h, h, eps) {
+        rec.read(&x_a);
+        rec.read(&x_b);
+        let mut rr = rec.finish();
+        let got = rr.pop().unwrap();
+        let want = rr.pop().unwrap();
+        close(&got, &want, "rmsnorm_add_gated_rows");
+    }
+
+    // Causal 3D conv vs host
+    let (cin, cout, out_frames, ch_h, ch_w) = (24usize, 32usize, 3usize, 5usize, 6usize);
+    let wt: Vec<f32> = (0..cout * cin * 27).map(|_| half::f16::from_f32(r() * 0.1).to_f32()).collect();
+    let x_in: Vec<f32> = (0..(out_frames + 2) * ch_h * ch_w * cin).map(|_| half::f16::from_f32(r()).to_f32()).collect();
+    let bias: Vec<f32> = (0..cout).map(|_| r()).collect();
+    if let Some(wd) = b.conv3d_weights(&wt, cout, cin) {
+        let (xd, yd, bd) = (b.vec(x_in.len()), b.vec(out_frames * ch_h * ch_w * cout), b.vec(cout));
+        DeviceChain::upload(&b, &xd, &x_in);
+        DeviceChain::upload(&b, &bd, &bias);
+        let mut rec = b.begin();
+        if rec.conv3d_causal_rows(&wd, &bd, cout, cin, &xd, out_frames, ch_h, ch_w, &yd) {
+            rec.read(&yd);
+            let got = rec.finish().pop().unwrap();
+            for t in 0..out_frames {
+                for py in 0..ch_h {
+                    for px in 0..ch_w {
+                        for co in 0..cout {
+                            let mut want = bias[co] as f64;
+                            for c in 0..cin {
+                                for kt in 0..3 {
+                                    let it = t + kt;
+                                    for ky in 0..3 {
+                                        for kx in 0..3 {
+                                            let (iy, ix) = (py as isize + ky as isize - 1, px as isize + kx as isize - 1);
+                                            if iy >= 0 && ix >= 0 && (iy as usize) < ch_h && (ix as usize) < ch_w {
+                                                want += wt[(((co * cin + c) * 3 + kt) * 3 + ky) * 3 + kx] as f64
+                                                    * x_in[((it * ch_h + iy as usize) * ch_w + ix as usize) * cin + c] as f64;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let g = got[((t * ch_h + py) * ch_w + px) * cout + co] as f64;
+                            assert!((g - want).abs() <= 2e-3 * (1.0 + want.abs()), "causal conv3d ({t},{py},{px},{co}): {g} vs {want}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Q4_0 subgroup-shared tensor-core matmul (`chain-coop-Q4_0-sg`) vs host dequantized matmul
+    {
+        let (n, k, m) = (256usize, 256usize, 64usize);
+        let nb = k / 32;
+        let mut q4_bytes = vec![0u8; n * nb * 18];
+        for row in 0..n {
+            for blk in 0..nb {
+                let off = (row * nb + blk) * 18;
+                let sc = half::f16::from_f32((r() * 0.2).abs() + 0.01);
+                let sb = sc.to_le_bytes();
+                q4_bytes[off] = sb[0];
+                q4_bytes[off + 1] = sb[1];
+                for j in 0..16 {
+                    let lo = ((r() * 7.5 + 8.0).clamp(0.0, 15.0) as u8) & 0x0f;
+                    let hi = ((r() * 7.5 + 8.0).clamp(0.0, 15.0) as u8) & 0x0f;
+                    q4_bytes[off + 2 + j] = lo | (hi << 4);
+                }
+            }
+        }
+        let mut w_f32 = vec![0.0f32; n * k];
+        ggml_quants::dequantize(ggml_quants::GgmlType::Q4_0, &q4_bytes, &mut w_f32).unwrap();
+        let x_f32: Vec<f32> = (0..m * k).map(|_| half::f16::from_f32(r()).to_f32()).collect();
+        let qt = ggml_rs::QuantizedTensor::from_bytes_cpu(q4_bytes, vec![n, k], ggml_quants::GgmlType::Q4_0);
+        let w_dev = ggml_rs::Backend::to_device_quant(&b, qt);
+        let x_dev = b.vec(m * k);
+        let y_dev = b.vec(m * n);
+        DeviceChain::upload(&b, &x_dev, &x_f32);
+        let mut rec = b.begin();
+        rec.matmul_rows(&w_dev, &x_dev, &y_dev, m);
+        rec.read(&y_dev);
+        let got = rec.finish().pop().unwrap();
+        for t in 0..m {
+            for row in 0..n {
+                let mut want = 0.0f64;
+                for c in 0..k {
+                    want += w_f32[row * k + c] as f64 * x_f32[t * k + c] as f64;
+                }
+                let g = got[t * n + row] as f64;
+                assert!((g - want).abs() <= 1.5e-2 * (1.0 + want.abs()), "q4_0_sg ({t},{row}): {g} vs {want}");
+            }
+        }
+    }
+}

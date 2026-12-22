@@ -74,6 +74,8 @@ pub struct Studio {
     /// tinygrad's LLM server on a card the engine cannot reach itself (a Mac's eGPU); nothing elsewhere.
     pub egpu: Arc<egpu::Egpu>,
     pub media: Arc<media::Media>,
+    /// Persistent real-time streaming TTS worker (`oaiy-media --serve-tts`) for `/v1/audio/speech`.
+    pub tts_stream: Arc<media::speech::TtsStreamManager>,
     /// Schema v5 API & inference plugin host (Desktop-provided and standalone Studio plugins).
     pub plugins: Arc<plugins::PluginManager>,
     pub system: system::System,
@@ -506,6 +508,8 @@ impl Studio {
         // The worker kept for pictures, waiting for the next: no job, so nothing above ends it, and an update would
         // find its program still running (on Windows the installer cannot replace it).
         self.media.end_serving(false, "the studio is stopping");
+        // Persistent streaming TTS worker (`oaiy-media --serve-tts`): stop & free VRAM.
+        self.tts_stream.shutdown();
         // Standalone schemaVersion 5 plugins supervised by this studio.
         self.plugins.shutdown();
         // The card's server let go of the card, a few seconds of it: an ordinary quit waited up to 25 s for it, and the
@@ -615,6 +619,7 @@ impl Studio {
             config: RwLock::new(cfg),
             llm,
             egpu: Arc::new(egpu::Egpu::new()),
+            tts_stream: Arc::clone(&media.speech_stream),
             plugins: Arc::new(plugins::PluginManager::new()),
             media,
             system: system::System::new(),
@@ -1147,6 +1152,7 @@ pub fn launch_hosted(args: &Args, quiet: bool, host_pages: Option<HostPages>) ->
         config: RwLock::new(cfg.clone()),
         llm,
         egpu: Arc::new(egpu::Egpu::new()),
+        tts_stream: Arc::clone(&media.speech_stream),
         plugins: Arc::new(plugins::PluginManager::new()),
         media,
         system: system::System::new(),

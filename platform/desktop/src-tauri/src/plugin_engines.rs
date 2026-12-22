@@ -238,6 +238,30 @@ mod tests {
     }
 
     #[test]
+    fn avatar_manifest_routes_frames_and_only_registers_avatar_models() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../plugins/avatar");
+        let manifest = PluginManifest::load(&dir).unwrap();
+        assert_eq!(manifest.id, "avatar");
+        let models = [
+            json!({"id":"sample-vidu","type":"avatar","generator":"vidu"}),
+            json!({"id":"sample-longcat","generator":"longcat"}),
+            json!({"id":"unrelated","type":"llm"}),
+        ];
+        let ext = to_external(&manifest, &dir, "127.0.0.1:54321", "launch-token", &models).unwrap();
+        assert_eq!(ext.initial_models.len(), 2);
+        assert!(ext.initial_models.iter().all(|m| m.kind == "avatar" && m.owned_by == "plugin:avatar"));
+        let manager = oaiy_studio::plugins::PluginManager::new();
+        manager.provide_external(vec![ext]);
+        assert_eq!(manager.match_route("GET", "/v1/avatars/ui/tts/tts.wasm").unwrap().route.auth, "open");
+        assert_eq!(manager.match_route("GET", "/v1/avatars/packs/demo/bundle").unwrap().route.auth, "gateway");
+        assert_eq!(manager.match_route("POST", "/v1/avatars/generations").unwrap().plugin_id, "avatar");
+        assert!(manager.catalog_entries().iter().any(|m| m.get("plugin").and_then(|v| v.as_str()) == Some("avatar")));
+        manager.provide_external(vec![]);
+        assert!(manager.match_route("POST", "/v1/avatars/generations").is_none());
+        assert!(manager.catalog_entries().is_empty());
+    }
+
+    #[test]
     fn template_llm_and_any_shipped_v5_manifests_load_cleanly_in_desktop() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         // Validate the template LLM plugin + every shipped schemaVersion 5 plugin under `plugins/` dynamically.

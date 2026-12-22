@@ -34,12 +34,12 @@ pub fn keep_text_layers() -> bool {
 }
 
 /// `f` over `src` and `dst` in matching runs on every core: `per` of `src`'s items to `per_out` of `dst`'s.
-pub(crate) fn on_cores<S: Sync, T: Send>(src: &[S], per: usize, dst: &mut [T], per_out: usize, f: impl Fn(&[S], &mut [T]) + Sync) {
+pub fn on_cores<S: Sync, T: Send>(src: &[S], per: usize, dst: &mut [T], per_out: usize, f: impl Fn(&[S], &mut [T]) + Sync) {
     on_cores_at(src, per, dst, per_out, |_, a, b| f(a, b));
 }
 
 /// [`on_cores`], `f` told where its run starts too (the index in `src` of its first item).
-pub(crate) fn on_cores_at<S: Sync, T: Send>(src: &[S], per: usize, dst: &mut [T], per_out: usize, f: impl Fn(usize, &[S], &mut [T]) + Sync) {
+pub fn on_cores_at<S: Sync, T: Send>(src: &[S], per: usize, dst: &mut [T], per_out: usize, f: impl Fn(usize, &[S], &mut [T]) + Sync) {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(32);
     let each = src.len().div_ceil(per).div_ceil(threads).max(1);
     std::thread::scope(|s| {
@@ -50,19 +50,19 @@ pub(crate) fn on_cores_at<S: Sync, T: Send>(src: &[S], per: usize, dst: &mut [T]
     });
 }
 
-pub(crate) fn bf16(b: &[u8]) -> f32 {
+pub fn bf16(b: &[u8]) -> f32 {
     f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16)
 }
 
 /// A weight's values as Q8_0's blocks (32 values a block).
-pub(crate) fn q8_0(values: &[f32]) -> Vec<u8> {
+pub fn q8_0(values: &[f32]) -> Vec<u8> {
     let mut out = vec![0u8; values.len() / 32 * 34];
     on_cores(values, 32, &mut out, 34, ggml_quants::q8_0::quantize);
     out
 }
 
 /// An f16 weight as the card keeps it (two halves a word, the first low) as Q8_0's blocks.
-pub(crate) fn q8_0_f16_words(words: &[f32]) -> Vec<u8> {
+pub fn q8_0_f16_words(words: &[f32]) -> Vec<u8> {
     let mut out = vec![0u8; words.len() / 16 * 34];
     on_cores(words, 16, &mut out, 34, |src, dst| {
         let mut x = [0f32; 32];
@@ -79,7 +79,7 @@ pub(crate) fn q8_0_f16_words(words: &[f32]) -> Vec<u8> {
 }
 
 /// A BF16 weight's bytes as Q8_0's blocks.
-pub(crate) fn q8_0_bf16(bytes: &[u8]) -> Vec<u8> {
+pub fn q8_0_bf16(bytes: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; bytes.len() / 64 * 34];
     on_cores(bytes, 64, &mut out, 34, |src, dst| {
         let mut x = [0f32; 32];
@@ -97,7 +97,7 @@ pub(crate) fn q8_0_bf16(bytes: &[u8]) -> Vec<u8> {
 /// of them at a time (a multiple of 32 that divides them): `values(at, codes, x)` puts in `x` the values of `codes`,
 /// the first of them at `at` (Candle's decode to f32 on one core and the copies after it took most of an fp8
 /// transformer's load).
-pub(crate) fn q8_0_codes(codes: &[u8], group: usize, values: impl Fn(usize, &[u8], &mut [f32]) + Sync) -> Vec<u8> {
+pub fn q8_0_codes(codes: &[u8], group: usize, values: impl Fn(usize, &[u8], &mut [f32]) + Sync) -> Vec<u8> {
     let mut out = vec![0u8; codes.len() / 32 * 34];
     on_cores_at(codes, group, &mut out, group / 32 * 34, |at, src, dst| {
         let mut x = vec![0f32; group];
@@ -187,7 +187,7 @@ pub fn f16_words_codes(codes: &[u8], group: usize, values: impl Fn(usize, &[u8],
 }
 
 /// GGUF's type as the block decoders name it.
-pub(crate) fn ggml(t: GgmlDType) -> Option<ggml_quants::GgmlType> {
+pub fn ggml(t: GgmlDType) -> Option<ggml_quants::GgmlType> {
     use ggml_quants::GgmlType as G;
     Some(match t {
         GgmlDType::F32 => G::F32,

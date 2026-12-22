@@ -267,13 +267,16 @@ pub struct WgpuBackend {
     serial: Arc<Mutex<()>>,
     /// The adapter it was opened on (its memory budget asked of it).
     raw_adapter: wgpu::Adapter,
+    /// When `true`, weights past `budget` are pinned into GPU-readable host RAM (`oaiy-host-weight`)
+    /// so `Recorder::stage` copies them in-pass via `COPY_WORDS` without stalling the GPU queue.
+    pin_overflow: bool,
 }
 
 /// Another handle on the same adapter (its device, its budget's count and its lock shared): what a model's parts keep
 /// to record chains of their own (an expert group).
 impl Clone for WgpuBackend {
     fn clone(&self) -> Self {
-        Self { cpu: CpuBackend::new(), gpu: Arc::clone(&self.gpu), budget: self.budget, used: Arc::clone(&self.used), left: Arc::clone(&self.left), streamed: Arc::clone(&self.streamed), filed: Arc::clone(&self.filed), summary: self.summary.clone(), serial: Arc::clone(&self.serial), raw_adapter: self.raw_adapter.clone() }
+        Self { cpu: CpuBackend::new(), gpu: Arc::clone(&self.gpu), budget: self.budget, used: Arc::clone(&self.used), left: Arc::clone(&self.left), streamed: Arc::clone(&self.streamed), filed: Arc::clone(&self.filed), summary: self.summary.clone(), serial: Arc::clone(&self.serial), raw_adapter: self.raw_adapter.clone(), pin_overflow: self.pin_overflow }
     }
 }
 
@@ -585,6 +588,7 @@ impl WgpuBackend {
             summary,
             serial: Arc::new(Mutex::new(())),
             raw_adapter: adapter,
+            pin_overflow: false,
         })
     }
 
@@ -733,6 +737,18 @@ impl WgpuBackend {
     pub fn with_budget(mut self, bytes: u64) -> Self {
         self.budget = bytes;
         self
+    }
+
+    /// Pin weights past `budget` into GPU-readable host RAM (`MAPPABLE_PRIMARY_BUFFERS`, streamed
+    /// through double-buffered `stream_slots` inside the compute pass with zero GPU queue stalls).
+    pub fn with_pin_overflow(mut self, pin: bool) -> Self {
+        self.pin_overflow = pin;
+        self
+    }
+
+    /// Bytes of budgeted quantized weights currently resident in GPU VRAM.
+    pub fn used_weight_bytes(&self) -> u64 {
+        self.used.load(Ordering::Relaxed)
     }
 
     /// Bytes of the weights a model asked this GPU to hold that it had no room for within its budget: they are on the
