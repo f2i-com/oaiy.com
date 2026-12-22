@@ -231,7 +231,8 @@ impl ChainRecorder for Recorder<'_> {
         if rows == 1 && self.act_mul_split_q8(fused, out, false) {
             return;
         }
-        if ff % 4 == 0 && rows <= 65535 && (ff / 4).div_ceil(256) <= 65535 {
+        // For one to eight rows, match the scalar rounding in matvec_f16_swiglu_lanes.
+        if rows > 8 && ff % 4 == 0 && rows <= 65535 && (ff / 4).div_ceil(256) <= 65535 {
             let d = self.gpu().dummy().clone();
             let drw = self.gpu().dummy_rw().clone();
             let ff4 = (ff / 4) as u32;

@@ -1,6 +1,46 @@
 //! The picture, video and sound models' ops against the host's.
 use super::*;
 
+/// Each pair is centred on the row's mean with a deviation of two. Only the first
+/// subgroup reads a second batch, so a fast subgroup must not overwrite any sum
+/// while the others compute the mean. Test both output layouts against the host.
+#[test]
+fn subgroup_layer_norm_keeps_the_mean_across_uneven_work() {
+    let Ok(b) = WgpuBackend::new(Some(1 << 30)) else { return };
+    if !b.gpu.subgroups32() {
+        return;
+    }
+    let (rows, n) = (129usize, 1056usize);
+    let x: Vec<f32> = (0..rows * n).map(|i| {
+        let mean = (16 + (i / n) % 16) as f32;
+        mean + if i % 2 == 0 { -2.0 } else { 2.0 }
+    }).collect();
+    let (xd, mods, out) = (b.vec(x.len()), b.vec(n), b.vec(x.len()));
+    DeviceChain::upload(&b, &xd, &x);
+    DeviceChain::upload(&b, &mods, &vec![0.; n]);
+    let mut rec = b.begin();
+    rec.layernorm_mod_rows(&xd, &out, rows, n, &mods, 0, None, 1e-6);
+    rec.read(&out);
+    let got = rec.finish().pop().unwrap();
+    for (i, pair) in got.chunks_exact(2).enumerate() {
+        assert!((pair[0] + 1.).abs() < 1e-5 && (pair[1] - 1.).abs() < 1e-5, "layer norm pair {i}: {pair:?}");
+    }
+    if b.gpu.coop16() {
+        let words = crate::quant::shaders::x_f16_tiled_words(rows, n);
+        let padded = words * 2 / n;
+        let packed = b.vec(words);
+        let mut rec = b.begin();
+        assert!(rec.norm_mod_x16_rows(&xd, &packed, rows, n, &mods, 0, None, ggml_rs::RowNorm::Layer, 1e-6));
+        rec.read(&packed);
+        let got = rec.finish().pop().unwrap();
+        // Each 32-column tile stores 16 pairs per row. The last rows are padding.
+        for (i, pair) in got.iter().enumerate() {
+            let expected = if i / 16 % padded < rows { 0x3c00_bc00 } else { 0 };
+            assert_eq!(pair.to_bits(), expected, "packed layer norm pair {i}");
+        }
+    }
+}
+
 /// A diffusion transformer's ops as the host computes them: the modulated layer norm (with and without a shift,
 /// rows of 4,096 and of 100), the gated residual (its gate's tanh or not), GELU, and a BF16 weight's f16 rounding
 /// (its tiny values to the nearest f16, a value past f16's range refused).

@@ -61,6 +61,8 @@ pub(in crate::chain) const LAYERNORM_MOD_ROWS4_SG: &str = r#"
 @group(0) @binding(1) var<storage, read> mods4: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read_write> y4: array<vec4<f32>>;
 @group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
+// A subgroup can start writing squared deviations while another is still reading sums.
+var<workgroup> sums: array<f32, 8>;
 var<workgroup> wpart: array<f32, 8>;
 
 @compute @workgroup_size(256)
@@ -80,9 +82,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         var s = vec4<f32>(0.0);
         for (var i = li; i < n4; i += 256u) { s += x4[at + i]; }
         let ws = subgroupAdd(s.x + s.y + s.z + s.w);
-        if (lane == 0u) { wpart[sgi] = ws; }
+        if (lane == 0u) { sums[sgi] = ws; }
         workgroupBarrier();
-        let total = ((wpart[0] + wpart[1]) + (wpart[2] + wpart[3])) + ((wpart[4] + wpart[5]) + (wpart[6] + wpart[7]));
+        let total = ((sums[0] + sums[1]) + (sums[2] + sums[3])) + ((sums[4] + sums[5]) + (sums[6] + sums[7]));
         mean = total / f32(n);
     }
     var inv = 1.0;
@@ -117,6 +119,8 @@ pub(in crate::chain) const LAYERNORM_MOD_X16_ROWS4_SG: &str = r#"
 @group(0) @binding(1) var<storage, read> mods4: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read_write> q2: array<vec2<u32>>;
 @group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
+// Keep sums intact until every subgroup has read the mean, as in LAYERNORM_MOD_ROWS4_SG.
+var<workgroup> sums: array<f32, 8>;
 var<workgroup> wpart: array<f32, 8>;
 
 @compute @workgroup_size(256)
@@ -143,9 +147,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         var s = vec4<f32>(0.0);
         for (var i = li; i < n4; i += 256u) { s += x4[at + i]; }
         let ws = subgroupAdd(s.x + s.y + s.z + s.w);
-        if (lane == 0u) { wpart[sgi] = ws; }
+        if (lane == 0u) { sums[sgi] = ws; }
         workgroupBarrier();
-        let total = ((wpart[0] + wpart[1]) + (wpart[2] + wpart[3])) + ((wpart[4] + wpart[5]) + (wpart[6] + wpart[7]));
+        let total = ((sums[0] + sums[1]) + (sums[2] + sums[3])) + ((sums[4] + sums[5]) + (sums[6] + sums[7]));
         mean = total / f32(n);
     }
     var inv = 1.0;

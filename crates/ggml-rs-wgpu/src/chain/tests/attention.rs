@@ -100,8 +100,10 @@ fn qsa_attention_on_the_tensor_cores_is_the_f32_kernels() {
         DeviceChain::upload(&b, &kv, &cache);
         DeviceChain::upload(&b, &lv, &list);
         let scale = 1.0 / (hd as f32).sqrt();
-        let len = b.qsa_attention_out_len(rows, n_h, hd, keep, ratio).max(rows.div_ceil(32) * 32 * qd);
-        let (want, got) = (b.vec(len), b.vec(len));
+        // The tensor-core allocation omits the f32 reference kernel's partial sums.
+        let runs = (keep * ratio + ratio).div_ceil(256);
+        let want = b.vec(rows * qd + rows * n_h * runs * (hd + 2));
+        let got = b.vec(b.qsa_attention_out_len(rows, n_h, hd, keep, ratio));
         let mut rec = Recorder::new(&b);
         rec.qsa_attention_f32(&qv, &kv, &lv, &want, rows, n_h, n_kv, hd, first, ratio, keep, scale);
         assert!(rec.qsa_attention_coop(&qv, &kv, &lv, &got, rows, n_h, n_kv, hd, first, ratio, keep, scale), "on the tensor cores");
