@@ -135,6 +135,7 @@ After those runs only documents changed: this file and one paragraph of `docs/AG
 - The follow-up fixes preserve edits arriving during a project switch, consume each shell confirmation once and protect files with the same name during a multi-file move or copy.
 - The editor preserves an explicit key when applying service defaults. Loop Start and Properties now share the same mode detection. Desktop trigger controls handle IDs such as `constructor`.
 - The WebGPU layer normalisation kernels use separate workgroup storage for sums and variances.
+- Check the assembled site with `node tests/workspace.mjs https://oaiy.com` from `platform/ui`. Worker URLs share one isolation policy across browsers so WebKit can start Python even when Chromium has primed the CDN. Private windows that block project storage now explain how to reopen a project safely.
 - Run `scripts/build-avatar-plugin.ps1` on Windows after changing the worker, kernels or UI. Set `SOFTN_RUNTIME_DIR` when the runtime is outside the sibling checkout.
 - Include [saved flow compatibility notes](#saved-flows-that-answer-differently-now) with the next desktop release.
 

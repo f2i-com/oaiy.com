@@ -41,6 +41,15 @@ try {
   await agent.getByRole('button', { name: 'python hello.py', exact: true }).click();
   await command.press('Enter');
   await agent.getByText(/mean temperature: 19\.8/).first().waitFor();
+  // Check the network response directly, without the service worker rewriting
+  // headers. A CDN may reuse a Chromium cache entry for the next WebKit user.
+  const sandbox = requested.find(path => /^\/agent\/assets\/worker-.*\.js$/.test(path));
+  assert.ok(sandbox, 'the Python sandbox started a worker');
+  for (const ua of ['AppleWebKit/537.36 Chrome/135.0', 'AppleWebKit/605.1.15 Safari/605.1.15']) {
+    const response = await page.request.head(sandbox, { headers: { 'User-Agent': ua } });
+    assert.ok(response.ok(), sandbox);
+    assert.equal(response.headers()['cross-origin-embedder-policy'], 'require-corp', ua);
+  }
   await command.fill('pwd');
   console.log('Agent opened, loaded Zipp from /agent/ and ran the Python example');
 

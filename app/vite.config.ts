@@ -96,7 +96,11 @@ export default defineConfig({
     fs: { allow: [searchForWorkspaceRoot(process.cwd()), sharedDir] },
   },
   preview: { port: 5317, strictPort: true, headers: isolation },
-  worker: { format: 'es' },
+  // Older worker URLs can still have a Chromium-only isolation header at the CDN.
+  worker: {
+    format: 'es',
+    rolldownOptions: { output: { entryFileNames: 'assets/[name]-corp-[hash].js' } },
+  },
   build: {
     target: 'es2022',
     chunkSizeWarningLimit: 1500,

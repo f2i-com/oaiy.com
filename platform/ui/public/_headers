@@ -19,18 +19,20 @@
 /sw.js
   Cache-Control: no-cache
 
+# Static hosts share these responses across browsers. WebKit needs require-corp
+# on the workspace, the embedded editors and their worker scripts.
 /assets/*
-  Cross-Origin-Embedder-Policy: credentialless
+  Cross-Origin-Embedder-Policy: require-corp
 /workspace.html
   Cross-Origin-Opener-Policy: same-origin
-  Cross-Origin-Embedder-Policy: credentialless
+  Cross-Origin-Embedder-Policy: require-corp
   Content-Security-Policy: frame-ancestors 'self'
 /app.html
-  Cross-Origin-Embedder-Policy: credentialless
+  Cross-Origin-Embedder-Policy: require-corp
   Content-Security-Policy: frame-ancestors 'self'
 /agent/*
   Cross-Origin-Opener-Policy: same-origin
-  Cross-Origin-Embedder-Policy: credentialless
+  Cross-Origin-Embedder-Policy: require-corp
 /agent/sw.js
   Cache-Control: no-cache
 /agent/softn/*

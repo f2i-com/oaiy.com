@@ -134,7 +134,8 @@ function isolate(response, pathname) {
   headers.set('Cross-Origin-Opener-Policy', 'same-origin');
   const ua = self.navigator?.userAgent || '';
   const webkit = /AppleWebKit/.test(ua) && !/(Chrome|Chromium)\//.test(ua);
-  headers.set('Cross-Origin-Embedder-Policy', webkit ? 'require-corp' : 'credentialless');
+  const worker = /\/assets\/[^/]*worker[^/]*\.js$/i.test(pathname);
+  headers.set('Cross-Origin-Embedder-Policy', webkit || worker ? 'require-corp' : 'credentialless');
   const existingCorp = headers.get('Cross-Origin-Resource-Policy');
   const isPreviewAsset = pathname && (/\/(?:softn|webpage|modelview)\//.test(pathname));
   if (existingCorp !== 'cross-origin' && !isPreviewAsset) {

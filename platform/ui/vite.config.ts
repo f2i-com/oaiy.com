@@ -52,11 +52,14 @@ const WORKER_CSP =
 function compilerWorkerCspPlugin() {
   const mw = (req: IncomingMessage, res: ServerResponse, next: () => void) => {
     const url = req.url?.split('?')[0] ?? ''
-    if (url === '/workspace.html' || url.startsWith('/agent/')) {
-      res.setHeader('Cross-Origin-Opener-Policy', 'same-origin')
-      res.setHeader('Cross-Origin-Embedder-Policy', 'credentialless')
+    const isolated = url === '/workspace.html' || url.startsWith('/agent/')
+    if (isolated) res.setHeader('Cross-Origin-Opener-Policy', 'same-origin')
+    if (isolated || url === '/app.html' || /^\/(assets|src|node_modules)\//.test(url)) {
+      const ua = req.headers['user-agent'] ?? ''
+      const webkit = /AppleWebKit/.test(ua) && !/(Chrome|Chromium)\//.test(ua)
+      const worker = /^\/(agent\/)?assets\/[^/]*worker[^/]*\.js$/i.test(url)
+      res.setHeader('Cross-Origin-Embedder-Policy', webkit || worker ? 'require-corp' : 'credentialless')
     }
-    if (url === '/app.html' || /^\/(assets|src|node_modules)\//.test(url)) res.setHeader('Cross-Origin-Embedder-Policy', 'credentialless')
     if (/^\/agent\/(softn|modelview|webpage)\//.test(url)) {
       res.setHeader('Access-Control-Allow-Origin', '*')
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin')
@@ -131,6 +134,8 @@ export default defineConfig({
     drop: ['debugger'],
   },
   preview: { proxy: {} },
+  // Give workers a fresh cache key for the shared require-corp policy.
+  worker: { rollupOptions: { output: { entryFileNames: 'assets/[name]-corp-[hash].js' } } },
   server: {
     proxy: { '/agent/': 'http://localhost:5317' },
     fs: {

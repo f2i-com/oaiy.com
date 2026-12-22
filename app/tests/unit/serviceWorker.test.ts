@@ -274,6 +274,8 @@ describe('answering a request', () => {
     expect(response!.headers.get('cross-origin-opener-policy')).toBe('same-origin');
     expect(response!.headers.get('cross-origin-embedder-policy')).toBe('credentialless');
     expect(response!.headers.get('cross-origin-resource-policy')).toBe('same-origin');
+    const script = await worker.fetch(at('/assets/worker-abc.js'));
+    expect(script!.headers.get('cross-origin-embedder-policy')).toBe('require-corp');
   });
 
   it('serves what the host has, even when an earlier build has a file of the same name', async () => {
