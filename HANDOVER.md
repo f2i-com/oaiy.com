@@ -1,13 +1,15 @@
 # Handover: Agent, flows, editor, plugins and avatars
 
-22 December 2026. This describes everything added and changed on two local branches. Nothing has been pushed, merged, installed or released.
+22 December 2026. Both branches are integrated in `main` at `b214dfbe`. The test tables below describe the original branch runs. Desktop 0.1.36 predates this merge.
+
+**Before running saved flows**, review [the changes in saved flows](#saved-flows-that-answer-differently-now). In particular, steps after a loop that used to be skipped can now send messages or write files. Check those steps before running a flow with real data.
 
 | Branch | Starts from | What is on it |
 | --- | --- | --- |
 | `improve-agent-flows` | `main` at `0e36a6fc` | Fixes and improvements to the Agent, its shell and Python, flows, the flow editor, the studio, plugins and the desktop dashboard |
 | `vidu-s3-avatar` | `8bb7de27`, an older point on `main` | The avatar plugin, streamed speech, new GPU kernels, and fixes on top |
 
-This file is the same on both branches.
+The original branches are unchanged. The integrated avatar commits below omit a machine-specific SoftN runtime path.
 
 ## At a glance
 
@@ -35,7 +37,7 @@ This file is the same on both branches.
 - [The commits](#the-commits)
 - [What was tested](#what-was-tested)
 - [Decisions for the owner](#decisions-for-the-owner)
-- [Before joining or releasing](#before-joining-or-releasing)
+- [Integration and release checks](#integration-and-release-checks)
 - [1. The Agent: running, tools and saving](#1-the-agent-running-tools-and-saving)
 - [2. The Agent's interface](#2-the-agents-interface)
 - [3. The Agent's shell and Python sandbox](#3-the-agents-shell-and-python-sandbox)
@@ -62,10 +64,10 @@ This file is the same on both branches.
 | Commit | What it does |
 | --- | --- |
 | `5ff1c02f` | Booking a time during a live call. The same change is already on `main` as `a4f18148` |
-| `b1f80119` | The avatar plugin and what it needs, exactly as it stood before the fixes |
-| `1fed66ce` | The fixes on top |
+| `bdbdae22` | The avatar plugin and what it needs, exactly as it stood before the fixes |
+| `f0095cc2` | The fixes on top |
 
-On each branch, this file comes in one more commit after these. To read a change in full, use `git show <commit>`, or `git diff main improve-agent-flows` for the whole branch.
+To review one commit, use `git show <commit>`. To compare the integrated work with the previous desktop release, use `git diff v0.1.36..main`.
 
 ## What was tested
 
@@ -97,7 +99,7 @@ After those runs only documents changed: this file and one paragraph of `docs/AG
 | Avatar page | All Node tests and 5 browser checks passed |
 | Agent type check and unit tests | Clean; 1,447 passed, 1 skipped |
 
-**Not tested by anyone yet**
+**Outside the original branch tests**
 - Real models, graphics cards, phone calls, and the installed OAIY app.
 - macOS, Linux, Safari, Firefox and screen readers.
 - The avatar worker making a real portrait after the fixes, and existing models with the new GPU kernels.
@@ -110,7 +112,7 @@ After those runs only documents changed: this file and one paragraph of `docs/AG
 ## Decisions for the owner
 
 **These four matter most**
-1. **Release.** Whether and when to push, join and install the two branches. Suggested order: `improve-agent-flows` first, then `vidu-s3-avatar`.
+1. **Desktop release.** Choose when to ship the integrated desktop host and avatar plugin.
 2. **Files outside a flow's own folder.** A flow the Agent runs cannot use them today, because the Agent also reads web pages, and those could try to misuse it. Suggested: ask the person each time.
 3. **Deleting a flow.** What starts it stays on, and each event then adds a failed run. Suggested: switch it off together with the flow.
 4. **Speech and a language model on one graphics card.** By default they take turns, which makes avatar chat slower to speak. `media.llm_policy: coexist` lets them run together, but the card can run out of memory.
@@ -127,14 +129,14 @@ After those runs only documents changed: this file and one paragraph of `docs/AG
 - Should the shell get `mapfile`, `readarray`, `shopt` and `exec`?
 - Should an open avatar session be allowed to hold the graphics card without a limit?
 
-## Before joining or releasing
+## Integration and release checks
 
-1. **Join `improve-agent-flows` first.** It sits directly on `main` at `0e36a6fc`, so nothing can conflict unless `main` has moved.
-2. **Then join `vidu-s3-avatar`.** Expect conflicts in three files: `app/src/agent/agent.ts`, `app/src/main.ts` and `crates/oaiy-studio/src/media/speech.rs`. In the first two, keep the `improve-agent-flows` side. In the third, keep the avatar branch's added tests. The avatar part ends with the other files to look at.
-3. **Build the avatar plugin again** with `scripts/build-avatar-plugin.ps1`. Its programs and page are not in git, and copies built earlier are older than the source.
-4. **Take the developer's own folder out of** `examples/avatar-studio/serve-softn.mjs` before the avatar branch is published.
-5. **Try existing models on a graphics card** after the avatar branch is in, because some of its new GPU kernels run for them too.
-6. **Run the full test suites again** on the joined code, and put the changed saved flows in the release notes.
+- Integrated `improve-agent-flows` first. The merge kept its Agent and main entry point, the avatar streaming tests, phone readback and the lightweight voice routing.
+- The follow-up fixes preserve edits arriving during a project switch, consume each shell confirmation once and protect files with the same name during a multi-file move or copy.
+- The editor preserves an explicit key when applying service defaults. Loop Start and Properties now share the same mode detection. Desktop trigger controls handle IDs such as `constructor`.
+- The WebGPU layer normalisation kernels use separate workgroup storage for sums and variances.
+- Run `scripts/build-avatar-plugin.ps1` on Windows after changing the worker, kernels or UI. Set `SOFTN_RUNTIME_DIR` when the runtime is outside the sibling checkout.
+- Include [saved flow compatibility notes](#saved-flows-that-answer-differently-now) with the next desktop release.
 
 ## 1. The Agent: running, tools and saving
 
@@ -584,7 +586,6 @@ This is the part that runs a flow: the vendored engine (`platform/ui/vendor/oaiy
 - Folder Input does not follow links to other folders, and does not work with Run in the editor (see "Flow editor").
 - In a File Write set to Base64, a single word whose length is a multiple of four is still decoded, because it is valid base64. Base64 shorter than 64 characters that is unpadded or URL-safe is written as text.
 - A loop inside a loop is still refused; it needs a Subflow.
-- For a loop with a list and no saved mode, the card is right but the Properties panel still shows Count and 3.
 - Some cards draw connection points nothing reads: `headers` and `apiKey` on AI LLM, `apiKey` and `body` on Image Gen, `info` on File Read. They are listed as exceptions in `node-contracts.mjs`.
 - The unused `extendVideos` function is still in `core-video/runtime.ts`.
 
@@ -959,9 +960,8 @@ This branch holds three commits on top of `8bb7de27`: booking a time while the c
 - A settings file already saved by a development build of this branch (`origins_version` 7) keeps ports 1420 and 4830 in `gateway.cors_origins` until they are removed by hand.
 - Packs made before keep their old frames. Make them again to get the better mouth matching.
 - `docs/SPEECH.md` and `docs/STUDIO.md` do not describe streamed speech yet.
-- `examples/avatar-studio/serve-softn.mjs` contains a developer's own folder as an example and as one place it looks for the SoftN runtime. Remove it before publishing; `SOFTN_RUNTIME_DIR` does the same job.
 
-**Joining this branch with others.** The common base is `8bb7de27`.
+**Original merge notes.** The common base is `8bb7de27`.
 - `platform/desktop/src-tauri/src/voice/engines.rs` differs on both sides. This branch adds only `speech_input`, its use in `prepare` and `speak`, and one test. `main` adds the Lightweight voice: a worker that reports `x-oaiy-voice-backend: cpu` or a local lightweight engine is asked for the preset voice "Serena", `call_voice_info` reports the call's voice, a lightweight service that does not start is given up after 30 seconds, or at once when it has exited, and there are two tests. Keep both.
 - The other files that this branch and `main` both changed since then are `app/src/agent/agent.ts`, `app/src/appointment.ts`, `app/src/dogWalk.ts`, `app/src/liveBooking.ts`, `app/src/main.ts`, `app/src/sessions.ts`, `app/src/ui/chat/tools.ts`, and the tests `appointment.test.ts`, `calls.test.ts` and `dogWalk.test.ts` in `app/tests/unit/`. All are identical in `main` at `0e36a6fc` except `app/src/main.ts`, where `main` has more; take `main`'s copy. Git joins the two without a conflict; the result has not been built.
 - The branch `improve-agent-flows` holds everything in `main` and also changed `crates/oaiy-studio/src/api/gateway.rs`, `lib.rs`, `media/mod.rs`, `media/speech.rs` and `docs/PLUGINS.md`. At `8eaa6edc` git reports conflicts in `app/src/agent/agent.ts`, `app/src/main.ts` and `media/speech.rs`. Take that branch's side in the first two; in `speech.rs` keep this branch's tests. `sound_or_video` is in both.

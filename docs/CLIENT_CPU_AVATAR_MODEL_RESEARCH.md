@@ -109,4 +109,3 @@ Compiled directly from our LongCat-1.6 transparent pack (`pack_a42eettln3d5527o7
 | **Standalone Static Website Bundle (`.zip`)** | `~16.6 MB` (Neural) / `~3.9 MB` (Polish) | **`15.22 MB` (Neural)** / **`2.51 MB` (Bark Polish)** — `0` backend! |
 
 **Takeaway:** A complete, transparent, breathing, blinking, 60 fps photorealistic talking avatar + neural voice website can be deployed as a pure static folder (`2.51 MB` with Bark Polish or `15.22 MB` with full `neural.ttsn` + 141 vocal SFX) with **zero backend servers**, **zero GPU hosting cost**, and **`< 0.5 ms/frame`** on the visitor's browser CPU.
-
