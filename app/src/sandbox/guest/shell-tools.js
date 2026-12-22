@@ -8,7 +8,7 @@
  *   text       paste column comm join split fold fmt expand unexpand shuf
  *   numbers    bc factor
  *   files      mktemp truncate patch zip unzip tar gzip gunzip zcat
- *   data       jq
+ *   data       jq awk
  *   git        init status add rm mv commit log diff show checkout switch restore reset branch stash tag rev-parse config clean
  *   system     nproc ps kill uptime cal pip
  */
@@ -369,9 +369,18 @@
   /* ================================================================ text tools */
   const readInput = (f, stdin) => (f === "-" || f === undefined ? stdin || "" : fs.read(f));
   B("paste", (args, stdin) => {
-    const o = opts(args, { withValue: "d" });
+    const o = opts(args, { withValue: "d", long: { delimiters: "value" } });
+    S.longNames(o.f, { delimiters: "d", serial: "s" });
+    S.onlyFlags(o.f, "ds", ["delimiters", "serial"]);
     const delims = o.f.d !== undefined ? o.f.d.replace(/\\t/g, "\t").replace(/\\n/g, "\n") || "\t" : "\t";
-    const files = (o.a.length ? o.a : ["-"]).map((f) => lines(readInput(f, stdin)));
+    // (`paste - -` puts every two lines of its input side by side: the dashes take its lines in turn)
+    const names = o.a.length ? o.a : ["-"], dashes = names.filter((f) => f === "-").length;
+    let dash = 0;
+    const files = names.map((f) => {
+      if (f !== "-") return lines(fs.read(f));
+      const mine = dash++;
+      return lines(stdin || "").filter((_, i) => (o.f.s ? mine === 0 : i % dashes === mine));
+    });
     let out = "";
     if (o.f.s) {
       for (const ls of files) out += ls.map((l, i) => (i ? delims[(i - 1) % delims.length] : "") + l).join("") + "\n";
@@ -406,8 +415,9 @@
     return R(out);
   }, "column [-t] [-s SEP] [-o OUTSEP]");
   B("comm", (args, stdin) => {
-    const o = opts(args);
+    const o = opts(args, { digits: true });
     if (o.a.length !== 2) throw new ShellError("usage: comm [-123] FILE1 FILE2");
+    S.onlyFlags(o.f, "123", ["check-order", "nocheck-order"]);
     const a = lines(readInput(o.a[0], stdin)), b = lines(readInput(o.a[1], stdin));
     let i = 0, j = 0, out = "";
     const col = (n, s) => {
@@ -424,7 +434,10 @@
     return R(out);
   }, "comm [-123] FILE1 FILE2");
   B("join", (args, stdin) => {
-    const o = opts(args, { withValue: "t12aeo" });
+    const o = opts(args, { withValue: "t12a" });
+    S.onlyFlags(o.f, "t12a", ["check-order", "nocheck-order"]);
+    // (-a 1 -a 2: the lines of either file that have no partner)
+    const alone = (n) => (o.all.a || []).includes(n);
     if (o.a.length !== 2) throw new ShellError("usage: join [-t C] [-1 F] [-2 F] FILE1 FILE2");
     const sep = o.f.t;
     const split = (l) => (sep ? l.split(sep) : l.trim().split(/\s+/));
@@ -441,40 +454,45 @@
         seenB.add(k);
         out += [ra[f1]].concat(ra.filter((_, i) => i !== f1), rb.filter((_, i) => i !== f2)).join(outSep) + "\n";
       });
-      if (!matched && String(o.f.a) === "1") out += ra.join(outSep) + "\n";
+      if (!matched && alone("1")) out += ra.join(outSep) + "\n";
     }
-    if (String(o.f.a) === "2") b.forEach((rb, k) => { if (!seenB.has(k)) out += rb.join(outSep) + "\n"; });
+    if (alone("2")) b.forEach((rb, k) => { if (!seenB.has(k)) out += rb.join(outSep) + "\n"; });
     return R(out);
   }, "join [-t C] [-1 F] [-2 F] [-a 1|2] FILE1 FILE2");
   B("split", (args, stdin) => {
-    const o = opts(args, { withValue: "lbanC", long: { "additional-suffix": "value", "numeric-suffixes": true } });
+    const o = opts(args, { withValue: "lba", long: { "additional-suffix": "value", lines: "value", bytes: "value", "suffix-length": "value" } });
+    S.longNames(o.f, { lines: "l", bytes: "b", "suffix-length": "a", "numeric-suffixes": "d" });
+    S.onlyFlags(o.f, "lbad", ["additional-suffix", "lines", "bytes", "suffix-length", "numeric-suffixes"]);
+    if (o.f["numeric-suffixes"] && o.f["numeric-suffixes"] !== true) throw new ShellError("--numeric-suffixes=N is not available here; use code_run for it");
     const file = o.a[0] || "-";
     const prefix = o.a[1] || "x";
     const suffixLen = o.f.a !== undefined ? Number(o.f.a) : 2;
-    const numeric = !!(o.f.d || o.f["numeric-suffixes"]);
+    const base = o.f.d ? 10 : 26;
     const extra = o.f["additional-suffix"] || "";
+    const letter = (v) => (o.f.d ? String(v) : String.fromCharCode(97 + v));
+    // xaa, xab ... xyz, xzaaa: past the names of two letters they grow (with -a they do not, and it stops).
     const name = (n) => {
-      let s = "";
-      if (numeric) s = String(n).padStart(suffixLen, "0");
-      else { let v = n; for (let i = 0; i < suffixLen; i++) { s = String.fromCharCode(97 + (v % 26)) + s; v = Math.floor(v / 26); } }
-      return prefix + s + extra;
+      let width = suffixLen, lead = "", s = "";
+      if (o.f.a === undefined) for (let room; n >= (room = (base - 1) * Math.pow(base, width - 1)); width++) { n -= room; lead += letter(base - 1); }
+      else if (n >= Math.pow(base, width)) throw new ShellError("output file suffixes exhausted");
+      for (let i = 0; i < width; i++) { s = letter(n % base) + s; n = Math.floor(n / base); }
+      return prefix + lead + s + extra;
     };
+    const count = (v) => { const m = /^(\d+)([kKmMgG]?)B?$/.exec(v); const n = m ? Number(m[1]) * ({ k: 1024, K: 1024, m: 1048576, M: 1048576, g: 1073741824, G: 1073741824 }[m[2]] || 1) : 0; if (!n) throw new ShellError("invalid number of lines or bytes: '" + v + "'"); return n; };
     const parts = [];
     if (o.f.b !== undefined) {
-      const m = /^(\d+)([kKmMgG]?)/.exec(o.f.b);
-      const size = Number(m[1]) * ({ k: 1024, K: 1024, m: 1048576, M: 1048576, g: 1073741824, G: 1073741824 }[m[2]] || 1);
+      const size = count(o.f.b);
       const bytes = inputBytes(file, stdin);
       for (let i = 0; i < bytes.length; i += size) parts.push(bytes.subarray(i, i + size));
       parts.forEach((p, n) => writeBytes(name(n), p));
     } else {
-      const per = o.f.l !== undefined ? Number(o.f.l) : 1000;
-      const ls = lines(readInput(file, stdin));
-      if (o.f.n !== undefined) { const k = Number(o.f.n); const size = Math.ceil(ls.length / k); for (let i = 0; i < k; i++) parts.push(ls.slice(i * size, (i + 1) * size)); }
-      else for (let i = 0; i < ls.length; i += per) parts.push(ls.slice(i, i + per));
-      parts.forEach((p, n) => fs.write(name(n), unlines(p)));
+      const per = o.f.l !== undefined ? count(o.f.l) : 1000;
+      const ls = S.wholeLines(readInput(file, stdin));
+      for (let i = 0; i < ls.length; i += per) parts.push(ls.slice(i, i + per));
+      parts.forEach((p, n) => fs.write(name(n), p.join("")));
     }
     return R();
-  }, "split [-l N | -b SIZE | -n K] [-d] [-a LEN] FILE [PREFIX]");
+  }, "split [-l N | -b SIZE] [-d] [-a LEN] FILE [PREFIX]");
   B("fold", (args, stdin) => {
     const o = opts(args, { withValue: "w" });
     const w = o.f.w !== undefined ? Number(o.f.w) : 80;
@@ -779,7 +797,8 @@
     const endsNl = text === "" || text.endsWith("\n");
     let ls = text === "" ? [] : text.replace(/\n$/, "").split("\n");
     const report = [];
-    let delta = 0, failed = 0;
+    // (a last line without a newline stays without one, unless a hunk writes that line)
+    let delta = 0, failed = 0, bareEnd = !endsNl;
     hunks.forEach((h, idx) => {
       const oldLines = h.lines.filter((l) => l[0] !== (reverse ? "-" : "+")).map((l) => l[1]);
       const newLines = h.lines.filter((l) => l[0] !== (reverse ? "+" : "-")).map((l) => l[1]);
@@ -798,15 +817,17 @@
         }
         if (at >= 0) { loose = lz; break; }
       }
-      if (oldLines.length === 0) at = Math.max(0, Math.min(expect, ls.length));
+      // (a hunk that only adds, as diff -U0 writes it, names the line it comes after)
+      if (oldLines.length === 0) at = Math.max(0, Math.min(expect + 1, ls.length));
       if (at < 0) { failed++; report.push("Hunk #" + (idx + 1) + " FAILED at " + (expect + 1) + "."); return; }
+      if (at + oldLines.length === ls.length && h.lines[h.lines.length - 1][0] !== " ") bareEnd = false;
       ls.splice(at, oldLines.length, ...newLines);
       delta += newLines.length - oldLines.length;
-      const offset = at - expect;
+      const offset = oldLines.length ? at - expect : 0;
       if (offset || loose) report.push("Hunk #" + (idx + 1) + " succeeded at " + (at + 1) + (offset ? " (offset " + offset + " line" + (Math.abs(offset) === 1 ? "" : "s") + ")" : "") + (loose ? " with fuzz (whitespace)" : "") + ".");
     });
-    const noNl = hunks.some((h) => (reverse ? h.noNewlineOld : h.noNewlineNew));
-    const out = ls.length ? ls.join("\n") + (noNl ? "" : "\n") : (endsNl ? "" : "");
+    const noNl = bareEnd || hunks.some((h) => (reverse ? h.noNewlineOld : h.noNewlineNew));
+    const out = ls.length ? ls.join("\n") + (noNl ? "" : "\n") : "";
     return { text: out, report: report, failed: failed };
   }
   B("patch", (args, stdin) => {
@@ -824,12 +845,20 @@
     for (const f of parsed) {
       const fromP = stripPath(reverse ? f.to : f.from, strip), toP = stripPath(reverse ? f.from : f.to, strip);
       let target = o.a[0] !== undefined && parsed.length === 1 ? o.a[0] : toP === "/dev/null" ? fromP : toP;
-      if (target !== "/dev/null" && !fs.stat(at(target)) && fromP !== "/dev/null" && fs.stat(at(fromP))) target = fromP;
+      // Of the two names of a diff -u f.orig f, the file meant is one that is there: the one in fewer folders, then the
+      // shorter one, then the old one (as patch chooses).
+      if (o.a[0] === undefined && !/^\/dev\/null$/.test(fromP) && toP !== "/dev/null") {
+        const there = (reverse ? [toP, fromP] : [fromP, toP]).filter((p) => fs.stat(at(p)));
+        const size = (p) => [p.split("/").length, baseName(p).length, p.length];
+        const best = there.sort((x, y) => { const a = size(x), b = size(y); return a[0] - b[0] || a[1] - b[1] || a[2] - b[2]; })[0];
+        if (best !== undefined) target = best;
+      }
       const path = at(target);
       const creating = fromP === "/dev/null";
       const deleting = toP === "/dev/null";
       const exists = !!fs.stat(path);
       if (creating && exists && (o.f.N || o.f.forward)) { out += "Skipping patch: " + target + " already exists.\n"; continue; }
+      if (creating && exists && fs.read(path) !== "") { err += "The patch would create the file " + target + ", which already exists; it is left as it is.\n"; code = 1; continue; }
       if (!creating && !exists) { err += "can't find file to patch at input line: " + target + "\n"; code = 1; continue; }
       out += (dry ? "checking file " : "patching file ") + target + "\n";
       const before = exists && !creating ? fs.read(path) : "";
@@ -851,16 +880,27 @@
   /* ================================================================ archives */
   const archive = (req) => callJson("fs.archive", req);
   B("zip", (args) => {
-    const o = opts(args, { long: { recurse: true } });
-    if (o.a.length < 2) throw new ShellError("usage: zip [-r] [-q] ARCHIVE.zip FILES...");
+    // -x and -i take the words after them, up to the next flag.
+    const own = [], left = [];
+    for (let i = 0, out = false; i < args.length; i++) {
+      if (/^(-x|--exclude)$/.test(args[i])) out = true;
+      else if (out && !args[i].startsWith("-") && args[i] !== "@") left.push(args[i]);
+      else { if (args[i] !== "@") own.push(args[i]); out = false; }
+    }
+    const o = opts(own, { digits: true });
+    S.onlyFlags(o.f, "rqvoXyD0123456789", ["recurse-paths", "quiet", "verbose", "no-extra"]);
+    if (o.a.length < 2) throw new ShellError("usage: zip [-r] [-q] ARCHIVE.zip FILES... [-x PATTERN...]");
     let file = o.a[0];
     if (!/\.zip$/i.test(file) && !fs.stat(file)) file += ".zip";
-    const res = archive({ op: "zip", file: resolve(file), base: state.cwd, paths: o.a.slice(1) });
-    return R(o.f.q ? "" : res.files.map((f) => "  adding: " + f.path + "\n").join(""));
-  }, "zip [-r] ARCHIVE FILES / unzip [-l] [-o] [-d DIR] ARCHIVE");
+    // (a * of zip's crosses folders)
+    const exclude = left.map((p) => "^" + globToRegex(p.replace(/^\.\//, ""), false).source.replace(/^\^|\$$/g, "") + "$");
+    const res = archive({ op: "zip", file: resolve(file), base: state.cwd, paths: o.a.slice(1), exclude: exclude });
+    return R(o.f.q || o.f.quiet ? "" : res.files.map((f) => "  adding: " + f.path + "\n").join(""));
+  }, "zip [-r] ARCHIVE FILES [-x PATTERN...] / unzip [-l] [-o|-n] [-d DIR] ARCHIVE");
   B("unzip", (args) => {
     const o = opts(args, { withValue: "d" });
-    if (!o.a.length) throw new ShellError("usage: unzip [-l] [-o] [-d DIR] ARCHIVE [FILES]");
+    S.onlyFlags(o.f, "lvondq");
+    if (!o.a.length) throw new ShellError("usage: unzip [-l] [-o|-n] [-d DIR] ARCHIVE [FILES]");
     const file = o.a[0];
     if (o.f.l || o.f.v) {
       const res = archive({ op: "unzip", file: resolve(file), list: true });
@@ -870,35 +910,70 @@
       out += "---------                     -------\n" + String(total).padStart(9) + "                     " + res.files.length + " files\n";
       return R(out);
     }
-    const res = archive({ op: "unzip", file: resolve(file), dest: o.f.d !== undefined ? resolve(o.f.d) : state.cwd, overwrite: !o.f.n, only: o.a.slice(1) });
+    const res = archive({ op: "unzip", file: resolve(file), dest: o.f.d !== undefined ? resolve(o.f.d) : state.cwd, overwrite: !!o.f.o, only: o.a.slice(1) });
     let out = o.f.q ? "" : "Archive:  " + file + "\n" + res.files.map((f) => "  inflating: " + S.display(f.path) + "\n").join("");
-    if (res.skipped && res.skipped.length && !o.f.q) out += res.skipped.map((s) => "  skipping: " + s + "\n").join("");
-    return R(out);
+    const skipped = res.skipped || [], missing = res.missing || [];
+    // (unzip asks before it writes over a file; with no one to answer, the file stays, and that is no success)
+    const kept = !o.f.n && skipped.length ? "unzip: left as they were (-o writes over files that are there): " + skipped.join(", ") + "\n" : "";
+    if (!kept && !o.f.q) out += skipped.map((s) => "  skipping: " + s + "\n").join("");
+    return R(out, kept + missing.map((m) => "caution: filename not matched:  " + m + "\n").join(""), missing.length ? 11 : kept ? 1 : 0);
   });
-  B("tar", (args) => {
+  B("tar", (args, stdin) => {
     // tar accepts its first argument's letters without a dash (tar czf x.tgz dir).
     const a = args.slice();
-    if (a[0] && !a[0].startsWith("-") && /^[cxtzvfjCp]+$/.test(a[0])) a[0] = "-" + a[0];
-    const o = opts(a, { withValue: "fC", long: { file: "value", directory: "value", gzip: true, create: true, extract: true, list: true } });
-    const file = o.f.f || o.f.file;
-    if (!file) throw new ShellError("tar: use -f ARCHIVE (the sandbox has no tape drive)");
-    const gzip = !!(o.f.z || o.f.gzip) || /\.(tgz|tar\.gz)$/i.test(file);
-    const where = o.f.C || o.f.directory ? resolve(o.f.C || o.f.directory) : state.cwd;
-    if (o.f.c || o.f.create) {
-      if (!o.a.length) throw new ShellError("tar: cowardly refusing to create an empty archive");
-      const res = archive({ op: "tar", file: resolve(file), base: where, paths: o.a, gzip: gzip });
-      return R(o.f.v ? res.files.map((f) => f.path + "\n").join("") : "");
+    if (a[0] && !a[0].startsWith("-") && /^[a-zA-Z]+$/.test(a[0])) a[0] = "-" + a[0];
+    const names = { file: "f", directory: "C", gzip: "z", create: "c", extract: "x", get: "x", list: "t", verbose: "v" };
+    const o = opts(a, { withValue: "fC", long: { file: "value", directory: "value", exclude: "value", "strip-components": "value", owner: "value", group: "value", mtime: "value", sort: "value", mode: "value" } }), f = o.f;
+    S.longNames(f, names);
+    S.onlyFlags(f, "fCzcxtvpmoh", Object.keys(names).concat("exclude", "strip-components", "owner", "group", "mtime", "sort", "mode", "numeric-owner", "no-same-owner", "no-same-permissions", "same-permissions", "preserve-permissions", "touch", "dereference", "overwrite"));
+    const strip = f["strip-components"] === undefined ? 0 : Number(f["strip-components"]);
+    if (!Number.isInteger(strip) || strip < 0) throw new ShellError("--strip-components takes a number of folders");
+    // --exclude PATTERN: a name, or the end of a path, and all that is in it; ./NAME is the one at the top.
+    const exclude = (o.all.exclude || []).map((p) => (/^\.\//.test(p) ? "^" : "(?:^|/)") + globToRegex(p.replace(/^(?:\.\/)+/, ""), false).source.replace(/^\^|\$$/g, "") + "(?:/.*)?$");
+    // (-f -, and no -f: the archive is what comes in, or goes out)
+    const piped = f.f === undefined || f.f === "-";
+    const gzip = !!f.z || (!piped && /\.(tgz|tar\.gz)$/i.test(f.f));
+    const where = f.C !== undefined ? resolve(f.C) : state.cwd;
+    if (f.C !== undefined && !fs.isDir(where)) throw new ShellError(f.C + ": Cannot open: No such file or directory");
+    // (tar writes no packed archive of another kind under that name)
+    if (f.c && !piped && /\.(bz2|tbz2?|xz|txz|zst|lz|lzma|Z)$/.test(f.f)) throw new ShellError("only gzip is available here (-z, .tar.gz)");
+    const through = (use) => {
+      if (!piped) return use(resolve(f.f));
+      fs.mkdir("/tmp", true);
+      const tmp = "/tmp/.tar-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+      try { return use(tmp); } finally { try { fs.remove(tmp); } catch (e) { /* not made */ } }
+    };
+    const incoming = (file) => {
+      if (!piped) return;
+      if (!stdin) throw new ShellError("no archive came in; use -f ARCHIVE");
+      // (from a pipe there is a character for each byte, and from cat the text: only the bytes fill whole blocks)
+      writeBytes(file, stdin.length % 512 === 0 && /^[\u0000-\u00ff]*$/.test(stdin) ? Uint8Array.from(stdin, (ch) => ch.charCodeAt(0)) : stdinBytes(stdin));
+    };
+    if (f.c) {
+      if (!o.a.length) throw new ShellError("cowardly refusing to create an empty archive");
+      return through((file) => {
+        const res = archive({ op: "tar", file: file, base: where, paths: o.a, gzip: gzip, exclude: exclude });
+        const listed = f.v ? res.files.map((x) => x.path + "\n").join("") : "";
+        if (!piped) return R(listed);
+        const r = binaryResult(readBytes(file));
+        r.err = listed;
+        return r;
+      });
     }
-    if (o.f.t || o.f.list) {
-      const res = archive({ op: "untar", file: resolve(file), list: true, gzip: gzip });
-      return R(res.files.map((f) => (o.f.v ? "-rw-r--r-- sandbox/sandbox " + String(f.size).padStart(8) + " " + f.path : f.path) + "\n").join(""));
+    if (f.t) {
+      const res = through((file) => { incoming(file); return archive({ op: "untar", file: file, list: true, gzip: gzip, exclude: exclude }); });
+      const under = (p) => !o.a.length || o.a.some((n) => { n = n.replace(/^(?:\.\/)+|\/+$/g, ""); return p.replace(/^(?:\.\/)+|\/$/g, "") === n || p.replace(/^(?:\.\/)+/, "").startsWith(n + "/"); });
+      const files = res.files.filter((x) => under(x.path));
+      if (o.a.length && !files.length) return R("", "tar: " + o.a.join(", ") + ": Not found in archive\n", 2);
+      return R(files.map((x) => (f.v ? (x.path.endsWith("/") ? "drwxr-xr-x" : "-rw-r--r--") + " sandbox/sandbox " + String(x.size).padStart(8) + " " + x.path : x.path) + "\n").join(""));
     }
-    if (o.f.x || o.f.extract) {
-      const res = archive({ op: "untar", file: resolve(file), dest: where, gzip: gzip, only: o.a });
-      return R(o.f.v ? res.files.map((f) => S.display(f.path) + "\n").join("") : "");
+    if (f.x) {
+      const res = through((file) => { incoming(file); return archive({ op: "untar", file: file, dest: where, gzip: gzip, only: o.a, exclude: exclude, strip: strip }); });
+      const missing = res.missing || [];
+      return R(f.v ? res.files.map((x) => S.display(x.path) + "\n").join("") : "", missing.map((m) => "tar: " + m + ": Not found in archive\n").join(""), missing.length ? 2 : 0);
     }
-    throw new ShellError("tar: say what to do: -c (create), -x (extract) or -t (list)");
-  }, "tar -czf OUT.tgz FILES / tar -xzf IN.tgz [-C DIR] / tar -tf IN.tar");
+    throw new ShellError("say what to do: -c (create), -x (extract) or -t (list)");
+  }, "tar -czf OUT.tgz [--exclude=PATTERN] FILES / tar -xzf IN.tgz [-C DIR] [--strip-components=N] / tar -tf IN.tar");
   // Bytes as a result: text when they are UTF-8, else one character per byte, marked binary
   // so a redirect writes them back as bytes.
   function binaryResult(bytes) {
@@ -918,6 +993,37 @@
     if (/^[\u0000-\u00ff]*$/.test(s) && s.charCodeAt(0) === 0x1f && s.charCodeAt(1) === 0x8b) return Uint8Array.from(s, (ch) => ch.charCodeAt(0));
     return utf8Encode(s);
   }
+  B("base64", (args, stdin) => {
+    const o = opts(args, { withValue: "w", long: { wrap: "value" } });
+    S.longNames(o.f, { wrap: "w", decode: "d", "ignore-garbage": "i" });
+    S.onlyFlags(o.f, "wdi", ["wrap", "decode", "ignore-garbage"]);
+    const file = o.a[0] === undefined ? "-" : o.a[0], width = o.f.w === undefined ? 76 : Number(o.f.w);
+    if (!Number.isInteger(width) || width < 0) throw new ShellError("invalid wrap size: '" + o.f.w + "'");
+    if (o.f.d) {
+      const text = readInput(file, stdin).replace(o.f.i ? /[^A-Za-z0-9+/=]/g : /\s+/g, "");
+      if (/[^A-Za-z0-9+/=]/.test(text)) return R("", "base64: invalid input\n", 1);
+      return bytesResult(b64ToBytes(text));
+    }
+    const all = bytesToB64(file === "-" ? stdinBytes(stdin) : readBytes(file));
+    return R(!all ? "" : width ? all.replace(new RegExp(".{1," + width + "}", "g"), "$&\n") : all);
+  }, "base64 [-d] [-w COLS] [FILE]");
+  B("cmp", (args, stdin) => {
+    const o = opts(args);
+    S.longNames(o.f, { silent: "s", quiet: "s" });
+    if (!o.a.length || o.a.length > 2) throw new ShellError("usage: cmp [-s] FILE1 [FILE2]");
+    const names = [o.a[0], o.a[1] === undefined ? "-" : o.a[1]], data = [];
+    for (const f of names) {
+      try { data.push(f === "-" ? stdinBytes(stdin) : readBytes(f)); }
+      catch (e) { return R("", "cmp: " + f + ": " + S.fileErr(e) + "\n", 2); }
+    }
+    const [x, y] = data, shorter = Math.min(x.length, y.length);
+    let at = 0, line = 1;
+    while (at < shorter && x[at] === y[at]) if (x[at++] === 10) line++;
+    if (at === x.length && at === y.length) return R();
+    if (o.f.s) return R("", "", 1);
+    if (at === shorter) return R("", "cmp: EOF on " + names[x.length < y.length ? 0 : 1] + " after byte " + at + "\n", 1);
+    return R(names.join(" ") + " differ: byte " + (at + 1) + ", line " + line + "\n", "", 1);
+  }, "cmp [-s] FILE1 [FILE2]");
   // gzip/gunzip on stdin: through a scratch file, as the host works on files.
   function viaScratch(bytes, op) {
     fs.mkdir("/tmp", true);
@@ -927,8 +1033,10 @@
     finally { try { fs.remove(tmp); } catch (e) { /* gone */ } }
   }
   B("gzip", (args, stdin) => {
-    const o = opts(args, { long: { stdout: true, decompress: true, keep: true, force: true } });
-    if (o.f.d || o.f.decompress) return builtins.gunzip(args.filter((x) => x !== "-d" && x !== "--decompress"), stdin);
+    const o = opts(args, { digits: true });
+    S.onlyFlags(o.f, "dckfqvnN123456789", ["stdout", "to-stdout", "decompress", "uncompress", "keep", "force", "quiet", "verbose", "fast", "best"]);
+    S.longNames(o.f, { stdout: "c", "to-stdout": "c", decompress: "d", uncompress: "d", keep: "k", force: "f" });
+    if (o.f.d) return builtins.gunzip(["c", "k", "f"].filter((k) => o.f[k]).map((k) => "-" + k).concat("--", o.a), stdin);
     const toStdout = !!(o.f.c || o.f.stdout);
     if (!o.a.length || (o.a.length === 1 && o.a[0] === "-")) {
       return binaryResult(viaScratch(stdinBytes(stdin), "gzip"));
@@ -945,12 +1053,14 @@
     return binaryResult(all);
   }, "gzip [-k] [-d] [-c] FILES / gunzip / zcat");
   B("gunzip", (args, stdin) => {
-    const o = opts(args, { long: { stdout: true, keep: true } });
+    const o = opts(args);
+    S.onlyFlags(o.f, "ckfqvnN", ["stdout", "to-stdout", "keep", "force", "quiet", "verbose"]);
+    S.longNames(o.f, { stdout: "c", "to-stdout": "c", keep: "k", force: "f" });
     const toStdout = !!(o.f.c || o.f.stdout);
     if (!o.a.length || (o.a.length === 1 && o.a[0] === "-")) return bytesResult(viaScratch(stdinBytes(stdin), "gunzip"));
     const chunks = [];
     for (const f of o.a) {
-      const res = archive({ op: "gunzip", file: resolve(f), keep: !!(o.f.k || o.f.keep), stdout: toStdout });
+      const res = archive({ op: "gunzip", file: resolve(f), keep: !!(o.f.k || o.f.keep), stdout: toStdout, overwrite: !!o.f.f });
       if (toStdout) chunks.push(b64ToBytes(res.data));
     }
     if (!toStdout) return R();
@@ -1880,6 +1990,823 @@
     return R(out, (S.stderrDebug || "") + err, code);
   }, "jq [-r] [-c] [-n] [-s] [--arg N V] FILTER [FILES]   (paths, pipes, map/select/sort_by/group_by, @csv, if, reduce, def ...)");
 
+  /* ================================================================== awk */
+  // An awk program is read into a tree, the tree is written out as JavaScript, and that is run over the records.
+  // Values are awk's own: a JavaScript number or string, `undefined` for what was never set, and { s, n } for text that
+  // came from the input and looks like a number, which compares as one ($1 > 9) and prints as it was written (007).
+  const AWK_KEYWORDS = "BEGIN END function func if else while for do break continue next nextfile exit return delete in getline print printf".split(" ");
+  // What each function may be given: the fewest and the most arguments.
+  const AWK_FUNCTIONS = {
+    length: [0, 1], substr: [2, 3], index: [2, 2], split: [2, 3], sub: [2, 3], gsub: [2, 3], gensub: [3, 4], match: [2, 3], sprintf: [1, 999],
+    tolower: [1, 1], toupper: [1, 1], int: [1, 1], sqrt: [1, 1], exp: [1, 1], log: [1, 1], sin: [1, 1], cos: [1, 1], atan2: [2, 2], rand: [0, 0], srand: [0, 1],
+    system: [1, 1], close: [1, 2], fflush: [0, 1], systime: [0, 0], strtonum: [1, 1], asort: [1, 2], asorti: [1, 2],
+    and: [2, 2], or: [2, 2], xor: [2, 2], lshift: [2, 2], rshift: [2, 2], compl: [1, 1],
+  };
+  const awkCannot = (what) => new ShellError(what + "; use code_run (or `python -c`) for what this awk cannot do");
+
+  function awkTokens(src) {
+    const out = [];
+    let i = 0;
+    const push = (t, v) => out.push({ t: t, v: v });
+    // A / starts a regular expression where a value may start, and divides after one.
+    const valueBefore = () => { const p = out[out.length - 1]; return !!p && (/^(num|str|ere|name|func|builtin)$/.test(p.t) || p.t === "op" && [")", "]", "$", "++", "--"].includes(p.v)); };
+    while (i < src.length) {
+      const c = src[i];
+      if (c === "\n") { push("nl", "newline"); i++; continue; }
+      if (c === " " || c === "\t" || c === "\r") { i++; continue; }
+      if (c === "\\" && /^\\\r?\n/.test(src.slice(i, i + 3))) { i = src.indexOf("\n", i) + 1; continue; }
+      if (c === "#") { while (i < src.length && src[i] !== "\n") i++; continue; }
+      if (c === '"') {
+        let s = "";
+        for (i++; ; i++) {
+          if (i >= src.length || src[i] === "\n") throw new ShellError("a string is never closed: \"" + s);
+          if (src[i] === '"') break;
+          if (src[i] !== "\\") { s += src[i]; continue; }
+          const m = /^(?:[0-7]{1,3}|x[0-9A-Fa-f]{1,2}|\n|[\s\S])/.exec(src.slice(i + 1, i + 5));
+          if (!m) continue;
+          i += m[0].length;
+          const e = m[0];
+          if (/^[0-7]/.test(e)) s += String.fromCharCode(parseInt(e, 8));
+          else if (e.length > 1) s += String.fromCharCode(parseInt(e.slice(1), 16));
+          else if (e !== "\n") s += { n: "\n", t: "\t", r: "\r", a: "\x07", b: "\b", f: "\f", v: "\v" }[e] || e;
+        }
+        i++; push("str", s); continue;
+      }
+      if (c === "/" && !valueBefore()) {
+        let s = "";
+        for (i++; ; i++) {
+          if (i >= src.length || src[i] === "\n") throw new ShellError("a regular expression is never closed: /" + s);
+          if (src[i] === "\\" && i + 1 < src.length) { s += src[i + 1] === "/" ? "/" : "\\" + src[i + 1]; i++; continue; }
+          if (src[i] === "/") break;
+          // (a / inside [...] is one of its characters)
+          const end = src[i] === "[" ? S.bracketEnd(src, i) : -1;
+          if (end > 0 && !src.slice(i, end).includes("\n")) { s += src.slice(i, end + 1); i = end; } else s += src[i];
+        }
+        i++; push("ere", s); continue;
+      }
+      let m = /^(?:0[xX][0-9a-fA-F]+|(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)/.exec(src.slice(i, i + 400));
+      if (m) { push("num", Number(m[0])); i += m[0].length; continue; }
+      m = /^[A-Za-z_][A-Za-z0-9_]*/.exec(src.slice(i, i + 200));
+      if (m) {
+        const w = m[0];
+        i += w.length;
+        if (AWK_KEYWORDS.includes(w)) push("kw", w === "func" ? "function" : w);
+        else if (Object.prototype.hasOwnProperty.call(AWK_FUNCTIONS, w)) push("builtin", w);
+        else push(src[i] === "(" ? "func" : "name", w);
+        continue;
+      }
+      m = /^(?:\*\*=|\*\*|\+\+|--|[-+*\/%^]=|&&|\|\||[=!<>]=|>>|!~|[-+*\/%^!<>~?:=(){}\[\];,$|])/.exec(src.slice(i, i + 3));
+      if (!m) throw new ShellError("syntax error near '" + src.slice(i, i + 20).split("\n")[0] + "'");
+      push("op", m[0] === "**" ? "^" : m[0] === "**=" ? "^=" : m[0]);
+      i += m[0].length;
+    }
+    push("eof", "the end of the program");
+    return out;
+  }
+
+  function awkParse(src) {
+    const toks = awkTokens(src);
+    let p = 0, loops = 0, fn = null;
+    // Which names are arrays: by use, then through the calls they are handed to. A key is "function:name" or ":name".
+    const arrays = {}, scalars = {}, passed = [], functions = {}, rules = [];
+    const at = (v) => toks[p].t !== "str" && toks[p].t !== "ere" && toks[p].v === v;
+    const fail = () => { throw awkCannot("syntax error near '" + String(toks[p].v) + "'" + (p ? " after '" + String(toks[p - 1].v).slice(0, 40) + "'" : "")); };
+    const eat = (v) => { if (at(v)) { p++; return true; } return false; };
+    const need = (v) => { if (!eat(v)) fail(); };
+    const newlines = () => { while (toks[p].t === "nl") p++; };
+    const ends = () => { while (toks[p].t === "nl" || at(";")) p++; };
+    const keyOf = (name) => (fn && fn.params.includes(name) ? fn.name : "") + ":" + name;
+    const array = (name) => { arrays[keyOf(name)] = true; return { k: "array", name: name, local: !!(fn && fn.params.includes(name)) }; };
+    // gawk's other ways to cut a line are not here: as ordinary variables they would change nothing, and not say so.
+    const variable = (name) => { if (["FPAT", "FIELDWIDTHS", "RT", "BINMODE"].includes(name)) throw awkCannot(name + " is not available here"); const v = { k: "var", name: name, local: !!(fn && fn.params.includes(name)), key: keyOf(name) }; return v; };
+    const isLvalue = (n) => n.k === "var" || n.k === "field" || n.k === "elem";
+
+    // `no` turns off what would be ambiguous: ">" after print writes to a file, "in" in a for's head.
+    function exprList(close, no) {
+      const list = [];
+      newlines();
+      if (at(close)) return list;
+      do { newlines(); list.push(expr(no)); newlines(); } while (eat(","));
+      return list;
+    }
+    function expr(no) {
+      const test = orExpr(no || {});
+      if (!at("?")) return test;
+      p++; newlines();
+      const yes = expr(no); newlines(); need(":"); newlines();
+      return { k: "cond", a: test, b: yes, c: expr(no) };
+    }
+    function orExpr(no) { let a = andExpr(no); while (at("||")) { p++; newlines(); a = { k: "or", a: a, b: andExpr(no) }; } return a; }
+    function andExpr(no) { let a = inExpr(no); while (at("&&")) { p++; newlines(); a = { k: "and", a: a, b: inExpr(no) }; } return a; }
+    function inExpr(no) {
+      let a = matchExpr(no);
+      while (at("in") && !no.in) { p++; if (toks[p].t !== "name") fail(); a = { k: "in", keys: a.k === "group" ? a.list : [a], arr: array(toks[p++].v) }; }
+      return a;
+    }
+    function matchExpr(no) {
+      let a = compare(no);
+      while (at("~") || at("!~")) { const not = toks[p++].v === "!~"; a = { k: "match", not: not, a: a, re: compare(no) }; }
+      return a;
+    }
+    function compare(no) {
+      let a = piped(no);
+      if (["<", "<=", "==", "!=", ">=", ">"].some(at) && !(no.gt && at(">"))) { const op = toks[p++].v; a = { k: "cmp", op: op, a: a, b: piped(no) }; }
+      return a;
+    }
+    function piped(no) {
+      let a = concat(no);
+      while (at("|") && toks[p + 1].v === "getline" && toks[p + 1].t === "kw") { p += 2; a = { k: "getline", from: "|", src: a, into: into() }; }
+      return a;
+    }
+    const startsValue = () => { const t = toks[p]; return t.t === "num" || t.t === "str" || t.t === "ere" || t.t === "name" || t.t === "func" || t.t === "builtin" || at("$") || at("(") || at("!") || at("-") || at("+") || at("++") || at("--"); };
+    function concat(no) {
+      let a = additive(no);
+      // (a + or - here has been read as arithmetic already, so what starts a new word is never one)
+      while (startsValue() && !at("+") && !at("-") && !at("!") ) a = { k: "cat", a: a, b: additive(no) };
+      return a;
+    }
+    function additive(no) { let a = times(no); while (at("+") || at("-")) { const op = toks[p++].v; a = { k: "num", op: op, a: a, b: times(no) }; } return a; }
+    function times(no) { let a = unary(no); while (at("*") || at("/") || at("%")) { const op = toks[p++].v; a = { k: "num", op: op, a: a, b: unary(no) }; } return a; }
+    function unary(no) {
+      if (eat("!")) return { k: "not", a: unary(no) };
+      if (eat("-")) return { k: "neg", a: unary(no) };
+      if (eat("+")) return { k: "pos", a: unary(no) };
+      const a = postfix(no);
+      if (at("^")) { p++; return { k: "num", op: "^", a: a, b: unary(no) }; }
+      return a;
+    }
+    function postfix(no) {
+      const a = primary(no);
+      if (!isLvalue(a)) return a;
+      if (at("++") || at("--")) return { k: "post", op: toks[p++].v[0], a: a };
+      if (["=", "+=", "-=", "*=", "/=", "%=", "^="].some(at)) {
+        const op = toks[p++].v; newlines();
+        return { k: "assign", op: op === "=" ? "" : op[0], a: a, b: expr(no) };
+      }
+      return a;
+    }
+    function into() { if (!(at("$") || toks[p].t === "name")) return null; const v = primary({}); if (!isLvalue(v)) fail(); return v; }
+    function args(name) {
+      need("(");
+      const list = exprList(")", {}).map((a, n) => {
+        if (a.k === "var" && fn !== undefined) passed.push({ fn: name, n: n, key: a.key, node: a });
+        return a;
+      });
+      need(")");
+      return list;
+    }
+    function primary(no) {
+      const t = toks[p];
+      if (t.t === "num" || t.t === "str" || t.t === "ere") { p++; return { k: t.t === "num" ? "number" : t.t === "str" ? "string" : "ere", v: t.v }; }
+      if (eat("$")) {
+        // ($i++ is ($i)++, and $NF-1 is ($NF)-1)
+        if (at("++") || at("--")) return { k: "field", a: primary(no) };
+        if (eat("-")) return { k: "field", a: { k: "neg", a: primary(no) } };
+        return { k: "field", a: primary(no) };
+      }
+      if (at("++") || at("--")) { p++; const a = primary(no); if (!isLvalue(a)) fail(); return { k: "pre", op: t.v[0], a: a }; }
+      if (eat("(")) {
+        const list = exprList(")", {});
+        need(")");
+        if (!list.length) fail();
+        if (list.length > 1) return { k: "group", list: list };
+        return { k: "paren", a: list[0] };
+      }
+      if (t.t === "name") {
+        p++;
+        if (eat("[")) { const arr = array(t.v), keys = exprList("]", {}); need("]"); if (!keys.length) fail(); return { k: "elem", arr: arr, keys: keys }; }
+        return variable(t.v);
+      }
+      if (t.t === "func") { p++; const list = args(t.v); return { k: "call", name: t.v, args: list, line: p }; }
+      if (t.t === "builtin") {
+        p++;
+        const list = at("(") ? args(null) : [];
+        const range = AWK_FUNCTIONS[t.v];
+        if (list.length < range[0] || list.length > range[1]) throw new ShellError(t.v + "() is given " + list.length + " argument" + (list.length === 1 ? "" : "s"));
+        const arrayAt = t.v === "split" ? [1] : t.v === "match" ? [2] : t.v === "asort" || t.v === "asorti" ? [0, 1] : [];
+        for (const n of arrayAt) if (list[n]) { if (list[n].k !== "var") throw new ShellError(t.v + "() needs an array there"); list[n] = array(list[n].name); }
+        return { k: "builtin", name: t.v, args: list };
+      }
+      if (t.t === "kw" && t.v === "getline") {
+        p++;
+        const target = into();
+        if (eat("<")) return { k: "getline", from: "<", src: primary({}), into: target };
+        return { k: "getline", from: "", into: target };
+      }
+      return fail();
+    }
+
+    function simple() {
+      if (at("print") || at("printf")) {
+        const kind = toks[p++].v;
+        let list = [];
+        if (!(toks[p].t === "nl" || toks[p].t === "eof" || at(";") || at("}") || at(">") || at(">>") || at("|"))) {
+          do { newlines(); list.push(expr({ gt: true })); } while (eat(","));
+        }
+        if (list.length === 1 && list[0].k === "group") list = list[0].list;
+        if (kind === "printf" && !list.length) fail();
+        let to = null;
+        if (at(">") || at(">>") || at("|")) { const how = toks[p++].v; to = { how: how, name: concat({ gt: true }) }; }
+        return { k: kind, args: list, to: to };
+      }
+      if (eat("delete")) {
+        if (toks[p].t !== "name") fail();
+        const arr = array(toks[p++].v);
+        if (!eat("[")) return { k: "clear", arr: arr };
+        const keys = exprList("]", {}); need("]");
+        return { k: "delete", arr: arr, keys: keys };
+      }
+      return { k: "expr", a: expr({}) };
+    }
+    const endOfSimple = () => { if (at("}") || toks[p].t === "eof") return; if (toks[p].t !== "nl" && !at(";")) fail(); p++; };
+    // The one statement after an if, a while or a for: a block, or a line of its own.
+    function body() { newlines(); if (eat(";")) return { k: "block", list: [] }; return statement(); }
+    function loop(read) { loops++; try { return read(); } finally { loops--; } }
+    function block() {
+      need("{");
+      const list = [];
+      ends();
+      while (!at("}")) { if (toks[p].t === "eof") fail(); list.push(statement()); ends(); }
+      p++;
+      return { k: "block", list: list };
+    }
+    function statement() {
+      const t = toks[p];
+      if (at("{")) return block();
+      if (t.t === "kw") {
+        if (eat("if")) {
+          need("("); const test = expr({}); newlines(); need(")");
+          const yes = body(), back = p;
+          ends();
+          if (eat("else")) return { k: "if", test: test, yes: yes, no: body() };
+          p = back;
+          return { k: "if", test: test, yes: yes, no: null };
+        }
+        if (eat("while")) { need("("); const test = expr({}); newlines(); need(")"); return { k: "while", test: test, body: loop(body) }; }
+        if (eat("do")) {
+          const inner = loop(body);
+          ends(); need("while"); need("("); const test = expr({}); need(")"); endOfSimple();
+          return { k: "do", test: test, body: inner };
+        }
+        if (eat("for")) {
+          need("(");
+          if (toks[p].t === "name" && toks[p + 1].v === "in" && toks[p + 2].t === "name" && toks[p + 3].v === ")") {
+            const name = variable(toks[p].v), arr = array(toks[p + 2].v); p += 4;
+            return { k: "forin", into: name, arr: arr, body: loop(body) };
+          }
+          const first = at(";") ? null : simple(); need(";"); newlines();
+          const test = at(";") ? null : expr({}); need(";"); newlines();
+          const step = at(")") ? null : simple(); need(")");
+          return { k: "for", first: first, test: test, step: step, body: loop(body) };
+        }
+        if (at("break") || at("continue")) { if (!loops) throw new ShellError("'" + t.v + "' outside a loop"); p++; endOfSimple(); return { k: t.v }; }
+        if (at("next") || at("nextfile")) { p++; endOfSimple(); return { k: t.v }; }
+        if (at("exit") || at("return")) {
+          if (t.v === "return" && !fn) throw new ShellError("'return' outside a function");
+          p++;
+          const value = at(";") || at("}") || toks[p].t === "nl" || toks[p].t === "eof" ? null : expr({});
+          endOfSimple();
+          return { k: t.v, a: value };
+        }
+      }
+      const s = simple();
+      endOfSimple();
+      return s;
+    }
+
+    ends();
+    while (toks[p].t !== "eof") {
+      if (eat("function")) {
+        const name = toks[p++], params = [];
+        if (name.t !== "func" && name.t !== "name") { p--; fail(); }
+        need("(");
+        while (!at(")")) { newlines(); if (toks[p].t !== "name") fail(); params.push(toks[p++].v); newlines(); if (!eat(",")) break; }
+        need(")"); newlines();
+        if (functions[name.v]) throw new ShellError("function " + name.v + " is defined twice");
+        fn = functions[name.v] = { name: name.v, params: params, body: null };
+        fn.body = block();
+        fn = null;
+      } else if (at("BEGIN") || at("END")) {
+        const when = toks[p++].v;
+        if (!at("{")) fail();
+        rules.push({ when: when, body: block() });
+      } else {
+        const rule = { when: "", from: null, to: null, body: null };
+        if (!at("{")) { rule.from = expr({}); if (eat(",")) { newlines(); rule.to = expr({}); } }
+        if (at("{")) rule.body = block();
+        rules.push(rule);
+      }
+      if (toks[p].t !== "eof" && toks[p].t !== "nl" && !at(";") && toks[p - 1].v !== "}") fail();
+      ends();
+    }
+    for (const c of passed) if (c.fn !== null) {
+      if (!functions[c.fn]) throw awkCannot("function " + c.fn + " is not defined");
+      if (c.n < functions[c.fn].params.length) c.param = c.fn + ":" + functions[c.fn].params[c.n];
+    }
+    for (let more = true; more;) {
+      more = false;
+      for (const c of passed) if (c.param && !!arrays[c.param] !== !!arrays[c.key]) { arrays[c.param] = arrays[c.key] = true; more = true; }
+    }
+    return { rules: rules, functions: functions, arrays: arrays };
+  }
+
+  // The tree as JavaScript. Every expression is written with the kind of value it gives ("n" a number, "s" text, "v"
+  // either), so that nothing is converted twice.
+  function awkWrite(tree) {
+    const regexes = [], ranges = [];
+    let inFunction = false;
+    const quote = (s) => JSON.stringify(s).replace(/[\u2028\u2029]/g, (c) => "\\u" + c.charCodeAt(0).toString(16));
+    const num = (n) => { const x = value(n); return x.t === "n" ? x.c : "num(" + x.c + ")"; };
+    const str = (n) => { const x = value(n); return x.t === "s" ? x.c : "str(" + x.c + ")"; };
+    const any = (n) => value(n).c;
+    const arr = (a) => (a.local ? "l_" : "A.$") + a.name;
+    const key = (keys) => keys.map(str).join("+str(V.$SUBSEP)+");
+    const regex = (n) => {
+      while (n.k === "paren") n = n.a;
+      if (n.k !== "ere") return "rx(" + str(n) + ")";
+      let k = regexes.indexOf(n.v);
+      if (k < 0) k = regexes.push(n.v) - 1;
+      return "X(" + k + ")";
+    };
+    function cond(n) {
+      switch (n.k) {
+        case "paren": return cond(n.a);
+        case "ere": return regex(n) + ".test(str(field(0)))";
+        case "match": return (n.not ? "!" : "") + regex(n.re) + ".test(" + str(n.a) + ")";
+        case "not": return "!" + cond(n.a);
+        case "and": return "(" + cond(n.a) + "&&" + cond(n.b) + ")";
+        case "or": return "(" + cond(n.a) + "||" + cond(n.b) + ")";
+        case "in": return arr(n.arr) + ".has(" + key(n.keys) + ")";
+        case "cmp": {
+          const a = value(n.a), b = value(n.b), op = n.op === "==" ? "===" : n.op === "!=" ? "!==" : n.op;
+          return a.t === "n" && b.t === "n" ? "(" + a.c + op + b.c + ")" : "(cmp(" + a.c + "," + b.c + ")" + op + "0)";
+        }
+      }
+      const x = value(n);
+      return x.t === "n" ? "(" + x.c + "!==0)" : x.t === "s" ? "(" + x.c + '!=="")' : "yes(" + x.c + ")";
+    }
+    // Put `code` where an assignment's left side says; the result is what was put there.
+    function put(lv, code) {
+      if (lv.k === "field") return "setField(" + num(lv.a) + "," + code + ")";
+      if (lv.k === "elem") return "setItem(" + arr(lv.arr) + "," + key(lv.keys) + "," + code + ")";
+      if (lv.local) return "(l_" + lv.name + "=" + code + ")";
+      return lv.name === "NF" ? "setNF(" + code + ")" : "(V.$" + lv.name + "=" + code + ")";
+    }
+    const calc = (op, a, b) => (op === "/" ? "div(" + a + "," + b + ")" : op === "%" ? "mod(" + a + "," + b + ")" : op === "^" ? "Math.pow(" + a + "," + b + ")" : "(" + a + op + " " + b + ")");
+    // `lv op= amount`: a field's number and an element's key are worked out once.
+    function change(lv, op, amount) {
+      if (lv.k === "field") return "changeField(" + num(lv.a) + ",(o)=>" + calc(op, "o", amount) + ")";
+      if (lv.k === "elem") return "changeItem(" + arr(lv.arr) + "," + key(lv.keys) + ",(o)=>" + calc(op, "o", amount) + ")";
+      return put(lv, calc(op, num(lv), amount));
+    }
+    function value(n) {
+      switch (n.k) {
+        case "paren": return value(n.a);
+        case "number": return { c: n.v === Infinity ? "Infinity" : String(n.v), t: "n" };
+        case "string": return { c: quote(n.v), t: "s" };
+        case "ere": case "match": case "not": case "and": case "or": case "in": case "cmp": return { c: "(" + cond(n) + "?1:0)", t: "n" };
+        case "cond": { const b = value(n.b), c = value(n.c); return { c: "(" + cond(n.a) + "?" + b.c + ":" + c.c + ")", t: b.t === c.t ? b.t : "v" }; }
+        case "cat": return { c: "(" + str(n.a) + "+" + str(n.b) + ")", t: "s" };
+        case "num": return { c: calc(n.op, num(n.a), num(n.b)), t: "n" };
+        case "neg": return { c: "(- " + num(n.a) + ")", t: "n" };
+        case "pos": return { c: num(n.a), t: "n" };
+        case "field": return { c: "field(" + num(n.a) + ")", t: "v" };
+        case "elem": return { c: "item(" + arr(n.arr) + "," + key(n.keys) + ")", t: "v" };
+        case "var":
+          if (tree.arrays[n.key]) throw new ShellError("'" + n.name + "' is an array, and is used here as one value");
+          if (!n.local && n.name === "NF") return { c: "getNF()", t: "n" };
+          return { c: (n.local ? "l_" : "V.$") + n.name, t: "v" };
+        case "assign": return n.op ? { c: change(n.a, n.op, num(n.b)), t: "n" } : { c: put(n.a, any(n.b)), t: value(n.b).t };
+        case "pre": return { c: change(n.a, n.op, "1"), t: "n" };
+        case "post": return { c: "(" + change(n.a, n.op, "1") + (n.op === "+" ? "-1)" : "+1)"), t: "n" };
+        case "group": throw awkCannot("syntax error: (a, b) is only for print and for 'in'");
+        case "getline": return { c: "getline(" + quote(n.from) + "," + (n.src ? str(n.src) : '""') + "," + (n.into ? "(v)=>" + put(n.into, "v") : "null") + ")", t: "n" };
+        case "call": {
+          const f = tree.functions[n.name];
+          if (!f) throw awkCannot("function " + n.name + " is not defined");
+          if (n.args.length > f.params.length) throw new ShellError("function " + n.name + " is given more arguments than it has");
+          return { c: "f_" + n.name + "(" + n.args.map((a) => (a.k === "var" && tree.arrays[a.key] ? arr(a) : any(a))).join(",") + ")", t: "v" };
+        }
+        case "builtin": return builtin(n);
+      }
+      throw new ShellError("syntax error (" + n.k + ")");
+    }
+    function builtin(n) {
+      const a = n.args;
+      switch (n.name) {
+        case "length":
+          if (!a.length) return { c: "str(field(0)).length", t: "n" };
+          if (a[0].k === "var" && tree.arrays[a[0].key]) return { c: arr(a[0]) + ".size", t: "n" };
+          return { c: str(a[0]) + ".length", t: "n" };
+        case "sub": case "gsub": {
+          const target = a[2] || { k: "field", a: { k: "number", v: 0 } };
+          const can = target.k === "var" || target.k === "field" || target.k === "elem";
+          return { c: "subst(" + (n.name === "gsub") + "," + regex(a[0]) + "," + str(a[1]) + "," + str(target) + "," + (can ? "(v)=>" + put(target, "v") : "null") + ")", t: "n" };
+        }
+        case "gensub": return { c: "gensub(" + regex(a[0]) + "," + str(a[1]) + "," + any(a[2]) + "," + (a[3] ? str(a[3]) : "str(field(0))") + ")", t: "s" };
+        case "match": return { c: "match(" + str(a[0]) + "," + regex(a[1]) + "," + (a[2] ? arr(a[2]) : "null") + ")", t: "n" };
+        case "split": return { c: "split(" + str(a[0]) + "," + arr(a[1]) + "," + (a[2] ? (a[2].k === "ere" ? regex(a[2]) : str(a[2])) : "str(V.$FS)") + ")", t: "n" };
+        case "sprintf": return { c: "sprintf(" + str(a[0]) + ",[" + a.slice(1).map(any).join(",") + "])", t: "s" };
+        case "substr": return { c: "substr(" + str(a[0]) + "," + a.slice(1).map(num).join(",") + ")", t: "s" };
+        case "index": return { c: "(" + str(a[0]) + ".indexOf(" + str(a[1]) + ")+1)", t: "n" };
+        case "tolower": case "toupper": return { c: str(a[0]) + (n.name === "tolower" ? ".toLowerCase()" : ".toUpperCase()"), t: "s" };
+        case "int": return { c: "Math.trunc(" + num(a[0]) + ")", t: "n" };
+        case "sqrt": case "exp": case "log": case "sin": case "cos": case "atan2": return { c: "Math." + n.name + "(" + a.map(num).join(",") + ")", t: "n" };
+        case "asort": case "asorti": return { c: "asort(" + (n.name === "asorti") + "," + arr(a[0]) + "," + (a[1] ? arr(a[1]) : arr(a[0])) + ")", t: "n" };
+        case "system": case "close": return { c: n.name + "(" + str(a[0]) + ")", t: "n" };
+        case "strtonum": return { c: "strtonum(" + any(a[0]) + ")", t: "n" };
+        case "and": case "or": case "xor": case "lshift": case "rshift": case "compl": return { c: "bits(" + quote(n.name) + "," + a.map(num).join(",") + ")", t: "n" };
+        default: return { c: n.name + "(" + a.map(num).join(",") + ")", t: "n" };
+      }
+    }
+    const where = (to) => (to ? quote(to.how) + "," + str(to.name) : '"",""');
+    function write(s) {
+      switch (s.k) {
+        case "block": return "{" + s.list.map(write).join("") + "}";
+        case "expr": return any(s.a) + ";";
+        case "print": return "print(" + where(s.to) + ",[" + (s.args.length ? s.args.map(any).join(",") : "field(0)") + "]);";
+        case "printf": return "emit(" + where(s.to) + ",sprintf(" + str(s.args[0]) + ",[" + s.args.slice(1).map(any).join(",") + "]));";
+        case "clear": return arr(s.arr) + ".clear();";
+        case "delete": return arr(s.arr) + ".delete(" + key(s.keys) + ");";
+        case "if": return "if(" + cond(s.test) + "){" + write(s.yes) + "}" + (s.no ? "else{" + write(s.no) + "}" : "");
+        case "while": return "while(" + cond(s.test) + "){" + write(s.body) + "}";
+        case "do": return "do{" + write(s.body) + "}while(" + cond(s.test) + ");";
+        case "for": return "for(" + (s.first ? write(s.first) : ";") + (s.test ? cond(s.test) : "") + ";" + (s.step ? write(s.step).replace(/;$/, "") : "") + "){" + write(s.body) + "}";
+        case "forin": return "for(const k of keysOf(" + arr(s.arr) + ")){" + put(s.into, "k") + ";" + write(s.body) + "}";
+        case "break": case "continue": return s.k + ";";
+        case "next": case "nextfile": return inFunction ? "throw " + s.k.toUpperCase() + ";" : "return " + (s.k === "next" ? "0" : "1") + ";";
+        case "exit": return "throw leave(" + (s.a ? num(s.a) : "null") + ");";
+        case "return": return "return " + (s.a ? any(s.a) : "undefined") + ";";
+      }
+      throw new ShellError("syntax error (" + s.k + ")");
+    }
+    let code = "";
+    inFunction = true;
+    for (const name of Object.keys(tree.functions)) {
+      const f = tree.functions[name];
+      code += "function f_" + name + "(" + f.params.map((x) => "l_" + x).join(",") + "){" +
+        f.params.filter((x) => tree.arrays[name + ":" + x]).map((x) => "if(l_" + x + "===undefined)l_" + x + "=new Map();").join("") + write(f.body) + "}\n";
+    }
+    inFunction = false;
+    const all = (when) => tree.rules.filter((r) => r.when === when);
+    code += "return{begin(){" + all("BEGIN").map((r) => write(r.body)).join("\n") + "},end(){" + all("END").map((r) => write(r.body)).join("\n") + "},\nrecord(){" +
+      all("").map((r) => {
+        const act = r.body ? write(r.body) : 'print("","",[field(0)]);';
+        if (!r.from) return act;
+        if (!r.to) return "if(" + cond(r.from) + "){" + act + "}";
+        const k = ranges.push(false) - 1;
+        return "if(G[" + k + "]||" + cond(r.from) + "){G[" + k + "]=!" + cond(r.to) + ";" + act + "}";
+      }).join("\n") + "return 0;}};";
+    return { code: code, regexes: regexes, reads: all("").length + all("END").length > 0, arrays: Object.keys(tree.arrays).filter((k) => k[0] === ":").map((k) => k.slice(1)) };
+  }
+
+  const AWK_NUMBER = /^[ \t\n]*[-+]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?[ \t\r\n]*$/;
+  function awkRun(prog, o) {
+    const V = Object.create(null), A = Object.create(null);
+    let out = "", err = "", code = 0;
+    const NEXT = {}, NEXTFILE = {}, leave = (n) => ({ exit: n });
+    // --- values
+    const look = (s) => {
+      const c = s.charCodeAt(0);
+      if (!(c >= 48 && c <= 57 || c === 45 || c === 46 || c === 43 || c === 32 || c === 9 || c === 10) || !AWK_NUMBER.test(s)) return s;
+      return { s: s, n: Number(s) };
+    };
+    const num = (v) => {
+      if (typeof v === "number") return v;
+      if (v === undefined) return 0;
+      if (typeof v !== "string") return v.n;
+      const m = /^[ \t\n]*([-+]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)/.exec(v);
+      return m ? Number(m[1]) : 0;
+    };
+    const show = (n, as) => (Number.isInteger(n) ? S.wholeText(n) : n !== n ? "nan" : n === Infinity ? "inf" : n === -Infinity ? "-inf" : as === "%.6g" ? S.shortestText(n, 6) : sprintf(as, [n]));
+    const str = (v) => (typeof v === "string" ? v : v === undefined ? "" : typeof v === "number" ? show(v, str(V.$CONVFMT)) : v.s);
+    const yes = (v) => (typeof v === "number" ? v !== 0 : typeof v === "string" ? v !== "" : v === undefined ? false : v.n !== 0);
+    // Numbers compare as numbers when neither side is plain text; otherwise as text.
+    const cmp = (a, b) => {
+      if (typeof a !== "string" && typeof b !== "string") { const x = num(a), y = num(b); return x < y ? -1 : x > y ? 1 : 0; }
+      const x = str(a), y = str(b);
+      return x < y ? -1 : x > y ? 1 : 0;
+    };
+    const div = (a, b) => { if (b === 0) throw new ShellError("division by zero"); return a / b; };
+    const mod = (a, b) => { if (b === 0) throw new ShellError("division by zero in %"); return a % b; };
+    // --- printf
+    function sprintf(format, args) {
+      let used = 0;
+      const arg = () => { if (used >= args.length) throw new ShellError("not enough arguments for the format \"" + format.replace(/\n/g, "\\n") + "\""); return args[used++]; };
+      return format.replace(/%([-+ #0]*)(\*|[0-9]+)?(?:\.(\*|[0-9]*))?(?:hh|h|ll|l|L|q|j|z|t)?([a-zA-Z%])/g, (spec, flags, width, prec, conv) => {
+        if (conv === "%") return "%";
+        if (!/[diouxXeEfFgGcs]/.test(conv)) return spec;
+        let w = width === "*" ? Math.trunc(num(arg())) : Number(width || 0);
+        const p = prec === undefined ? -1 : prec === "*" ? Math.trunc(num(arg())) : Number(prec || 0);
+        const left = flags.includes("-") || w < 0;
+        w = Math.abs(w);
+        const v = arg();
+        const part = conv === "s" ? { sign: "", s: p >= 0 ? str(v).slice(0, p) : str(v), digits: false }
+          : conv === "c" ? { sign: "", s: typeof v === "string" || v === undefined ? str(v).slice(0, 1) : String.fromCodePoint(Math.max(0, Math.trunc(num(v)) % 0x110000)), digits: false }
+          : S.numberText(num(v), conv, flags, p);
+        return S.padText(part, left ? flags + "-" : flags, w);
+      });
+    }
+    // --- regular expressions
+    const compiled = new Map();
+    const rx = (source) => {
+      const flags = yes(V.$IGNORECASE) ? "si" : "s", id = flags + source;
+      let re = compiled.get(id);
+      if (!re) {
+        const js = S.posixClasses(source)
+          // (gawk's \y is a word edge)
+          .replace(/\\([\s\S])/g, (all, ch) => (ch === "y" ? "\\b" : ch === "`" ? "^" : /[a-zA-Z0-9]/.test(ch) && !/[nrtfvbBsSwWdD]/.test(ch) ? ch : all));
+        try { re = new RegExp(js, flags); } catch (e) { throw new ShellError("this regular expression cannot be read: /" + source + "/"); }
+        compiled.set(id, re);
+      }
+      return re;
+    };
+    const everywhere = (re) => new RegExp(re.source, re.flags + "g");
+    // --- the record and its fields
+    let record = "", fields = [], isSplit = true, isJoined = true, sep = " ", paragraph = false;
+    const cutBy = (text, re) => {
+      const parts = [], all = everywhere(re);
+      let from = 0, m;
+      while ((m = all.exec(text))) { if (m[0] === "") { all.lastIndex++; continue; } parts.push(text.slice(from, m.index)); from = m.index + m[0].length; }
+      parts.push(text.slice(from));
+      return parts;
+    };
+    const cut = (text, by, lineToo) => {
+      if (typeof by !== "string") return text === "" ? [] : cutBy(text, by);
+      if (by === " ") { const t = text.replace(/^[ \t\n]+|[ \t\n]+$/g, ""); return t === "" ? [] : t.split(/[ \t\n]+/); }
+      if (text === "") return [];
+      if (by === "") return Array.from(text);
+      if (by.length > 1) return cutBy(text, lineToo ? new RegExp("(?:" + rx(by).source + ")|\\n", "s") : rx(by));
+      return lineToo && by !== "\n" ? text.split("\n").reduce((all, l) => all.concat(l.split(by)), []) : text.split(by);
+    };
+    const need = () => { if (!isSplit) { fields = cut(record, sep, paragraph); isSplit = true; } };
+    const setRecord = (text) => { record = text; isSplit = false; isJoined = true; sep = str(V.$FS); paragraph = str(V.$RS) === ""; };
+    // (a field that was given text is that text, "10" too; one from the input that looks like a number is one)
+    const kept = (v) => (typeof v === "string" ? { given: v } : v);
+    const held = (v) => (typeof v === "string" ? look(v) : v !== undefined && typeof v !== "number" && v.given !== undefined ? v.given : v);
+    const fieldNo = (n) => { n = Math.trunc(n); if (n < 0) throw new ShellError("there is no field " + n); return n; };
+    const field = (n) => {
+      n = fieldNo(n);
+      if (n === 0) {
+        if (!isJoined) { record = fields.map((v) => str(held(v))).join(str(V.$OFS)); isJoined = true; }
+        return look(record);
+      }
+      need();
+      return n > fields.length ? undefined : held(fields[n - 1]);
+    };
+    const setField = (n, v) => {
+      n = fieldNo(n);
+      if (n === 0) { setRecord(str(v)); return v; }
+      need();
+      if (n > 1000000) throw new ShellError("there is no field " + n);
+      while (fields.length < n) fields.push("");
+      fields[n - 1] = kept(v); isJoined = false;
+      return v;
+    };
+    const changeField = (n, fn) => setField(n, fn(num(field(n))));
+    const getNF = () => { need(); return fields.length; };
+    const setNF = (v) => {
+      const n = fieldNo(num(v));
+      need();
+      if (n > 1000000) throw new ShellError("NF cannot be " + n);
+      while (fields.length < n) fields.push("");
+      fields.length = n; isJoined = false;
+      return v;
+    };
+    // --- arrays
+    const item = (a, k) => { if (!a.has(k)) a.set(k, undefined); return a.get(k); };
+    const setItem = (a, k, v) => { a.set(k, v); return v; };
+    const changeItem = (a, k, fn) => { const v = fn(num(a.get(k))); a.set(k, v); return v; };
+    const keysOf = (a) => {
+      const keys = Array.from(a.keys());
+      const m = A.$PROCINFO ? /^@(ind|val)_(str|num|type)_(asc|desc)$/.exec(str(A.$PROCINFO.get("sorted_in"))) : null;
+      if (m) {
+        const of = (k) => { const v = m[1] === "ind" ? k : a.get(k); return m[2] === "num" ? num(v) : m[2] === "str" ? str(v) : v; };
+        keys.sort((x, y) => (cmp(of(x), of(y)) || cmp(x, y)) * (m[3] === "asc" ? 1 : -1));
+      }
+      return keys;
+    };
+    const asort = (byKey, from, to) => {
+      const all = byKey ? Array.from(from.keys()) : Array.from(from.values());
+      // (numbers come before text, as gawk has them)
+      const kind = (v) => (typeof v === "string" ? 1 : 0);
+      all.sort((a, b) => kind(a) - kind(b) || cmp(a, b));
+      to.clear();
+      all.forEach((v, n) => to.set(String(n + 1), v));
+      return all.length;
+    };
+    // --- functions over text
+    const split = (text, to, by) => {
+      const parts = cut(text, by);
+      to.clear();
+      parts.forEach((s, n) => to.set(String(n + 1), look(s)));
+      return parts.length;
+    };
+    const substr = (s, from, count) => {
+      if (from !== from || count !== count && count !== undefined) return "";
+      // (as gawk has it: a start before the text is its first character, and the count is not made less for it)
+      const start = Math.max(Math.trunc(from), 1), end = count === undefined ? Infinity : start + Math.trunc(count);
+      return end <= start ? "" : s.slice(start - 1, end - 1);
+    };
+    const match = (s, re, to) => {
+      const m = re.exec(s);
+      V.$RSTART = m ? m.index + 1 : 0; V.$RLENGTH = m ? m[0].length : -1;
+      if (to) { to.clear(); if (m) m.forEach((g, n) => { if (g !== undefined) to.set(String(n), look(g)); }); }
+      return V.$RSTART;
+    };
+    // In a replacement & is what was matched, and \& an ordinary &.
+    const replacement = (text, m, groups) => text.replace(/\\([\s\S])|&/g, (all, ch) => (ch === undefined || groups && ch === "0" ? m[0] : ch === "&" || ch === "\\" ? ch : groups && /[1-9]/.test(ch) ? m[Number(ch)] || "" : all));
+    const swap = (re, text, s, which, groups) => {
+      let done = 0, after = -1;
+      const changed = s.replace(everywhere(re), (...m) => {
+        // (an empty match right after another is none)
+        const at = m[m.length - 2];
+        if (m[0] === "" && at === after) return "";
+        after = at + m[0].length; done++; return which === 0 || which === done ? replacement(text, m, groups) : m[0];
+      });
+      return { text: changed, count: which === 0 ? done : Math.min(done, 1) };
+    };
+    const subst = (all, re, text, s, put) => {
+      const r = swap(re, text, s, all ? 0 : 1, false);
+      if (r.count && put) put(r.text);
+      return r.count;
+    };
+    const gensub = (re, text, how, s) => swap(re, text, s, /^[gG]/.test(str(how)) ? 0 : Math.max(1, Math.trunc(num(how))), true).text;
+    const strtonum = (v) => { if (typeof v !== "string") return num(v); const m = /^\s*([-+]?)(0[xX][0-9a-fA-F]+|0[0-7]+(?![0-9.eE]))/.exec(v); return m ? (m[1] === "-" ? -1 : 1) * (/x/i.test(m[2]) ? parseInt(m[2], 16) : parseInt(m[2], 8)) : num(v); };
+    const bits = (op, a, b) => {
+      if (typeof BigInt !== "function") throw awkCannot(op + "() is not available here");
+      const x = BigInt(Math.trunc(a)), y = BigInt(Math.trunc(b || 0));
+      return Number(op === "and" ? x & y : op === "or" ? x | y : op === "xor" ? x ^ y : op === "lshift" ? x << y : op === "rshift" ? x >> y : BigInt("9007199254740991") ^ x);
+    };
+    let seed = 0, turn = 0;
+    const rand = () => { turn = (turn + 0x6d2b79f5) | 0; let t = Math.imul(turn ^ (turn >>> 15), 1 | turn); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+    const srand = (n) => { const was = seed; seed = n === undefined ? Math.floor(Date.now() / 1000) : n; turn = seed | 0; return was; };
+    const systime = () => Math.floor(Date.now() / 1000);
+    // --- what it writes: to files, and through other commands
+    const outputs = new Map(), readers = new Map();
+    const command = (line, input) => { const r = S.runArgv(["sh", "-c", line], input); err += r.err; return r; };
+    const save = (o) => {
+      if (o.text === "" && o.opened) return;
+      if (o.how === ">" && !o.opened) fs.write(o.name, o.text); else fs.append(o.name, o.text);
+      o.opened = true; o.text = "";
+    };
+    const saveAll = () => { for (const o of outputs.values()) if (o.how !== "|") save(o); };
+    const emit = (how, name, text) => {
+      if (how === "" || how !== "|" && (name === "/dev/stdout" || name === "-")) { out += text; return; }
+      if (how !== "|" && name === "/dev/stderr") { err += text; return; }
+      if (how !== "|" && name === "/dev/null") return;
+      if (name === "") throw new ShellError("print is given an empty name to write to");
+      const id = (how === "|" ? "|" : ">") + name;
+      let o = outputs.get(id);
+      if (!o) { o = { how: how, name: name, text: "", opened: false, at: out.length }; outputs.set(id, o); }
+      o.text += text;
+    };
+    const print = (how, name, values) => {
+      const as = str(V.$OFMT);
+      let text = "";
+      for (let n = 0; n < values.length; n++) { const v = values[n]; text += (n ? str(V.$OFS) : "") + (typeof v === "string" ? v : typeof v === "number" ? show(v, as) : str(v)); }
+      emit(how, name, text + str(V.$ORS));
+    };
+    const close = (name) => {
+      let was = -1;
+      for (const id of ["|" + name, ">" + name]) {
+        const o = outputs.get(id);
+        if (!o) continue;
+        outputs.delete(id);
+        if (o.how === "|") { const r = command(o.name, o.text); out += r.out; was = r.code; } else { save(o); was = 0; }
+      }
+      for (const id of ["|" + name, "<" + name]) if (readers.delete(id)) was = 0;
+      return was;
+    };
+    const fflush = () => { saveAll(); return 0; };
+    const system = (line) => { saveAll(); const r = command(line, ""); out += r.out; return r.code; };
+    // --- what it reads: records out of the files named, or out of getline's file or command
+    const take = (from) => {
+      const rs = str(V.$RS), text = from.text;
+      if (rs === "") {
+        while (text[from.pos] === "\n") from.pos++;
+        if (from.pos >= text.length) return null;
+        const end = text.indexOf("\n\n", from.pos), rec = text.slice(from.pos, end < 0 ? text.length : end);
+        from.pos = end < 0 ? text.length : end + 2;
+        return end < 0 ? rec.replace(/\n$/, "") : rec;
+      }
+      if (from.pos >= text.length) return null;
+      let end, after;
+      if (rs.length === 1) { end = text.indexOf(rs, from.pos); after = end + 1; }
+      else { const re = everywhere(rx(rs)); re.lastIndex = from.pos; const m = re.exec(text); end = m && m[0] ? m.index : -1; after = m ? m.index + m[0].length : 0; }
+      const rec = text.slice(from.pos, end < 0 ? text.length : end);
+      from.pos = end < 0 ? text.length : after;
+      return rec;
+    };
+    const assign = (word) => { const eq = word.indexOf("="), v = look(S.unescapeEcho(word.slice(eq + 1))), name = word.slice(0, eq); if (name === "NF") setNF(v); else V["$" + name] = v; };
+    let main = null, operand = 1, opened = false;
+    const openNext = () => {
+      while (operand < num(V.$ARGC)) {
+        const name = str(A.$ARGV.get(String(operand++)));
+        if (name === "") continue;
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(name)) { assign(name); continue; }
+        opened = true;
+        let text;
+        try { text = name === "-" ? o.stdin : fs.read(name); }
+        catch (e) { err += "awk: " + name + ": " + S.fileErr(e) + "\n"; code = 2; continue; }
+        V.$FILENAME = name; V.$FNR = 0; main = { text: text, pos: 0 };
+        return true;
+      }
+      if (opened) return false;
+      opened = true; V.$FNR = 0; main = { text: o.stdin, pos: 0 };
+      return true;
+    };
+    const nextRecord = () => {
+      for (;;) {
+        if (!main && !openNext()) return null;
+        const rec = take(main);
+        if (rec !== null) { V.$NR = num(V.$NR) + 1; V.$FNR = num(V.$FNR) + 1; return rec; }
+        main = null;
+      }
+    };
+    // 1 for a record read, 0 at the end, -1 for a file that cannot be read.
+    const getline = (how, name, put) => {
+      let rec;
+      if (how === "") rec = nextRecord();
+      else {
+        const id = how + name;
+        let from = readers.get(id);
+        if (!from) {
+          saveAll();
+          try { from = { text: how === "|" ? command(name, "").out : name === "-" ? o.stdin : fs.read(name), pos: 0 }; } catch (e) { if (how === "|") throw e; return -1; }
+          readers.set(id, from);
+        }
+        rec = take(from);
+      }
+      if (rec === null) return 0;
+      if (put) put(look(rec)); else setRecord(rec);
+      return 1;
+    };
+
+    Object.assign(V, { $FS: " ", $OFS: " ", $ORS: "\n", $RS: "\n", $SUBSEP: "\x1c", $CONVFMT: "%.6g", $OFMT: "%.6g", $NR: 0, $FNR: 0, $RSTART: 0, $RLENGTH: -1, $FILENAME: "" });
+    for (const name of prog.arrays) A["$" + name] = new Map();
+    A.$ENVIRON = new Map(Object.keys(state.env).map((k) => [k, look(String(state.env[k]))]));
+    A.$ARGV = new Map([["0", "awk"]].concat(o.operands.map((a, n) => [String(n + 1), look(a)])));
+    V.$ARGC = o.operands.length + 1;
+    if (o.sep !== null) V.$FS = o.sep;
+    for (const word of o.vars) assign(word);
+
+    const ready = [];
+    const X = (k) => (V.$IGNORECASE === undefined && ready[k]) || (ready[k] = rx(prog.regexes[k]));
+    const G = [];
+    const tools = { V, A, G, X, NEXT, NEXTFILE, leave, num, str, yes, cmp, div, mod, rx, field, setField, changeField, getNF, setNF, item, setItem, changeItem, keysOf, asort, split, substr, match, subst, gensub, sprintf, strtonum, bits, rand, srand, systime, emit, print, close, fflush, system, getline };
+    let ended = false;
+    const run = (fn) => {
+      try { fn(); } catch (e) {
+        if (!e || typeof e !== "object" || !("exit" in e)) throw e;
+        if (e.exit !== null) code = Math.trunc(e.exit) & 255;
+        ended = true;
+      }
+    };
+    try {
+      const names = Object.keys(tools);
+      const program = Function(...names, prog.code)(...names.map((n) => tools[n]));
+      run(() => program.begin());
+      if (!ended && prog.reads) run(() => {
+        for (let rec; (rec = nextRecord()) !== null;) {
+          setRecord(rec);
+          let skip = 0;
+          try { skip = program.record(); } catch (e) { if (e !== NEXT && e !== NEXTFILE) throw e; skip = e === NEXTFILE ? 1 : 0; }
+          if (skip) main = null;
+        }
+      });
+      run(() => program.end());
+      // What is still open is finished now. A command's output goes where the command was first written to.
+      let moved = 0;
+      for (const o of outputs.values()) {
+        if (o.how !== "|") { save(o); continue; }
+        const r = command(o.name, o.text);
+        out = out.slice(0, o.at + moved) + r.out + out.slice(o.at + moved); moved += r.out.length;
+      }
+    } catch (e) {
+      // (what was printed before an error is still said)
+      if (e && typeof e === "object") { e.out = out + (e.out || ""); e.err = err + (e.err || ""); }
+      throw e;
+    }
+    return R(out, err, code);
+  }
+
+  B("awk gawk mawk", (args, stdin) => {
+    const o = opts(args, { withValue: "Fvf", stopAtOperand: true, long: { "field-separator": "value", assign: "value", file: "value" } });
+    // (-i inplace writes files: passed over, the program would be taken for "inplace")
+    const odd = Object.keys(o.f).find((k) => !["F", "v", "f", "field-separator", "assign", "file", "posix", "re-interval"].includes(k));
+    if (odd) throw awkCannot((odd.length > 1 ? "--" : "-") + odd + " is not available here");
+    const files = (o.all.f || []).concat(o.all.file || []);
+    const operands = files.length ? o.a : o.a.slice(1);
+    const source = files.length ? files.map((f) => (f === "-" ? stdin : fs.read(f))).join("\n") : o.a[0];
+    if (source === undefined) throw new ShellError("usage: awk [-F sep] [-v x=y] 'program' [files]");
+    const given = o.f.F !== undefined ? o.f.F : o.f["field-separator"];
+    const vars = (o.all.v || []).concat(o.all.assign || []);
+    for (const v of vars) if (!/^[A-Za-z_][A-Za-z0-9_]*=/.test(String(v))) throw new ShellError("-v needs name=value, not '" + v + "'");
+    // (-Ft is a tab, as awk has it)
+    return awkRun(awkWrite(awkParse(source)), { sep: given === undefined ? null : given === "t" ? "\t" : S.unescapeEcho(given), vars: vars, operands: operands, stdin: stdin || "" });
+  }, "awk [-F sep] [-v x=y] 'pattern { action }' [files]");
+
   /* ================================================================ git */
   // A real repository shape kept in .git/ inside the project: blobs are
   // content-addressed like git's (sha1 of "blob <len>\0<data>"), commits are
@@ -2026,8 +2953,9 @@
     }
     return Object.keys(sections).map((s) => { const d = s.indexOf("."); return (d < 0 ? "[" + s + "]" : "[" + s.slice(0, d) + ' "' + s.slice(d + 1) + '"]') + "\n" + sections[s].join("\n") + "\n"; }).join("");
   }
-  function ignoreRules(text) {
-    const rules = [];
+  // The rules of an ignore file, for what is under `dir` (the folder it is in; "" for the top).
+  function ignoreRules(text, dir) {
+    const rules = [], under = dir ? dir.replace(/[.*+?^${}()|[\]\\\/]/g, "\\$&") + "\\/" : "";
     for (const raw of lines(text || "")) {
       let l = raw.replace(/\s+$/, "");
       if (!l || l[0] === "#") continue;
@@ -2038,7 +2966,7 @@
       const anchored = l.includes("/");
       if (l[0] === "/") l = l.slice(1);
       const body = globToRegex(l, true).source.slice(1, -1);
-      rules.push({ negate: negate, dirOnly: dirOnly, re: new RegExp("^" + (anchored ? "" : "(?:.*/)?") + body + "$") });
+      rules.push({ negate: negate, dirOnly: dirOnly, re: new RegExp("^" + under + (anchored ? "" : "(?:.*/)?") + body + "$") });
     }
     return rules;
   }
@@ -2092,7 +3020,10 @@
         return h.startsWith("ref: ") ? { ref: h.slice(5) } : { detached: h };
       },
       branch: () => { const h = repo.head(); return h.ref && h.ref.startsWith("refs/heads/") ? h.ref.slice(11) : null; },
-      refId: (ref) => { const t = repo.readOr(ref, "").trim(); return t || null; },
+      // A branch or a tag is a file. `.` and the `feat` of a branch feat/x name folders, not refs: `git checkout .` is
+      // about files, and must not find a branch with nothing in it.
+      isRef: (ref) => ref.split("/").every((s) => /[^.]/.test(s)) && fs.isFile(gd + "/" + ref),
+      refId: (ref) => { const t = repo.isRef(ref) ? repo.read(ref).trim() : ""; return t || null; },
       headId: () => { const h = repo.head(); return h.ref ? repo.refId(h.ref) : h.detached; },
       setHead: (id, msg) => {
         const h = repo.head();
@@ -2131,7 +3062,15 @@
       },
       index: () => repo.json("index.json", {}),
       setIndex: (idx) => repo.setJson("index.json", idx),
-      ignore: () => ignoreRules(((() => { try { return fs.read(R0 + "/.gitignore"); } catch (e) { return ""; } })()) + "\n" + repo.readOr("info/exclude", "")),
+      // The rules of info/exclude, then of each folder's .gitignore, from the top down: the last one that fits a path counts.
+      ignore: (work) => {
+        let rules = ignoreRules(repo.readOr("info/exclude", ""));
+        for (const p of Object.keys(work).filter((p) => baseName(p) === ".gitignore").sort((a, b) => a.split("/").length - b.split("/").length)) {
+          if (p.includes("/") && ignoredBy(rules, dirName(p) + "/x")) continue;
+          try { rules = rules.concat(ignoreRules(fs.read(repo.abs(p)), p.includes("/") ? dirName(p) : "")); } catch (e) { /* not text */ }
+        }
+        return rules;
+      },
       // The work tree: repo-relative path -> {size, mtime}.
       work: () => {
         const out = {};
@@ -2170,7 +3109,7 @@
         try { fs.remove(abs, false); } catch (e) { return; }
         // Folders left empty go too, as git leaves no empty folders behind.
         let dir = dirName(abs);
-        while (dir !== root && dir !== "/" && dir.length > R0.length) {
+        while (dir !== root && dir !== "/" && dir.length > R0.length && !holdsCwd(dir)) {
           try { if (fs.list(dir).length) break; fs.remove(dir, false); } catch (e) { break; }
           dir = dirName(dir);
         }
@@ -2184,9 +3123,9 @@
         let id = null;
         if (base === "HEAD") id = repo.headId();
         else if (base === "ORIG_HEAD" || base === "MERGE_HEAD" || base === "FETCH_HEAD" || base === "CHERRY_PICK_HEAD") id = repo.readOr(base, "").trim() || null;
-        else if (repo.has("refs/heads/" + base)) id = repo.refId("refs/heads/" + base);
-        else if (repo.has("refs/tags/" + base)) id = repo.refId("refs/tags/" + base);
-        else if (/^refs\//.test(base) && repo.has(base)) id = repo.refId(base);
+        else if (repo.isRef("refs/heads/" + base)) id = repo.refId("refs/heads/" + base);
+        else if (repo.isRef("refs/tags/" + base)) id = repo.refId("refs/tags/" + base);
+        else if (/^refs\//.test(base) && repo.isRef(base)) id = repo.refId(base);
         else if (/^[0-9a-f]{4,40}$/.test(base)) {
           let found = [];
           try { found = fs.list(gd + "/commits").map((e) => e.name.replace(/\.json$/, "")).filter((n) => n.startsWith(base)); } catch (e) { found = []; }
@@ -2327,7 +3266,7 @@
     const work = repo.work();
     const headId = repo.headId();
     const head = repo.tree(headId);
-    const rules = repo.ignore();
+    const rules = repo.ignore(work);
     const idx = repo.indexTree(index);
     const staged = changes(sideOfTree(repo, head), sideOfTree(repo, idx), () => true);
     const unstaged = [];
@@ -2339,6 +3278,8 @@
     const conflicts = repo.json("MERGE_CONFLICTS", []);
     return { index: index, work: work, headId: headId, head: head, staged: staged, unstaged: unstaged, untrackedFiles: untrackedFiles, rules: rules, conflicts: conflicts };
   }
+  // Whether the shell is in this folder, or in one inside it: git leaves it, as nothing could run there afterwards.
+  function holdsCwd(dir) { return state.cwd === dir || state.cwd.startsWith(dir + "/"); }
   // Untracked files folded to the highest folder that holds nothing tracked, as git shows them.
   function foldUntracked(files, index) {
     const tracked = Object.keys(index);
@@ -2376,7 +3317,7 @@
       out += "\nChanges not staged for commit:\n  (use \"git add" + (unstaged.some((c) => c.status === "D") ? "/rm" : "") + " <file>...\" to update what will be committed)\n  (use \"git restore <file>...\" to discard changes in working directory)\n";
       for (const c of unstaged) out += "\t" + STATUS_WORDS[c.status] + repo.show(c.path) + "\n";
     }
-    const untracked = foldUntracked(st.untrackedFiles, st.index);
+    const untracked = st.unfolded ? st.untrackedFiles : foldUntracked(st.untrackedFiles, st.index);
     if (untracked.length) {
       out += "\nUntracked files:\n  (use \"git add <file>...\" to include in what will be committed)\n";
       for (const p of untracked) out += "\t" + repo.show(p.replace(/\/$/, "")) + (p.endsWith("/") ? "/" : "") + "\n";
@@ -2399,7 +3340,7 @@
     for (const p of conflicted) rows[p] = ["U", "U"];
     const show = (p) => (porcelain ? p : repo.show(p));
     for (const p of Object.keys(rows).sort()) out += rows[p][0] + rows[p][1] + " " + show(p) + "\n";
-    for (const p of foldUntracked(st.untrackedFiles, st.index)) out += "?? " + (porcelain ? p : repo.show(p.replace(/\/$/, "")) + (p.endsWith("/") ? "/" : "")) + "\n";
+    for (const p of st.unfolded ? st.untrackedFiles : foldUntracked(st.untrackedFiles, st.index)) out += "?? " + (porcelain ? p : repo.show(p.replace(/\/$/, "")) + (p.endsWith("/") ? "/" : "")) + "\n";
     return out;
   }
   // Check files out from `fromTree` to `toTree`, keeping local changes that do not collide.
@@ -2474,6 +3415,11 @@
       return i !== (head[p] || null) || w !== i;
     });
   }
+  // What is staged and not committed: a merge or a cherry-pick would put it in the commit it makes.
+  function stagedPaths(repo) {
+    const index = repo.index(), head = repo.tree(repo.headId());
+    return Array.from(new Set(Object.keys(index).concat(Object.keys(head)))).filter((p) => (index[p] ? index[p].id : null) !== (head[p] || null));
+  }
   function revList(repo, starts, limitPath) {
     const out = [];
     const seen = new Set();
@@ -2509,11 +3455,13 @@
     out += c.message.replace(/\n+$/, "").split("\n").map((l) => (l ? "    " + l : "")).join("\n") + "\n";
     return out;
   }
+  function goodRefName(name) { return /^[A-Za-z0-9._\/-]+$/.test(name) && !name.startsWith("-") && !name.includes("..") && name.split("/").every((s) => /^[^.]/.test(s)); }
   function splitDashes(args) {
     const i = args.indexOf("--");
     return i < 0 ? { args: args, paths: null } : { args: args.slice(0, i), paths: args.slice(i + 1) };
   }
-  function cleanMessage(msg) { return msg.split("\n").filter((l) => !l.startsWith("#")).join("\n").replace(/\s+$/, ""); }
+  // (a line that starts with # stays: it is only what an editor was shown that git takes such lines from)
+  function cleanMessage(msg) { return msg.replace(/[ \t\r]+$/gm, "").replace(/^\n+|\s+$/g, ""); }
 
   // git add/rm of a conflicted path marks it resolved.
   function resolveConflicts(repo, match) {
@@ -2542,9 +3490,13 @@
     return R((again ? "Reinitialized existing" : "Initialized empty") + " Git repository in " + gd + "/\n");
   };
   GIT.status = (args) => {
-    const o = opts(args, { long: { short: true, porcelain: true, branch: true, "untracked-files": true, ignored: true } });
+    // -uall (or -u) names every new file, -uno none.
+    const u = args.map((a) => /^(?:-u|--untracked-files=?)(all|no|normal)?$/.exec(a)).find(Boolean);
+    const o = opts(args.filter((a) => !/^(-u|--untracked-files)/.test(a)), { long: { short: true, porcelain: true, branch: true, ignored: true } });
     const repo = needRepo();
     const st = gitState(repo);
+    if (u && u[1] === "no") st.untrackedFiles = [];
+    st.unfolded = !!u && (u[1] || "all") === "all";
     const sp = o.a.length ? pathMatcher(repo, o.a) : null;
     if (sp) { st.staged = st.staged.filter((c) => sp(c.path)); st.unstaged = st.unstaged.filter((c) => sp(c.path)); st.untrackedFiles = st.untrackedFiles.filter(sp); }
     if (o.f.s || o.f.short || o.f.porcelain) return R(statusShort(repo, st, !!o.f.porcelain, !!(o.f.b || o.f.branch)));
@@ -2558,7 +3510,7 @@
     if (!specs.length && !all && !(o.f.u || o.f.update)) return R("", "Nothing specified, nothing added.\nhint: Maybe you wanted to say 'git add .'?\n", 0);
     const index = repo.index();
     const work = repo.work();
-    const rules = repo.ignore();
+    const rules = repo.ignore(work);
     const match = specs.length ? pathMatcher(repo, specs) : () => true;
     let out = "", err = "";
     // Every pathspec must match something.
@@ -2587,20 +3539,30 @@
     const repo = needRepo();
     if (!o.a.length) return R("", "usage: git rm [--cached] [-r] [-f] <file>...\n", 129);
     const index = repo.index();
-    let out = "";
+    const picked = [];
     for (const spec of o.a) {
       const rel = repo.rel(spec);
       const hits = Object.keys(index).filter((p) => p === rel || rel === "" || p.startsWith(rel + "/") || (/[*?[]/.test(rel) && globToRegex(rel, false).test(p)));
-      if (!hits.length) { if (o.f["ignore-unmatch"]) continue; return R(out, "fatal: pathspec '" + spec + "' did not match any files\n", 128); }
-      if (hits.some((p) => p !== rel) && !(o.f.r || o.f.recursive) && !/[*?[]/.test(rel)) return R(out, "fatal: not removing '" + spec + "' recursively without -r\n", 128);
-      for (const p of hits) {
-        if (!(o.f.q || o.f.quiet)) out += "rm '" + p + "'\n";
-        if (o.f.n || o.f["dry-run"]) continue;
-        delete index[p];
-        if (!o.f.cached) repo.removeWork(p);
-      }
+      if (!hits.length) { if (o.f["ignore-unmatch"]) continue; return R("", "fatal: pathspec '" + spec + "' did not match any files\n", 128); }
+      if (hits.some((p) => p !== rel) && !(o.f.r || o.f.recursive) && !/[*?[]/.test(rel)) return R("", "fatal: not removing '" + spec + "' recursively without -r\n", 128);
+      for (const p of hits) if (!picked.includes(p)) picked.push(p);
     }
-    if (!(o.f.n || o.f["dry-run"])) { repo.setIndex(index); resolveConflicts(repo, pathMatcher(repo, o.a)); }
+    // What was never committed is in no other place: git deletes it only with -f, and lets go of it (--cached) while the
+    // file still has it.
+    if (!(o.f.f || o.f.force)) {
+      const work = repo.work(), head = repo.tree(repo.headId());
+      const staged = (p) => index[p].id !== (head[p] || null), edited = (p) => !!work[p] && repo.workId(p, index, work) !== index[p].id;
+      const refuse = (list, why, how) => (list.length ? "error: the following file" + (list.length === 1 ? " has " : "s have ") + why + ":\n" + list.map((p) => "    " + p + "\n").join("") + "(use " + how + "-f to force removal)\n" : "");
+      const both = picked.filter((p) => staged(p) && edited(p));
+      const err = refuse(both, "staged content different from both the\nfile and the HEAD", "") + (o.f.cached ? "" :
+        refuse(picked.filter((p) => staged(p) && !both.includes(p)), "changes staged in the index", "--cached to keep the file, or ") +
+        refuse(picked.filter((p) => edited(p) && !both.includes(p)), "local modifications", "--cached to keep the file, or "));
+      if (err) return R("", err, 1);
+    }
+    const out = o.f.q || o.f.quiet ? "" : picked.map((p) => "rm '" + p + "'\n").join("");
+    if (o.f.n || o.f["dry-run"]) return R(out);
+    for (const p of picked) { delete index[p]; if (!o.f.cached) repo.removeWork(p); }
+    repo.setIndex(index); resolveConflicts(repo, pathMatcher(repo, o.a));
     return R(out);
   };
   GIT.mv = (args) => {
@@ -2609,6 +3571,7 @@
     if (o.a.length < 2) return R("", "usage: git mv [-f] <source> <destination>\n", 129);
     const index = repo.index();
     const dest = o.a[o.a.length - 1];
+    if (!fs.isDir(dest) && (o.a.length > 2 || /\/$/.test(dest))) return R("", o.a.length > 2 ? "fatal: destination '" + dest + "' is not a directory\n" : "fatal: destination directory does not exist, source=" + o.a[0] + ", destination=" + dest + "\n", 128);
     for (const src of o.a.slice(0, -1)) {
       const from = repo.rel(src);
       const target = fs.isDir(dest) ? repo.rel(dest + "/" + baseName(src)) : repo.rel(dest);
@@ -2634,13 +3597,16 @@
       const a = args[i];
       if (a === "-m" || a === "--message") { messages.push(args[++i] || ""); continue; }
       if (a.startsWith("--message=")) { messages.push(a.slice(10)); continue; }
-      if (/^-[a-zA-Z]*m./.test(a) && !a.startsWith("--")) { const at = a.indexOf("m"); rest.push(a.slice(0, at)); messages.push(a.slice(at + 1)); continue; }
+      if (/^-[a-zA-Z]*m./.test(a) && !a.startsWith("--")) { const at = a.indexOf("m"); if (at > 1) rest.push(a.slice(0, at)); messages.push(a.slice(at + 1)); continue; }
       if (/^-[a-zA-Z]*m$/.test(a) && !a.startsWith("--")) { rest.push(a.slice(0, -1)); messages.push(args[++i] || ""); continue; }
       rest.push(a);
     }
-    const o = opts(rest.filter((a) => a !== "-"), { withValue: "F", long: { all: true, amend: true, "allow-empty": true, "allow-empty-message": true, file: "value", author: "value", quiet: true, "no-edit": true, "no-verify": true, signoff: true, verbose: true, date: "value" } });
+    const o = opts(rest, { withValue: "F", long: { all: true, amend: true, "allow-empty": true, "allow-empty-message": true, file: "value", author: "value", quiet: true, "no-edit": true, "no-verify": true, signoff: true, verbose: true, date: "value" } });
     const repo = needRepo();
-    if (o.f.F || o.f.file) messages.push(fs.read(o.f.F || o.f.file));
+    if (o.f["dry-run"]) { const st = gitState(repo); return R(statusLong(repo, st), "", st.staged.length || ((o.f.a || o.f.all || o.a.length) && st.unstaged.length) ? 0 : 1); }
+    if (o.a.length && (o.f.a || o.f.all)) return R("", "fatal: paths '" + o.a[0] + " ...' with -a does not make sense\n", 128);
+    const from = o.f.F || o.f.file;
+    if (from) messages.push(from === "-" ? S.gitStdin || "" : fs.read(from));
     const index = repo.index();
     if (o.f.a || o.f.all) {
       const work = repo.work();
@@ -2650,14 +3616,19 @@
       }
       repo.setIndex(index);
     }
-    // git commit <paths>: those files as they are now.
+    // git commit <paths>: those files as they are now, and nothing else that is staged (with -i: that too).
+    let only = null;
     if (o.a.length) {
-      const match = pathMatcher(repo, o.a);
+      const known = Object.assign({}, repo.tree(repo.headId()), index);
+      const odd = o.a.find((spec) => !Object.keys(known).some(pathMatcher(repo, [spec])));
+      if (odd !== undefined) return R("", "error: pathspec '" + odd + "' did not match any file(s) known to git\n", 1);
+      if (repo.has("MERGE_HEAD") && !(o.f.i || o.f.include)) return R("", "fatal: cannot do a partial commit during a merge.\n", 128);
       const work = repo.work();
-      let any = false;
-      for (const p of Object.keys(index)) if (match(p)) { any = true; if (!work[p]) delete index[p]; else repo.stage(p, index); }
-      if (!any) return R("", "error: pathspec '" + o.a[0] + "' did not match any file(s) known to git\n", 1);
-      repo.setIndex(index);
+      if (!(o.f.i || o.f.include)) only = Object.assign({}, repo.tree(repo.headId()));
+      for (const p of Object.keys(known).filter(pathMatcher(repo, o.a))) {
+        if (work[p]) repo.stage(p, index); else delete index[p];
+        if (only) { if (index[p]) only[p] = index[p].id; else delete only[p]; }
+      }
     }
     const conflicts = repo.json("MERGE_CONFLICTS", []);
     if (conflicts.length) return R("", "error: Committing is not possible because you have unmerged files.\nhint: Fix them up in the work tree, and then use 'git add/rm <file>'\nhint: as appropriate to mark resolution and make a commit.\nfatal: Exiting because of an unresolved conflict.\n" + conflicts.map((p) => "U\t" + p + "\n").join(""), 128);
@@ -2674,13 +3645,14 @@
       if (!messages.length && !o.f["no-edit"]) return R("", "error: there is no editor in the sandbox; give the message with -m, e.g. git commit -m \"Describe the change\"\nAborting commit due to empty commit message.\n", 1);
       return R("", "Aborting commit due to empty commit message.\n", 1);
     }
-    const tree = repo.indexTree(index);
+    const tree = only || repo.indexTree(index);
     const parentTree = parents.length ? repo.tree(parents[0]) : {};
     const same = JSON.stringify(Object.keys(tree).sort().map((k) => [k, tree[k]])) === JSON.stringify(Object.keys(parentTree).sort().map((k) => [k, parentTree[k]]));
     if (same && !amend && !mergeHead && !o.f["allow-empty"]) {
       const st = gitState(repo);
       return R(statusLong(repo, st).replace(/\nno changes added to commit/, "\nno changes added to commit"), "", 1);
     }
+    if (o.a.length) repo.setIndex(index);
     let author = null;
     if (o.f.author) author = /<.*>/.test(o.f.author) ? o.f.author : o.f.author + " <" + o.f.author + ">";
     const extra = {};
@@ -2697,6 +3669,8 @@
     const split = splitDashes(args);
     const pre = split.args.map((a) => (/^-\d+$/.test(a) ? "--max-count=" + a.slice(1) : a));
     const o = opts(pre, { withValue: "n", long: { oneline: true, "max-count": "value", patch: true, stat: true, graph: true, all: true, decorate: true, "no-decorate": true, pretty: "value", format: "value", reverse: true, "name-only": true, "name-status": true, author: "value", grep: "value", since: "value", "first-parent": true, "abbrev-commit": true, "no-merges": true, merges: true, color: true, "no-color": true, "date": "value" } });
+    const odd = ["since", "until", "after", "before", "S", "G"].find((k) => o.f[k] !== undefined);
+    if (odd) throw new GitError("fatal: git log " + (odd.length > 1 ? "--" : "-") + odd + " is not available here (-n, --author, --grep and paths are)");
     const repo = needRepo();
     const revs = [];
     let paths = split.paths || [];
@@ -2791,15 +3765,15 @@
     if (colon >= 0) {
       const rev = target.slice(0, colon), path = target.slice(colon + 1).replace(/^\.\//, "");
       const rel = rev === "" ? null : path;
-      if (rev === "") { const index = repo.index(); const p = repo.rel(path); if (!index[p]) return R("", "fatal: path '" + p + "' does not exist (neither on disk nor in the index)\n", 128); return R(repo.blobText(index[p].id)); }
+      if (rev === "") { const index = repo.index(); const p = repo.rel(path); if (!index[p]) return R("", "fatal: path '" + p + "' does not exist (neither on disk nor in the index)\n", 128); return bytesResult(repo.blob(index[p].id)); }
       const tree = repo.tree(repo.resolve(rev));
       const p = rel.startsWith("/") ? rel.slice(1) : rel;
-      if (tree[p]) return R(repo.blobText(tree[p]));
+      if (tree[p]) return bytesResult(repo.blob(tree[p]));
       const under = Object.keys(tree).filter((k) => p === "" || k.startsWith(p.replace(/\/$/, "") + "/"));
       if (under.length) return R("tree " + target + "\n\n" + Array.from(new Set(under.map((k) => k.slice(p ? p.replace(/\/$/, "").length + 1 : 0).split("/")[0] + (k.slice(p ? p.replace(/\/$/, "").length + 1 : 0).includes("/") ? "/" : "")))).join("\n") + "\n");
       return R("", "fatal: path '" + p + "' does not exist in '" + rev + "'\n", 128);
     }
-    if (repo.has("refs/tags/" + target) && repo.has("tags/" + target + ".json")) {
+    if (repo.isRef("refs/tags/" + target) && repo.has("tags/" + target + ".json")) {
       const t = repo.json("tags/" + target + ".json", null);
       if (t) {
         const c = repo.commit(repo.resolve(target));
@@ -2824,22 +3798,26 @@
     const headId = repo.headId();
     const cur = repo.branch();
     if (opts2.create) {
-      if (repo.has("refs/heads/" + target) && !opts2.reset) throw new GitError("fatal: a branch named '" + target + "' already exists");
-      if (!/^[A-Za-z0-9._\/-]+$/.test(target) || target.startsWith("-") || target.includes("..")) throw new GitError("fatal: '" + target + "' is not a valid branch name");
+      if (repo.isRef("refs/heads/" + target) && !opts2.reset) throw new GitError("fatal: a branch named '" + target + "' already exists");
+      if (!goodRefName(target)) throw new GitError("fatal: '" + target + "' is not a valid branch name");
       const start = opts2.start ? repo.resolve(opts2.start) : headId;
       if (start && start !== headId) switchTrees(repo, repo.tree(headId), repo.tree(start), false);
       if (start) repo.write("refs/heads/" + target, start + "\n");
       repo.write("HEAD", "ref: refs/heads/" + target + "\n");
-      if (cur) repo.write("PREV_BRANCH", cur);
+      if (cur || headId) repo.write("PREV_BRANCH", cur || headId);
       return R("", "Switched to a new branch '" + target + "'\n");
     }
     if (target === "-") { target = repo.readOr("PREV_BRANCH", "").trim(); if (!target) throw new GitError("error: there is no previous branch to switch to"); }
-    if (repo.has("refs/heads/" + target) && !opts2.detach) {
-      if (target === cur) return R("", "Already on '" + target + "'\n");
+    if (repo.isRef("refs/heads/" + target) && !opts2.detach) {
+      if (target === cur) {
+        // (-f, --discard-changes: the files go back to the last commit, with no branch to go to)
+        if (opts2.force) switchTrees(repo, repo.tree(headId), repo.tree(headId), true);
+        return R("", "Already on '" + target + "'\n");
+      }
       const to = repo.refId("refs/heads/" + target);
       switchTrees(repo, repo.tree(headId), repo.tree(to), opts2.force);
       repo.write("HEAD", "ref: refs/heads/" + target + "\n");
-      if (cur) repo.write("PREV_BRANCH", cur);
+      if (cur || headId) repo.write("PREV_BRANCH", cur || headId);
       repo.log(headId, to, "checkout: moving from " + (cur || headId) + " to " + target);
       const st = gitState(repo);
       const mods = st.unstaged.map((c) => c.status + "\t" + c.path + "\n").join("");
@@ -2855,16 +3833,17 @@
     if (!id) throw new GitError("error: pathspec '" + target + "' did not match any file(s) known to git");
     switchTrees(repo, repo.tree(headId), repo.tree(id), opts2.force);
     repo.write("HEAD", id + "\n");
-    if (cur) repo.write("PREV_BRANCH", cur);
+    if (cur || headId) repo.write("PREV_BRANCH", cur || headId);
     return R("", "Note: switching to '" + target + "'.\n\nYou are in 'detached HEAD' state. You can look around, make experimental\nchanges and commit them, and you can discard any commits you make in this\nstate without impacting any branches by switching back to a branch.\n\nIf you want to create a new branch to retain commits you create, you may\ndo so (now or later) by using -c with the switch command. Example:\n\n  git switch -c <new-branch-name>\n\nHEAD is now at " + id.slice(0, 7) + " " + subject(repo.commit(id)) + "\n");
   }
   // Put `paths` back from the index (or a commit) into the work tree and/or the index.
-  function restorePaths(repo, specs, source, worktree, staged) {
+  // `keeps` (git checkout <commit> <path>): only what the commit has is put back, and a file it has not is left alone.
+  function restorePaths(repo, specs, source, worktree, staged, keeps) {
     const index = repo.index();
     const match = pathMatcher(repo, specs);
     const from = source !== null ? repo.tree(repo.resolve(source)) : null;
     const headTree = repo.tree(repo.headId());
-    const candidates = new Set(Object.keys(index).concat(Object.keys(from || headTree)));
+    const candidates = new Set((keeps && from ? [] : Object.keys(index)).concat(Object.keys(from || headTree)));
     const hits = Array.from(candidates).filter(match);
     if (!hits.length) throw new GitError("error: pathspec '" + specs[0] + "' did not match any file(s) known to git", 1);
     for (const p of hits) {
@@ -2885,30 +3864,40 @@
     const split = splitDashes(args);
     const o = opts(split.args, { withValue: "bB", long: { force: true, detach: true, quiet: true, orphan: "value" } });
     const repo = needRepo();
-    if (split.paths) { restorePaths(repo, split.paths, o.a[0] || null, true, false); return R(); }
+    if (o.f.ours || o.f.theirs) {
+      if (!repo.has("MERGE_HEAD")) throw new GitError("fatal: --ours and --theirs are available only while a merge has conflicts");
+      restorePaths(repo, split.paths || o.a, o.f.ours ? "HEAD" : "MERGE_HEAD", true, false, true);
+      return R();
+    }
+    if (split.paths && split.paths.length) { restorePaths(repo, split.paths, o.a[0] || null, true, false, true); return R(); }
     if (o.f.b || o.f.B) return doSwitch(repo, o.f.b || o.f.B, { create: true, reset: !!o.f.B, start: o.a[0] });
     if (o.f.orphan) { repo.write("HEAD", "ref: refs/heads/" + o.f.orphan + "\n"); return R("", "Switched to a new branch '" + o.f.orphan + "'\n"); }
-    if (!o.a.length) return R("", "", 0);
+    if (!o.a.length) {
+      const id = repo.headId();
+      if (id && (o.f.f || o.f.force)) switchTrees(repo, repo.tree(id), repo.tree(id), true);
+      return id && o.f.detach ? doSwitch(repo, "HEAD", { detach: true }) : R("", "", 0);
+    }
     const target = o.a[0];
     // checkout <file>: restore it, when it is not a branch or commit.
-    if (!repo.has("refs/heads/" + target) && target !== "-" && !repo.resolve(target, true) && (repo.branches().length || repo.headId())) {
+    if (!split.paths && !repo.isRef("refs/heads/" + target) && target !== "-" && !repo.resolve(target, true) && (repo.branches().length || repo.headId())) {
       restorePaths(repo, o.a, null, true, false);
       return R("", "Updated " + o.a.length + " path" + (o.a.length === 1 ? "" : "s") + " from the index\n");
     }
-    if (o.a.length > 1) { restorePaths(repo, o.a.slice(1), target, true, true); return R(); }
+    if (o.a.length > 1) { restorePaths(repo, o.a.slice(1), target, true, false, true); return R(); }
     return doSwitch(repo, target, { force: !!(o.f.f || o.f.force), detach: !!o.f.detach });
   };
   GIT.switch = (args) => {
-    const o = opts(args, { withValue: "cC", long: { create: "value", "force-create": "value", detach: true, force: true, discard: true, orphan: "value" } });
+    const o = opts(args, { withValue: "cC", long: { create: "value", "force-create": "value", detach: true, force: true, "discard-changes": true, orphan: "value" } });
     const repo = needRepo();
     const create = o.f.c || o.f.create || o.f.C || o.f["force-create"];
     if (create) return doSwitch(repo, create, { create: true, reset: !!(o.f.C || o.f["force-create"]), start: o.a[0] });
     if (o.f.orphan) { repo.write("HEAD", "ref: refs/heads/" + o.f.orphan + "\n"); repo.setIndex({}); return R("", "Switched to a new branch '" + o.f.orphan + "'\n"); }
+    if (!o.a.length && o.f.detach) o.a.push("HEAD");
     if (!o.a.length) return R("", "fatal: missing branch or commit argument\n", 128);
-    if (!o.f.detach && !repo.has("refs/heads/" + o.a[0]) && o.a[0] !== "-" && (repo.headId() || repo.branches().length)) {
+    if (!o.f.detach && !repo.isRef("refs/heads/" + o.a[0]) && o.a[0] !== "-" && (repo.headId() || repo.branches().length)) {
       return R("", "fatal: invalid reference: " + o.a[0] + (repo.resolve(o.a[0], true) ? "\nhint: If you want to detach HEAD at the commit, try again with the --detach option." : "") + "\n", 128);
     }
-    return doSwitch(repo, o.a[0], { force: !!(o.f.f || o.f.force || o.f.discard), detach: !!o.f.detach, noDetach: !o.f.detach });
+    return doSwitch(repo, o.a[0], { force: !!(o.f.f || o.f.force || o.f["discard-changes"]), detach: !!o.f.detach, noDetach: !o.f.detach });
   };
   GIT.restore = (args) => {
     const o = opts(args, { withValue: "s", long: { staged: true, worktree: true, source: "value", quiet: true } });
@@ -2923,24 +3912,30 @@
     const o = opts(split.args, { long: { soft: true, mixed: true, hard: true, keep: true, merge: true, quiet: true } });
     const repo = needRepo();
     let rev = null, paths = split.paths ? split.paths.slice() : [];
+    if (o.f.merge) throw new GitError("fatal: git reset --merge is not available here; use --keep, or --hard to drop the changes");
     for (const a of o.a) { if (!rev && !split.paths && repo.resolve(a, true)) rev = a; else if (!rev && split.paths) rev = a; else paths.push(a); }
+    // (a name that is neither a commit nor a file is a mistake, not a path with nothing to reset)
+    if (!split.paths) for (const a of paths) if (!fs.stat(a) && !Object.keys(repo.index()).some(pathMatcher(repo, [a]))) repo.resolve(a);
     if (paths.length) {
-      if (o.f.hard || o.f.soft) return R("", "fatal: Cannot do " + (o.f.hard ? "hard" : "soft") + " reset with paths.\n", 128);
+      if (o.f.hard || o.f.soft || o.f.keep) return R("", "fatal: Cannot do " + (o.f.hard ? "hard" : o.f.soft ? "soft" : "keep") + " reset with paths.\n", 128);
+      const quiet = o.f.q || o.f.quiet;
       const index = repo.index();
       const tree = repo.tree(rev ? repo.resolve(rev) : repo.headId());
       const match = pathMatcher(repo, paths);
       for (const p of Array.from(new Set(Object.keys(index).concat(Object.keys(tree))))) if (match(p)) { if (tree[p]) { if (!index[p] || index[p].id !== tree[p]) index[p] = { id: tree[p], size: -1, mtime: -1 }; } else delete index[p]; }
       repo.setIndex(index);
       const st = gitState(repo);
-      return R(st.unstaged.length ? "Unstaged changes after reset:\n" + st.unstaged.map((c) => c.status + "\t" + c.path + "\n").join("") : "");
+      return R(st.unstaged.length && !quiet ? "Unstaged changes after reset:\n" + st.unstaged.map((c) => c.status + "\t" + c.path + "\n").join("") : "");
     }
     const headId = repo.headId();
     const target = rev ? repo.resolve(rev) : headId;
     if (!target) { repo.setIndex({}); return R(); }
-    if (headId) repo.write("ORIG_HEAD", headId + "\n");
     const tree = repo.tree(target);
+    // (--keep: the files go along to the commit, and what was changed in them since stops it)
+    if (o.f.keep) switchTrees(repo, repo.tree(headId), tree, false);
+    if (headId) repo.write("ORIG_HEAD", headId + "\n");
     if (o.f.hard) switchTrees(repo, repo.indexTree(repo.index()), tree, true);
-    else if (!o.f.soft) {
+    else if (!o.f.soft && !o.f.keep) {
       const index = repo.index();
       const next = {};
       for (const p of Object.keys(tree)) next[p] = index[p] && index[p].id === tree[p] ? index[p] : { id: tree[p], size: -1, mtime: -1 };
@@ -2948,8 +3943,8 @@
     }
     if (target !== headId) repo.setHead(target, "reset: moving to " + (rev || "HEAD"));
     for (const f of ["MERGE_HEAD", "MERGE_MSG", "MERGE_CONFLICTS", "CHERRY_PICK_HEAD"]) repo.remove(f);
+    if (o.f.soft || o.f.keep || o.f.q || o.f.quiet) return R();
     if (o.f.hard) return R("HEAD is now at " + target.slice(0, 7) + " " + subject(repo.commit(target)) + "\n");
-    if (o.f.soft || o.f.q || o.f.quiet) return R();
     const st = gitState(repo);
     return R(st.unstaged.length ? "Unstaged changes after reset:\n" + st.unstaged.map((c) => c.status + "\t" + c.path + "\n").join("") : "");
   };
@@ -2963,7 +3958,7 @@
     if (o.f.d || o.f.D || o.f.delete) {
       let out = "", err = "";
       for (const name of o.a) {
-        if (!repo.has("refs/heads/" + name)) { err += "error: branch '" + name + "' not found.\n"; continue; }
+        if (!repo.isRef("refs/heads/" + name)) { err += "error: branch '" + name + "' not found.\n"; continue; }
         if (name === cur) { err += "error: Cannot delete branch '" + name + "' checked out at '" + repo.root + "'\n"; continue; }
         const id = repo.refId("refs/heads/" + name);
         if (!(o.f.D || o.f.f || o.f.force) && headId && !repo.ancestors(headId).has(id)) { err += "error: The branch '" + name + "' is not fully merged.\nIf you are sure you want to delete it, run 'git branch -D " + name + "'.\n"; continue; }
@@ -2975,7 +3970,8 @@
     if (o.f.m || o.f.M || o.f.move || o.f.c || o.f.C || o.f.copy) {
       const [from, to] = o.a.length >= 2 ? o.a : [cur, o.a[0]];
       if (!to) return R("", "fatal: branch name required\n", 128);
-      if (repo.has("refs/heads/" + to) && !(o.f.M || o.f.C)) return R("", "fatal: a branch named '" + to + "' already exists\n", 128);
+      if (!goodRefName(to)) return R("", "fatal: '" + to + "' is not a valid branch name\n", 128);
+      if (repo.isRef("refs/heads/" + to) && !(o.f.M || o.f.C)) return R("", "fatal: a branch named '" + to + "' already exists\n", 128);
       const id = repo.refId("refs/heads/" + from);
       if (!id && from === cur) { repo.write("HEAD", "ref: refs/heads/" + to + "\n"); return R(); }
       if (!id) return R("", "error: refname refs/heads/" + from + " not found\nfatal: Branch rename failed\n", 128);
@@ -2985,8 +3981,8 @@
     }
     if (o.a.length && !o.f.l && !o.f.list) {
       const name = o.a[0];
-      if (!/^[A-Za-z0-9._\/-]+$/.test(name) || name.startsWith("-") || name.includes("..")) return R("", "fatal: '" + name + "' is not a valid branch name\n", 128);
-      if (repo.has("refs/heads/" + name) && !(o.f.f || o.f.force)) return R("", "fatal: a branch named '" + name + "' already exists\n", 128);
+      if (!goodRefName(name)) return R("", "fatal: '" + name + "' is not a valid branch name\n", 128);
+      if (repo.isRef("refs/heads/" + name) && !(o.f.f || o.f.force)) return R("", "fatal: a branch named '" + name + "' already exists\n", 128);
       const start = o.a[1] ? repo.resolve(o.a[1]) : headId;
       if (!start) return R("", "fatal: not a valid object name: '" + (cur || "HEAD") + "'\n", 128);
       repo.write("refs/heads/" + name, start + "\n");
@@ -3017,6 +4013,7 @@
     if (o.f.continue) return GIT.commit(["--no-edit"]);
     if (repo.has("MERGE_HEAD")) return R("", "error: Merging is not possible because you have unmerged files.\nhint: Fix them up in the work tree, and then use 'git add/rm <file>'\nhint: as appropriate to mark resolution and make a commit.\nfatal: Exiting because of an unresolved conflict.\n", 128);
     if (!o.a.length) return R("", "fatal: No remote for the current branch.\n", 128);
+    if (o.a.length > 1) return R("", "fatal: only one branch at a time can be merged here; merge " + o.a.join(", then ") + "\n", 128);
     const name = o.a[0];
     const theirs = repo.resolve(name);
     const ours = repo.headId();
@@ -3030,10 +4027,11 @@
     const base = repo.mergeBase(ours, theirs);
     const baseTree = repo.tree(base), oursTree = repo.tree(ours), theirsTree = repo.tree(theirs);
     const touched = Array.from(new Set(Object.keys(oursTree).concat(Object.keys(theirsTree)))).filter((p) => oursTree[p] !== theirsTree[p]);
-    const dirty = localChanges(repo, touched);
+    const forward = base === ours && !o.f["no-ff"] && !o.f.squash;
+    const dirty = localChanges(repo, touched).concat(forward ? [] : stagedPaths(repo).filter((p) => !touched.includes(p)));
     if (dirty.length) return R("", "error: Your local changes to the following files would be overwritten by merge:\n" + dirty.map((p) => "\t" + p + "\n").join("") + "Please commit your changes or stash them before you merge.\nAborting\n", 1);
     const stat = () => renderStat(sideOfTree(repo, oursTree), sideOfTree(repo, repo.tree(repo.headId())), changes(sideOfTree(repo, oursTree), sideOfTree(repo, repo.tree(repo.headId())), () => true));
-    if (base === ours && !o.f["no-ff"] && !o.f.squash) {
+    if (forward) {
       switchTrees(repo, oursTree, theirsTree, false);
       repo.write("ORIG_HEAD", ours + "\n");
       repo.setHead(theirs, "merge " + name + ": Fast-forward");
@@ -3063,7 +4061,7 @@
     const oursTree = repo.tree(headId);
     const base = revert ? c.tree : parentTree, theirs = revert ? parentTree : c.tree;
     const touched = Array.from(new Set(Object.keys(base).concat(Object.keys(theirs)))).filter((p) => base[p] !== theirs[p]);
-    const dirty = localChanges(repo, touched);
+    const dirty = localChanges(repo, touched).concat(noCommit ? [] : stagedPaths(repo).filter((p) => !touched.includes(p)));
     if (dirty.length) throw new GitError("error: Your local changes to the following files would be overwritten by " + (revert ? "revert" : "cherry-pick") + ":\n" + dirty.map((p) => "\t" + p + "\n").join("") + "Please commit your changes or stash them to proceed.\nfatal: " + (revert ? "revert" : "cherry-pick") + " failed", 128);
     const label = id.slice(0, 7) + "... " + subject(c);
     const result = mergeTrees(repo, base, oursTree, theirs, ["HEAD", (revert ? "parent of " : "") + label]);
@@ -3111,7 +4109,7 @@
     const label = (s, i) => "stash@{" + i + "}: " + s.label;
     if (sub === "list") return R(list.map((s, i) => label(s, i) + "\n").join(""));
     if (sub === "clear") { repo.setJson("stash.json", []); return R(); }
-    if (sub === "drop") { const n = pick(rest[0]); const s = list.splice(n, 1)[0]; repo.setJson("stash.json", list); return R("Dropped stash@{" + n + "} (" + s.id + ")\n"); }
+    if (sub === "drop") { const o = opts(rest); const n = pick(o.a[0]); const s = list.splice(n, 1)[0]; repo.setJson("stash.json", list); return R(o.f.q || o.f.quiet ? "" : "Dropped stash@{" + n + "} (" + s.id + ")\n"); }
     if (sub === "show") {
       const o = opts(rest, { long: { patch: true, stat: true, "include-untracked": true } });
       if (!list.length) return R("", "error: No stash entries found.\n", 1);
@@ -3125,42 +4123,62 @@
       if (!list.length) return R("", "error: No stash entries found.\n", 1);
       const n = pick(o.a[0]);
       const s = list[n];
-      const headId = repo.headId();
       const baseTree = repo.tree(s.base);
       const touched = Array.from(new Set(Object.keys(baseTree).concat(Object.keys(s.work)))).filter((p) => baseTree[p] !== s.work[p]);
-      const dirty = localChanges(repo, touched);
+      // The stash comes back on top of what is staged (after git stash --keep-index, the same changes are).
+      const before = repo.index(), work = repo.work(), ours = repo.indexTree(before);
+      const dirty = touched.filter((p) => ours[p] !== s.work[p] && (work[p] ? repo.workId(p, before, work) : undefined) !== ours[p]);
       if (dirty.length) return R("", "error: Your local changes to the following files would be overwritten by merge:\n" + dirty.map((p) => "\t" + p + "\n").join("") + "Please commit your changes or stash them before you merge.\nAborting\n", 1);
-      const result = mergeTrees(repo, baseTree, repo.tree(headId), s.work, ["Updated upstream", "Stashed changes"]);
-      // Files the stash added stay staged; everything else comes back as unstaged changes.
+      // (a file that is there again would stay as it is, and the stash with the other one would be gone)
+      const inTheWay = Object.keys(s.untracked || {}).filter((p) => fs.stat(repo.abs(p)) && blobId(readBytes(repo.abs(p))) !== s.untracked[p]);
+      if (inTheWay.length) return R("", inTheWay.map((p) => p + " already exists, no checkout\n").join("") + "error: could not restore untracked files from stash\nThe stash entry is kept in case you need it again.\n", 1);
+      const result = mergeTrees(repo, baseTree, ours, s.work, ["Updated upstream", "Stashed changes"]);
+      // Files the stash added stay staged; everything else comes back as unstaged changes, or as it was staged (--index).
       const index = repo.index();
-      const headTree = repo.tree(headId);
-      for (const p of Object.keys(index)) if (!result.conflicts.includes(p) && headTree[p] && index[p].id !== headTree[p] && !(o.f.index && s.index[p] === index[p].id)) index[p] = { id: headTree[p], size: -1, mtime: -1 };
-      for (const p of Object.keys(index)) if (!headTree[p] && !s.index[p] && !result.conflicts.includes(p)) delete index[p];
+      for (const p of Object.keys(ours).filter((p) => !result.conflicts.includes(p))) {
+        const id = o.f.index && s.index[p] !== baseTree[p] ? s.index[p] : ours[p];
+        if (!id) delete index[p];
+        else if (!index[p] || index[p].id !== id) index[p] = { id: id, size: -1, mtime: -1 };
+      }
+      for (const p of Object.keys(index)) if (!ours[p] && !s.index[p] && !result.conflicts.includes(p)) delete index[p];
       for (const p of Object.keys(s.untracked || {})) { if (!fs.stat(repo.abs(p))) repo.checkoutFile(p, s.untracked[p], null); }
       repo.setIndex(index);
       if (result.conflicts.length) { repo.setJson("MERGE_CONFLICTS", result.conflicts); return R(result.notes + "The stash entry is kept in case you need it again.\n", "", 1); }
       let out = result.notes + statusLong(repo, gitState(repo));
       if (sub === "pop") { list.splice(n, 1); repo.setJson("stash.json", list); out += "Dropped refs/stash@{" + n + "} (" + s.id + ")\n"; }
-      return R(out);
+      return R(o.f.q || o.f.quiet ? "" : out);
     }
     if (sub === "push" || sub === "save") {
       const o = opts(rest, { withValue: "m", long: { message: "value", "include-untracked": true, "keep-index": true, quiet: true, all: true } });
       const headId = repo.headId();
       if (!headId) return R("", "You do not have the initial commit yet\n", 1);
+      const odd = ["p", "patch", "S", "staged"].find((k) => o.f[k] !== undefined);
+      if (odd) throw new GitError("fatal: git stash " + (odd.length > 1 ? "--" : "-") + odd + " is not available here; name the files: git stash push -- <file>...");
       const st = gitState(repo);
-      const withUntracked = !!(o.f.u || o.f["include-untracked"] || o.f.a || o.f.all);
-      if (!st.staged.length && !st.unstaged.length && !(withUntracked && st.untrackedFiles.length)) return R("No local changes to save\n");
-      const work = {};
-      for (const p of Object.keys(st.index)) if (st.work[p]) work[p] = repo.store(readBytes(repo.abs(p)));
+      // (git stash push -- <paths>: only what is changed in those)
+      const match = sub === "push" ? pathMatcher(repo, o.a) : () => true;
+      const some = (changed) => changed.some((c) => match(c.path));
+      const withUntracked = !!(o.f.u || o.f["include-untracked"] || o.f.a || o.f.all), keepIndex = !!(o.f.k || o.f["keep-index"]);
+      const newFiles = withUntracked ? st.untrackedFiles.filter(match) : [];
+      if (!some(st.staged) && !some(st.unstaged) && !newFiles.length) return R("No local changes to save\n");
+      const tracked = Array.from(new Set(Object.keys(st.index).concat(Object.keys(st.head))));
+      const work = Object.assign({}, st.head);
+      for (const p of tracked.filter(match)) { if (st.index[p] && st.work[p]) work[p] = repo.store(readBytes(repo.abs(p))); else delete work[p]; }
       const untracked = {};
-      if (withUntracked) for (const p of st.untrackedFiles) untracked[p] = repo.store(readBytes(repo.abs(p)));
+      for (const p of newFiles) untracked[p] = repo.store(readBytes(repo.abs(p)));
       const msg = o.f.m || o.f.message || (sub === "save" && o.a.length ? o.a.join(" ") : null);
       const br = repo.branch() || "(no branch)";
       const entry = { base: headId, index: repo.indexTree(st.index), work: work, untracked: untracked, label: msg ? "On " + br + ": " + msg : "WIP on " + br + ": " + headId.slice(0, 7) + " " + subject(repo.commit(headId)) };
       entry.id = sha1(utf8Encode(JSON.stringify(entry) + Date.now()));
       list.unshift(entry);
       repo.setJson("stash.json", list);
-      switchTrees(repo, repo.indexTree(st.index), st.head, true);
+      // What was put away goes back to the last commit, or to what is staged (--keep-index).
+      const index = st.index, to = keepIndex ? repo.indexTree(index) : st.head;
+      for (const p of tracked.filter(match)) {
+        if (!to[p]) { if (index[p]) { repo.removeWork(p); delete index[p]; } }
+        else if (!index[p] || index[p].id !== to[p] || !st.work[p] || repo.workId(p, index, st.work) !== to[p]) repo.checkoutFile(p, to[p], index);
+      }
+      repo.setIndex(index);
       for (const p of Object.keys(untracked)) repo.removeWork(p);
       return R(o.f.q || o.f.quiet ? "" : "Saved working directory and index state " + entry.label + "\n");
     }
@@ -3180,7 +4198,8 @@
       return R(names.map((t) => (o.f.n !== undefined ? t.padEnd(15) + " " + (repo.json("tags/" + t + ".json", null) || { message: subject(repo.commit(repo.refId("refs/tags/" + t))) }).message.split("\n")[0] : t) + "\n").join(""));
     }
     const name = o.a[0];
-    if (repo.has("refs/tags/" + name) && !(o.f.f || o.f.force)) return R("", "fatal: tag '" + name + "' already exists\n", 128);
+    if (repo.isRef("refs/tags/" + name) && !(o.f.f || o.f.force)) return R("", "fatal: tag '" + name + "' already exists\n", 128);
+    if (!goodRefName(name)) return R("", "fatal: '" + name + "' is not a valid tag name.\n", 128);
     const id = repo.resolve(o.a[1] || "HEAD");
     repo.write("refs/tags/" + name, id + "\n");
     const message = o.f.m || o.f.message;
@@ -3224,29 +4243,38 @@
     return key in all ? R(all[key] + "\n") : R("", "", 1);
   };
   GIT.clean = (args) => {
-    const o = opts(args, { long: { force: true, "dry-run": true, quiet: true } });
+    const o = opts(args, { withValue: "e", long: { force: true, "dry-run": true, quiet: true, exclude: "value" } });
+    S.onlyFlags(o.f, "fdxXnqe", ["force", "dry-run", "quiet", "exclude"]);
     const repo = needRepo();
     if (!(o.f.f || o.f.force || o.f.n || o.f["dry-run"])) return R("", "fatal: clean.requireForce defaults to true and neither -i, -n, nor -f given; refusing to clean\n", 128);
     const st = gitState(repo);
-    const match = pathMatcher(repo, o.a);
+    // (with no path: what is under the folder it runs in)
+    const match = pathMatcher(repo, o.a.length ? o.a : ["."]);
     const index = st.index;
-    let files = Object.keys(st.work).filter((p) => !index[p] && match(p));
-    if (o.f.X) files = files.filter((p) => ignoredBy(st.rules, p));
-    else if (!o.f.x) files = files.filter((p) => !ignoredBy(st.rules, p));
-    const shown = o.f.d ? foldUntracked(files, index) : files.filter((p) => !p.includes("/") || Object.keys(index).some((t) => t.startsWith(dirName(p) + "/")));
+    // -e PATTERN leaves alone what an ignore rule would; -x forgets the ignore files, not the -e.
+    const rules = (o.f.x ? [] : st.rules).concat(ignoreRules((o.all.e || []).concat(o.all.exclude || []).join("\n")));
+    // (a repository in a folder of this one is another's work)
+    const inner = {};
+    const ofAnother = (p) => { for (let d = dirName(p); d !== "."; d = dirName(d)) { if (inner[d] === undefined) inner[d] = !!fs.stat(repo.abs(d) + "/.git"); if (inner[d]) return true; } return false; };
+    const files = Object.keys(st.work).filter((p) => !index[p] && match(p) && ignoredBy(rules, p) === !!o.f.X && !ofAnother(p));
+    // A folder goes whole only when everything in it goes.
+    const kept = {}, going = new Set(files);
+    for (const p of Object.keys(st.work)) if (!going.has(p)) kept[p] = true;
+    const shown = o.f.d ? foldUntracked(files, kept) : files.filter((p) => !p.includes("/") || Object.keys(index).some((t) => t.startsWith(dirName(p) + "/")));
     const dry = o.f.n || o.f["dry-run"];
     let out = "";
     for (const p of shown) {
       out += (dry ? "Would remove " : "Removing ") + repo.show(p.replace(/\/$/, "")) + (p.endsWith("/") ? "/" : "") + "\n";
       if (dry) continue;
-      if (p.endsWith("/")) fs.remove(repo.abs(p.slice(0, -1)), true); else repo.removeWork(p);
+      const dir = p.endsWith("/") ? repo.abs(p.slice(0, -1)) : "";
+      if (dir && !holdsCwd(dir)) fs.remove(dir, true); else for (const f of dir ? files.filter((f) => f.startsWith(p)) : [p]) repo.removeWork(f);
     }
     return R(o.f.q || o.f.quiet ? "" : out);
   };
   GIT["ls-files"] = (args) => {
     const o = opts(args, { long: { others: true, modified: true, deleted: true, cached: true, "exclude-standard": true, stage: true, ignored: true } });
     const repo = needRepo();
-    const match = pathMatcher(repo, o.a);
+    const match = pathMatcher(repo, o.a.length ? o.a : ["."]);
     const st = (o.f.o || o.f.others || o.f.m || o.f.modified || o.f.d || o.f.deleted) ? gitState(repo) : null;
     let paths;
     if (o.f.o || o.f.others) paths = Object.keys(st.work).filter((p) => !st.index[p] && (!(o.f["exclude-standard"]) || !ignoredBy(st.rules, p)));
@@ -3267,7 +4295,7 @@
       if (o.f.t) return R("blob\n");
       if (o.f.s) return R(bytes.length + "\n");
       if (o.f.e) return R();
-      return R(utf8Decode(bytes, false));
+      return bytesResult(bytes);
     }
     if (what.includes(":")) return GIT.show([what]);
     const id = repo.resolve(what, true);
@@ -3290,13 +4318,19 @@
   GIT.grep = (args) => {
     const repo = needRepo();
     const split = splitDashes(args);
-    const flags = split.args.filter((a) => a.startsWith("-"));
-    const rest = split.args.filter((a) => !a.startsWith("-"));
-    if (!rest.length) return R("", "usage: git grep [options] <pattern> [-- <path>...]\n", 129);
-    const match = pathMatcher(repo, split.paths || rest.slice(1));
+    const flags = [], rest = [], patterns = [];
+    for (let i = 0; i < split.args.length; i++) {
+      const a = split.args[i];
+      if (a === "-e" && i + 1 < split.args.length) patterns.push("-e", split.args[++i]);
+      else if (/^-[ABCm]$/.test(a) && i + 1 < split.args.length) flags.push(a, split.args[++i]);
+      else (a.startsWith("-") ? flags : rest).push(a);
+    }
+    if (!patterns.length && rest.length) patterns.push("-e", rest.shift());
+    if (!patterns.length) return R("", "usage: git grep [options] <pattern> [-- <path>...]\n", 129);
+    const match = pathMatcher(repo, split.paths || rest);
     const files = Object.keys(repo.index()).filter(match).sort().map((p) => repo.show(p));
     if (!files.length) return R("", "", 1);
-    const r = S.runArgv(["grep", "-H"].concat(flags, ["-e", rest[0], "--"], files), "");
+    const r = S.runArgv(["grep", "-H"].concat(flags, patterns, ["--"], files), "");
     return R(r.out, r.err, r.code);
   };
   GIT.blame = (args) => {
@@ -3383,7 +4417,10 @@
     const repo = needRepo();
     const cfg = repo.config();
     const names = Array.from(new Set(Object.keys(cfg).filter((k) => /^remote\..+\.url$/.test(k)).map((k) => k.slice(7, -4))));
-    if (args[0] === "add" && args[1] && args[2]) {
+    if (/^(get-url|set-url|remove|rm)$/.test(args[0]) && !names.includes(args[1])) return R("", "error: No such remote '" + (args[1] || "") + "'\n", 2);
+    if (args[0] === "get-url") return R(cfg["remote." + args[1] + ".url"] + "\n");
+    if (/^(add|set-url)$/.test(args[0]) && args[1] && args[2]) {
+      if (args[0] === "add" && names.includes(args[1])) return R("", "error: remote " + args[1] + " already exists.\n", 3);
       const all = iniParse(repo.readOr("config", ""));
       all["remote." + args[1] + ".url"] = args[2];
       repo.write("config", iniWrite(all));
@@ -3395,7 +4432,8 @@
       repo.write("config", iniWrite(all));
       return R();
     }
-    if (args[0] === "-v") return R(names.map((n) => n + "\t" + cfg["remote." + n + ".url"] + " (fetch)\n" + n + "\t" + cfg["remote." + n + ".url"] + " (push)\n").join(""));
+    if (args.length && !/^(-v|--verbose|show)$/.test(args[0])) throw new GitError("fatal: git remote " + args[0] + " is not available here");
+    if (/^-/.test(args[0])) return R(names.map((n) => n + "\t" + cfg["remote." + n + ".url"] + " (fetch)\n" + n + "\t" + cfg["remote." + n + ".url"] + " (push)\n").join(""));
     return R(names.map((n) => n + "\n").join(""));
   };
   for (const name of ["push", "pull", "fetch", "clone", "ls-remote", "submodule"]) GIT[name] = () => R("", GIT_NO_REMOTE, 128);
@@ -3454,6 +4492,10 @@
       if (rest.includes("--help") || rest.includes("-h")) return R("usage: git " + name + " ... (see `git help`; this is OAIY's sandbox git)\n");
       const fn = Object.prototype.hasOwnProperty.call(GIT, name) ? GIT[name] : null;
       if (!fn) return R("", "git: '" + name + "' is not a git command. See 'git help'.\n", 1);
+      // (what would ask about each change is not done to all of them)
+      const asks = { add: /^(-p|--patch|-i|--interactive|-e|--edit)$/, checkout: /^(-p|--patch)$/, restore: /^(-p|--patch)$/, reset: /^(-p|--patch)$/, commit: /^(-p|--patch|--interactive)$/ }[name];
+      const asking = asks && splitDashes(rest).args.find((a) => asks.test(a));
+      if (asking) return R("", "fatal: git " + name + " " + asking + " asks about each change, which is not available here; name the files\n", 128);
       S.gitStdin = stdin;
       return fn(rest);
     } catch (e) {

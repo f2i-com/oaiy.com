@@ -8,7 +8,7 @@
 import type { NetGate } from '../gate/netgate';
 import { IGNORED_DIRS, baseName, normalizePath, type Vfs } from '../vfs/vfs';
 import { archive, type ArchiveRequest } from './archive';
-import type { Lang, RunRequest } from './protocol';
+import type { GrepReply, GrepRequest, Lang, RunRequest } from './protocol';
 import { runInSandbox, type HostHandler, type RunOutcome } from './runner';
 
 const MAX_FETCH_BYTES = 8 << 20;
@@ -19,6 +19,8 @@ const MAX_SLEEP_MS = 10_000;
 const PRELOAD_FILES = 1_500;
 const PRELOAD_FILE_BYTES = 2 << 20;
 const PRELOAD_TOTAL_BYTES = 16 << 20;
+/** Zipp takes 256 modules with a program: each .py file is one, and each file at the root with no extension. */
+const PRELOAD_MODULES = 250;
 export const DEFAULT_MAX_STEPS = 2_000_000_000;
 
 const FORBIDDEN_HEADERS = new Set(['host', 'connection', 'content-length', 'transfer-encoding', 'cookie', 'origin', 'referer', 'proxy-authorization', 'upgrade']);
@@ -194,18 +196,25 @@ export class SandboxHost implements HostHandler {
     }
   }
 
-  private grep(req: { pattern: string; path?: string; ignore_case?: boolean; literal?: boolean; context?: number; glob?: string | null; exclude_dir?: string | null; max_results?: number; files_only?: boolean }) {
+  private grep(req: GrepRequest): GrepReply {
     let regex: RegExp;
     // The search runs on the page's thread: a long pattern or a huge line is where a regex can hang it.
     if (!req.pattern) throw new SyntaxError('pattern must not be empty');
     if (req.pattern.length > 1000) throw new SyntaxError('the pattern is too long (at most 1000 characters)');
     const source = req.literal ? req.pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : req.pattern;
     try {
-      regex = new RegExp(source, req.ignore_case ? 'i' : '');
+      regex = new RegExp(source, req.ignore_case ? 'is' : 's');
     } catch (error) {
       throw new SyntaxError(`invalid regular expression: ${(error as Error).message}`);
     }
-    const glob = req.glob ? globRegex(req.glob) : null;
+    const globs = (value: string | string[] | null | undefined) => (Array.isArray(value) ? value : value ? [value] : []).map((g) => globRegex(g));
+    const named = (list: RegExp[], path: string) => list.some((g) => g.test(baseName(path)) || g.test(path));
+    const include = globs(req.glob);
+    const exclude = globs(req.exclude);
+    const excludeDirs = globs(req.exclude_dir);
+    // Folders are left out below where the search starts: `grep --exclude-dir=src x src` still searches src.
+    const root = normalizePath(req.path ?? '/');
+    const above = root ? root.split('/').length : 0;
     const max = Math.min(Math.max(req.max_results ?? 500, 1), 20_000);
     const context = typeof req.context === 'number' && Number.isFinite(req.context) ? Math.min(Math.max(Math.floor(req.context), 0), 5) : 0;
     const walked = this.vfs.walk(req.path ?? '/');
@@ -214,14 +223,22 @@ export class SandboxHost implements HostHandler {
     let matchCount = 0;
     let scanned = 0;
     let truncated = walked.truncated;
+    // Files it was asked to search and did not, so that "no matches" is not taken to mean the text is nowhere.
+    const skipped: GrepReply['skipped'] = [];
     outer: for (const entry of walked.entries) {
-      if (entry.type !== 'file' || entry.size > MAX_GREP_FILE_BYTES) continue;
-      if (glob && !glob.test(baseName(entry.path)) && !glob.test(entry.path)) continue;
-      if (req.exclude_dir && entry.path.split('/').includes(req.exclude_dir)) continue;
+      if (entry.type !== 'file') continue;
+      if ((include.length && !named(include, entry.path)) || named(exclude, entry.path)) continue;
+      if (excludeDirs.length && entry.path.split('/').slice(above, -1).some((dir) => excludeDirs.some((g) => g.test(dir)))) continue;
+      if (entry.size > MAX_GREP_FILE_BYTES) {
+        // (a big picture or archive is not text: no one looks for words in it)
+        if (entry.path === root || !this.isBinary(entry.path)) skipped.push({ path: entry.path, why: `too big: ${sizeText(entry.size)}` });
+        continue;
+      }
       let text: string;
       try {
         text = this.vfs.readText(`/${entry.path}`);
       } catch {
+        if (entry.path === root || !this.isBinary(entry.path)) skipped.push({ path: entry.path, why: 'not UTF-8 text' });
         continue;
       }
       scanned++;
@@ -276,10 +293,15 @@ export class SandboxHost implements HostHandler {
         if (truncated) break outer;
       }
     }
-    return { matches, files, truncated, files_scanned: scanned };
+    return { matches, files, truncated, files_scanned: scanned, ...(skipped.length ? { skipped } : {}) };
   }
 
-  private async fetch(req: { url: string; method?: string; headers?: Record<string, string>; body?: string | null; save_to?: string }) {
+  /** Whether a file is a picture, an archive or a program rather than text: text has no NUL near its start. */
+  private isBinary(path: string): boolean {
+    return this.vfs.readBytes(`/${path}`).subarray(0, 8192).includes(0);
+  }
+
+  private async fetch(req: { url: string; method?: string; headers?: Record<string, string>; body?: string | null; save_to?: string; ok_only?: boolean }) {
     let url: URL;
     try {
       url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(req.url) ? req.url : `https://${req.url}`);
@@ -415,9 +437,13 @@ export class SandboxHost implements HostHandler {
     };
     if (req.save_to) {
       if (truncated) throw new RangeError(`EFBIG: download exceeds ${MAX_DOWNLOAD_BYTES} bytes`);
-      this.vfs.writeFile(req.save_to, bytes);
-      this.wrote(req.save_to);
-      out.saved_bytes = bytes.byteLength;
+      // (`ok_only`, for curl -f and wget: an error's page is not written over the file)
+      const saves = !req.ok_only || response.status < 400;
+      if (saves) {
+        this.vfs.writeFile(req.save_to, bytes);
+        this.wrote(req.save_to);
+      }
+      out.saved_bytes = saves ? bytes.byteLength : 0;
       out.body = '';
     } else {
       out.body = new TextDecoder().decode(bytes);
@@ -460,10 +486,16 @@ export class SandboxHost implements HostHandler {
     const { preload, entryPath, ...rest } = request;
     const full: RunRequest = { ...rest, cwd, limits: { maxSteps: DEFAULT_MAX_STEPS } };
     let skip = (_path: string) => false;
+    // The project's files the program has: those handed over with it, then the ones it asks for as it runs. `looked`
+    // are the ones it only knows to be there: it asks for one's bytes before it replaces it, so where it did not, it
+    // had deleted it first.
+    const given = new Set<string>();
+    const looked = new Set<string>();
     if (request.lang === 'python') {
       const cwdRel = normalizePath(cwd);
       const scriptDir = entryPath ? (normalizePath(entryPath).includes('/') ? normalizePath(entryPath).slice(0, normalizePath(entryPath).lastIndexOf('/')) : '') : cwdRel;
-      const files = this.preload(cwdRel, scriptDir, preload);
+      const { files, left, dirs, more } = this.preload(cwdRel, scriptDir, preload);
+      for (const path of Object.keys(files)) given.add(path);
       const aliases = scriptDir ? this.aliasModules(scriptDir, files) : [];
       // Code given as text (python -c, a pipe, code_run) runs as a module at the root, kept out of listings.
       const entry = entryPath ? normalizePath(entryPath) : files['__main__.py'] === undefined ? '__main__.py' : '__oaiy_main__.py';
@@ -474,6 +506,13 @@ export class SandboxHost implements HostHandler {
         env: request.env ?? {},
         argv0: request.fileName ?? (entryPath ? relativeTo(cwd, `/${entry}`) : '-c'),
         hide: aliases,
+        // The files that are there and were not handed over (see runtime.js). With `files` naming what the program
+        // needs, the others stay out of its listings.
+        left,
+        dirs: preload ? [] : dirs,
+        unlisted: !!preload,
+        apart: [...IGNORED_DIRS],
+        more,
       });
       files['.oaiy/stdin'] = request.stdin ?? '';
       full.files = files;
@@ -483,11 +522,37 @@ export class SandboxHost implements HostHandler {
       // The script's absolute path, as Node has it: require() resolves from its folder; code with no file runs in the working folder.
       full.fileName = entryPath ? `/${normalizePath(entryPath)}` : `${cwd === '/' ? '' : cwd}/${request.fileName ?? '[eval]'}`;
     }
-    const outcome = await runInSandbox(full, this, { timeoutMs: remaining, signal: this.signal });
+    let changing = false; // a Python program began to change files (runtime.js says so, once)
+    const handler: HostHandler = {
+      call: async (kind, args) => {
+        if (kind === 'fs.stat' && normalizePath(args[0]) === '.oaiy/changing') changing = true;
+        const answer = await this.call(kind, args);
+        if (kind === 'fs.readb64' || kind === 'fs.read') given.add(normalizePath(args[0]));
+        if (kind === 'fs.stat' && answer !== 'null') looked.add(normalizePath(args[0]));
+        return answer;
+      },
+    };
+    const outcome = await runInSandbox(full, handler, { timeoutMs: remaining, signal: this.signal });
     if (request.lang === 'python' && outcome.result?.vfsChanges) {
+      const kept: string[] = [];
+      const made: string[] = [];
+      const gone: string[] = [];
       for (const change of outcome.result.vfsChanges) {
-        if (skip(change.path)) continue;
         const target = `/${normalizePath(change.path)}`;
+        // (a folder, as runtime.js names those the program made or removed)
+        const folder = /^\/\.oaiy\/(made|gone)\/(.+)$/.exec(target);
+        if (folder && change.deleted) {
+          if (!skip(folder[2])) (folder[1] === 'made' ? made : gone).push(`/${folder[2]}`);
+          continue;
+        }
+        if (skip(target.slice(1))) continue;
+        // A file the program did not know of is never replaced by what it wrote under that name: it may hold more than
+        // a program that found nothing there would think.
+        const there = this.vfs.stat(target);
+        if (there?.type === 'file' && !given.has(target.slice(1)) && !looked.has(target.slice(1))) {
+          kept.push(`${target.slice(1)} (${sizeText(there.size)})`);
+          continue;
+        }
         if (change.deleted) {
           if (this.vfs.exists(target)) {
             this.vfs.remove(target, false);
@@ -498,6 +563,24 @@ export class SandboxHost implements HostHandler {
           this.wrote(target);
         }
       }
+      for (const dir of made) if (!this.vfs.exists(dir)) this.vfs.mkdir(dir, true);
+      // (deepest first, and only what is empty here too: the project may hold files in it the program did not see)
+      for (const dir of gone.sort((a, b) => b.length - a.length)) {
+        if (this.vfs.stat(dir)?.type === 'dir' && !this.vfs.list(dir).length) this.vfs.remove(dir, false);
+      }
+      if (kept.length) {
+        const result = outcome.result;
+        const names = `${kept.slice(0, 10).join(', ')}${kept.length > 10 ? ` and ${kept.length - 10} more` : ''}`;
+        const text = `[not saved: ${names}. The project already had ${kept.length > 1 ? 'these files' : 'this file'} and the program was not given ${kept.length > 1 ? 'them' : 'it'}, so nothing was replaced. Name ${kept.length > 1 ? 'them' : 'it'} in \`files\`, or write to another name]`;
+        result.console = [...(result.console ?? []), { err: true, text }];
+        if (!result.error && !result.exit) result.exit = 1;
+      }
+    } else if (request.lang === 'python' && outcome.result?.error && changing) {
+      // (the engine is gone with the error, and what the program had changed with it)
+      const text = '[the program ended in an error, so files it had written or removed by then were not saved]';
+      // The error itself is what is read first. (Of a SystemExit only the code is kept, see summarize.)
+      if (outcome.result.error.startsWith('SystemExit')) outcome.result.console = [...(outcome.result.console ?? []), { err: true, text }];
+      else outcome.result.error += `\n${text}`;
     }
     return outcome;
   }
@@ -506,29 +589,42 @@ export class SandboxHost implements HostHandler {
    * The files a Python program sees: the project, keyed from its root. When
    * there are more than the limits allow, the working folder and the
    * script's folder come first. `patterns` (relative to the working folder)
-   * pick files instead.
+   * pick files instead. `left` has the sizes of the files that were not
+   * loaded: the program fetches one when it opens it. `more`: there are files
+   * past the ones counted here.
    */
-  private preload(cwdRel: string, scriptDir: string, patterns?: string[]): Record<string, string | { base64: string }> {
+  private preload(cwdRel: string, scriptDir: string, patterns?: string[]): { files: Record<string, string | { base64: string }>; left: Record<string, number>; dirs: string[]; more: boolean } {
     const under = (path: string, dir: string) => dir === '' || path === dir || path.startsWith(`${dir}/`);
     const matchers = patterns?.map((p) => {
       const clean = p.trim().replace(/^\.?\//, '');
-      return /[*?[]/.test(clean) ? globRegex(clean, true) : new RegExp(`^${escapeRegex(clean.replace(/\/$/, ''))}(/.*)?$`);
+      return /[*?[{]/.test(clean) ? globRegex(clean, true) : new RegExp(`^${escapeRegex(clean.replace(/\/$/, ''))}(/.*)?$`);
     });
     const files: Record<string, string | { base64: string }> = {};
+    const left: Record<string, number> = {};
     let count = 0;
     let total = 0;
+    let modules = 0;
     const walked = this.vfs.walk('/', { includeIgnored: !!patterns });
     const rank = (path: string) => (under(path, scriptDir) ? 0 : under(path, cwdRel) ? 1 : 2);
     const entries = walked.entries.filter((e) => e.type === 'file').sort((a, b) => rank(a.path) - rank(b.path));
     for (const entry of entries) {
       if (entry.path === '.oaiy' || entry.path.startsWith('.oaiy/')) continue;
       const inside = cwdRel ? (under(entry.path, cwdRel) ? entry.path.slice(cwdRel.length + 1) : null) : entry.path;
-      if (matchers && (inside === null || !matchers.some((m) => m.test(inside)))) continue;
+      // (one beside the script is there twice, see aliasModules)
+      const isModule = /\.py$|^[^./]+$/.test(entry.path) ? (scriptDir && under(entry.path, scriptDir) ? 2 : 1) : 0;
+      const wanted = matchers ? inside !== null && matchers.some((m) => m.test(inside)) : entry.size <= PRELOAD_FILE_BYTES && count < PRELOAD_FILES && total + entry.size <= PRELOAD_TOTAL_BYTES;
+      // (an empty file is handed over, as an empty module can be imported, and named here too: the engine does not keep it)
+      if (wanted && entry.size === 0) left[entry.path] = 0;
+      if (!wanted || (isModule && modules + isModule > PRELOAD_MODULES)) {
+        // (runtime.js asks about the folders listings leave out as it comes to them: node_modules can hold thousands)
+        if (!entry.path.split('/').slice(0, -1).some((dir) => IGNORED_DIRS.has(dir))) left[entry.path] = entry.size;
+        continue;
+      }
       const key = entry.path;
-      if (!matchers && (entry.size > PRELOAD_FILE_BYTES || count >= PRELOAD_FILES || total + entry.size > PRELOAD_TOTAL_BYTES)) continue;
       const bytes = this.vfs.readBytes(`/${entry.path}`);
       total += bytes.byteLength;
       count++;
+      modules += isModule;
       let text: string | null = null;
       try {
         text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
@@ -537,7 +633,11 @@ export class SandboxHost implements HostHandler {
       }
       files[key] = text !== null ? text : { base64: bytesToBase64(bytes) };
     }
-    return files;
+    // The folders with no file in them, which the files' own paths do not name.
+    const holding = new Set<string>();
+    for (const { path } of entries) for (let i = path.lastIndexOf('/'); i > 0 && !holding.has(path.slice(0, i)); i = path.lastIndexOf('/', i - 1)) holding.add(path.slice(0, i));
+    const dirs = walked.entries.filter((e) => e.type === 'dir' && !holding.has(e.path) && !under(e.path, '.oaiy')).map((e) => e.path);
+    return { files, left, dirs, more: walked.truncated };
   }
 
   /**
@@ -572,24 +672,97 @@ function escapeRegex(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 }
 
-/** A shell-style glob as a RegExp; `**` crosses directories when `paths`. */
+function sizeText(bytes: number): string {
+  return bytes < 1024 ? `${bytes} bytes` : bytes < 1 << 20 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / (1 << 20)).toFixed(1)} MB`;
+}
+
+/**
+ * A shell-style glob as a RegExp: `*`, `?`, `[ab]` (`[!ab]` for the others)
+ * and `{ts,tsx}`; `**` crosses directories when `paths`. A bracket or a brace
+ * that is never closed is itself, and `[id]` also matches a folder of that
+ * very name, as Next.js names its routes.
+ */
 export function globRegex(glob: string, paths = false): RegExp {
+  return new RegExp(`^${globSource(glob, paths, { n: 0 })}$`);
+}
+
+/** `stars` numbers the stars of the whole glob, those inside its braces too. */
+function globSource(glob: string, paths: boolean, stars: { n: number }): string {
   let re = '';
+  // The last star, where it began, and whether what came after it always has the same length.
+  const star = { any: '', at: 0, fixed: false };
+  // A star that has another after it takes the first place where what stands between them fits, and keeps it: a later one
+  // would leave the next star less. Trying them all is what makes *a*a*a*a*a*b on a long name take hours.
+  const begin = (any: string): void => {
+    if (star.fixed && (star.any === any || any === '.*')) {
+      const name = `star${stars.n++}`;
+      re = `${re.slice(0, star.at)}(?=(?<${name}>${star.any}?${re.slice(star.at + star.any.length)}))\\k<${name}>`;
+    }
+    Object.assign(star, { any, at: re.length, fixed: true });
+    re += any;
+  };
   for (let i = 0; i < glob.length; i++) {
     const c = glob[i];
+    if (c === '{') {
+      const choices = braceChoices(glob, i);
+      if (choices) {
+        re += `(?:${choices.list.map((g) => globSource(g, paths, stars)).join('|')})`;
+        star.fixed = false;
+        i = choices.end;
+        continue;
+      }
+    }
+    if (c === '[') {
+      const end = glob.indexOf(']', i + (/[!^]/.test(glob[i + 1] ?? '') ? 3 : 2));
+      const inner = end < 0 ? '' : glob.slice(i + 1, end);
+      if (inner && !inner.includes('/')) {
+        const not = /^[!^]/.test(inner);
+        const set = `${paths && not ? '(?!/)' : ''}[${not ? '^' : ''}${(not ? inner.slice(1) : inner).replace(/[\\\]^[]/g, '\\$&')}]`;
+        try {
+          new RegExp(set);
+          re += `(?:${set}|${escapeRegex(`[${inner}]`)})`;
+          star.fixed = false;
+          i = end;
+          continue;
+        } catch {
+          /* [z-a] is no set: it is what it says */
+        }
+      }
+    }
     if (c === '*') {
       if (glob[i + 1] === '*') {
-        re += '.*';
         i++;
         if (glob[i + 1] === '/') {
-          re = `${re.slice(0, -2)}(?:.*/)?`;
+          // (only at the start of a name, so not every place will do for it)
+          re += '(?:.*/)?';
+          star.fixed = false;
           i++;
-        }
-      } else re += paths ? '[^/]*' : '.*';
+        } else begin('.*');
+      } else begin(paths ? '[^/]*' : '.*');
     } else if (c === '?') re += paths ? '[^/]' : '.';
     else re += escapeRegex(c);
   }
-  return new RegExp(`^${re}$`);
+  return re;
+}
+
+/** The choices of the `{a,b}` that opens at `start`, and where it closes; null when it never does, or has no comma. */
+function braceChoices(glob: string, start: number): { list: string[]; end: number } | null {
+  const list: string[] = [];
+  let depth = 0;
+  let from = start + 1;
+  for (let i = start; i < glob.length; i++) {
+    const c = glob[i];
+    if (c === '{') depth++;
+    else if (c === ',' && depth === 1) {
+      list.push(glob.slice(from, i));
+      from = i + 1;
+    } else if (c === '}' && --depth === 0) {
+      if (!list.length) return null;
+      list.push(glob.slice(from, i));
+      return { list, end: i };
+    }
+  }
+  return null;
 }
 
 export function relativeTo(cwd: string, file: string): string {

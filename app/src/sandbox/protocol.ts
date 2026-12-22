@@ -53,6 +53,32 @@ export interface RunResult {
   shell?: { stdout: string; stderr: string; exit_code: number; cwd: string; env: Record<string, string> };
 }
 
+/** `fs.grep`: a search through the project's text files. */
+export interface GrepRequest {
+  pattern: string;
+  path?: string;
+  ignore_case?: boolean;
+  literal?: boolean;
+  context?: number;
+  /** Only files whose name or path matches one of these. */
+  glob?: string | string[] | null;
+  /** No file whose name or path matches one of these. */
+  exclude?: string | string[] | null;
+  /** Nothing in a folder whose name matches one of these, below `path`. */
+  exclude_dir?: string | string[] | null;
+  max_results?: number;
+  files_only?: boolean;
+}
+
+export interface GrepReply {
+  matches: Array<{ path: string; line: number; text: string; isContext?: boolean }>;
+  files: string[];
+  truncated: boolean;
+  files_scanned: number;
+  /** Files it was asked to search and did not: too big, or not text it can read. */
+  skipped?: Array<{ path: string; why: string }>;
+}
+
 export type ToWorker =
   | { type: 'run'; module: WebAssembly.Module; glueUrl: string; sab: SharedArrayBuffer; request: RunRequest; guest: GuestSources };
 

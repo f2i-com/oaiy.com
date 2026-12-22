@@ -54,7 +54,12 @@ export interface ArchiveRequest {
   /** unzip, untar: only list; unzip: only these entries. */
   list?: boolean;
   only?: string[];
+  /** unzip, untar, gzip, gunzip: false leaves a file that is there already as it is. */
   overwrite?: boolean;
+  /** zip, tar, untar: patterns (regular expressions) of the names to leave out. */
+  exclude?: string[];
+  /** untar: how many leading folders to take off each name (tar --strip-components). */
+  strip?: number;
   /** tar: gzip it too (tar -z), or detect on untar. */
   gzip?: boolean;
   /** gzip/gunzip: keep the input. */
@@ -70,6 +75,8 @@ export interface ArchiveResult {
   /** gzip/gunzip -c: the result as base64. */
   data?: string;
   skipped?: string[];
+  /** unzip, untar: names that were asked for and are not in the archive. */
+  missing?: string[];
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -78,22 +85,34 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-/** The files under `paths` (each a file or folder, relative to `base`), keyed as given. */
-function collect(vfs: Vfs, base: string, paths: string[]): Array<[string, Uint8Array]> {
-  const out: Array<[string, Uint8Array]> = [];
+type Entries = Array<[string, Uint8Array]>;
+
+/** The entries that no pattern of `exclude` fits. */
+function without(entries: Entries, exclude: string[] = []): Entries {
+  const res = exclude.map((source) => new RegExp(source, 's'));
+  return res.length ? entries.filter(([name]) => !res.some((re) => re.test(name.replace(/\/$/, '')))) : entries;
+}
+
+/** The files under `paths` (each a file or folder, relative to `base`), keyed as given; not the archive being made. */
+function collect(vfs: Vfs, base: string, paths: string[], archiveFile: string): Entries {
+  const out: Entries = [];
+  const self = normalizePath(archiveFile);
   for (const raw of paths) {
     const rel = raw.replace(/\/+$/, '');
     const abs = `/${normalizePath(`${base}/${rel}`)}`;
     const st = vfs.stat(abs);
     if (!st) throw new Error(`${raw}: No such file or directory`);
     if (st.type === 'file') {
-      out.push([normalizePath(rel), vfs.readBytes(abs)]);
+      if (normalizePath(abs) !== self) out.push([normalizePath(rel), vfs.readBytes(abs)]);
       continue;
     }
     const prefix = normalizePath(rel);
+    // (the folder itself too: an empty one would be lost)
+    if (prefix) out.push([`${prefix}/`, new Uint8Array(0)]);
     for (const e of vfs.walk(abs, { includeIgnored: true }).entries) {
       const inside = e.path.slice(normalizePath(abs).length).replace(/^\//, '');
       const key = prefix ? `${prefix}/${inside}` : inside;
+      if (e.path === self) continue;
       if (e.type === 'file') out.push([key, vfs.readBytes(`/${e.path}`)]);
       else out.push([`${key}/`, new Uint8Array(0)]);
     }
@@ -192,16 +211,24 @@ function safe(path: string): string | null {
   return clean;
 }
 
-function extract(vfs: Vfs, entries: Array<[string, Uint8Array]>, dest: string, overwrite: boolean, only?: string[]): ArchiveResult {
+function extract(vfs: Vfs, entries: Entries, dest: string, overwrite: boolean, only: string[] = [], strip = 0): ArchiveResult {
   const files: ArchiveResult['files'] = [];
   const skipped: string[] = [];
+  const wanted = only.map((o) => o.replace(/^(?:\.\/)+|\/+$/g, ''));
+  const found = new Set<string>();
   for (const [raw, data] of entries) {
-    const name = safe(raw);
-    if (!name) {
+    const full = safe(raw);
+    if (!full) {
       skipped.push(raw);
       continue;
     }
-    if (only?.length && !only.some((o) => name === o || name.startsWith(`${o.replace(/\/$/, '')}/`))) continue;
+    if (wanted.length) {
+      const asked = wanted.filter((o) => full === o || full.startsWith(`${o}/`));
+      if (!asked.length) continue;
+      for (const o of asked) found.add(o);
+    }
+    const name = strip ? full.split('/').slice(strip).join('/') : full;
+    if (!name) continue;
     const target = `/${normalizePath(`${dest}/${name}`)}`;
     if (name.endsWith('/')) {
       vfs.mkdir(target, true);
@@ -214,15 +241,17 @@ function extract(vfs: Vfs, entries: Array<[string, Uint8Array]>, dest: string, o
     vfs.writeFile(target, data, { parents: true });
     files.push({ path: target, size: data.byteLength });
   }
-  return { files, skipped };
+  const missing = only.filter((_, i) => !found.has(wanted[i]));
+  return missing.length ? { files, skipped, missing } : { files, skipped };
 }
 
 export function archive(vfs: Vfs, req: ArchiveRequest): ArchiveResult {
   const base = req.base ?? '/';
   switch (req.op) {
     case 'zip': {
-      const entries = collect(vfs, base, req.paths ?? []);
-      const tree: Record<string, Uint8Array> = {};
+      const entries = without(collect(vfs, base, req.paths ?? [], req.file), req.exclude);
+      // (an archive that is there already keeps what it holds, as zip does)
+      const tree: Record<string, Uint8Array> = vfs.exists(req.file) ? unzipChecked(vfs.readBytes(req.file)) : {};
       for (const [name, data] of entries) tree[name] = data;
       vfs.writeFile(req.file, zipSync(tree, { level: 6 }), { parents: true });
       return { files: entries.filter(([n]) => !n.endsWith('/')).map(([path, data]) => ({ path, size: data.byteLength })) };
@@ -233,7 +262,7 @@ export function archive(vfs: Vfs, req: ArchiveRequest): ArchiveResult {
       return extract(vfs, entries, req.dest ?? base, req.overwrite !== false, req.only);
     }
     case 'tar': {
-      const entries = collect(vfs, base, req.paths ?? []);
+      const entries = without(collect(vfs, base, req.paths ?? [], req.file), req.exclude);
       const tar = tarPack(entries);
       vfs.writeFile(req.file, req.gzip ? gzipSync(tar) : tar, { parents: true });
       return { files: entries.map(([path, data]) => ({ path, size: data.byteLength })) };
@@ -241,9 +270,9 @@ export function archive(vfs: Vfs, req: ArchiveRequest): ArchiveResult {
     case 'untar': {
       let bytes = vfs.readBytes(req.file);
       if (req.gzip || (bytes[0] === 0x1f && bytes[1] === 0x8b)) bytes = gunzipChecked(bytes);
-      const entries = tarUnpack(bytes);
+      const entries = without(tarUnpack(bytes), req.exclude);
       if (req.list) return { files: entries.map(([path, data]) => ({ path, size: data.byteLength })) };
-      return extract(vfs, entries, req.dest ?? base, req.overwrite !== false, req.only);
+      return extract(vfs, entries, req.dest ?? base, req.overwrite !== false, req.only, req.strip);
     }
     case 'gzip': {
       const data = gzipSync(vfs.readBytes(req.file), { level: 6, filename: req.file.split('/').pop() });
@@ -259,6 +288,7 @@ export function archive(vfs: Vfs, req: ArchiveRequest): ArchiveResult {
       if (req.stdout) return { files: [], data: bytesToBase64(data) };
       const target = req.file.replace(/\.(gz|tgz|z)$/i, (m) => (m.toLowerCase() === '.tgz' ? '.tar' : ''));
       if (target === req.file) throw new Error(`${req.file}: unknown suffix -- ignored`);
+      if (vfs.exists(target) && req.overwrite === false) throw new Error(`${target} already exists`);
       vfs.writeFile(target, data);
       if (!req.keep) vfs.remove(req.file);
       return { files: [{ path: target, size: data.byteLength }] };

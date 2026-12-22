@@ -11,6 +11,12 @@
  *   - sys.stdin reads the piped input, and input() reads lines from it;
  *   - os.environ, os.getenv, os.getcwd and os.path.abspath are the shell's;
  *   - os.walk, os.scandir, os.stat and a few more os functions exist.
+ *
+ * A project can be bigger than what is handed over with a program. The rest
+ * of its files are there all the same: `left` in the settings names them, and
+ * the page is asked for one's bytes when the program first opens it. Without
+ * that, open("log.txt", "a") on a big log would start an empty file and save
+ * it over the log.
  */
 (function (R) {
     "use strict";
@@ -29,24 +35,136 @@
         try { conf = JSON.parse(decode(b)); } catch (e) { conf = { cwd: "", env: {}, hide: [] }; }
         conf.cwd = String(conf.cwd || "").replace(/^\/+|\/+$/g, "");
         conf.hideSet = new Set([CONF].concat(conf.hide || []));
+        for (const dir of conf.dirs || []) raw.mkdir(dir);
         return conf;
     }
-    // A path as the program wrote it -> a path in the file map.
+    // One of the page's file calls (fs.readb64, fs.stat), answered while the program waits: { ok }, or { err } with why not.
+    function ask(kind, path) {
+        try {
+            const reply = JSON.parse(__zippHostCall("app." + kind, "/" + path));
+            return typeof reply.err === "string" ? { err: reply.err } : { ok: String(reply.ok) };
+        } catch (e) { return { err: "the page did not answer" }; }
+    }
+    const own = (o, k) => o !== undefined && Object.prototype.hasOwnProperty.call(o, k);
+    // Files that were not handed over: their sizes, by path. What is in a folder a listing leaves out (node_modules,
+    // dist, .git) is not named in the settings, nor is what a very big project has past the files that were counted
+    // (`more`), so the page is asked about each such path once.
+    const away = new Map(), bytesOf = new Map();
+    function sizeAway(n) {
+        if (n === "" || raw.has(n)) return undefined;
+        if (away.has(n)) return away.get(n);
+        const c = config();
+        let size;
+        if (own(c.left, n)) size = c.left[n];
+        else if (c.apart && !n.startsWith(CONF + "/") && (c.more || n.split("/").slice(0, -1).some((dir) => c.apart.includes(dir)))) {
+            const st = ask("fs.stat", n);
+            try { const s = JSON.parse(st.ok); if (s && s.type === "file") size = s.size; } catch (e) { /* not there */ }
+        }
+        if (conf !== null) away.set(n, size);
+        return size;
+    }
+    function bring(n) {
+        if (!bytesOf.has(n)) {
+            const r = ask("fs.readb64", n);
+            if (r.err !== undefined) fail(E.OSError, "[Errno 5] '" + n + "' could not be read from the project: " + r.err);
+            bytesOf.set(n, fromBase64(r.ok));
+        }
+        return bytesOf.get(n);
+    }
+    function fromBase64(text) {
+        if (typeof Uint8Array.fromBase64 === "function") return Uint8Array.fromBase64(text);
+        const s = atob(text), out = new Uint8Array(s.length);
+        for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+        return out;
+    }
+    // When a file or folder was last written: by this program, or as the project has it, asked for once.
+    const times = new Map();
+    function timeOf(p) {
+        const n = raw.norm(place(p));
+        written(n);
+        if (!times.has(n)) {
+            let t = Date.now() / 1000;
+            try { const s = JSON.parse(ask("fs.stat", n).ok); if (s) t = s.mtime_ms / 1000; } catch (e) { /* only the program has it */ }
+            times.set(n, t);
+        }
+        return times.get(n);
+    }
+    // The folders the program made (true) or removed (false). What it hands back names files only, so the page is told
+    // of these apart: under .oaiy/made/ and .oaiy/gone/ (see runProgram in host.ts).
+    const folders = new Map();
+    // Once the program has written, moved or removed such a file, the one it has is the one that counts.
+    function settled(n) { away.set(n, undefined); bytesOf.delete(n); }
+    // What the settings name under a folder: each name once.
+    function namesAway(dir) {
+        const c = config(), prefix = dir === "" ? "" : dir + "/", out = new Set();
+        for (const k of Object.keys(c.left || {})) if (k.startsWith(prefix) && sizeAway(k) !== undefined) out.add(k.slice(prefix.length).split("/")[0]);
+        return out;
+    }
+    // The page is told of the first change: a program that ends in an error takes what it had changed with it, which is
+    // only worth saying of one that had changed something (see runProgram in host.ts).
+    let told = false;
+    function changing() { if (!told) { told = true; ask("fs.stat", CONF + "/changing"); } }
+    // A file still open is written out before it is looked at: open(p, "a").write(x) is there for the open(p) after it.
+    const written = (n) => { if (typeof rt.flushOpenFiles === "function") rt.flushOpenFiles("/" + n); };
+    const all = {
+        has: (p) => raw.has(p) || sizeAway(raw.norm(p)) !== undefined,
+        get: (p) => { const n = raw.norm(p); written(n); return sizeAway(n) === undefined ? raw.get(p) : bring(n); },
+        // (read first, though it is about to be replaced: a change to a file the program never read is not saved)
+        set: (p, bytes) => { changing(); const n = raw.norm(p); if (sizeAway(n) !== undefined) { bring(n); settled(n); } times.set(n, Date.now() / 1000); return raw.set(p, bytes); },
+        remove: (p) => {
+            changing();
+            const n = raw.norm(p);
+            // (or it would be written out when the program ends, and be back)
+            written(n);
+            // (a folder is there after its last file is gone, until it is removed itself: shutil.rmtree does the one, then the other)
+            if (all.has(p)) for (let i = n.lastIndexOf("/"); i > 0; i = n.lastIndexOf("/", i - 1)) raw.mkdir(n.slice(0, i));
+            if (sizeAway(n) === undefined) return raw.remove(p);
+            ask("fs.stat", n);
+            settled(n);
+            raw.set(p, new Uint8Array(0));
+            return raw.remove(p);
+        },
+        isDir: (p) => raw.isDir(p) || namesAway(raw.norm(p)).size > 0,
+        // (with the ones above it: after os.makedirs("out/x") there is an out)
+        mkdir: (p) => {
+            changing();
+            const n = raw.norm(p);
+            for (let i = n.indexOf("/"); i >= 0; i = n.indexOf("/", i + 1)) if (!all.isDir(n.slice(0, i))) { raw.mkdir(n.slice(0, i)); folders.set(n.slice(0, i), true); }
+            if (!all.isDir(n)) folders.set(n, true);
+            return raw.mkdir(p);
+        },
+        // (it looks its folder up again by the name it is given, so that name must not be placed a second time)
+        rmdir: (p) => { changing(); const c = config(), cwd = c.cwd; c.cwd = ""; const n = raw.norm(p); try { return raw.rmdir("/" + n); } finally { c.cwd = cwd; if (!all.isDir(n)) folders.set(n, false); } },
+    };
+    // A path as the program wrote it -> a path in the file map. It comes back absolute, so that one the engine hands on
+    // again is not placed twice.
     function place(p) {
         if (typeof p !== "string") return p;
         const c = config().cwd;
         if (p.startsWith("/") || c === "") return p;
-        return c + "/" + p;
+        return "/" + c + "/" + p;
     }
     const pathArg = (fn) => function (p) { return fn(place(p), ...Array.prototype.slice.call(arguments, 1)); };
-    for (const k of ["has", "get", "set", "remove", "isDir", "mkdir", "rmdir"]) if (typeof raw[k] === "function") rt.vfs[k] = pathArg(raw[k]);
-    // A normalised path comes back absolute, so passing it on (as open() does) does not place it twice.
+    for (const k of Object.keys(all)) if (typeof raw[k] === "function") rt.vfs[k] = pathArg(all[k]);
+    // A normalised path comes back absolute, so passing it on (as open() does) does not place it twice. What the program
+    // changed is named so too: the engine looks each name up again to save it, and one it does not find was deleted.
     rt.vfs.norm = (p) => "/" + raw.norm(place(p));
+    rt.vfs.changed = () => raw.changed().map((n) => "/" + n).concat(Array.from(folders, ([n, made]) => "/" + CONF + (made ? "/made/" : "/gone/") + n));
     rt.vfs.listDir = function (p) {
         const where = place(p === undefined ? "" : p);
-        const names = raw.listDir(where);
+        let names = raw.listDir(where);
+        if (!config().unlisted) { const more = namesAway(raw.norm(where)); if (more.size) names = Array.from(new Set(names.concat(Array.from(more)))).sort(); }
         return raw.norm(where) === "" ? names.filter((n) => !config().hideSet.has(n)) : names;
     };
+    // A file's size, without its bytes being fetched for it.
+    function sizeOf(p) {
+        const n = raw.norm(place(p));
+        written(n);
+        const size = sizeAway(n);
+        if (size !== undefined) return bytesOf.has(n) ? bytesOf.get(n).length : size;
+        const f = raw.get(place(p));
+        return f === undefined ? undefined : f.length;
+    }
     const cwdAbs = () => "/" + config().cwd;
     const absPath = (s) => "/" + raw.norm(s.startsWith("/") ? s : config().cwd + "/" + s);
     const needStr = (v) => { if (typeof v !== "string") fail(E.TypeError, "expected str, got " + rt.typeOf(v).name); return v; };
@@ -114,27 +232,48 @@
         });
         const statResult = (p) => {
             if (!exists(p)) fail(E.FileNotFoundError, "[Errno 2] No such file or directory: '" + p + "'");
-            const f = rt.vfs.get(p), isFile = f !== undefined, now = Date.now() / 1000;
-            const d = new Map([["st_size", BigInt(isFile ? f.length : 0)], ["st_mtime", now], ["st_atime", now], ["st_ctime", now], ["st_mode", isFile ? 0o100644n : 0o40755n], ["st_nlink", 1n], ["st_uid", 1000n], ["st_gid", 1000n]]);
+            const size = sizeOf(p), isFile = size !== undefined, at = timeOf(p);
+            const d = new Map([["st_size", BigInt(isFile ? size : 0)], ["st_mtime", at], ["st_atime", at], ["st_ctime", at], ["st_mode", isFile ? 0o100644n : 0o40755n], ["st_nlink", 1n], ["st_uid", 1000n], ["st_gid", 1000n]]);
             return { cls: StatResult, dict: d };
         };
         fn(g, "stat", 1, (a) => statResult(needStr(a[0])));
         g.set("lstat", g.get("stat"));
-        // os.walk: (dirpath, dirnames, filenames) top-down, like CPython.
-        fn(g, "walk", 1, (a) => {
-            const top = a[0] === undefined ? "." : needStr(a[0]);
-            const out = [];
-            const visit = (dir) => {
-                const names = rt.vfs.listDir(dir);
+        const mkdir = g.get("mkdir");
+        g.set("mkdir", Object.assign(builtin("mkdir", -1, (a) => {
+            const up = absPath(needStr(a[0])).replace(/\/[^/]*$/, "");
+            // (the page is asked too: a folder that listings leave out is there all the same)
+            if (up && !rt.vfs.isDir(up) && !/"type":"dir"/.test(ask("fs.stat", up.slice(1)).ok)) fail(E.FileNotFoundError, "[Errno 2] No such file or directory: '" + a[0] + "'");
+            return mkdir.code(a);
+        }), { kwnames: true }));
+        // os.walk: (dirpath, dirnames, filenames), a folder at a time, like CPython: a name the program takes out of
+        // dirnames is not gone into. With topdown=False a folder comes after those in it.
+        g.set("walk", Object.assign(builtin("walk", -1, (a) => {
+            const kw = a[a.length - 1] instanceof Map ? a.pop() : new Map();
+            for (const k of kw.keys()) if (!["top", "topdown", "onerror", "followlinks"].includes(k)) fail(E.TypeError, "walk() got an unexpected keyword argument '" + k + "'");
+            const given = (i, k, or) => (a[i] !== undefined ? a[i] : kw.has(k) ? kw.get(k) : or);
+            const top = needStr(given(0, "top", ".")).replace(/(.)\/+$/, "$1");
+            const look = (dir) => {
                 const dirs = [], files = [];
-                for (const n of names) (rt.vfs.has(dir + "/" + n) ? files : dirs).push(n);
-                const dl = list(dirs);
-                out.push(tuple([dir, dl, list(files)]));
-                for (const d of dl.items) visit(dir === "/" ? "/" + d : dir + "/" + d);
+                for (const n of rt.vfs.listDir(dir)) (rt.vfs.has(dir + "/" + n) ? files : dirs).push(n);
+                return { dir: dir, dirs: list(dirs), files: list(files) };
             };
-            if (rt.vfs.isDir(top)) visit(top.replace(/\/+$/, "") || "/");
-            return rt.iter(list(out));
-        }, 0);
+            const entry = (at) => tuple([at.dir, at.dirs, at.files]);
+            const inside = (at) => at.dirs.items.filter((d) => typeof d === "string").map((d) => (at.dir === "/" ? "/" : at.dir + "/") + d);
+            if (!rt.vfs.isDir(top)) return rt.iter(list([]));
+            if (!given(1, "topdown", true)) {
+                const out = [];
+                const visit = (dir) => { const at = look(dir); inside(at).forEach(visit); out.push(entry(at)); };
+                visit(top);
+                return rt.iter(list(out));
+            }
+            const next = [top];
+            let last = null;
+            return { cls: T.iterator, next: () => {
+                if (last !== null) next.push(...inside(last).reverse());
+                last = next.length ? look(next.pop()) : null;
+                return last === null ? rt.STOP : entry(last);
+            } };
+        }), { kwnames: true }));
         // os.scandir: entries with name, path, is_dir(), is_file().
         const DirEntry = pyClass("DirEntry", "os", {
             is_dir: (a) => !rt.vfs.has(attrs(a[0]).get("path")),
@@ -169,7 +308,8 @@
                 return start.slice(i).map(() => "..").concat(target.slice(i)).join("/") || ".";
             }, 1);
             fn(pg, "expanduser", 1, (a) => needStr(a[0]).replace(/^~(?=\/|$)/, "/"));
-            fn(pg, "getmtime", 1, (a) => { if (!exists(needStr(a[0]))) fail(E.FileNotFoundError, "[Errno 2] No such file or directory: '" + a[0] + "'"); return Date.now() / 1000; });
+            fn(pg, "getsize", 1, (a) => { const p = needStr(a[0]); if (!exists(p)) fail(E.FileNotFoundError, "[Errno 2] No such file or directory: '" + p + "'"); return BigInt(sizeOf(p) || 0); });
+            fn(pg, "getmtime", 1, (a) => { if (!exists(needStr(a[0]))) fail(E.FileNotFoundError, "[Errno 2] No such file or directory: '" + a[0] + "'"); return timeOf(a[0]); });
             pg.set("getctime", pg.get("getmtime")); pg.set("getatime", pg.get("getmtime"));
             fn(pg, "commonpath", 1, (a) => {
                 const parts = rt.drain(a[0]).map((p) => needStr(p).split("/"));
