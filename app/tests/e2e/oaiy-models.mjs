@@ -24,6 +24,7 @@ if (!executablePath) {
 // after the choice). The 27B is set to the eGPU, the 9B to the Mac. `idle`: they run no language model, and a model
 // chosen then is only chosen (as OAIY's studio does: it loads one on a change only while it runs one).
 const ON_CARD = 'qwen3.8-27b';
+let holdMacLoad = false;
 const engines = { default: 'qwen3.8-27b', card: 'qwen3.8-27b', state: 'ready', looks: 0, mac: null, macPending: null, macLooks: 0, down: false, idle: false };
 const chats = [];
 const asked = [];
@@ -37,7 +38,7 @@ const network = { chosen: false, chosenAt: 0, lag: 0, model: 'Qwen3.8-Flash-Next
 
 function discovery(origin) {
   if (engines.state === 'starting' && ++engines.looks >= 2) engines.state = 'ready';
-  if (engines.macPending && ++engines.macLooks >= 2) {
+  if (engines.macPending && ++engines.macLooks >= 2 && !holdMacLoad) {
     engines.mac = engines.macPending;
     engines.macPending = null;
   }
@@ -253,15 +254,21 @@ const contextSaid = (p = page) => p.$eval('.context-pop', (l) => l.textContent);
   });
 
   await check("choosing a Mac's model chooses it in Engines, through the desktop: it loads on the Mac (the menu says so), the card lets go, and chats are answered by it", async () => {
-    await page.select('select.model.pick', 'qwen3.5-9b');
+    // Background discovery can poll twice before the test observes the loading state on a busy machine.
+    // Hold the fake model until both the label and the state have been checked.
+    holdMacLoad = true;
+    try {
+      await page.select('select.model.pick', 'qwen3.5-9b');
+      await shown(page, 'qwen3.5-9b · Mac · loading…');
+      expect((await menu('model')).state === 'starting', JSON.stringify(await menu('model')));
+    } finally {
+      holdMacLoad = false;
+    }
     await page.waitForFunction(() => document.querySelector('.chat-log')?.textContent.includes("OAIY's engine now runs qwen3.5-9b, on this Mac"), { timeout: 10_000 });
     expect(await page.$eval('.chat-log', (l) => l.textContent.includes('the eGPU lets go of its model')), 'the card letting go is not said');
     const put = asked.find((a) => a.url === '/api/engines/defaults');
     expect(put && put.auth === 'Bearer desktop-token' && put.body.group === 'llm' && put.body.model === 'qwen3.5-9b', JSON.stringify(asked));
     expect(!asked.some((a) => a.url === '/api/engines/egpu'), 'the eGPU was set apart from the choice');
-    // (the Mac says only whether it holds it: loading until it does, then ready, and said)
-    await shown(page, 'qwen3.5-9b · Mac · loading…');
-    expect((await menu('model')).state === 'starting', JSON.stringify(await menu('model')));
     await shown(page, 'qwen3.5-9b · Mac · ready');
     await page.waitForFunction(() => document.querySelector('.chat-log')?.textContent.includes('qwen3.5-9b is loaded on this Mac.'), { timeout: 10_000 });
     const m = await menu('model');

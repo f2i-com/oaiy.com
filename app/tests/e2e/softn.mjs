@@ -92,15 +92,18 @@ async function waitStatus(page, pattern, label) {
 }
 /** Run `action`, then wait for the preview to finish a new render (live or error). */
 async function afterRender(page, action, label) {
-  const before = await page.$eval('.preview-status', (e) => e.textContent);
-  await action();
+  // Two renders within one second can have identical timestamps. setStatus replaces the text node on each render.
+  const before = await page.evaluateHandle(() => document.querySelector('.preview-status')?.firstChild);
   try {
-    await page.waitForFunction((b) => {
-      const t = document.querySelector('.preview-status')?.textContent ?? '';
-      return t !== b && /live|error/.test(t);
-    }, { timeout: 40_000 }, before);
-  } catch {
-    throw new Error(`${label}: no new render; the status stayed "${await page.$eval('.preview-status', (e) => e.textContent)}"`);
+    await action();
+    await page.waitForFunction((previous) => {
+      const status = document.querySelector('.preview-status');
+      return status?.firstChild !== previous && /live|error/.test(status?.textContent ?? '');
+    }, { timeout: 40_000 }, before).catch(async () => {
+      throw new Error(`${label}: no new render; the status stayed "${await page.$eval('.preview-status', (e) => e.textContent)}"`);
+    });
+  } finally {
+    await before.dispose();
   }
   return page.$eval('.preview-status', (e) => e.textContent);
 }
