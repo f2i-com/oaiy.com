@@ -1,0 +1,231 @@
+{
+  "groups": [
+    {
+      "id": "avatar",
+      "name": "Avatars",
+      "about": "Live audio-driven video avatars with zero-GPU full-frame browser packs and synced streaming."
+    }
+  ],
+  "models": [
+    {
+      "id": "vidu-s3-avatar-mini-int4",
+      "group": "avatar",
+      "name": "Vidu-S3 Avatar Mini (4-bit quantized)",
+      "about": "Real-time 24 fps audio-driven talking avatar (Vidu-S3 Avatar Mini W4A16 INT4 backbone + INT4 T5Gemma-9B + Wan2.2/LightVAE + DAC + Wav2Vec2). Ungated, streams live synced video+audio to OAIY and SoftN apps in ~13 GB VRAM.",
+      "license": "Vidu-S3 Community License; Gemma Terms of Use",
+      "size_gb": 24.8,
+      "vram_gb": 16,
+      "recommended": true,
+      "parts": [
+        {
+          "repo": "locraftapp/vidu-s3-avatar-mini-int4",
+          "include": [
+            "avatar-mini-int4.json",
+            "LICENSE",
+            "NOTICE",
+            "README.md",
+            "diffusion_models/vidu_s3_avatar_mini_backbone_int4.*",
+            "text_encoders/vidu_s3_t5gemma_9b_int4/**",
+            "vae/vidu_s3_wan22_encoder_bf16.safetensors",
+            "vae/vidu_s3_lightvae_decoder_pruned.*",
+            "vae/vidu_s3_avatar_dac_fp32.*",
+            "vae/*.LICENSE*",
+            "vae/*.NOTICE",
+            "audio_encoders/vidu_s3_wav2vec2_base_960h/**"
+          ],
+          "into": "Vidu-S3-Avatar-Mini-INT4"
+        }
+      ],
+      "add": ["Vidu-S3-Avatar-Mini-INT4/avatar-mini-int4.json"]
+    },
+    {
+      "id": "vidu-s3-avatar-mini-int4-hd",
+      "group": "avatar",
+      "name": "Vidu-S3 Avatar Mini (4-bit + 2x HD Refiner)",
+      "about": "Adds the INT8 2x latent refiner on top of Vidu-S3 Avatar Mini INT4 for crisp 960x576 HD streaming avatars (~24 GB VRAM; ideal for a 32 GB RTX 5090).",
+      "license": "Vidu-S3 Community License; Gemma Terms of Use",
+      "size_gb": 41.6,
+      "vram_gb": 24,
+      "parts": [
+        {
+          "repo": "locraftapp/vidu-s3-avatar-mini-int4",
+          "include": [
+            "avatar-mini-int4.json",
+            "LICENSE",
+            "NOTICE",
+            "README.md",
+            "diffusion_models/vidu_s3_avatar_mini_backbone_int4.*",
+            "diffusion_models/vidu_s3_avatar_refiner_int8.*",
+            "text_encoders/vidu_s3_t5gemma_9b_int4/**",
+            "vae/vidu_s3_wan22_encoder_bf16.safetensors",
+            "vae/vidu_s3_lightvae_decoder_pruned.*",
+            "vae/vidu_s3_avatar_dac_fp32.*",
+            "vae/*.LICENSE*",
+            "vae/*.NOTICE",
+            "audio_encoders/vidu_s3_wav2vec2_base_960h/**"
+          ],
+          "into": "Vidu-S3-Avatar-Mini-INT4"
+        }
+      ],
+      "add": ["Vidu-S3-Avatar-Mini-INT4/avatar-mini-int4.json"]
+    },
+    {
+      "id": "vidu-s3-avatar-mini-int8",
+      "group": "avatar",
+      "name": "Vidu-S3 Avatar Mini (Official GensPI 8-bit)",
+      "about": "Official GensPI/Vidu-S3 W8A8 INT8 quantized Avatar Mini backbone, LightVAE and DAC paired with ungated quantized T5Gemma-9B, Wan2.2 encoder and Wav2Vec2 (~22 GB VRAM).",
+      "license": "Vidu-S3 Community License; Gemma Terms of Use",
+      "size_gb": 33.9,
+      "vram_gb": 24,
+      "parts": [
+        {
+          "repo": "GensPI/Vidu-S3",
+          "include": [
+            "LICENSE",
+            "NOTICE",
+            "README.md",
+            "avatar-mini/model_index.json",
+            "avatar-mini/backbone/quantized/**",
+            "lightvae/**",
+            "audio_vae/**"
+          ],
+          "into": "Vidu-S3-Avatar-Mini-INT8"
+        },
+        {
+          "repo": "locraftapp/vidu-s3-avatar-mini-int4",
+          "include": [
+            "text_encoders/vidu_s3_t5gemma_9b_int4/**",
+            "vae/vidu_s3_wan22_encoder_bf16.safetensors",
+            "audio_encoders/vidu_s3_wav2vec2_base_960h/**"
+          ],
+          "into": "Vidu-S3-Avatar-Mini-INT8"
+        }
+      ],
+      "add": ["Vidu-S3-Avatar-Mini-INT8"]
+    },
+    {
+      "id": "longcat-video-avatar-q4_k_m",
+      "group": "avatar",
+      "name": "LongCat-Video-Avatar (Q4_K_M GGUF · 8 GB+ GPU)",
+      "about": "Compact Q4_K_M GGUF LongCat-Video-Avatar (MIT, ungated, 18.7 GB download): native Q4_K/Q6_K WebGPU DiT + 4–8 step DMD distill LoRA + FP16 KV caches + Whisper-Large-v3 + decoder-resident Wan 2.1 VAE + streaming Q4_K_M UMT5-XXL. Runs on 8 GB GPUs like RTX 3070 (≤ 7.5 GB peak VRAM via fast RAM-cached block streaming) or ~10 GB full-resident on 12 GB+ GPUs. Supports live streaming, Smart Idle, and 12-viseme Zero-GPU Avatar Packs.",
+      "license": "MIT",
+      "size_gb": 18.7,
+      "vram_gb": 8,
+      "parts": [
+        {
+          "repo": "vantagewithai/LongCat-Video-Avatar-1.5-GGUF-ComfyUI",
+          "include": ["LongCat-Avatar-15_comfy-Q4_K_M.gguf"],
+          "into": "LongCat-Video-Avatar-Q4_K_M"
+        },
+        {
+          "repo": "meituan-longcat/LongCat-Video-Avatar-1.5",
+          "include": ["lora/dmd_lora.safetensors", "base_model/config.json"],
+          "into": "LongCat-Video-Avatar-Q4_K_M"
+        },
+        {
+          "repo": "city96/umt5-xxl-encoder-gguf",
+          "include": ["umt5-xxl-encoder-Q4_K_M.gguf"],
+          "into": "LongCat-Video-Avatar-Q4_K_M"
+        },
+        {
+          "repo": "Comfy-Org/LongCat-Video-Avatar",
+          "include": [
+            "split_files/audio_encoders/whisper_large_v3_encoder_fp16.safetensors",
+            "split_files/vae/wan_2.1_vae.safetensors"
+          ],
+          "into": "LongCat-Video-Avatar-Q4_K_M"
+        },
+        {
+          "repo": "meituan-longcat/LongCat-Video",
+          "include": ["tokenizer/tokenizer.json"],
+          "into": "LongCat-Video-Avatar-Q4_K_M"
+        }
+      ],
+      "add": ["LongCat-Video-Avatar-Q4_K_M"]
+    },
+    {
+      "id": "longcat-video-avatar-1.6-int8",
+      "group": "avatar",
+      "name": "LongCat-Video-Avatar 1.6 (Official 8-bit Dual-LoRA)",
+      "about": "Meituan LongCat-Video-Avatar-1.6 (MIT, ungated): per-channel INT8 DiT (15.9 GB -> Q8_0) + 8-step Dual-LoRA (DMD loraA + OPSD loraB) + Whisper-Large-v3 audio encoder + shared LongCat-Video Wan 2.1 16-ch VAE & on-demand UMT5-XXL (~17.5 GB steady VRAM). Supports live streaming, Smart Idle, and 12-viseme Zero-GPU Avatar Packs.",
+      "license": "MIT",
+      "size_gb": 47.2,
+      "vram_gb": 24,
+      "parts": [
+        {
+          "repo": "meituan-longcat/LongCat-Video-Avatar-1.6",
+          "include": [
+            "README.md",
+            "config.json",
+            "model_index.json",
+            "base_model_int8/**",
+            "loraA/lora.safetensors",
+            "loraB/lora.safetensors",
+            "scheduler/**",
+            "whisper-large-v3/config.json",
+            "whisper-large-v3/preprocessor_config.json",
+            "whisper-large-v3/model.safetensors"
+          ],
+          "into": "LongCat-Video-Avatar-1.6-INT8"
+        },
+        {
+          "repo": "meituan-longcat/LongCat-Video",
+          "include": [
+            "vae/config.json",
+            "vae/diffusion_pytorch_model.safetensors",
+            "text_encoder/config.json",
+            "text_encoder/model.safetensors.index.json",
+            "text_encoder/model-*-of-*.safetensors",
+            "tokenizer/tokenizer.json",
+            "tokenizer/tokenizer_config.json",
+            "tokenizer/special_tokens_map.json"
+          ],
+          "into": "LongCat-Video-Avatar-1.6-INT8"
+        }
+      ],
+      "add": ["LongCat-Video-Avatar-1.6-INT8"]
+    },
+    {
+      "id": "longcat-video-avatar-1.6-bf16",
+      "group": "avatar",
+      "name": "LongCat-Video-Avatar 1.6 (Full BF16 Dual-LoRA)",
+      "about": "Meituan LongCat-Video-Avatar-1.6 full BF16 DiT + 8-step Dual-LoRA (loraA + loraB) + Whisper-Large-v3 + Wan 2.1 VAE & UMT5-XXL (MIT, ungated). Quantized on load to Q8_0 on WebGPU.",
+      "license": "MIT",
+      "size_gb": 60.5,
+      "vram_gb": 24,
+      "parts": [
+        {
+          "repo": "meituan-longcat/LongCat-Video-Avatar-1.6",
+          "include": [
+            "README.md",
+            "config.json",
+            "model_index.json",
+            "base_model/**",
+            "loraA/lora.safetensors",
+            "loraB/lora.safetensors",
+            "scheduler/**",
+            "whisper-large-v3/config.json",
+            "whisper-large-v3/preprocessor_config.json",
+            "whisper-large-v3/model.safetensors"
+          ],
+          "into": "LongCat-Video-Avatar-1.6-BF16"
+        },
+        {
+          "repo": "meituan-longcat/LongCat-Video",
+          "include": [
+            "vae/config.json",
+            "vae/diffusion_pytorch_model.safetensors",
+            "text_encoder/config.json",
+            "text_encoder/model.safetensors.index.json",
+            "text_encoder/model-*-of-*.safetensors",
+            "tokenizer/tokenizer.json",
+            "tokenizer/tokenizer_config.json",
+            "tokenizer/special_tokens_map.json"
+          ],
+          "into": "LongCat-Video-Avatar-1.6-BF16"
+        }
+      ],
+      "add": ["LongCat-Video-Avatar-1.6-BF16"]
+    }
+  ]
+}

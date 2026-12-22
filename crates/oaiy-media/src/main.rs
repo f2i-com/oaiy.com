@@ -42,6 +42,10 @@ fn run() -> candle_core::Result<()> {
     if args.first().is_some_and(|a| a == "--serve") {
         return serve();
     }
+    #[cfg(feature = "webgpu")]
+    if args.first().is_some_and(|a| a == "--serve-tts") {
+        return oaiy_media::tts::realtime::serve_tts();
+    }
     let bytes = match args.first().map(String::as_str) {
         Some("--stdin") => {
             let mut b = Vec::new();

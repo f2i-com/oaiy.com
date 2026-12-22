@@ -401,6 +401,54 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
+/// Vectorized `vec4<f32>` [`SILU_MUL_SPLIT`] on a 2D grid (`ff % 4 == 0`, `rows <= 65535`):
+/// eliminates per-element integer division/modulo and widens loads/stores 4x. `p[0]`: `ff / 4`, `rows`.
+pub(in crate::chain) const SILU_MUL_SPLIT4: &str = r#"
+@group(0) @binding(0) var<storage, read> x4: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read_write> y4: array<vec4<f32>>;
+@group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let ff4 = p[0].x;
+    let j = id.x;
+    let r = id.y;
+    if (j >= ff4 || r >= p[0].y) { return; }
+    let g = x4[r * 2u * ff4 + j];
+    y4[r * ff4 + j] = (g / (vec4<f32>(1.0) + exp(-g))) * x4[r * 2u * ff4 + ff4 + j];
+}
+"#;
+
+/// Fused SwiGLU (`silu(x[..ff]) * x[ff..]`) writing directly into tiled FP16 `X_F16_TILED` layout
+/// (`padded` rows a multiple of 128, `ff` a multiple of 32): each 256-thread workgroup covers 1 step
+/// (32 columns = 8 `vec4`s) × 32 rows so every global store is a contiguous 2,048-byte coalesced write
+/// and padding rows `rows..padded` are zeroed inline. `p[0]`: `[ff / 4, rows, padded, 0]`.
+pub(in crate::chain) const SILU_MUL_SPLIT_X16_ROWS4: &str = r#"
+@group(0) @binding(0) var<storage, read> x4: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read_write> q2: array<vec2<u32>>;
+@group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let ff4 = p[0].x;
+    let rows = p[0].y;
+    let padded = p[0].z;
+    let dr = li >> 3u;
+    let j4 = li & 7u;
+    let r = wg.y * 32u + dr;
+    let dst = (wg.x * padded + r) * 8u + j4;
+    if (r >= rows) {
+        q2[dst] = vec2<u32>(0u, 0u);
+        return;
+    }
+    let j = wg.x * 8u + j4;
+    let row_base = r * 2u * ff4;
+    let g = x4[row_base + j];
+    let v = (g / (vec4<f32>(1.0) + exp(-g))) * x4[row_base + ff4 + j];
+    q2[dst] = vec2<u32>(pack2x16float(v.xy), pack2x16float(v.zw));
+}
+"#;
+
 /// `y[r] = gelu_approx(x[r][..ff]) * x[r][ff..]` (the tanh approximation, as the CPU's) for each of `p[0].y` rows.
 pub(in crate::chain) const GELU_MUL_SPLIT: &str = r#"
 @compute @workgroup_size(256)

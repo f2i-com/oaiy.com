@@ -11,6 +11,8 @@ use crate::config;
 use crate::util::{bool_or, str_or};
 use oaiy_engine::json::Json;
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout};
+use std::sync::{Arc, Mutex};
 
 /// OpenAI's built-in voice names, as descriptions VoiceDesign can speak in.
 pub const STOCK_VOICES: [(&str, &str); 13] = [
@@ -376,6 +378,443 @@ pub fn convert_args(format: &str, speed: f64) -> Vec<String> {
     };
     args.extend(codec.iter().map(|s| s.to_string()));
     args
+}
+
+enum TtsWorkerErr {
+    Fatal(String),
+    Logic(String),
+}
+
+/// Persistent streaming Qwen3-TTS worker (`oaiy-media --serve-tts`) kept warm across
+/// `POST /v1/audio/speech` PCM streams so VoiceDesign prompts, saved voices, and cloned audio
+/// start streaming 24 kHz mono PCM in ~120-200 ms without stopping or reloading the LLM.
+struct TtsWorkerProc {
+    child: Child,
+    stdin: Arc<Mutex<ChildStdin>>,
+    stdout: std::io::BufReader<ChildStdout>,
+    worker_bin: PathBuf,
+    device: usize,
+}
+
+impl TtsWorkerProc {
+    fn spawn(bin: &Path, device: usize, log: &std::sync::Arc<crate::util::LogRing>) -> Result<Self, String> {
+        use std::io::BufRead as _;
+        use std::process::Stdio;
+        let mut cmd = oaiy_host_env::command(bin);
+        cmd.arg("--serve-tts")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("could not launch streaming TTS worker ({}): {e}", bin.display()))?;
+        let stdin = std::sync::Arc::new(std::sync::Mutex::new(
+            child.stdin.take().ok_or("streaming TTS worker stdin unavailable")?,
+        ));
+        let stdout = std::io::BufReader::new(
+            child.stdout.take().ok_or("streaming TTS worker stdout unavailable")?,
+        );
+        if let Some(stderr) = child.stderr.take() {
+            let log = std::sync::Arc::clone(log);
+            let _ = std::thread::Builder::new()
+                .name("speech-tts-stderr".into())
+                .spawn(move || {
+                    for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+                        let t = line.trim();
+                        if !t.is_empty() {
+                            log.push(format!("speech tts: {t}"));
+                        }
+                    }
+                });
+        }
+        Ok(Self {
+            child,
+            stdin,
+            stdout,
+            worker_bin: bin.to_path_buf(),
+            device,
+        })
+    }
+
+    fn write_cmd(&self, cmd: &Json) -> Result<(), TtsWorkerErr> {
+        use std::io::Write as _;
+        let line = cmd.to_json();
+        let mut stdin = self.stdin.lock().unwrap_or_else(|p| p.into_inner());
+        stdin
+            .write_all(line.as_bytes())
+            .and_then(|()| stdin.write_all(b"\n"))
+            .and_then(|()| stdin.flush())
+            .map_err(|e| TtsWorkerErr::Fatal(format!("streaming TTS worker write failed: {e}")))
+    }
+
+    fn send_cancel(&self, req_id: u64) {
+        let cmd = if req_id != 0 {
+            Json::obj([("op", Json::str("cancel")), ("req_id", Json::Int(req_id as i64))])
+        } else {
+            Json::obj([("op", Json::str("cancel"))])
+        };
+        let _ = self.write_cmd(&cmd);
+    }
+
+    fn stream_speak(
+        &mut self,
+        cmd: &Json,
+        req_id: u64,
+        mut on_pcm_24k_mono: impl FnMut(&[u8]) -> bool,
+    ) -> Result<Json, TtsWorkerErr> {
+        use std::io::BufRead as _;
+        self.write_cmd(cmd)?;
+        let mut cancelled = false;
+        loop {
+            let mut resp = String::new();
+            let n = self
+                .stdout
+                .read_line(&mut resp)
+                .map_err(|e| TtsWorkerErr::Fatal(format!("streaming TTS worker read failed: {e}")))?;
+            if n == 0 {
+                return Err(TtsWorkerErr::Fatal("streaming TTS worker exited unexpectedly".into()));
+            }
+            let j = Json::parse(resp.as_bytes())
+                .map_err(|e| TtsWorkerErr::Fatal(format!("streaming TTS worker invalid JSON: {e}")))?;
+            match str_or(&j, "event", "") {
+                "chunk" => {
+                    if !cancelled {
+                        if let Some(b64) = j.get("pcm_i16_24k_mono_b64").and_then(Json::as_str) {
+                            if let Ok(bytes) = crate::util::base64_decode(b64) {
+                                if !on_pcm_24k_mono(&bytes) {
+                                    cancelled = true;
+                                    self.send_cancel(req_id);
+                                }
+                            }
+                        }
+                    }
+                }
+                "done" => return Ok(j),
+                "error" => {
+                    return Err(TtsWorkerErr::Logic(
+                        str_or(&j, "error", "streaming TTS failed").to_string(),
+                    ));
+                }
+                _ => {
+                    if j.get("ok").and_then(Json::as_bool) == Some(true) {
+                        return Ok(j);
+                    }
+                    if let Some(e) = j.get("error").and_then(Json::as_str) {
+                        return Err(TtsWorkerErr::Logic(e.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    fn kill(mut self) {
+        use std::io::Write as _;
+        if let Ok(mut stdin) = self.stdin.lock() {
+            let _ = stdin.write_all(b"{\"op\":\"cancel\"}\n{\"op\":\"unload\"}\n");
+            let _ = stdin.flush();
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Extract raw base64 and file extension from a `data:audio/...;base64,...` URI (or raw base64).
+fn split_audio_data_url(raw: &str) -> (&str, &'static str) {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("data:") {
+        if let Some((head, b64)) = rest.split_once(";base64,") {
+            let h = head.to_ascii_lowercase();
+            let ext = if h.contains("mpeg") || h.contains("mp3") {
+                "mp3"
+            } else if h.contains("ogg") || h.contains("opus") {
+                "ogg"
+            } else if h.contains("flac") {
+                "flac"
+            } else if h.contains("mp4") || h.contains("m4a") || h.contains("aac") {
+                "m4a"
+            } else if h.contains("webm") {
+                "webm"
+            } else {
+                "wav"
+            };
+            return (b64.trim(), ext);
+        }
+    }
+    (trimmed, "wav")
+}
+
+/// Supervises the warm persistent `oaiy-media --serve-tts` subprocess for real-time streaming
+/// 24 kHz PCM speech synthesis on `POST /v1/audio/speech`.
+pub struct TtsStreamManager {
+    worker: std::sync::Mutex<Option<TtsWorkerProc>>,
+    cancel_stdin: std::sync::Mutex<Option<std::sync::Arc<std::sync::Mutex<ChildStdin>>>>,
+    req_seq: std::sync::atomic::AtomicU64,
+    log: std::sync::Arc<crate::util::LogRing>,
+}
+
+impl TtsStreamManager {
+    pub fn new(log: std::sync::Arc<crate::util::LogRing>) -> Self {
+        Self {
+            worker: std::sync::Mutex::new(None),
+            cancel_stdin: std::sync::Mutex::new(None),
+            req_seq: std::sync::atomic::AtomicU64::new(0),
+            log,
+        }
+    }
+
+    /// Out-of-band cancel signal for any active streaming utterance.
+    pub fn cancel_active(&self) {
+        use std::io::Write as _;
+        if let Some(stdin) = self.cancel_stdin.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+            if let Ok(mut s) = stdin.lock() {
+                let _ = s.write_all(b"{\"op\":\"cancel\"}\n");
+                let _ = s.flush();
+            }
+        }
+    }
+
+    /// Stop the warm streaming TTS worker and release its GPU memory.
+    pub fn shutdown(&self) {
+        self.cancel_active();
+        *self.cancel_stdin.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        if let Some(w) = self.worker.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            w.kill();
+        }
+    }
+
+    /// Release an idle warm streaming TTS worker if it shares `device` with a starting media job.
+    pub fn release_if_idle_on_device(&self, device: usize) -> bool {
+        if let Ok(mut guard) = self.worker.try_lock() {
+            if guard.as_ref().is_some_and(|w| w.device == device) {
+                if let Some(w) = guard.take() {
+                    *self.cancel_stdin.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                    self.log.push(format!(
+                        "speech tts: releasing idle worker on GPU {device} to free VRAM for a media job"
+                    ));
+                    w.kill();
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Stream real-time 24 kHz mono signed-16-bit LE PCM from `oaiy-media --serve-tts`, calling
+    /// `on_pcm_24k_mono(&bytes)` as each codec chunk arrives (~120-200 ms first audio). Returning
+    /// `false` from the callback immediately sends an out-of-band `{"op":"cancel"}`.
+    ///
+    /// Returns `None` if the configured speech model is not Qwen3-TTS (e.g. Breeze TTS 2).
+    pub fn stream_qwen_tts_pcm(
+        &self,
+        studio: &std::sync::Arc<crate::Studio>,
+        body: &Json,
+        text: &str,
+        on_pcm_24k_mono: impl FnMut(&[u8]) -> bool,
+    ) -> Option<Result<Json, (u16, String)>> {
+        use std::sync::atomic::Ordering;
+        let cfg = studio.config();
+        let media = cfg.get("media")?;
+        let speech = media.get("speech").filter(|s| bool_or(s, "enabled", true))?;
+        let mut pick_fields = Vec::new();
+        if let Some(sm) = body
+            .get("speech_model")
+            .or_else(|| body.get("model"))
+            .and_then(Json::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            pick_fields.push(("model".to_string(), Json::str(sm)));
+        }
+        let (_, model) = crate::media::pick_model(speech, &Json::Obj(pick_fields), "speech").ok()?;
+        // Only Qwen3-TTS (`base` / `design` folders rather than `breeze`) uses `--serve-tts`.
+        if !str_or(model, "breeze", "").trim().is_empty() {
+            return None;
+        }
+        let design_dir = str_or(model, "design", "").trim();
+        let base_dir = str_or(model, "base", "").trim();
+        if design_dir.is_empty() && base_dir.is_empty() {
+            return None;
+        }
+
+        let worker_bin = config::program(&studio.root, str_or(media, "worker", "oaiy-media"));
+        let ffmpeg = config::program(
+            &studio.root,
+            media.get("video").map_or("ffmpeg", |v| str_or(v, "ffmpeg", "ffmpeg")),
+        );
+        let device = model
+            .get("device")
+            .and_then(Json::as_i64)
+            .or_else(|| speech.get("device").and_then(Json::as_i64))
+            .unwrap_or_else(|| crate::util::int_or(media, "device", 0))
+            .max(0) as usize;
+        let lang = body
+            .get("language")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("auto")
+            .to_lowercase();
+        let req_seed = body
+            .get("seed")
+            .and_then(Json::as_i64)
+            .unwrap_or_else(|| (crate::util::now_millis() % 2_147_483_647) as i64)
+            .max(0);
+
+        let voice_audio_raw = body
+            .get("voice_audio")
+            .or_else(|| body.get("clone_audio"))
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let voice_ref_text = body
+            .get("voice_ref_text")
+            .or_else(|| body.get("clone_transcript"))
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let instructions = body
+            .get("instructions")
+            .or_else(|| body.get("voice_prompt"))
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let asked_voice = voice_name(body);
+
+        let req_id = self.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut cmd_fields: Vec<(String, Json)> = vec![
+            ("op".into(), Json::str("speak")),
+            ("req_id".into(), Json::Int(req_id as i64)),
+            ("device".into(), Json::Int(device as i64)),
+            ("ffmpeg".into(), Json::str(ffmpeg.to_string_lossy().into_owned())),
+            ("text".into(), Json::str(text)),
+            ("language".into(), Json::str(&lang)),
+            ("seed".into(), Json::Int(req_seed)),
+        ];
+        let voice_mode: &str;
+
+        if let Some(raw_audio) = voice_audio_raw {
+            if base_dir.is_empty() {
+                return Some(Err((
+                    400,
+                    "voice cloning from an uploaded audio file requires the Qwen3-TTS Base model folder".into(),
+                )));
+            }
+            let (b64, ext) = split_audio_data_url(raw_audio);
+            let resolved_base = config::resolve(&studio.root, base_dir);
+            cmd_fields.push(("model_dir".into(), Json::str(resolved_base.to_string_lossy().into_owned())));
+            cmd_fields.push(("voice_audio_b64".into(), Json::str(b64)));
+            cmd_fields.push(("voice_audio_ext".into(), Json::str(ext)));
+            if !voice_ref_text.is_empty() {
+                cmd_fields.push(("voice_ref_text".into(), Json::str(voice_ref_text)));
+                voice_mode = "clone_icl";
+            } else {
+                voice_mode = "clone_xvector";
+            }
+        } else {
+            let vdir = voices_dir(&cfg, &studio.root);
+            let saved_path = asked_voice
+                .as_deref()
+                .filter(|n| valid_name(n))
+                .map(|n| voice_file(&vdir, n))
+                .filter(|p| p.is_file());
+            if let Some(vp) = saved_path {
+                if base_dir.is_empty() {
+                    return Some(Err((
+                        400,
+                        "saved voices require the Qwen3-TTS Base model folder".into(),
+                    )));
+                }
+                let resolved_base = config::resolve(&studio.root, base_dir);
+                cmd_fields.push(("model_dir".into(), Json::str(resolved_base.to_string_lossy().into_owned())));
+                cmd_fields.push(("voice_file".into(), Json::str(vp.to_string_lossy().into_owned())));
+                voice_mode = "saved_voice";
+            } else {
+                if design_dir.is_empty() {
+                    return Some(Err((
+                        400,
+                        "described/prompted voices require the Qwen3-TTS VoiceDesign model folder".into(),
+                    )));
+                }
+                let stock = asked_voice
+                    .as_deref()
+                    .map(str::to_lowercase)
+                    .and_then(|n| STOCK_VOICES.iter().find(|(k, _)| *k == n).map(|(_, d)| *d));
+                let desc = instructions.or(stock).unwrap_or(STOCK_VOICES[0].1);
+                let resolved_design = config::resolve(&studio.root, design_dir);
+                cmd_fields.push(("model_dir".into(), Json::str(resolved_design.to_string_lossy().into_owned())));
+                cmd_fields.push(("instructions".into(), Json::str(desc)));
+                voice_mode = if instructions.is_some() { "prompt_design" } else { "stock_voice" };
+            }
+        }
+        let cmd = Json::Obj(cmd_fields);
+
+        let mut tts_guard = self.worker.lock().unwrap_or_else(|p| p.into_inner());
+        let respawn = match tts_guard.as_ref() {
+            Some(w) => w.worker_bin != worker_bin || w.device != device,
+            None => true,
+        };
+        let was_reused = !respawn;
+        if respawn {
+            if let Some(old) = tts_guard.take() {
+                *self.cancel_stdin.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                old.kill();
+            }
+            match TtsWorkerProc::spawn(&worker_bin, device, &self.log) {
+                Ok(w) => {
+                    *self.cancel_stdin.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::sync::Arc::clone(&w.stdin));
+                    *tts_guard = Some(w);
+                }
+                Err(e) => return Some(Err((500, e))),
+            }
+        }
+
+        let mut received_any = false;
+        let mut on_pcm = on_pcm_24k_mono;
+        let mut result = {
+            let worker = tts_guard.as_mut().expect("spawned above");
+            worker.stream_speak(&cmd, req_id, |pcm| {
+                received_any = true;
+                on_pcm(pcm)
+            })
+        };
+        // If a cached persistent TTS worker pipe died before emitting any audio, transparently
+        // respawn and retry once so real-time PCM streams never silently fail.
+        if was_reused && !received_any && matches!(result, Err(TtsWorkerErr::Fatal(_))) {
+            *self.cancel_stdin.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            if let Some(dead) = tts_guard.take() {
+                dead.kill();
+            }
+            if let Ok(w) = TtsWorkerProc::spawn(&worker_bin, device, &self.log) {
+                *self.cancel_stdin.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::sync::Arc::clone(&w.stdin));
+                *tts_guard = Some(w);
+                let worker = tts_guard.as_mut().expect("respawned above");
+                result = worker.stream_speak(&cmd, req_id, |pcm| on_pcm(pcm));
+            }
+        }
+        let done_json = match result {
+            Ok(j) => j,
+            Err(TtsWorkerErr::Logic(msg)) => return Some(Err((400, msg))),
+            Err(TtsWorkerErr::Fatal(msg)) => {
+                *self.cancel_stdin.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                if let Some(dead) = tts_guard.take() {
+                    dead.kill();
+                }
+                return Some(Err((500, msg)));
+            }
+        };
+
+        Some(Ok(Json::obj([
+            ("voice_mode", Json::str(voice_mode)),
+            ("cancelled", Json::Bool(bool_or(&done_json, "cancelled", false))),
+            ("audio_seconds", done_json.get("audio_seconds").cloned().unwrap_or(Json::Num(0.0))),
+            ("first_chunk_ms", Json::Int(crate::util::int_or(&done_json, "first_chunk_ms", 0))),
+            ("tts_ms", Json::Int(crate::util::int_or(&done_json, "total_ms", 0))),
+        ])))
+    }
 }
 
 #[cfg(test)]

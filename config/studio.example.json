@@ -9,7 +9,7 @@
     "port": 8080,
     "api_key": "",
     "public_url": "",
-    "routes_version": 8,
+    "routes_version": 9,
     "routes": [
       {
         "path": "/v1/chat/completions",

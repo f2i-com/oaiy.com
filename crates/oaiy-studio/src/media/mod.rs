@@ -1906,6 +1906,9 @@ fn progress_of(kind: Kind, n: usize, e: &Json) -> Option<(f64, String)> {
         (Kind::Video, "decoding") if i("total") > 0.0 => 82.0 + 10.0 * (i("step") / i("total")).clamp(0.0, 1.0),
         (Kind::Video, "decoding_audio") if i("total") > 0.0 => 92.0 + 4.0 * (i("step") / i("total")).clamp(0.0, 1.0),
         (Kind::Video, "encoding_video") if i("total") > 0.0 => 96.0 + 3.0 * (i("step") / i("total")).clamp(0.0, 1.0),
+        (Kind::Video, "loading") => 5.0,
+        (Kind::Video, "loaded") => 15.0,
+        (Kind::Video, "generating") if i("chunks") > 0.0 => 15.0 + 82.0 * (i("chunk") / i("chunks")).clamp(0.0, 1.0),
         // Speech to follow comes first, then its reading.
         (Kind::Video, "speaking") if i("total") > 0.0 => 1.0 + 3.0 * (1.0 - (-3.0 * i("current") / i("total")).exp()),
         (Kind::Video, "decoding_speech" | "reading_soundtrack") => 4.0,
@@ -2637,7 +2640,9 @@ impl Media {
                 studio.llm.set_paused(true);
             }
         }
+        // Release idle unloadable inference plugins and idle streaming TTS worker if sharing this GPU.
         studio.plugins.unload_all_unloadable("media job starting on shared GPU");
+        studio.tts_stream.release_if_idle_on_device(device.max(0) as usize);
         self.update(&job.id, |j| j.device = Some(format!("gpu{device}")));
         let result = if job.cancel.load(Ordering::Relaxed) {
             Err("cancelled".into())

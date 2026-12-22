@@ -44,6 +44,7 @@ for what OAIY is and how to build it.
 | [IMAGE_FLOW.md](IMAGE_FLOW.md) | A flow that makes a picture (MOSS-Image), edits it (FLUX 3 Klein) and has a vision model check it, from the editor, the chat or another program, the engines loading and letting go of each model; its benchmark. |
 | [SDXL.md](SDXL.md) | SDXL 1.0 checkpoints (and derivatives) in the media worker. |
 | [LTX_VIDEO.md](LTX_VIDEO.md) | Video from text or a picture with LTX, with its soundtrack. |
+| [AVATAR.md](AVATAR.md) | Avatar plugin, LongCat and Vidu-S3 generation, client-side phoneme frame playback and TTS.computer voice. |
 | [SPEECH.md](SPEECH.md) | Speech with Qwen3-TTS and Breeze TTS 2, saved voices, and the real-time voice used on calls. |
 | [MUSIC.md](MUSIC.md) | Songs with vocals from lyrics and a description, with MiniMax Music 3. |
 | [SOUND.md](SOUND.md) | Sound effects from a description, with MOSS-SoundEffect. |

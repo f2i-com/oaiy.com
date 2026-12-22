@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "oaiy-avatar-plugin",
+    "oaiy-avatar-worker",
+]
+
+[workspace.package]
+edition = "2021"
+license = "Apache-2.0"
+
+[profile.release]
+codegen-units = 1
+
+# The calibration test runs both real neural voices. Keep its CPU kernels optimized.
+[profile.test.package.tts]
+opt-level = 3

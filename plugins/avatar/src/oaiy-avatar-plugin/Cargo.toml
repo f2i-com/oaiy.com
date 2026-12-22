@@ -1,0 +1,13 @@
+[package]
+name = "oaiy-avatar-plugin"
+version = "0.2.0"
+edition.workspace = true
+license.workspace = true
+description = "Standalone OAIY schemaVersion 5 plugin hosting Vidu-S3 & LongCat live streaming avatars, Full-Frame Browser Avatar Packs (OAIYAVP4), Smart Idle, and real-time TTS lip-sync"
+
+# Strictly std-only (plus zero-dep pure-Rust tts.computer v1.6.0 for ground-truth phoneme calibration),
+# completely independent of oaiy-studio core.
+[dependencies]
+oaiy-engine = { path = "../../../../crates/oaiy-engine" }
+oaiy-host-env = { path = "../../../../crates/oaiy-host-env" }
+tts = { git = "https://github.com/f2i-com/tts", tag = "v1.6.0" }

@@ -13,6 +13,52 @@ use tokio::sync::mpsc;
 use super::audio::{self, Resampler};
 use crate::services::registry::RegistryHandle;
 
+/// The voice model can turn 0491570006 into a quantity, dropping digits and
+/// saying "thousand". Spell out English phone readbacks for synthesis only.
+/// Keep the original digits in the agent's history and in Aokie's transcript.
+fn speech_input(text: &str) -> std::borrow::Cow<'_, str> {
+    static PHONE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)\b((?:(?:call[ -]?back|mobile|contact|phone|telephone|cell)(?: (?:phone|mobile))?(?: number)?|",
+            r"(?:your|the) number|(?:call|reach) (?:you|me)(?: back)?)",
+            r"(?: is| as| at| on|'s|’s)?[ ,:\-]+)",
+            r"(\+?\(?[0-9](?:[ ()\-]*[0-9]){7,})\b"
+        )).expect("valid phone readback pattern")
+    });
+    const DIGITS: [&str; 10] = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"];
+    PHONE.replace_all(text, |m: &regex::Captures<'_>| {
+        let digits: Vec<_> = m[2].bytes().filter(u8::is_ascii_digit).collect();
+        if digits.len() > 15 {
+            return m[0].to_owned();
+        }
+        let mut words = m[1].to_owned();
+        if m[2].starts_with('+') {
+            words.push_str("plus ");
+        }
+        // Short groups avoid a run of zeros being merged. Ten digits use 4-3-3.
+        for (i, d) in digits.iter().enumerate() {
+            if i != 0 {
+                words.push_str(if i >= 2 && (digits.len() - i) % 3 == 0 { ", " } else { " " });
+            }
+            words.push_str(DIGITS[(d - b'0') as usize]);
+        }
+        words
+    })
+}
+
+#[test]
+fn phone_readback_preserves_digits_and_order_details() {
+    for number in ["0491570006", "0491 570 006", "0491-570-006"] {
+        let line = format!("3 pizzas at 6:30 pm, callback number {number}. Total $66.00.");
+        assert_eq!(speech_input(&line), "3 pizzas at 6:30 pm, callback number zero four nine one, five seven zero, zero zero six. Total $66.00.");
+    }
+    assert_eq!(speech_input("Call you back on +61 491 570 006?"),
+               "Call you back on plus six one, four nine one, five seven zero, zero zero six?");
+    for line in ["Order 0491570006.", "2 garlic breads at $7.50.", "Your number is 12.", "Callback number: 1234567890123456."] {
+        assert_eq!(speech_input(line), line);
+    }
+}
+
 /// One process serves both: speech-to-text and text-to-speech.
 pub const STT_SERVICE: &str = "oaiy-voice";
 pub const TTS_SERVICE: &str = "oaiy-voice";
@@ -314,7 +360,7 @@ impl Engines {
     /// Answers with what the server said of it (`prepared`, and where it was made, its `likeness` and `seed`).
     pub async fn prepare(&self, text: &str, voice: Option<&str>) -> Result<serde_json::Value, String> {
         let t = self.target(TTS_SERVICE).await?;
-        let mut body = serde_json::json!({ "input": text, "response_format": "pcm", "prepare": true });
+        let mut body = serde_json::json!({ "input": speech_input(text), "response_format": "pcm", "prepare": true });
         if let Some(v) = voice {
             body["voice"] = serde_json::Value::String(self.voice_at(&t, v).await);
         }
@@ -330,7 +376,7 @@ impl Engines {
     /// until done or `out` is closed (the item was cancelled).
     pub async fn speak(&self, text: &str, voice: Option<&str>, out: &mpsc::Sender<Vec<i16>>) -> Result<(), String> {
         let t = self.target(TTS_SERVICE).await?;
-        let mut body = serde_json::json!({ "input": text, "response_format": "pcm" });
+        let mut body = serde_json::json!({ "input": speech_input(text), "response_format": "pcm" });
         if let Some(v) = voice {
             body["voice"] = serde_json::Value::String(self.voice_at(&t, v).await);
         }

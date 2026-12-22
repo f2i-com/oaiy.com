@@ -342,6 +342,40 @@ impl WgpuTalker {
         Ok((rows, trailing))
     }
 
+    /// X-vector-only voice cloning prefill (no reference transcript or ref_codes required):
+    /// injects `speaker` embedding into the codec prefix, then feeds `text_ids` over `CODEC_PAD`
+    /// followed by `CODEC_BOS`. Enables instant zero-shot cloning from any uploaded audio clip.
+    pub fn prefill_xvector(&mut self, text_ids: &[u32], speaker: &[f32], language: Option<u32>) -> Result<Vec<f32>> {
+        let h = self.hidden;
+        if speaker.len() != h {
+            candle_core::bail!(
+                "this voice's speaker embedding has {} values but this model takes {h}: it was made with another Qwen3-TTS size",
+                speaker.len()
+            );
+        }
+        let mut rows = self.text(&[IM_START, ASSISTANT, NEWLINE])?;
+        let prefix: Vec<u32> = match language {
+            Some(l) => vec![CODEC_THINK, CODEC_THINK_BOS, l, CODEC_THINK_EOS],
+            None => vec![CODEC_NOTHINK, CODEC_THINK_BOS, CODEC_THINK_EOS],
+        };
+        let specials = self.text(&[TTS_PAD, TTS_BOS, TTS_EOS])?;
+        let (pad, bos, eos) = (&specials[..h], &specials[h..2 * h], &specials[2 * h..]);
+        let mut codec_side = self.codec(&prefix)?;
+        codec_side.extend_from_slice(speaker);
+        codec_side.extend(self.codec(&[CODEC_PAD])?);
+        let n = codec_side.len() / h;
+        for (i, c) in codec_side.chunks(h).enumerate() {
+            let t = if i + 1 < n { pad } else { bos };
+            rows.extend(t.iter().zip(c).map(|(a, b)| a + b));
+        }
+        let mut words = self.text(text_ids)?;
+        words.extend_from_slice(eos);
+        let pads = self.codec(&vec![CODEC_PAD; text_ids.len() + 1])?;
+        rows.extend(words.iter().zip(&pads).map(|(a, b)| a + b));
+        rows.extend(pad.iter().zip(self.codec(&[CODEC_BOS])?).map(|(a, b)| a + b));
+        Ok(rows)
+    }
+
     /// Every frame until the codec's end (or `max_frames`), as [`oaiy_tts::talker::Talker::frames`] on the host's draws.
     pub fn frames(&mut self, prefill: &[f32], trailing: Option<Vec<f32>>, sampling: Sampling, max_frames: usize, mut progress: impl FnMut(usize)) -> Result<Vec<[u32; 16]>> {
         let mut frames = Vec::new();
