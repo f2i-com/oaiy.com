@@ -79,7 +79,7 @@ fn safe_attachment_disposition(raw: &str) -> Option<&str> {
 }
 
 /// Write the head of a chunked response with extra security/disposition headers.
-fn start_chunked_head(w: &mut TcpStream, status: u16, content_type: &str, extra: &[(&str, &str)]) -> io::Result<()> {
+pub(super) fn start_chunked_head(w: &mut TcpStream, status: u16, content_type: &str, extra: &[(&str, &str)]) -> io::Result<()> {
     let valid = |s: &str| !s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0);
     if !valid(content_type) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid stream Content-Type header"));

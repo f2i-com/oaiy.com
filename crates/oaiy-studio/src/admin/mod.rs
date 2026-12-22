@@ -1027,6 +1027,14 @@ mod tests {
         assert!(!PAGE.contains("data-job=\"${j.id}\""), "ui.html must escape job IDs in gallery data attributes");
     }
 
+    /// The Plugins page says what became of an install, not that every one runs, and follows the plugins while it is open.
+    #[test]
+    fn ui_plugins_page_says_what_an_install_came_to_and_follows_the_plugins() {
+        assert!(!PAGE.contains("live now"), "an installed plugin may not have started");
+        assert!(PAGE.contains("const [msg, problem] = installOutcome(data?.installed, data?.plugins);"), "the install's own answer says which plugins run");
+        assert!(PAGE.contains(r##"if ($("#v-plugins").classList.contains("on") && pluginRules !== null"##), "the page's poll draws the plugins too");
+    }
+
     #[test]
     fn ui_wave5_accessibility_and_polish_contracts() {
         assert!(PAGE.contains(".msg.assistant .body code"), "inline code inside assistant bubbles must have distinct contrast");

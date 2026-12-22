@@ -752,6 +752,8 @@ fn listen(host: &str, port: u16, what: &str) -> Result<(TcpListener, Option<Stri
 /// Connections served at once on each listener (each is a thread). Past them a few for a probe's one request
 /// ([`oaiy_engine::http::PROBE_SLOTS`]); one more is answered 503 and closed.
 const MAX_CONNECTIONS: usize = 128;
+/// How many of those turned away are kept open at most, for their clients to read the answer.
+const TURNED_AWAY: usize = 32;
 
 /// Whether a request is what a connection past the limit is kept for: on the control port a second launch looking for
 /// this one ([`running_at`]), on the gateway its health check.
@@ -781,6 +783,9 @@ fn serve(listener: TcpListener, studio: Arc<Studio>, admin: bool) {
     let listening = Arc::clone(&studio);
     let accepting = std::thread::spawn(move || {
         let mut pause = Duration::from_millis(5);
+        // The last few turned away for want of a slot. Closed with their request unread, their answer was lost with the
+        // connection (a reset): each is kept a little longer, for its client to read it.
+        let mut turned_away: std::collections::VecDeque<std::net::TcpStream> = std::collections::VecDeque::new();
         for conn in listener.incoming() {
             if studio.closed() {
                 break;
@@ -803,6 +808,11 @@ fn serve(listener: TcpListener, studio: Arc<Studio>, admin: bool) {
                 drop(counted);
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
                 let _ = oaiy_engine::http::respond(&mut stream, 503, "application/json", busy().as_bytes(), false);
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                turned_away.push_back(stream);
+                if turned_away.len() > TURNED_AWAY {
+                    turned_away.pop_front();
+                }
                 continue;
             };
             // (who is at the other end, for the control port: this computer's own clients connect over loopback)
@@ -1275,6 +1285,15 @@ pub fn launch_hosted(args: &Args, quiet: bool, host_pages: Option<HostPages>) ->
     serve(gw_listener, Arc::clone(&studio), false);
     // Load standalone schemaVersion 5 plugins once the gateway & UI listeners are up.
     studio.plugins.sync_local(&studio);
+    // (and one that ends by itself is started again; OAIY Desktop looks after its own)
+    if studio.host_pages.is_none() {
+        let watched = Arc::downgrade(&studio);
+        let _ = std::thread::Builder::new().name("plugins-watch".into()).spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let Some(studio) = watched.upgrade().filter(|s| !s.closed()) else { return };
+            studio.plugins.look_after(&studio, std::time::Instant::now());
+        });
+    }
 
     if !quiet {
         println!("oaiy-studio {}", env!("CARGO_PKG_VERSION"));
@@ -1706,7 +1725,8 @@ mod tests {
         let ask = |port: u16, request: &str| -> String {
             let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            write!(s, "{request}\r\nHost: 127.0.0.1:{port}\r\n\r\n").unwrap();
+            // (in one piece, as a client sends it)
+            s.write_all(format!("{request}\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes()).unwrap();
             let (mut got, mut buf) = (Vec::new(), [0u8; 8192]);
             // (to the connection's end: a probe's is closed after its answer)
             while let Ok(n) = s.read(&mut buf) {

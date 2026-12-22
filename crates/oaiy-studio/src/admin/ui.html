@@ -4555,72 +4555,93 @@ async function refresh() {
   try { keyed(state.media.jobs); renderState(); } catch (e) { console.error(e); }
   // (the eGPU's memory and load are the state's: shown as they come)
   if (sys && state?.egpu?.usage && $("#v-overview").classList.contains("on")) renderHardware();
+  // (one that stopped, or came back, is seen as it is while its page is open)
+  if ($("#v-plugins").classList.contains("on") && pluginRules !== null && Array.isArray(state?.plugins)) renderPlugins(state.plugins);
 }
 
 /* ---------- plugins ---------- */
+// What /api/plugins said of managing them here ({canManage}), null before it did; and what the list was last drawn from:
+// drawn again only when that changed, so a button about to be pressed and words being copied are left alone.
+let pluginRules = null, pluginsDrawn = "";
 async function refreshPlugins() {
-  const listEl = $("#plugins-list");
-  const countEl = $("#plugins-count");
-  if (!listEl) return;
   try {
     const res = await api("/api/plugins");
-    const items = Array.isArray(res?.plugins) ? res.plugins : [];
-    const canManage = res?.management_notice === null;
-    $("#plugin-install").hidden = !canManage;
+    pluginRules = {canManage: res?.management_notice === null};
+    $("#plugin-install").hidden = !pluginRules.canManage;
     $("#plugin-management-note").textContent = res?.management_notice || "Plugins can add inference engines, API routes and model catalogs.";
-    if (countEl) countEl.textContent = `${items.length} loaded`;
-    if (!items.length) {
-      listEl.innerHTML = `<div class="empty">No plugins loaded yet.</div>`;
-      return;
-    }
-    const gw = (state?.gateway_url || `http://127.0.0.1:${cfg?.gateway?.port || 8080}`).replace(/\/$/, "");
-    listEl.innerHTML = items.map(p => {
-      const ok = p.state === "running";
-      const pillCls = ok ? "good" : "bad";
-      const routes = (p.routes || []).map(r => `<code>${esc(r)}</code>`).join(" ");
-      const kinds = (p.inference_kinds || []).map(k => `<span class="tag">${esc(k)}</span>`).join(" ");
-      const models = (p.models || []).map(m => `<code>${esc(m.id)}</code>`).join(", ");
-      const uiUrl = p.ui_path ? `${gw}${p.ui_path}` : "";
-      const errLine = p.error ? `<p class="small" style="color:var(--bad);margin:8px 0 0">${esc(p.error)}</p>` : "";
-      return `<div class="block" style="margin:0 0 12px;padding:14px">
-        <div class="spread">
-          <div>
-            <strong>${esc(p.name || p.id)}</strong>
-            <span class="muted small" style="margin-left:8px">${esc(p.id)} · v${esc(p.version || "?")} · ${esc(p.source || "local")}</span>
-          </div>
-          <span class="tag ${pillCls}">${esc(p.state || "unknown")}</span>
-        </div>
-        <div class="small muted" style="margin:8px 0 0;display:flex;flex-wrap:wrap;gap:10px;align-items:center">
-          ${kinds ? `<span>Inference: ${kinds}</span>` : ""}
-          ${routes ? `<span>Routes: ${routes}</span>` : ""}
-          ${models ? `<span>Models: ${models}</span>` : ""}
-        </div>
-        ${errLine}
-        <div class="row" style="margin-top:12px">
-          ${uiUrl ? `<a class="btn go" href="${esc(uiUrl)}" target="_blank" rel="noopener noreferrer">Open UI</a>` : ""}
-          ${canManage && p.source !== "desktop" ? `<button type="button" class="btn" data-plugin-restart="${esc(p.id)}">Restart</button>` : ""}
-          ${p.can_unload ? `<button type="button" class="btn" data-plugin-unload="${esc(p.id)}">Unload GPU</button>` : ""}
-          ${canManage && p.source !== "desktop" ? `<button type="button" class="btn warn" data-plugin-remove="${esc(p.id)}">Remove</button>` : ""}
-        </div>
-      </div>`;
-    }).join("");
-    $$("[data-plugin-restart]", listEl).forEach(b => b.onclick = async () => {
-      try { await api(`/api/plugins/${encodeURIComponent(b.dataset.pluginRestart)}/restart`, {method: "POST"}); toast("Plugin restarted"); await refreshPlugins(); }
-      catch (e) { toast(e.message, true); }
-    });
-    $$("[data-plugin-unload]", listEl).forEach(b => b.onclick = async () => {
-      try { await api(`/api/plugins/${encodeURIComponent(b.dataset.pluginUnload)}/unload`, {method: "POST"}); toast("Plugin GPU unloaded"); await refreshPlugins(); }
-      catch (e) { toast(e.message, true); }
-    });
-    $$("[data-plugin-remove]", listEl).forEach(b => b.onclick = async () => {
-      const id = b.dataset.pluginRemove;
-      if (!await ask({title: `Remove plugin ${id}?`, text: "Stops the plugin and removes its files from plugins/. Downloaded models and saved data are kept.", buttons: [{label: "Cancel", value: null}, {label: "Remove", value: "ok", kind: "warn"}]})) return;
-      try { await api(`/api/plugins/${encodeURIComponent(id)}`, {method: "DELETE"}); toast(`Removed plugin ${id}`); await refreshPlugins(); refreshDownloads(true); }
-      catch (e) { toast(e.message, true); }
-    });
+    renderPlugins(Array.isArray(res?.plugins) ? res.plugins : []);
   } catch (e) {
-    listEl.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+    pluginsDrawn = "";
+    $("#plugins-list").innerHTML = `<div class="empty">${esc(e.message)}</div>`;
   }
+}
+// What an install came to, from the plugins as they are after it: [what to say, whether it is a problem].
+function installOutcome(inst, plugins) {
+  if (!inst) return ["Plugin installed", false];
+  const did = `${inst.replaced ? "Upgraded" : "Installed"} ${inst.name} v${inst.version}`;
+  const now = (plugins || []).find(p => p.id === inst.id);
+  if (!now) return [`${did}. It is turned off in the settings, so it does not run.`, false];
+  if (now.state === "running") return [`${did}. It is running.`, false];
+  return [`${did}, but it did not start${now.error ? `: ${now.error}` : ". Its log, under Logs, may say why."}`, true];
+}
+function renderPlugins(plugins) {
+  const listEl = $("#plugins-list");
+  // (by name: the one that stops stays where it was)
+  const items = [...plugins].sort((a, b) => String(a.name || a.id).localeCompare(String(b.name || b.id)));
+  const {canManage} = pluginRules;
+  const gw = (state?.gateway_url || `http://127.0.0.1:${cfg?.gateway?.port || 8080}`).replace(/\/$/, "");
+  const from = JSON.stringify([items, canManage, gw]);
+  if (from === pluginsDrawn) return;
+  pluginsDrawn = from;
+  $("#plugins-count").textContent = items.length ? `${items.filter(p => p.state === "running").length} of ${items.length} running` : "";
+  if (!items.length) {
+    listEl.innerHTML = `<div class="empty">No plugins loaded yet.</div>`;
+    return;
+  }
+  listEl.innerHTML = items.map(p => {
+    // (one that is being started again is neither well nor given up)
+    const pillCls = p.state === "running" ? "good" : p.state === "restarting" ? "" : "bad";
+    const routes = (p.routes || []).map(r => `<code>${esc(r)}</code>`).join(" ");
+    const kinds = (p.inference_kinds || []).map(k => `<span class="tag">${esc(k)}</span>`).join(" ");
+    const models = (p.models || []).map(m => `<code>${esc(m.id)}</code>`).join(", ");
+    const uiUrl = p.ui_path ? `${gw}${p.ui_path}` : "";
+    const errLine = p.error ? `<p class="small" style="${p.state === "restarting" ? "" : "color:var(--bad);"}margin:8px 0 0;overflow-wrap:anywhere">${esc(p.error)}</p>` : "";
+    return `<div class="block" style="margin:0 0 12px;padding:14px">
+      <div class="spread">
+        <div>
+          <strong>${esc(p.name || p.id)}</strong>
+          <span class="muted small" style="margin-left:8px">${esc(p.id)} · v${esc(p.version || "?")} · ${esc(p.source || "local")}</span>
+        </div>
+        <span class="tag ${pillCls}">${esc(p.state || "unknown")}</span>
+      </div>
+      <div class="small muted" style="margin:8px 0 0;display:flex;flex-wrap:wrap;gap:10px;align-items:center">
+        ${kinds ? `<span>Inference: ${kinds}</span>` : ""}
+        ${routes ? `<span>Routes: ${routes}</span>` : ""}
+        ${models ? `<span>Models: ${models}</span>` : ""}
+      </div>
+      ${errLine}
+      <div class="row" style="margin-top:12px">
+        ${uiUrl ? `<a class="btn go" href="${esc(uiUrl)}" target="_blank" rel="noopener noreferrer">Open UI</a>` : ""}
+        ${canManage && p.source !== "desktop" ? `<button type="button" class="btn" data-plugin-restart="${esc(p.id)}">Restart</button>` : ""}
+        ${p.can_unload ? `<button type="button" class="btn" data-plugin-unload="${esc(p.id)}">Unload GPU</button>` : ""}
+        ${canManage && p.source !== "desktop" ? `<button type="button" class="btn warn" data-plugin-remove="${esc(p.id)}">Remove</button>` : ""}
+      </div>
+    </div>`;
+  }).join("");
+  $$("[data-plugin-restart]", listEl).forEach(b => b.onclick = async () => {
+    try { await api(`/api/plugins/${encodeURIComponent(b.dataset.pluginRestart)}/restart`, {method: "POST"}); toast("Plugin restarted"); await refreshPlugins(); }
+    catch (e) { toast(e.message, true); }
+  });
+  $$("[data-plugin-unload]", listEl).forEach(b => b.onclick = async () => {
+    try { await api(`/api/plugins/${encodeURIComponent(b.dataset.pluginUnload)}/unload`, {method: "POST"}); toast("Plugin GPU unloaded"); await refreshPlugins(); }
+    catch (e) { toast(e.message, true); }
+  });
+  $$("[data-plugin-remove]", listEl).forEach(b => b.onclick = async () => {
+    const id = b.dataset.pluginRemove;
+    if (!await ask({title: `Remove plugin ${id}?`, text: "Stops the plugin and removes its files from plugins/. Downloaded models and saved data are kept.", buttons: [{label: "Cancel", value: null}, {label: "Remove", value: "ok", kind: "warn"}]})) return;
+    try { await api(`/api/plugins/${encodeURIComponent(id)}`, {method: "DELETE"}); toast(`Removed plugin ${id}`); await refreshPlugins(); refreshDownloads(true); }
+    catch (e) { toast(e.message, true); }
+  });
 }
 $("#plugin-zip-btn")?.addEventListener("click", () => $("#plugin-zip-input")?.click());
 $("#plugin-zip-input")?.addEventListener("change", async e => {
@@ -4635,10 +4656,9 @@ $("#plugin-zip-input")?.addEventListener("change", async e => {
     const text = await r.text();
     let data; try { data = JSON.parse(text); } catch { data = text; }
     if (!r.ok) throw new Error(data?.error?.message || text || r.statusText);
-    const inst = data?.installed;
-    const msg = inst ? `${inst.replaced ? "Upgraded" : "Installed"} ${inst.name} v${inst.version} — live now!` : "Plugin installed";
+    const [msg, problem] = installOutcome(data?.installed, data?.plugins);
     if (note) note.textContent = msg;
-    toast(msg);
+    toast(msg, problem);
     await refreshPlugins();
     refreshDownloads(true);
   } catch (err) {

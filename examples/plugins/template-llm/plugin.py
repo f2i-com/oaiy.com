@@ -8,7 +8,7 @@ Speaks:
        - GET  /health
        - GET  /v1/models
        - POST /v1/chat/completions  (supports both buffered JSON and `stream: true` SSE)
-       - POST /v1/completions
+       - POST /v1/completions       (the same two)
        - POST /internal/unload      (GPU lease / VRAM release hook)
        - GET  /ext/template-llm/ping
        - GET  /ext/template-llm/stream (example live SSE extension)
@@ -44,6 +44,13 @@ def generate_tokens(prompt: str):
         time.sleep(0.02)
 
 
+def text_of(content) -> str:
+    """The text of a message, sent as a string or in parts (`[{"type": "text", "text": ...}]`)."""
+    if isinstance(content, list):
+        return " ".join(str(p.get("text", "")) for p in content if isinstance(p, dict) and p.get("type") == "text")
+    return content if isinstance(content, str) else ""
+
+
 class ReusableThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -70,10 +77,33 @@ class PluginHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
-    def _read_json(self) -> dict:
+    def _read_json(self):
+        """The request's JSON object, or None where it is not one (the caller has been told)."""
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length) if length > 0 else b"{}"
-        return json.loads(raw.decode("utf-8"))
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            self._send_json(400, {"error": {"message": "the request body is not a JSON object", "type": "invalid_request_error"}})
+            return None
+        return body
+
+    def _send_events(self, frames):
+        """Server-sent events, each sent as it is made. No length is known, so the connection closes after them."""
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        try:
+            for frame in frames:
+                self.wfile.write(f"data: {frame if isinstance(frame, str) else json.dumps(frame)}\n\n".encode("utf-8"))
+                self.wfile.flush()
+        except ConnectionError:
+            self.log_message("the caller went away: the rest is not made")
 
     def do_GET(self):
         if not self._authorized():
@@ -101,18 +131,12 @@ class PluginHandler(http.server.BaseHTTPRequestHandler):
                 "unload_count": STATE["unload_count"],
             })
         if path == "/ext/template-llm/stream":
-            self.close_connection = True
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            for i in range(1, 4):
-                chunk = f"data: {json.dumps({'tick': i, 'plugin': PLUGIN_ID})}\n\n".encode("utf-8")
-                self.wfile.write(chunk)
-                self.wfile.flush()
-                time.sleep(0.05)
-            return
+            def ticks():
+                for i in range(1, 4):
+                    yield {"tick": i, "plugin": PLUGIN_ID}
+                    time.sleep(0.05)
+
+            return self._send_events(ticks())
         self._send_json(404, {"error": f"unknown path {path}"})
 
     def do_POST(self):
@@ -126,46 +150,29 @@ class PluginHandler(http.server.BaseHTTPRequestHandler):
 
         if path == "/v1/chat/completions":
             body = self._read_json()
+            if body is None:
+                return
             STATE["loaded"] = True
             STATE["requests"] += 1
             messages = body.get("messages") or []
             user_text = ""
             for m in reversed(messages):
-                if m.get("role") == "user":
-                    content = m.get("content", "")
-                    user_text = content if isinstance(content, str) else str(content)
+                if isinstance(m, dict) and m.get("role") == "user":
+                    user_text = text_of(m.get("content"))
                     break
             stream = bool(body.get("stream", False))
             req_id = f"chatcmpl-plg-{int(time.time() * 1000)}"
             created = int(time.time())
 
             if stream:
-                self.close_connection = True
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("Connection", "close")
-                self.end_headers()
-                for tok in generate_tokens(user_text):
-                    frame = {
-                        "id": req_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": MODEL_ID,
-                        "choices": [{"index": 0, "delta": {"content": tok}, "finish_reason": None}],
-                    }
-                    self.wfile.write(f"data: {json.dumps(frame)}\n\n".encode("utf-8"))
-                    self.wfile.flush()
-                done = {
-                    "id": req_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": MODEL_ID,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                }
-                self.wfile.write(f"data: {json.dumps(done)}\n\ndata: [DONE]\n\n".encode("utf-8"))
-                self.wfile.flush()
-                return
+                def frames():
+                    head = {"id": req_id, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID}
+                    for tok in generate_tokens(user_text):
+                        yield {**head, "choices": [{"index": 0, "delta": {"content": tok}, "finish_reason": None}]}
+                    yield {**head, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+                    yield "[DONE]"
+
+                return self._send_events(frames())
 
             full_text = "".join(generate_tokens(user_text)).strip()
             return self._send_json(200, {
@@ -182,17 +189,28 @@ class PluginHandler(http.server.BaseHTTPRequestHandler):
 
         if path == "/v1/completions":
             body = self._read_json()
+            if body is None:
+                return
             STATE["loaded"] = True
             STATE["requests"] += 1
             prompt = str(body.get("prompt", ""))
-            full_text = "".join(generate_tokens(prompt)).strip()
-            return self._send_json(200, {
+            head = {
                 "id": f"cmpl-plg-{int(time.time() * 1000)}",
                 "object": "text_completion",
                 "created": int(time.time()),
                 "model": MODEL_ID,
-                "choices": [{"index": 0, "text": full_text, "finish_reason": "stop"}],
-            })
+            }
+            if body.get("stream", False):
+                def frames():
+                    for tok in generate_tokens(prompt):
+                        yield {**head, "choices": [{"index": 0, "text": tok, "finish_reason": None}]}
+                    yield {**head, "choices": [{"index": 0, "text": "", "finish_reason": "stop"}]}
+                    yield "[DONE]"
+
+                return self._send_events(frames())
+
+            full_text = "".join(generate_tokens(prompt)).strip()
+            return self._send_json(200, {**head, "choices": [{"index": 0, "text": full_text, "finish_reason": "stop"}]})
 
         self._send_json(404, {"error": f"unknown path {path}"})
 
@@ -210,7 +228,9 @@ def main():
             continue
         try:
             msg = json.loads(line)
-        except Exception:
+        except ValueError:
+            continue
+        if not isinstance(msg, dict):
             continue
         method = msg.get("method")
         msg_id = msg.get("id")
@@ -242,6 +262,15 @@ def main():
         elif method == "plugin.shutdown":
             server.shutdown()
             return
+        elif method and msg_id is not None:
+            # A request this plugin does not know: said so, or OAIY waits for an answer until it gives up.
+            reply = {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32601, "message": f"unknown method {method}"},
+            }
+            sys.stdout.write(json.dumps(reply) + "\n")
+            sys.stdout.flush()
 
     server.shutdown()
 

@@ -154,6 +154,7 @@ pub fn inline_sample(voice: &Json, dir: &Path) -> Result<Option<PathBuf>, String
     if bytes.len() > 16 << 20 {
         return Err("a voice sample is limited to 16 MiB".into());
     }
+    let bytes = crate::media::sound_or_video(bytes)?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("{}.wav", crate::util::random_id("voice_sample_")));
     std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
@@ -477,5 +478,72 @@ mod tests {
         let sample = inline_sample(&with_sample, &out).unwrap().unwrap();
         assert_eq!(std::fs::read(sample).unwrap(), b"RIFFdata");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What a caller sends as a sound or a video is opened by FFmpeg, which takes a playlist (DASH, ffconcat) for what it is
+    /// whatever it is called and opens the files and network shares written in it: another computer's caller, who may name no
+    /// file here, could have a video of this one upscaled and sent back.
+    #[test]
+    fn a_playlist_sent_as_a_sound_or_a_video_is_refused() {
+        use crate::media::{reference_audio, reference_video};
+        let dir = std::env::temp_dir().join(format!("oaiy-media-playlist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let refused = |bytes: &[u8]| {
+            let data = crate::util::base64_encode(bytes);
+            let url = |kind: &str| Json::str(format!("data:{kind};base64,{data}"));
+            let object = Json::obj([("data", Json::str(&data))]);
+            let voice = Json::obj([("sample", object.clone())]);
+            let tried = [
+                reference_audio(&url("audio/wav"), &dir, false),
+                reference_audio(&object, &dir, false),
+                reference_video(&url("video/mp4"), &dir, false),
+                reference_video(&object, &dir, false),
+                inline_sample(&voice, &dir).map(|p| p.map(|p| p.to_string_lossy().into_owned())),
+            ];
+            let said = tried.iter().filter(|r| r.as_ref().is_err_and(|e| e.contains("not a sound or a video"))).count();
+            assert!(said == 0 || said == tried.len(), "{tried:?}");
+            said > 0
+        };
+        let tag = |len: u8| [&b"ID3\x03\0\0\0\0\0"[..], &[len], &vec![0; usize::from(len)][..]].concat();
+        let playlists = [
+            &b"ffconcat version 1.0\nfile private.wav\n"[..],
+            b"<?xml version=\"1.0\"?><MPD><BaseURL>file://server/share/a.mp4</BaseURL></MPD>",
+            b"<!--ftyp--><MPD></MPD>",
+            b"\xFF\xFE<\0M\0P\0D\0>\0",
+            b"\0<\0?ftyp\0?\0>\0<\0M\0P\0D\0>",
+            b"#EXTM3U\n#EXTINF:2,\nprivate.ts\n",
+            b"",
+        ];
+        for playlist in playlists {
+            assert!(refused(playlist) && refused(&[&tag(0)[..], playlist].concat()) && refused(&[&tag(9)[..], &tag(20)[..], playlist].concat()), "{}", String::from_utf8_lossy(playlist));
+        }
+        assert!(!dir.exists(), "nothing of them is written");
+        for sound in [
+            &b"RIFF\x24\0\0\0WAVEfmt "[..], b"\xFF\xFB\x90\x64", b"\xFF\xF1\x50\x80", b"OggS\0", b"fLaC\0", b"\0\0\0\x20ftypM4A ", b"FORM\0\0\0\0AIFF",
+            b"\x1A\x45\xDF\xA3", b"\0\0\0\x08wide", b"\x01\x20\0\0mdat",
+        ] {
+            assert!(!refused(sound), "{sound:?}");
+        }
+        // (an MP3's tag, with zeros a writer left before the sound)
+        assert!(!refused(&[&tag(40)[..], b"\0\0\0\xFF\xFB\x90\x64"].concat()));
+        // What else FFmpeg reads goes through, as it did before playlists were refused: a phone's AMR recording, a camera's
+        // MTS and MPG, the other kinds of WAV, an MP3 cut out of a longer one or with zeros before it.
+        let packets = |before: &[u8]| [before, b"G\x40\x11\x10", &[0xFF; 184], before, b"G\x40\x00\x11", &[0xFF; 184]].concat();
+        for file in [
+            &b"#!AMR\n\x3C\x24\x03"[..], b"#!AMR-WB\n\x44", &packets(b""), &packets(b"\x0E\xBF\x46\x22"), &packets(b"\x20\x01\x02\x03"), b"\0\0\x01\xBA\x44\0", b"\0\0\x01\xB3\x0B\0",
+            b"RIFX\0\x02\xB1\x34WAVE", b"BW64\xFF\xFF\xFF\xFFWAVE", b"riff\x2E\x91\xCF\x11", b".snd\0\0\0\x20", b"FLV\x01\x05\0", b"GIF89a\xB0\0", b"\x0B\x77\x78\x62",
+            b"\x38\xA2\x66\x25\x84\xC6", b"\0\0\0\0\0\xFF\xFB\x90\x64",
+        ] {
+            assert!(!refused(file), "{file:?}");
+        }
+        // ... and a playlist made to look like one of them does not.
+        for playlist in [
+            [&b"<!--G"[..], &[b'x'; 191], b"G--><MPD></MPD>"].concat(), [&b" \n<?G"[..], &[b'x'; 191], b"G?><MPD></MPD>"].concat(), b"\r\n<MPD></MPD>".to_vec(),
+            b"\xEF\xBB\xBF<MPD></MPD>".to_vec(), b"\0\0ffconcat version 1.0\n".to_vec(), b"#EXTM3U\n".to_vec(), b"\x4C\x6F\xA7\x94\x93\x40".to_vec(),
+            [&b"\x4C\x6F\xA7\x94G"[..], &[0x40; 191], b"G\x6F\x6E"].concat(),
+        ] {
+            assert!(refused(&playlist), "{}", String::from_utf8_lossy(&playlist));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

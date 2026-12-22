@@ -1040,6 +1040,44 @@ pub(crate) fn reference_image(value: &Json, output_root: &Path, allow_local: boo
     Ok(Some(p.to_string_lossy().into_owned()))
 }
 
+/// `bytes` a caller sent as a sound or a video, refused where they begin as a playlist does. FFmpeg opens them, and goes
+/// by what a file holds, whatever its name: a playlist (DASH, HLS, ffconcat) opens the files and network shares written in
+/// it, which only this machine may name. One is text, and FFmpeg takes it for one by its first characters only. What
+/// begins otherwise is FFmpeg's to read: it knows many more kinds than could be named here, and reads an MP3 cut out of a
+/// longer one, which begins in the middle of a frame.
+pub(crate) fn sound_or_video(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    let mut start = &bytes[..];
+    // (an MP3's tags, behind which FFmpeg finds a playlist too, and the zeros some writers leave after them)
+    while let [b'I', b'D', b'3', _, _, flags, a, b, c, d, rest @ ..] = start {
+        let len = [a, b, c, d].iter().fold(0, |n, v| n << 7 | usize::from(**v & 0x7F)) + if flags & 0x10 != 0 { 10 } else { 0 };
+        start = rest.get(len..).unwrap_or_default();
+        start = &start[start.iter().take_while(|b| **b == 0).count()..];
+    }
+    // Two that begin with a length or a time, whose bytes can be any character's. MP4, M4A and MOV: a box's length, then its
+    // name (a `<` in the length is UTF-16 text). A camera's MTS: the time in four bytes, then a packet, which begins with G.
+    let a_box = matches!(start, [0..=2, b, _, _, name @ ..] if *b != b'<' && [b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip"].iter().any(|n| name.starts_with(*n)));
+    // (nor `<` and what follows it in EBCDIC, which libxml2 reads)
+    let ebcdic = start.starts_with(&[0x4C, 0x6F, 0xA7, 0x94]);
+    let packets = start.get(4) == Some(&b'G') && start.get(196) == Some(&b'G') && !start[..4].contains(&b'<') && !ebcdic;
+    // (zeros are UTF-16's, or were left before a sound)
+    let begins = &start[start.iter().take_while(|b| **b == 0).count()..];
+    let playlist = match begins {
+        [] => true,
+        // MP3 and AAC (not layer I: it has the mark UTF-16 text begins with)
+        [0xFF, b, ..] => b & 0xE0 != 0xE0 || b & 0x06 == 0x06,
+        // XML, which DASH is, after spaces or the mark of its encoding, and the same in EBCDIC
+        [b'<' | b' ' | b'\t' | b'\r' | b'\n' | 0xEF | 0xFE, ..] => true,
+        _ if begins.starts_with(&[0x4C, 0x6F, 0xA7, 0x94]) => true,
+        // `#EXTM3U` and `ffconcat`, and not AMR or FLAC
+        [b'#' | b'f', ..] => !begins.starts_with(b"#!AMR") && !begins.starts_with(b"fLaC"),
+        _ => false,
+    };
+    if playlist && !a_box && !packets {
+        return Err("the data sent is not a sound or a video file (WAV, MP3, AAC, OGG, FLAC, M4A, MP4, MOV, WebM or MKV), but a text or a playlist".into());
+    }
+    Ok(bytes)
+}
+
 /// Decode an `input_audio` value into a file the worker can read: a `data:`
 /// URL, `{"data": base64, "format": "wav"}` (OpenAI's audio input), `{"url"}`
 /// / `{"audio_url"}`, or a local path when `allow_local`.
@@ -1050,6 +1088,7 @@ fn reference_audio(value: &Json, output_root: &Path, allow_local: bool) -> Resul
         if bytes.len() > 45 << 20 {
             return Err("uploaded soundtracks are limited to 45 MiB".into());
         }
+        let bytes = sound_or_video(bytes)?;
         let dir = output_root.join("inputs");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let path = dir.join(format!("{}.{ext}", random_id("audio_")));
@@ -1101,6 +1140,7 @@ fn reference_video(value: &Json, output_root: &Path, allow_local: bool) -> Resul
         if bytes.len() > 45 << 20 {
             return Err("uploaded videos are limited to 45 MiB (pass video_id or a local path for larger files)".into());
         }
+        let bytes = sound_or_video(bytes)?;
         let dir = output_root.join("inputs");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let path = dir.join(format!("{}.{ext}", random_id("video_")));

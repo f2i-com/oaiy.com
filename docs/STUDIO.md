@@ -644,6 +644,27 @@ URL on the gateway), `job`, `model`, its seed, steps, size and sampling times,
 and those `timings`. The same seed, prompt, size and model make the same
 picture again.
 
+## Plugins
+
+The **Plugins** page installs, restarts and removes plugins in a studio that runs
+on its own; inside OAIY Desktop they are in **Connections → Plugins**.
+[PLUGINS.md](PLUGINS.md) is how to write one. What the studio does with them:
+
+- **One that ends by itself is started again** after 1, 4 and 16 seconds, then
+  left stopped until **Restart** is pressed. One that ran for a minute first has
+  its three tries again. The page says how it ended, with the last lines it
+  wrote; so does a plugin that did not start. (The gateway's clients are told
+  only that it is not running.)
+- **Stopping one ends what it started too**: a plugin started through a script
+  does not leave its Python running. An update that cannot be installed starts
+  the version that was there again.
+- **Its answers are passed on as it gives them**: a part of a file
+  (`206`, `Content-Range`), a length, a file of any size, `HEAD`.
+- **Its graphics memory** (`gpu.canUnload`) is asked for only when a model here is
+  about to load or a media job starts, not at every message. It is not asked while
+  the plugin is at a request that is not a `GET`, or when its `devicePolicy` is
+  `coexist`; its **Unload GPU** button always asks.
+
 ## The control port
 
 The UI port (`ui.port`, 7860) serves the page, a JSON API under `/api/`, the

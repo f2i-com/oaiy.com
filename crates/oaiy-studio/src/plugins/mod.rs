@@ -31,13 +31,14 @@ pub use zip_install::InstalledZipPlugin;
 use crate::util::{bool_or, now, random_key, str_or, LogRing};
 use oaiy_engine::http::fetch;
 use oaiy_engine::json::Json;
-use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Write as _};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write as _};
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Desktop owns verification and launch. Never scan a second, unverified
@@ -98,6 +99,18 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 const MODEL_CACHE_TTL: Duration = Duration::from_secs(3);
 /// Max JSON-RPC line read from a plugin's stdout (matches Desktop's 1 MiB cap).
 const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
+/// How long after it ended by itself a standalone plugin is started again, each time it does. After the last it is left
+/// ended (OAIY Desktop's rule, `runner::restart_delay`): one that ends as it starts would be started for ever.
+const RESTART_AFTER: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(4), Duration::from_secs(16)];
+/// A plugin that ran this long before it ended has all its restarts again.
+const STEADY: Duration = Duration::from_secs(60);
+/// How many of the last lines of a plugin's log are kept to say why it ended.
+const LAST_LINES: usize = 3;
+
+/// Set for every plugin, for one written in Python. It writes no `__pycache__` into its folder, which is to stay as it
+/// was installed (OAIY Desktop trusts exactly the files that were there). And it reads and writes its pipes as UTF-8,
+/// which JSON-RPC is, not in Windows' code page.
+const PYTHON_ENV: [(&str, &str); 2] = [("PYTHONDONTWRITEBYTECODE", "1"), ("PYTHONIOENCODING", "utf-8")];
 
 #[cfg(windows)]
 const OS_ENV_ALLOW_LIST: &[&str] = &[
@@ -679,6 +692,9 @@ struct LocalRuntime {
     addr: String,
     http_token: String,
     initial_models: Vec<PluginModel>,
+    /// What it writes to its log, read to its end.
+    log: PluginLog,
+    started: Instant,
 }
 
 impl LocalRuntime {
@@ -704,8 +720,7 @@ impl LocalRuntime {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        end_tree(&mut self.child);
     }
 }
 
@@ -715,12 +730,161 @@ impl Drop for LocalRuntime {
     }
 }
 
+/// End a plugin's program and the programs it started. Its entry is often a launcher (`run.cmd` starts `python`), and the
+/// launcher ended alone leaves the plugin itself: its memory, the GPU's, and on Windows its folder, which then can be
+/// neither replaced nor removed.
+fn end_tree(child: &mut Child) {
+    // Only while the program itself still runs: its id is its own until it is waited for, and could be another program's
+    // after.
+    if matches!(child.try_wait(), Ok(None)) {
+        let pid = child.id();
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from);
+            let _ = Command::new(system.join("System32").join("taskkill.exe"))
+                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                .status();
+        }
+        // (it leads a process group of its own: `spawn_and_init_local`)
+        #[cfg(unix)]
+        let _ = oaiy_host_env::command("sh")
+            .args(["-c", &format!("kill -KILL -{pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+}
+
+/// A plugin's log (its stderr) as it is read, with its last lines kept: they say why it ended, which its exit does not.
+struct PluginLog {
+    last: Arc<Mutex<VecDeque<String>>>,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl PluginLog {
+    /// Read `pipe` to its end on a thread of its own, each line into `log`.
+    fn read(pipe: Option<impl Read + Send + 'static>, id: &str, log: Arc<LogRing>) -> PluginLog {
+        let last = Arc::new(Mutex::new(VecDeque::new()));
+        let (kept, id) = (Arc::clone(&last), id.to_string());
+        let reader = pipe.and_then(|pipe| {
+            std::thread::Builder::new()
+                .name(format!("plugin-err-{id}"))
+                .spawn(move || {
+                    each_line(pipe, |line| {
+                        log.push(format!("[{id}] {line}"));
+                        let mut last = kept.lock().unwrap_or_else(|p| p.into_inner());
+                        last.push_back(line.chars().take(300).collect());
+                        while last.len() > LAST_LINES {
+                            last.pop_front();
+                        }
+                    })
+                })
+                .ok()
+        });
+        PluginLog { last, reader }
+    }
+
+    /// `why` a plugin ended, and what it wrote last, as sentences. Its program has ended, so its log is about to: waited
+    /// for a moment (a program it left running keeps the log open).
+    fn said(&self, why: &str) -> String {
+        for _ in 0..20 {
+            if self.reader.as_ref().is_none_or(JoinHandle::is_finished) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let last = self.last.lock().unwrap_or_else(|p| p.into_inner());
+        if last.is_empty() {
+            format!("{why}.")
+        } else {
+            format!("{why}. It wrote last: {}", last.iter().map(String::as_str).collect::<Vec<_>>().join(" "))
+        }
+    }
+}
+
+/// Each line of `pipe`, in whatever encoding it came, until the program at its other end closes it. It is never let go
+/// before that: a program whose log is closed fails at its next write to it, and Python's HTTP server logs each request
+/// before it answers.
+fn each_line(pipe: impl Read, mut each: impl FnMut(&str)) {
+    let mut reader = BufReader::new(pipe);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match read_line_limited(&mut reader, &mut buf, MAX_RPC_LINE_BYTES) {
+            Ok(0) => return,
+            // (a line far too long: its start is said, and the rest read on as lines of their own)
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {}
+            Err(_) => return,
+        }
+        let line = String::from_utf8_lossy(&buf);
+        if !line.trim().is_empty() {
+            each(line.trim());
+        }
+    }
+}
+
+/// The starts a plugin was given after it ended by itself ([`RESTART_AFTER`]).
+#[derive(Clone, Copy, Default)]
+struct Restarts {
+    given: usize,
+    /// When the next is to be.
+    due: Option<Instant>,
+}
+
 struct ManagedLocalPlugin {
     manifest: ParsedManifest,
     dir: PathBuf,
+    /// `running`, `restarting`, `failed` (it did not start) or `exited` (it ended by itself, and is left ended).
     state: String,
     error: Option<String>,
     runtime: Option<LocalRuntime>,
+    restarts: Restarts,
+}
+
+impl ManagedLocalPlugin {
+    /// If its program ended by itself: say so, and have it started again. Whether it had.
+    fn note_exit(&mut self, now: Instant) -> bool {
+        let Some(rt) = self.runtime.as_mut() else { return false };
+        let how = match rt.child.try_wait() {
+            Ok(None) => return false,
+            Ok(Some(status)) => format!(" ({status})"),
+            Err(_) => String::new(),
+        };
+        let why = rt.log.said(&format!("It stopped by itself{how}"));
+        if now.saturating_duration_since(rt.started) >= STEADY {
+            self.restarts.given = 0;
+        }
+        self.runtime = None;
+        self.start_again(now, why);
+        true
+    }
+
+    /// Have it started again when its next restart is due, or leave it as it is once it was given them all.
+    fn start_again(&mut self, now: Instant, why: String) {
+        let why = if why.ends_with('.') { why } else { format!("{why}.") };
+        match RESTART_AFTER.get(self.restarts.given) {
+            Some(wait) => {
+                self.restarts.given += 1;
+                self.restarts.due = Some(now + *wait);
+                self.state = "restarting".into();
+                self.error = Some(format!("{why} It is started again after {} s (try {} of {}).", wait.as_secs(), self.restarts.given, RESTART_AFTER.len()));
+            }
+            None => {
+                self.restarts.due = None;
+                self.state = "exited".into();
+                self.error = Some(format!("{why} It was started again {} times, and is left stopped now. Press Restart to try again.", RESTART_AFTER.len()));
+            }
+        }
+    }
 }
 
 /// Active GPU lease acquired by a plugin through the GPU broker.
@@ -746,6 +910,24 @@ struct LivePlugin {
     initial_models: Vec<PluginModel>,
 }
 
+/// A plugin at a request for work ([`PluginManager::work`]).
+pub(crate) struct Working {
+    plugins: Arc<PluginManager>,
+    id: String,
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        let mut working = self.plugins.working.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(n) = working.get_mut(&self.id) {
+            *n -= 1;
+            if *n == 0 {
+                working.remove(&self.id);
+            }
+        }
+    }
+}
+
 // ── Unified PluginManager ────────────────────────────────────────────────────
 
 pub struct PluginManager {
@@ -757,6 +939,11 @@ pub struct PluginManager {
     model_cache: RwLock<HashMap<String, (Instant, String, Vec<PluginModel>)>>,
     /// Active GPU leases held by plugins.
     gpu_leases: Mutex<HashMap<String, GpuLeaseRecord>>,
+    /// How many requests for work each plugin is at ([`PluginManager::work`]).
+    working: Mutex<HashMap<String, usize>>,
+    /// Held while local plugins are installed, removed or started: two at once (a restart that came due, and one
+    /// pressed) would start a plugin twice.
+    changing: Mutex<()>,
     /// Dedicated plugin supervisor logs (`GET /api/logs?source=plugins`).
     pub log: Arc<LogRing>,
 }
@@ -768,6 +955,8 @@ impl PluginManager {
             local: Mutex::new(HashMap::new()),
             model_cache: RwLock::new(HashMap::new()),
             gpu_leases: Mutex::new(HashMap::new()),
+            working: Mutex::new(HashMap::new()),
+            changing: Mutex::new(()),
             log: Arc::new(LogRing::new(500)),
         }
     }
@@ -879,10 +1068,18 @@ impl PluginManager {
         bytes: &[u8],
     ) -> Result<InstalledZipPlugin, String> {
         require_standalone(studio)?;
+        let _changing = self.one_change();
         let plugins_root = self.plugins_root(studio);
+        let mut stopped = false;
         let installed = zip_install::install_zip_into(bytes, &plugins_root, |id| {
+            stopped = true;
             self.stop_local(id);
-        })?;
+        });
+        // (the version it was to replace was stopped for it, and is still there: started again, not lost from the list)
+        if installed.is_err() && stopped {
+            self.sync_changed(studio);
+        }
+        let installed = installed?;
         self.log.push(format!(
             "plugins: {} plugin {} v{} from ZIP into {}",
             if installed.replaced { "upgraded" } else { "installed" },
@@ -890,7 +1087,7 @@ impl PluginManager {
             installed.version,
             installed.dir.display()
         ));
-        self.sync_local(studio);
+        self.sync_changed(studio);
         Ok(installed)
     }
 
@@ -900,6 +1097,7 @@ impl PluginManager {
         if !is_valid_plugin_id(id) {
             return Err(format!("invalid plugin id {id:?}"));
         }
+        let _changing = self.one_change();
         self.stop_local(id);
         let dir = self.plugins_root(studio).join(id);
         if !dir.is_dir() {
@@ -922,16 +1120,29 @@ impl PluginManager {
             }
         }
         if !removed {
+            // (still there, so still in the list, to be removed from)
+            self.sync_changed(studio);
             return Err(format!("cannot remove plugin {id}: {last_err}"));
         }
         self.log.push(format!("plugins: uninstalled local plugin {id}"));
-        self.sync_local(studio);
+        self.sync_changed(studio);
         Ok(())
+    }
+
+    /// The one change to the local plugins at a time ([`PluginManager::changing`]).
+    fn one_change(&self) -> MutexGuard<'_, ()> {
+        self.changing.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Scan `<studio.root>/<plugins.dir>` (auto-extracting any dropped `.zip` plugin packages)
     /// and start/stop standalone schemaVersion 5 plugins.
     pub fn sync_local(&self, studio: &crate::Studio) {
+        let _changing = self.one_change();
+        self.sync_changed(studio);
+    }
+
+    /// [`PluginManager::sync_local`], by one that holds [`PluginManager::changing`].
+    fn sync_changed(&self, studio: &crate::Studio) {
         if studio.closed() || require_standalone(studio).is_err() {
             return;
         }
@@ -1056,7 +1267,7 @@ impl PluginManager {
             if already_running {
                 continue;
             }
-            self.start_local_one(studio, dir, manifest);
+            self.start_local_one(studio, dir, manifest, Restarts::default());
         }
         self.model_cache.write().unwrap_or_else(|p| p.into_inner()).clear();
     }
@@ -1064,6 +1275,7 @@ impl PluginManager {
     /// Restart one local plugin by id.
     pub fn restart_local(&self, studio: &crate::Studio, id: &str) -> Result<(), String> {
         require_standalone(studio)?;
+        let _changing = self.one_change();
         let (info, runtime) = {
             let mut local = self.local.lock().unwrap_or_else(|p| p.into_inner());
             let Some(managed) = local.get_mut(id) else {
@@ -1071,12 +1283,13 @@ impl PluginManager {
             };
             managed.state = "restarting".into();
             managed.error = None;
+            managed.restarts = Restarts::default();
             (managed.dir.clone(), managed.runtime.take())
         };
         drop(runtime);
         self.release_gpu_lease(id);
-        let manifest = parse_manifest_dir(&info)?;
-        self.start_local_one(studio, info, manifest);
+        let manifest = parse_manifest_dir(&info).inspect_err(|why| self.cannot_start(id, why))?;
+        self.start_local_one(studio, info, manifest, Restarts::default());
         self.model_cache.write().unwrap_or_else(|p| p.into_inner()).clear();
         let local = self.local.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(m) = local.get(id) {
@@ -1088,7 +1301,56 @@ impl PluginManager {
         Err(format!("plugin {id} disappeared during restart"))
     }
 
-    fn start_local_one(&self, studio: &crate::Studio, dir: PathBuf, manifest: ParsedManifest) {
+    /// Look for local plugins that ended by themselves, and start those again whose time has come ([`RESTART_AFTER`]).
+    /// Asked every second by a studio that runs its own plugins (`launch_hosted`).
+    pub(crate) fn look_after(&self, studio: &crate::Studio, now: Instant) {
+        let due: Vec<String> = {
+            let mut local = self.local.lock().unwrap_or_else(|p| p.into_inner());
+            local.values_mut().filter_map(|m| {
+                self.note_exit(m, now);
+                m.restarts.due.filter(|at| *at <= now).map(|_| m.manifest.id.clone())
+            }).collect()
+        };
+        for id in due {
+            let _changing = self.one_change();
+            if studio.closed() {
+                return;
+            }
+            // (removed, or started by hand, while another change was made)
+            let (dir, mut restarts) = {
+                let local = self.local.lock().unwrap_or_else(|p| p.into_inner());
+                match local.get(&id).filter(|m| m.runtime.is_none() && m.restarts.due.is_some()) {
+                    Some(m) => (m.dir.clone(), m.restarts),
+                    None => continue,
+                }
+            };
+            restarts.due = None;
+            match parse_manifest_dir(&dir) {
+                Ok(manifest) => self.start_local_one(studio, dir, manifest, restarts),
+                Err(why) => self.cannot_start(&id, &why),
+            }
+            self.model_cache.write().unwrap_or_else(|p| p.into_inner()).clear();
+        }
+    }
+
+    /// Plugin `id`, which is not running, cannot be started again: its page says why, and nothing tries until it is asked.
+    fn cannot_start(&self, id: &str, why: &str) {
+        if let Some(m) = self.local.lock().unwrap_or_else(|p| p.into_inner()).get_mut(id) {
+            m.restarts.due = None;
+            m.state = "failed".into();
+            m.error = Some(why.into());
+        }
+    }
+
+    /// `m`, if its program ended by itself, said to have, and its GPU lease with it ([`ManagedLocalPlugin::note_exit`]).
+    fn note_exit(&self, m: &mut ManagedLocalPlugin, now: Instant) {
+        if m.note_exit(now) {
+            self.release_gpu_lease(&m.manifest.id);
+            self.log.push(format!("plugins: {}: {}", m.manifest.id, m.error.as_deref().unwrap_or("it stopped")));
+        }
+    }
+
+    fn start_local_one(&self, studio: &crate::Studio, dir: PathBuf, manifest: ParsedManifest, restarts: Restarts) {
         let id = manifest.id.clone();
         self.log.push(format!("plugins: starting {} ({})", id, manifest.entry_command.display()));
         match self.spawn_and_init_local(studio, &dir, &manifest) {
@@ -1101,6 +1363,12 @@ impl PluginManager {
                     rt.initial_models.len()
                 ));
                 let mut local = self.local.lock().unwrap_or_else(|p| p.into_inner());
+                // (the studio stopped meanwhile: `shutdown` looked at what runs after it said so, under this lock)
+                if studio.closed() {
+                    drop(local);
+                    drop(rt);
+                    return;
+                }
                 local.insert(
                     id,
                     ManagedLocalPlugin {
@@ -1109,22 +1377,25 @@ impl PluginManager {
                         state: "running".into(),
                         error: None,
                         runtime: Some(rt),
+                        restarts,
                     },
                 );
             }
             Err(why) => {
                 self.log.push(format!("plugins: {} failed to start: {why}", id));
-                let mut local = self.local.lock().unwrap_or_else(|p| p.into_inner());
-                local.insert(
-                    id,
-                    ManagedLocalPlugin {
-                        manifest,
-                        dir,
-                        state: "failed".into(),
-                        error: Some(why),
-                        runtime: None,
-                    },
-                );
+                let mut managed = ManagedLocalPlugin {
+                    manifest,
+                    dir,
+                    state: "failed".into(),
+                    error: Some(why.clone()),
+                    runtime: None,
+                    restarts,
+                };
+                // (one that never ran is not tried again: a program it needs is missing, or it is not ready)
+                if restarts.given > 0 {
+                    managed.start_again(Instant::now(), why);
+                }
+                self.local.lock().unwrap_or_else(|p| p.into_inner()).insert(id, managed);
             }
         }
     }
@@ -1170,6 +1441,7 @@ impl PluginManager {
                 env.push((k, v));
             }
         }
+        env.extend(PYTHON_ENV.map(|(k, v)| (k.into(), v.into())));
         env.push(("OAIY_PLUGIN_ID".into(), manifest.id.clone()));
         env.push(("OAIY_PLUGIN_DATA_DIR".into(), data_dir.to_string_lossy().into_owned()));
         env.push(("OAIY_PLUGIN_API_VERSION".into(), manifest.plugin_api_version.to_string()));
@@ -1208,33 +1480,22 @@ impl PluginManager {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
+        // (a group of its own, with the programs it starts: `end_tree` ends them together)
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
 
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn {}: {e}", manifest.entry_command.display()))?;
         let mut stdin = child.stdin.take().ok_or("plugin stdin unavailable")?;
         let stdout = child.stdout.take().ok_or("plugin stdout unavailable")?;
-        let stderr = child.stderr.take();
+        let said = PluginLog::read(child.stderr.take(), &manifest.id, Arc::clone(&self.log));
 
         let pending: Arc<Mutex<HashMap<i64, Sender<Result<Json, String>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-
-        // Drain stderr into plugin logs.
-        if let Some(err_pipe) = stderr {
-            let log = Arc::clone(&self.log);
-            let pid = manifest.id.clone();
-            let _ = std::thread::Builder::new()
-                .name(format!("plugin-err-{pid}"))
-                .spawn(move || {
-                    let reader = BufReader::new(err_pipe);
-                    for line in reader.lines().map_while(Result::ok) {
-                        let t = line.trim();
-                        if !t.is_empty() {
-                            log.push(format!("[{pid}] {t}"));
-                        }
-                    }
-                });
-        }
 
         // Read stdout JSON-RPC responses & log non-protocol lines.
         {
@@ -1327,22 +1588,25 @@ impl PluginManager {
             ("params", Json::Obj(init_params)),
         ]);
         if let Err(e) = writeln!(stdin, "{}", req.to_json()).and_then(|_| stdin.flush()) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("failed writing plugin.init: {e}"));
+            end_tree(&mut child);
+            return Err(said.said(&format!("failed writing plugin.init: {e}")));
         }
 
-        let init_result = match rx.recv_timeout(INIT_TIMEOUT) {
-            Ok(Ok(res)) => res,
-            Ok(Err(e)) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("plugin.init failed: {e}"));
+        // (a studio that stops does not wait for a plugin that is starting)
+        let until = Instant::now() + INIT_TIMEOUT;
+        let answer = loop {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Err(mpsc::RecvTimeoutError::Timeout) if studio.closed() => break Err("the studio is stopping".to_string()),
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < until => {}
+                Err(_) => break Err(format!("plugin.init timed out after {}s", INIT_TIMEOUT.as_secs())),
+                Ok(answer) => break answer.map_err(|e| format!("plugin.init failed: {e}")),
             }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("plugin.init timed out after {}s", INIT_TIMEOUT.as_secs()));
+        };
+        let init_result = match answer {
+            Ok(res) => res,
+            Err(why) => {
+                end_tree(&mut child);
+                return Err(said.said(&why));
             }
         };
 
@@ -1355,8 +1619,7 @@ impl PluginManager {
         let addr = match validate_loopback_addr(raw_addr) {
             Ok(a) => a,
             Err(why) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                end_tree(&mut child);
                 return Err(format!("plugin.init returned invalid HTTP endpoint: {why}"));
             }
         };
@@ -1379,6 +1642,8 @@ impl PluginManager {
             addr,
             http_token,
             initial_models,
+            log: said,
+            started: Instant::now(),
         })
     }
 
@@ -1391,6 +1656,13 @@ impl PluginManager {
 
     pub fn shutdown(&self) {
         self.stop_all_local();
+        // One being started as the studio stops ends itself, and is waited for a moment, not left behind.
+        for _ in 0..80 {
+            if !matches!(self.changing.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// Snapshot all currently live plugins (Desktop-provided first, then alive local Studio plugins).
@@ -1417,16 +1689,7 @@ impl PluginManager {
             if seen.contains(&m.manifest.id) {
                 continue;
             }
-            let alive = m.runtime.as_mut().is_some_and(LocalRuntime::is_alive);
-            if !alive {
-                if m.runtime.is_some() {
-                    m.runtime = None;
-                    self.release_gpu_lease(&m.manifest.id);
-                    m.state = "exited".into();
-                    m.error = Some("plugin process exited unexpectedly".into());
-                }
-                continue;
-            }
+            self.note_exit(m, Instant::now());
             if let Some(rt) = &m.runtime {
                 seen.insert(m.manifest.id.clone());
                 out.push(LivePlugin {
@@ -1624,7 +1887,10 @@ impl PluginManager {
         if !bool_or(&result, "ok", true)
             || (!bool_or(&result, "unloaded", true) && self.active_gpu_leases().iter().any(|l| l.plugin_id == plugin_id))
         {
-            return Err(format!("plugin {plugin_id} did not release its GPU worker"));
+            // (what the plugin says is using the GPU, when it says)
+            let why = str_or(&result, "error", "");
+            let why = if why.is_empty() { String::new() } else { format!(": {}", why.chars().take(300).collect::<String>()) };
+            return Err(format!("plugin {plugin_id} did not release its GPU worker{why}"));
         }
         self.release_gpu_lease(plugin_id);
         self.model_cache
@@ -1634,10 +1900,22 @@ impl PluginManager {
         Ok(result)
     }
 
-    /// Best-effort unload of every idle `can_unload` inference plugin before a core engine takes VRAM.
+    /// Say that plugin `id` is at a request for work (a reply being written, a clip being made) until what this returns
+    /// is dropped.
+    pub(crate) fn work(self: &Arc<Self>, id: &str) -> Working {
+        *self.working.lock().unwrap_or_else(|p| p.into_inner()).entry(id.to_string()).or_default() += 1;
+        Working { plugins: Arc::clone(self), id: id.to_string() }
+    }
+
+    /// Best-effort unload of every idle `can_unload` inference plugin before a core engine takes VRAM. One whose
+    /// `devicePolicy` is `coexist` says that both fit, and one at a request would lose its model in the middle of it.
     pub fn unload_all_unloadable(&self, reason: &str) {
         for plugin in self.live_plugins() {
-            if plugin.inference.as_ref().is_some_and(|i| i.gpu.can_unload) {
+            if plugin.inference.as_ref().is_some_and(|i| i.gpu.can_unload && i.gpu.device_policy != "coexist") {
+                if self.working.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&plugin.id) {
+                    self.log.push(format!("plugins: {} is at work, so it keeps its GPU memory ({reason})", plugin.id));
+                    continue;
+                }
                 if let Err(e) = self.unload_plugin(&plugin.id, reason) {
                     self.log.push(format!("plugins: could not unload {}: {e}", plugin.id));
                 } else {
@@ -1973,6 +2251,288 @@ mod tests {
         assert!(manager.restart_local(&studio, "demo").unwrap_err().contains("Desktop"));
         assert!(manager.uninstall_local(&studio, "demo").is_err());
         assert!(plugins.join("demo").is_dir());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// What a [`script_plugin`]'s script does: it reads `plugin.init` and answers it, naming an address nothing asks.
+    const ANSWERS: &str = if cfg!(windows) {
+        "set /p init=\r\necho {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"httpEndpoint\":{\"addr\":\"127.0.0.1:9\"}}}\r\n"
+    } else {
+        "read -r init\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"httpEndpoint\":{\"addr\":\"127.0.0.1:9\"}}}'\n"
+    };
+    /// It runs until it is told to stop (its stdin closes).
+    const WAITS: &str = if cfg!(windows) { "findstr x >nul\r\n" } else { "cat >/dev/null\n" };
+
+    /// A plugin that is a script (`run.cmd` on Windows, `run.sh` elsewhere), as the ZIP it is installed from.
+    fn script_plugin(id: &str, version: &str, script: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
+        let command = if cfg!(windows) { "run.cmd" } else { "run.sh" };
+        let manifest = format!(
+            r#"{{"schemaVersion":5,"id":"{id}","name":"{id}","version":"{version}","pluginApiVersion":1,
+                "entry":{{"kind":"process","command":"{command}"}},"capabilities":["oaiy.api.route"],
+                "api":{{"routes":[{{"prefix":"/ext/{id}"}}]}}}}"#
+        );
+        let script = format!("{}{script}", if cfg!(windows) { "@echo off\r\n" } else { "#!/bin/sh\n" });
+        let mut entries: Vec<(&str, &[u8])> = vec![("manifest.json", manifest.as_bytes()), (command, script.as_bytes())];
+        entries.extend_from_slice(files);
+        zip_install::build_test_zip_stored(&entries)
+    }
+
+    fn plugin_studio(name: &str) -> (PathBuf, crate::Studio) {
+        let root = std::env::temp_dir().join(crate::util::random_id(&format!("oaiy-plugins-{name}-")));
+        std::fs::create_dir_all(&root).unwrap();
+        let studio = crate::Studio::for_test(&root, crate::config::default_json());
+        (root, studio)
+    }
+
+    /// `field` of plugin `id` as the control UI is told it.
+    fn told(manager: &PluginManager, id: &str, field: &str) -> String {
+        manager.status_json().as_array().unwrap().iter().find(|p| str_or(p, "id", "") == id)
+            .map_or(String::new(), |p| str_or(p, field, "").to_string())
+    }
+
+    /// Whether `done` came true within `seconds`.
+    fn within(seconds: u64, done: impl Fn() -> bool) -> bool {
+        let until = Instant::now() + Duration::from_secs(seconds);
+        while !done() {
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        true
+    }
+
+    /// A Windows program writes a name with an accent in its code page: that line ended the log's reader, and every
+    /// later write of the plugin to its log failed (Python's HTTP server logs each request before it answers it).
+    #[test]
+    fn a_log_line_that_is_not_utf8_does_not_end_a_plugins_log() {
+        let (root, studio) = plugin_studio("log");
+        let says = if cfg!(windows) { "type said.bin 1>&2\r\n" } else { "cat said.bin >&2\n" };
+        let zip = script_plugin("talker", "1.0.0", &format!("{says}{ANSWERS}{WAITS}"), &[("said.bin", b"first\nC:/Users/\xc1ngel/model.gguf\nthird\n")]);
+        studio.plugins.install_zip_bytes(&studio, &zip).unwrap();
+        let log = &studio.plugins.log;
+        assert!(within(5, || log.said_since(0, "[talker] third")), "{}", log.tail(20));
+        assert!(log.said_since(0, "ngel/model.gguf"), "{}", log.tail(20));
+        studio.plugins.shutdown();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Python writes `__pycache__` into the folder of what it runs, and a plugin's folder is held to what was installed.
+    #[test]
+    fn a_python_plugin_is_told_to_write_nothing_into_its_folder_and_to_speak_utf8() {
+        let (root, studio) = plugin_studio("env");
+        let says = if cfg!(windows) {
+            "echo bytecode=%PYTHONDONTWRITEBYTECODE% speaks=%PYTHONIOENCODING% 1>&2\r\n"
+        } else {
+            "echo \"bytecode=$PYTHONDONTWRITEBYTECODE speaks=$PYTHONIOENCODING\" >&2\n"
+        };
+        studio.plugins.install_zip_bytes(&studio, &script_plugin("teller", "1.0.0", &format!("{says}{ANSWERS}{WAITS}"), &[])).unwrap();
+        let log = &studio.plugins.log;
+        assert!(within(5, || log.said_since(0, "[teller] bytecode=1 speaks=utf-8")), "{}", log.tail(20));
+        studio.plugins.shutdown();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A plugin's entry is often a launcher (`run.cmd` starts `python`): ending it alone left the program it started,
+    /// with its memory and a hold on its folder. (`ping`, like a plugin that is busy, does not see its stdin close.)
+    #[test]
+    fn stopping_a_plugin_ends_what_its_launcher_started_too() {
+        let (root, studio) = plugin_studio("tree");
+        let busy = if cfg!(windows) { "ping -n 25 127.0.0.1 >nul\r\n" } else { "sleep 25 &\necho $! >\"$OAIY_PLUGIN_DATA_DIR/pid\"\nwait\n" };
+        studio.plugins.install_zip_bytes(&studio, &script_plugin("busy", "1.0.0", &format!("{ANSWERS}{busy}"), &[])).unwrap();
+        assert_eq!(told(&studio.plugins, "busy", "state"), "running");
+        std::thread::sleep(Duration::from_millis(500));
+        studio.plugins.stop_local("busy");
+        if cfg!(windows) {
+            // (a program running in a folder holds it: Windows does not rename it)
+            let (dir, moved) = (root.join("plugins/busy"), root.join("plugins/moved"));
+            assert!(within(2, || std::fs::rename(&dir, &moved).is_ok()), "the program the launcher started still holds its folder");
+        } else {
+            let pid = std::fs::read_to_string(root.join("plugin-data/busy/pid")).unwrap();
+            let gone = || !Command::new("kill").args(["-0", pid.trim()]).stderr(Stdio::null()).status().unwrap().success();
+            assert!(within(2, gone), "the program the launcher started still runs");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The running version was stopped for its replacement, which then could not be put in its place: it was gone from
+    /// the list, though its files were all there.
+    #[cfg(windows)]
+    #[test]
+    fn a_replacement_that_cannot_be_installed_leaves_the_old_version_running() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (root, studio) = plugin_studio("replace");
+        let version = |v: &str| script_plugin("steady", v, &format!("{ANSWERS}{WAITS}"), &[("notes.txt", b"kept")]);
+        studio.plugins.install_zip_bytes(&studio, &version("1.0.0")).unwrap();
+        // (a file of it open in another program, which shares it with no one)
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(root.join("plugins/steady/notes.txt"));
+        let open = held.unwrap();
+        let refused = studio.plugins.install_zip_bytes(&studio, &version("2.0.0")).err();
+        drop(open);
+        assert!(refused.as_deref().is_some_and(|e| e.contains("cannot replace")), "{refused:?}");
+        assert_eq!((told(&studio.plugins, "steady", "state"), told(&studio.plugins, "steady", "version")), ("running".into(), "1.0.0".into()));
+        studio.plugins.shutdown();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// "plugin exited before answering" says nothing to do: what the plugin wrote last does.
+    #[test]
+    fn a_plugin_that_ends_before_it_answers_says_what_it_wrote_last() {
+        let (root, studio) = plugin_studio("why");
+        let says = if cfg!(windows) { "echo pyhton is not a command 1>&2\r\nexit /b 1\r\n" } else { "echo pyhton is not a command >&2\nexit 1\n" };
+        let installed = studio.plugins.install_zip_bytes(&studio, &script_plugin("broken", "1.0.0", says, &[])).unwrap();
+        assert_eq!((installed.id.as_str(), told(&studio.plugins, "broken", "state").as_str()), ("broken", "failed"));
+        let why = told(&studio.plugins, "broken", "error");
+        assert!(why.contains("pyhton is not a command"), "{why}");
+        // A client of the gateway is told that it does not run; its log is for the person at this computer.
+        let shared = crate::api::discovery::document(&studio, "http://127.0.0.1:8080", true).get("plugins").unwrap().to_json();
+        assert!(shared.contains("\"failed\"") && !shared.contains("pyhton"), "{shared}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A plugin whose program ends by itself is started again, with nobody at the control UI.
+    #[test]
+    fn a_plugin_that_crashes_is_started_again() {
+        let root = std::env::temp_dir().join(crate::util::random_id("oaiy-plugins-crash-"));
+        let crashes_once = if cfg!(windows) {
+            "if exist \"%OAIY_PLUGIN_DATA_DIR%\\ran\" goto again\r\necho x>\"%OAIY_PLUGIN_DATA_DIR%\\ran\"\r\nexit /b 3\r\n:again\r\n"
+        } else {
+            "if [ ! -e \"$OAIY_PLUGIN_DATA_DIR/ran\" ]; then echo x >\"$OAIY_PLUGIN_DATA_DIR/ran\"; exit 3; fi\n"
+        };
+        std::fs::create_dir_all(root.join("plugins")).unwrap();
+        let zip = script_plugin("fragile", "1.0.0", &format!("{ANSWERS}{crashes_once}{WAITS}"), &[]);
+        std::fs::write(root.join("plugins/fragile.zip"), zip).unwrap();
+        let config = root.join("oaiy-studio.json");
+        crate::config::save(&config, &crate::config::default_json()).unwrap();
+        let args = crate::Args { config, open: Some("none".into()), ui_port: Some(0), port: Some(0), start_llm: false };
+        let running = crate::launch(&args, true).unwrap();
+        let (plugins, ran) = (&running.studio.plugins, root.join("plugin-data/fragile/ran"));
+        assert!(within(5, || ran.exists() && told(plugins, "fragile", "state") != "running"), "it ends once: {}", plugins.log.tail(20));
+        assert!(within(10, || told(plugins, "fragile", "state") == "running"), "{}", plugins.log.tail(20));
+        running.studio.shutdown();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Restarted by hand with a manifest that cannot be read (being edited, say), it was "restarting" for ever: nothing
+    /// was starting it, and nothing said why.
+    #[test]
+    fn a_plugin_whose_manifest_cannot_be_read_says_so_when_it_is_restarted() {
+        let (root, studio) = plugin_studio("unreadable");
+        studio.plugins.install_zip_bytes(&studio, &script_plugin("steady", "1.0.0", &format!("{ANSWERS}{WAITS}"), &[])).unwrap();
+        let manifest = root.join("plugins").join("steady").join("manifest.json");
+        let as_it_was = std::fs::read(&manifest).unwrap();
+        std::fs::write(&manifest, b"{ half an edit").unwrap();
+        let why = studio.plugins.restart_local(&studio, "steady").unwrap_err();
+        assert_eq!((told(&studio.plugins, "steady", "state"), told(&studio.plugins, "steady", "error")), ("failed".to_string(), why));
+        // Put right, it is started again.
+        std::fs::write(&manifest, as_it_was).unwrap();
+        studio.plugins.restart_local(&studio, "steady").unwrap();
+        assert_eq!(told(&studio.plugins, "steady", "state"), "running");
+        studio.plugins.shutdown();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The example in `examples/plugins/template-llm`, which a new plugin is copied from, does what `docs/PLUGINS.md`
+    /// and its README say, installed as a person installs it and asked through the gateway. (Where Python is.)
+    #[test]
+    fn the_example_plugin_works_through_the_gateway() {
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        if !std::process::Command::new(python).arg("--version").output().is_ok_and(|o| o.status.success()) {
+            return;
+        }
+        let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins/template-llm");
+        let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(&example).unwrap().flatten().filter(|f| f.path().is_file())
+            .map(|f| (f.file_name().into_string().unwrap(), std::fs::read(f.path()).unwrap())).collect();
+        if !cfg!(windows) {
+            let manifest = files.iter_mut().find(|(name, _)| name == "manifest.json").unwrap();
+            manifest.1 = String::from_utf8(manifest.1.clone()).unwrap().replace("run.cmd", "run.sh").into_bytes();
+        }
+        let entries: Vec<(&str, &[u8])> = files.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())).collect();
+
+        let root = std::env::temp_dir().join(crate::util::random_id("oaiy-example-plugin-"));
+        std::fs::create_dir_all(&root).unwrap();
+        let config = root.join("oaiy-studio.json");
+        crate::config::save(&config, &crate::config::default_json()).unwrap();
+        let running = crate::launch(&crate::Args { config, open: Some("none".into()), ui_port: Some(0), port: Some(0), start_llm: false }, true).unwrap();
+        let plugins = &running.studio.plugins;
+        plugins.install_zip_bytes(&running.studio, &zip_install::build_test_zip_stored(&entries)).unwrap();
+        let gateway = running.gateway_url.strip_prefix("http://").unwrap().to_string();
+        let ask = |method: &str, path: &str, body: &str| {
+            let answer = fetch(&gateway, method, path, &[("Content-Type", "application/json")], body.as_bytes(), Duration::from_secs(20)).unwrap();
+            let (status, kind) = (answer.status, answer.header("content-type").unwrap_or("").to_string());
+            (status, kind, String::from_utf8(answer.body(1 << 20).unwrap()).unwrap())
+        };
+
+        assert!(ask("GET", "/v1/models", "").2.contains("template-echo-llm"));
+        assert!(ask("GET", "/ext/template-llm/ping", "").2.contains("\"ok\": true"));
+        let ticks = ask("GET", "/ext/template-llm/stream", "");
+        assert!(ticks.1.starts_with("text/event-stream") && ticks.2.matches("data: ").count() == 3, "{ticks:?}");
+        let chat = r#""messages":[{"role":"user","content":[{"type":"text","text":"hello there"}]}]"#;
+        for (path, asks) in [("/v1/chat/completions", chat), ("/v1/completions", r#""prompt":"hello there""#)] {
+            for model in ["template-echo-llm", "plugin:template-llm/template-echo-llm"] {
+                let whole = ask("POST", path, &format!(r#"{{"model":"{model}",{asks}}}"#));
+                assert!(whole.0 == 200 && whole.2.contains("You said: hello there"), "{path}: {whole:?}");
+            }
+            let streamed = ask("POST", path, &format!(r#"{{"model":"template-echo-llm","stream":true,{asks}}}"#));
+            assert!(streamed.0 == 200 && streamed.1.starts_with("text/event-stream"), "{path}: {streamed:?}");
+            assert!(streamed.2.contains("\"there \"") && streamed.2.ends_with("data: [DONE]\n\n"), "{path}: {streamed:?}");
+        }
+        // Its model is let go when OAIY asks, which it says, and is back with the next request.
+        plugins.unload_plugin("template-llm", "a test").unwrap();
+        assert!(ask("GET", "/ext/template-llm/ping", "").2.contains("\"unload_count\": 1"));
+        assert!(plugins.list_models().iter().all(|m| !m.loaded));
+        assert_eq!(ask("POST", "/v1/completions", r#"{"model":"template-echo-llm","prompt":"x"}"#).0, 200);
+
+        // Nothing was written beside its files, which is what the desktop checks before it starts it again.
+        let mut left: Vec<String> = std::fs::read_dir(root.join("plugins").join("template-llm")).unwrap().flatten().map(|f| f.file_name().into_string().unwrap()).collect();
+        let mut came: Vec<String> = files.iter().map(|(name, _)| name.clone()).collect();
+        left.sort();
+        came.sort();
+        assert_eq!(left, came);
+        running.studio.shutdown();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// One that ends each time it is started is left ended after three more tries, with why; Restart, or a long run, gives
+    /// it its tries back.
+    #[test]
+    fn a_plugin_that_keeps_crashing_is_left_after_three_restarts() {
+        let (root, studio) = plugin_studio("gives-up");
+        let plugins = &studio.plugins;
+        let ends = if cfg!(windows) {
+            "echo x>>\"%OAIY_PLUGIN_DATA_DIR%\\starts\"\r\necho out of memory 1>&2\r\nexit /b 3\r\n"
+        } else {
+            "echo x >>\"$OAIY_PLUGIN_DATA_DIR/starts\"\necho out of memory >&2\nexit 3\n"
+        };
+        plugins.install_zip_bytes(&studio, &script_plugin("doomed", "1.0.0", &format!("{ANSWERS}{ends}"), &[])).unwrap();
+        let ended = || within(5, || told(plugins, "doomed", "state") != "running");
+        // (the plugins are looked after as if the waits, 16 seconds at the most, had gone by)
+        let later = |seconds: u64| Instant::now() + Duration::from_secs(seconds);
+        for wait in ["after 1 s (try 1 of 3)", "after 4 s (try 2 of 3)", "after 16 s (try 3 of 3)"] {
+            assert!(ended());
+            let why = told(plugins, "doomed", "error");
+            assert!(why.contains(wait) && why.contains("out of memory"), "{wait}: {why}");
+            assert_eq!(told(plugins, "doomed", "state"), "restarting");
+            plugins.look_after(&studio, Instant::now());
+            assert_eq!(told(plugins, "doomed", "state"), "restarting", "not before its time");
+            plugins.look_after(&studio, later(17));
+        }
+        assert!(ended());
+        assert_eq!(told(plugins, "doomed", "state"), "exited");
+        assert!(told(plugins, "doomed", "error").contains("out of memory. It was started again 3 times"), "{}", told(plugins, "doomed", "error"));
+        plugins.look_after(&studio, later(3600));
+        let starts = || std::fs::read_to_string(root.join("plugin-data/doomed/starts")).unwrap().lines().count();
+        assert_eq!((told(plugins, "doomed", "state"), starts()), ("exited".into(), 4));
+        // Started by hand it is a plugin like another.
+        let _ = plugins.restart_local(&studio, "doomed");
+        assert!(ended() && told(plugins, "doomed", "error").contains("(try 1 of 3)"), "{}", told(plugins, "doomed", "error"));
+        // And so is one that ran for a minute before it ended: no try counts against it.
+        plugins.look_after(&studio, later(2));
+        assert!(within(5, || starts() == 6));
+        std::thread::sleep(Duration::from_millis(500));
+        plugins.look_after(&studio, later(61));
+        assert!(told(plugins, "doomed", "error").contains("(try 1 of 3)"), "{}", told(plugins, "doomed", "error"));
+        plugins.shutdown();
         std::fs::remove_dir_all(root).unwrap();
     }
 

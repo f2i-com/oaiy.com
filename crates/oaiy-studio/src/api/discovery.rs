@@ -520,7 +520,7 @@ pub fn document(studio: &Studio, base: &str, authorized: bool) -> Json {
 
     doc.extend([
         ("endpoints".into(), Json::Arr(endpoints)),
-        ("plugins".into(), studio.plugins.status_json()),
+        ("plugins".into(), without_reasons(studio.plugins.status_json())),
         ("models".into(), Json::Obj(models_fields)),
         ("defaults".into(), Json::Obj(defaults_fields)),
         (
@@ -576,6 +576,18 @@ pub fn document(studio: &Studio, base: &str, authorized: bool) -> Json {
         ),
     ]);
     Json::Obj(doc)
+}
+
+/// The plugins' status without why one does not run: that names this computer's folders and quotes the plugin's log, for
+/// the control UI, not for every client of the gateway. (That it does not run is its `state`.)
+fn without_reasons(plugins: Json) -> Json {
+    match plugins {
+        Json::Arr(list) => Json::Arr(list.into_iter().map(|p| match p {
+            Json::Obj(fields) => Json::Obj(fields.into_iter().filter(|(k, _)| k != "error").collect()),
+            other => other,
+        }).collect()),
+        other => other,
+    }
 }
 
 /// Convert a [`crate::plugins::PluginModel`] into a `/v1/discovery` model entry, preserving any

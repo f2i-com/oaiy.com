@@ -16,7 +16,7 @@
 use crate::media::{self, Job, Kind};
 use crate::util::{base64_encode, bool_or, error_json, int_or, now, str_or};
 use crate::Studio;
-use oaiy_engine::http::{fetch, fetch_while, respond, respond_with, Request, Stream};
+use oaiy_engine::http::{fetch, fetch_while, respond, respond_head, respond_with, Request, Stream};
 use oaiy_engine::json::Json;
 use std::io;
 use std::net::TcpStream;
@@ -400,6 +400,10 @@ fn proxy_plugin_http(
     if let Some(r) = req.header("range") {
         headers.push(("Range", r));
     }
+    // (the rest of a file is asked for only if it is still the one it was: `ETag` and `Last-Modified` reach the caller)
+    if let Some(r) = req.header("if-range") {
+        headers.push(("If-Range", r));
+    }
     if trusted {
         headers.push(("X-OAIY-Trusted", "1"));
     }
@@ -409,6 +413,9 @@ fn proxy_plugin_http(
     if let Some(session) = req.header("x-oaiy-session") {
         headers.push(("X-OAIY-Session", session));
     }
+    // At work until it is answered, so its model is not unloaded in the middle of it. A `GET` is not counted: a page that
+    // watches the plugin holds one open for as long as it is shown, and the GPU's memory would never be given back.
+    let _working = (!matches!(req.method.as_str(), "GET" | "HEAD")).then(|| studio.plugins.work(plugin_id));
     let caller = w.try_clone().ok();
     let wanted = || caller.as_ref().is_none_or(|c| !caller_gone(c));
     let response = match fetch_while(addr, &req.method, upstream_path, &headers, body, UPSTREAM_READ, &wanted) {
@@ -420,37 +427,56 @@ fn proxy_plugin_http(
             return send(w, Err(fail(502, format!("plugin {plugin_id} did not answer: {e}"))));
         }
     };
-    relay_plugin_response(w, response)
+    relay_plugin_response(w, response, req.method == "HEAD")
 }
 
-fn relay_plugin_response(w: &mut TcpStream, response: oaiy_engine::http::Response) -> io::Result<bool> {
+/// What a plugin says of its answer, beside its type and its length, passed on: which part of a file it is, and whether it
+/// is still the same file (a page's `<video>` seeks by them), the samples a second of raw sound, and the file's name.
+const PLUGIN_KEPT: [&str; 8] =
+    ["Content-Range", "Accept-Ranges", "ETag", "Last-Modified", "X-Sample-Rate", "Cache-Control", "Content-Disposition", "Location"];
+
+/// Pass a plugin's answer on as it is read. `head_only`: it was asked for its head, and sends no body.
+fn relay_plugin_response(w: &mut TcpStream, response: oaiy_engine::http::Response, head_only: bool) -> io::Result<bool> {
+    use std::io::Write as _;
     let status = response.status;
     let rtype = response.header("content-type").unwrap_or("application/json").to_string();
-    let rtype_lc = rtype.to_ascii_lowercase();
-    let streamed = rtype_lc.contains("event-stream")
-        || rtype_lc.contains("multipart/x-mixed-replace")
-        || rtype_lc.starts_with("video/")
-        || rtype_lc.starts_with("audio/pcm")
-        || response.header("transfer-encoding").is_some_and(|t| t.to_ascii_lowercase().contains("chunked"))
-        || response.header("content-length").is_none();
-    if streamed {
-        let mut out = Stream::start_status(w, status, &rtype)?;
-        let r = response.for_each_chunk(|chunk| out.send(chunk));
-        if r.is_ok() {
-            out.finish()?;
+    let mut extra: Vec<(&str, String)> = PLUGIN_KEPT
+        .iter()
+        .filter_map(|name| response.header(name).filter(|v| !v.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))).map(|v| (*name, v.to_string())))
+        .collect();
+    let chunked = response.header("transfer-encoding").is_some_and(|t| t.to_ascii_lowercase().contains("chunked"));
+    let length = response.header("content-length").and_then(|n| n.trim().parse::<u64>().ok()).filter(|_| !chunked);
+    // (these have no body whatever their head says: one is not waited for)
+    let no_content = matches!(status, 204 | 304);
+    let empty = head_only || no_content;
+    if let Some(len) = length.or(no_content.then_some(0)).filter(|_| empty || !rtype.to_ascii_lowercase().contains("event-stream")) {
+        let extra: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        respond_head(w, status, &rtype, &extra, len, true)?;
+        if !empty {
+            response.for_each_chunk(|chunk| w.write_all(chunk))?;
         }
-        r.map(|_| true)
-    } else {
-        let mut extra: Vec<(&str, String)> = Vec::new();
-        for name in ["cache-control", "content-disposition", "location"] {
-            if let Some(v) = response.header(name) {
-                extra.push((name, v.to_string()));
-            }
-        }
-        let body = response.body(64 << 20)?;
-        let refs: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        respond_with(w, status, &rtype, &refs, &body, true).map(|_| true)
+        w.flush()?;
+        return Ok(true);
     }
+    // (a stream says it is not to be kept, whatever the plugin says of it)
+    extra.retain(|(name, _)| *name != "Cache-Control");
+    let extra: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    super::peers::start_chunked_head(w, status, &rtype, &extra)?;
+    if empty {
+        return Ok(true);
+    }
+    response.for_each_chunk(|chunk| {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        write!(w, "{:x}\r\n", chunk.len())?;
+        w.write_all(chunk)?;
+        w.write_all(b"\r\n")?;
+        w.flush()
+    })?;
+    w.write_all(b"0\r\n\r\n")?;
+    w.flush()?;
+    Ok(true)
 }
 
 /// Forward an OpenAI chat/completions call to a running `inference` plugin serving that model.
@@ -579,9 +605,15 @@ fn proxy(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream, upstream: &str)
         Err(e) => return send(w, Err(fail(503, e))),
     };
     if exclusive {
-        // Free any warm local image worker and idle unloadable plugins before starting or hot-switching an LLM onto the media GPU.
+        // Free any warm local image worker before an LLM runs on the media GPU,
         studio.media.let_go_local();
-        studio.plugins.unload_all_unloadable("LLM starting on shared GPU");
+        // and idle unloadable plugins before one is started or hot-switched onto it. A model that is loaded already needs
+        // no more memory: a plugin used in turn with it had its model unloaded, and loaded again, at every message.
+        let held = studio.llm.resident();
+        let loads = !studio.llm.is_running() || model.as_deref().is_some_and(|m| held.as_deref() != Some(m) && !studio.llm.lacks(m));
+        if loads {
+            studio.plugins.unload_all_unloadable("LLM starting on shared GPU");
+        }
     }
     // A request that names no model is answered by the model this computer's engine holds where it holds another than
     // the default (the eGPU's, which does not answer), as it was; one that names a model it was started without is
@@ -2080,6 +2112,170 @@ mod tests {
         std::thread::sleep(Duration::from_millis(500));
         assert!(engine.requests().is_empty(), "this computer's engine was not asked in the card's place");
         studio.egpu.stop();
+    }
+
+    /// A plugin at `addr` with one language model, and what it says of the GPU.
+    fn gpu_plugin(id: &str, addr: &str, policy: &str) -> crate::plugins::ExternalPlugin {
+        crate::plugins::ExternalPlugin {
+            id: id.into(),
+            name: id.into(),
+            version: "1.0.0".into(),
+            dir: PathBuf::from("."),
+            addr: addr.into(),
+            http_token: format!("tok-{id}"),
+            capabilities: vec!["oaiy.api.route".into(), "oaiy.inference.llm".into(), "oaiy.gpu.lease".into()],
+            routes: vec![crate::plugins::PluginRoute {
+                prefix: format!("/ext/{id}"),
+                methods: vec!["GET".into(), "HEAD".into()],
+                streaming: true,
+                auth: "gateway".into(),
+                query_key_auth: true,
+                description: String::new(),
+                operations: Vec::new(),
+            }],
+            inference: Some(crate::plugins::PluginInference {
+                kinds: vec!["llm".into()],
+                model_catalog: None,
+                gpu: crate::plugins::PluginGpu { needs_lease: false, default_vram_gb: 4.0, can_unload: true, device_policy: policy.into() },
+                endpoints: crate::plugins::PluginEndpoints::default(),
+            }),
+            initial_models: Vec::new(),
+        }
+    }
+
+    /// What `head` (a request's, without its last empty line) gets from plugin `id`'s route through the gateway, as it
+    /// goes over the wire.
+    fn from_plugin(studio: &Arc<Studio>, head: &str) -> Vec<u8> {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = Arc::clone(studio);
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            oaiy_engine::http::serve(stream, |req, w| {
+                let to = served.plugins.match_route(&req.method, req.route()).unwrap();
+                proxy_plugin_route(&served, req, w, to, false).map(|_| false)
+            });
+        });
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(client, "{head}\r\nHost: {addr}\r\n\r\n").unwrap();
+        let mut got = Vec::new();
+        let _ = client.read_to_end(&mut got);
+        got
+    }
+
+    /// A page's `<video>` asks for a file in ranges, and part of one that does not say which part it is does not play.
+    #[test]
+    fn a_plugins_answer_says_which_part_of_a_file_it_is() {
+        const PART: &str = "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Length: 4\r\nContent-Range: bytes 2-5/10\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nCache-Control: max-age=60\r\nConnection: close\r\n\r\n2345";
+        let studio = Arc::new(Studio::for_test(&std::env::temp_dir(), crate::config::default_json()));
+        let plugin = StandIn::new(PART);
+        studio.provide_plugins(vec![gpu_plugin("clips", &plugin.addr, "auto")]);
+        let got = String::from_utf8(from_plugin(&studio, "GET /ext/clips/a.mp4?key=k HTTP/1.1\r\nRange: bytes=2-5\r\nIf-Range: \"v1\"")).unwrap();
+        assert!(got.starts_with("HTTP/1.1 206 ") && got.ends_with("\r\n\r\n2345"), "{got}");
+        for line in ["Content-Type: video/mp4", "Content-Length: 4", "Content-Range: bytes 2-5/10", "Accept-Ranges: bytes", "ETag: \"v1\"", "Cache-Control: max-age=60"] {
+            assert_eq!(got.matches(&format!("{line}\r\n")).count(), 1, "{line}: {got}");
+        }
+        assert!(!got.contains("no-cache") && !got.contains("chunked"), "{got}");
+        let (asked, _) = plugin.requests().remove(0);
+        assert!(asked.contains("Range: bytes=2-5\r\n") && asked.contains("If-Range: \"v1\"\r\n"), "{asked}");
+        // Its head alone, asked for alone: no body is waited for, and none is made up.
+        const HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 10\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n";
+        let plugin = StandIn::new(HEAD);
+        studio.provide_plugins(vec![gpu_plugin("clips", &plugin.addr, "auto")]);
+        let got = String::from_utf8(from_plugin(&studio, "HEAD /ext/clips/a.mp4 HTTP/1.1")).unwrap();
+        assert!(got.starts_with("HTTP/1.1 200 ") && got.contains("Content-Length: 10\r\n") && got.contains("Accept-Ranges: bytes\r\n") && got.ends_with("\r\n\r\n"), "{got}");
+        // A stream of a length nobody knows goes on as it comes, with what the plugin says of it.
+        const STREAM: &str = "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nX-Sample-Rate: 24000\r\nConnection: close\r\n\r\npcmpcm";
+        let plugin = StandIn::new(STREAM);
+        studio.provide_plugins(vec![gpu_plugin("clips", &plugin.addr, "auto")]);
+        let got = String::from_utf8(from_plugin(&studio, "GET /ext/clips/say HTTP/1.1")).unwrap();
+        assert!(got.contains("X-Sample-Rate: 24000\r\n") && got.contains("Transfer-Encoding: chunked\r\n") && got.ends_with("6\r\npcmpcm\r\n0\r\n\r\n"), "{got}");
+        assert_eq!(got.matches("Cache-Control: no-cache\r\n").count(), 1, "{got}");
+    }
+
+    /// A plugin that ends in the middle of an answer: the caller is not told the answer is whole, whichever way the
+    /// plugin sent it, and nothing of a header's value becomes a header of the gateway's.
+    #[test]
+    fn an_answer_a_plugin_broke_off_is_not_passed_on_as_whole() {
+        const CHUNKED: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n8\r\ndata: 1\n\r\n8\r\ndata";
+        const OF_A_LENGTH: &str = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 10\r\nETag: \"a\"\rSet-Cookie: a=b\r\n\r\n2345";
+        let studio = Arc::new(Studio::for_test(&std::env::temp_dir(), crate::config::default_json()));
+        for (answer, ends) in [(CHUNKED, "data: 1\n\r\n"), (OF_A_LENGTH, "\r\n\r\n2345")] {
+            let plugin = StandIn::new(answer);
+            studio.provide_plugins(vec![gpu_plugin("clips", &plugin.addr, "auto")]);
+            let got = String::from_utf8(from_plugin(&studio, "GET /ext/clips/a HTTP/1.1")).unwrap();
+            assert!(got.starts_with("HTTP/1.1 200 ") && got.contains(ends) && !got.ends_with("0\r\n\r\n"), "{got:?}");
+            assert!(!got.contains("Set-Cookie"), "{got:?}");
+        }
+    }
+
+    /// A file is passed on as it is read, however large: one over 64 MiB was an answer cut off after nothing.
+    #[test]
+    fn a_large_file_of_a_plugin_is_passed_on_whole() {
+        use std::io::{Read, Write};
+        const LEN: usize = 65 << 20;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 4096]);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {LEN}\r\nConnection: close\r\n\r\n");
+            let piece = vec![7u8; 1 << 20];
+            for _ in 0..LEN >> 20 {
+                if stream.write_all(&piece).is_err() {
+                    return;
+                }
+            }
+        });
+        let studio = Arc::new(Studio::for_test(&std::env::temp_dir(), crate::config::default_json()));
+        studio.provide_plugins(vec![gpu_plugin("files", &addr, "auto")]);
+        let got = from_plugin(&studio, "GET /ext/files/weights.zip HTTP/1.1");
+        let body = got.windows(4).position(|w| w == b"\r\n\r\n").map_or(0, |at| got.len() - at - 4);
+        assert_eq!(body, LEN);
+    }
+
+    /// The GPU's memory is asked back from a plugin for a language model that loads, not for each message to one that is
+    /// loaded; and never from one that said it runs beside it, nor in the middle of what one is writing.
+    #[test]
+    fn a_plugin_is_asked_for_the_gpus_memory_only_when_a_language_model_loads() {
+        use std::io::Write;
+        const DONE: &str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+        let cfg = br#"{"llm": {"enabled": true, "server": "no-such/oaiy-llm-server", "server_webgpu": "no-such/oaiy-llm-server-webgpu",
+            "models": [{"name": "small", "path": "small.gguf"}, {"name": "other", "path": "other.gguf"}]}, "media": {"llm_policy": "pause_llm"}}"#;
+        let studio = Arc::new(Studio::for_test(&std::env::temp_dir(), Json::parse(cfg).unwrap()));
+        let (makes_way, beside, engine) = (StandIn::new(DONE), StandIn::new(DONE), StandIn::new(ENGINE_SAYS));
+        let (busy, asked, _let_go) = a_model_that_thinks();
+        studio.provide_plugins(vec![gpu_plugin("makes-way", &makes_way.addr, "auto"), gpu_plugin("beside", &beside.addr, "coexist"), gpu_plugin("busy", &busy, "auto")]);
+        // One is writing a reply all the while.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let gateway = listener.local_addr().unwrap();
+        let served = Arc::clone(&studio);
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            oaiy_engine::http::serve(stream, |req, w| handle(&served, req, w, Matched { target: "chat".into(), spec: "openai".into(), rest: String::new() }, true));
+        });
+        let mut writing = std::net::TcpStream::connect(gateway).unwrap();
+        let body = r#"{"model": "plugin:busy/any", "messages": []}"#;
+        write!(writing, "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        asked.recv_timeout(Duration::from_secs(30)).expect("the busy plugin was asked");
+
+        let unloads = |p: &StandIn| p.requests().iter().filter(|(head, _)| head.starts_with("POST /internal/unload ")).count();
+        let say = |model: &str| chat(&studio, &format!(r#"{{"model": "{model}", "messages": []}}"#)).0;
+        let began = std::time::Instant::now();
+        // (nothing runs: the model is loaded for it, or would be, were its server here)
+        assert_eq!(say("small"), 503);
+        assert_eq!(unloads(&makes_way), 1);
+        studio.llm.adopt_serving(&engine.addr, "sk-studio-test", &["small", "other"]);
+        assert_eq!((say("small"), say("small")), (200, 200));
+        assert_eq!(unloads(&makes_way), 1, "the model that answers was loaded already");
+        assert_eq!(say("other"), 200);
+        assert_eq!(unloads(&makes_way), 2, "another model loads in its place");
+        assert_eq!(unloads(&beside), 0, "it said both fit");
+        assert!(began.elapsed() < Duration::from_secs(8), "no chat waited for the plugin that is writing: {:?}", began.elapsed());
+        assert!(studio.plugins.log.said_since(0, "busy is at work"), "{}", studio.plugins.log.tail(20));
+        drop(writing);
     }
 
     /// Something that stands for a server's process and stays for a minute.

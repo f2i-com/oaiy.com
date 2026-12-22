@@ -20,10 +20,31 @@ JSON-RPC 2.0 over stdin and stdout:
 - the plugin sends `event.emit` (one of its declared events), `log.emit`, and requests
   such as `flow.run`.
 
-A plugin that crashes is restarted after 1, 4 and 16 seconds, then shown as crashed. It
-starts with an environment built from nothing: a fixed set of `OAIY_*` values and the
-few OS variables a process needs, never the host's keys or tokens. `entry.command` must
-be a path inside the plugin's folder.
+A plugin that crashes is noticed within a second or so and restarted after 1, 4 and 16
+seconds, then shown as crashed. One that OAIY starts itself (as OAIY starts, or after a
+crash) and that cannot be launched or misses its handshake is tried again the same way; one
+started from the Plugins page is not, as the person is told there and can press Start again.
+A plugin that is refused (switched off, not trusted, a bad manifest) is not tried again: the
+answer would be the same. A minute of running gives the attempts back.
+
+The standalone studio starts a plugin that ended by itself again after the same waits, with the
+same three tries, given back after a minute of running. One that never came up is left until
+**Restart** is pressed, and it does not ask `plugin.health`: it sees a plugin that ended, not
+one that hangs.
+
+**Its environment** is built from nothing: a fixed set of `OAIY_*` values, the few OS
+variables a process needs, the person's own folders (`USERPROFILE`, `APPDATA`,
+`LOCALAPPDATA` on Windows, `HOME` elsewhere) and the choice of GPU
+(`CUDA_VISIBLE_DEVICES`, `WGPU_BACKEND` and the like), never what else OAIY's own environment
+holds. The list is `OS_ENV_ALLOW_LIST` in `plugins/runner.rs`. Of OAIY's own keys, the
+gateway's goes only to a plugin that declares `oaiy.gateway.call`, and the voice gateway's token
+only to the phone's plugin. `entry.command` must be a path inside the plugin's folder.
+
+**Its own folder is read-only by contract.** What was signed or trusted is every file in it,
+so a file the plugin writes there makes it another package, which OAIY does not start. It
+keeps its files in `OAIY_PLUGIN_DATA_DIR`. For Python, which would write `__pycache__` beside
+the modules it imports, OAIY sets `PYTHONDONTWRITEBYTECODE=1`; a plugin that starts Python
+with `-I` or `-E`, which ignore that, passes `-B` as well.
 
 **Installing.** In **Connections → Plugins**, from a folder, `.zip` or `.tar.gz` on this
 computer (or from the setup wizard's catalog). A plugin is native code: install only
@@ -220,7 +241,9 @@ A module stays on while its plugin is installed and switched on, whether or not 
 process is running at the moment, so a restart does not make pages flicker away. A
 module that goes off keeps its data. When two plugins provide one module, the lowest
 plugin id wins, with a warning. `GET /api/modules` (and `/api/modules/events`, sent on
-every change) gives the modules and everything the plugins contribute.
+every change) gives the modules and everything the plugins contribute, and `warnings`: what
+could not be used and why, each `{message, pluginId?}`. `pluginId` is the plugin it is about,
+which the Plugins page shows it with; one about several plugins has none.
 
 ### `agentTools`
 
@@ -386,7 +409,7 @@ Stdio JSON-RPC 2.0 handles lifecycle (`plugin.init`, `plugin.health`, `connector
 ```
 
 - **Prefix rules**: must start with `/v1/` or `/ext/<plugin-id>`, contain no `..`, `?`, `#`, whitespace, or control chars, and cannot shadow reserved core routes (`/health`, `/v1/discovery`, `/.well-known`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/files`, `/api`).
-- **Zero-buffering streaming**: responses with `text/event-stream`, `multipart/x-mixed-replace`, `video/*`, `audio/pcm`, or `Transfer-Encoding: chunked` stream chunk-by-chunk straight to callers.
+- **Zero-buffering streaming**: responses with `text/event-stream`, `multipart/x-mixed-replace`, `video/*`, `audio/pcm`, or `Transfer-Encoding: chunked` stream chunk-by-chunk straight to callers. Any other answer is passed on as it is read too, a file of any size with its `Content-Length`, and with the `Content-Range`, `Accept-Ranges`, `ETag` and `Last-Modified` the plugin gives it, so a `<video>` can seek (its `Range` and `If-Range` reach the plugin). List `HEAD` in `methods` to be asked for a head alone.
 - **Discovery & auth**: mounted routes inherit OAIY's gateway Bearer API key + CORS gates (with optional `queryKeyAuth: true` for browser `<video>` / `<img>` / `EventSource` `?key=` auth) and appear automatically in `GET /v1/discovery`. Use a separate `auth: "open"` route for public static files. A nested route owns its subtree, including its method restrictions.
 
 ### `inference` Section (Custom LLMs, Media & GPU Leases)
@@ -413,7 +436,7 @@ Stdio JSON-RPC 2.0 handles lifecycle (`plugin.init`, `plugin.health`, `connector
 
 - **LLM routing**: models advertised by an `inference.kinds: ["llm"]` plugin appear in `GET /v1/models` and `GET /v1/discovery`. Calls to `POST /v1/chat/completions` or `POST /v1/completions` naming that model (or `"plugin:<id>/<model>"`) stream directly to the plugin without launching `oaiy-llm-server`. When names collide, the built-in model keeps the short name and the plugin model uses its qualified name. The Studio Playground lists plugin LLMs under their provider.
 - **Model catalog**: an optional `modelCatalog` (plain relative path confined to the plugin bundle) merges its `models[]` download cards directly into OAIY Studio's Get Models catalog (`GET /api/downloads`).
-- **GPU lease broker & unload**: when `gpu.canUnload` is `true`, Studio invokes `POST <endpoints.unload>` to reclaim VRAM when another model needs the shared GPU, or on `POST /api/plugins/:id/unload`.
+- **GPU lease broker & unload**: when `gpu.canUnload` is `true`, Studio invokes `POST <endpoints.unload>` before it loads a language model onto the shared GPU and before a media job starts there, unless `gpu.devicePolicy` is `coexist` (both fit) or the plugin is at a request that is not a `GET` or `HEAD`. `POST /api/plugins/:id/unload` (the page's **Unload GPU**) asks at any time. A plugin that cannot let go yet answers `{"ok": false, "error": "why"}`, and keeps its lease.
 
 ### Reference Plugins in This Repo
 
