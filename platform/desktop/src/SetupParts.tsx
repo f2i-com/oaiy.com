@@ -14,7 +14,7 @@ import {
   type EnginePlan,
   type ServiceSnapshot,
 } from './api';
-import { chosenModel, groupModels, modelName, recommendedModel, type StepState } from './setupFlow';
+import { chosenModel, fermionHardware, groupModels, modelName, recommendedModel, type StepState } from './setupFlow';
 import { useVisiblePoll } from './useVisiblePoll';
 
 /**
@@ -416,6 +416,9 @@ function groupLabel(catalog: EngineCatalog | null, group: string): string {
  * license.
  */
 function modelFacts(m: EngineCatalogModel, gpuGb?: number): string {
+  if (m.runtime === 'fermion') {
+    return [m.sizeGb && `${m.sizeGb} GB download`, fermionHardware(m), m.license].filter(Boolean).join(' · ');
+  }
   const several = !!m.gpuCount && m.gpuCount > 1;
   const fit = gpuGb && m.vramGb && !several ? (m.vramGb <= gpuGb ? 'fits your GPU' : `more than your GPU’s ${gpuGb} GB`) : null;
   return [
@@ -568,7 +571,7 @@ function OwnModelFile({ onAdded }: { onAdded: (added: AddedModelFile) => void })
     >
       <strong>Or use a model file you already have</strong>
       <div className="folder-change-row">
-        <input type="text" aria-label="Model file" placeholder="The .gguf file’s full path" value={path} onChange={(e) => setPath(e.target.value)} disabled={busy} />
+        <input type="text" aria-label="Model file" placeholder="Full path to .gguf or Neutrino-2 .weights" value={path} onChange={(e) => setPath(e.target.value)} disabled={busy} />
         <button type="button" className="btn btn-secondary" onClick={() => void browse()} disabled={busy}>
           <FolderSearch size={14} /> Choose…
         </button>
@@ -577,7 +580,7 @@ function OwnModelFile({ onAdded }: { onAdded: (added: AddedModelFile) => void })
         </button>
       </div>
       <small className="form-hint">
-        A language model in a .gguf file you already have (of a model split into files, the first). After you add it, OAIY says whether the Agent can use its tools with it.
+        Choose a .gguf file (the first part for split models) or the main Neutrino-2 .weights file. Keep its draft file alongside it. OAIY checks whether the Agent can use tools.
       </small>
       {error && (
         <p className="card-warn" role="alert">
@@ -646,6 +649,7 @@ export function EngineModelCard({
   const [plan, setPlan] = useState<EnginePlan | null>(null);
   const [planError, setPlanError] = useState<string | null>(null);
   const chosen = chosenModel(catalog, group);
+  const chosenEntry = catalog?.models?.find((m) => m.group === group && m.id === chosen);
   const options = chosen ? [] : groupModels(catalog, group);
   // A download under way holds the choice: it is the one shown, and the others wait.
   const active = options.find((m) => m.download && ACTIVE.has(m.download.status)) ?? null;
@@ -726,6 +730,9 @@ export function EngineModelCard({
         <span className="setup-chosen">
           <span className="badge badge-ok">Chosen in Engines</span> <strong title={chosen}>{modelName(catalog, chosen)}</strong>
         </span>
+        {chosenEntry?.unsupported ? <p className="card-warn">{chosenEntry.unsupported}</p> : (chosenEntry?.runtime === 'fermion' || (added?.name === chosen && added.architecture === 'neutrino2')) && (
+          <p className="form-hint">Open Engines → Models to choose context and start the model. First use sets up Fermion. Powered by Neutrino, Fermion Research</p>
+        )}
         {/* What the engine said of the file as it added it (`tools`): said in words that name no model. */}
         {added && added.name === chosen && (
           <p className={added.tools ? 'form-hint setup-chat-only' : 'card-warn setup-chat-only'}>{addedFileLine(modelName(catalog, chosen), added)}</p>
@@ -759,6 +766,7 @@ export function EngineModelCard({
                   </strong>
                   {m.about && <small>{m.about}</small>}
                   <small className="setup-mono">{modelFacts(m, gpuGb)}</small>
+                  {m.runtime === 'fermion' && <small>First use sets up Fermion with Python from Services, uv or Python 3.10–3.14.</small>}
                 </span>
               </label>
             );

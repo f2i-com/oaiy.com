@@ -190,6 +190,38 @@ describe('editing a provider (the fields the form does not show)', () => {
 });
 
 describe('adding a provider', () => {
+  it('prefills a local Neutrino-2 chat provider for Flows and Agent and waits for Add provider', async () => {
+    await mount();
+    const button = (text: string) => Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.trim() === text)!;
+    await click(button('Add provider'));
+    await click(button('Use local Neutrino-2 (Fermion)'));
+    expect(container.textContent).toContain('fermion serve neutrino-2 --port 18112');
+    expect(field(/^Local endpoint/).checked).toBe(true);
+    expect(upsertMock).not.toHaveBeenCalled();
+    await submitForm();
+    expect(upsertMock).toHaveBeenCalledWith(expect.objectContaining({
+      id: 'fermion-neutrino-2',
+      name: 'Neutrino-2 (Fermion)',
+      protocol: 'openai',
+      baseUrl: 'http://127.0.0.1:18112/v1',
+      model: 'neutrino-2',
+      capabilities: ['chat'],
+      enabled: true,
+      allowLocal: true,
+    }));
+    expect(setKeyMock).not.toHaveBeenCalled();
+  });
+
+  it('keeps the Fermion shortcut off edits and partially filled forms', async () => {
+    await mount();
+    await click(byLabel('Edit OpenAI'));
+    expect(container.textContent).not.toContain('Use local Neutrino-2');
+    await click(Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Cancel')!);
+    await click(Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Add provider')!);
+    await setValue(field(/^API key/), 'new-key');
+    expect(container.textContent).not.toContain('Use local Neutrino-2');
+  });
+
   it('refuses a duplicate id before any API call', async () => {
     await mount();
     await click(Array.from(container.querySelectorAll<HTMLElement>('button')).find((b) => b.textContent?.trim() === 'Add provider')!); // + Add provider

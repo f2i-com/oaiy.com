@@ -412,7 +412,8 @@ pub fn browse(path: Option<&str>) -> Result<Json, String> {
             let ext = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
             let lower = name.to_ascii_lowercase();
             let tool = lower.contains("ffmpeg") || lower.starts_with("oaiy-");
-            let shown = SHOWN.contains(&ext.as_str()) && (ext != "exe" || tool) && (!ext.is_empty() || tool);
+            let shown = crate::models::neutrino::is_model(&p)
+                || (SHOWN.contains(&ext.as_str()) && (ext != "exe" || tool) && (!ext.is_empty() || tool));
             // A Python to run tinygrad with (`python3`, `python3.12`, `python.exe`: the eGPU's setting on a Mac).
             let python = lower.starts_with("python") && !lower.ends_with(".py");
             // NAF's and Real-ESRGAN's weights, the PyTorch files a model needs.
@@ -651,9 +652,12 @@ mod tests {
         for f in ["a.gguf", "notes.txt", "b.safetensors", "yunet.onnx", "naf_release.pth", "other.pth", "python3", "python3.12", "python_notes.py", "oaiy-llm-server", "oaiy-media.exe", "oaiy-notes.txt", "random.exe", "ffmpeg", "ffmpeg.exe", "tool"] {
             std::fs::write(d.join(f), b"x").unwrap();
         }
+        for f in ["neutrino-2-server.weights", "neutrino-2-draft-server.weights", "unrelated.weights"] {
+            std::fs::write(d.join(f), b"x").unwrap();
+        }
         let listing = browse(Some(d.to_str().unwrap())).unwrap();
         let names: Vec<_> = listing.get("entries").unwrap().as_array().unwrap().iter().map(|e| e.get("name").unwrap().as_str().unwrap().to_string()).collect();
-        assert_eq!(names, [".venv", "sub", "a.gguf", "b.safetensors", "ffmpeg", "ffmpeg.exe", "naf_release.pth", "oaiy-llm-server", "oaiy-media.exe", "python3", "python3.12", "yunet.onnx"]);
+        assert_eq!(names, [".venv", "sub", "a.gguf", "b.safetensors", "ffmpeg", "ffmpeg.exe", "naf_release.pth", "neutrino-2-server.weights", "oaiy-llm-server", "oaiy-media.exe", "python3", "python3.12", "yunet.onnx"]);
         assert!(browse(Some(d.join("missing").to_str().unwrap())).is_err());
         std::fs::remove_dir_all(d).unwrap();
         assert!(!browse(None).unwrap().get("entries").unwrap().as_array().unwrap().is_empty());

@@ -1778,8 +1778,13 @@ pub fn resolve_model(cfg: &Json, requested: Option<&str>) -> Option<String> {
 pub fn model_devices(cfg: &Json, name: &str) -> Vec<i64> {
     let llm = cfg.get("llm");
     let ints = |v: Option<&Json>| -> Vec<i64> { v.and_then(Json::as_array).unwrap_or(&[]).iter().filter_map(Json::as_i64).collect() };
-    let own = llm.and_then(|l| l.get("models")).and_then(Json::as_array).unwrap_or(&[]).iter()
-        .find(|m| str_or(m, "name", "") == name).map(|m| ints(m.get("devices"))).unwrap_or_default();
+    let model = llm.and_then(|l| l.get("models")).and_then(Json::as_array).unwrap_or(&[]).iter()
+        .find(|m| str_or(m, "name", "") == name);
+    let own = model.map(|m| ints(m.get("devices"))).unwrap_or_default();
+    if model.is_some_and(crate::llm::is_neutrino) {
+        // Fermion binds exactly one card, so unrelated media on another card can keep running.
+        return vec![own.first().copied().or_else(|| ints(llm.and_then(|l| l.get("devices"))).first().copied()).unwrap_or(0)];
+    }
     if !own.is_empty() {
         return own;
     }

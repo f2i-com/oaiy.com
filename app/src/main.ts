@@ -396,12 +396,15 @@ async function main(): Promise<void> {
     // The business's name (or the receptionist's) may have changed with the calendar's settings.
     if (tool === 'calendar_settings_set') void identity.refresh();
   };
-  /**
-   * The provider a conversation of `kind` runs on: the engine's (as chosen in Settings, followed as always), or ChatGPT's
-   * when the desktop says so. A paired computer's model works in the window its engine has, where the desktop says it.
-   */
-  const agentProvider = (kind: AgentKind): ProviderConfig | null =>
-    providerFor(kind, agentModel, activeProvider(), desktop, codexDefault, (id) => networkModels.find((m) => m.id === id)?.contextTokens, (id) => providerThinksAs(id, desktopProviders));
+  // The desktop gateway creates a fresh provider object for every request.
+  // Keep only the detected window for that route and model, never its token.
+  const desktopWindows = new Map<string, NonNullable<ProviderConfig['detectedContext']>>();
+  const windowKey = (p: ProviderConfig) => JSON.stringify([p.id, p.baseUrl, p.modelId]);
+  const agentProvider = (kind: AgentKind): ProviderConfig | null => {
+    const p = providerFor(kind, agentModel, activeProvider(), desktop, codexDefault, (id) => networkModels.find((m) => m.id === id)?.contextTokens, (id) => providerThinksAs(id, desktopProviders));
+    if (p && desktop && agentModel.source === 'provider') p.detectedContext = desktopWindows.get(windowKey(p));
+    return p;
+  };
   /**
    * What a run with nothing to run on says. With computers paired that lend their language models, where to choose
    * one (this computer's OAIY may have none: its own window's first run, before a model is downloaded); else the
@@ -1701,10 +1704,10 @@ async function main(): Promise<void> {
         },
         onWindow: (tokens) => {
           const p = agentProvider(kind());
-          // Only a provider of Settings' is told (ChatGPT's window is set, not learnt).
-          if (!p?.modelId || !providers.includes(p)) return;
+          if (!p?.modelId || p.contextTokens) return;
           p.detectedContext = { model: p.modelId, tokens, how: 'the server, when a prompt was too long', at: Date.now() };
-          void saveProviders(providers, activeId);
+          if (providers.includes(p)) void saveProviders(providers, activeId);
+          else desktopWindows.set(windowKey(p), p.detectedContext);
         },
       };
     };
@@ -2192,7 +2195,7 @@ async function main(): Promise<void> {
     // The provider the conversation runs on: ChatGPT's window is set, so it is not asked.
     const p = agentProvider('project');
     if (!p?.modelId || p.contextTokens) return;
-    const key = `${p.id}|${p.modelId}`;
+    const key = windowKey(p);
     if (windowsChecked.has(key)) return;
     windowsChecked.add(key);
     // Asked again each session: a server restarted with another context says so; kept from before when it does not answer.
@@ -2204,7 +2207,8 @@ async function main(): Promise<void> {
       }
       if (found && (p.detectedContext?.model !== p.modelId || p.detectedContext.tokens !== found.tokens)) {
         p.detectedContext = { model: p.modelId, tokens: found.tokens, how: found.how, at: Date.now() };
-        await saveProviders(providers, activeId);
+        if (providers.includes(p)) await saveProviders(providers, activeId);
+        else desktopWindows.set(key, p.detectedContext);
       }
     }
     const w = contextWindow(p);
@@ -2576,13 +2580,13 @@ async function main(): Promise<void> {
       }
       // The model is loaded now: a window that was only guessed can be read for real.
       const p = activeProvider();
-      if (p?.modelId && windowsGuessed.has(`${p.id}|${p.modelId}`)) {
-        windowsGuessed.delete(`${p.id}|${p.modelId}`);
+      if (p?.modelId && windowsGuessed.has(windowKey(p))) {
+        windowsGuessed.delete(windowKey(p));
         const found = await detectContextWindow(p, AbortSignal.timeout(8000)).catch(() => null);
         if (found && !found.guess) {
           p.detectedContext = { model: p.modelId, tokens: found.tokens, how: found.how, at: Date.now() };
           await saveProviders(providers, activeId);
-          windowsChecked.delete(`${p.id}|${p.modelId}`);
+          windowsChecked.delete(windowKey(p));
           contextSaid = `${p.modelId}: ${formatTokens(found.tokens)} tokens of context (from ${found.how}), now that the model is loaded. The conversation is compacted at ${Math.round(agentSettings.compactAt * 100)}%.`;
           if (project === runProject && !viewing) chat.contextNote(contextSaid, found.tokens);
         }

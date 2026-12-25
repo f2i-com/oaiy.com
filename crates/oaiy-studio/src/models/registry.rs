@@ -760,7 +760,9 @@ pub fn add(cfg: &mut Json, path: &Path, name: Option<&str>, target: Option<(&str
     let d = if to_image { detect::as_qwen_image_encoder(&d, path).unwrap_or(d) } else { d };
     let to_moss = target.is_some_and(|(s, m)| s == "image" && get(cfg, &["media", "image", "models", m]).is_some_and(|e| str_or(e, "architecture", "") == "moss-image"));
     let d = if to_moss { detect::as_moss_encoder(&d, path).unwrap_or(d) } else { d };
-    let wanted = name.map(str::to_string).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| detect::model_name(path));
+    let wanted = name.map(str::to_string).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| {
+        if d.format == "fermion" { super::neutrino::ID.to_string() } else { detect::model_name(path) }
+    });
     let added = match &d.role {
         Role::Component { .. } => attach(cfg, &d, target, path)?,
         Role::Llm => {

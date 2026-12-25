@@ -1,4 +1,4 @@
-//! Supervision of the language model: `oaiy-llm-server` as a child process on a
+//! Supervision of the language model: OAIY or Fermion as a child process on a
 //! private loopback port with a random key. The gateway proxies to it; nothing
 //! else can reach it.
 //!
@@ -10,6 +10,7 @@
 
 // A graphics card OAIY's own engine cannot reach, through tinygrad's LLM server (macOS only).
 pub(crate) mod egpu;
+mod fermion;
 
 use crate::config;
 use crate::util::{bool_or, int_or, num_or, random_key, str_or, LogRing};
@@ -47,6 +48,8 @@ impl State {
 
 struct Inner {
     state: State,
+    /// A Fermion child serves one model. A native child can swap GGUF/checkpoint models in-process.
+    fermion: bool,
     error: Option<String>,
     child: Option<Child>,
     /// Held open for `--watch-stdin`: when the studio exits, however it exits,
@@ -192,6 +195,24 @@ pub fn default_model(llm: &Json) -> String {
     llm.get("models").and_then(Json::as_array).and_then(|m| m.iter().find(|m| bool_or(m, "enabled", true))).map(|m| str_or(m, "name", "").to_string()).unwrap_or_default()
 }
 
+pub(crate) fn is_neutrino(model: &Json) -> bool {
+    crate::models::neutrino::is_model(Path::new(str_or(model, "path", "")))
+}
+
+fn enabled_model<'a>(llm: &'a Json, name: &str) -> Option<&'a Json> {
+    llm.get("models")?.as_array()?.iter().find(|m| bool_or(m, "enabled", true) && str_or(m, "name", "") == name)
+}
+
+/// The native Fermion runtime uses one device, with a model's own choice taking priority.
+fn fermion_settings(llm: &Json, m: &Json) -> (u32, Option<u32>) {
+    let first = |j: &Json| j.get("devices")?.as_array()?.first()?.as_i64().and_then(|n| u32::try_from(n).ok());
+    let ctx = match int_or(llm, "ctx", 0) {
+        0 => 32768,
+        n => n.clamp(2048, 131072) as u32,
+    };
+    (ctx, first(m).or_else(|| first(llm)))
+}
+
 /// Whether this computer's engine holds a model ahead of time: the default model ([`default_model`]), where it runs
 /// here. Not where it is set to run on the eGPU (and that is switched on), whose server holds it: one model is loaded
 /// at a time, on the card or here, never one on each (a 24 GB Mac held a model of its own in its memory beside the
@@ -219,19 +240,49 @@ fn not_started_with(name: &str, models: &[String]) -> String {
 /// What a start of the language model is told once the studio has stopped ([`Llm::close`]).
 const CLOSED: &str = "the studio is stopping: the language model is not started again";
 
-/// The server's command line. Its key is not on it: it goes in the environment (`OAIY_LLM_API_KEY`, see `server_command`),
-/// where another user's `ps` does not show it.
+/// Inputs which require a restart. Check both the default and the running model as they can
+/// belong to different processes. A runtime never receives arguments intended for the other.
+#[derive(PartialEq)]
+pub(crate) enum LaunchSettings {
+    Native(Vec<String>),
+    Fermion { name: String, path: PathBuf, ctx: u32, gpu: Option<u32>, draft: bool },
+}
+
+pub(crate) fn launch_settings(llm: &Json, root: &Path, first: Option<&str>) -> Option<LaunchSettings> {
+    let models = ordered_models(llm, first).ok()?;
+    let m = models[0];
+    if is_neutrino(m) {
+        let (ctx, gpu) = fermion_settings(llm, m);
+        return Some(LaunchSettings::Fermion {
+            name: str_or(m, "name", "").to_string(),
+            path: config::resolve(root, str_or(m, "path", "")),
+            ctx, gpu, draft: bool_or(m, "speculative", true),
+        });
+    }
+    Some(LaunchSettings::Native(native_arguments(llm, root, 0, true, models).0))
+}
+
+#[cfg(test)]
 pub fn arguments(llm: &Json, root: &Path, port: u16, local_images: bool) -> Result<(Vec<String>, Vec<String>), String> {
     arguments_for(llm, root, port, local_images, None)
 }
 
-/// [`arguments`], with the model a request is waiting for (`first`) as the one the server loads as it starts.
+/// The command line for an OAIY server, including one run on an eGPU.
+pub fn arguments_for(llm: &Json, root: &Path, port: u16, local_images: bool, first: Option<&str>) -> Result<(Vec<String>, Vec<String>), String> {
+    let ordered = ordered_models(llm, first)?;
+    if is_neutrino(ordered[0]) {
+        return Err("Neutrino-2 requires the Fermion runtime.".into());
+    }
+    Ok(native_arguments(llm, root, port, local_images, ordered))
+}
+
+/// Choose the runtime from the file, independent of the model's user-editable name or GGUF backend.
 ///
 /// The server loads its first model at once and the others when they are asked for. That first one is `first` where
 /// it names an enabled model, else the default. A default that is set to run on the eGPU (macOS, `crate::llm::egpu`) is
 /// tinygrad's server's to hold, so the first model that is not is loaded here instead: a 24 GB Mac has no room to
 /// load a 27B beside the card for nothing.
-pub fn arguments_for(llm: &Json, root: &Path, port: u16, local_images: bool, first: Option<&str>) -> Result<(Vec<String>, Vec<String>), String> {
+fn ordered_models<'a>(llm: &'a Json, first: Option<&str>) -> Result<Vec<&'a Json>, String> {
     let models: Vec<&Json> = llm
         .get("models")
         .and_then(Json::as_array)
@@ -250,7 +301,13 @@ pub fn arguments_for(llm: &Json, root: &Path, port: u16, local_images: bool, fir
     // computer beside the card's copy, 21 GB of a 24 GB Mac for a 35B. Only a model asked for first, where the card
     // does not answer, is loaded here)
     let mut ordered = vec![models[primary]];
-    ordered.extend(models.iter().enumerate().filter(|(i, _)| *i != primary && here(i)).map(|(_, m)| *m));
+    if !is_neutrino(models[primary]) {
+        ordered.extend(models.iter().enumerate().filter(|(i, m)| *i != primary && here(i) && !is_neutrino(m)).map(|(_, m)| *m));
+    }
+    Ok(ordered)
+}
+
+fn native_arguments(llm: &Json, root: &Path, port: u16, local_images: bool, ordered: Vec<&Json>) -> (Vec<String>, Vec<String>) {
     let path = |m: &Json, key: &str| config::resolve(root, str_or(m, key, "")).to_string_lossy().into_owned();
     let mut a: Vec<String> = Vec::new();
     let mut push = |k: &str, v: String| {
@@ -351,7 +408,7 @@ pub fn arguments_for(llm: &Json, root: &Path, port: u16, local_images: bool, fir
         }
     }
     let names = ordered.iter().map(|m| str_or(m, "name", "").to_string()).collect();
-    Ok((a, names))
+    (a, names)
 }
 
 impl Llm {
@@ -359,6 +416,7 @@ impl Llm {
         Llm {
             inner: Mutex::new(Inner {
                 state: State::Stopped,
+                fermion: false,
                 error: None,
                 child: None,
                 lifeline: None,
@@ -413,6 +471,44 @@ impl Llm {
     pub fn hold(&self) -> Held<'_> {
         self.lock().held += 1;
         Held(self)
+    }
+
+    /// Hold exactly the process we waited for. A simultaneous model switch may have replaced it.
+    pub(crate) fn hold_endpoint(&self, ep: &Endpoint) -> Option<(Held<'_>, bool)> {
+        let mut g = self.lock();
+        if g.state != State::Ready || g.addr != ep.addr || g.key != ep.key {
+            return None;
+        }
+        g.held += 1;
+        Some((Held(self), g.fermion))
+    }
+
+    /// Switching between native and Fermion requires a new process. Never kill a load or another
+    /// caller's reply to do this. Same-runtime GGUF switches remain oaiy-llm-server's responsibility.
+    pub(crate) fn prepare_runtime(&self, llm: &Json, name: &str) -> Result<(), String> {
+        let Some(model) = enabled_model(llm, name) else { return Ok(()) };
+        let _reap = self.reap.lock().unwrap_or_else(|p| p.into_inner());
+        let child = {
+            let mut g = self.lock();
+            if g.state == State::Failed && g.fermion != is_neutrino(model) {
+                // A failed install must not block the other runtime's next start.
+                g.failures = 0;
+                g.failed_at = None;
+            }
+            if !matches!(g.state, State::Starting | State::Ready)
+                || g.models.iter().any(|n| n == name)
+                || (!g.fermion && !is_neutrino(model))
+            {
+                return Ok(());
+            }
+            if g.held > 0 || g.state == State::Starting {
+                return Err(format!("Wait for the current model to finish loading or answering before switching to {name}."));
+            }
+            Self::halt(&mut g)
+        };
+        self.changed.notify_all();
+        self.end(child);
+        Ok(())
     }
 
     pub fn idle_for(&self) -> Duration {
@@ -475,9 +571,12 @@ impl Llm {
         if let Some(f) = hook {
             f(cfg, first);
         }
-        let mut plan = launches(llm, root);
+        let ordered = ordered_models(llm, first)?;
+        let fermion = Some(ordered[0]).filter(|m| is_neutrino(m));
         // (the GPUs asked before the lock is taken: nvidia-smi can take seconds, and the page's status waited on it)
-        let webgpu_gb = llm.get("webgpu_gb").and_then(Json::as_i64).filter(|n| *n > 0).or_else(|| auto_webgpu_gb(&crate::system::System::new().gpus(), llm));
+        let webgpu_gb = if fermion.is_some() { None } else {
+            llm.get("webgpu_gb").and_then(Json::as_i64).filter(|n| *n > 0).or_else(|| auto_webgpu_gb(&crate::system::System::new().gpus(), llm))
+        };
         let _reap = self.reap.lock().unwrap_or_else(|p| p.into_inner());
         let mut g = self.lock();
         // (asked again under the locks `close` takes: a start that began as the studio stopped starts nothing after it)
@@ -491,36 +590,54 @@ impl Llm {
         let key = random_key("sk-studio-");
         let gateway_host = cfg.get("gateway").map_or("127.0.0.1", |g| str_or(g, "host", "127.0.0.1"));
         let loopback = gateway_host == "localhost" || gateway_host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
-        let (mut args, names) = arguments_for(llm, root, port, loopback, first)?;
-        if let Some(gb) = webgpu_gb {
-            args.push("--webgpu-gb".into());
-            args.push(gb.to_string());
-        }
-        if cfg.get("privacy").is_some_and(|p| bool_or(p, "incognito", false)) {
-            // No prompt states on disk, no request log, each request forgotten.
-            args.push("--incognito".into());
-        }
-        let mut errors = Vec::new();
+        let private = cfg.get("privacy").is_some_and(|p| bool_or(p, "incognito", false));
         g.log_from = self.log.latest();
-        let mut child = loop {
-            if plan.is_empty() {
-                let msg = format!("could not start the LLM server: {} (build oaiy-llm-server or oaiy-llm-server-webgpu, or set llm.server)", errors.join("; "));
+        g.fermion = fermion.is_some();
+        let names;
+        let started = if let Some(m) = fermion {
+            names = vec![str_or(m, "name", "").to_string()];
+            let weights = config::resolve(root, str_or(m, "path", ""));
+            let (ctx, gpu) = fermion_settings(llm, m);
+            let shown = format!("Fermion Neutrino-2 · {} · {ctx} tokens · {}", weights.display(),
+                gpu.map_or_else(|| "default device".to_string(), |d| format!("GPU {d}")));
+            crate::models::neutrino::validate(&weights)
+                .and_then(|()| fermion::command(&weights, port, &key, ctx, gpu, private))
+                .and_then(|mut cmd| {
+                    if !bool_or(m, "speculative", true) {
+                        cmd.env("OAIY_FERMION_DRAFT", "off");
+                    }
+                    self.spawn(cmd, shown)
+                })
+        } else {
+            let (mut args, native_names) = native_arguments(llm, root, port, loopback, ordered);
+            names = native_names;
+            if let Some(gb) = webgpu_gb {
+                args.push("--webgpu-gb".into());
+                args.push(gb.to_string());
+            }
+            if private {
+                args.push("--incognito".into());
+            }
+            let mut errors = Vec::new();
+            launches(llm, root).into_iter().find_map(|launch| {
+                let command = server_command(&launch, &args, &key, root);
+                let shown = format!("{} {} --backend {}", launch.program.display(), args.join(" "), launch.backend);
+                self.spawn(command, shown).map_err(|e| errors.push(e)).ok()
+            }).ok_or_else(|| format!("could not start the LLM server: {} (build oaiy-llm-server or oaiy-llm-server-webgpu, or set llm.server)", errors.join("; ")))
+        };
+        let (mut child, shown) = match started {
+            Ok(pair) => pair,
+            Err(msg) => {
                 g.state = State::Failed;
+                g.command.clear();
                 g.error = Some(msg.clone());
                 g.failures += 1;
                 g.failed_at = Some(Instant::now());
                 self.changed.notify_all();
                 return Err(msg);
             }
-            let launch = plan.remove(0);
-            match self.spawn(&launch, &args, &key, root) {
-                Ok((child, shown)) => {
-                    g.command = shown;
-                    break child;
-                }
-                Err(e) => errors.push(e),
-            }
         };
+        g.command = shown;
         g.generation += 1;
         let generation = g.generation;
         g.lifeline = child.stdin.take();
@@ -548,11 +665,9 @@ impl Llm {
 
     /// Start one launch: the process with piped output (read into the log) and
     /// the stdin lifeline. Returns the child and the command line shown in logs.
-    fn spawn(&self, launch: &Launch, args: &[String], key: &str, root: &Path) -> Result<(Child, String), String> {
-        let mut command = server_command(launch, args, key, root);
-        let shown = format!("{} {} --backend {}", launch.program.display(), args.join(" "), launch.backend);
+    fn spawn(&self, mut command: std::process::Command, shown: String) -> Result<(Child, String), String> {
         self.log.push(format!("studio: starting {shown}"));
-        let mut child = command.spawn().map_err(|e| format!("{}: {e}", launch.program.display()))?;
+        let mut child = command.spawn().map_err(|e| format!("{}: {e}", command.get_program().to_string_lossy()))?;
         for pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>)].into_iter().flatten() {
             let log = Arc::clone(&self.log);
             std::thread::spawn(move || {
@@ -560,7 +675,12 @@ impl Llm {
                 // pipe fills and the server blocks on its next word. A line with no end is passed on in pieces.
                 let (mut reader, mut line) = (BufReader::new(pipe), Vec::new());
                 while reader.by_ref().take(16 << 10).read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
-                    log.push(String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']).to_string());
+                    let text = String::from_utf8_lossy(&line);
+                    // The private server disables Fermion's browser UI. Its stock banner
+                    // otherwise points users at a dead page and a protected backend port.
+                    if !text.starts_with("[fermion] Studio UI") && !text.starts_with("[fermion] OpenAI API") {
+                        log.push(text.trim_end_matches(['\r', '\n']).to_string());
+                    }
                     line.clear();
                 }
             });
@@ -586,8 +706,9 @@ impl Llm {
                     g.failures += 1;
                     g.failed_at = Some(Instant::now());
                     let tail = self.log.tail(12);
-                    g.error = Some(format!("oaiy-llm-server exited ({status}):\n{tail}"));
-                    self.log.push(format!("studio: oaiy-llm-server exited ({status})"));
+                    let runtime = if g.fermion { "Fermion Neutrino-2" } else { "oaiy-llm-server" };
+                    g.error = Some(format!("{runtime} exited ({status}):\n{tail}"));
+                    self.log.push(format!("studio: {runtime} exited ({status})"));
                     self.changed.notify_all();
                     return;
                 }
@@ -605,7 +726,8 @@ impl Llm {
                     g.failures = 0;
                     g.ready_after = g.started.map(|s| s.elapsed().as_secs_f64());
                     g.context = self.loaded_context();
-                    self.log.push(format!("studio: oaiy-llm-server ready in {:.1}s", g.ready_after.unwrap_or(0.0)));
+                    let runtime = if g.fermion { "Fermion Neutrino-2" } else { "oaiy-llm-server" };
+                    self.log.push(format!("studio: {runtime} ready in {:.1}s", g.ready_after.unwrap_or(0.0)));
                     self.changed.notify_all();
                 }
             }
@@ -657,6 +779,7 @@ impl Llm {
         g.state = State::Stopped;
         g.error = None;
         g.ready_after = None;
+        g.context = None;
         g.resident = None;
         g.child.take()
     }
@@ -665,9 +788,18 @@ impl Llm {
     /// state's: a process slow to die (a driver letting go of a card) held every status and request with it.
     fn end(&self, child: Option<Child>) {
         if let Some(mut child) = child {
+            if self.lock().fermion {
+                // EOF lets the bootstrap terminate an installer before we reap the supervisor.
+                for _ in 0..10 {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
             let _ = child.kill();
             let _ = child.wait();
-            self.log.push("studio: oaiy-llm-server stopped");
+            self.log.push("studio: language model stopped");
         }
     }
 
@@ -716,10 +848,10 @@ impl Llm {
         }
         let deadline = Instant::now() + timeout;
         let mut g = self.lock();
-        if let Some(name) = first.filter(|n| matches!(g.state, State::Starting | State::Ready) && !g.models.is_empty() && !g.models.iter().any(|m| m == *n)) {
-            return Err(not_started_with(name, &g.models));
-        }
         loop {
+            if let Some(name) = first.filter(|n| matches!(g.state, State::Starting | State::Ready) && !g.models.is_empty() && !g.models.iter().any(|m| m == *n)) {
+                return Err(not_started_with(name, &g.models));
+            }
             match g.state {
                 State::Ready => {
                     // (used as of now, under the lock an idle stop asks under: it is not stopped before the request is
@@ -754,6 +886,7 @@ impl Llm {
         let g = self.lock();
         Json::obj([
             ("state", Json::str(g.state.name())),
+            ("runtime", Json::str(if g.fermion { "fermion" } else { "oaiy" })),
             ("error", g.error.as_ref().map_or(Json::Null, Json::str)),
             ("models", Json::Arr(g.models.iter().map(Json::str).collect())),
             ("resident", g.resident.as_ref().filter(|_| matches!(g.state, State::Starting | State::Ready)).map_or(Json::Null, Json::str)),
@@ -762,7 +895,9 @@ impl Llm {
             ("load_seconds", g.ready_after.map_or(Json::Null, Json::Num)),
             ("idle_seconds", Json::Int(g.last_used.elapsed().as_secs() as i64)),
             ("command", Json::str(&g.command)),
-            ("runs_on", self.runs_on().map_or(Json::Null, Json::str)),
+            ("runs_on", if g.state == State::Ready && self.log.said_since(g.log_from, " runs on ") {
+                self.runs_on().map_or(Json::Null, Json::str)
+            } else { Json::Null }),
             ("context_tokens", g.context.map_or(Json::Null, Json::Int)),
         ])
     }
@@ -791,6 +926,52 @@ fn server_command(launch: &Launch, args: &[String], key: &str, root: &Path) -> s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_libraries_use_the_selected_files_runtime_and_devices() {
+        let root = Path::new("/install");
+        let llm = Json::parse(br#"{
+            "default_model":"n2","backend":"webgpu","devices":[0,2],"ctx":0,
+            "models":[{"name":"neutrino-2","path":"ordinary.gguf"},
+                      {"name":"n2","path":"neutrino-2-server.weights","devices":[1]},
+                      {"name":"mac","path":"neutrino-2-mac.weights","speculative":false},
+                      {"name":"other","path":"other.gguf"}]
+        }"#).unwrap();
+        assert!(matches!(launch_settings(&llm, root, None),
+            Some(LaunchSettings::Fermion { ctx: 32768, gpu: Some(1), draft: true, .. })));
+        assert!(matches!(launch_settings(&llm, root, Some("mac")),
+            Some(LaunchSettings::Fermion { gpu: Some(0), draft: false, .. })));
+        assert!(arguments(&llm, root, 9000, true).is_err());
+        let (args, names) = arguments_for(&llm, root, 9000, true, Some("neutrino-2")).unwrap();
+        assert_eq!(names, ["neutrino-2", "other"]);
+        assert!(!args.join(" ").contains(".weights"));
+        let cfg = Json::obj([("llm", llm)]);
+        assert_eq!(crate::media::model_devices(&cfg, "n2"), [1]);
+        assert_eq!(crate::media::model_devices(&cfg, "mac"), [0]);
+        assert_eq!(crate::media::model_devices(&cfg, "other"), [0, 2]);
+    }
+
+    #[test]
+    fn runtime_switch_protects_an_active_reply_and_rejects_a_stale_endpoint() {
+        let config = Json::parse(br#"{"models":[{"name":"a","path":"a.gguf"},{"name":"n","path":"neutrino-2-server.weights"}]}"#).unwrap();
+        let llm = Llm::new();
+        llm.adopt_serving("127.0.0.1:1001", "private", &["a"]);
+        let ep = llm.endpoint().unwrap();
+        let (lease, fermion) = llm.hold_endpoint(&ep).unwrap();
+        assert!(!fermion);
+        assert!(llm.prepare_runtime(&config, "n").is_err());
+        assert_eq!(llm.state(), State::Ready);
+        drop(lease);
+        llm.prepare_runtime(&config, "n").unwrap();
+        assert_eq!(llm.state(), State::Stopped);
+        llm.adopt_serving(&ep.addr, "replaced", &["n"]);
+        llm.lock().fermion = true;
+        assert!(llm.hold_endpoint(&ep).is_none());
+        llm.prepare_runtime(&config, "n").unwrap();
+        assert_eq!(llm.state(), State::Ready);
+        llm.prepare_runtime(&config, "a").unwrap();
+        assert_eq!(llm.state(), State::Stopped);
+    }
 
     #[test]
     fn the_portable_engines_gpu_budget_follows_the_largest_gpu_unless_configured() {

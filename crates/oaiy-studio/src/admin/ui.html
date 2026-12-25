@@ -301,6 +301,13 @@ input[type=range]:focus-visible { outline: 2px solid var(--gpu); outline-offset:
 .item-more .cols > label.f > span { align-self: end; }
 .item-more .cols > div.f { grid-column: 1 / -1; }
 .item-more > .check, .item-more > .f, .item-more > .row { margin-top: 12px; }
+.fermion { display: grid; gap: 10px; margin: 10px 0; padding: 14px; border-radius: var(--r-sm); background: color-mix(in srgb, var(--gpu) 5%, var(--panel)); border: 1px solid color-mix(in srgb, var(--gpu) 22%, var(--line)); }
+.fermion .cols { gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(208px, 100%), 1fr)); }
+.fermion .f { min-width: 0; margin: 0; }
+.fermion [role=status] { overflow-wrap: anywhere; }
+.fermion small, .fermion p { margin: 0; }
+.fermion [data-fermion-actions] { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.fermion [data-log-open] { margin-left: auto; }
 /* Tags, the status pills and the counts are one family, the dashboard's badges: a pill in the data voice, a colour on
    its own tint. A status (the language model's, the eGPU's) has its light before it. */
 .tag { display: inline-flex; align-items: center; gap: 6px; min-height: 20px; box-sizing: border-box; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line-2); background: color-mix(in srgb, var(--panel-2) 70%, transparent); color: var(--muted); font: 600 10.5px/1.3 var(--code); letter-spacing: .01em; }
@@ -802,7 +809,7 @@ input.dl-search:focus { outline: none; border-color: var(--gpu); box-shadow: 0 0
 .dl-state .line { display: flex; justify-content: space-between; gap: 10px; color: var(--muted); }
 .dl-state .file { font: 11px var(--code); color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dl-state .err { color: var(--bad); white-space: pre-wrap; }
-.dl-gated a { color: inherit; }
+.dl-gated a, .dl-facts a { color: inherit; }
 .dl-state .ok { color: var(--good-text); display: flex; align-items: flex-start; gap: 6px; }
 .dl-state .ok svg { flex: none; margin-top: 1px; }
 .dl-plan { display: grid; gap: 4px; }
@@ -990,6 +997,7 @@ input.dl-search:focus { outline: none; border-color: var(--gpu); box-shadow: 0 0
         <div class="muted" id="llm-detail" style="margin:0 0 14px">Not running.</div>
         <div class="row">
           <button class="btn go" id="llm-start">Start</button>
+          <button class="btn go" id="llm-try" hidden>Try chat</button>
           <button class="btn" id="llm-restart">Restart</button>
           <button class="btn warn" id="llm-stop">Stop</button>
         </div>
@@ -1292,15 +1300,15 @@ input.dl-search:focus { outline: none; border-color: var(--gpu); box-shadow: 0 0
         <h2 data-jump="Add">Add a model</h2>
         <div class="drop">
           <div class="pathfield">
-            <input type="text" id="add-path" placeholder="Path to a .gguf, .safetensors, tokenizer.json or model folder" aria-label="Model path">
+            <input type="text" id="add-path" placeholder="Path to weights, tokenizer.json or a model folder" aria-label="Model path">
             <button class="btn" id="add-browse">Browse</button>
             <button class="btn" id="add-detect">Check</button>
           </div>
           <div id="add-result"></div>
-          <p class="muted small" style="margin:0">A .gguf or .safetensors file, a model's folder, or a tokenizer.json. Check says what a file is before you add it.</p>
+          <p class="muted small" style="margin:0">Choose a .gguf, .safetensors or Neutrino-2 .weights file, a model folder or tokenizer.json. Check identifies the file before you add it.</p>
           <details class="lede-more" style="margin:6px 0 0">
             <summary>Which files it reads</summary>
-            <p class="muted small" style="margin:8px 0 0">Reads .gguf and .safetensors files (language, picture and video models, and their parts: vision projectors, LoRA adapters, text encoders, VAEs), model folders (diffusers folders, speech, sound and 3D models), and tokenizer.json. Pickled .bin/.pt files are refused because loading them can run code; naf_release.pth and RealESRGAN_x4plus.pth are the exceptions, read by OAIY's own reader, which runs nothing from the file.</p>
+            <p class="muted small" style="margin:8px 0 0">For Neutrino-2, choose neutrino-2-server.weights on NVIDIA or neutrino-2-mac.weights on Apple silicon. Leave the draft file beside it. OAIY also reads .gguf and .safetensors models, vision projectors, LoRA adapters, text encoders, VAEs, model folders and tokenizer.json. Pickled .bin/.pt files are refused because loading them can run code. OAIY reads naf_release.pth and RealESRGAN_x4plus.pth with its own reader, which runs nothing from the file.</p>
           </details>
         </div>
       </div>
@@ -1456,20 +1464,20 @@ input.dl-search:focus { outline: none; border-color: var(--gpu); box-shadow: 0 0
       <div class="block">
         <h2>Language model</h2>
         <div class="grid-f">
-          <label class="f"><span>Context (tokens)</span><input type="number" min="0" data-bind="llm.ctx" data-type="int"><small class="help">0 = the engine's choice: up to 65,536 where the GPUs have room for it, 16,384 at least. A number set here is used whatever the memory.</small></label>
+          <label class="f"><span>Context (tokens)</span><input type="number" min="0" data-bind="llm.ctx" data-type="int"><small class="help">0 lets the engine choose. Neutrino-2 requests 32,768 by default and supports up to 131,072. The available memory may limit the context.</small></label>
           <label class="f"><span>Reply limit (tokens)</span><input type="number" data-bind="llm.max_tokens" data-type="int"></label>
           <label class="f"><span>Temperature</span><input type="number" step="0.05" data-bind="llm.temperature" data-type="num"></label>
           <label class="f"><span>Top-p</span><input type="number" step="0.01" data-bind="llm.top_p" data-type="num"></label>
           <label class="f"><span>Repeat penalty</span><input type="number" step="0.05" min="1" max="2" data-bind="llm.repeat_penalty" data-type="numnull" placeholder="1"><small class="help">1 = off. Above it, words a reply has just used are made less likely: 1.1 makes long answers ramble, with their small words left out. The engine stops a reply that loops without it.</small></label>
           <label class="f"><span>Prompt cache on disk (GB)</span><input type="number" step="0.5" data-bind="llm.prompt_cache_gb" data-type="num"></label>
           <label class="f"><span data-mac="Conversations in memory (GB)">Conversations in RAM (GB)</span><input type="number" step="0.5" min="0" data-bind="llm.park_gb" data-type="numnull" placeholder="8"><small class="help">A model that can set conversations aside keeps them there. 0 = off, empty = the server's default.</small></label>
-          <label class="f"><span>Runs on</span><select data-bind="llm.backend">
+          <label class="f"><span>Runs on (GGUF and safetensors)</span><select data-bind="llm.backend">
             <option value="auto">Auto: GPU, else CPU</option>
             <option value="webgpu">WebGPU (any GPU)</option>
             <option value="cpu">CPU only</option></select></label>
           <label class="f"><span>WebGPU weights (GB)</span><input type="number" min="0" data-bind="llm.webgpu_gb" data-type="intnull" placeholder="auto"><small class="help">Empty = a card's memory less 4 GB, or a Mac's share.</small></label>
         </div>
-        <p class="muted small" data-mac="WebGPU runs every model on any Direct3D 12, Vulkan or Metal GPU: weights past the limit stay in memory and run on the CPU. This Mac's GPU has no memory of its own: it shares the unified memory with the CPU, and left empty it holds what a card with two thirds of that memory would.">WebGPU runs every model on any Direct3D 12, Vulkan or Metal GPU: weights past the limit stay in RAM and run on the CPU. A Mac's own GPU shares the computer's memory: left empty, it holds what a card with two thirds of that memory would.</p>
+        <p class="muted small" data-mac="WebGPU shares this Mac’s memory with the CPU. With an empty limit it uses about two thirds of the total. Neutrino-2 uses Fermion on Metal.">WebGPU uses Direct3D 12, Vulkan or Metal. Weights past the limit stay in RAM and run on the CPU. Neutrino-2 uses Fermion on a single NVIDIA GPU or Apple silicon.</p>
         <div class="row" style="margin-top:14px; gap:10px 22px">
           <label class="check"><input type="checkbox" data-bind="llm.enabled"> Enabled</label>
           <label class="check"><input type="checkbox" data-bind="llm.autostart"> Start when OAIY opens</label>
@@ -2260,23 +2268,154 @@ function renderEgpuFallback() {
   const own = cfg.llm.models.filter(m => m.enabled !== false && !m.egpu);
   sel.innerHTML = '<option value="">The same model, on this Mac\'s GPU</option>' + own.map(m => `<option value="${esc(m.name)}">${esc(m.name)}</option>`).join("");
 }
+function neutrinoBackend(m) {
+  const platform = /(?:^|[\\/])neutrino-2-(mac|server)\.weights$/.exec((m?.path || "").trim())?.[1];
+  return !platform ? "" : platform === "mac" ? "metal" : "cuda";
+}
+const fermionGpus = () => (sys?.gpus || []).filter(g => !g.unified && (!g.vendor || g.vendor === "nvidia"));
+const fermionSetup = mac => `Requires ${mac ? "Apple silicon and macOS 15 or later (macOS 26 recommended)" : "an NVIDIA GPU (Turing or newer, 8 GB minimum) with a recent driver"}. First start sets up Fermion using Python from Services, uv or Python 3.10–3.14 with venv.`;
+function neutrinoControls(m) {
+  const mac = neutrinoBackend(m) === "metal", cards = fermionGpus(), own = m.devices?.[0];
+  const pick = mac ? "" : `<label class="f"><span>NVIDIA GPU</span><select data-fermion-gpu>
+      <option value="">First language model GPU</option>
+      ${own != null && !cards.some(g => g.index === own) ? `<option selected value="${esc(own)}">GPU ${esc(own)} (unavailable)</option>` : ""}
+      ${cards.map(g => `<option value="${g.index}" ${own === g.index ? "selected" : ""}>GPU ${g.index} · ${esc(g.name)}${g.memory_total_mb ? " · " + Math.round(g.memory_total_mb / 1024) + " GB" : ""}</option>`).join("")}
+    </select><small class="help">Allow about 11 GB free for 32K context.</small></label>`;
+  return `<div class="fermion" data-fermion="${esc(m.name)}">
+    <div class="cols">${pick}
+      <label class="f"><span>Context for all language models (tokens)</span>
+        <input type="number" min="0" max="131072" data-fermion-ctx value="${esc(cfg.llm.ctx ?? 0)}">
+        <small class="help">0 requests 32,768. Up to 131,072 if memory permits.</small></label>
+    </div>
+    <label class="check"><input type="checkbox" data-fermion-draft ${m.speculative === false ? "" : "checked"}> Use the draft model when available</label>
+    <small class="help">Speculative decoding can speed up replies or slow them down. Stop the model, change this setting and start again to compare.</small>
+    <div class="muted small" role="status"></div>
+    <div data-fermion-actions>
+      <button type="button" class="btn go" data-fermion-start>Use and start</button>
+      <button type="button" class="btn go" data-fermion-chat hidden>Try chat</button>
+      <button type="button" class="btn warn" data-fermion-stop hidden>Stop</button>
+      <button type="button" class="btn quiet" data-log-open="llm">View log</button>
+    </div>
+    <small class="muted">Powered by Neutrino, Fermion Research</small>
+  </div>`;
+}
+let fermionBusy = false;
+function updateFermion() {
+  const l = state?.llm;
+  const catalog = dl?.models.find(x => x.runtime === "fermion");
+  for (const box of $$("#m-llm [data-fermion]")) {
+    const name = box.dataset.fermion, m = modelObj("llm", name);
+    const backend = neutrinoBackend(m);
+    const reason = catalog?.unsupported || (catalog && backend && catalog.backend !== backend ? "These weights are for another platform. Get the matching Neutrino-2 files in Get models." : "");
+    const active = l?.resident === name && (l.state === "starting" || l.state === "ready");
+    const start = $("[data-fermion-start]", box), stop = $("[data-fermion-stop]", box);
+    const ready = active && l.state === "ready";
+    start.hidden = active;
+    stop.hidden = !active;
+    stop.disabled = fermionBusy;
+    start.disabled = fermionBusy || !!reason;
+    $("[data-fermion-chat]", box).hidden = !ready;
+    const note = ready ? `Ready on ${l.runs_on || "the GPU"}${l.context_tokens ? " · " + l.context_tokens.toLocaleString() + " tokens" : ""}.`
+      : active ? "Starting Neutrino-2… Follow setup progress in the language model log."
+      : l?.state === "failed" && saved?.llm.default_model === name ? errorSummary(l.error || "Could not load the model.")
+      : reason || fermionSetup(backend === "metal");
+    const status = $("[role=status]", box);
+    if (status.textContent !== note) status.textContent = note;
+  }
+}
+// Start this model without saving edits to other models or services.
+async function useNeutrino(box) {
+  if (fermionBusy) return;
+  const name = box.dataset.fermion, m = modelObj("llm", name);
+  const ctx = cfg.llm.ctx ?? 0;
+  if (ctx !== 0 && (!Number.isInteger(ctx) || ctx < 2048 || ctx > 131072)) {
+    $("[data-fermion-ctx]", box).focus();
+    return toast("Choose 0 for automatic context or enter 2,048 to 131,072 tokens.", true);
+  }
+  if (!neutrinoBackend(m)) return toast("Choose the Neutrino-2 weights first.", true);
+  const switching = ["starting", "ready"].includes(state?.llm?.state);
+  const answer = await ask({title: "Start Neutrino-2?", text: `This enables ${name}, makes it the default in Engines and saves ${neutrinoBackend(m) === "cuda" ? "its GPU choice and " : ""}the shared context setting. OAIY downloads Fermion and its dependencies if needed.${switching ? " Switching stops the current language model and interrupts any reply." : ""}`,
+    buttons: [{label: "Cancel", value: null}, {label: "Use and start", value: "start", kind: "go"}]});
+  if (!answer) return;
+  fermionBusy = true;
+  updateFermion();
+  try {
+    const apply = doc => {
+      const entry = doc.llm.models.find(x => x.name === name);
+      if (!entry || entry.path !== m.path) throw new Error("Save the new weights path before starting this model.");
+      doc.llm.enabled = entry.enabled = true;
+      doc.llm.default_model = name;
+      doc.llm.ctx = ctx;
+      if (m.speculative === false) entry.speculative = false; else delete entry.speculative;
+      if (m.devices?.length) entry.devices = [m.devices[0]]; else delete entry.devices;
+    };
+    await saveOne(apply);
+    apply(cfg); cfg.config_version = saved.config_version;
+    renderConfig(); dirty();
+    // A settings change can already have started this model. Do not restart
+    // that download or a launch waiting for a media job to return the GPU.
+    const {llm} = await api("/api/state");
+    const running = ["ready", "starting"].includes(llm.state);
+    if (!llm.paused_for_media && (!running || llm.resident !== name)) {
+      await api(running ? "/api/llm/restart" : "/api/llm/start", {method: "POST"});
+    }
+    show("overview");
+  } catch (e) { toast(e.message, true); }
+  finally { fermionBusy = false; await refresh(); updateFermion(); }
+}
+function tryChat(name) {
+  show("play"); $('#v-play [data-tab="chat"]').click();
+  $("#chat-model").value = name;
+  $("#chat-model").dispatchEvent(new Event("change"));
+  $("#chat-input").focus();
+}
+$("#llm-try").onclick = () => tryChat(state.llm.resident);
+$("#m-llm").addEventListener("click", e => {
+  const box = e.target.closest("[data-fermion]");
+  if (!box) return;
+  if (e.target.closest("[data-fermion-start]")) return useNeutrino(box);
+  if (e.target.closest("[data-fermion-stop]")) return $("#llm-stop").click();
+  if (e.target.closest("[data-fermion-chat]")) tryChat(box.dataset.fermion);
+});
+$("#m-llm").addEventListener("change", e => {
+  if (e.target.matches("[data-fermion-draft]")) {
+    const m = modelObj("llm", e.target.closest("[data-fermion]").dataset.fermion);
+    if (e.target.checked) delete m.speculative; else m.speculative = false;
+    touch();
+    return;
+  }
+  if (!e.target.matches("[data-fermion-gpu]")) return;
+  const m = modelObj("llm", e.target.closest("[data-fermion]").dataset.fermion);
+  if (e.target.value === "") delete m.devices; else m.devices = [Number(e.target.value)];
+  touch(); shareNote();
+});
+// The context is a shared setting. Reflect it in both views as it is edited.
+document.addEventListener("input", e => {
+  if (!e.target.matches('[data-fermion-ctx], [data-bind="llm.ctx"]')) return;
+  cfg.llm.ctx = e.target.value === "" ? 0 : Number(e.target.value);
+  for (const field of $$('[data-fermion-ctx], [data-bind="llm.ctx"]')) if (field !== e.target) field.value = e.target.value;
+  touch();
+});
 function renderModels() {
   const llm = cfg.llm.models;
   $("#m-llm").innerHTML = llm.length ? llm.map(m => `<div class="item">
     <div class="item-head"><strong>${esc(m.name)}</strong>
       ${isDefaultLlm(m) ? defaultLlmTag() : ""}
-      ${whereLlm(m)}
+      ${neutrinoBackend(m) ? `<span class="tag gpu">Fermion · ${neutrinoBackend(m) === "metal" ? "Metal" : "CUDA"}</span>` : whereLlm(m)}
       <span class="item-acts">${isDefaultLlm(m) ? "" : `<button class="btn quiet" data-default data-section="llm" data-model="${esc(m.name)}">Make default</button>`}
       <label class="check"><input type="checkbox" data-menable data-section="llm" data-model="${esc(m.name)}" ${m.enabled !== false ? "checked" : ""}> Enabled</label>
       <button class="btn quiet warn" data-remove data-section="llm" data-model="${esc(m.name)}">Remove</button></span></div>
+    ${neutrinoBackend(m) ? neutrinoControls(m) : ""}
     <details class="item-more" data-item="llm|${esc(m.name)}" ${openItem("llm", m.name, !(m.path || "").trim()) ? "open" : ""}>${itemSummary(m.path)}
+    ${neutrinoBackend(m) ? field("Neutrino-2 weights", "llm", m.name, "path", m.path) : `
     <div class="cols" style="gap:12px">${field("Weights", "llm", m.name, "path", m.path)}${field("Vision projector (optional)", "llm", m.name, "vision_projector", m.vision_projector)}${field("LoRA adapter folder (optional)", "llm", m.name, "lora", m.lora, {dir: true})}<label class="f"><span>LoRA strength (1 = as trained)</span><input type="number" step="0.05" min="-4" max="4" value="${esc(String(m.lora_strength ?? 1))}" data-lorastrength="${esc(m.name)}"></label></div>
     ${loraList("llm", m.name, m.loras, "More LoRAs (optional; stacked with the one above, each with a strength)")}
     ${m.egpu && egpuOn() ? "" : `<div class="f"><span class="small muted">GPUs of its own (none ticked: the language model GPUs under Memory)</span><div class="row">${gpuList().map(g => `<label class="check"><input type="checkbox" data-mgpu data-model="${esc(m.name)}" data-index="${g.index}" ${(m.devices || []).includes(g.index) ? "checked" : ""}> ${gpuLabel(g)}</label>`).join("")}</div></div>`}
     <label class="check" title="For a model file that has a multi-token-prediction layer: the layer drafts the next few tokens and the model checks them in one run. Experimental: a third to three fifths faster on predictable text (lists, facts, code), a little faster on stories and about even at higher temperatures, with the same replies as without it, holding 0.3 to 1 GB more on the GPU."><input type="checkbox" data-mtp="${esc(m.name)}" ${m.mtp ? "checked" : ""}> Draft tokens with its MTP layer (experimental)</label>
-    ${egpuTick(m)}
+    ${egpuTick(m)}`}
     </details>
-  </div>`).join("") : '<div class="empty">No language model yet. Add a .gguf file or model folder above.</div>';
+  </div>`).join("") : '<div class="empty">No language model yet. Add weights or a model folder above.</div>';
+  updateFermion();
 
   const img = Object.entries(cfg.media.image.models);
   renderImageDefaultsBar(img);
@@ -2736,7 +2875,8 @@ function gpuLabel(g) {
 }
 /* The GPUs a language model runs on: its own, else the language model GPUs, else the first two. */
 function modelGpus(m) {
-  return m?.devices?.length ? m.devices : cfg.llm.devices.length ? cfg.llm.devices : [0, 1];
+  const devices = m?.devices?.length ? m.devices : cfg.llm.devices.length ? cfg.llm.devices : [0, 1];
+  return neutrinoBackend(m) ? devices.slice(0, 1) : devices;
 }
 function gpuLayout() {
   const all = gpuList().map(g => g.index), last = all[all.length - 1], devs = cfg.llm.devices;
@@ -3040,10 +3180,13 @@ function renderState() {
   const p = pairedDefault();
   const away = p ? `<p class="small" style="margin:10px 0 0">${esc(`OAIY's chats on the engine (the Agent, flows and OAIY's chat route) use ${p.model} on ${p.node_name} (OAIY Network)${p.node_online ? "" : ", which is not answering now"}. This computer's gateway (${state.gateway_url}) and the Playground here answer with this computer's own model, unless that one is picked.`)}</p>` : "";
   // (written again only when it changes: an error's details opened would close at each read)
-  if ($("#llm-detail").dataset.was !== said + away) { $("#llm-detail").innerHTML = said + away; $("#llm-detail").dataset.was = said + away; }
+  const fermion = l.runtime === "fermion" && l.state === "starting" ? '<p class="small">First start sets up Fermion and its dependencies. <button class="btn quiet" type="button" data-log-open="llm">View setup log</button></p>' : "";
+  if ($("#llm-detail").dataset.was !== said + fermion + away) { $("#llm-detail").innerHTML = said + fermion + away; $("#llm-detail").dataset.was = said + fermion + away; }
+  updateFermion();
   // With no language model there is nothing to start, restart or stop: the three are not drawn (they were three dead
   // buttons under "Get models"), nor the tick for starting one when OAIY opens. They come back with a model.
   $("#llm-start").closest(".row").hidden = none;
+  $("#llm-try").hidden = l.runtime !== "fermion" || l.state !== "ready" || !l.resident;
   $("#llm-autostart").closest("label").hidden = none;
   $("#llm-start").disabled = none || lent || (!paused && (l.state === "ready" || l.state === "starting"));
   $("#llm-restart").disabled = none || lent || (l.state !== "ready" && !paused);
@@ -3104,7 +3247,8 @@ function renderState() {
   }
   const busy = all.filter(j => j.status === "in_progress" || j.status === "queued").length;
   $("#gallery-count").hidden = !busy; $("#gallery-count").textContent = busy;
-  $$("[data-cancel]").forEach(b => b.onclick = () => { try { api(`/api/jobs/${encodeURIComponent(safeJobId(b.dataset.cancel))}/cancel`, {method: "POST"}).then(refresh, e => toast(e.message, true)); } catch (e) { toast(e.message, true); } });
+  // A refresh while a confirmation is open must leave the dialog's Cancel handler intact.
+  $$("#ov-jobs [data-cancel], #now-block [data-cancel]").forEach(b => b.onclick = () => { try { api(`/api/jobs/${encodeURIComponent(safeJobId(b.dataset.cancel))}/cancel`, {method: "POST"}).then(refresh, e => toast(e.message, true)); } catch (e) { toast(e.message, true); } });
   if ($("#v-gallery").classList.contains("on")) renderGallery(state.media.jobs);
   $("#cfg-path").textContent = "Configuration: " + state.config_path;
 }
@@ -4170,7 +4314,7 @@ async function pollLogs(reset) {
 
 /* ---------- get models ---------- */
 let dl = null, dlGroup = "recommended", dlQuery = "", dlFitsOnly = false, dlInstalledOnly = false, dlDirEdited = false, dlLastDone = new Set();
-const DL_CAP_LABEL = { tools: "Tools", vision: "Vision", "3d-code": "3D Code", glb: "GLB" };
+const DL_CAP_LABEL = { tools: "Tools", reasoning: "Reasoning", vision: "Vision", "3d-code": "3D Code", glb: "GLB" };
 function hostHardware() {
   const known = !!sys;
   const unified = macMemory();
@@ -4185,6 +4329,17 @@ function hostHardware() {
   return { known, unified, egpuGb, maxGpuGb, totalGpuGb, gpuCount: gpus.length, ramGb };
 }
 function modelFit(m, hw) {
+  // Fermion runs on a single local GPU. Other cards, CPU and disk streaming
+  // cannot make up a shortfall on this one.
+  if (m.runtime === "fermion") {
+    if (m.unsupported) return { fits: false, cls: "dl-fit-no", label: "Unavailable", title: m.unsupported };
+    const mac = m.backend === "metal";
+    const available = mac ? hw.ramGb : Math.max(0, ...fermionGpus().map(g => (g.memory_total_mb || 0) / 1024));
+    if (!available) return { fits: true, label: "" };
+    const tight = available < (mac ? m.ram_gb : m.vram_gb);
+    return tight ? { fits: false, cls: "dl-fit-tight", label: "Tight fit", title: "Try a smaller context to reduce memory use." }
+      : { fits: true, cls: "dl-fit-ok", label: mac ? "Fits unified memory" : "Fits your GPU", title: "Memory usage depends on the context and what else is running." };
+  }
   if (!m.vram_gb) return { fits: true, cls: "dl-fit-ok", label: "CPU", title: "Runs on the CPU — no GPU memory needed" };
   if (!hw.known) return { fits: true, cls: "", label: "", title: "" };
   const ramShort = m.ram_gb && hw.ramGb && hw.ramGb + 2 < m.ram_gb;
@@ -4224,7 +4379,7 @@ async function refreshDownloads(full) {
   for (const m of dl.models) {
     if (m.download?.status === "done" && !dlLastDone.has(m.id)) {
       dlLastDone.add(m.id); forgetPlans(m.id);
-      if (full !== "first") { toast(`${m.name} is ready: ${(m.download.added || []).join(", ") || "added"}`); loadConfig(); }
+      if (full !== "first") { toast(`${m.name} is ready: ${(m.download.added || []).join(", ") || "added"}`); loadConfig().then(renderDownloads).catch(e => toast(e.message, true)); }
     }
   }
 }
@@ -4275,7 +4430,7 @@ function renderDownloads() {
     if (dlFitsOnly && !modelFit(m, hw).fits) return false;
     if (!q) return true;
     const tags = (m.tags || []).map(t => DL_CAP_LABEL[t] || t).join(" ");
-    const hay = `${m.name} ${m.id} ${m.about} ${m.license} ${m.group} ${tags} ${m.gated ? "gated" : ""}`.toLowerCase();
+    const hay = `${m.name} ${m.id} ${m.about} ${m.license} ${m.group} ${tags} ${m.gated ? "gated" : ""} ${m.runtime || ""} ${m.backend || ""} ${m.runtime === "fermion" ? ".weights" : ""}`.toLowerCase();
     return q.split(/\s+/).every(tok => hay.includes(tok));
   };
   const baseModels = dl.models.filter(matchesFilters);
@@ -4378,17 +4533,19 @@ function getLabel(p) {
 }
 function dlCard(m, group, hw = hostHardware()) {
   const d = m.download, busy = dlBusy(d);
+  const fermion = m.runtime === "fermion", mac = m.backend === "metal";
   // (a Mac's GPU has no memory of its own: what a model needs of it is the GPU's share of the unified memory)
-  const need = !m.vram_gb ? `<span title="It runs on the processor and needs no graphics card">CPU</span>` : macMemory() ? `<span title="Of this Mac's unified memory, for its GPU">Memory <b>${m.vram_gb} GB+</b></span>` : `<span title="The GPU's own memory (VRAM)">GPU <b>${m.vram_gb} GB+</b></span>`;
+  const need = fermion ? (mac ? `<span>Metal <b>${m.ram_gb} GB+ unified</b></span>` : `<span>CUDA <b>~${m.vram_gb} GB at 32K</b></span>`)
+    : !m.vram_gb ? `<span title="It runs on the processor and needs no graphics card">CPU</span>` : macMemory() ? `<span title="Of this Mac's unified memory, for its GPU">Memory <b>${m.vram_gb} GB+</b></span>` : `<span title="The GPU's own memory (VRAM)">GPU <b>${m.vram_gb} GB+</b></span>`;
   const fit = modelFit(m, hw);
-  const fitPill = fit.label && m.vram_gb ? `<span class="${fit.cls}" title="${esc(fit.title)}">${esc(fit.label)}</span>` : "";
+  const fitPill = fit.label && (m.vram_gb || fermion) ? `<span class="${fit.cls}" title="${esc(fit.title)}">${esc(fit.label)}</span>` : "";
   const caps = (m.tags || []).filter(t => DL_CAP_LABEL[t]).map(t => `<span class="dl-cap">${esc(DL_CAP_LABEL[t])}</span>`);
   const facts = [
     `<span>Download <b>${m.size_gb >= 1 ? m.size_gb.toFixed(1) + " GB" : Math.round(m.size_gb * 1000) + " MB"}</b></span>`,
     need,
     ...(fitPill ? [fitPill] : []),
     ...caps,
-    `<span title="${esc(m.license)}">${esc(m.license)}</span>`,
+    fermion && m.licence_url ? `<span><a href="${esc(m.licence_url)}" target="_blank" rel="noopener noreferrer">${esc(m.license)}</a></span>` : `<span title="${esc(m.license)}">${esc(m.license)}</span>`,
   ];
   // (what to do, before the download: said as done, "is accepted … then a token is saved", it read as done already)
   const page = m.licence_url ? `<a href="${esc(m.licence_url)}" target="_blank" rel="noopener noreferrer">its page on huggingface.co</a>` : "its page on huggingface.co";
@@ -4433,10 +4590,21 @@ function dlCard(m, group, hw = hostHardware()) {
     const ask = !p ? "What it needs" : p.loading ? "" : "Check again";
     actions = `${m.configured && !p ? `<button class="btn" data-goto-models>Open Models</button>` : `<button class="btn go" data-dl="start" data-id="${m.id}">${getLabel(p)}</button>`}${ask ? `<button class="btn quiet" data-dl="plan" data-id="${m.id}" title="What it needs: its files here already, on this computer elsewhere, on a computer on the network, or to download">${ask}</button>` : ""}${p && !p.loading ? `<button class="btn quiet" data-dl="hide" data-id="${m.id}" title="Hide what it needs">Hide</button>` : ""}`;
   }
+  const setup = !fermion ? "" : `<p class="dl-about">${esc(m.unsupported || fermionSetup(mac))}</p>`;
+  if (m.unsupported && !busy) {
+    actions = d?.status === "paused" ? cancel : m.partial || d?.status === "failed" ? discard : "";
+  } else if (fermion && !busy && (m.installed || (m.configured && !m.partial && !d && !dlPlans[m.id]))) {
+    if (m.configured || saved?.llm.models.some(model => neutrinoBackend(model) === m.backend)) {
+      actions = `<button class="btn go" data-fermion-open="${esc(m.backend)}">Open Neutrino-2</button>`;
+    } else {
+      state = '<div class="ok">Weights downloaded</div>';
+      actions = `<button class="btn go" data-dl="add" data-id="${esc(m.id)}">Add to Models</button>`;
+    }
+  }
   return `<article class="dl-card${m.installed ? " installed" : ""}${busy ? " busy" : ""}" data-group="${esc(m.group)}">
     <div class="dl-head"><span class="dl-icon"><svg viewBox="0 0 24 24" aria-hidden="true">${DL_ICONS[m.group] || ""}</svg></span><span class="dl-group">${esc(group)}</span>${m.recommended ? '<span class="tag good">Recommended</span>' : ""}</div>
     <h3 class="dl-name">${esc(m.name)}</h3>
-    <div class="dl-body"><p class="dl-about">${esc(m.about)}</p><div class="dl-facts">${facts.join("")}</div>${gated}</div>
+    <div class="dl-body"><p class="dl-about">${esc(m.about)}</p><div class="dl-facts">${facts.join("")}</div>${gated}${setup}</div>
     <div class="dl-state">${state}</div>
     <div class="dl-actions">${actions}</div>
   </article>`;
@@ -4445,6 +4613,7 @@ async function dlAct(what, id) {
   if (what === "plan") return dlPlan(id);
   if (what === "hide") { forgetPlans(id); delete dlPlanOpen[id]; return renderDownloads(); }
   const m = dl?.models.find(x => x.id === id);
+  if ((what === "start" || what === "add") && m?.unsupported) return toast(m.unsupported, true);
   try {
     const body = {id};
     // (a model partly downloaded in a folder downloads went to before: resumed, or discarded, there)
@@ -4471,7 +4640,20 @@ async function dlAct(what, id) {
     renderDownloads();
   } catch (e) { toast(e.message, true); }
 }
-$("#dl-grid").addEventListener("click", e => {
+$("#dl-grid").addEventListener("click", async e => {
+  const open = e.target.closest("[data-fermion-open]");
+  if (open) {
+    try { await loadConfig(); } catch (err) { return toast(err.message, true); }
+    $("#model-search").value = "";
+    filterModels();
+    show("models");
+    const box = $$("#m-llm [data-fermion]").find(b => neutrinoBackend(modelObj("llm", b.dataset.fermion)) === open.dataset.fermionOpen);
+    if (box) {
+      box.closest(".item").scrollIntoView({block: "center"});
+      $("[data-fermion-gpu], [data-fermion-ctx]", box).focus({preventScroll: true});
+    }
+    return;
+  }
   if (e.target.closest("[data-dl-clear]")) {
     dlQuery = ""; dlFitsOnly = false; dlInstalledOnly = false; dlGroup = "all";
     $("#dl-search").value = "";

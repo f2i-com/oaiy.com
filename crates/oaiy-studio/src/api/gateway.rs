@@ -337,6 +337,41 @@ fn with_model(body: &[u8], model: &str) -> Option<Vec<u8>> {
     Some(v.to_json().into_bytes())
 }
 
+/// Translate only the controls where OAIY and Fermion differ. In particular, the
+/// Agent's "low" is 25 on OAIY's percentage scale. Fermion expects 0.25.
+fn neutrino_request(body: &[u8], llm: &Json) -> Option<Vec<u8>> {
+    use crate::util::set;
+    let mut v = Json::parse(body).ok().filter(|v| v.as_object().is_some())?;
+    set(&mut v, "model", Json::str(crate::models::neutrino::ID));
+    let thinking = v.get("thinking");
+    let budget = thinking.and_then(|t| t.get("budget_tokens")).and_then(Json::as_i64);
+    let effort = v.get("reasoning_effort").or_else(|| v.get("reasoning")?.get("effort"));
+    let mapped = match effort {
+        _ if thinking.is_some_and(|t| t.as_bool() == Some(false) || str_or(t, "type", "") == "disabled") => Some(Json::str("none")),
+        Some(Json::Str(s)) if s == "max" => Some(Json::str("xhigh")),
+        Some(n) => n.as_f64().filter(|f| (1.0..=100.0).contains(f)).map(|f| Json::Num((f / 100.0).min(0.99))),
+        None if thinking.is_none() && !bool_or(llm, "thinking", false) => Some(Json::str("none")),
+        None => None,
+    };
+    if let Some(e) = mapped {
+        set(&mut v, "reasoning_effort", e);
+    }
+    if v.get("thinking_budget").is_none() {
+        if let Some(n) = budget {
+            set(&mut v, "thinking_budget", Json::Int(n));
+        }
+    }
+    if v.get("max_tokens").is_none() && v.get("max_completion_tokens").is_none() {
+        set(&mut v, "max_tokens", Json::Int(int_or(llm, "max_tokens", 8192)));
+    }
+    for field in ["temperature", "top_p"] {
+        if let Some(value) = llm.get(field).filter(|_| v.get(field).is_none()) {
+            set(&mut v, field, value.clone());
+        }
+    }
+    Some(v.to_json().into_bytes())
+}
+
 /// Stream a request directly to a schemaVersion 5 plugin's private loopback HTTP server.
 /// Preserves SSE, MJPEG (`multipart/x-mixed-replace`), fMP4, WebM, chunked PCM, and JSON with zero buffering.
 pub fn proxy_plugin_route(
@@ -559,6 +594,10 @@ fn proxy(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream, upstream: &str)
         let Some(endpoint) = studio.llm.endpoint() else {
             return json_reply(w, 200, &Json::obj([("object", Json::str("oaiy.session.forgotten")), ("session", Json::str(session))]));
         };
+        // Fermion clears private context at the end of each request. It has no session endpoint.
+        let Some((_held, false)) = studio.llm.hold_endpoint(&endpoint) else {
+            return json_reply(w, 200, &Json::obj([("object", Json::str("oaiy.session.forgotten")), ("session", Json::str(session))]));
+        };
         let auth = format!("Bearer {}", endpoint.key);
         let ctype = req.header("content-type").unwrap_or("application/json").to_string();
         let headers = [("Authorization", auth.as_str()), ("Content-Type", ctype.as_str())];
@@ -604,6 +643,11 @@ fn proxy(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream, upstream: &str)
         Ok(l) => l,
         Err(e) => return send(w, Err(fail(503, e))),
     };
+    if let Some(name) = model.as_deref() {
+        if let Err(e) = studio.llm.prepare_runtime(&llm, name) {
+            return send(w, Err(fail(503, e)));
+        }
+    }
     if exclusive {
         // Free any warm local image worker before an LLM runs on the media GPU,
         studio.media.let_go_local();
@@ -618,13 +662,20 @@ fn proxy(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream, upstream: &str)
     // A request that names no model is answered by the model this computer's engine holds where it holds another than
     // the default (the eGPU's, which does not answer), as it was; one that names a model it was started without is
     // refused there, and says why (`Llm::ensure_ready`).
-    let first = model.as_deref().filter(|m| named || !studio.llm.lacks(m));
+    let first = model.as_deref().filter(|m| named || card_away.is_none() || !studio.llm.lacks(m));
     let endpoint = match studio.llm.ensure_ready(&cfg, &studio.root, first, LOAD_WAIT) {
         Ok(e) => e,
         Err(e) => return send(w, Err(fail(503, egpu_model_here(card_away.as_deref(), e)))),
     };
     // (held while it is answered: not stopped for being idle under a long reply)
-    let held = studio.llm.hold();
+    let Some((held, fermion)) = studio.llm.hold_endpoint(&endpoint) else {
+        return send(w, Err(fail(503, "The language model changed while loading. Please try again.")));
+    };
+    if fermion {
+        if let Some(adapted) = neutrino_request(&body, &llm) {
+            body = std::borrow::Cow::Owned(adapted);
+        }
+    }
     let auth = format!("Bearer {}", endpoint.key);
     let ctype = req.header("content-type").unwrap_or("application/json").to_string();
     let mut headers = vec![("Authorization", auth.as_str()), ("Content-Type", ctype.as_str())];
@@ -704,6 +755,17 @@ fn models(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream) -> io::Result<
         if let Ok(r) = fetch(&ep.addr, "GET", "/v1/models", &[("Authorization", &auth)], b"", Duration::from_secs(10)) {
             if let Ok(v) = r.body(8 << 20).map(|b| Json::parse(&b)) {
                 if let Some(list) = v.ok().and_then(|v| v.get("data").and_then(Json::as_array).map(<[Json]>::to_vec)) {
+                    // Fermion always advertises its canonical id. A user can give the
+                    // checkpoint a different name. Keep one row using that name and the real context.
+                    let mut list = list;
+                    if let Some((_held, true)) = studio.llm.hold_endpoint(&ep) {
+                        if let Some(name) = studio.llm.resident() {
+                            for entry in &mut list {
+                                crate::util::set(entry, "id", Json::str(&name));
+                                crate::util::set(entry, "loaded", Json::Bool(true));
+                            }
+                        }
+                    }
                     data.extend(list);
                 }
             }
@@ -1933,6 +1995,30 @@ fn oaiy_jobs(studio: &Arc<Studio>, req: &Request, kind: Kind, rest: &str, truste
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neutrino_converts_effort_and_preserves_streams_tools_and_explicit_settings() {
+        let llm = Json::parse(br#"{"max_tokens":1024,"temperature":0.7,"top_p":0.9}"#).unwrap();
+        let convert = |body: &[u8]| Json::parse(&neutrino_request(body, &llm).unwrap()).unwrap();
+        let body = br#"{"model":"alias","reasoning_effort":25,"stream":true,"temperature":0,
+            "messages":[{"role":"tool","content":"done","tool_call_id":"42"}],
+            "tools":[{"type":"function","function":{"name":"lookup"}}]}"#;
+        let original = Json::parse(body).unwrap();
+        let mapped = convert(body);
+        for key in ["messages", "stream", "tools", "temperature"] {
+            assert_eq!(original.get(key), mapped.get(key));
+        }
+        assert_eq!(str_or(&mapped, "model", ""), "neutrino-2");
+        assert_eq!(mapped.get("reasoning_effort").and_then(Json::as_f64), Some(0.25));
+        assert_eq!(int_or(&mapped, "max_tokens", 0), 1024);
+        assert_eq!(mapped.get("top_p"), llm.get("top_p"));
+        let max = convert(br#"{"reasoning_effort":"max","max_completion_tokens":18}"#);
+        assert!(max.get("max_tokens").is_none());
+        assert_eq!(str_or(&max, "reasoning_effort", ""), "xhigh");
+        assert_eq!(str_or(&convert(b"{}"), "reasoning_effort", ""), "none");
+        assert_eq!(int_or(&convert(br#"{"thinking":{"budget_tokens":140}}"#), "thinking_budget", 0), 140);
+        assert!(neutrino_request(b"[]", &llm).is_none());
+    }
 
     fn routes() -> Vec<Json> {
         crate::config::default_json().get("gateway").unwrap().get("routes").unwrap().as_array().unwrap().to_vec()

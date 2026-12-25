@@ -418,7 +418,9 @@ pub(crate) async fn recommendation_at(ui: Option<String>, data_dir: &Path) -> Va
         .and_then(Value::as_array)
         .and_then(|models| {
             models.iter().find(|m| {
-                m.get("group").and_then(Value::as_str) == Some("llm") && m.get("recommended").and_then(Value::as_bool) == Some(true)
+                m.get("group").and_then(Value::as_str) == Some("llm")
+                    && m.get("recommended").and_then(Value::as_bool) == Some(true)
+                    && m.get("unsupported").and_then(Value::as_str).is_none()
             })
         })
         .cloned();
@@ -746,6 +748,17 @@ mod tests {
 
     fn rtx(name: &str, total_mb: i64, used_mb: i64) -> Value {
         json!({ "index": 0, "name": name, "memory_used_mb": used_mb, "memory_total_mb": total_mb, "utilization": 3, "temperature": 41 })
+    }
+
+    #[tokio::test]
+    async fn a_large_gpu_does_not_override_an_unsupported_runtime() {
+        let dir = Scratch::new("unsupported-runtime");
+        let models = json!([{"id":"neutrino-2", "group":"llm", "vram_gb":11, "recommended":true, "unsupported":"Requires NVIDIA"}]);
+        let (ui, server) = fake_studio(json!([rtx("Radeon", 24576, 0)]), models, "").await;
+        let result = recommendation_at(Some(ui), &dir.0).await;
+        assert_eq!(result["local"]["suggested"], Value::Null);
+        assert_eq!(result["local"]["ok"], false);
+        server.abort();
     }
 
     #[tokio::test]

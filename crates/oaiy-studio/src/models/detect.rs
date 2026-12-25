@@ -7,6 +7,7 @@
 //! those needs) and a ready configuration entry, so the UI can add a picked file
 //! to the right section -- and therefore the right endpoint -- in one step.
 
+use super::neutrino;
 use crate::util::str_or;
 use oaiy_engine::json::Json;
 use std::fs::File;
@@ -31,7 +32,7 @@ pub(crate) fn readable_pth(name: &str) -> bool {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Role {
-    /// A language model oaiy-llm-server can serve (GGUF, EXL3, DeepSeek checkpoint).
+    /// A language model served by the LLM supervisor (including Fermion).
     Llm,
     /// A text-to-image model; `architecture` is qwen-image or sdxl.
     Image { architecture: &'static str },
@@ -140,11 +141,15 @@ pub(crate) fn path_json(p: &Path) -> Json {
 pub fn detect(path: &Path) -> Result<Detected, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if meta.is_dir() {
+        if let Some(file) = neutrino::in_folder(path) {
+            return fermion(&file);
+        }
         return directory(path);
     }
     let name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     match ext.as_str() {
+        "weights" => fermion(path),
         "gguf" => gguf_file(path),
         "safetensors" => safetensors_file(path),
         "json" if name == "tokenizer.json" => tokenizer_file(path),
@@ -159,8 +164,15 @@ pub fn detect(path: &Path) -> Result<Detected, String> {
         "bin" | "pt" | "pth" | "ckpt" => Err(format!(
             "{name}: pickled PyTorch weights are not supported (they can run code when loaded); use the .safetensors or .gguf release"
         )),
-        _ => Err(format!("{name}: not a model format OAIY reads (GGUF, safetensors, a tokenizer.json, or a model folder)")),
+        _ => Err(format!("{name}: not a model format OAIY reads (GGUF, safetensors, Neutrino-2 weights, a tokenizer.json, or a model folder)")),
     }
+}
+
+fn fermion(path: &Path) -> Result<Detected, String> {
+    neutrino::validate(path)?;
+    let mut d = detected(Role::Llm, "fermion", "Neutrino-2 language model. Powered by Neutrino, Fermion Research".into(), vec![("path", path_json(path))]);
+    d.architecture = Some("neutrino2".into());
+    Ok(d)
 }
 
 // ---------------------------------------------------------------- GGUF

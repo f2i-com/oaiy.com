@@ -5,5 +5,6 @@
 pub(crate) mod detect;
 pub mod downloads;
 pub(crate) mod library;
+pub(crate) mod neutrino;
 pub(crate) mod registry;
 pub(crate) mod sha256;

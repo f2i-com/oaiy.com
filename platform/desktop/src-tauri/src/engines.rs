@@ -499,8 +499,14 @@ const ENGINE_TOOLS: [&str; 9] = [
 /// floats. The other IQ types (IQ1, IQ2, IQ3), the ternary ones and MXFP4 fail when the model loads.
 const ENGINE_TYPES: [&str; 15] = ["F32", "F16", "BF16", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "IQ4_NL", "IQ4_XS", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K"];
 
-/// A language model file the person named, as typed or pasted (Windows' "Copy as path" quotes it): a whole path to a
-/// `.gguf` file that is there; of a model split into files, the first.
+/// Only the base model can be opened. The engines' detector checks the host
+/// variant, size and header before the file is offered to the registry.
+fn neutrino_file(name: &str) -> bool {
+    matches!(name, "neutrino-2-server.weights" | "neutrino-2-mac.weights")
+}
+
+/// A file the person picked or pasted (Windows' "Copy as path" quotes it).
+/// For split GGUF files, only the first part can be picked.
 pub fn model_file(raw: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     let unquoted = ['"', '\''].iter().find_map(|q| trimmed.strip_prefix(*q).and_then(|s| s.strip_suffix(*q))).unwrap_or(trimmed).trim();
@@ -512,8 +518,8 @@ pub fn model_file(raw: &str) -> Result<PathBuf, String> {
         return Err(format!("{unquoted} is not a whole path: choose the file, or paste its full path."));
     }
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    if !name.to_ascii_lowercase().ends_with(".gguf") {
-        return Err(format!("{name} is not a GGUF file: the engine runs language models from a .gguf file."));
+    if !name.to_ascii_lowercase().ends_with(".gguf") && !neutrino_file(&name) {
+        return Err(format!("{name} is not a GGUF file or Neutrino-2 base model. Choose a .gguf file, neutrino-2-server.weights (NVIDIA) or neutrino-2-mac.weights (Apple silicon)."));
     }
     if let Some((part, of)) = split_part(&name) {
         if part != 1 {
@@ -550,6 +556,13 @@ fn runnable(detected: &serde_json::Value, name: &str) -> Result<(String, bool), 
         });
     }
     let arch = text("architecture");
+    if neutrino_file(name) || text("format") == "fermion" {
+        return if neutrino_file(name) && text("format") == "fermion" && arch == "neutrino2" {
+            Ok((arch.to_string(), true))
+        } else {
+            Err(format!("{name} could not be verified as Neutrino-2 weights. Check the download in Engines."))
+        };
+    }
     if !ENGINE_RUNS.contains(&arch) {
         return Err(format!(
             "{name} is a {} model, which OAIY's engine does not run yet. It runs Qwen3.5, Qwen3, Qwen2, MiniCPM5, Nanbeige, Inkling-2, LFM2, Llama, Mistral, Gemma 3 and 4, and GLM models.",
@@ -693,6 +706,16 @@ mod tests {
         let not_gguf = dir.join("model.safetensors");
         std::fs::write(&not_gguf, b"x").unwrap();
         assert!(model_file(&not_gguf.display().to_string()).unwrap_err().contains("not a GGUF file"));
+        for name in ["neutrino-2-server.weights", "neutrino-2-mac.weights"] {
+            let path = dir.join(name);
+            std::fs::write(&path, b"").unwrap();
+            assert_eq!(model_file(&path.display().to_string()).unwrap(), path);
+        }
+        for name in ["neutrino-2-draft-server.weights", "anything.weights"] {
+            let path = dir.join(name);
+            std::fs::write(&path, b"").unwrap();
+            assert!(model_file(&path.display().to_string()).unwrap_err().contains("base model"));
+        }
         assert!(model_file(&dir.join("gone.gguf").display().to_string()).unwrap_err().contains("is not there"));
         // A model split into files: its first part, never another.
         let first = dir.join("Big-Q4_K_M-00001-of-00003.gguf");
@@ -712,6 +735,19 @@ mod tests {
         assert_eq!(split_part("m.gguf"), None);
         assert_eq!(split_part("m-1-of-4.gguf"), None);
         assert_eq!(split_part("m-0000a-of-00004.gguf"), None);
+    }
+
+    #[test]
+    fn only_detected_fermion_base_weights_support_neutrino_tools() {
+        let mut detected = serde_json::json!({"section":"llm", "architecture":"neutrino2", "format":"fermion"});
+        for name in ["neutrino-2-server.weights", "neutrino-2-mac.weights"] {
+            assert_eq!(runnable(&detected, name).unwrap(), ("neutrino2".into(), true));
+        }
+        assert!(runnable(&detected, "unknown.weights").is_err());
+        assert!(runnable(&detected, "neutrino-2-draft-mac.weights").is_err());
+        detected["format"] = serde_json::json!("gguf");
+        assert!(runnable(&detected, "neutrino-2-server.weights").is_err());
+        assert!(runnable(&detected, "test.gguf").is_err());
     }
 
     #[test]

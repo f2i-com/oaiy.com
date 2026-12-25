@@ -24,6 +24,7 @@ import { useToast } from './Toasts';
 import { ask } from './ask';
 import ChatGptConnector from './ChatGptConnector';
 import LoadError from './LoadError';
+import { NEUTRINO_PROVIDER } from './neutrinoProvider';
 import './connectionSettings.css';
 
 /**
@@ -372,6 +373,26 @@ export default function AiProvidersPanel() {
                 Cancel
               </button>
             </div>
+
+            {!editingId && form === EMPTY && providers && !providers.some((p) => p.id === NEUTRINO_PROVIDER.id) && (
+              <div>
+                <button
+                  type="button"
+                  className="btn-tiny"
+                  onClick={() => {
+                    idTyped.current = true;
+                    const { id, name, model, baseUrl } = NEUTRINO_PROVIDER;
+                    setForm({ ...EMPTY, id, name, model, baseUrl, capabilities: ['chat'], allowLocal: true });
+                    nameRef.current?.focus();
+                  }}
+                >
+                  Use local {NEUTRINO_PROVIDER.name}
+                </button>
+              </div>
+            )}
+            {form.model === NEUTRINO_PROVIDER.model && form.baseUrl === NEUTRINO_PROVIDER.baseUrl && (
+              <small className="form-hint">{NEUTRINO_PROVIDER.help}</small>
+            )}
 
             {/* The name first: it is what a person knows. The ID is made from it as they type (and stops following
                 once they type one of their own), so adding a provider never starts with inventing an identifier. */}

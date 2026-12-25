@@ -90,6 +90,84 @@ afterEach(() => {
 });
 
 describe('choosing an AI provider for the Agent', () => {
+  it('connects Neutrino-2 locally without a key and picks the advertised model, even when listed second', async () => {
+    m.models.mockResolvedValue(['another-model', 'neutrino-2']);
+    await render();
+    await change(select('Provider'), 'preset:fermion-neutrino-2');
+    expect(input('Address').value).toBe('http://127.0.0.1:18112/v1');
+    expect(input('API key').value).toBe('');
+    expect(host.textContent).toContain('--api-key');
+    expect(host.textContent).toContain('fermion serve neutrino-2 --port 18112');
+    await click(button(/Connect/));
+    expect(m.upsert).toHaveBeenCalledWith({
+      id: 'fermion-neutrino-2',
+      name: 'Neutrino-2 (Fermion)',
+      protocol: 'openai',
+      baseUrl: 'http://127.0.0.1:18112/v1',
+      model: 'neutrino-2',
+      capabilities: ['chat'],
+      enabled: true,
+      allowLocal: true,
+    });
+    expect(m.setKey).not.toHaveBeenCalled();
+    expect(m.models).toHaveBeenCalledWith('fermion-neutrino-2');
+    expect(onPick).toHaveBeenCalledWith({ provider: 'fermion-neutrino-2', model: 'neutrino-2', name: 'Neutrino-2 (Fermion)' });
+  });
+
+  it('saves an optional Fermion key through the gateway without putting it in the provider record', async () => {
+    m.models.mockResolvedValue(['neutrino-2']);
+    await render();
+    await change(select('Provider'), 'preset:fermion-neutrino-2');
+    await change(input('API key'), 'local-test-key');
+    await click(button(/Connect/));
+    expect(m.setKey).toHaveBeenCalledWith('fermion-neutrino-2', 'local-test-key');
+    expect(m.upsert.mock.calls[0][0]).not.toHaveProperty('apiKey');
+    expect(input('API key')).toBeNull();
+    expect(host.textContent).not.toContain('local-test-key');
+  });
+
+  it('keeps the saved Fermion key when the user leaves the key field blank on reconnect', async () => {
+    saved = [provider({
+      id: 'fermion-neutrino-2', name: 'Neutrino-2 (Fermion)', model: 'neutrino-2', baseUrl: 'http://127.0.0.1:18112/v1', hasKey: true,
+    })];
+    m.models.mockRejectedValueOnce(new Error('connection refused')).mockResolvedValue(['neutrino-2']);
+    await render();
+    expect(input('API key')).toBeNull();
+    await click(button(/Change its address/));
+    expect(input('API key').value).toBe('');
+    expect(host.textContent).toContain('leave blank to keep the saved key');
+    await click(button(/Connect/));
+    expect(m.setKey).not.toHaveBeenCalled();
+    expect(onPick).toHaveBeenCalledWith({ provider: 'fermion-neutrino-2', model: 'neutrino-2', name: 'Neutrino-2 (Fermion)' });
+  });
+
+  it('never selects an unrelated model or borrows a saved key when another server answers on the Fermion port', async () => {
+    const disabled = provider({ id: 'fermion-neutrino-2', hasKey: true, enabled: false });
+    saved = [disabled];
+    m.models.mockResolvedValue(['another-model']);
+    await render();
+    await change(select('Provider'), 'preset:fermion-neutrino-2');
+    await click(button(/Connect/));
+    expect(m.models).toHaveBeenCalledWith('fermion-neutrino-2-2');
+    expect(saved).toEqual([disabled]);
+    expect(host.querySelector('[role="alert"]')!.textContent).toContain('did not list “neutrino-2”');
+    expect(host.querySelector('[role="alert"]')!.textContent).not.toContain('did not answer');
+    expect(onPick).not.toHaveBeenCalled();
+  });
+
+  it('shows the launch command and retries an offline saved Fermion server without rewriting it', async () => {
+    saved = [provider({
+      id: 'fermion-neutrino-2', name: 'Neutrino-2 (Fermion)', model: 'neutrino-2', baseUrl: 'http://127.0.0.1:18112/v1',
+    })];
+    m.models.mockRejectedValueOnce(new Error('connection refused')).mockResolvedValue(['neutrino-2']);
+    await render();
+    expect(host.querySelector('[role="alert"]')!.textContent).toContain('fermion serve neutrino-2 --port 18112');
+    await click(button(/Try again/));
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(m.upsert).not.toHaveBeenCalled();
+    expect(onPick).toHaveBeenCalledWith({ provider: 'fermion-neutrino-2', model: 'neutrino-2', name: 'Neutrino-2 (Fermion)' });
+  });
+
   it('adds LM Studio from its preset, on this computer, and starts on the first model it lists', async () => {
     m.models.mockResolvedValue(['qwen3.5-9b', 'gemma-4-e4b']);
     await render();

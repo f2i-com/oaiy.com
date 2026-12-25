@@ -2,10 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2, Plug, RotateCcw } from 'lucide-react';
 import { aiProviders, type AiCapability, type AiProviderInput, type AiProviderPublic } from './api';
 import { errorText } from './SetupParts';
+import { NEUTRINO_PROVIDER } from './neutrinoProvider';
 
 /**
  * An AI provider for the Agent to think with: one already set up in AI
- * providers, or one added here from a preset (LM Studio, Ollama, OpenAI,
+ * providers, or one added here from a preset (LM Studio, Ollama, Fermion, OpenAI,
  * OpenRouter, Google AI Studio, or any OpenAI-compatible server), and a model
  * from the list it gives. The setup wizard and Settings → Agent both use it.
  *
@@ -27,6 +28,8 @@ export interface ProviderPreset {
   id: string;
   name: string;
   baseUrl: string;
+  /** A model-specific preset must find this model before it can connect. */
+  model?: string;
   /** Whether it needs an API key, may take one, or takes none. */
   key: 'required' | 'optional' | 'none';
   help: string;
@@ -35,6 +38,7 @@ export interface ProviderPreset {
 export const PROVIDER_PRESETS: ProviderPreset[] = [
   { id: 'lm-studio', name: 'LM Studio', baseUrl: 'http://localhost:1234/v1', key: 'none', help: 'In LM Studio, load a model and start its server (Developer → Start Server; it listens on port 1234).' },
   { id: 'ollama', name: 'Ollama', baseUrl: 'http://localhost:11434/v1', key: 'none', help: 'Start Ollama and pull a model first: “ollama pull”, then the model’s name as ollama.com lists it.' },
+  NEUTRINO_PROVIDER,
   { id: 'openai', name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', key: 'required', help: 'An API key from platform.openai.com. OpenAI charges for what the Agent uses.' },
   { id: 'openrouter', name: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', key: 'required', help: 'One key for many vendors’ models, from openrouter.ai/keys. Set a spending limit on the key there.' },
   // (named for where its key comes from: the id is the one saved, kept as it was)
@@ -91,11 +95,14 @@ export function startingModel(models: string[], chosen: string | null | undefine
   return models[0] ?? null;
 }
 
+class ModelNotListed extends Error {}
+
 /**
  * Why a provider did not answer, for a person: what to check, and what it said where it said something in words (a
  * key refused, say); never the HTTP client's own "error sending request for url (…)" or a socket's error.
  */
 export function didNotAnswer(name: string, url: string, local: boolean, e: unknown): string {
+  if (e instanceof ModelNotListed) return e.message;
   const said = errorText(e).replace(/\s*\(?\bfor url \([^)]*\)\)?/gi, '').trim();
   const plumbing = /error sending request|connection refused|connect(ion)? error|tcp connect|os error|dns error|timed out|did not answer within|isn’t answering|request failed/i.test(said);
   const why = local ? ': is its server running, with a model loaded?' : ': check the address and the key.';
@@ -165,6 +172,7 @@ export function AgentProviderPicker({ value, onPick, disabled }: { value: Provid
   const current = selected ?? (value && usable.some((p) => p.id === value.provider) ? value.provider : usable[0]?.id ?? `${PRESET}${presets[0].id}`);
   const preset = current.startsWith(PRESET) ? presets.find((p) => `${PRESET}${p.id}` === current) ?? null : null;
   const provider = preset ? null : usable.find((p) => p.id === current) ?? null;
+  const usesNeutrino = provider?.baseUrl === NEUTRINO_PROVIDER.baseUrl && provider.model === NEUTRINO_PROVIDER.model;
 
   /**
    * Ask `p` for its models. The model the Agent is on, or the one `p` was set up with, stays chosen; after Connect
@@ -220,7 +228,7 @@ export function AgentProviderPicker({ value, onPick, disabled }: { value: Provid
    * not left behind, its address gone from the form: a new entry is taken out again, one set up before is put back as
    * it was, and the form stays as typed, with why.
    */
-  const connectAt = async (id: string, name: string, url: string, keyNow: string) => {
+  const connectAt = async (id: string, name: string, url: string, keyNow: string, expectedModel?: string) => {
     let parsed: URL;
     try {
       parsed = new URL(url);
@@ -250,12 +258,19 @@ export function AgentProviderPicker({ value, onPick, disabled }: { value: Provid
       ...(existing?.category ? { category: existing.category } : {}),
       protocol: 'openai',
       baseUrl: url,
-      ...(existing?.model ? { model: existing.model } : {}),
+      model: existing?.model || expectedModel,
       capabilities,
       enabled: true,
       allowLocal: local,
     };
 
+    const probe = async (providerId: string) => {
+      const models = await aiProviders.models(providerId);
+      if (expectedModel && !models.includes(expectedModel)) {
+        throw new ModelNotListed(`The server at ${url} did not list “${expectedModel}”. Check the model and port.`);
+      }
+      return models;
+    };
     let list: string[];
     if (existing?.hasKey && keyNow) {
       // Probe using a temporary provider id first so a failed probe never clobbers the existing working API key.
@@ -275,7 +290,7 @@ export function AgentProviderPicker({ value, onPick, disabled }: { value: Provid
           return;
         }
         try {
-          list = await aiProviders.models(probeId);
+          list = await probe(probeId);
         } catch (e) {
           if (mounted.current && seq === reqSeq.current) {
             setError(didNotAnswer(existing.name, url, local, e));
@@ -323,7 +338,7 @@ export function AgentProviderPicker({ value, onPick, disabled }: { value: Provid
         return;
       }
       try {
-        list = await aiProviders.models(id);
+        list = await probe(id);
       } catch (e) {
         // (put back as it was: a new one out, an old one at its old address)
         await rollback();
@@ -361,6 +376,10 @@ export function AgentProviderPicker({ value, onPick, disabled }: { value: Provid
   /** Add the preset as a provider, once it answers. */
   const connect = async () => {
     if (!preset) return;
+    if (preset.model && !providers) {
+      setError('Wait for the saved providers to load, then connect again.');
+      return;
+    }
     const url = (baseUrl ?? preset.baseUrl).trim();
     if (!url) {
       setError('Enter the server’s address (it ends in /v1).');
@@ -371,10 +390,10 @@ export function AgentProviderPicker({ value, onPick, disabled }: { value: Provid
       return;
     }
     const taken = (providers ?? []).map((p) => p.id);
-    // A preset not listed above updates its own entry (one switched off, say); another server gets a free id.
-    const id = preset.id === 'openai-compatible' ? freeId(preset.id, taken) : preset.id;
+    // A model-specific server must not inherit the key of an unrelated, disabled provider with the same id.
+    const id = preset.id === 'openai-compatible' || preset.model ? freeId(preset.id, taken) : preset.id;
     const name = preset.id === 'openai-compatible' ? (() => { try { return new URL(url).host; } catch { return preset.name; } })() : preset.name;
-    await connectAt(id, name, url, key.trim());
+    await connectAt(id, name, url, key.trim(), preset.model);
   };
 
   /** A provider set up already, at the address typed here (its key too, where one is typed), once it answers there. */
@@ -385,7 +404,7 @@ export function AgentProviderPicker({ value, onPick, disabled }: { value: Provid
       setError('Enter the server’s address (it ends in /v1).');
       return;
     }
-    await connectAt(provider.id, provider.name, url, key.trim());
+    await connectAt(provider.id, provider.name, url, key.trim(), usesNeutrino ? NEUTRINO_PROVIDER.model : undefined);
   };
 
   const off = disabled || busy;
@@ -469,6 +488,9 @@ export function AgentProviderPicker({ value, onPick, disabled }: { value: Provid
       {error && (
         <p className="card-warn" role="alert">
           {error}{' '}
+          {usesNeutrino && (
+            <span>{NEUTRINO_PROVIDER.help} </span>
+          )}
           {provider && (
             <button type="button" className="btn-tiny" disabled={off} onClick={() => void loadModels(provider)}>
               <RotateCcw size={12} /> Try again
@@ -503,9 +525,9 @@ export function AgentProviderPicker({ value, onPick, disabled }: { value: Provid
             <span>Address</span>
             <input type="text" className="is-mono" aria-label="Address" value={baseUrl ?? provider.baseUrl} disabled={off} onChange={(e) => setBaseUrl(e.target.value)} />
           </label>
-          {!(provider.allowLocal || looksLocal(provider.baseUrl)) && (
+          {(usesNeutrino || !(provider.allowLocal || looksLocal(provider.baseUrl))) && (
             <label className="form-row">
-              <span>API key{provider.hasKey ? ' (empty: keep the one saved)' : ''}</span>
+              <span>API key{provider.hasKey ? ' (leave blank to keep the saved key)' : usesNeutrino ? ' (optional)' : ''}</span>
               <input type="password" className="is-mono" aria-label="API key" autoComplete="off" value={key} disabled={off} onChange={(e) => setKey(e.target.value)} />
             </label>
           )}

@@ -1249,21 +1249,21 @@ async fn pick_plugin_archive(webview: tauri::Webview, app: tauri::AppHandle) -> 
     Ok(picked.and_then(|fp| fp.as_path().map(|p| p.display().to_string())))
 }
 
-/// Tauri command: a native picker for a language model file (`.gguf`): its path, or None when cancelled.
+/// Tauri command: choose GGUF or Neutrino-2 weights, returning None when cancelled.
 #[tauri::command]
 async fn pick_model_file(webview: tauri::Webview, app: tauri::AppHandle) -> Result<Option<String>, String> {
     dashboard_only(&webview)?;
     use tauri_plugin_dialog::DialogExt;
     let (tx, rx) = tokio::sync::oneshot::channel();
     #[cfg(target_os = "linux")]
-    const EXTS: &[&str] = &["gguf", "GGUF"];
+    const EXTS: &[&str] = &["gguf", "GGUF", "weights"];
     #[cfg(not(target_os = "linux"))]
-    const EXTS: &[&str] = &["gguf"];
+    const EXTS: &[&str] = &["gguf", "weights"];
     let dialog = app
         .dialog()
         .file()
         .set_title("Choose a language model file")
-        .add_filter("GGUF language model", EXTS);
+        .add_filter("GGUF or Neutrino-2 language model", EXTS);
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     let dialog = dialog.set_parent(&webview.window());
     dialog.pick_file(move |f| {

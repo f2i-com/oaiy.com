@@ -558,6 +558,8 @@ try {
     await page.waitForFunction(() => document.querySelector('button.chip.think')?.dataset.reach === 'template', { timeout: 10_000 });
     const local = await ask(page, 'Hello once more.');
     expect(local.route === '/api/ai/providers/lan-box/v1/chat/completions', local.route);
+    const meter = await page.$eval('.context-text', (el) => el.textContent);
+    expect(meter.endsWith('/ 65.5k'), `the desktop provider should retain its advertised context across requests, got ${meter}`);
     expect(same(local.template, { enable_thinking: false }) && local.effort === undefined && local.thinking === undefined, JSON.stringify([local.effort, local.thinking, local.template]));
     // An online API (an address the person did not mark local): nothing.
     aiProviders = [{ ...aiProviders[0], baseUrl: 'https://api.example.com/v1', allowLocal: false }];

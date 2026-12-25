@@ -2302,6 +2302,10 @@ export interface EngineCatalogModel {
   id: string;
   group: string;
   name: string;
+  runtime?: string | null;
+  backend?: string | null;
+  /** From Engines' host check, when the model cannot run here. */
+  unsupported?: string | null;
   about?: string;
   license?: string;
   sizeGb?: number;
@@ -2325,7 +2329,7 @@ export interface EngineCatalogModel {
 export interface AddedModelFile {
   /** Its name in Engines. */
   name: string | null;
-  /** Its GGUF architecture, as the file names it (a word for programs: never shown as it is). */
+  /** Architecture reported by the Engines detector. */
   architecture: string;
   /** The Agent can use its tools with it; otherwise it chats only. */
   tools: boolean;
@@ -2352,7 +2356,7 @@ export const engines = {
   /** Download a catalog model into the engines' own folder (every part it needs; none this computer has already). */
   download: (id: string) =>
     request<{ running: boolean; downloads: EngineDownload[] }>('/api/engines/downloads', { method: 'POST', body: JSON.stringify({ id }) }),
-  /** A native picker for a language model file (.gguf); `null` when it was closed. The desktop's window only. */
+  /** A native picker for GGUF or Neutrino-2 weights. `null` when it was closed. The desktop's window only. */
   pickModelFile: () => tauriInvoke<string | null>('pick_model_file'),
   /**
    * Add a language model file this computer already has to the engines, which choose it when none is chosen. A

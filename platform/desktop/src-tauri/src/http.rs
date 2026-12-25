@@ -1022,6 +1022,9 @@ fn engine_model(m: &serde_json::Value) -> serde_json::Value {
         "license": m.get("license"),
         "sizeGb": m.get("size_gb"),
         "vramGb": m.get("vram_gb"),
+        "runtime": m.get("runtime"),
+        "backend": m.get("backend"),
+        "unsupported": m.get("unsupported"),
         "recommended": m.get("recommended").and_then(|r| r.as_bool()).unwrap_or(false),
         // A language model the Agent can use its tools with (the catalog's `agent_tools`); the others chat.
         "agentTools": m.get("agent_tools").and_then(|r| r.as_bool()).unwrap_or(false),
@@ -3447,6 +3450,17 @@ mod tests {
         for kept in ["localStorage", "sessionStorage", "indexedDB", "document.cookie", "console.", "postMessage", "searchParams", "location."] {
             assert!(!key.contains(kept), "windowKey.ts must not use {kept}: the key is kept in memory and goes in one header");
         }
+    }
+
+    #[test]
+    fn model_picker_gets_fermion_host_requirements() {
+        let model = super::engine_model(&serde_json::json!({
+            "id":"neutrino-2", "runtime":"fermion", "backend":"cuda", "unsupported":"Check the driver", "agent_tools":true
+        }));
+        assert_eq!(model["runtime"], "fermion");
+        assert_eq!(model["backend"], "cuda");
+        assert_eq!(model["unsupported"], "Check the driver");
+        assert_eq!(model["agentTools"], true);
     }
 
     /// A stand-in for the engines' control port: their catalog with one model

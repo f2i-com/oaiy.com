@@ -20,7 +20,7 @@
 use crate::util::str_or;
 use crate::{
     config,
-    models::{library, registry, sha256},
+    models::{library, neutrino, registry, sha256},
     Studio,
 };
 use oaiy_engine::json::Json;
@@ -36,7 +36,11 @@ const CATALOG: &str = include_str!("catalog.json");
 /// The catalog, parsed once.
 pub fn catalog() -> &'static Json {
     static PARSED: OnceLock<Json> = OnceLock::new();
-    PARSED.get_or_init(|| Json::parse(CATALOG.as_bytes()).expect("the built-in catalog is valid JSON"))
+    PARSED.get_or_init(|| {
+        let mut catalog = Json::parse(CATALOG.as_bytes()).expect("the built-in catalog is valid JSON");
+        neutrino::select_files(&mut catalog, neutrino::METAL);
+        catalog
+    })
 }
 
 fn entries() -> &'static [Json] {
@@ -72,6 +76,14 @@ fn entry_for(studio: &Studio, id: &str) -> Option<Json> {
         .catalog_entries()
         .into_iter()
         .find(|e| str_or(e, "id", "") == id)
+}
+
+/// The catalog, the queue and the resumed worker all use the same host check.
+fn unsupported_on_host(id: &str) -> Option<&'static str> {
+    match id {
+        neutrino::ID => neutrino::unsupported(),
+        _ => None,
+    }
 }
 
 fn strings(v: Option<&Json>) -> Vec<String> {
@@ -181,7 +193,7 @@ fn curl_program(cfg: &Json) -> String {
     }
 }
 
-fn command(program: &str) -> Command {
+pub(super) fn command(program: &str) -> Command {
     // (curl with the computer's environment, where OAIY runs from an AppImage: the system's curl failed with its libraries)
     let mut c = oaiy_host_env::command(program);
     c.stdin(Stdio::null());
@@ -203,6 +215,24 @@ struct Planned {
     hub: bool,
     /// Its SHA-256 as Hugging Face publishes it (a large file's), lowercase hex.
     sha256: Option<String>,
+}
+
+/// Include just the named files from Fermion's cache. Do not walk a folder
+/// specified in the environment, or add it to the shared network library.
+fn existing_files(studio: &Studio, cfg: &Json, dir: &Path, id: &str, files: &[Planned]) -> Vec<library::Found> {
+    let mut here = library::scan(&library::roots(&studio.root, cfg, dir));
+    if id == neutrino::ID {
+        for file in files {
+            let (Some(name), Some(sha)) = (file.dest.file_name(), file.sha256.as_deref()) else { continue };
+            for path in neutrino::cached_files(name, &file.url, sha) {
+                let Ok(meta) = path.metadata() else { continue };
+                if meta.is_file() && !here.iter().any(|f| f.path == path) {
+                    here.push(library::Found { path, size: meta.len() });
+                }
+            }
+        }
+    }
+    here
 }
 
 /// `path` (forward slashes, from a catalog or the hub) under `base`, refusing anything that climbs out.
@@ -510,7 +540,9 @@ fn configured(cfg: &Json, group: &str, id: &str) -> bool {
 fn configured_entry(cfg: &Json, e: &Json) -> bool {
     let id = str_or(e, "id", "");
     let group = str_or(e, "group", "");
-    if configured(cfg, group, id) {
+    // A custom GGUF might already be named "neutrino-2". The Fermion
+    // controls can only open a model with matching native weights.
+    if id != neutrino::ID && configured(cfg, group, id) {
         return true;
     }
     if group == "llm" {
@@ -559,6 +591,9 @@ fn capability_tags(e: &Json) -> Vec<Json> {
     let mut tags = Vec::new();
     if e.get("agent_tools").and_then(Json::as_bool).unwrap_or(false) {
         tags.push(Json::str("tools"));
+    }
+    if id == neutrino::ID {
+        tags.push(Json::str("reasoning"));
     }
     if group == "llm" && id != "gemma-3-4b" {
         let adds = strings(e.get("add"));
@@ -663,6 +698,14 @@ fn in_models(e: &Json, dir: &Path, named: &[PathBuf]) -> bool {
 fn installed(entry: &Json, dir: &Path) -> bool {
     let id = str_or(entry, "id", "");
     let parts = entry.get("parts").and_then(Json::as_array).unwrap_or(&[]);
+    // Only the main weights go in the model picker. The Engines bundle also
+    // includes a platform-specific draft head, even if manually copied here.
+    if id == neutrino::ID && !parts.iter().all(|p| {
+        let file = under(dir, str_or(p, "into", "")).and_then(|base| under(&base, str_or(p, "file", "")));
+        file.is_ok_and(|file| file.is_file() && p.get("size").and_then(Json::as_i64) == Some(size_of(&file) as i64))
+    }) {
+        return false;
+    }
     let markers: Vec<Option<PathBuf>> = parts.iter().map(|p| marker(dir, p, id).filter(|m| m.is_file())).collect();
     if !parts.is_empty() && markers.iter().all(Option::is_some) {
         // Markers that list a file no longer there: partly downloaded (`partial`), not anything added some other way.
@@ -1047,6 +1090,9 @@ impl Downloads {
             return Err(STOPPING.into());
         }
         let e = entry_for(studio, id).ok_or_else(|| format!("no model {id} in the catalog"))?;
+        if let Some(why) = unsupported_on_host(id) {
+            return Err(why.into());
+        }
         if let Some(t) = token.as_deref() {
             check_token(t.trim())?;
         }
@@ -1294,6 +1340,9 @@ impl Downloads {
                 let licence = licence_url_of(e);
                 let tags = capability_tags(e);
                 o.retain(|(k, _)| k != "parts" && k != "add");
+                if let Some(why) = unsupported_on_host(id) {
+                    o.push(("unsupported".into(), Json::str(why)));
+                }
                 if let Some(url) = licence {
                     o.push(("licence_url".into(), Json::str(url)));
                 }
@@ -1378,7 +1427,7 @@ impl Downloads {
         let cfg = studio.config();
         let token = self.token_for(&cfg, token.as_deref())?;
         let files = plan(&cfg, &e, &dir, token.as_deref()).map_err(|e| self.in_host_words(e))?;
-        let here = library::scan(&library::roots(&studio.root, &cfg, &dir));
+        let here = existing_files(studio, &cfg, &dir, id, &files);
         // Each file: in place, on this computer elsewhere, on a computer on the network, or to download.
         let mut said: Vec<(&'static str, Option<String>, Option<bool>)> = files
             .iter()
@@ -1626,19 +1675,37 @@ impl Downloads {
     /// network has fetched from it, the others downloaded; each checked; stops early when paused or cancelled.
     fn fetch(&self, studio: &Arc<Studio>, e: &Json, dir: &Path) -> Result<Want, String> {
         let id = str_or(e, "id", "");
+        if let Some(why) = unsupported_on_host(id) {
+            return Err(why.into());
+        }
         let gated = e.get("gated").and_then(Json::as_bool).unwrap_or(false);
         let cfg = studio.config();
         let given = self.list.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|d| d.id == id).and_then(|d| d.token.clone());
         let files = plan(&cfg, e, dir, self.token_for(&cfg, given.as_deref())?.as_deref())?;
         self.update(id, |d| d.planned = files.iter().map(|f| f.dest.clone()).collect());
         let total: u64 = files.iter().filter_map(|f| f.size).sum();
+        // A manually copied Neutrino file in the destination should get the
+        // same verification as weights found elsewhere on the computer.
+        if id == neutrino::ID {
+            for f in files.iter().filter(|f| f.dest.is_file() && f.size == Some(size_of(&f.dest))) {
+                self.update(id, |d| d.file = format!("checking {}", f.dest.display()));
+                let hash = library::hash(&studio.root, &f.dest, |_| self.wanted(id) != Want::Run);
+                let want = self.wanted(id);
+                if want != Want::Run {
+                    return Ok(want);
+                }
+                if hash.is_none() || hash != f.sha256 {
+                    return Err(format!("{} did not match the expected SHA-256. Move it aside and try again.", f.dest.display()));
+                }
+            }
+        }
         let have = |f: &Planned| in_place(&studio.root, f);
         let mut done: u64 = files.iter().filter(|f| have(f)).filter_map(|f| f.size).sum();
         let partials: u64 = files.iter().filter(|f| !have(f)).map(|f| size_of(&part_path(&f.dest))).sum();
         // (the model files on this computer, looked through once: a file wanted that is one of them is not fetched,
         // and takes no room again unless it has to be copied)
         self.update(id, |d| d.file = "looking for its files on this computer".into());
-        let here = library::scan(&library::roots(&studio.root, &cfg, dir));
+        let here = existing_files(studio, &cfg, dir, id, &files);
         let found_here: u64 = files
             .iter()
             .filter(|f| !have(f))
@@ -2250,6 +2317,72 @@ fn model_entry_mut<'a>(cfg: &'a mut Json, section: &str, name: &str) -> Option<&
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neutrino_plans_only_the_pinned_host_pair_and_adds_only_the_primary_weights() {
+        for (metal, backend, base, draft, sizes) in [
+            (false, "cuda", "neutrino-2-server.weights", "neutrino-2-draft-server.weights", [4_795_427_584u64, 136_455_910]),
+            (true, "metal", "neutrino-2-mac.weights", "neutrino-2-draft-mac-v4.weights", [4_841_920_896, 137_539_456]),
+        ] {
+            let mut catalog = Json::parse(CATALOG.as_bytes()).unwrap();
+            neutrino::select_files(&mut catalog, metal);
+            let models = catalog.get("models").unwrap().as_array().unwrap();
+            let e = models.iter().find(|e| str_or(e, "id", "") == neutrino::ID).unwrap();
+            assert!(e.get("metal").is_none());
+            assert_eq!(str_or(e, "runtime", ""), "fermion");
+            assert_eq!(str_or(e, "backend", ""), backend);
+            assert_eq!(strings(e.get("add")), [format!("Neutrino-2/{base}")]);
+            let unrelated = Json::parse(br#"{"llm":{"models":[{"name":"neutrino-2","path":"other.gguf"}]}}"#).unwrap();
+            assert!(!configured_entry(&unrelated, e));
+            let files = plan(&Json::Null, e, Path::new("models"), None).unwrap();
+            assert_eq!(files.len(), 2);
+            for ((f, name), size) in files.iter().zip([base, draft]).zip(sizes) {
+                assert_eq!(f.dest, Path::new("models/Neutrino-2").join(name));
+                assert_eq!(f.size, Some(size));
+                assert_eq!(neutrino::is_model(&f.dest), name == base);
+                let (url, file) = f.url.rsplit_once('/').unwrap();
+                assert_eq!(file, name);
+                assert!(url.starts_with("https://huggingface.co/FermionResearch/Neutrino-2"));
+                let rev = url.split_once("/resolve/").unwrap().1;
+                assert!(rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()));
+                let hash = f.sha256.as_deref().unwrap();
+                assert!(hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
+            }
+        }
+    }
+
+    /// Offline integration test with existing Fermion weights and a compatible GPU.
+    #[test]
+    #[ignore]
+    fn neutrino_real_weights_are_reused_and_registered_once() {
+        let source = PathBuf::from(std::env::var_os("FERMION_MODEL_DIR").expect("folder containing both .weights files"));
+        let root = std::env::temp_dir().join(crate::util::random_id("oaiy-fermion"));
+        std::fs::create_dir(&root).unwrap();
+        let dir = root.join("models");
+        let id = neutrino::ID;
+        let e = entry(id).unwrap();
+        let mut cfg = config::default_json();
+        crate::util::set(&mut cfg, "downloads", Json::obj([("curl", Json::str(root.join("no-curl").to_string_lossy()))]));
+        let (imported, detected) = registry::add(&mut cfg.clone(), &source, None, None).unwrap();
+        assert_eq!((imported.section, imported.name.as_str(), imported.enabled), ("llm", id, true));
+        assert_eq!(detected.format, "fermion");
+        assert_eq!(detected.architecture.as_deref(), Some("neutrino2"));
+        let studio = Arc::new(Studio::for_test(&root, cfg.clone()));
+        let d = Downloads::new();
+        let preview = d.plan_of(&studio, id, None, Some(dir.clone())).unwrap();
+        assert_eq!(preview.get("download_bytes").and_then(Json::as_i64), Some(0));
+        let bytes = preview.get("elsewhere_bytes").and_then(Json::as_i64).unwrap();
+        assert!(bytes > 4_900_000_000);
+        d.list.lock().unwrap().push(Download { status: "downloading", ..Download::new(id, &dir, None) });
+        assert_eq!(d.fetch(&studio, e, &dir).unwrap(), Want::Run);
+        assert!(installed(e, &dir));
+        assert_eq!(d.list.lock().unwrap()[0].reused_files, 2);
+        assert_eq!(register_in(&mut cfg, e, &dir, &root).unwrap().len(), 1);
+        assert!(register_in(&mut cfg, e, &dir, &root).unwrap().is_empty());
+        let model = model_entry(&cfg, "llm", id).unwrap();
+        assert_eq!(Path::new(str_or(model, "path", "")), dir.join(&strings(e.get("add"))[0]));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     /// A model already in the settings under the catalog's name, added from wherever its files are, is said to be so.
     #[test]

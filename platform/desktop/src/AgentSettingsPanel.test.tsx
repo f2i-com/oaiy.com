@@ -91,6 +91,15 @@ describe('Settings → Agent on a desktop without the routes', () => {
 });
 
 describe('Settings → Agent with the routes', () => {
+  it('identifies the native engine behind the local Neutrino-2 selection', async () => {
+    m.catalog.mockResolvedValue({
+      running: true, defaults: { llm: 'neutrino-2' },
+      models: [{ group: 'llm', id: 'neutrino-2', name: 'Neutrino-2', runtime: 'fermion', backend: 'cuda' }],
+    });
+    await render();
+    expect(section('The Agent’s model').textContent).toContain('Uses Neutrino-2 (Fermion on CUDA), chosen in Engines.');
+  });
+
   beforeEach(() => {
     m.controlGet.mockResolvedValue({ agentMayChange: true });
     m.controlSet.mockImplementation(async (s: unknown) => s);

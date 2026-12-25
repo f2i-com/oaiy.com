@@ -374,16 +374,18 @@ impl Studio {
         }
         // Only a different launch restarts it: renaming the idle timeout must not
         // unload a model mid-conversation.
+        let resident = self.llm.resident();
         let launch = |v: &Json| {
             let llm = v.get("llm").cloned().unwrap_or(Json::Null);
-            let args = llm::arguments(&llm, &self.root, 0, true).map(|(a, _)| a).unwrap_or_default();
+            let args = llm::launch_settings(&llm, &self.root, None);
+            let active = resident.as_deref().and_then(|name| llm::launch_settings(&llm, &self.root, Some(name)));
             let backend = ["server", "server_webgpu", "backend"].map(|k| str_or(&llm, k, "").to_string());
             let incognito = v.get("privacy").is_some_and(|p| bool_or(p, "incognito", false));
-            (args, backend, llm.get("webgpu_gb").cloned(), bool_or(&llm, "enabled", true), incognito)
+            (args, active, backend, llm.get("webgpu_gb").cloned(), bool_or(&llm, "enabled", true), incognito)
         };
         let llm_changed = launch(&before) != launch(&next);
         if llm_changed && self.llm.is_running() {
-            self.log.push("LLM settings changed: restarting oaiy-llm-server");
+            self.log.push("LLM settings changed: restarting the language model");
             self.llm.stop();
             let llm = next.get("llm").unwrap_or(&Json::Null);
             if !llm::holds_a_model(llm) {

@@ -847,6 +847,14 @@ pub fn validate(v: &Json) -> Result<(), String> {
         if m.get("egpu").is_some_and(|e| e.as_bool().is_none()) {
             return Err(format!("model {}: egpu must be true or false", str_or(m, "name", "")));
         }
+        if m.get("speculative").is_some_and(|s| s.as_bool().is_none()) {
+            return Err(format!("model {}: speculative must be true or false", str_or(m, "name", "")));
+        }
+        if crate::llm::is_neutrino(m) && (bool_or(m, "egpu", false)
+            || m.get("devices").and_then(Json::as_array).is_some_and(|ds| ds.len() > 1))
+        {
+            return Err(format!("model {}: Neutrino-2 uses one local GPU. Select a single device and turn off eGPU for this model.", str_or(m, "name", "")));
+        }
     }
     for (key, min, max) in [("ctx", 512, 1 << 20), ("max_tokens", 1, 1 << 20), ("cpu_threads", 0, 1024), ("ram_gb", 0, 4096)] {
         // `cpu_threads: null` means "this machine's core count".

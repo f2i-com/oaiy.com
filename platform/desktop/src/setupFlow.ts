@@ -230,14 +230,21 @@ export function connectorFor(record: PluginRecord | null | undefined, command: s
 
 /** The catalog's models for `group`, to choose one to download: the recommended one first, then in the catalog's order. */
 export function groupModels(catalog: EngineCatalog | null, group: string): EngineCatalogModel[] {
-  const models = (catalog?.models ?? []).filter((m) => m.group === group);
+  const models = (catalog?.models ?? []).filter((m) => m.group === group && !m.unsupported);
   return [...models.filter((m) => m.recommended), ...models.filter((m) => !m.recommended)];
 }
 
 /** The catalog's recommended model for `group` (else its first), to offer when nothing is chosen. */
 export function recommendedModel(catalog: EngineCatalog | null, group: string): EngineCatalogModel | null {
-  const models = (catalog?.models ?? []).filter((m) => m.group === group);
-  return models.find((m) => m.recommended) ?? models[0] ?? null;
+  return groupModels(catalog, group)[0] ?? null;
+}
+
+/** The engine chooses the host-specific weights. A different card with
+ * more memory does not imply that this CUDA or Metal runtime can use it. */
+export function fermionHardware(m: EngineCatalogModel): string {
+  return m.backend === 'metal'
+    ? `Metal on Apple silicon · ${m.ramGb ?? 8} GB unified memory · macOS 15+ (26 recommended)`
+    : `NVIDIA CUDA · 8 GB minimum · about ${m.vramGb ?? 11} GB for 32K context`;
 }
 
 /** The discovery document's key for a requirement's group (the picture tools are two groups there). */
@@ -572,7 +579,7 @@ export interface ModelLine {
   /** `chosen`: Engines has one; `recommended`: the catalog's to download; `none`: neither. */
   kind: 'chosen' | 'recommended' | 'none';
   name: string | null;
-  /** The recommended one's download size and the GPU memory it needs. */
+  /** Download size and memory needs, or the native runtime for a chosen model. */
   detail: string | null;
 }
 
@@ -584,10 +591,16 @@ export interface ModelLine {
 export function localModelLine(rec: EngineRecommendation | null, catalog: EngineCatalog | null): ModelLine {
   const chosen = chosenModel(catalog, 'llm') ?? rec?.local.chosen ?? null;
   // (by its catalogue name, not its id)
-  if (chosen) return { kind: 'chosen', name: modelName(catalog, chosen), detail: null };
-  const offer: SuggestedModel | null = recommendedModel(catalog, 'llm') ?? rec?.local.suggested ?? null;
+  const selected = catalog?.models?.find((m) => m.group === 'llm' && m.id === chosen);
+  if (chosen) return {
+    kind: 'chosen', name: modelName(catalog, chosen),
+    detail: selected?.unsupported || (selected?.runtime === 'fermion' ? `Fermion on ${selected.backend === 'metal' ? 'Metal' : 'CUDA'}` : null),
+  };
+  const model = recommendedModel(catalog, 'llm');
+  const offer: SuggestedModel | null = model ?? rec?.local.suggested ?? null;
   if (!offer) return { kind: 'none', name: null, detail: null };
-  const detail = [offer.sizeGb ? `${offer.sizeGb} GB download` : null, offer.vramGb ? `needs ${offer.vramGb} GB of GPU memory` : null].filter(Boolean).join(' · ');
+  const memory = model?.runtime === 'fermion' ? fermionHardware(model) : offer.vramGb ? `needs ${offer.vramGb} GB of GPU memory` : null;
+  const detail = [offer.sizeGb ? `${offer.sizeGb} GB download` : null, memory].filter(Boolean).join(' · ');
   return { kind: 'recommended', name: offer.name || offer.id, detail: detail || null };
 }
 

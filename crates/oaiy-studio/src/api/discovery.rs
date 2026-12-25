@@ -203,14 +203,16 @@ pub fn document(studio: &Studio, base: &str, authorized: bool) -> Json {
         .into_iter()
         .map(|m| {
             let name = str_or(m, "name", "");
-            let has_vision = !str_or(m, "vision_projector", "").is_empty()
-                || has_builtin_llm_vision(&studio.root, m);
+            let fermion = crate::llm::is_neutrino(m);
+            let has_vision = !fermion && (!str_or(m, "vision_projector", "").is_empty()
+                || has_builtin_llm_vision(&studio.root, m));
             with_files(
                 Json::obj([
                     ("id", Json::str(name)),
                     ("default", Json::Bool(name == llm_default)),
                     ("loaded", Json::Bool(loaded.iter().any(|l| l == name))),
                     ("vision", Json::Bool(has_vision)),
+                    ("runtime", Json::str(if fermion { "fermion" } else { "oaiy" })),
                     // set to run on the eGPU (a Mac's card in a Thunderbolt enclosure, `crate::llm::egpu`), where it is on
                     ("egpu", Json::Bool(crate::llm::egpu::assigned(&llm, name))),
                 ]),

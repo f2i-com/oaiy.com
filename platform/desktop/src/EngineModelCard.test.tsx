@@ -95,6 +95,37 @@ afterEach(() => {
 });
 
 describe('the engine model card, with nothing chosen in Engines', () => {
+  it('offers supported native weights and never offers a blocked download', async () => {
+    const n2 = model({ id: 'neutrino-2', name: 'Neutrino-2', runtime: 'fermion', backend: 'cuda', recommended: true, vramGb: 11, agentTools: true });
+    await render({ catalog: catalog(null, [{ ...n2, unsupported: 'Requires CUDA' }]), gpuGb: 24 });
+    expect(button(/Download Neutrino/)).toBeUndefined();
+    expect(m.plan).not.toHaveBeenCalled();
+    await render({ catalog: catalog(null, [n2]), gpuGb: 24 });
+    expect(options()[0].textContent).toContain('NVIDIA CUDA');
+    expect(options()[0].textContent).toContain('Agent tools');
+    expect(options()[0].textContent).toContain('about 11 GB for 32K context');
+    await click(button(/Download Neutrino/));
+    expect(m.download).toHaveBeenCalledWith('neutrino-2');
+    await render({ catalog: catalog(null, [{ ...n2, backend: 'metal', ramGb: 8, vramGb: 0 }]) });
+    expect(options()[0].textContent).toContain('Metal on Apple silicon · 8 GB unified memory');
+  });
+
+  it('adds the main Neutrino-2 .weights file and guides first start', async () => {
+    const file = 'E:\\models\\neutrino-2-server.weights';
+    invoke.mockImplementation(async (cmd) => {
+      if (cmd === 'pick_model_file') return file;
+      if (cmd === 'add_engine_model') return { name: 'neutrino-2', architecture: 'neutrino2', tools: true };
+      throw new Error(cmd);
+    });
+    await render();
+    await click(button(/Choose…/));
+    await click(button(/Use this file/));
+    expect(invoke).toHaveBeenCalledWith('add_engine_model', { path: file });
+    await render({ catalog: catalog('neutrino-2') });
+    expect(host.textContent).toContain('The Agent can use its tools');
+    expect(host.textContent).toContain('Powered by Neutrino, Fermion Research');
+  });
+
   it('lists the group’s models, the recommended one first and selected, with what each can do and whether it fits', async () => {
     await render({ gpuGb: 16 });
     const names = options().map((o) => o.querySelector('strong')!.firstChild!.textContent!.trim());
@@ -166,9 +197,10 @@ describe('the engine model card, with nothing chosen in Engines', () => {
       throw new Error(cmd);
     });
     await render();
-    expect(host.querySelector('.setup-own-model .form-hint')!.textContent).toBe(
-      'A language model in a .gguf file you already have (of a model split into files, the first). After you add it, OAIY says whether the Agent can use its tools with it.',
-    );
+    const hint = host.querySelector('.setup-own-model .form-hint')!.textContent;
+    expect(hint).toContain('.gguf file (the first part for split models)');
+    expect(hint).toContain('main Neutrino-2 .weights file');
+    expect(hint).toContain('whether the Agent can use tools');
     await click(button(/Choose…/));
     await click(button(/Use this file/));
     await render({ catalog: catalog('mine') });

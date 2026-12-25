@@ -85,7 +85,7 @@ fn model<'a>(llm: &'a Json, name: &str) -> Option<&'a Json> {
 
 /// Whether `name` is an enabled model set to run on the eGPU, and the eGPU is switched on.
 pub fn assigned(llm: &Json, name: &str) -> bool {
-    enabled(llm) && model(llm, name).is_some_and(|m| bool_or(m, "egpu", false))
+    enabled(llm) && model(llm, name).is_some_and(|m| bool_or(m, "egpu", false) && !super::is_neutrino(m))
 }
 
 /// The enabled models set to it, in the configuration's order.
@@ -94,7 +94,7 @@ pub fn models(llm: &Json) -> Vec<String> {
         return Vec::new();
     }
     let all = llm.get("models").and_then(Json::as_array).unwrap_or(&[]);
-    all.iter().filter(|m| bool_or(m, "enabled", true) && bool_or(m, "egpu", false)).map(|m| str_or(m, "name", "").to_string()).collect()
+    all.iter().filter(|m| bool_or(m, "enabled", true) && bool_or(m, "egpu", false) && !super::is_neutrino(m)).map(|m| str_or(m, "name", "").to_string()).collect()
 }
 
 /// The model that answers on this computer when the eGPU does not: `llm.egpu.fallback_model` where it names another

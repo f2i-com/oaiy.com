@@ -81,7 +81,7 @@ export function pairedModelText(p: PairedModel): string {
 
 /** The local model, in a line: what Engines has chosen, or the catalog's recommended one. */
 export function modelLineText(line: ModelLine): string {
-  if (line.kind === 'chosen') return `Uses ${line.name}, chosen in Engines.`;
+  if (line.kind === 'chosen') return `Uses ${line.name}${line.detail ? ` (${line.detail})` : ''}, chosen in Engines.`;
   if (line.kind === 'recommended') return `Nothing is chosen in Engines yet. The catalog recommends ${line.name}${line.detail ? ` (${line.detail})` : ''}.`;
   return 'Nothing is chosen in Engines yet: choose a language model there.';
 }

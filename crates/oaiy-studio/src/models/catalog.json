@@ -1,7 +1,7 @@
 {
   "version": 1,
   "groups": [
-    { "id": "llm", "name": "Chat", "about": "Language models for chat and the agent, as GGUF (4-bit)." },
+    { "id": "llm", "name": "Chat", "about": "Language models for chat and the Agent, including GGUF and Fermion weights." },
     { "id": "image", "name": "Images", "about": "Pictures from a description, and edits." },
     { "id": "video", "name": "Video", "about": "Short clips from a description or a picture." },
     { "id": "speech", "name": "Speech", "about": "Speech in voices you describe or save." },
@@ -24,6 +24,35 @@
       "agent_tools": true,
       "parts": [{ "repo": "unsloth/Qwen3.5-9B-GGUF", "include": ["Qwen3.5-9B-Q4_K_M.gguf"], "into": "Qwen3.5-9B-GGUF" }],
       "add": ["Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf"]
+    },
+    {
+      "id": "neutrino-2",
+      "group": "llm",
+      "name": "Neutrino-2",
+      "about": "A compact reasoning model for chat and tool calls. Includes the draft head for faster replies. Powered by Neutrino, Fermion Research",
+      "license": "Fermion Community License 1.1",
+      "licence_url": "https://huggingface.co/FermionResearch/Neutrino-2/blob/main/LICENSE.md",
+      "agent_tools": true,
+      "runtime": "fermion",
+      "backend": "cuda",
+      "size_gb": 4.93,
+      "vram_gb": 11,
+      "parts": [
+        { "url": "https://huggingface.co/FermionResearch/Neutrino-2/resolve/8b242b071c7ff77d34a57c42deb4450d36ce7c27/neutrino-2-server.weights", "file": "neutrino-2-server.weights", "size": 4795427584, "sha256": "6829da9862772172c0b299a882e1529d4fbdf615f32700a428912c63bdeac7be", "into": "Neutrino-2" },
+        { "url": "https://huggingface.co/FermionResearch/Neutrino-2-Draft/resolve/3fe722ca90d186221731f2a438c72f28e44756d3/neutrino-2-draft-server.weights", "file": "neutrino-2-draft-server.weights", "size": 136455910, "sha256": "944a3108b1f71405c511f8b38433926332d243b5d76780ad9b2b55e0db810718", "into": "Neutrino-2" }
+      ],
+      "add": ["Neutrino-2/neutrino-2-server.weights"],
+      "metal": {
+        "backend": "metal",
+        "size_gb": 4.98,
+        "vram_gb": 0,
+        "ram_gb": 8,
+        "parts": [
+          { "url": "https://huggingface.co/FermionResearch/Neutrino-2/resolve/8b242b071c7ff77d34a57c42deb4450d36ce7c27/neutrino-2-mac.weights", "file": "neutrino-2-mac.weights", "size": 4841920896, "sha256": "08112f22b4d24b6e71f2ea0b5f7dc01f086deab90045c36d524f78ea3a92e1e2", "into": "Neutrino-2" },
+          { "url": "https://huggingface.co/FermionResearch/Neutrino-2-Draft/resolve/3fe722ca90d186221731f2a438c72f28e44756d3/neutrino-2-draft-mac-v4.weights", "file": "neutrino-2-draft-mac-v4.weights", "size": 137539456, "sha256": "3e9c7f4fd60bd39d76e811ddfdb32371c8b693ee0a0947aad8f2c3b00f40ac69", "into": "Neutrino-2" }
+        ],
+        "add": ["Neutrino-2/neutrino-2-mac.weights"]
+      }
     },
     {
       "id": "qwen3.5-4b",
