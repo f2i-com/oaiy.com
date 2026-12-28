@@ -10,6 +10,7 @@ import { mayAskDesktop } from '../../lib/desktopDetection';
 import { absoluteUrl, desktopAccess, desktopCredential, desktopFileBytes, desktopFileHeaders } from '../core-service/contractRuntime';
 import { validatePath } from '../core-filesystem/runtime';
 import { NO_MESSAGE, answerIn, answerOf, endedInError, errorIn, holdsChoices, noMessage, turnWithoutText, whyNoAnswer } from './reply';
+import { CLAUDE_MAX_TOKENS, maxTokensField, refusesTemperature, takesTemperature } from './sampling';
 
 // Per-job method factory: methods close over THIS job's ctx (no module-level singleton).
 function createAIMethods(ctx: RuntimeContext): Record<string, RuntimeMethod> {
@@ -1321,13 +1322,13 @@ async function chat(
         .join('\n\n');
       body = {
         model: model,
-        max_tokens: maxTokens || 4096,
+        max_tokens: maxTokens || CLAUDE_MAX_TOKENS,
         messages: messages.filter((m) => m.role !== 'system').map((m) => ({ role: m.role, content: anthropicContent(m.content) })),
       };
       if (system) {
         body.system = system;
       }
-      if (temperature > 0) {
+      if (temperature > 0 && takesTemperature(model)) {
         body.temperature = temperature;
       }
     } else {
@@ -1341,9 +1342,10 @@ async function chat(
         stream: false,
       };
       if (maxTokens > 0) {
-        body.max_tokens = maxTokens;
+        body[maxTokensField(endpoint)] = maxTokens;
       }
-      if (temperature > 0) {
+      // (a Claude model behind a gateway that speaks OpenAI refuses it just the same)
+      if (temperature > 0 && takesTemperature(model)) {
         body.temperature = temperature;
       }
       if (responseFormat === 'json') {
@@ -1436,6 +1438,7 @@ async function chat(
       });
 
     let response: Response | undefined;
+    let refusal: string | undefined;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       if (ctx.abortSignal?.aborted) {
         return '__ABORT__';
@@ -1449,7 +1452,16 @@ async function chat(
         purpose: 'AI/LLM chat request',
       });
 
-      if (response.status !== 503) break;
+      if (response.status !== 503) {
+        // (a request of the person's own template is sent as they wrote it)
+        if (response.ok || useCustomTemplate || body.temperature === undefined) break;
+        refusal = await response.text();
+        if (!refusesTemperature(refusal)) break;
+        refusal = undefined;
+        delete body.temperature;
+        ctx.log('info', '[AI] This model does not take a temperature; asking again without one');
+        continue;
+      }
 
       const errorText = await response.text();
       ctx.log('info', `[AI] Service loading: ${errorText.substring(0, 200)} (retrying in ${retryDelayMs / 1000}s...)`);
@@ -1462,7 +1474,7 @@ async function chat(
     }
 
     if (!response || !response.ok) {
-      const errorText = response ? await response.text() : 'No response';
+      const errorText = refusal ?? (response ? await response.text() : 'No response');
       throw new Error(`HTTP ${response?.status || 0}: ${errorText.substring(0, 200)}`);
     }
 

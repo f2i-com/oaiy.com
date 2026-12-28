@@ -102,35 +102,37 @@ describe('AI Agent Harness Upgrades Wave 3', () => {
     expect(dsAssistant.reasoning_content).toBe('let me inspect a.ts');
     expect(oaiAssistant.reasoning_content).toBeUndefined();
 
-    // Anthropic 400 thinking signature fallback inside Agent.request()
-    let calls = 0;
-    const bodies: Array<Record<string, unknown>> = [];
-    vi.stubGlobal('fetch', async (_url: string, init?: RequestInit) => {
-      calls++;
-      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
-      bodies.push(body);
-      if (calls === 1) {
-        return new Response(JSON.stringify({ error: { type: 'invalid_request_error', message: 'Invalid signature in thinking block' } }), {
-          status: 400,
-          headers: { 'content-type': 'application/json' },
-        });
-      }
-      return new Response(
-        JSON.stringify({ type: 'message', role: 'assistant', content: [{ type: 'text', text: 'recovered' }], stop_reason: 'end_turn', usage: { input_tokens: 5, output_tokens: 2 } }),
-        { status: 200, headers: { 'content-type': 'application/json' } },
-      );
-    });
-    const agent = new Agent({ vfs: new Vfs(), gate: new NetGate(), provider: () => ANTHROPIC, projectSummary: () => 'p' });
-    agent.turns = [
-      { role: 'user', text: 'hi' },
-      { role: 'assistant', text: 'step1', calls: [], anthropicContent: [{ type: 'thinking', thinking: 'stale', signature: 'bad' }, { type: 'text', text: 'step1' }] },
-    ];
-    const events: AgentEvent[] = [];
-    await agent.run('continue', (e) => events.push(e));
-    expect(calls).toBe(2);
-    expect(events.at(-1)).toMatchObject({ type: 'done', text: 'recovered' });
-    // Second request stripped thinking blocks cleanly
-    expect(JSON.stringify(bodies[1]!.messages)).not.toContain('"type":"thinking"');
+    // Anthropic 400 thinking signature fallback inside Agent.request(): its older words, and those of a block that another conversation made.
+    for (const refusal of ['Invalid signature in thinking block', 'messages.1.content.0: this block is bound to a different conversation']) {
+      let calls = 0;
+      const bodies: Array<Record<string, unknown>> = [];
+      vi.stubGlobal('fetch', async (_url: string, init?: RequestInit) => {
+        calls++;
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        bodies.push(body);
+        if (calls === 1) {
+          return new Response(JSON.stringify({ error: { type: 'invalid_request_error', message: refusal } }), {
+            status: 400,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(
+          JSON.stringify({ type: 'message', role: 'assistant', content: [{ type: 'text', text: 'recovered' }], stop_reason: 'end_turn', usage: { input_tokens: 5, output_tokens: 2 } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      });
+      const agent = new Agent({ vfs: new Vfs(), gate: new NetGate(), provider: () => ANTHROPIC, projectSummary: () => 'p' });
+      agent.turns = [
+        { role: 'user', text: 'hi' },
+        { role: 'assistant', text: 'step1', calls: [], anthropicContent: [{ type: 'thinking', thinking: 'stale', signature: 'bad' }, { type: 'text', text: 'step1' }] },
+      ];
+      const events: AgentEvent[] = [];
+      await agent.run('continue', (e) => events.push(e));
+      expect(calls).toBe(2);
+      expect(events.at(-1)).toMatchObject({ type: 'done', text: 'recovered' });
+      // Second request stripped thinking blocks cleanly
+      expect(JSON.stringify(bodies[1]!.messages)).not.toContain('"type":"thinking"');
+    }
   });
 
   it('RepeatToolGuard catches Period-2/Period-3 oscillating cycles and repeated failing edits across read_file calls', () => {

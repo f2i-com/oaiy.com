@@ -106,6 +106,7 @@ const bundlePath = path.join(os.tmpdir(), `oaiy-node-fixes-${process.pid}.mjs`);
 await esbuild.build({
   stdin: {
     contents: `export { default as AIRuntime } from './src/bundled-modules/core-ai/runtime.ts';
+export { maxTokensField } from './src/bundled-modules/core-ai/sampling.ts';
 export { default as ImageViewNode, previewHeights } from './src/bundled-modules/core-image/ui/ImageViewNode.tsx';
 export { default as LoopStartNode } from './src/bundled-modules/core-flow-control/ui/LoopStartNode.tsx';
 export { default as FilesystemRuntime } from './src/bundled-modules/core-filesystem/runtime.ts';
@@ -135,11 +136,17 @@ fs.rmSync(bundlePath, { force: true });
 /** A stand-in for Anthropic's Messages API: what it is sent is kept, and it answers in two text blocks, or with `answerWith`. */
 const received = [];
 let answerWith = null;
+/** A model that refuses a request for its temperature, and answers one without it: `{status, message}`. */
+let refuseWith = null;
 const server = http.createServer((req, res) => {
   let body = '';
   req.on('data', (c) => (body += c));
   req.on('end', () => {
     received.push({ url: req.url, headers: req.headers, body: JSON.parse(body || '{}') });
+    if (refuseWith && received.at(-1).body.temperature !== undefined) {
+      res.writeHead(refuseWith.status, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ error: { message: refuseWith.message } }));
+    }
     res.writeHead(200, { 'content-type': 'application/json' });
     if (answerWith !== null) return res.end(typeof answerWith === 'string' ? answerWith : JSON.stringify(answerWith));
     res.end(JSON.stringify({ content: [{ type: 'thinking', thinking: 'hm' }, { type: 'text', text: 'A red ' }, { type: 'text', text: 'square.' }] }));
@@ -399,6 +406,57 @@ await fails('a local model that answered nothing', null, /without a message/, lo
 await fails('a local model that answered white space', null, /without a message/, localModel(' \n'));
 await fails('an external AI that only thought', null, SPENT, { host: { useClaudeForAI: true, yieldForAI: async () => '<think>Still going' } });
 await fails('an external AI that answered nothing', null, /without a message/, { host: { useClaudeForAI: true, yieldForAI: async () => '' } });
+
+// A model that takes no temperature. The step has no field for one and sends 0.7, so each of these failed.
+const step = async (model, endpoint, maxTokens = 0) => {
+  received.length = 0;
+  const args = chatArgs({});
+  args.splice(3, 2, endpoint, model);
+  args.splice(7, 2, maxTokens, 0.7);
+  const answer = await M.AIRuntime.createMethods(ctx).chat(...args);
+  return { answer, sent: received.map((r) => r.body) };
+};
+await check('a Claude model from 4.7 on is asked without a temperature, and may write past 4,096 tokens', async () => {
+  for (const model of ['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-fable-5-2', 'claude-opus-4-7', 'claude-opus-7']) {
+    const { answer, sent } = await step(model, ENDPOINT);
+    assert.equal(answer, 'A red square.');
+    assert.equal(sent.length, 1);
+    assert.equal('temperature' in sent[0], false, model);
+    assert.equal(sent[0].max_tokens, 16_000);
+  }
+  assert.equal((await step('claude-opus-5-6', ENDPOINT, 300)).sent[0].max_tokens, 300, "the step's own limit stands");
+});
+await check('a Claude model before 4.7 is still asked with one, and so is another maker’s', async () => {
+  for (const model of ['claude-opus-4-6', 'claude-haiku-4-5-20251001', 'claude-opus-4-20250514', 'claude-3-5-sonnet-20241022', 'other-model']) {
+    assert.equal((await step(model, ENDPOINT)).sent[0].temperature, 0.7, model);
+  }
+});
+await check('a service that refuses the temperature is asked once more without it', async () => {
+  answerWith = openai({ content: 'Paris' });
+  // (OpenAI's own words, and a gateway's that passes them on under a status of its own)
+  for (const refusal of [
+    { status: 400, message: "Unsupported value: 'temperature' does not support 0.7 with this model. Only the default (1) value is supported." },
+    { status: 502, message: "upstream 400 Bad Request: Unsupported value: 'temperature'" },
+  ]) {
+    refuseWith = refusal;
+    const { answer, sent } = await step('some-model', OPENAI);
+    assert.equal(answer, 'Paris');
+    assert.deepEqual(sent.map((b) => b.temperature), [0.7, undefined]);
+    assert.deepEqual(sent[1].messages, sent[0].messages);
+  }
+  // Any other refusal is the step's failure, said in the service's words, and is not asked twice.
+  refuseWith = { status: 400, message: 'No such model' };
+  await assert.rejects(step('some-model', OPENAI), /No such model/);
+  assert.equal(received.length, 1);
+  refuseWith = null;
+  answerWith = null;
+});
+await check('the limit goes by the name the address takes', async () => {
+  assert.equal(M.maxTokensField('https://api.openai.com/v1/chat/completions'), 'max_completion_tokens');
+  assert.equal(M.maxTokensField(OPENAI), 'max_tokens');
+  assert.equal(M.maxTokensField('https://api.openai.com.example.org/v1/chat/completions'), 'max_tokens');
+  assert.equal(M.maxTokensField('not an address'), 'max_tokens');
+});
 
 await new Promise((resolve) => server.close(resolve));
 

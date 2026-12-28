@@ -11,7 +11,7 @@
  *   - LM Studio: /api/v0/models/<id> gives loaded_context_length;
  *   - llama.cpp: /props gives n_ctx;
  *   - vLLM, OpenRouter and others: /v1/models entries carry max_model_len,
- *     context_length or meta.n_ctx;
+ *     context_length or meta.n_ctx (Anthropic's: max_input_tokens);
  *   - cloud models: a table of known windows.
  * A person's own number in Settings wins over all of them.
  */
@@ -21,14 +21,16 @@ import type { ProviderConfig } from './providers/types';
 
 /** Known windows by model name (checked in order; the first match wins). */
 const KNOWN: Array<[RegExp, number]> = [
-  [/claude-(opus|sonnet)-4-[56]|claude-sonnet-4-5|claude-(opus|sonnet)-5|claude-fable/i, 200_000],
-  [/claude/i, 200_000],
+  // Claude 4.5 and before; every one since has a million, so one released after this is planned for as those are.
+  [/claude-(?:instant|[123](?!\d))|claude-(?:opus|sonnet)-4(?![-.](?:[6-9]|\d\d)(?!\d))|claude-haiku-4/i, 200_000],
+  [/claude/i, 1_000_000],
   [/gpt-4\.1/i, 1_047_576],
   [/gpt-5/i, 400_000],
   [/gpt-4o|gpt-4-turbo|o1-mini/i, 128_000],
   [/\bo[134](-|$)/i, 200_000],
   [/gemini-(1\.5|2|2\.5|3)/i, 1_048_576],
   [/llama-?3\.[1-3]|llama-?4/i, 131_072],
+  [/deepseek-v4/i, 1_000_000],
   [/deepseek/i, 131_072],
   [/qwen-?4|qwen4/i, 131_072],
   [/qwen-?3|qwen3/i, 32_768],
@@ -137,7 +139,7 @@ export async function detectContextWindow(provider: ProviderConfig, signal?: Abo
     const entry = (model ? body.data?.find((m) => m.id === model) : undefined) ?? (body.data?.length === 1 ? body.data[0] : undefined);
     if (!entry) return null;
     const meta = (entry.meta ?? {}) as Record<string, unknown>;
-    const tokens = num(entry.max_model_len) ?? num(entry.context_length) ?? num(entry.context_window) ?? num(entry.max_context_length) ?? num(meta.n_ctx) ?? num((entry.top_provider as Record<string, unknown> | undefined)?.context_length) ?? num(meta.n_ctx_train);
+    const tokens = num(entry.max_model_len) ?? num(entry.context_length) ?? num(entry.context_window) ?? num(entry.max_context_length) ?? num(entry.max_input_tokens) ?? num(meta.n_ctx) ?? num((entry.top_provider as Record<string, unknown> | undefined)?.context_length) ?? num(meta.n_ctx_train);
     return tokens ? { tokens, how: 'the server\'s model list' } : null;
   });
   if (isLocal) {

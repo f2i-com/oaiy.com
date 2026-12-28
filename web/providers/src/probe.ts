@@ -80,7 +80,7 @@ export async function probeContext(record: ProviderRecord, key: string, fetchImp
     const entry = body.data?.find((m) => m.id === model) ?? (body.data?.length === 1 ? body.data[0] : undefined);
     if (!entry) return null;
     const meta = (entry.meta ?? {}) as Record<string, unknown>;
-    const tokens = num(entry.max_model_len) ?? num(entry.context_length) ?? num(entry.context_window) ?? num(entry.max_context_length) ?? num(meta.n_ctx) ?? num((entry.top_provider as Record<string, unknown> | undefined)?.context_length) ?? num(meta.n_ctx_train);
+    const tokens = num(entry.max_model_len) ?? num(entry.context_length) ?? num(entry.context_window) ?? num(entry.max_context_length) ?? num(entry.max_input_tokens) ?? num(meta.n_ctx) ?? num((entry.top_provider as Record<string, unknown> | undefined)?.context_length) ?? num(meta.n_ctx_train);
     return tokens ? { contextTokens: tokens, how: 'the server’s model list' } : null;
   });
   attempts.push(async () => {

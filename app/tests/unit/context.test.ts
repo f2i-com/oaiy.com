@@ -34,6 +34,13 @@ describe('the context window', () => {
     // Detected for another model: not used.
     expect(contextWindow({ ...OPENAI, modelId: 'gpt-4o', detectedContext: { model: 'other', tokens: 9000, how: 'x', at: 0 } }).tokens).toBe(128_000);
     expect(contextWindow({ ...ANTHROPIC, modelId: 'claude-sonnet-4-5' }).source).toBe('known');
+    // Claude's window has been a million since 4.6 (Haiku's since 5): planned for 200,000, a conversation was shortened at a fifth of it.
+    for (const modelId of ['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-fable-5-2', 'claude-opus-4-6', 'claude-sonnet-4-6', 'claude-opus-4-8', 'claude-opus-7']) {
+      expect([modelId, contextWindow({ ...ANTHROPIC, modelId }).tokens]).toEqual([modelId, 1_000_000]);
+    }
+    for (const modelId of ['claude-haiku-4-5-20251001', 'claude-opus-4-5', 'claude-opus-4-1-20250805', 'claude-opus-4-20250514', 'claude-3-5-sonnet-20241022', 'claude-2.1']) {
+      expect([modelId, contextWindow({ ...ANTHROPIC, modelId }).tokens]).toEqual([modelId, 200_000]);
+    }
     expect(contextWindow({ id: 'l', type: 'local', name: 'x', apiKey: '', modelId: 'qwen3' })).toEqual({ tokens: 8192, source: 'default' });
   });
 

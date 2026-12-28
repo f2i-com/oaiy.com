@@ -18,8 +18,10 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// Cap on a buffered (non-streaming) upstream response.
 pub const MAX_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
 /// Anthropic requires max_tokens; default when the OpenAI request omits it. (This
-/// is a protocol constant, not a model id — safe to hardcode.)
-const ANTHROPIC_DEFAULT_MAX_TOKENS: u64 = 1024;
+/// is a protocol constant, not a model id — safe to hardcode.) Claude's current
+/// models think before they answer and that counts towards it: with 1,024 an
+/// answer could be cut off, or never begin.
+const ANTHROPIC_DEFAULT_MAX_TOKENS: u64 = 16_000;
 
 /// Closed error taxonomy for the gateway. Mapped to `{error:{code,message}}` by
 /// the route layer.
@@ -324,6 +326,30 @@ fn message_text(content: Option<&Value>) -> String {
     }
 }
 
+/// Whether a model takes `temperature` and `top_p`. Claude has not from 4.7 on:
+/// Anthropic answers 400 to one that is not the default, and its newest models
+/// to any, so a client that always sends one (a flow's AI step did) could not
+/// use them. Told by the versions that do take them, so that a model released
+/// after this is asked as its line is today; a name that is not Claude's is left
+/// alone.
+fn takes_sampling(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    let Some((_, name)) = model.split_once("claude-") else { return true };
+    let mut parts = name.split(['-', '.']);
+    // A version has one or two digits: `claude-opus-4-20250514` is 4, of that date.
+    let version = |part: Option<&str>| part.filter(|p| p.len() <= 2).and_then(|p| p.parse::<u32>().ok());
+    let first = parts.next();
+    // `claude-3-5-sonnet-…` and `claude-2.1` have the version first, `claude-opus-4-6` its family.
+    if first == Some("instant") || version(first).is_some() {
+        return true;
+    }
+    match version(parts.next()) {
+        Some(4) => version(parts.next()).is_none_or(|minor| minor < 7),
+        Some(major) => major < 4,
+        None => false,
+    }
+}
+
 /// OpenAI chat-completions body → Anthropic `/v1/messages` body.
 fn openai_chat_to_anthropic(body: &Value) -> Value {
     // The model is guaranteed present by ensure_model() before this runs; empty
@@ -355,11 +381,12 @@ fn openai_chat_to_anthropic(body: &Value) -> Value {
     if !system.is_empty() {
         out["system"] = Value::String(system);
     }
-    if let Some(t) = body.get("temperature") {
-        out["temperature"] = t.clone();
-    }
-    if let Some(tp) = body.get("top_p") {
-        out["top_p"] = tp.clone();
+    if takes_sampling(model) {
+        for field in ["temperature", "top_p"] {
+            if let Some(value) = body.get(field) {
+                out[field] = value.clone();
+            }
+        }
     }
     match body.get("stop") {
         Some(Value::String(s)) => out["stop_sequences"] = json!([s]),
@@ -383,6 +410,7 @@ fn anthropic_response_to_openai(resp: &Value) -> Value {
     let finish = match resp.get("stop_reason").and_then(Value::as_str) {
         Some("max_tokens") => "length",
         Some("tool_use") => "tool_calls",
+        Some("refusal") => "content_filter",
         _ => "stop", // end_turn / stop_sequence / null
     };
     let input_tokens = resp.pointer("/usage/input_tokens").and_then(Value::as_u64).unwrap_or(0);
@@ -567,11 +595,33 @@ mod tests {
         });
         let a = openai_chat_to_anthropic(&body);
         assert_eq!(a["system"], "be terse");
-        assert_eq!(a["max_tokens"], 1024);
+        assert_eq!(a["max_tokens"], 16_000);
         assert_eq!(a["messages"].as_array().unwrap().len(), 1);
         assert_eq!(a["messages"][0]["role"], "user");
         // The model is passed through as-is (no hardcoded fallback).
         assert_eq!(a["model"], "example-model");
+    }
+
+    /// A flow's AI step names a temperature in every request, and Anthropic refuses one outright on Claude 4.7 and
+    /// later: no such step could be answered through the gateway.
+    #[test]
+    fn claude_is_sent_a_temperature_only_where_it_takes_one() {
+        let sent = |model: &str| {
+            let a = openai_chat_to_anthropic(&json!({ "model": model, "temperature": 0.7, "top_p": 0.9, "messages": [] }));
+            (a.get("temperature").is_some(), a.get("top_p").is_some())
+        };
+        for model in [
+            "claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5-20251001", "claude-opus-4-20250514", "claude-opus-4-1-20250805",
+            "claude-3-5-sonnet-20241022", "claude-2.1", "claude-instant-1.2", "anthropic.claude-opus-4-6-v1:0", "some-other-model", "",
+        ] {
+            assert_eq!(sent(model), (true, true), "{model:?} takes one");
+        }
+        for model in [
+            "claude-opus-4-7", "claude-opus-4-8", "claude-opus-5", "claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5",
+            "claude-fable-5-2", "claude-mythos-preview", "claude-opus-4-10", "claude-opus-6", "global.anthropic.claude-opus-5-6", "Claude-Opus-5-6",
+        ] {
+            assert_eq!(sent(model), (false, false), "{model:?} takes none");
+        }
     }
 
     #[test]
@@ -617,6 +667,9 @@ mod tests {
     fn max_tokens_stop_reason_maps_to_length() {
         let resp = json!({ "content": [{"text":"x"}], "stop_reason": "max_tokens" });
         assert_eq!(anthropic_response_to_openai(&resp)["choices"][0]["finish_reason"], "length");
+        // One the model declined is said to be, not an answer that is empty.
+        let refused = json!({ "content": [], "stop_reason": "refusal" });
+        assert_eq!(anthropic_response_to_openai(&refused)["choices"][0]["finish_reason"], "content_filter");
     }
 
     #[test]

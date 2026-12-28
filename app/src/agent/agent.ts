@@ -3976,7 +3976,7 @@ ${personInstructionsText(own)}` : ''}`;
           continue;
         }
         // Anthropic signed thinking block invalidated after prefix mutation / model switch: strip and retry once.
-        if (provider.type === 'anthropic' && !stripAnthropicThinking && error.kind === 'http' && error.status === 400 && /thinking|signature|redacted_thinking/i.test(said)) {
+        if (provider.type === 'anthropic' && !stripAnthropicThinking && error.kind === 'http' && error.status === 400 && /thinking|signature|bound to a different conversation/i.test(said)) {
           stripAnthropicThinking = true;
           emit({ type: 'status', message: 'Retrying without cached thinking signatures' });
           continue;
