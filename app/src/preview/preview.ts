@@ -1100,15 +1100,15 @@ export class Preview {
 
   // --- rendering --------------------------------------------------------------------------
 
-  /** A new frame for this render, sized to the viewport. */
-  private newFrame(title: string, src: string, sandbox: string): HTMLIFrameElement {
+  /** A new frame for this render, sized to the viewport. `allow` names what of the browser's it may use: nothing, but where said. */
+  private newFrame(title: string, src: string, sandbox: string, allow = ''): HTMLIFrameElement {
     const frame = h('iframe', { title }) as HTMLIFrameElement;
     // Opaque origin: the page cannot reach OAIY's storage, files or keys.
     frame.setAttribute('sandbox', sandbox);
     // Lets the page embed the frame under its own COEP even where the host
     // cannot add headers to the frame's response.
     frame.setAttribute('credentialless', '');
-    frame.setAttribute('allow', '');
+    frame.setAttribute('allow', allow);
     frame.src = src;
     return frame;
   }
@@ -1419,7 +1419,10 @@ export class Preview {
     }
     if (generation !== this.generation) return;
 
-    const frame = this.newFrame('SoftN app preview', `${import.meta.env.BASE_URL}softn/index.html?${web ? 'format=web&' : ''}v=${generation}`, 'allow-scripts allow-forms allow-modals');
+    // A game holds the mouse and reads gamepads in the preview as it does where it is published. SoftN's runtime, whose
+    // page this is, lets an app have the mouse only just after a click in it, until Escape, and gamepads only while the
+    // person is using it. Without these two words the browser refuses both and says so nowhere the person looks.
+    const frame = this.newFrame('SoftN app preview', `${import.meta.env.BASE_URL}softn/index.html?${web ? 'format=web&' : ''}v=${generation}`, 'allow-scripts allow-forms allow-modals allow-pointer-lock', 'gamepad');
     const errors: string[] = [];
     const warnings: string[] = [];
     this.frame = frame;

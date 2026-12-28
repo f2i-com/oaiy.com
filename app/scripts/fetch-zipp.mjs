@@ -32,7 +32,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { unzipSync } from 'fflate';
 import { downloadReleaseFile } from './release-download.mjs';
 
-const RELEASE = 'v0.0.50';
+const RELEASE = 'v0.0.56';
 const VERSION = RELEASE.slice(1);
 const VARIANT = 'javascript-python-base';
 const LANGUAGES = ['javascript', 'python'];
@@ -40,7 +40,7 @@ const MODULE = `zipp-${VERSION}-${VARIANT}.wasm`;
 const KIT = `zipp-${VERSION}-wasm-embed-kit`;
 // The digest of the release's top-level SHA256SUMS, so a changed release file
 // cannot slip in under the same tag.
-const SUMS_SHA256 = process.env.ZIPP_SUMS_SHA256 || '397d816521ba5757008a5690ae85cc29315ee582d0881936b6e26aca515ed374';
+const SUMS_SHA256 = process.env.ZIPP_SUMS_SHA256 || 'e6a1f882ea6e624f7fb1f12777c3e0fb2590e28e28dff1227df441ccc4f4e07f';
 /** The installed files. */
 const FILES = ['zipp_wasm.js', 'zipp_wasm_bg.wasm', 'zipp_wasm.d.ts', 'LICENSE-APACHE'];
 /** The kit's files the install takes, by the name they are installed under. */

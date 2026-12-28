@@ -33,7 +33,7 @@ const guide = await import(`data:text/javascript;base64,${Buffer.from(js).toStri
 // runs every app with no capabilities and has no Allow button (its formlogic:init takes no declaration).
 const OAIY_PREVIEW = [
   [
-    'The preview withholds them until the person presses Allow in preview above the app, so these calls fail there until then;',
+    'The preview withholds them until the person presses Allow above the app, so these calls fail there until then;',
     'The preview grants no capabilities, so these calls fail there;',
   ],
 ];

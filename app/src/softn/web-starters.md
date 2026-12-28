@@ -145,6 +145,23 @@ Use OAIY's direct XDB SQLite tools to inspect and manage app databases without g
 - `sqlite_query` — run read-only `SELECT` / `PRAGMA` / `EXPLAIN` queries against an app's database
 - `sqlite_execute` — run DDL/DML (`CREATE`, `ALTER`, `INSERT`, `UPDATE`, `DELETE`) and persist updated `.db` bytes in the app
 
+## Sound, mouse, gamepads and WebAssembly
+
+An engine 2 app uses the browser's own names for these. None needs a permission in the manifest.
+
+- **Sound:** `new Audio('./assets/hit.mp3')`, `<audio>` and `<video>` elements, and Web Audio (`AudioContext`, oscillators, gains, filters, `decodeAudioData`). It is heard from the person's first click or key on, so start or `resume()` it in that handler. There is no `AudioWorklet`. Howler.js and Tone.js run as they are.
+- **Mouse look:** call `canvas.requestPointerLock()` in a click handler, then read `movementX` and `movementY`. Escape always gives the mouse back, and only a new click takes it again. Tell the person to click to play, and pause on `pointerlockchange` when `document.pointerLockElement` is null.
+- **Gamepads:** read `navigator.getGamepads()` once a frame. It answers only while the person is using the app: at other times buttons read as up and sticks as centred. Keep keyboard and touch controls too.
+- **WebAssembly:** put the `.wasm` file in the app and use `softn.wasm`; its calls answer promises. A failure is `{ error }`, not a rejection.
+
+```js
+const m = await softn.wasm.load('assets/calc.wasm');
+if (m.error) throw new Error(m.error);
+const { value, error } = await softn.wasm.call(m.handle, 'add', [2, 40]);
+```
+
+`softn_docs` has more: `web-containers`, `audio-media`, `webassembly` and `threejs-games`.
+
 ## ZIPP Runtime Extensions (SoftN v0.0.58+)
 
 SoftN Container v2 embeds six Ed25519-signed sibling ZIPP runtime extensions inside the container runtime (`extensions/catalogue.json`) for running legacy and multi-platform applications inside isolated Web Workers (`LicenseRef-ZIPP-Runtime-Proprietary`, free for personal/educational/non-commercial local development in SoftN & OAIY and up to 30 days internal non-production commercial evaluation):

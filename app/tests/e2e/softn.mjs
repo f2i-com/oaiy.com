@@ -168,6 +168,10 @@ try {
     expect(text.includes('Tasks') && text.includes('0 remaining'), text);
     const sandbox = await page.$eval('.preview-frame iframe', (f) => f.getAttribute('sandbox'));
     expect(!/allow-same-origin/.test(sandbox), `sandbox: ${sandbox}`);
+    // (a game holds the mouse and reads gamepads here as where it is published)
+    expect(/allow-pointer-lock/.test(sandbox), `sandbox: ${sandbox}`);
+    const allow = await page.$eval('.preview-frame iframe', (f) => f.getAttribute('allow'));
+    expect(allow === 'gamepad', `allow: ${allow}`);
   });
 
   await check('the app runs its logic: adding a task updates the page', async () => {
@@ -395,7 +399,7 @@ try {
     await page.evaluate(() => [...document.querySelectorAll('.actions button')].find((b) => b.textContent === 'New SoftN app').click());
     await page.waitForSelector('dialog.modal[open] .template-card');
     expect(!(await page.$eval('dialog.modal details.template-examples', (d) => d.open)), 'the examples start open');
-    for (const [id, label, name] of [['vanilla-js', 'Vanilla JS', 'Trail log'], ['react', 'React', 'Practice set'], ['vue', 'Vue', 'Reading log']]) {
+    for (const [id, label, name] of [['vanilla-js', 'JavaScript', 'Trail log'], ['react', 'React', 'Practice set'], ['vue', 'Vue', 'Reading log']]) {
       const input = `dialog.modal input[value="${id}"]`;
       const displayed = await page.$eval(input, el => {
         const card = el.closest('label');
@@ -492,6 +496,50 @@ try {
         const reopened = await host.evaluate(() => window.reopenStarter());
         expect(reopened.ok, reopened.errors.join('; '));
         await appFrame(host).locator('::-p-aria(Reset)').filter(button => !button.disabled).wait();
+      }
+    } finally {
+      await host.close();
+    }
+  });
+
+  await check('a game holds the mouse after a click, reads gamepads and makes sound in the preview', async () => {
+    const host = await browser.newPage();
+    try {
+      await host.goto(base);
+      const opened = await host.evaluate(async () => {
+        const { Vfs } = await import('/src/vfs/vfs.ts');
+        const { Preview } = await import('/src/preview/preview.ts');
+        const vfs = new Vfs();
+        const preview = new Preview(vfs, () => 'game-input-test');
+        document.body.replaceChildren(preview.element);
+        preview.setVisible(true);
+        const put = (file, text) => vfs.writeFile(`/game/${file}`, text, { parents: true });
+        put('manifest.json', JSON.stringify({ name: 'Input game', version: '1.0.0', engine: 2, main: 'index.html' }));
+        const outs = ['mouse', 'pads', 'sound'].map((id) => `<button id="${id}">${id} waiting</button>`).join('');
+        put('index.html', `<!doctype html><html><body><button id="play">Play</button>${outs}<script type="module" src="./app.js"></script></body></html>`);
+        put('app.js', `
+          const say = (id, what) => { document.getElementById(id).textContent = id + ' ' + what; };
+          const play = document.getElementById('play');
+          document.addEventListener('pointerlockchange', () => say('mouse', document.pointerLockElement ? 'held' : 'free'));
+          document.addEventListener('pointerlockerror', () => say('mouse', 'refused'));
+          play.addEventListener('click', () => {
+            play.requestPointerLock();
+            try { navigator.getGamepads(); say('pads', 'read'); } catch (e) { say('pads', e.name); }
+            const sound = new AudioContext();
+            sound.resume().then(() => say('sound', sound.state), (e) => say('sound', e.name));
+          });`);
+        return preview.check({ kind: 'app', root: 'game' });
+      });
+      expect(opened.ok, opened.errors.join('; '));
+      // (the app is drawn in a closed shadow root: only the names a screen reader is given reach out of it)
+      const frame = appFrame(host);
+      // (SoftN answers `getGamepads()` whether or not the browser lets it look, so the browser is asked too)
+      expect(await frame.evaluate(() => document.featurePolicy.allowsFeature('gamepad')), 'the preview frame may not read gamepads');
+      await frame.locator('::-p-aria(Play)').click();
+      for (const name of ['mouse held', 'pads read', 'sound running']) {
+        await frame.waitForSelector(`::-p-aria(${name})`, { timeout: 10_000 }).catch(() => {
+          throw new Error(`the game never said "${name}"`);
+        });
       }
     } finally {
       await host.close();

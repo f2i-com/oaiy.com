@@ -49,7 +49,23 @@ for (const name of ['index.generated.ts', 'components.generated.ts', 'docs.gener
 
 const editor = join(repo, 'packages/@softn/editor-shared/src');
 const builderUrl = pathToFileURL(join(editor, 'starters/buildStarter.ts')).href;
-const { WEB_STARTERS } = await import(pathToFileURL(join(editor, 'webStarters.ts')).href);
+// webStarters.ts lists the finished apps too (from v0.0.63 on), out of a JSON catalogue and with their pictures, and
+// names a module without its .ts: Vite reads all three for Studio, and Node none. The templates taken here need no
+// picture.
+const startersUrl = pathToFileURL(join(editor, 'webStarters.ts')).href;
+const starterAssets = registerHooks({
+  resolve(id, context, nextResolve) {
+    if (context.parentURL === startersUrl && /^\.\/\w+$/.test(id)) return nextResolve(`${id}.ts`, context);
+    return nextResolve(id, context);
+  },
+  load(url, context, nextLoad) {
+    if (url.endsWith('.json')) return { format: 'module', source: 'export default ' + readFileSync(fileURLToPath(url), 'utf8'), shortCircuit: true };
+    if (url.endsWith('.webp')) return { format: 'module', source: "export default ''", shortCircuit: true };
+    return nextLoad(url, context);
+  },
+});
+const { WEB_STARTERS } = await import(startersUrl);
+starterAssets.deregister();
 const archiveNames = { vanilla: 'TrailPack', react: 'RatioBar', vue: 'Swatchbook' };
 const archives = new Map(WEB_STARTERS.map(({ id }) => {
   const file = join(repo, 'apps/softn-site/public/examples', archiveNames[id] + '.softn');

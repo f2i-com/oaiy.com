@@ -131,7 +131,7 @@ OAIY can build [SoftN](https://github.com/f2i-com/softn.com) apps and show them 
 
 Ask the agent to build an app in **Vanilla JavaScript, React or Vue**. It can install an offline starter, edit its source and run it in Preview. For example, ask it to build a React practice timer, then try the Start button in Preview. Each starter uses an ordinary HTML entry and an editable `app.js`. [Framework guide and code examples](src/softn/web-starters.md)
 
-Choose **New SoftN app** beside the Editor and Preview tabs. On a phone, open **Preview** or use the shortcut under AI setup. You can start without a model. The dialog shows the installed runtime version and offers a task list, a blank page, Vanilla JS, React, Vue, Full-Stack SQLite and six more examples. Choose **Current project** to add a folder. OAIY checks for conflicting files before writing anything.
+Choose **New SoftN app** beside the Editor and Preview tabs. On a phone, open **Preview** or use the shortcut under AI setup. You can start without a model. The dialog shows the installed runtime version and offers a task list, a blank page, JavaScript, React, Vue, Full-Stack SQLite and six more examples. Choose **Current project** to add a folder. OAIY checks for conflicting files before writing anything.
 
 An empty Preview also offers **Import .softn**. With an app open, use the download button in the preview toolbar to export the selected app. Preview runs in an isolated frame. To test an app that connects to local services, use its standalone host.
 
@@ -161,7 +161,7 @@ An empty Preview also offers **Import .softn**. With an app open, use the downlo
 - **Export:** **Export .softn** (or `/softn export [folder]`) downloads an app as a `.softn` file. That's a flat zip with `manifest.json` at its root, and the manifest's `main`, `version` and `files` are filled in from the files actually present.
 - **Several apps per project:** any folder whose `manifest.json` has a `.ui` `main` is an app. The preview has a picker, and `/softn new <folder>`, `/softn check <folder>`, `/softn export <folder>` and `/softn apps` take a folder. **Import .softn…** (or attaching a `.softn` in the chat) unpacks an app into a folder, so the agent can read an existing app and recreate or change it in another folder. `softn_check` takes the app's folder and switches the preview to it.
 
-Run `npm run fetch:softn` to install the [SoftN v0.0.62 hosted runtime](https://github.com/f2i-com/softn.com/releases/tag/v0.0.62) and six signed ZIPP extensions. Run `npm run fetch:softn -- --core-only` for the core runtime alone. Use `SOFTN_CORE_ONLY=1` to keep that choice during desktop builds. Both builds share the Agent's [ZIPP v0.0.50](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.50) engine. The installer verifies the release checksums before replacing the existing runtime. Without the optional runtime, you can still write, check and export apps.
+Run `npm run fetch:softn` to install the [SoftN v0.0.66 hosted runtime](https://github.com/f2i-com/softn.com/releases/tag/v0.0.66) and six signed ZIPP extensions. Run `npm run fetch:softn -- --core-only` for the core runtime alone. Use `SOFTN_CORE_ONLY=1` to keep that choice during desktop builds. Both builds share the Agent's [ZIPP v0.0.56](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.56) engine. The installer verifies the release checksums before replacing the existing runtime. Without the optional runtime, you can still write, check and export apps.
 
 ## Safe with your work
 

@@ -403,7 +403,8 @@ fn preview_sandbox(path: &str) -> Option<&'static str> {
     Some(if folder.eq_ignore_ascii_case("webpage") {
         "sandbox allow-scripts allow-forms"
     } else if folder.eq_ignore_ascii_case("softn") {
-        "sandbox allow-scripts allow-forms allow-modals"
+        // (a game may hold the mouse: SoftN's runtime gives it to an app only just after a click in it, until Escape)
+        "sandbox allow-scripts allow-forms allow-modals allow-pointer-lock"
     } else if folder.eq_ignore_ascii_case("modelview") {
         "sandbox allow-scripts"
     } else {
@@ -1959,8 +1960,8 @@ mod tests {
         assert_eq!(sandbox("/webpage/index.html").as_deref(), Some("sandbox allow-scripts allow-forms"));
         assert_eq!(sandbox("/webpage/").as_deref(), Some("sandbox allow-scripts allow-forms"));
         assert_eq!(sandbox("/modelview/index.html").as_deref(), Some("sandbox allow-scripts"));
-        assert_eq!(sandbox("/softn/index.html").as_deref(), Some("sandbox allow-scripts allow-forms allow-modals"));
-        assert_eq!(sandbox("/softn/host.html").as_deref(), Some("sandbox allow-scripts allow-forms allow-modals"));
+        assert_eq!(sandbox("/softn/index.html").as_deref(), Some("sandbox allow-scripts allow-forms allow-modals allow-pointer-lock"));
+        assert_eq!(sandbox("/softn/host.html").as_deref(), Some("sandbox allow-scripts allow-forms allow-modals allow-pointer-lock"));
         // However the address is spelt: percent-encoded, and a document nobody has said how to frame runs nothing.
         assert_eq!(sandbox("/%77ebpage/index.html").as_deref(), Some("sandbox allow-scripts allow-forms"));
         assert_eq!(sandbox("/other/page.html").as_deref(), Some("sandbox"));
@@ -1971,7 +1972,7 @@ mod tests {
         // The folder whatever its case (a Mac's disk finds the file either way), and a spelling of the Agent's own
         // page that is not its address is a frame's.
         assert_eq!(preview_sandbox("/WebPage/index.html"), Some("sandbox allow-scripts allow-forms"));
-        assert_eq!(preview_sandbox("/SOFTN/host.html"), Some("sandbox allow-scripts allow-forms allow-modals"));
+        assert_eq!(preview_sandbox("/SOFTN/host.html"), Some("sandbox allow-scripts allow-forms allow-modals allow-pointer-lock"));
         assert_eq!(preview_sandbox("/INDEX.HTML"), Some("sandbox"));
         assert_eq!(preview_sandbox("//index.html"), Some("sandbox"));
         // A file that is no document is not a frame's to be: only its answer's type decides.
@@ -1981,8 +1982,9 @@ mod tests {
 
     #[test]
     fn a_preview_is_allowed_by_its_answer_what_the_agents_frame_allows_it() {
-        // `this.newFrame(title, `${import.meta.env.BASE_URL}<folder>/index.html?…`, '<flags>')` in the Agent: the frame's
-        // attribute and the answer's directive are both applied, so a flag only one of them had would be lost.
+        // `this.newFrame(title, `${import.meta.env.BASE_URL}<folder>/index.html?…`, '<flags>', '<allow>')` in the Agent: the
+        // frame's attribute and the answer's directive are both applied, so a flag only one of them had would be lost.
+        // (`<allow>` is the frame's alone, and only SoftN's has one.)
         let agent = include_str!("../../../../app/src/preview/preview.ts");
         let mut framed = 0;
         for line in agent.lines().filter(|l| l.contains("this.newFrame(")) {
@@ -1990,9 +1992,13 @@ mod tests {
                 .into_iter()
                 .find(|f| line.contains(&format!("BASE_URL}}{f}/")))
                 .unwrap_or_else(|| panic!("the Agent frames a document the port's sandbox does not know: {line}"));
-            let flags = line.rsplit('\'').nth(1).unwrap_or_else(|| panic!("the frame's sandbox is the last text of {line}"));
+            let flags = line
+                .split('\'')
+                .find(|text| text.starts_with("allow-scripts"))
+                .unwrap_or_else(|| panic!("the frame's sandbox is not said in {line}"));
             assert_eq!(preview_sandbox(&format!("/{folder}/index.html")), Some(format!("sandbox {flags}").as_str()), "{folder}");
             assert!(!flags.contains("allow-same-origin"), "{folder}: the Agent's frame is opaque");
+            assert_eq!(line.contains(", 'gamepad');"), folder == "softn", "{folder}: only a SoftN app is allowed more than its sandbox says");
             framed += 1;
         }
         assert_eq!(framed, 3, "the web page preview, the 3D model viewer and the SoftN preview");
