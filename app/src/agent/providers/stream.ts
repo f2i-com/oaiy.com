@@ -20,6 +20,7 @@
 
 import { AIProviderError, isRecord, type SSEEvent } from './aiProvider';
 import { CHATGPT_SIGN_IN, signInNeeded } from './chatgpt';
+import { isCallToolName, repeatsKey } from '../../call-tool-validation';
 
 /** Where a streamed reply's pieces go as they arrive. */
 export interface StreamSink {
@@ -104,7 +105,14 @@ function stripTrailingJsonCommas(text: string): string {
  *   4. Single spurious trailing `}` (`{"path":"a.ts"}}`)
  * Truncated JSON and non-object values (arrays, primitives) are never fabricated and return a clear `parseError`.
  */
-export function parseToolArgs(raw: string): { input: Record<string, unknown>; parseError?: string } {
+export function parseToolArgs(raw: string, name?: string): { input: Record<string, unknown>; parseError?: string } {
+  const parsed = recoverToolArgs(raw);
+  // A phone tool acts on someone else: which of two values for one key was meant is not guessed. (`use_tool` wraps the same tools.)
+  const phone = isCallToolName(name) || (name === 'use_tool' && typeof parsed.input.name === 'string' && isCallToolName(parsed.input.name.trim()));
+  return phone && !parsed.parseError && repeatsKey(raw) ? { input: {}, parseError: 'arguments give the same key twice' } : parsed;
+}
+
+function recoverToolArgs(raw: string): { input: Record<string, unknown>; parseError?: string } {
   const trimmed = raw.trim();
   if (!trimmed) return { input: {} };
 
@@ -298,7 +306,7 @@ export class AnthropicStream {
     const block = this.blocks.get(index);
     if (block?.type !== 'tool_use') return;
     const raw = (this.json.get(index) ?? '').trim();
-    const parsed = parseToolArgs(raw);
+    const parsed = parseToolArgs(raw, String(block.name ?? ''));
     block.input = parsed.input;
     if (parsed.parseError) {
       this.parseErrors.set(String(block.id), `The ${parsed.parseError}. Send the call again with a JSON object.`);

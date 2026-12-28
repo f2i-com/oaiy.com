@@ -2097,11 +2097,9 @@ export class Agent {
     let input: Record<string, unknown> = {};
     let parseError: string | undefined;
     if (typeof rawArgs === 'string') {
-      if (rawArgs.trim()) {
-        const parsed = parseToolArgs(rawArgs);
-        input = parsed.input;
-        parseError = parsed.parseError;
-      }
+      const parsed = parseToolArgs(rawArgs, name);
+      input = parsed.input;
+      parseError = parsed.parseError;
     } else if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
       input = rawArgs as Record<string, unknown>;
     } else if (rawArgs !== undefined && rawArgs !== null) {

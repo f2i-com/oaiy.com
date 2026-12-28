@@ -13,6 +13,8 @@
 import { Agent, type AgentEvent, type AgentOptions, type SessionTool } from './agent/agent';
 import { DogWalkCall, liveWalkBrief } from './dogWalk';
 import { AppointmentCall, appointmentService } from './appointment';
+import { callToolDoubt, callToolInput, type CallToolInputs } from './call-tool-validation';
+import { localDate } from './call-slot-candidates';
 import type { LiveBookingCall } from './liveBooking';
 import { TOOLS } from './agent/tools';
 import type { Turn } from './agent/protocol';
@@ -56,6 +58,12 @@ export interface Session extends SessionInfo {
   waiting: string[];
   /** The live call it is on (a call conversation). */
   callId?: string;
+  /** What the caller said on this call, as heard: never the agent's drafts, saved notes or other calls. */
+  callerUtterances?: string[];
+  /** What a phone tool was refused over once, with how many times the caller had spoken by then (see checkCallTool). */
+  doubts?: Map<string, number>;
+  /** The day in the call's opening note (YYYY-MM-DD): "tomorrow" is counted from it, also past midnight or after a handoff. */
+  callDate?: string;
   /** The receptionist brief the phone sent with the call. */
   brief?: string;
   booking?: LiveBookingCall;
@@ -1693,6 +1701,32 @@ export class Sessions {
     return session.played?.find((p) => p.startMs <= ms && ms <= p.endMs + 300)?.text ?? '';
   }
 
+  /**
+   * The arguments a phone tool goes on with, checked before the desktop hears of them (call-tool-validation.ts). It throws, so
+   * the model gets a failed result: nothing was done, and a refused goodbye does not mute the rest of the call.
+   * What the call contradicts is asked about once: when the caller has spoken since, the same request goes on.
+   */
+  private checkCallTool<K extends keyof CallToolInputs>(session: Session, name: K, given: unknown): CallToolInputs[K] {
+    const refuse = (why: string): never => {
+      throw new Error(`${name} did not run: ${why}. ${name === 'end_call' ? 'The call goes on, and your goodbye was not said.' : 'Nothing was done yet: do not say it was.'}`);
+    };
+    let input: CallToolInputs[K];
+    try {
+      input = callToolInput(name, given, session.callDate);
+    } catch (e) {
+      return refuse((e as Error).message);
+    }
+    const caller = session.callerUtterances ?? [];
+    // (you rang them: ending the call is the objective's to say)
+    if (name === 'end_call' && session.outreach && !session.outreach.inbound) return input;
+    const doubt = callToolDoubt(name, input, { caller, said: session.played?.map((p) => p.text), today: session.callDate, from: session.hidden ? '' : session.key });
+    if (!doubt) return input;
+    const asked = (session.doubts ??= new Map()).get(name + doubt);
+    if (asked !== undefined && caller.length > asked) return input;
+    session.doubts.set(name + doubt, asked ?? caller.length);
+    return refuse(doubt);
+  }
+
   /** A call's own tools: through the desktop to Aokie. */
   private callTools(session: Session): SessionTool[] {
     const live = () => {
@@ -1723,7 +1757,8 @@ export class Sessions {
           // after them. The goodbye given is said only when the reply wrote nothing.
           const parting = session.parting ?? '';
           session.parting = undefined;
-          const given = String(input.goodbye ?? '').trim();
+          const args = this.checkCallTool(session, 'end_call', input);
+          const given = args.goodbye ?? '';
           const guard = session.booking ?? requestOnlyBookings(session.brief);
           const goodbye = parting || (guard ? spokenLine(given, guard) : given);
           const link = session.outreach && !session.outreach.inbound ? session.outreach : undefined;
@@ -1735,7 +1770,7 @@ export class Sessions {
               if (parting) session.speech?.sayNow(parting);
               return 'Not yet: record_result first (the outcome and what they said), then end_call.';
             }
-            if (input.silent === true) {
+            if (args.silent) {
               if (!link.voicemailRecorded()) throw new Error('silent is only for a voicemail with no message: record_result with outcome voicemail first, or say a short goodbye');
               link.hangingUp();
               session.speech?.hush();
@@ -1749,7 +1784,7 @@ export class Sessions {
           if (session.speech) await Promise.race([session.speech.done, new Promise((r) => setTimeout(r, 3000))]);
           session.speech?.hush();
           const r = await desktop.finishCall(callId, goodbye);
-          if (!r.ok) return `Could not end the call: ${outcome(r)}`;
+          if (!r.ok) throw new Error(`Could not end the call: ${outcome(r)}`);
           // A phone that does not let the receptionist hang up (Aokie's allowFinishCall off): the goodbye is said and the call
           // stays open until the caller ends it. Not over: what they say after it is answered, as the desktop tells the agent.
           const output = r.output && typeof r.output === 'object' ? (r.output as Record<string, unknown>) : {};
@@ -1785,10 +1820,7 @@ export class Sessions {
           }
           // Only the five fields the phone's tool takes: it refuses a request with any other (a note, a phone number a
           // model added), and the caller would wait out a retry for it.
-          const request = Object.fromEntries(
-            ['callerName', 'service', 'date', 'time', 'agreementPhrase'].filter((k) => input[k] !== undefined).map((k) => [k, input[k]]),
-          );
-          return outcome(await desktop.callTool(callId, 'request_appointment', request));
+          return outcome(await desktop.callTool(callId, 'request_appointment', { ...this.checkCallTool(session, 'request_appointment', input) }));
         },
       },
       {
@@ -1800,7 +1832,7 @@ export class Sessions {
         // It answers later, in a message of its own: the agent talks with the caller meanwhile.
         run: async (input) => {
           const { desktop, callId } = live();
-          const question = String(input.question ?? '');
+          const { question } = this.checkCallTool(session, 'lookup_business_data', input);
           void desktop
             .callTool(callId, 'lookup_business_data', { question })
             // No records to ask (no business-lookup flow on the desktop, or it failed): say so plainly, so nothing is made up.
@@ -1841,8 +1873,8 @@ export class Sessions {
         run: async (input) => {
           const { desktop, callId } = live();
           if (session.handingOver) return 'The owner is already taking the call. Say nothing more.';
-          // Only the reason goes on: nothing else the model wrote reaches the phone.
-          const r = await desktop.callTool(callId, 'transfer_to_owner', { reason: String(input.reason ?? '') });
+          // Only the reason goes on: nothing else the model wrote reaches the phone. (Whether they asked, the desktop judges.)
+          const r = await desktop.callTool(callId, 'transfer_to_owner', { ...this.checkCallTool(session, 'transfer_to_owner', input) });
           const output = (r.output && typeof r.output === 'object' ? r.output : {}) as Record<string, unknown>;
           if (r.ok && output.status === 'ringing') this.watchTransfer(session, callId, typeof output.requestId === 'string' ? output.requestId : '', Number(output.ringSeconds) || 40);
           return JSON.stringify(output, null, 1);
@@ -1868,18 +1900,14 @@ export class Sessions {
         },
         run: async (input) => {
           const { desktop, callId } = live();
-          const message = String(input.message ?? '').trim();
-          if (!message) throw new Error('message is empty: ask what the caller wants the owner to know');
-          if (message.length > 600) throw new Error(`the message is ${message.length} characters: keep it to 600`);
-          const name = String(input.callerName ?? '').trim().slice(0, 80);
-          const number = String(input.callbackNumber ?? '').trim().slice(0, 30);
+          const { message, callerName: name, callbackNumber: number, urgency, wantsCallback } = this.checkCallTool(session, 'take_message', input);
           try {
             const kept = await desktop.takeMessage(callId, {
               message,
               ...(name ? { callerName: name } : {}),
               ...(number ? { callbackNumber: number } : {}),
-              ...(input.urgency === 'urgent' ? { urgency: 'urgent' as const } : {}),
-              ...(input.wantsCallback === true ? { wantsCallback: true } : {}),
+              ...(urgency === 'urgent' ? { urgency } : {}),
+              ...(wantsCallback ? { wantsCallback } : {}),
             });
             if (!kept.recorded) return 'The message was NOT recorded. Tell the caller you could not take it, and that they can ring again.';
             return kept.notified
@@ -2077,6 +2105,8 @@ export class Sessions {
       const lastContact = Math.max(0, ...history.map((t) => t.at ?? 0), ...this.list.filter((s) => s.thread === session!.thread && s !== session && s.agent.turns.length).map((s) => s.lastAt), session.agent.turns.length ? session.lastAt : 0);
       const recent = hidden ? '' : recentContact(history, lastContact);
       session.callId = callId;
+      session.callerUtterances = [];
+      session.doubts = undefined;
       // Whether the owner can be rung on this call (the owner allows it and the phone can), and nothing of a request left from another call.
       if (type === 'call.started') {
         session.canTransfer = event.allowTransfer === true;
@@ -2117,7 +2147,8 @@ export class Sessions {
       const outbound = event.direction === 'outbound' || link ? { purpose: link?.objective ?? (typeof event.purpose === 'string' ? event.purpose : '') } : undefined;
       const s = session;
       const greeting = typeof event.greeting === 'string' ? event.greeting : '';
-      const began = new Date();
+      const began = new Date(session.clockZero ?? Date.now());
+      session.callDate = localDate(began);
       const missedAt = this.callingBack(from)?.missedAt;
       // Who, and what is known about them: their contact as last read, never waited for (the call goes on
       // at once), and read again meanwhile when that was a while ago. The brief and an outreach's part too.
@@ -2180,6 +2211,7 @@ export class Sessions {
           this.heardAll(session);
           break;
         }
+        (session.callerUtterances ??= []).push(words);
         session.booking?.heard(words);
         // When their words ended, for the hold word: none for words said before the greeting had played (or over it).
         const greeting = session.played?.[0];
@@ -2294,6 +2326,11 @@ export class Sessions {
       session = await this.conversationWith(from, hidden ? 'Hidden number' : String(event.name ?? '') || this.outreach?.forCall(callId, from)?.person || '', 'call', hidden);
       session.outreach = !hidden ? this.outreach?.forCall(callId, from) : undefined;
     }
+    if (session.callId !== callId) {
+      session.callerUtterances = [];
+      session.doubts = undefined;
+      session.callDate = localDate(new Date());
+    }
     session.callId = callId;
     const previousBrief = session.brief;
     if (typeof event.instructions === 'string') session.brief = event.instructions;
@@ -2367,6 +2404,9 @@ export class Sessions {
     const running = session.running;
     this.stop(session);
     session.callId = undefined;
+    session.callerUtterances = undefined;
+    session.doubts = undefined;
+    session.callDate = undefined;
     session.booking = undefined;
     // A call that failed (the phone's voice link broke, say) says why: the person sees it in the call's record.
     const failed = /fail|error|lost/i.test(reason) ? reason.trim() : '';
@@ -3031,7 +3071,11 @@ export class Sessions {
           if (event.result.name !== 'send_text_message') session.justTexted = false;
           // What it says next is heard, even if the caller spoke over the words before the tool;
           // but nothing after the goodbye (end_call), even when another tool of the same reply answers after it: the call is ending.
-          if (event.result.name === 'end_call' && !event.result.isError && !/^Not yet/.test(event.result.content)) goodbye = true;
+          if (event.result.name === 'end_call') {
+            // (arguments that could not be read never reach the tool: the words held for this goodbye are not the next one's)
+            session.parting = undefined;
+            if (!event.result.isError && !/^Not yet/.test(event.result.content)) goodbye = true;
+          }
           if (!goodbye) session.speech?.begin(true);
         }
         // For live bookings wait until we know if the model is calling a tool.

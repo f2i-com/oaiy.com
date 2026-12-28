@@ -7,7 +7,7 @@ export interface Step {
   /** Answer with this HTTP error instead of a stream. */
   error?: { status: number; body: string };
   text?: string;
-  calls?: Array<{ name: string; input: Record<string, unknown> }>;
+  calls?: Array<{ name: string; input: Record<string, unknown>; rawArgs?: string }>;
   /** (OpenAI wire) Stream the text up to character `at`, then wait for `until` before the rest. */
   hold?: { at: number; until: Promise<void> };
   /** (OpenAI wire) Cut off at the output limit: the last call's arguments only half sent, and the reply's end says so. */
@@ -35,7 +35,7 @@ function anthropicStream(step: Step, n: number): string {
   }
   for (const [i, call] of (step.calls ?? []).entries()) {
     events.push({ type: 'content_block_start', index, content_block: { type: 'tool_use', id: `toolu_${n}_${i}`, name: call.name, input: {} } });
-    const json = JSON.stringify(call.input);
+    const json = call.rawArgs ?? JSON.stringify(call.input);
     for (const piece of json.match(/.{1,9}/gs) ?? []) events.push({ type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: piece } });
     events.push({ type: 'content_block_stop', index });
     index++;
@@ -51,7 +51,7 @@ function openAIStream(step: Step, n: number): string {
   const calls = step.calls ?? [];
   for (const [i, call] of calls.entries()) {
     events.push({ choices: [{ index: 0, delta: { tool_calls: [{ index: i, id: `call_${n}_${i}`, type: 'function', function: { name: call.name, arguments: '' } }] } }] });
-    const json = JSON.stringify(call.input);
+    const json = call.rawArgs ?? JSON.stringify(call.input);
     for (const piece of (step.cut && i === calls.length - 1 ? json.slice(0, Math.floor(json.length / 2)) : json).match(/.{1,9}/gs) ?? []) {
       events.push({ choices: [{ index: 0, delta: { tool_calls: [{ index: i, function: { arguments: piece } }] } }] });
     }

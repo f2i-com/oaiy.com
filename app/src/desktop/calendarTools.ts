@@ -5,18 +5,25 @@
  * changes appointments for the person it works for.
  */
 import type { SessionTool } from '../agent/agent';
+import { localDate, validDate } from '../call-slot-candidates';
 import type { Desktop } from './bridge';
 import { addDays, dayLabel, freeRule, parseClock, planDay, readRules, repeatNote, sayClock, sayDate, sayDay, sayDays, sayStarts, sayTime, stepOf, whyNot, type Audience } from './freeSummary';
 
 export { sayTime } from './freeSummary';
 
-/** YYYY-MM-DD. */
-const ymd = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-const today = () => ymd(new Date());
+const today = () => localDate(new Date());
+/** A day the model gave. One that is not a real day is said to be wrong, never answered for another day (30 February is not 2 March). */
+function calendarDate(value: unknown, field = 'date'): string {
+  const date = typeof value === 'string' ? value.trim() : value;
+  if (!validDate(date)) throw new Error(field + ' is YYYY-MM-DD and a real day');
+  return date;
+}
+/** The first day of a question: today when none is given. */
+const fromDate = (value: unknown) => (value === undefined || value === null || value === '' ? today() : calendarDate(value, 'from'));
 /** This machine's time, `YYYY-MM-DDTHH:MM`, when the desktop does not say its own. */
 const localNow = () => {
   const d = new Date();
-  return `${ymd(d)}T${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  return `${localDate(d)}T${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 };
 
 function connected(desktop: () => Desktop | null): Desktop {
@@ -27,7 +34,7 @@ function connected(desktop: () => Desktop | null): Desktop {
 
 /** A free-times question, as asked: the first day, how many days, the service, and one start time to check. */
 function freeQuery(input: Record<string, unknown>): { from: string; days: number; service?: string; at: number | null } {
-  const from = typeof input.from === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(input.from) ? input.from : today();
+  const from = fromDate(input.from);
   const time = typeof input.time === 'string' ? input.time.trim() : '';
   const at = time ? parseClock(time) : null;
   if (time && at === null) throw new Error('time is HH:MM, 24-hour');
@@ -172,8 +179,7 @@ function cancelTool(desktop: () => Desktop | null, phone: () => string, audience
       },
     },
     run: async (input, signal) => {
-      const date = String(input.date ?? '').trim();
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error('date is YYYY-MM-DD');
+      const date = calendarDate(input.date);
       const time = typeof input.time === 'string' ? input.time.trim() : '';
       const at = time ? parseClock(time) : null;
       if (time && at === null) throw new Error('time is HH:MM, 24-hour');
@@ -242,6 +248,7 @@ export function textCalendarTools(desktop: () => Desktop | null, phone: string, 
         },
       },
       run: async (input, signal) => {
+        calendarDate(input.date);
         const a = await connected(desktop).calendarCreate(
           { service: input.service, date: input.date, time: input.time, name: String(input.name ?? '') || name(), phone, notes: String(input.notes ?? ''), status: 'requested', source: 'text' },
           signal,
@@ -264,7 +271,7 @@ export function calendarTools(desktop: () => Desktop | null): SessionTool[] {
         parameters: { type: 'object', properties: { from: { type: 'string', description: 'YYYY-MM-DD' }, days: { type: 'number', description: 'default 7' } } },
       },
       run: async (input, signal) => {
-        const from = typeof input.from === 'string' && input.from ? input.from : today();
+        const from = fromDate(input.from);
         const to = addDays(from, Math.min(92, Math.max(1, Number(input.days) || 7)));
         const { appointments } = await connected(desktop).calendar(from, to, signal);
         if (!appointments.length) return `No appointments from ${from} to before ${to}.`;
@@ -295,6 +302,7 @@ export function calendarTools(desktop: () => Desktop | null): SessionTool[] {
         },
       },
       run: async (input, signal) => {
+        calendarDate(input.date);
         const a = await connected(desktop).calendarCreate({ ...input, source: 'agent' }, signal);
         return `Booked: ${a.service || 'appointment'} on ${String(a.start).replace('T', ' at ')} (${a.status}), id ${a.id}.`;
       },
@@ -319,6 +327,7 @@ export function calendarTools(desktop: () => Desktop | null): SessionTool[] {
       },
       run: async (input, signal) => {
         const { id, ...change } = input;
+        if (typeof change.start === 'string' && change.start.trim()) calendarDate(change.start.trim().split('T')[0], 'the day in start');
         const a = await connected(desktop).calendarUpdate(String(id), change, signal);
         return `Changed: ${a.service || 'appointment'} on ${String(a.start).replace('T', ' at ')}, ${a.status}.`;
       },

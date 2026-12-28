@@ -88,6 +88,22 @@ describe("the calendar as the agent's tools", () => {
     expect([sayTime('09:00'), sayTime('09:30'), sayTime('12:00'), sayTime('14:15'), sayTime('00:00')]).toEqual(['9 am', '9:30 am', '12 pm', '2:15 pm', '12 am']);
   });
 
+  it('a day that is not a real one is said to be wrong before the calendar is asked, and a blank first day is today', async () => {
+    const { desktop } = calendarDesktop({ now: '2028-02-27T09:00' });
+    const [free, cancel] = callCalendarTools(() => desktop, () => '0491570006');
+    const [, request] = textCalendarTools(() => desktop, '0491570006', () => 'Liam');
+    const [, list, book, change] = calendarTools(() => desktop);
+    const actions = [vi.spyOn(desktop, 'calendar'), vi.spyOn(desktop, 'calendarFree'), vi.spyOn(desktop, 'calendarCreate'), vi.spyOn(desktop, 'calendarUpdate')];
+    for (const date of ['tomorrow', '2027-02-29', '2028-04-31', '2028-2-29', ['2028-02-29']]) {
+      for (const tool of [free, list]) await expect(tool.run({ from: date }, signal)).rejects.toThrow('YYYY-MM-DD');
+      for (const tool of [request, cancel, book]) await expect(tool.run({ date, time: '10:00' }, signal)).rejects.toThrow('YYYY-MM-DD');
+    }
+    await expect(change.run({ id: 'appt_1', start: '2027-02-29T10:00' }, signal)).rejects.toThrow('YYYY-MM-DD');
+    for (const action of actions) expect(action).not.toHaveBeenCalled();
+    await list.run({ from: '' }, signal);
+    expect(actions[0]).toHaveBeenCalledTimes(1);
+  });
+
   it("a text thread sees what is free, and asks for an appointment for the person texting (a request, never confirmed)", async () => {
     const { desktop, appointments } = calendarDesktop({ now: '2026-09-29T09:00' });
     const [free, request] = textCalendarTools(() => desktop, '+61491570006', () => 'Liam');

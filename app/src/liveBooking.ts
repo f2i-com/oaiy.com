@@ -1,4 +1,5 @@
 import type { SessionTool } from './agent/agent';
+import { validDate } from './call-slot-candidates';
 import type { ToolCall } from './agent/protocol';
 import type { Desktop } from './desktop/bridge';
 
@@ -29,8 +30,7 @@ const words = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').tr
 export function slotFrom(input: Input, minutes: number, service?: string): Slot | undefined {
   const date = plain(input.date);
   const time = plain(input.time);
-  if (!/^\d{4}-\d\d-\d\d$/.test(date) || !Number.isFinite(Date.parse(date)) || new Date(date).toISOString().slice(0, 10) !== date ||
-      !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) return;
+  if (!validDate(date) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) return;
   return service ? { date, time, minutes, service } : { date, time, minutes };
 }
 

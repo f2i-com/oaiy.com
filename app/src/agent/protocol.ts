@@ -366,8 +366,8 @@ function decodeOpenAI(data: Record<string, unknown>): Reply {
     let parseError: string | undefined;
     const args = fn.arguments;
     if (isRecord(args)) input = args;
-    else if (typeof args === 'string' && args.trim()) {
-      const parsed = parseToolArgs(args);
+    else {
+      const parsed = parseToolArgs(typeof args === 'string' ? args : '', String(fn.name ?? ''));
       input = parsed.input;
       parseError = parsed.parseError;
     }

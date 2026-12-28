@@ -12,6 +12,13 @@ import type { ProviderConfig } from '../../src/agent/providers/types';
 
 afterEach(() => vi.unstubAllGlobals());
 
+/** The day the call is on (a request for a day that has passed is refused); speech and delivery keep their real timers. */
+function callOn(y: number, m: number, d: number) {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date(y, m - 1, d, 9));
+}
+afterEach(() => vi.useRealTimers());
+
 describe('speaking what the agent writes', () => {
   it('says each sentence as it is complete, in order, cleaned of markdown and emoji', async () => {
     const said: string[] = [];
@@ -585,6 +592,7 @@ describe('a phone call answered by the agent', () => {
   });
 
   it('an appointment request goes to the phone with only its five fields, and its answer back to the agent', async () => {
+    callOn(2026, 10, 1);
     fakeProvider('openai', [
       // (a field the model added, which the phone's tool would refuse the whole request for, is left out)
       { calls: [{ name: 'request_appointment', input: { callerName: 'Sam', service: 'Haircut', date: '2026-10-03', time: '10:00', agreementPhrase: 'yes ten works', phone: '0491 570 156' } }] },
@@ -599,6 +607,50 @@ describe('a phone call answered by the agent', () => {
     await settled(sessions);
     expect(calls[0]).toEqual(['request_appointment', 'call_9', { callerName: 'Sam', service: 'Haircut', date: '2026-10-03', time: '10:00', agreementPhrase: 'yes ten works' }]);
     expect(calls.at(-1)?.[0]).toBe('say');
+  });
+
+  it('"tomorrow" is counted from the day the call began, also after the owner had it past midnight', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(2027, 11, 31, 23, 59));
+    const booking = { callerName: 'Sam', service: 'Haircut', date: '2028-01-01', time: '10:00', agreementPhrase: 'Yes please, request it.' };
+    const fake = fakeProvider('openai', [
+      { text: 'Shall I send the request?' },
+      { calls: [{ name: 'request_appointment', input: booking }] },
+      { text: 'Requested. Staff will confirm it.' },
+    ]);
+    const { sessions, calls } = setup();
+    const call = { callId: 'call_midnight', from: '+61400000019' };
+    await sessions.callEvent({ ...call, type: 'call.started' });
+    await sessions.callEvent({ ...call, type: 'call.caller', text: 'Sam here. A haircut tomorrow at 10am.' });
+    await settled(sessions);
+    expect(JSON.stringify(fake.bodies[0].messages)).toContain('Today is Friday 31 December 2027.');
+    await sessions.callEvent({ ...call, type: 'call.handoff', phase: 'to_human', reason: 'handoff:takeover' });
+    vi.setSystemTime(new Date(2028, 0, 1, 0, 1));
+    await sessions.callEvent({ ...call, type: 'call.started', resume: { afterHandoff: true, handoffSeconds: 120 } });
+    await sessions.callEvent({ ...call, type: 'call.caller', text: booking.agreementPhrase });
+    await settled(sessions);
+    expect(calls.filter(([name]) => name === 'request_appointment')).toEqual([['request_appointment', call.callId, booking]]);
+  });
+
+  it('a request for another day than the caller said goes back to them once, and on as they then say', async () => {
+    callOn(2026, 12, 28);
+    const booking = (date: string) => ({ callerName: 'Sam', service: 'Haircut', date, time: '10:00', agreementPhrase: 'Friday at 10am' });
+    const fake = fakeProvider('openai', [
+      { calls: [{ name: 'request_appointment', input: booking('2027-01-02') }] },
+      { text: 'Did you mean Saturday?' },
+      { calls: [{ name: 'request_appointment', input: booking('2027-01-02') }] },
+      { text: 'Requested. Staff will confirm it.' },
+    ]);
+    const { sessions, calls } = setup();
+    const call = { callId: 'call_day', from: '+61400000020' };
+    await sessions.callEvent({ ...call, type: 'call.started' });
+    await sessions.callEvent({ ...call, type: 'call.caller', text: 'Sam here, a haircut Friday at 10am please.' });
+    await settled(sessions);
+    expect(calls.filter(([name]) => name === 'request_appointment')).toEqual([]);
+    expect(JSON.stringify(fake.bodies[1].messages)).toContain('the caller said Friday 1 January 2027 (2027-01-01), and the request is for Saturday 2 January 2027 (2027-01-02)');
+    await sessions.callEvent({ ...call, type: 'call.caller', text: 'Oh yes, sorry, that one.' });
+    await settled(sessions);
+    expect(calls.filter(([name]) => name === 'request_appointment').map((c) => (c[2] as { date: string }).date)).toEqual(['2027-01-02']);
   });
 
   it("a call takes the name the caller's text conversation has (the caller id gives none)", async () => {
@@ -1156,6 +1208,7 @@ describe('a phone call answered by the agent', () => {
   });
 
   it('a booking the phone refused is no request: a promise after it is caught, and the agent asks again', async () => {
+    callOn(2026, 10, 14);
     const booking = { callerName: 'Lance', service: 'Lawn mowing', date: '2026-10-16', time: '10:00', agreementPhrase: "Yes, please, that'd be great actually." };
     const fake = fakeProvider('openai', [
       { text: '', calls: [{ name: 'request_appointment', input: booking }] },
@@ -1185,6 +1238,7 @@ describe('a phone call answered by the agent', () => {
   });
 
   it('a booking the phone took earlier in the call does not hide a later one it refused', async () => {
+    callOn(2026, 10, 14);
     const thursday = { callerName: 'Lance', service: 'Lawn mowing', date: '2026-10-15', time: '10:00', agreementPhrase: 'Thursday at ten, yes' };
     const friday = { ...thursday, date: '2026-10-16', agreementPhrase: 'Friday at ten instead' };
     const fake = fakeProvider('openai', [
@@ -1364,6 +1418,7 @@ describe('a phone call answered by the agent', () => {
   });
 
   it('only staff can check a request-only FormLogic schedule, even if the desktop has another calendar', async () => {
+    callOn(2027, 1, 9);
     const instructions = 'Handle calls about Dog walking. For a booking, agree on a preferred local date and time, read them back and use request_appointment once. Never promise availability. Leave checks against business records to staff.';
     const input = { callerName: 'Joe', service: 'Dog walking', date: '2027-01-10', time: '11:00', agreementPhrase: 'Yes, please book that.' };
     const details = "Just to confirm, that's a 30-minute walk for Charlie in Newtown, on the lead.";
@@ -1433,6 +1488,7 @@ describe('a phone call answered by the agent', () => {
   });
 
   it('leaves other desks, non-dates and appointment tool inputs alone', async () => {
+    callOn(2026, 12, 20);
     const plain = 'Call 0491570006 at 11:21. Up to 3 may join. Check 31 February or 31 April.';
     const input = { callerName: 'Joe', service: 'Dog walking', date: '2026-12-21', time: '15:00', agreementPhrase: 'Monday 21 December at 3 pm' };
     fakeProvider('openai', [
@@ -1479,6 +1535,7 @@ describe('a phone call answered by the agent', () => {
   });
 
   it('a brief forbidding appointments stops the tool and reminder only for that call', async () => {
+    callOn(2027, 2, 19);
     const booking = { callerName: 'Jo', service: 'Pickup', date: '2027-02-20', time: '19:00', agreementPhrase: 'Seven please.' };
     const fake = fakeProvider('openai', [
       { calls: [{ name: 'request_appointment', input: booking }] },
@@ -1506,6 +1563,7 @@ describe('a phone call answered by the agent', () => {
   });
 
   it('a booking promised but not requested: the agent is told once, and requests it', async () => {
+    callOn(2026, 9, 28);
     const fake = fakeProvider('openai', [
       { text: "Thanks, Liam! I'll request Tuesday at one for a mow." },
       (body) => {

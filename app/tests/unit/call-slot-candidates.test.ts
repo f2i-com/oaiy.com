@@ -1,0 +1,71 @@
+import { describe, expect, it } from 'vitest';
+import { callerSlot } from '../../src/call-slot-candidates';
+
+describe('caller slot evidence', () => {
+  const today = '2027-12-30';
+  it('resolves spoken ordinals and local times relative to the call, including year boundaries', () => {
+    expect(callerSlot(['Friday the thirty-first of December at 9:15 a.m.'], today)).toEqual({ date: '2027-12-31', time: '09:15' });
+    expect(callerSlot(['January 2 at 12 AM'], today)).toEqual({ date: '2028-01-02', time: '00:00' });
+    expect(callerSlot(['Tuesday, 29 February 2028, 12 pm'])).toEqual({ date: '2028-02-29', time: '12:00' });
+    expect(callerSlot(['Tomorrow at 3:45 pm'], today)).toEqual({ date: '2027-12-31', time: '15:45' });
+  });
+  it('requires clarification for contradictions, competing slots and impossible values', () => {
+    expect(callerSlot(['Wednesday the twelfth of January 2027'])).toEqual({ ambiguousDate: true });
+    expect(callerSlot(['2027-02-29 at 26:00'])).toEqual({ ambiguousDate: true, ambiguousTime: true });
+    expect(callerSlot(['Today or tomorrow at 4 pm or 6 pm'], today)).toEqual({ ambiguousDate: true, ambiguousTime: true });
+  });
+  it('checks trailing weekdays against the stated date, even beyond the coming week', () => {
+    const anchor = '2029-12-31';
+    for (const text of ['January ninth, a Wednesday', 'the ninth of January a Wednesday', 'January 9, which is a Wednesday', '2030-01-09, Wednesday']) {
+      expect(callerSlot([text], anchor), text).toEqual({ date: '2030-01-09' });
+    }
+    for (const text of ['January ninth, a Tuesday', 'Tuesday January ninth, a Wednesday', 'January ninth or a Wednesday',
+      'January ninth, a Wednesday or Thursday', 'January ninth, Wednesday the sixteenth']) {
+      expect(callerSlot([text], anchor), text).toEqual({ ambiguousDate: true });
+    }
+  });
+  it('can replace an explicitly corrected value without dropping the other one', () => {
+    expect(callerSlot(['Friday at 3 pm', 'Actually make it Saturday at 14:00 instead'], today)).toEqual({ date: '2028-01-01', time: '14:00' });
+    expect(callerSlot(['Tomorrow at noon', 'I meant 3 pm', 'Yes please.'], today)).toEqual({ date: '2027-12-31', time: '15:00' });
+  });
+  it('anchors spoken days and offsets to the local calendar, across month, leap and year boundaries', () => {
+    for (const phrase of ['the day after tomorrow', 'in two days', '2 days from today', 'January one', 'Saturday']) {
+      expect(callerSlot([phrase], today), phrase).toEqual({ date: '2028-01-01' });
+    }
+    expect(callerSlot(['This Thursday'], today)).toEqual({ date: today });
+    expect(callerSlot(['Next Thursday'], today)).toEqual({ date: '2028-01-06' });
+    expect(callerSlot(['In a week from today'], today)).toEqual({ date: '2028-01-06' });
+    expect(callerSlot(['A week from tomorrow'], today)).toEqual({ date: '2028-01-07' });
+    expect(callerSlot(['Friday next week'], today)).toEqual({ date: '2028-01-07' });
+    expect(callerSlot(['Next week on Sunday'], today)).toEqual({ date: '2028-01-09' });
+    expect(callerSlot(['In twenty-one days'], today)).toEqual({ date: '2028-01-20' });
+    expect(callerSlot(['February twenty-nine at noon'], today)).toEqual({ date: '2028-02-29', time: '12:00' });
+    expect(callerSlot(['In two days'], '2028-02-28')).toEqual({ date: '2028-03-01' });
+    expect(callerSlot(['Tomorrow'], '2027-02-29')).toEqual({});
+  });
+  it('keeps spoken years and clock periods, and asks for clarification on abbreviated alternatives', () => {
+    for (const year of ['twenty twenty-nine', 'two thousand and twenty nine']) {
+      expect(callerSlot(['The first of March ' + year + ' at two thirty p.m.'], today)).toEqual({ date: '2029-03-01', time: '14:30' });
+    }
+    expect(callerSlot(['Friday at 10am, sorry, Saturday at 9'], today)).toEqual({ date: '2028-01-01', ambiguousTime: true });
+    expect(callerSlot(['Three may join us'], today)).toEqual({});
+    expect(callerSlot(['Saturday the first'], today)).toEqual({ date: '2028-01-01' });
+    for (const phrase of ['Friday won’t work', 'Friday the 1st', 'January 12 or 13', 'the twelfth or thirteenth of January', '12/01/2028']) {
+      expect(callerSlot([phrase], today), phrase).toEqual({ ambiguousDate: true });
+    }
+  });
+  it('applies same-turn corrections independently and never takes a rejected day as an offer', () => {
+    for (const phrase of ['Friday, sorry, Saturday', 'Friday, no, Saturday', 'Saturday instead of Friday', 'Saturday, not Friday']) {
+      expect(callerSlot([phrase], today), phrase).toEqual({ date: '2028-01-01' });
+    }
+    expect(callerSlot(['Friday at 10 am, I mean Saturday'], today)).toEqual({ date: '2028-01-01', time: '10:00' });
+    expect(callerSlot(['Friday at 10 am, actually 2 pm'], today)).toEqual({ date: '2027-12-31', time: '14:00' });
+    expect(callerSlot(['Friday at 10 am', 'Saturday instead'], today)).toEqual({ date: '2028-01-01', time: '10:00' });
+    for (const phrase of ['Not Friday', 'Friday or Saturday', 'Saturday or January 2', 'Friday 2028-01-01', '2028-01-01-02']) {
+      expect(callerSlot([phrase], today), phrase).toEqual({ ambiguousDate: true });
+    }
+  });
+  it('does not infer an unspecified year, meridiem, or date from a callback number', () => {
+    expect(callerSlot(['Call +61 412 332 991 on January 3 at ten'])).toEqual({});
+  });
+});

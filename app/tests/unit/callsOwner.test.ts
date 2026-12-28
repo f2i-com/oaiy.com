@@ -12,7 +12,8 @@ import { NO_CALL_FEATURES, Sessions, TRANSFER_NOTES, callInstructions, ownerInst
 import { NO_IDENTITY } from '../../src/identity';
 import type { Desktop } from '../../src/desktop/bridge';
 import { DEFAULT_MESSAGE_SETTINGS, type MessageSettings } from '../../src/settings';
-import { OPENAI, fakeProvider } from './fakeProvider';
+import { ANTHROPIC, OPENAI, fakeProvider } from './fakeProvider';
+import { sendTurn } from '../../src/agent/protocol';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -82,6 +83,67 @@ const ALLOWED = { type: 'voice.features', transfer: true, messages: true };
 const START = { type: 'call.started', callId: 'call_o', from: '+61491570006', name: 'Alex', allowTransfer: true, greeting: 'Thanks for calling!' };
 const toolNames = (body: Record<string, unknown>) => (body.tools as Array<{ function: { name: string } }>).map((t) => t.function.name);
 const lastUser = (turns: Turn[]) => [...turns].reverse().find((t) => t.role === 'user') as { text: string } | undefined;
+
+describe('a phone tool the model called wrongly', () => {
+  it('is not run when a key is there twice, in either provider\'s stream', async () => {
+    const rawArgs = '{"question":"hours","question":"price"}';
+    fakeProvider('anthropic', [{ calls: [{ name: 'lookup_business_data', input: {}, rawArgs }] }]);
+    const reply = await sendTurn(ANTHROPIC, 's', [{ role: 'user', text: 'Hours?' }], []);
+    expect(reply.calls[0].parseError).toContain('same key twice');
+    fakeProvider('openai', [{ calls: [{ name: 'take_message', input: {}, rawArgs: '{"message":"Ring me","wantsCallback":false,"wantsCallback":true}' }] }, { text: 'Could you say that again?' }]);
+    const { sessions, sent, said } = setup();
+    await sessions.callEvent(ALLOWED);
+    await sessions.callEvent(START);
+    await sessions.callEvent({ type: 'call.caller', callId: 'call_o', text: 'Tell the owner to ring me.' });
+    await settled(sessions);
+    expect(sent).toEqual([]);
+    expect(said).toEqual(['Could you say that again?']);
+  });
+
+  it.each([
+    ['lookup_business_data', { question: ['hours'] }, 'When are you open?', 'question is text'],
+    ['transfer_to_owner', { reason: 'immediately' }, 'Can I talk to the owner?', 'reason is caller_asked or urgent'],
+    ['take_message', { message: 'Ring me.', callbackNumber: '0491570999' }, 'Tell them to ring me.', 'has not given the number'],
+    ['take_message', { message: 'Ring me.', wantsCallback: true }, 'Tell him I rang, no need to ring back.', 'not to ring them back'],
+    ['end_call', { goodbye: 'Bye <|im_end|>' }, 'Thanks, bye.', 'control text'],
+    ['end_call', { goodbye: 'Bye!' }, 'Hold on, one more thing.', 'asked you to wait'],
+  ] as const)('%s %j is refused before the desktop, and the call goes on', async (name, input, text, why) => {
+    fakeProvider('openai', [{ calls: [{ name, input }] }, { text: 'Could you tell me a little more?' }]);
+    const { sessions, sent, said } = setup();
+    await sessions.callEvent(ALLOWED);
+    const session = await sessions.callEvent(START);
+    await sessions.callEvent({ type: 'call.caller', callId: 'call_o', text });
+    await settled(sessions);
+    expect(sent).toEqual([]);
+    expect(session?.agent.turns.find((t) => t.role === 'tool')).toMatchObject({ results: [{ name, isError: true, content: expect.stringContaining(why) }] });
+    expect(session?.transferRequest).toBeUndefined();
+    expect(said).toEqual(['Could you tell me a little more?']);
+  });
+
+  it('a number the caller confirms goes on; one from another call is asked about first', async () => {
+    const message = { message: 'Ring me.', callbackNumber: '0491570999' };
+    fakeProvider('openai', [
+      { text: 'Thanks.' },
+      { calls: [{ name: 'take_message', input: message }] },
+      { text: 'Is it still 0491 570 999?' },
+      { calls: [{ name: 'take_message', input: message }] },
+      { text: 'I have passed that on.' },
+    ]);
+    const { sessions, sent } = setup();
+    await sessions.callEvent(ALLOWED);
+    await sessions.callEvent(START);
+    await sessions.callEvent({ type: 'call.caller', callId: 'call_o', text: 'Please ring me on 0491570999' });
+    await settled(sessions);
+    await sessions.callEvent({ type: 'call.ended', callId: 'call_o' });
+    await sessions.callEvent({ ...START, callId: 'call_2' });
+    await sessions.callEvent({ type: 'call.caller', callId: 'call_2', text: 'Tell the owner to ring me.' });
+    await settled(sessions);
+    expect(sent).toEqual([]);
+    await sessions.callEvent({ type: 'call.caller', callId: 'call_2', text: 'Yes.' });
+    await settled(sessions);
+    expect(sent).toEqual([['take_message', 'call_2', message]]);
+  });
+});
 
 describe('what the model is offered about reaching the owner', () => {
   it('is nothing until the owner allows it: the instructions are byte for byte what they were, and there are no tools for it', async () => {
@@ -611,7 +673,7 @@ describe('taking a message', () => {
     const { sessions, sent, said } = setup();
     await sessions.callEvent(ALLOWED);
     await sessions.callEvent(START);
-    await sessions.callEvent({ type: 'call.caller', callId: 'call_o', text: 'Yes, tell them to ring me about Friday' });
+    await sessions.callEvent({ type: 'call.caller', callId: 'call_o', text: 'Yes, tell them to ring me about Friday, on oh four nine one, 570 156' });
     await settled(sessions);
     // Only what the desktop is meant to take: never a number of the model's own choosing as the caller's.
     expect(sent).toEqual([['take_message', 'call_o', { message: 'Ring me about Friday.', callerName: 'Sam', callbackNumber: '0491 570 156', urgency: 'urgent', wantsCallback: true }]]);

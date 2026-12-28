@@ -1,0 +1,194 @@
+/** Evidence from caller speech only. A missing value is not permission to fill it in. */
+export interface CallerSlot {
+  date?: string;
+  time?: string;
+  ambiguousDate?: true;
+  ambiguousTime?: true;
+}
+
+const months = 'january february march april may june july august september october november december'.split(' ');
+const days = 'sunday monday tuesday wednesday thursday friday saturday'.split(' ');
+const counts = 'zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen'.split(' ');
+for (const tens of 'twenty thirty forty fifty sixty seventy eighty ninety'.split(' ')) {
+  counts.push(tens, ...counts.slice(1, 10).map(unit => tens + ' ' + unit));
+}
+const ordinals = [
+  '', 'first', 'second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth', 'ninth', 'tenth',
+  'eleventh', 'twelfth', 'thirteenth', 'fourteenth', 'fifteenth', 'sixteenth', 'seventeenth', 'eighteenth',
+  'nineteenth', 'twentieth', 'twenty first', 'twenty second', 'twenty third', 'twenty fourth', 'twenty fifth',
+  'twenty sixth', 'twenty seventh', 'twenty eighth', 'twenty ninth', 'thirtieth', 'thirty first',
+];
+// Prefer "twenty first" over a shorter match on "twenty".
+const day = '(?:\\d{1,2}(?:st|nd|rd|th)?|' + [...ordinals.slice(1), ...counts.slice(1, 32)].sort((a, b) => b.length - a.length).join('|') + ')';
+const month = months.map(m => m + '|' + m.slice(0, 3)).join('|') + '|sept';
+const year = '\\d{4}|(?:twenty|two thousand(?: and)?) (?:' + counts.slice(10).reverse().join('|') + ')';
+const weekday = days.join('|');
+const span = '(?:a|\\d{1,3}|' + counts.slice(1, 32).join('|') + ') (?:days?|weeks?)';
+const relative = 'today|day after tomorrow|tomorrow|(?:in )?' + span + ' from (?:tomorrow|today|now)|in ' + span;
+// Match numeric dates in full. Only ISO passes validDate, so day/month order
+// is never guessed for a caller saying e.g. "04/05/2028".
+const numeric = '\\d{4}-\\d{1,2}-[\\d-]+|(?:\\d{1,2}|\\d{4})[/.]\\d{1,2}[/.](?:\\d{2}|\\d{4})';
+const ordinal = '\\d{1,2}(?:st|nd|rd|th)|' + ordinals.slice(1).join('|');
+const dayFirst = '(?<dayFirst>' + day + ') (?:of )?(?<monthLast>' + month + ')\\.?';
+const monthFirst = '(?<monthFirst>' + month + ')\\.? (?:the )?(?<dayLast>' + day + ')';
+// In "January ninth, a Wednesday" the weekday checks the calendar date.
+// Leave alternatives and independently qualified weekdays as separate choices.
+const trailingWeekday = '(?:(?:, |,? (?:which is (?:a )?|a ))(?<trailingWeekday>' + weekday + ')' +
+  '(?!(?: next week|,? (?:the )?(?:' + ordinal + '))\\b))?';
+const dated = '(?:(?<statedWeekday>' + weekday + '),? )?(?:the )?' +
+  '(?:(?<numeric>' + numeric + ')|(?<offset>' + relative + ')|(?:' + dayFirst + '|' + monthFirst + ')(?:,? (?<year>' + year + '))?)' + trailingWeekday;
+const weekdayOnly = '(?:(?<which>next week(?: on)?|next|this) )?(?<namedDay>' + weekday + ')' +
+  '(?<nextWeek> next week)?(?:,? (?:the )?(?<statedOrdinal>' + ordinal + '))?';
+const calendar = new RegExp('\\b(?:' + dated + '|' + weekdayOnly + ')\\b', 'g');
+const otherDayBefore = new RegExp('\\b' + day + ' or $');
+const otherDayAfter = new RegExp('^ or (?:the )?' + day + '\\b');
+const hour = '(\\d{1,2}|' + counts.slice(1, 13).join('|') + ')';
+const clock = new RegExp(
+  '\\b(?:' + hour + '(?::(\\d{2})| (fifteen|thirty|forty five))?\\s*([ap])\\.?\\s?m\\.?|' +
+  '(\\d{1,2}):(\\d{2})|noon|midday|midnight)\\b', 'g',
+);
+const bareHour = new RegExp('\\bat ' + hour + '\\b');
+const pad = (n: number) => String(n).padStart(2, '0');
+
+/** A desktop-local calendar day, independent of the UTC date at this instant. */
+export function localDate(day: Date): string {
+  return day.getFullYear() + '-' + pad(day.getMonth() + 1) + '-' + pad(day.getDate());
+}
+
+export function validDate(s: unknown): s is string {
+  return typeof s === 'string' && /^[1-9]\d{3}-\d\d-\d\d$/.test(s) && Number.isFinite(Date.parse(s)) &&
+    new Date(s).toISOString().slice(0, 10) === s;
+}
+
+function numberOf(value: string): number {
+  if (value === 'a') return 1;
+  return /^\d/.test(value) ? Number.parseInt(value, 10) : Math.max(ordinals.indexOf(value), counts.indexOf(value));
+}
+
+function resolveDate(parts: Record<string, string>, anchor?: string): string | undefined {
+  const { numeric, offset, dayFirst, monthLast, monthFirst, dayLast, year, which, namedDay, nextWeek } = parts;
+  if (numeric) return numeric;
+  if (!anchor && !year) return;
+  if (anchor && (offset || namedDay)) {
+    // The anchor is already a local calendar day. Do arithmetic in UTC so a
+    // daylight-saving transition never adds or removes an hour from a date.
+    let delta: number;
+    if (namedDay) {
+      // "Next Thursday" means the next occurrence strictly after today.
+      // "Thursday next week" refers to the next Monday–Sunday calendar week.
+      const current = (new Date(anchor).getUTCDay() + 6) % 7;
+      const target = (days.indexOf(namedDay) + 6) % 7;
+      delta = 7 + target - current;
+      if (!nextWeek && !which?.startsWith('next week') && !(which === 'next' && target === current)) delta %= 7;
+    } else if (offset === 'today' || offset === 'tomorrow' || offset === 'day after tomorrow') {
+      delta = offset === 'today' ? 0 : offset === 'tomorrow' ? 1 : 2;
+    } else {
+      const count = numberOf(offset.replace(/^in /, '').split(/ (?:day|week)/)[0]);
+      delta = count * (offset.includes('week') ? 7 : 1) + (offset.endsWith('tomorrow') ? 1 : 0);
+    }
+    return new Date(Date.parse(anchor) + delta * 86400000).toISOString().slice(0, 10);
+  }
+  const mo = months.findIndex(s => s.startsWith(monthLast || monthFirst)) + 1;
+  const y = year && !/^\d/.test(year) ? 2000 + numberOf(year.replace(/^(?:twenty|two thousand(?: and)?) /, '')) :
+    Number(year || anchor?.slice(0, 4));
+  const suffix = '-' + pad(mo) + '-' + pad(numberOf(dayFirst || dayLast));
+  return String(!year && anchor && String(y) + suffix < anchor ? y + 1 : y) + suffix;
+}
+
+// Process corrections in order even when speech recognition returned one turn.
+// A correction to the day keeps the agreed time, and vice versa.
+const correction = /\b(?:actually|i mean(?:t)?|make it|change it to|sorry|correction|scratch that|no(?=,))\b/;
+const clauseBreak = new RegExp('(?=' + correction.source + ')');
+function normalized(turn: string) {
+  return turn.normalize('NFKC').toLowerCase().replace(/(\w+ty)-(?=[a-z])/g, '$1 ').replace(/\s+/g, ' ');
+}
+
+function positive(match: RegExpExecArray) {
+  const before = match.input.slice(0, match.index);
+  const after = match.input.slice(match.index + match[0].length);
+  return !/\b(?:not|instead of|rather than|except|avoid|can['’]t do|cannot do) (?:on |at )?$/.test(before) &&
+    !/^ (?:is no good|won['’]t work|doesn['’]t work|isn['’]t good)\b/.test(after);
+}
+
+/** The clock time of a match, or null when there is no such time ("26:00", "13 pm"). */
+function clockTime(match: RegExpMatchArray): string | null {
+  const [whole, hr, mins, spokenMinutes, meridiem, h24, m24] = match;
+  const hour = hr ? numberOf(hr) : Number(h24 || (whole === 'midnight' ? 0 : 12));
+  const minute = spokenMinutes ? numberOf(spokenMinutes) : Number(mins || m24 || 0);
+  if (minute > 59 || (meridiem ? hour < 1 || hour > 12 : hour > 23)) return null;
+  return pad(meridiem ? hour % 12 + (meridiem === 'p' ? 12 : 0) : hour) + ':' + pad(minute);
+}
+
+/** Every day and time a line names, chosen or not ("Thursday is full, but Friday at 10 am is free" names two days). */
+export function spokenSlots(text: string, today?: string): { dates: string[]; times: string[] } {
+  const line = normalized(text);
+  const anchor = validDate(today) ? today : undefined;
+  return {
+    dates: [...line.matchAll(calendar)].map((m) => resolveDate(m.groups!, anchor)).filter(validDate),
+    times: [...line.matchAll(clock)].map(clockTime).filter((t) => t !== null),
+  };
+}
+
+/** Whether a line has the day of the month of `date` ("the 5th", "the fifth"), whatever month it means. */
+export function saysDayOfMonth(text: string, date: string): boolean {
+  const n = Number(date.slice(8));
+  return new RegExp('\\b(?:' + n + '(?:st|nd|rd|th)|' + (n > 20 && n % 10 ? '' : '(?<!twenty |thirty )') + ordinals[n] + ')\\b').test(normalized(text));
+}
+
+/** Whether a line has the hour of `time` in it, in digits or in words, morning or afternoon. */
+export function saysHour(text: string, time: string): boolean {
+  const h = Number(time.slice(0, 2)) % 12 || 12;
+  return new RegExp('\\b(?:' + h + '|' + counts[h] + ')\\b').test(normalized(text));
+}
+
+/** Resolve explicit dates and times without the server's clock or timezone.
+ * Conflicting choices and impossible slots require clarification. */
+export function callerSlot(utterances: readonly string[], today?: string): CallerSlot {
+  const dates = new Set<string>(), times = new Set<string>();
+  const result: CallerSlot = {};
+  const anchor = validDate(today) ? today : undefined;
+  for (const text of utterances.flatMap(turn => normalized(turn).split(clauseBreak))) {
+    // In "three may join" May is a verb, not a month.
+    const dateMentions = [...text.matchAll(calendar)].filter(m => !(m.groups?.monthLast === 'may' &&
+      /^ (?:join|need|come|be|attend|arrive)\b/.test(text.slice(m.index + m[0].length))));
+    const timeMentions = [...text.matchAll(clock)];
+    const explicit = dateMentions.filter(positive);
+    const clocks = timeMentions.filter(positive);
+    if (correction.test(text) || /\b(?:instead|rather than)\b/.test(text)) {
+      if (dateMentions.length) {
+        dates.clear();
+        delete result.ambiguousDate;
+      }
+      if (timeMentions.length) {
+        times.clear();
+        delete result.ambiguousTime;
+      } else if (times.size && bareHour.test(text)) {
+        // Never carry a previously specified clock across a new ambiguous hour.
+        result.ambiguousTime = true;
+      }
+    }
+    if (dateMentions.length && !explicit.length) result.ambiguousDate = true;
+    if (timeMentions.length && !clocks.length) result.ambiguousTime = true;
+    for (const m of explicit) {
+      const date = resolveDate(m.groups!, anchor);
+      if (!date) continue;
+      const { statedWeekday, trailingWeekday, statedOrdinal } = m.groups!;
+      const actualWeekday = days[new Date(date).getUTCDay()];
+      if (!validDate(date) || (statedWeekday && statedWeekday !== actualWeekday) || (trailingWeekday && trailingWeekday !== actualWeekday) ||
+          (statedOrdinal && new Date(date).getUTCDate() !== numberOf(statedOrdinal)) ||
+          otherDayBefore.test(text.slice(0, m.index)) || otherDayAfter.test(text.slice(m.index + m[0].length))) {
+        result.ambiguousDate = true;
+      } else dates.add(date);
+    }
+    for (const m of clocks) {
+      const time = clockTime(m);
+      if (time) times.add(time);
+      else result.ambiguousTime = true;
+    }
+  }
+  if (dates.size > 1) result.ambiguousDate = true;
+  if (times.size > 1) result.ambiguousTime = true;
+  if (dates.size && !result.ambiguousDate) result.date = [...dates][0];
+  if (times.size && !result.ambiguousTime) result.time = [...times][0];
+  return result;
+}
