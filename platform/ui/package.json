@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.0.1",
   "type": "module",
-  "description": "Browser-based OAIY flow builder \u2014 local-AI-only, no bundled services.",
+  "description": "Browser-based OAIY flow builder — local-AI-only, no bundled services.",
   "license": "Apache-2.0",
   "scripts": {
     "predev": "node ../scripts/fetch-zipp-release.mjs --ensure",
@@ -59,7 +59,6 @@
     "@sqlite.org/sqlite-wasm": "3.53.0-build1",
     "@xyflow/react": "^12.9.3",
     "acorn": "^8.16.0",
-    "cheerio": "^1.0.0",
     "dagre": "^0.8.5",
     "esbuild-wasm": "^0.24.0",
     "lucide-react": "^0.468.0",

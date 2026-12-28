@@ -15,7 +15,7 @@ Notes:
   build's own module copies used for codegen + execution), **not** here.
 - Tests (`__tests__`, `*.test.ts`) were intentionally excluded — they pull no
   runtime weight.
-- `oaiy-core`'s runtime deps (`acorn`, `cheerio`, `uuid`) are already in
+- `oaiy-core`'s runtime deps (`acorn`, `uuid`) are already in
   `ui/package.json`; `oaiy-ui-components` depends only on `oaiy-core` + peers
   (`react`, `@xyflow/react`, `@monaco-editor/react`).
 
