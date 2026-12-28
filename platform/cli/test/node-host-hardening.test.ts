@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 // Create an isolated sandbox dir BEFORE dynamically importing ffmpeg/sql so
 // TMP_ROOT/DATA_DIR/OAIY_FFMPEG/OAIY_FFPROBE pick up our test paths.
@@ -696,7 +697,8 @@ async function main(): Promise<void> {
     // Folder Input: its patterns, its sub-folders and its most files are the ones it was given. Every entry was
     // returned whatever was asked, sub-folders among the files, and the step that read them failed on a folder.
     {
-      const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'oaiy-cli-list-'));
+      // (not in the system's temp folder: on Linux that is /tmp, and a run's /tmp/… is its own temp folder, so never outside it)
+      const outside = fs.mkdtempSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'oaiy-cli-list-'));
       const pictures = path.join(tmpRoot, 'pictures');
       fs.mkdirSync(path.join(pictures, 'sub', 'deep'), { recursive: true });
       for (const name of ['a.png', 'b.txt', 'd.JPG', 'e10.png', 'e9.png', '.hidden.png', 'sub/f.png', 'sub/deep/g.png']) {

@@ -437,6 +437,7 @@ async function main(): Promise<void> {
         ['text', 'Dear team, see C:\\notes.txt', 'Dear team, see C:\\notes.txt'],
         ['text of several lines that begins with a path', `${one}\nis the file`, `${one}\nis the file`],
         ['a word after a slash', '/help', '/help'],
+        ['a word after a slash that is a folder on Linux', '/home', '/home'],
         ['a picture', picture, picture],
         ['an address', 'https://127.0.0.1/a.txt', 'https://127.0.0.1/a.txt'],
       ] as const) {

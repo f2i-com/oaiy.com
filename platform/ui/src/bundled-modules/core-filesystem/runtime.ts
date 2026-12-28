@@ -336,9 +336,12 @@ async function readGiven(value: unknown, nodeId: string): Promise<unknown> {
     ctx.log('info', `[InputFile] Read ${formatPath(given.path)}`);
     return picture && !file.content.startsWith('data:') ? `data:${picture};base64,${file.content}` : file.content;
   } catch (error) {
-    if (!given.sure) return value;
+    const said = error instanceof Error ? error.message : String(error);
+    // (a folder's path has no file name to know it by off Windows: the computer says it is one. "/run" may be a word all the same)
+    const folder = /\bEISDIR\b/.test(said) && /^\/[^/]+\/./.test(given.path);
+    if (!given.sure && !folder) return value;
     ctx.onNodeStatus?.(nodeId, 'error');
-    const why = error instanceof Error ? error.message : String(error);
+    const why = folder ? 'it is a folder, not a file' : said;
     throw new Error(`File Input was given ${given.path}, which could not be read: ${why}`);
   }
 }

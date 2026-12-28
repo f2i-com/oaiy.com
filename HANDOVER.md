@@ -162,6 +162,7 @@ From `main` at `bb7554c7`, made on the branch `softn-0066`.
 
 **Also fixed**
 - A closed Result card in a browser tab showed the address of a picture on the person's own network, and not why it was not loaded. It now says so.
+- On Linux and a Mac, a File Input given a folder's path passed the path on as if it were the text. It now fails and says that it is a folder, as on Windows.
 - 28 browser tests in `web/` had fallen behind the wording of the pages, and some stopped before checking that a visitor's tab sends nothing to their computer. They run again, and it does not.
 
 **Not tested:** real Claude requests, real phone calls, the GPU engines, the installed app and an installed Mac or Linux build.
