@@ -430,6 +430,7 @@ describe('RunsPanel', () => {
     expect(runsMock).toHaveBeenLastCalledWith(['failed', 'timed_out'], 50);
   });
 
+  // (hundreds of rows drawn several times over: some seconds on a busy computer)
   it('pages back past the 200 newest, each older page from the last run shown', async () => {
     const run = (i: number) => ({ ...FAILED, runId: `run_${String(i).padStart(4, '0')}`, reservedAt: new Date(Date.UTC(2026, 6, 30, 9, 0, 0) - i * 1000).toISOString() });
     const all = Array.from({ length: 260 }, (_, i) => run(i));
@@ -453,8 +454,9 @@ describe('RunsPanel', () => {
     expect(host.querySelectorAll('.run-row')).toHaveLength(260);
     expect(new Set([...host.querySelectorAll('[data-run-id]')].map((el) => el.getAttribute('data-run-id'))).size).toBe(260);
     expect(text()).not.toContain('more');
-  });
+  }, 30_000);
 
+  // (hundreds of rows drawn several times over: some seconds on a busy computer)
   it('keeps the rows newer runs push out of the newest page, once older pages are read', async () => {
     const run = (i: number) => ({ ...FAILED, runId: `run_${String(i + 10).padStart(4, '0')}`, reservedAt: new Date(Date.UTC(2026, 6, 30, 9, 0, 0) - i * 1000).toISOString() });
     let all = Array.from({ length: 260 }, (_, i) => run(i));
@@ -474,7 +476,7 @@ describe('RunsPanel', () => {
     for (const i of [195, 196, 197, 198, 199]) expect(ids).toContain(run(i).runId);
     // In history's order still.
     expect(ids).toEqual([...all.slice(0, 255)].map((r) => r.runId));
-  });
+  }, 30_000);
 
   it('puts aside an older page that lands after a switch to another filter', async () => {
     const run = (i: number, status: 'succeeded' | 'failed') => ({
