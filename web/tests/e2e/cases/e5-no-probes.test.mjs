@@ -33,6 +33,8 @@ after(async () => {
 });
 
 const open = (app, options) => openApp(env, app, options);
+/** What the empty conversation says while there is no AI to talk to: in a tab, and in OAIY's own window. */
+const WELCOME = /Set up an AI provider|Choose the Agent's AI|Welcome!/;
 const world = { get origins() { return env.world.origins; } };
 
 describe('E5: the recorder sees what a page sends', () => {
@@ -78,7 +80,7 @@ describe('E5: the Agent', () => {
   it('a fresh load in a visitor\'s browser sends nothing to this computer or its network', async () => {
     const { context, page, attempts, errors } = await open('agent');
     await ready('agent', page);
-    assert.match(await page.locator('.chat-log').textContent(), /Welcome!/, 'it is the Agent, up and showing its welcome');
+    assert.match(await page.locator('.chat-log').textContent(), WELCOME, 'it is the Agent, up and showing its welcome');
     assert.deepEqual(attempts, []);
     assert.deepEqual(errors, []);
     await context.close();
@@ -98,7 +100,7 @@ describe('E5: the Agent', () => {
     for (const path of ['/', `/?oaiy=${encodeURIComponent('http://192.168.1.1:8080')}`, `/?oaiy=${encodeURIComponent(OAIY)}`]) {
       const { context, page, attempts } = await open('agent', { at: 'oaiyAsAgent', path });
       await ready('agent', page);
-      assert.match(await page.locator('.chat-log').textContent(), /Welcome!/);
+      assert.match(await page.locator('.chat-log').textContent(), WELCOME);
       assert.equal(await page.evaluate(() => location.hostname), 'oaiy.localhost');
       assert.equal(await page.locator('button.chip.phone').evaluate((e) => e.hidden), false, 'the pairing chip: it is a tab');
       seen.push(...attempts);
@@ -186,7 +188,7 @@ describe('E5: the Agent', () => {
     await page.locator('button.settings-button').click();
     await page.waitForSelector('dialog.settings[open]');
     const section = page.locator('.media-settings');
-    assert.match(await section.textContent(), /OAIY is looked for only when you press Find OAIY: until you do, this page sends nothing to your computer or your network/);
+    assert.match(await section.textContent(), /Find OAIY looks for one on this computer; nothing is asked until you press it/);
     assert.match((await section.locator('button', { hasText: 'Find OAIY' }).getAttribute('title')) ?? '', /looks for OAIY only when you press this, and your browser may ask you to allow it/);
     await section.locator('button', { hasText: 'Find OAIY' }).click();
     await page.waitForFunction(() => /Nothing answered at/.test(document.querySelector('.media-settings .form-note')?.textContent ?? ''), null, { timeout: 15_000 });
@@ -224,7 +226,7 @@ describe('E5: the Agent\'s saved links, and what its words say of each state', (
     const section = await openSettings(page);
     const words = await section.locator('p.muted').first().textContent();
     assert.match(words, /OAIY was found at http:\/\/192\.168\.1\.20:8080: this page asks it there each time it opens \(sending the key below\), and now and then to follow the model chosen in OAIY's Engines\. Forget OAIY, or clearing the address, ends that/);
-    assert.doesNotMatch(words, /sends nothing|only when you press|never reaches/);
+    assert.doesNotMatch(words, /nothing is asked|sends nothing|only when you press|never reaches/);
     assert.match((await section.locator('button', { hasText: 'Find OAIY' }).getAttribute('title')) ?? '', /also asks OAIY at http:\/\/192\.168\.1\.20:8080 each time it opens/);
     assert.equal(await section.locator('button', { hasText: 'Forget OAIY' }).count(), 1);
     await context.close();
@@ -234,14 +236,14 @@ describe('E5: the Agent\'s saved links, and what its words say of each state', (
     const tab = await open('agent');
     await ready('agent', tab.page);
     const words = await (await openSettings(tab.page)).locator('p.muted').first().textContent();
-    assert.match(words, /OAIY is looked for only when you press Find OAIY: until you do, this page sends nothing to your computer or your network/);
+    assert.match(words, /Find OAIY looks for one on this computer; nothing is asked until you press it/);
     assert.equal(await tab.page.locator('.media-settings button', { hasText: 'Forget OAIY' }).count(), 0, 'nothing found, nothing to forget');
     assert.deepEqual(tab.attempts, []);
     await tab.context.close();
 
     const own = await open('agent', { desktop: OAIY_WINDOW });
     await ready('agent', own.page);
-    assert.match(await (await openSettings(own.page)).locator('p.muted').first().textContent(), /with a media service: OAIY is found on its own, and any server/);
+    assert.match(await (await openSettings(own.page)).locator('p.muted').first().textContent(), /OAIY is found on its own/);
     await own.context.close();
   });
 
@@ -304,7 +306,7 @@ describe('E5: the Agent\'s saved links, and what its words say of each state', (
       assert.deepEqual(attempts, [], 'a reload asks nothing at the old address, or anywhere');
       assert.deepEqual(details, []);
       // and the words are the words of a tab that has found none
-      assert.match(await (await openSettings(page)).locator('p.muted').first().textContent(), /only when you press Find OAIY: until you do, this page sends nothing/);
+      assert.match(await (await openSettings(page)).locator('p.muted').first().textContent(), /nothing is asked until you press it/);
       await context.close();
     });
   }
@@ -336,15 +338,15 @@ describe('E5: what the Agent\'s Settings say is true of each state it can be in 
   const TYPED = 'http://192.168.1.30:8080/v1';
   const KEY = 'sk-oaiy-review-key-0123456789';
   const TOKEN = 'paired-token-0123456789';
-  const NOTHING = /sends nothing to your computer or your network/;
+  const NOTHING = /nothing is asked until you press it/;
   const originsOf = (attempts) => [...new Set(attempts.map((a) => new URL(a.slice(a.indexOf(' ') + 1)).origin))].sort();
 
   const pair = (page) => seedPairing(page, { origin: DESK, token: TOKEN });
   const find = (page) => seedOaiyLink(page, { origin: LAN, key: KEY });
   const type = (page) => seedMediaAddress(page, TYPED);
   const STATES = [
-    { name: 'never linked: not paired, nothing of OAIY', seed: [], asks: [], says: [/OAIY is looked for only when you press Find OAIY: until you do, this page sends nothing to your computer or your network to look for it/], title: /looks for OAIY only when you press this/, paired: false },
-    { name: 'paired, nothing of OAIY', seed: [pair], asks: [DESK], says: [/OAIY is looked for only when you press Find OAIY, and your browser may ask you to allow it/], title: /looks for OAIY only when you press this.* keeps in touch with its paired desktop at http:\/\/127\.0\.0\.1:17972, whether or not you press this/, paired: true },
+    { name: 'never linked: not paired, nothing of OAIY', seed: [], asks: [], says: [/Find OAIY looks for one on this computer; nothing is asked until you press it/], title: /looks for OAIY only when you press this/, paired: false },
+    { name: 'paired, nothing of OAIY', seed: [pair], asks: [DESK], says: [/Find OAIY looks for one on this computer when you press it/], title: /looks for OAIY only when you press this.* keeps in touch with its paired desktop at http:\/\/127\.0\.0\.1:17972, whether or not you press this/, paired: true },
     { name: 'not paired, an OAIY found', seed: [find], asks: [LAN], says: [/OAIY was found at http:\/\/192\.168\.1\.20:8080: this page asks it there each time it opens \(sending the key below\)/], title: /also asks OAIY at http:\/\/192\.168\.1\.20:8080 each time it opens/, paired: false },
     { name: 'not paired, a media address typed', seed: [type], asks: [], says: [/You typed the address of a media service \(http:\/\/192\.168\.1\.30:8080\/v1\): the agent uses it when it makes media, and this page sends nothing to it before then/], title: /asks the address you typed \(http:\/\/192\.168\.1\.30:8080\/v1\)/, paired: false },
     { name: 'paired, an OAIY found', seed: [pair, find], asks: [DESK, LAN], says: [/OAIY was found at http:\/\/192\.168\.1\.20:8080: this page asks it there each time it opens/], title: /also asks OAIY at http:\/\/192\.168\.1\.20:8080 each time it opens.* paired desktop at http:\/\/127\.0\.0\.1:17972/, paired: true },
@@ -404,7 +406,7 @@ describe('E5: what the Agent\'s Settings say is true of each state it can be in 
     await sleep(5000);
     assert.deepEqual(attempts.slice(cut), [], 'nothing goes to the desktop after the pairing is forgotten');
     const { words, title } = await settingsWords(page);
-    assert.match(words, /OAIY is looked for only when you press Find OAIY: until you do, this page sends nothing to your computer or your network to look for it/);
+    assert.match(words, /Find OAIY looks for one on this computer; nothing is asked until you press it/);
     assert.doesNotMatch(`${words}\n${title}`, /paired/);
     assert.equal((await readStored(page)).desktop, null, 'and the pairing is not kept');
     await context.close();
@@ -440,8 +442,8 @@ describe('E5: the flow editor', () => {
     await page.locator('button[aria-label="Settings"]').click();
     const card = page.locator('main .oaiy-connect');
     await card.waitFor();
-    assert.match(await page.locator('main').textContent(), /not connected/);
-    assert.match(await card.textContent(), /Connect sends one request to http:\/\/127\.0\.0\.1:17972 \(GET \/api\/health\) to ask whether OAIY Desktop is running\. Until you press it this page sends nothing to your computer or your network\. Your browser may ask whether this site may connect to devices on your network/);
+    assert.match(await page.locator('main').textContent(), /Not connected/);
+    assert.match(await card.textContent(), /Connect asks http:\/\/127\.0\.0\.1:17972 whether OAIY Desktop is running\. Until you press it, this page asks nothing of your computer or your network\..*It is one request \(GET \/api\/health\)\. Your browser may ask whether this site may connect to devices on your network/);
     assert.deepEqual(attempts, []);
     await context.close();
   });
@@ -461,7 +463,7 @@ describe('E5: the flow editor', () => {
     assert.equal(await c.getAttribute('data-connect-words'), 'connected');
     const text = await c.textContent();
     assert.match(text, /^This browser has a link to OAIY Desktop at http:\/\/127\.0\.0\.1:17972, so the editor asks there each time it opens and every 10 seconds while it is open; nothing answers now\. Connect asks again now; Disconnect forgets the link and ends that\.$/);
-    assert.doesNotMatch(text, /sends nothing|Until you press it/);
+    assert.doesNotMatch(text, /asks nothing|sends nothing|Until you press it/);
     assert.equal(await linked.page.locator('main .oaiy-connect button').count(), 2, 'Connect (again) and Disconnect: the link can be forgotten while the desktop is off');
     assert.equal(health(linked.attempts).length, 2, `it asked as it opened, without a button: ${linked.attempts.join(', ')}`);
     await sleep(10_500);
@@ -469,7 +471,7 @@ describe('E5: the flow editor', () => {
     // Disconnect: the words are the words of a tab that never connected, and it asks nothing more.
     await linked.page.locator('main .oaiy-connect button', { hasText: 'Disconnect' }).click();
     await linked.page.waitForFunction(() => document.querySelector('main [data-connect-words]')?.getAttribute('data-connect-words') === 'never', null, { timeout: 5000 });
-    assert.match(await c.textContent(), /^Connect sends one request to http:\/\/127\.0\.0\.1:17972 \(GET \/api\/health\)/);
+    assert.match(await c.textContent(), /^Connect asks http:\/\/127\.0\.0\.1:17972 whether OAIY Desktop is running\. Until you press it, this page asks nothing/);
     const before = linked.attempts.length;
     await sleep(11_000);
     assert.equal(linked.attempts.length, before);
@@ -513,7 +515,7 @@ describe('E5: the flow editor', () => {
     assert.deepEqual(attempts, []);
     await page.locator('button[aria-label="Settings"]').click();
     await page.locator('main [data-connect-desktop]').click();
-    await page.waitForFunction(() => /connected.*9\.9\.9/.test(document.querySelector('main')?.textContent ?? ''), null, { timeout: 15_000 });
+    await page.waitForFunction(() => /Connected.*9\.9\.9/.test(document.querySelector('main')?.textContent ?? ''), null, { timeout: 15_000 });
     await sleep(1500);
     assert.deepEqual(attempts, [`GET ${DESKTOP}/api/health`, `GET ${DESKTOP}/api/services`], 'one health request, and then the desktop\'s services once: not a second look');
     assert.equal(await page.evaluate(() => localStorage.getItem('oaiy.desktopLinked')), '1', 'the link is kept');
@@ -523,7 +525,7 @@ describe('E5: the flow editor', () => {
     await sleep(10_500);
     assert.equal(health(attempts).length, 2, `the poll: ${attempts.join(', ')}`);
     await page.locator('main .oaiy-connect button', { hasText: 'Disconnect' }).click();
-    await page.waitForFunction(() => /not connected/.test(document.querySelector('main')?.textContent ?? ''), null, { timeout: 5000 });
+    await page.waitForFunction(() => /Not connected/.test(document.querySelector('main')?.textContent ?? ''), null, { timeout: 5000 });
     assert.equal(await page.evaluate(() => localStorage.getItem('oaiy.desktopLinked')), null);
     assert.equal(await page.evaluate(() => localStorage.getItem('oaiy.desktopServices')), null, 'the desktop\'s services leave the palette');
     const before = attempts.length;
@@ -536,7 +538,7 @@ describe('E5: the flow editor', () => {
     const { context, page, attempts } = await open('flows');
     await ready('flows', page);
     const button = page.locator('aside [data-connect-desktop]');
-    assert.match((await button.getAttribute('title')) ?? '', /Connect sends one request to .* Until you press it this page sends nothing/);
+    assert.match((await button.getAttribute('title')) ?? '', /Connect asks .* Until you press it, this page asks nothing.* It is one request/);
     await button.click();
     await page.waitForFunction(() => /Nothing answered at/.test(document.querySelector('aside .oaiy-engine-get [role="status"]')?.textContent ?? ''), null, { timeout: 15_000 });
     assert.deepEqual(attempts, [`GET ${DESKTOP}/api/health`]);
@@ -551,10 +553,10 @@ describe('E5: the flow editor', () => {
     assert.equal(await page.locator('[data-connect-desktop]').count(), 0, 'nothing to connect in OAIY\'s own window');
     // Where Connect would be, in Settings (the review's F3): the engine's card is there, and no Connect, no Disconnect and no words about
     // what a tab sends. (A count of the workspace only would pass whether or not the window is told from a tab.)
-    await page.locator('.oaiy-sections-tabs button[aria-label="Settings"]').click();
+    await page.locator('.oaiy-topbar button[aria-label="Editor settings"]').click();
     await page.getByText("OAIY's engine").first().waitFor({ timeout: 10_000 });
     assert.equal(await page.locator('[data-connect-desktop], [data-disconnect-desktop], .oaiy-connect, [data-connect-words]').count(), 0, 'no Connect anywhere on the page');
-    assert.doesNotMatch(await page.locator('body').textContent(), /sends nothing to your computer or your network|Connect sends one request/);
+    assert.doesNotMatch(await page.locator('body').textContent(), /asks nothing of your computer or your network|Connect asks http/);
     await context.close();
   });
 
@@ -564,7 +566,7 @@ describe('E5: the flow editor', () => {
     assert.equal(health(attempts).length, 2, `it looked at the address it was given: ${attempts.join(', ')}`);
     await page.locator('button[aria-label="Settings"]').click();
     await page.getByRole('button', { name: 'Reset', exact: true }).click();
-    await page.waitForFunction(() => /not connected/.test(document.querySelector('main')?.textContent ?? ''), null, { timeout: 5000 });
+    await page.waitForFunction(() => /Not connected/.test(document.querySelector('main')?.textContent ?? ''), null, { timeout: 5000 });
     const before = attempts.length;
     await sleep(11_000);
     assert.equal(attempts.length, before, `nothing asked after Reset: ${attempts.slice(before).join(', ')}`);
@@ -603,7 +605,7 @@ describe('E5: the Agent\'s boot (the review\'s F9)', () => {
     await s.page.reload();
     await asked;
     const askedAt = Date.now();
-    await s.page.waitForFunction(() => /Welcome!/.test(document.querySelector('.chat-log')?.textContent ?? ''), null, { timeout: 30_000 });
+    await s.page.waitForFunction((said) => new RegExp(said).test(document.querySelector('.chat-log')?.textContent ?? ''), WELCOME.source, { timeout: 30_000 });
     const after = Date.now() - askedAt;
     assert.ok(after < 2000, `the welcome came ${after} ms after the saved OAIY was asked, which the look's 3 s limit would make 3000 or more: it waited for the look`);
     await s.context.close();
@@ -644,14 +646,14 @@ describe('E5: the welcome in OAIY\'s own window waits for OAIY, as it always did
       const until = Date.now() + delay + 6000;
       while (Date.now() < until && !found) {
         const text = (await page.locator('.chat-log').textContent({ timeout: 1000 }).catch(() => '')) ?? '';
-        if (/Welcome!/.test(text)) welcomed = true;
-        found = /Found oaiy-studio/.test(text);
+        if (WELCOME.test(text)) welcomed = true;
+        found = /OAIY's engines are ready here/.test(text);
         await sleep(100);
       }
       await sleep(1500);
       const text = (await page.locator('.chat-log').textContent()) ?? '';
       assert.ok(found, `OAIY was found and set up: ${text.replace(/\s+/g, ' ').slice(0, 300)}`);
-      assert.equal(welcomed || /Welcome!/.test(text), false, 'and the welcome that asks the person to set up a provider never came up');
+      assert.equal(welcomed || WELCOME.test(text), false, 'and the welcome that asks the person to set up a provider never came up');
       await context.close();
     });
   }
@@ -669,6 +671,8 @@ describe('E5: the flow editor\'s media (the review\'s F4)', () => {
   // The picture an Input File node shows is not a run output (it is what the person chose; it is kept in the flow), so an import leaves it and
   // only the node's guard holds it back in a tab with no link.
   const PREVIEW = 'http://192.168.77.10/photo.png';
+  // The cards that draw what they hold. The save cards and the file card keep theirs for Properties: they load nothing on the canvas, linked or not.
+  const DRAWN = [MEDIA.outputImage, MEDIA.outputVideo, MEDIA.imageView];
   const node = (id, type, x, y, data) => ({ id, type, position: { x, y }, data });
   const RUN_NODES = [
     node('out-image', 'output', 40, 40, { label: 'Result image', outputValue: MEDIA.outputImage }),
@@ -690,7 +694,7 @@ describe('E5: the flow editor\'s media (the review\'s F4)', () => {
     assert.equal(await shown(page), 6, 'the flow is there');
     assert.deepEqual(asked(attempts), [], `nothing was asked of those addresses: ${attempts.join(', ')}`);
     assert.deepEqual(attempts, [], 'and nothing else of this computer or its network either');
-    assert.ok((await page.locator('[data-blocked-media]').count()) >= 5, 'each node that would have loaded one says it did not');
+    assert.equal(await page.locator('[data-blocked-media]').count(), DRAWN.length, 'each node that would have loaded one says it did not');
     assert.match(await page.locator('[data-blocked-media]').first().textContent(), /^Blocked: this address is on your computer or network, and this page is not linked to OAIY Desktop\. Connect it in Settings/);
     assert.deepEqual(errors, []);
     await context.close();
@@ -703,7 +707,7 @@ describe('E5: the flow editor\'s media (the review\'s F4)', () => {
       await page.waitForFunction(() => document.querySelectorAll('.react-flow__node').length >= 6, null, { timeout: 15_000 });
       await sleep(1500);
       const got = asked(attempts);
-      for (const url of [...Object.values(MEDIA), PREVIEW]) assert.ok(got.includes(`GET ${url}`), `${url} was asked for (${Object.keys(how).join('+')}): ${attempts.join(', ')}`);
+      assert.deepEqual([...new Set(got)].sort(), DRAWN.map((url) => `GET ${url}`).sort(), `what was asked for (${Object.keys(how).join('+')}): ${attempts.join(', ')}`);
       assert.equal(await page.locator('[data-blocked-media]').count(), 0, 'and nothing says it is blocked');
       await context.close();
     }
@@ -712,7 +716,7 @@ describe('E5: the flow editor\'s media (the review\'s F4)', () => {
   it('a project file imported into the editor arrives without the run outputs, so even a tab that IS linked asks nothing at the addresses it carried', async () => {
     const { context, page, attempts } = await open('flows', { storage: { 'oaiy.desktopLinked': '1' } });
     await ready('flows', page);
-    await page.locator('button[aria-label="Import or export"]').click();
+    await page.locator('button[aria-label="Projects"]').click();
     await page.locator('input[type="file"][accept="application/json,.json"]').setInputFiles({ name: 'shared.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(project('Imported', RUN_NODES))) });
     await page.getByRole('button', { name: 'Replace and import' }).click();
     await page.waitForFunction(() => document.querySelectorAll('.react-flow__node').length >= 5, null, { timeout: 15_000 });
@@ -757,7 +761,8 @@ describe('E5: a flow that a shared link brings (?flow=) arrives without the run 
       await ready('flows', page);
       const kept = await page.evaluate(() => {
         const project = JSON.parse(localStorage.getItem('oaiy_project') ?? 'null');
-        return project ? { name: project.name, untrusted: project.untrusted, nodes: (project.flows?.[0]?.graph?.nodes ?? []).map((n) => ({ id: n.id, keys: Object.keys(n.data ?? {}).sort() })) } : null;
+        // (each flow a link brings is marked, so a person can come to trust one of them and not the rest)
+        return project ? { name: project.name, untrusted: (project.flows ?? []).length > 0 && project.flows.every((f) => f.untrusted === true), nodes: (project.flows?.[0]?.graph?.nodes ?? []).map((n) => ({ id: n.id, keys: Object.keys(n.data ?? {}).sort() })) } : null;
       });
       assert.equal(kept?.name, 'A shared flow', 'the flow came from the backend and was kept');
       assert.equal(kept.untrusted, true, 'as an untrusted one');

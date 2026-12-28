@@ -111,8 +111,10 @@ function ImageViewNode({ data }: ImageViewNodeProps) {
     <img src={src} alt={data.label || 'Picture'} className="block max-h-24 max-w-full rounded object-contain" />
   ) : isValidImage && !hasLoadError ? (
     <span className="italic">Loading the picture…</span>
+  ) : blocked ? (
+    <span className="text-[10px] text-amber-600 dark:text-amber-400" data-blocked-media>{BLOCKED_MEDIA_WORDS}</span>
   ) : (
-    <span className="italic">{blocked ? BLOCKED_MEDIA_WORDS : hasImage ? 'This picture cannot be shown' : 'No picture yet'}</span>
+    <span className="italic">{hasImage ? 'This picture cannot be shown' : 'No picture yet'}</span>
   );
 
   const inputHandles = useMemo<HandleConfig[]>(() => [

@@ -68,7 +68,7 @@ describe('the Agent', () => {
     // (The project actions sit in a menu that is closed on OAIY's window's narrow header, so what is asked is the button's own `hidden`.)
     assert.equal(await page.locator('button.setup-oaiy').evaluate((e) => e.hidden), true, 'Set up OAIY');
     assert.equal(await page.locator('button.chip.phone').evaluate((e) => e.hidden), false);
-    assert.equal((await page.locator('button.chip.phone').textContent()).trim(), 'desktop: not paired');
+    assert.equal((await page.locator('button.chip.phone').textContent()).trim(), 'Pair with OAIY Desktop');
     const options = await page.evaluate(() => [...document.querySelectorAll('header.topbar select option')].map((o) => o.textContent));
     assert.ok(options.length > 0, 'the project list is there');
     assert.ok(options.every((text) => !/📞|⚙/.test(text)), `no Front desk or Set up entry: ${options.join(' | ')}`);
@@ -90,7 +90,7 @@ describe('the flow editor in a tab', () => {
     const { context, page, errors } = await open('flows');
     await ready('flows', page);
     const nav = await page.locator('.oaiy-nav button').evaluateAll((els) => els.map((e) => e.getAttribute('aria-label')));
-    assert.deepEqual(nav, ['Workflows', 'Data', 'Queue']);
+    assert.deepEqual(nav, ['Flows', 'Data', 'Queue']);
     assert.equal(await page.locator('.oaiy-dock').count(), 0, 'no dock');
     await openAFlow(page, { sidebar: true });
     const browser = await paletteFor(page, 'Browser');
@@ -99,7 +99,7 @@ describe('the flow editor in a tab', () => {
     assert.doesNotMatch(await paletteFor(page, 'Ask the'), /Ask the Agent/);
     assert.doesNotMatch(await paletteFor(page, 'Folder'), /Folder Input/);
     await page.locator('.oaiy-nav button[aria-label="Data"]').click();
-    assert.match(await page.locator('[data-testid="data-page"]').textContent(), /Kept for this session only: the editor keeps it in memory, and it is gone when this page is closed or reloaded\./);
+    assert.match(await page.locator('[data-testid="data-page"]').textContent(), /Kept for this session only\. Export records before closing or reloading\./);
     assert.deepEqual(errors, []);
     await context.close();
   });
@@ -116,7 +116,7 @@ describe('the flow editor in a tab', () => {
     assert.match(await paletteWhen(page, 'Ask the', /Ask the Agent/), /Ask the Agent/);
     assert.match(await paletteWhen(page, 'Folder', /Folder Input/), /Folder Input/);
     const nav = await page.locator('.oaiy-nav button').evaluateAll((els) => els.map((e) => e.getAttribute('aria-label')));
-    assert.deepEqual(nav, ['Workflows', 'Data', 'Queue'], 'Packages need the desktop\'s own commands, which no link gives a tab');
+    assert.deepEqual(nav, ['Flows', 'Data', 'Queue'], 'Packages need the desktop\'s own commands, which no link gives a tab');
     assert.match(await paletteWhen(page, 'Python', /Python rig/), /Python rig/, "and the desktop's service is in the palette");
     await page.locator('aside button', { hasText: 'Disconnect' }).click();
     await page.waitForFunction(() => document.querySelectorAll('.oaiy-dock').length === 0, null, { timeout: 5000 });
@@ -130,25 +130,25 @@ describe("the flow editor in OAIY's own window", () => {
   it('has the Packages section and the desktop\'s nodes as it always did, nothing to connect, and says Data is kept for the session as a tab does', async () => {
     const { context, page, errors } = await open('flows', { desktop: OAIY_WINDOW });
     await ready('flows', page);
-    const tabs = await page.locator('.oaiy-sections-tabs button').evaluateAll((els) => els.map((e) => e.getAttribute('aria-label')));
-    assert.deepEqual(tabs, ['Workflows', 'Data', 'Queue', 'Packages', 'Settings']);
+    const tabs = await page.locator('.oaiy-quiet-tabs button > span:first-child').allTextContents();
+    assert.deepEqual(tabs, ['Canvas', 'Data', 'Queue', 'Packages']);
     assert.equal(await page.locator('.oaiy-dock').count(), 0, "OAIY's own window has never had the dock: its sidebar is beside the editor");
     assert.equal(await page.locator('[data-connect-desktop]').count(), 0);
     await openAFlow(page, { sidebar: false });
     assert.match(await paletteFor(page, 'Browser'), BROWSER_NODES);
     assert.match(await paletteFor(page, 'Ask the'), /Ask the Agent/);
     assert.match(await paletteFor(page, 'Folder'), /Folder Input/);
-    await page.locator('.oaiy-sections-tabs button[aria-label="Data"]').click();
+    await page.locator('.oaiy-quiet-tabs button', { hasText: 'Data' }).click();
     const data = await page.locator('[data-testid="data-page"]').textContent();
     // (The review's F10: the editor's SQLite is in memory in OAIY's window too, and a person losing what a flow stored should be told there.)
-    assert.match(data, /Kept for this session only: the editor keeps it in memory, and it is gone when this page is closed or reloaded\./);
-    await page.locator('.oaiy-sections-tabs button[aria-label="Packages"]').click();
+    assert.match(data, /Kept for this session only\. Export records before closing or reloading\./);
+    await page.locator('.oaiy-quiet-tabs button', { hasText: 'Packages' }).click();
     await page.locator('[data-testid="packages-page"]').waitFor({ timeout: 5000 });
     // Settings in OAIY's window (the review's F3): the engine's card, and no Connect anywhere on the page.
-    await page.locator('.oaiy-sections-tabs button[aria-label="Settings"]').click();
+    await page.locator('.oaiy-topbar button[aria-label="Editor settings"]').click();
     await page.getByText("OAIY's engine").first().waitFor({ timeout: 10_000 });
     assert.equal(await page.locator('[data-connect-desktop], [data-disconnect-desktop], .oaiy-connect, [data-connect-words]').count(), 0);
-    assert.doesNotMatch(await page.locator('body').textContent(), /sends nothing to your computer or your network|Connect sends one request/);
+    assert.doesNotMatch(await page.locator('body').textContent(), /asks nothing of your computer or your network|Connect asks http/);
     assert.deepEqual(errors, []);
     await context.close();
   });

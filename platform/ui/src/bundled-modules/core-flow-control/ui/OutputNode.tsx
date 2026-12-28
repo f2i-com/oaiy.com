@@ -202,6 +202,12 @@ function OutputNode({ data }: OutputNodeProps) {
   // Compact: the result itself where it is small (pictures, a player, a video's first frame), else a line saying what it is.
   const collapsedPreview = !hasOutput ? (
     <span className="italic">{data._stale ? 'No result: the last run did not finish' : 'No result yet'}</span>
+  ) : blockedAny ? (
+    // (an address this tab will not load from: the address, and why there is no picture)
+    <span className="flex flex-col gap-1">
+      <span className="truncate">{summaryOf(items)}</span>
+      <span className="text-[10px] text-amber-600 dark:text-amber-400" data-blocked-media>{BLOCKED_MEDIA_WORDS}</span>
+    </span>
   ) : kind === 'image' ? (
     // (one row: several pictures side by side, the rest counted, so the card keeps its height)
     <div className="flex items-end gap-1 overflow-hidden">
