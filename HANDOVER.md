@@ -2,7 +2,7 @@
 
 22 December 2026. Both branches are integrated in `main` at `b214dfbe`. The test tables below describe the original branch runs. Desktop 0.1.36 predates this merge.
 
-**28 December 2026:** SoftN v0.0.66, ZIPP v0.0.56, fixes for current Claude models and dependency updates are on `softn-0066`. See [the update](#update-of-28-december-2026) and [draft notes for 0.1.37](#draft-release-notes-for-0137).
+**28 December 2026:** SoftN v0.0.66, ZIPP v0.0.56, fixes for current Claude models, checks on what the phone agent asks for and dependency updates. See [the update](#update-of-28-december-2026) and [draft notes for 0.1.37](#draft-release-notes-for-0137).
 
 **Before running saved flows**, review [the changes in saved flows](#saved-flows-that-answer-differently-now). In particular, steps after a loop that used to be skipped can now send messages or write files. Check those steps before running a flow with real data.
 
@@ -133,7 +133,7 @@ After those runs only documents changed: this file and one paragraph of `docs/AG
 
 ## Update of 28 December 2026
 
-Branch `softn-0066`, from `main` at `bb7554c7`.
+From `main` at `bb7554c7`, made on the branch `softn-0066`.
 
 **SoftN v0.0.66 and ZIPP v0.0.56**
 - The hosted runtime, the Agent's engine, both flow engines and their notices are updated. The Agent's SoftN guide and reference are generated from the same SoftN release.
@@ -145,6 +145,16 @@ Branch `softn-0066`, from `main` at `bb7554c7`.
 - With no limit set, a Claude answer may use 16,000 tokens (4,096 before in a flow, 1,024 through the gateway). Current models think first, and that counts.
 - The Agent plans for a million tokens on Claude 4.6 and later (5 and later for Haiku) and 200,000 on older ones. A long conversation is therefore shortened later, and each request in it can cost more. A lower context size can be set for each provider.
 
+**Phone calls** (`app/src/call-tool-validation.ts`, `app/src/call-slot-candidates.ts`, `checkCallTool` in `app/src/sessions.ts`)
+- The Agent's five phone tools (booking request, business lookup, reaching the owner, taking a message, ending the call) are checked before the desktop hears of them.
+- What is certainly wrong is refused: a day that does not exist or has passed, a missing name, the same key twice, a model's control text in a goodbye or a message.
+- What the call contradicts goes back to the caller once: another day or time than they said, a phone number they did not give, a call back they declined, a goodbye while they ask to wait. When they have answered, the same request goes on.
+- What cannot be judged is let through: other languages, other wording, a page reloaded in the middle of a call. The phone still checks that the caller agreed to a slot, and the desktop that they asked for a person.
+- "Tomorrow" is counted from the day the call began, also past midnight.
+- A goodbye the phone refused no longer silences the rest of the call.
+- The calendar tools say when a date is not a real one. The free times tool used to answer for today instead.
+- This began as unfinished work in another checkout. Its first version refused 26 of 27 ordinary conversations tried on it ("Can I speak to Lance please?", "Cheers mate"), because it looked for set English phrases. Those conversations are now tests.
+
 **Dependencies**
 - `npm audit` reports nothing in `app`, `web`, `platform/ui`, `platform/cli` and `platform/desktop`. `cheerio` is gone from the flow editor: nothing used it.
 - `url` and `cookie` are updated in both desktop lock files.
@@ -154,7 +164,7 @@ Branch `softn-0066`, from `main` at `bb7554c7`.
 - A closed Result card in a browser tab showed the address of a picture on the person's own network, and not why it was not loaded. It now says so.
 - 28 browser tests in `web/` had fallen behind the wording of the pages, and some stopped before checking that a visitor's tab sends nothing to their computer. They run again, and it does not.
 
-**Not tested:** real Claude requests, the GPU engines, the installed app, Mac and Linux.
+**Not tested:** real Claude requests, real phone calls, the GPU engines, the installed app and an installed Mac or Linux build.
 
 ## Draft release notes for 0.1.37
 
@@ -164,6 +174,7 @@ Branch `softn-0066`, from `main` at `bb7554c7`.
 - **See and change what starts your flows.** Flows → Run history lists each trigger, with a switch.
 - **Find what went wrong.** "Show step" opens the step that failed, and an imported flow stays restricted until you trust it.
 - **Long Agent work holds together.** It finishes more of what it starts, and Revert and `/undo` ask before removing newer work.
+- **Fewer mix-ups on phone calls.** Before a booking or message goes through, the Agent checks the day, time and phone number against what the caller said, and asks if they differ.
 - **Plugins stay trusted**, restart after a crash and stay off when you turn them off.
 
 **Check your saved flows before running them.** Steps after a loop that used to be skipped now run, including steps that send a message or write a file. Folder Input, Condition, Text Chunker and File Write now follow their saved settings. [What changed, step by step](https://github.com/f2i-com/oaiy.com/blob/v0.1.37/HANDOVER.md#saved-flows-that-answer-differently-now).
