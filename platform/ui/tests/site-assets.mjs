@@ -248,9 +248,10 @@ await check('Linux is not promised without its caveat: the packages are newer an
   assert.match(read('desktop.html'), /Linux is newer and less tested/, 'and its description');
   // The download plan is in shared/downloads.ts (src/lib/downloads.ts re-exports it).
   assert.match(read('../../shared/downloads.ts'), /LINUX_NOTE = 'Linux is newer and less tested than Windows\.'/, 'and a Linux button');
-  // the root README says Windows, Linux and the Mac (Apple silicon: the disk image the Mac build adds to a release), and which is better tested
+  // the root README's downloads say Windows, Linux and the Mac (Apple silicon: the disk image the Mac build adds to a release), and which is less tested
   const readme = fs.readFileSync(path.join(UI, '..', '..', 'README.md'), 'utf8');
-  assert.match(readme, /A Tauri 2 app for Windows, Linux and Macs with Apple silicon \(the Windows installers are the better tested\)/);
+  assert.match(readme, /\*\*Mac\*\*.*Apple silicon only/);
+  assert.match(readme, /\*\*Linux\*\*.*Newer and less tested than Windows/);
   // the one sentence for devices it is not built for names the systems it is built for (a Mac too, since c9c6e6c4)
   assert.match(read('../../shared/downloads.ts'), /OAIY Desktop is for Windows, Linux and Mac\. The web app works in your browser\./);
 });

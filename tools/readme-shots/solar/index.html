@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Orrery</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<canvas id="sky"></canvas>
+<header>
+  <strong>Orrery</strong>
+  <label>Speed <input id="speed" type="range" min="0" max="4" step="0.1" value="1"></label>
+</header>
+<section class="card">
+  <h1 id="name"></h1>
+  <p id="about"></p>
+  <dl>
+    <div><dt>Day</dt><dd id="day"></dd></div>
+    <div><dt>Year</dt><dd id="year"></dd></div>
+    <div><dt>From the Sun</dt><dd id="far"></dd></div>
+  </dl>
+</section>
+<nav id="planets" aria-label="Planets"></nav>
+<script src="planets.js"></script>
+<script src="orrery.js"></script>
+</body>
+</html>

@@ -168,7 +168,7 @@ until the person has accepted.
 
 With a headless `oaiy-server` started with a random `OAIY_SERVER_TOKEN` (`export OAIY_SERVER_TOKEN="$(openssl rand -base64 32)"`;
 the server refuses an example such as `secret` or `change-me`; see the
-[README](../README.md#the-headless-server)):
+[Building OAIY](DEVELOPING.md#the-headless-server)):
 
 ```sh
 curl -s http://127.0.0.1:17972/api/mcp \

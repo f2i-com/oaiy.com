@@ -1,0 +1,73 @@
+<!doctype html>
+<!-- The picture the demo flow is given: a glazed vase, drawn with three.js. `?cut` leaves the background out. -->
+<style>body { margin: 0; background: transparent }</style>
+<script type="importmap">{ "imports": { "three": "/node_modules/three/build/three.module.js" } }</script>
+<script type="module">
+import * as THREE from 'three';
+import { RoomEnvironment } from '/node_modules/three/examples/jsm/environments/RoomEnvironment.js';
+const cut = location.search === '?cut';
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
+renderer.setSize(960, 720);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.VSMShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+document.body.append(renderer.domElement);
+const scene = new THREE.Scene();
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+scene.environmentIntensity = 0.55;
+const camera = new THREE.PerspectiveCamera(26, 4 / 3, 0.1, 50);
+camera.position.set(0, 2.7, 9.2);
+camera.lookAt(0, 1.42, 0);
+const sun = new THREE.DirectionalLight('#ffe9cf', 3.4);
+sun.position.set(-4, 6, 4);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.radius = 9;
+sun.shadow.blurSamples = 25;
+scene.add(sun);
+
+// The glaze: sage above, bare clay at the foot, speckled all over.
+const skin = document.createElement('canvas');
+skin.width = skin.height = 1024;
+const ink = skin.getContext('2d');
+const fade = ink.createLinearGradient(0, 0, 0, 1024);
+fade.addColorStop(0, '#8fae9b'); fade.addColorStop(0.62, '#6f9484'); fade.addColorStop(0.7, '#b98a63'); fade.addColorStop(1, '#a87450');
+ink.fillStyle = fade;
+ink.fillRect(0, 0, 1024, 1024);
+let seed = 7;
+const random = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+for (let i = 0; i < 2600; i++) {
+  ink.fillStyle = `rgba(50, 38, 30, ${0.15 + random() * 0.45})`;
+  ink.beginPath();
+  ink.ellipse(random() * 1024, random() * 1024, 0.6 + random() * 1.6, 0.8 + random() * 2.4, 0, 0, 7);
+  ink.fill();
+}
+const map = new THREE.CanvasTexture(skin);
+map.colorSpace = THREE.SRGBColorSpace;
+const outline = [[0, 0], [0.52, 0], [0.6, 0.05], [0.86, 0.45], [1.0, 0.95], [0.96, 1.4], [0.72, 1.85], [0.42, 2.15], [0.33, 2.4], [0.36, 2.62], [0.5, 2.8], [0.46, 2.8], [0.3, 2.6], [0.27, 2.3]];
+const curve = new THREE.CatmullRomCurve3(outline.map(([x, y]) => new THREE.Vector3(x, y, 0)), false, 'catmullrom', 0.35);
+const vase = new THREE.Mesh(
+  new THREE.LatheGeometry(curve.getPoints(160).map((p) => new THREE.Vector2(Math.max(0, p.x), p.y)), 160),
+  new THREE.MeshPhysicalMaterial({ map, roughness: 0.42, clearcoat: 0.55, clearcoatRoughness: 0.22, side: THREE.DoubleSide }),
+);
+vase.castShadow = vase.receiveShadow = true;
+vase.rotation.y = 1;
+scene.add(vase);
+if (!cut) {
+  scene.background = new THREE.Color('#d9c6b0');
+  const paper = [];
+  for (let i = 0; i <= 40; i++) { const t = (i / 40) * Math.PI / 2; paper.push([6 - 3 + 3 * Math.sin(t), 3 - 3 * Math.cos(t)]); }
+  const points = [[-8, 0], ...paper, [6, 12]];
+  const shape = new THREE.BufferGeometry();
+  const at = [], tri = [];
+  points.forEach(([z, y], i) => { at.push(-14, y, -z, 14, y, -z); if (i) { const n = i * 2; tri.push(n - 2, n - 1, n, n, n - 1, n + 1); } });
+  shape.setAttribute('position', new THREE.Float32BufferAttribute(at, 3));
+  shape.setIndex(tri);
+  shape.computeVertexNormals();
+  const backdrop = new THREE.Mesh(shape, new THREE.MeshStandardMaterial({ color: '#e0cbb3', roughness: 1, side: THREE.DoubleSide }));
+  backdrop.receiveShadow = true;
+  scene.add(backdrop);
+}
+renderer.render(scene, camera);
+window.picture = renderer.domElement.toDataURL(cut ? 'image/png' : 'image/jpeg', 0.92);
+</script>

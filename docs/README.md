@@ -1,12 +1,13 @@
 # OAIY documentation
 
 What each document covers, by area. Start with [the repository's README](../README.md)
-for what OAIY is and how to build it.
+for what OAIY is and how to get it.
 
 ## Using OAIY
 
 | Document | What it covers |
 |---|---|
+| [TOUR.md](TOUR.md) | What OAIY does, part by part: the desktop, the Agent, the receptionist, flows, the engines, plugins and connections. |
 | [SETUP.md](SETUP.md) | The essentials-first setup wizard, "Continue with the Agent", setting up the rest yourself, and Settings → Agent. |
 | [RECEPTIONIST.md](RECEPTIONIST.md) | The AI Receptionist: calls, texts, the Calendar, Hours & Services, Contacts, Messages, Transfers (putting a caller through to the owner), the Front desk and outreach. |
 | [BACKUP.md](BACKUP.md) | Backing up OAIY to one encrypted file and restoring it, on this computer or a new one: what is in it and what is left out, the passphrase, what to do again after a restore, undo, and the limits. |
@@ -90,6 +91,7 @@ were added.
 
 | Document | What it covers |
 |---|---|
+| [DEVELOPING.md](DEVELOPING.md) | Building OAIY from source: what to install, each part's commands, the headless server, the tests, the ports, and a map of the repository. |
 | [CONVENTIONS.md](../CONVENTIONS.md) | The engineering contract for the engine crates: std-only, no `unsafe`, weights read in place. |
 | [platform/TESTING.md](../platform/TESTING.md) | The platform's test suites (desktop, CLI, flow editor, API) and how to run them. |
 | [RELEASING.md](RELEASING.md) | Cutting a release: what one contains and what it does not, how to tag it, the version rule, the updater key and its secrets, and what a first install needs. |
@@ -98,7 +100,19 @@ were added.
 
 ## Pictures
 
-The screenshots in [`images/`](images/) were taken from a demo setup: a scratch
+The README's pictures, in [`images/readme/`](images/readme/), are made by one script from this
+checkout's own pages, on made-up data with a scripted model and stand-ins for the phone and
+the engines, in the dark and the light theme:
+
+```sh
+node tools/readme-shots/shots.mjs                            # all of them, about three minutes
+SCENES=call,calendar THEMES=dark node tools/readme-shots/shots.mjs
+```
+
+It needs `npm ci` in `app`, `platform/ui` and `platform/desktop`, and ffmpeg for the moving one.
+It reaches only its own servers, so an OAIY running on the same computer is left alone.
+
+The older screenshots in [`images/`](images/), which the other documents and the website use, were taken from a demo setup: a scratch
 headless server with made-up data (the business "Green Lawns", its receptionist Aokie,
 and customers with the ACMA's fictitious phone numbers) and stand-ins for the phone and
 the engines. The Agent and the flow editor are shown in the dashboard's box the way the
