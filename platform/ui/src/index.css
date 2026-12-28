@@ -3866,9 +3866,10 @@ button.oaiy-row:focus-visible,
 /* Top right, clear of the toolbar and the zoom controls at the canvas's foot. */
 .oaiy-minimap { position: absolute; z-index: 10; top: 12px; right: 12px; }
 .oaiy-minimap .react-flow__minimap { position: relative !important; margin: 0 !important; }
+/* (over the map, which React Flow puts at 5: at 2 the map took the button's clicks) */
 .oaiy-minimap > .oaiy-icon-btn {
   position: absolute;
-  z-index: 2;
+  z-index: 6;
   top: 4px;
   right: 4px;
   width: 20px;

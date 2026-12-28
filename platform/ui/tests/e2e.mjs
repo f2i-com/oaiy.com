@@ -778,6 +778,13 @@ section('working on the canvas');
   await page.keyboard.press('Control+z');
   await counts(3);
 
+  // the map: its own button is over it, and takes the click
+  const map = page.locator('.react-flow__minimap');
+  await page.getByRole('button', { name: 'Hide the map' }).click({ timeout: 5000 }).catch(() => {});
+  ok('the map is hidden by the button on it', (await map.count()) === 0);
+  await page.locator('.oaiy-map-toggle').click({ timeout: 5000 }).catch(() => {});
+  ok('and comes back by Map', (await map.count()) === 1);
+
   // dragging from the palette
   await page.locator('.oaiy-tool', { hasText: 'Nodes' }).click();
   await page.getByLabel('Search nodes').fill('Text Input');
