@@ -2,6 +2,8 @@
 
 22 December 2026. Both branches are integrated in `main` at `b214dfbe`. The test tables below describe the original branch runs. Desktop 0.1.36 predates this merge.
 
+**28 December 2026:** SoftN v0.0.66, ZIPP v0.0.56, fixes for current Claude models and dependency updates are on `softn-0066`. See [the update](#update-of-28-december-2026) and [draft notes for 0.1.37](#draft-release-notes-for-0137).
+
 **Before running saved flows**, review [the changes in saved flows](#saved-flows-that-answer-differently-now). In particular, steps after a loop that used to be skipped can now send messages or write files. Check those steps before running a flow with real data.
 
 | Branch | Starts from | What is on it |
@@ -128,6 +130,45 @@ After those runs only documents changed: this file and one paragraph of `docs/AG
 - Are triggers for a time of day wanted? There are none.
 - Should the shell get `mapfile`, `readarray`, `shopt` and `exec`?
 - Should an open avatar session be allowed to hold the graphics card without a limit?
+
+## Update of 28 December 2026
+
+Branch `softn-0066`, from `main` at `bb7554c7`.
+
+**SoftN v0.0.66 and ZIPP v0.0.56**
+- The hosted runtime, the Agent's engine, both flow engines and their notices are updated. The Agent's SoftN guide and reference are generated from the same SoftN release.
+- SoftN apps can hold the mouse and read gamepads. OAIY's preview now allows both for a SoftN app (`allow-pointer-lock` and `gamepad` in `app/src/preview/preview.ts`, the matching sandbox in `platform/desktop/src-tauri/src/embed.rs`). SoftN gives the mouse only after a click in the app, and Escape takes it back. Web page and 3D previews are unchanged.
+- SoftN renamed its "Vanilla JS" starter to "JavaScript".
+
+**Claude models**
+- AI steps in flows failed on Claude 4.7 and later: every step sent a temperature, which those models refuse. It is now left out for them, in the editor and in the desktop's gateway. If another service refuses the temperature, the step asks once more without it.
+- With no limit set, a Claude answer may use 16,000 tokens (4,096 before in a flow, 1,024 through the gateway). Current models think first, and that counts.
+- The Agent plans for a million tokens on Claude 4.6 and later (5 and later for Haiku) and 200,000 on older ones. A long conversation is therefore shortened later, and each request in it can cost more. A lower context size can be set for each provider.
+
+**Dependencies**
+- `npm audit` reports nothing in `app`, `web`, `platform/ui`, `platform/cli` and `platform/desktop`. `cheerio` is gone from the flow editor: nothing used it.
+- `url` and `cookie` are updated in both desktop lock files.
+- Left alone: `zip` 8.6 comes with `candle-core`, which does not use its unpacking code. `zbus` and `curve25519-dalek` wait for the packages that bring them in.
+
+**Also fixed**
+- A closed Result card in a browser tab showed the address of a picture on the person's own network, and not why it was not loaded. It now says so.
+- 28 browser tests in `web/` had fallen behind the wording of the pages, and some stopped before checking that a visitor's tab sends nothing to their computer. They run again, and it does not.
+
+**Not tested:** real Claude requests, the GPU engines, the installed app, Mac and Linux.
+
+## Draft release notes for 0.1.37
+
+- **Run Neutrino-2 on your computer.** Find it under Engines → Get models. It needs an NVIDIA card with at least 8 GB, or a Mac with Apple silicon.
+- **Use current Claude models in flows.** AI steps no longer fail on Claude 4.7 and later, and the Agent uses their full context window.
+- **Make games with sound, mouse look and gamepads.** The Agent now builds with SoftN v0.0.66 and ZIPP v0.0.56, and the preview allows both.
+- **See and change what starts your flows.** Flows → Run history lists each trigger, with a switch.
+- **Find what went wrong.** "Show step" opens the step that failed, and an imported flow stays restricted until you trust it.
+- **Long Agent work holds together.** It finishes more of what it starts, and Revert and `/undo` ask before removing newer work.
+- **Plugins stay trusted**, restart after a crash and stay off when you turn them off.
+
+**Check your saved flows before running them.** Steps after a loop that used to be skipped now run, including steps that send a message or write a file. Folder Input, Condition, Text Chunker and File Write now follow their saved settings. [What changed, step by step](https://github.com/f2i-com/oaiy.com/blob/v0.1.37/HANDOVER.md#saved-flows-that-answer-differently-now).
+
+The avatar plugin is a separate ZIP that no release has built yet, so it is left out here.
 
 ## Integration and release checks
 

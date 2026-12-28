@@ -17,8 +17,8 @@ The sandbox Worker feature-detects `Engine.prototype.setAppBridge`.
 
 Both paths passed `tests/e2e/run.mjs`: the tunnel on v0.0.21, the bridge on v0.0.22 (11 October 2026), on
 v0.0.23 (13 October 2026), on v0.0.24 (14 October 2026), on v0.0.25 (16 October 2026), on v0.0.26 (18 October
-2026), on v0.0.27 (19 October 2026), on v0.0.29 (23 October 2026), on v0.0.32 (30 October 2026) and on v0.0.33
-(7 November 2026).
+2026), on v0.0.27 (19 October 2026), on v0.0.29 (23 October 2026), on v0.0.32 (30 October 2026), on v0.0.33
+(7 November 2026) and on v0.0.56 (28 December 2026).
 
 SoftN's hosted runtime is another matter: it takes the engine's module from the Agent and binds it with the
 bindings of the ZIPP release it was built with, so the Agent's engine has to be that release's
