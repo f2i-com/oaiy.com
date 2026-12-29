@@ -168,6 +168,32 @@ try {
       await isolated.close();
     }
   });
+  await check('the message box has the keys once the app has started, unless the person went somewhere else meanwhile', async () => {
+    const isolated = await browser.createBrowserContext();
+    try {
+      for (const went of ['', '.term-input', '.new-softn']) {
+        const tab = await isolated.newPage();
+        await tab.setViewport({ width: 1400, height: 900 });
+        // As soon as it is on the page, which is before the app has started.
+        await tab.evaluateOnNewDocument((went) => {
+          if (went) new MutationObserver((_, seen) => {
+            const el = document.querySelector(went);
+            el?.focus();
+            window.wentThere = !!el && document.activeElement === el;
+            if (window.wentThere) seen.disconnect();
+          }).observe(document, { childList: true, subtree: true, attributes: true });
+        }, went);
+        await tab.goto(base, { waitUntil: 'networkidle0' });
+        await new Promise((r) => setTimeout(r, 300));
+        const at = await tab.evaluate(() => ({ is: document.activeElement?.className ?? '', there: window.wentThere }));
+        expect(went ? at.there && at.is.includes(went.slice(1)) : at.is.includes('chat-input'), `went to "${went}": the focus is on "${at.is}" (${at.there})`);
+        await tab.close();
+      }
+    } finally {
+      await isolated.close();
+    }
+  });
+
   const page = await browser.newPage();
   await page.setViewport({ width: 1400, height: 900 });
   page.on('pageerror', (e) => console.log('  [pageerror]', e.message));

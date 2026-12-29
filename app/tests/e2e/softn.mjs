@@ -171,7 +171,7 @@ try {
     // (a game holds the mouse and reads gamepads here as where it is published)
     expect(/allow-pointer-lock/.test(sandbox), `sandbox: ${sandbox}`);
     const allow = await page.$eval('.preview-frame iframe', (f) => f.getAttribute('allow'));
-    expect(allow === 'gamepad', `allow: ${allow}`);
+    expect(allow === 'gamepad; clipboard-write', `allow: ${allow}`);
   });
 
   await check('the app runs its logic: adding a task updates the page', async () => {

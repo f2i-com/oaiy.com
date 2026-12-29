@@ -185,18 +185,41 @@
     return false;
   };
   const clean = (text) => String(text || '').replace(/\s+/g, ' ').trim();
-  const labelOf = (el) => {
-    const aria = el.getAttribute('aria-label');
-    if (aria) return clean(aria);
-    if (el.id) {
-      const label = queryRoot().querySelector(`label[for="${CSS.escape(el.id)}"]`);
-      if (label) return clean(label.textContent);
-    }
-    const wrapping = el.closest('label');
-    if (wrapping) return clean(wrapping.textContent);
-    return clean(el.getAttribute('placeholder') || el.getAttribute('name') || el.getAttribute('title') || '');
+  // A label's own words: a select inside it is not named by its options ("Status OpenPaid"), nor a text area by what it holds.
+  const wordsOf = (label) => {
+    if (!label.querySelector('select, textarea')) return clean(label.textContent);
+    const copy = label.cloneNode(true);
+    for (const control of copy.querySelectorAll('select, textarea')) control.remove();
+    return clean(copy.textContent);
   };
-  const CONTROL = 'button, a[href], input, textarea, select, [role="button"], [role="checkbox"], [role="switch"], [role="tab"], [role="slider"], [contenteditable="true"]';
+  const named = (el) => clean((el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean).map((id) => queryRoot().querySelector(`#${CSS.escape(id)}`)?.textContent || '').join(' '));
+  const labelOf = (el) => {
+    const aria = clean(el.getAttribute('aria-label')) || named(el);
+    if (aria) return aria;
+    const label = (el.id && queryRoot().querySelector(`label[for="${CSS.escape(el.id)}"]`)) || el.closest('label');
+    const words = label ? wordsOf(label) : '';
+    if (words) return words;
+    // (the input of a list that can be typed in is named on the box round it)
+    const box = el.tagName === 'INPUT' ? el.closest(COMBOBOX) : null;
+    const boxed = box ? clean(box.getAttribute('aria-label')) || named(box) : '';
+    if (boxed) return boxed;
+    // A field drawn round its input names the group they are in, not the input (SoftN's `<Field label="Name">`). Where
+    // the group holds more than that one control ("Filters" round a search box and its button), or only says its name
+    // to a screen reader, what the input says of itself comes first.
+    const group = /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || isListbox(el) ? el.closest('[role="group"]') : null;
+    const inside = group ? [...group.querySelectorAll(`${CONTROL}, ${COMBOBOX}`)].filter((c) => c.type !== 'hidden') : [];
+    if (inside.filter((c) => /^(INPUT|TEXTAREA|SELECT)$/.test(c.tagName) || isListbox(c)).length !== 1) return ownName(el);
+    const field = named(group);
+    return (inside.length === 1 && field) || ownName(el) || field || clean(group.getAttribute('aria-label'));
+  };
+  /** What an input says of itself, where nothing labels it. */
+  const ownName = (el) => clean(el.getAttribute('placeholder') || el.getAttribute('name') || el.getAttribute('title') || '');
+  // A select drawn by the app's components, which opens a list of options (SoftN's `<Select>`). One that is typed in is
+  // an input, or has one inside it, and is described as that.
+  const COMBOBOX = '[role="combobox"]:not(input)';
+  const isListbox = (el) => el.matches(COMBOBOX) && !el.isContentEditable && !el.querySelector('input:not([type="hidden"]), textarea, [contenteditable="true"]');
+  const isControl = (el) => el.matches(CONTROL) || isListbox(el);
+  const CONTROL = `button, a[href], input, textarea, select, [role="button"], [role="checkbox"], [role="switch"], [role="tab"], [role="slider"], [contenteditable="true"]`;
   // An element the page listens to clicks on. The web page preview, whose pages run on Zipp, keeps track of each
   // element's listeners. A SoftN app's are React's, which listens at the root itself and keeps an element's handlers
   // with the element (`__reactProps$…`): a `<Text @click=…>` is a span no selector tells from any other, and an app
@@ -244,12 +267,16 @@
       }
       return `[select "${labelOf(el)}" = "${clean(el.selectedOptions[0]?.textContent)}" options: ${options.join(' | ')}]${disabled}`;
     }
+    if (isListbox(el)) return `[select "${labelOf(el)}" = "${clean(el.textContent)}"${el.getAttribute('aria-expanded') === 'true' ? ' (open)' : ''}]${disabled}`;
     if (tag === 'a') return `[link "${clean(el.textContent) || labelOf(el)}"]`;
     if (role === 'checkbox' || role === 'switch') return `[${el.getAttribute('aria-checked') === 'true' ? 'x' : ' '}] ${role} "${clean(el.textContent) || labelOf(el)}"${disabled}`;
     if (role === 'tab') return `[tab "${clean(el.textContent)}"${el.getAttribute('aria-selected') === 'true' ? ' (selected)' : ''}]`;
     if (role === 'slider') return `[slider "${labelOf(el)}" = ${el.getAttribute('aria-valuenow')}]`;
     if (el.isContentEditable) return `[editable "${labelOf(el)}" = "${clean(el.textContent).slice(0, 200)}"]`;
-    return `[button "${clean(el.textContent) || labelOf(el)}"]${disabled}`;
+    // A row of "✕" buttons is told apart by what each is called.
+    const text = clean(el.textContent);
+    const name = clean(el.getAttribute('aria-label'));
+    return `[button "${text || labelOf(el)}"${text && name && name !== text ? ` named "${name}"` : ''}]${disabled}`;
   };
   const describe = () => {
     const lines = [];
@@ -273,10 +300,10 @@
       if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'template') return;
       if (hidden(el)) return;
       if (/^h[1-6]$/.test(tag)) return push(`${'#'.repeat(Number(tag[1]))} ${clean(el.textContent)}`);
-      if (el.matches(CONTROL)) return push(describeControl(el));
+      if (isControl(el)) return push(describeControl(el));
       if (clickable(el)) {
         const text = clean(el.textContent);
-        if (text.length <= 80 && !el.querySelector(CONTROL)) return push(`[clickable "${text || labelOf(el) || tag}"]`);
+        if (text.length <= 80 && ![...el.querySelectorAll(`${CONTROL}, ${COMBOBOX}`)].some(isControl)) return push(`[clickable "${text || labelOf(el) || tag}"]`);
       }
       if (tag === 'img') return push(`[image "${clean(el.getAttribute('alt')) || el.getAttribute('src')?.split('/').pop() || ''}" ${el.naturalWidth}×${el.naturalHeight}]`);
       if (tag === 'canvas') return push(`[canvas ${el.width}×${el.height}]`);
@@ -317,15 +344,20 @@
       const text = clean(el.tagName === 'INPUT' ? el.value || labelOf(el) : el.textContent || labelOf(el));
       const label = labelOf(el);
       // (named as the page's description names it: a field by its label, anything else by its text)
-      shownAs.set(el, /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) ? label || text : text || label);
-      return [el, text.toLowerCase(), label.toLowerCase()];
+      shownAs.set(el, /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || isListbox(el) ? label || text : text || label);
+      return [el, text.toLowerCase(), label.toLowerCase(), ownName(el).toLowerCase()];
     });
-    const exact = texts.filter(([, t, l]) => t === want || l === want).map(([el]) => el);
-    const partial = texts.filter(([, t, l]) => t.includes(want) || l.includes(want)).map(([el]) => el);
+    const called = (is) => texts.filter(([, t, l]) => is(t) || is(l)).map(([el]) => el);
+    const exact = called((name) => name === want);
+    const partial = called((name) => name.includes(want));
     // The innermost of what matches: an element that holds another match is that match's surroundings (a board that
     // takes clicks, with the button asked for inside it).
-    const matched = exact.length ? exact : partial;
-    const list = matched.filter((el) => !matched.some((other) => other !== el && el.contains(other)));
+    // (An input with a label is found by its placeholder or its name too, where nothing is called that.)
+    const matched = exact.length ? exact : partial.length ? partial : texts.filter(([, , , own]) => own && own === want).map(([el]) => el);
+    const inner = matched.filter((el) => !matched.some((other) => other !== el && el.contains(other)));
+    // (a label that belongs to no field takes no click: the control it names does)
+    const live = inner.filter((el) => el.tagName !== 'LABEL' || el.control);
+    const list = live.length ? live : inner;
     const at = Math.max(1, Math.floor(Number(nth)) || 1);
     // (one match and an "nth" past it: that one. A model counts the page's lines or its controls, where nth counts
     // what matches, and was told nothing matched a button that was there)
@@ -351,6 +383,65 @@
     el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
     el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
   };
+  /** A click as a person's: the pointer's and the mouse's own events come before it. */
+  const press = (el) => {
+    for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) el.dispatchEvent(new (type.startsWith('pointer') ? PointerEvent : MouseEvent)(type, { bubbles: true, cancelable: true, composed: true }));
+    el.click();
+  };
+  /** Choose in a select the app's components draw: open it, and press the options asked for. */
+  const chooseIn = async (el, value) => {
+    const name = labelOf(el);
+    const isOff = (what) => what.getAttribute('aria-disabled') === 'true' || what.disabled === true;
+    const lists = () => [...queryRoot().querySelectorAll('[role="listbox"]')].filter((l) => !hidden(l));
+    const before = lists();
+    if (el.getAttribute('aria-expanded') !== 'true') press(el);
+    let list = null;
+    for (let i = 0; i < 20 && !list; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const own = el.getAttribute('aria-controls') || el.getAttribute('aria-owns');
+      list = lists().find((l) => l.id === own) || lists().find((l) => !before.includes(l)) || (el.getAttribute('aria-expanded') === 'true' && lists()[0]) || null;
+    }
+    if (!list) throw new Error(`"${name}" did not open: ${isOff(el) ? 'it is disabled' : 'it shows no options'}`);
+    const options = () => [...list.querySelectorAll('[role="option"]')];
+    const many = list.getAttribute('aria-multiselectable') === 'true';
+    const wanted = Array.isArray(value) ? value : [value];
+    // (closed again, with a moment for the page to do it before it is described)
+    const shut = async () => {
+      for (let i = 0; i < 10 && el.getAttribute('aria-expanded') === 'true'; i++) await new Promise((resolve) => setTimeout(resolve, 40));
+    };
+    const close = async () => {
+      if (el.getAttribute('aria-expanded') !== 'true') return;
+      press(el);
+      await shut();
+    };
+    const texts = options().map((o) => clean(o.textContent));
+    const refuse = async (why) => {
+      await close();
+      throw new Error(why);
+    };
+    const the = `its options: ${texts.join(' | ')}`;
+    if (value === undefined || value === null) await refuse(`"${name}" was opened, and nothing chosen: give "value" one of ${the}`);
+    if (!many && wanted.length !== 1) await refuse(`"${name}" takes one choice: give "value" one option, not a list of ${wanted.length}`);
+    for (const v of wanted) {
+      const option = options().find((o) => clean(o.textContent).toLowerCase() === clean(String(v)).toLowerCase());
+      if (!option) await refuse(`"${name}" has no option "${v}"; ${the}`);
+      if (isOff(option)) await refuse(`"${name}" does not let "${v}" be chosen: it is disabled; ${the}`);
+    }
+    const want = wanted.map((v) => clean(String(v)).toLowerCase());
+    // (Each press may draw the list again: its options are looked up afresh.)
+    for (const text of texts) {
+      const option = options().find((o) => clean(o.textContent) === text);
+      const on = want.includes(text.toLowerCase());
+      if (!option || (many ? (option.getAttribute('aria-selected') === 'true') === on : !on)) continue;
+      press(option);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      if (!many) break;
+    }
+    // (one that takes a single choice closes by itself: pressed before it had, it would open again)
+    if (!many) await shut();
+    await close();
+    return wanted.length ? `chose ${texts.filter((t) => want.includes(t.toLowerCase())).map((t) => `"${t}"`).join(', ')} in "${name}"` : `chose nothing in "${name}"`;
+  };
   const act = async (action) => {
     // `times`: the click or the key press again and again (50 at most), a moment between them for the page to
     // take each; a list of the same action over and over is what a model without it writes, and may not stop writing.
@@ -358,12 +449,11 @@
     const again = times > 1 ? ` ${times} times` : '';
     const moment = () => new Promise((resolve) => setTimeout(resolve, 40));
     if (typeof action.click === 'string') {
-      const el = find(action.click, `${CONTROL}, label, [onclick], [tabindex]`, action.nth, true);
+      const el = find(action.click, `${CONTROL}, ${COMBOBOX}, label, [onclick], [tabindex]`, action.nth, true);
       el.scrollIntoView?.({ block: 'center' });
       for (let i = 0; i < times; i++) {
         if (i) await moment();
-        for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) el.dispatchEvent(new (type.startsWith('pointer') ? PointerEvent : MouseEvent)(type, { bubbles: true, cancelable: true, composed: true }));
-        el.click();
+        press(el);
       }
       return `clicked ${describeControl(el) || `"${action.click}"`}${again}`;
     }
@@ -377,7 +467,8 @@
       return `filled "${labelOf(el) || action.fill}" with "${action.value ?? ''}"`;
     }
     if (typeof action.select === 'string') {
-      const el = find(action.select, 'select', action.nth);
+      const el = find(action.select, `select, ${COMBOBOX}`, action.nth);
+      if (el.tagName !== 'SELECT') return chooseIn(el, action.value);
       const optionFor = (value) => {
         const option = [...el.options].find((o) => clean(o.textContent).toLowerCase() === String(value).toLowerCase() || o.value === String(value));
         if (!option) throw new Error(`"${labelOf(el)}" has no option "${value}"; its options: ${[...el.options].map((o) => clean(o.textContent)).join(' | ')}`);

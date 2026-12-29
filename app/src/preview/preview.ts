@@ -1421,8 +1421,9 @@ export class Preview {
 
     // A game holds the mouse and reads gamepads in the preview as it does where it is published. SoftN's runtime, whose
     // page this is, lets an app have the mouse only just after a click in it, until Escape, and gamepads only while the
-    // person is using it. Without these two words the browser refuses both and says so nowhere the person looks.
-    const frame = this.newFrame('SoftN app preview', `${import.meta.env.BASE_URL}softn/index.html?${web ? 'format=web&' : ''}v=${generation}`, 'allow-scripts allow-forms allow-modals allow-pointer-lock', 'gamepad');
+    // person is using it. A Copy button works too: SoftN copies only from a click or a key press in the app. Without these
+    // words the browser refuses each and says so nowhere the person looks.
+    const frame = this.newFrame('SoftN app preview', `${import.meta.env.BASE_URL}softn/index.html?${web ? 'format=web&' : ''}v=${generation}`, 'allow-scripts allow-forms allow-modals allow-pointer-lock', 'gamepad; clipboard-write');
     const errors: string[] = [];
     const warnings: string[] = [];
     this.frame = frame;

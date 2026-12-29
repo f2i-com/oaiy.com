@@ -4,6 +4,8 @@
 
 **28 December 2026:** SoftN v0.0.66, ZIPP v0.0.56, fixes for current Claude models, checks on what the phone agent asks for and dependency updates. See [the update](#update-of-28-december-2026) and [draft notes for 0.1.37](#draft-release-notes-for-0137).
 
+**29 December 2026:** SoftN v0.0.67, a Low VRAM voice for calls, calls closer to full duplex, and checks for the web apps the Agent builds. See [the update](#update-of-29-december-2026). Not released yet: the next SoftN version comes first.
+
 **Before running saved flows**, review [the changes in saved flows](#saved-flows-that-answer-differently-now). In particular, steps after a loop that used to be skipped can now send messages or write files. Check those steps before running a flow with real data.
 
 | Branch | Starts from | What is on it |
@@ -130,6 +132,45 @@ After those runs only documents changed: this file and one paragraph of `docs/AG
 - Are triggers for a time of day wanted? There are none.
 - Should the shell get `mapfile`, `readarray`, `shopt` and `exec`?
 - Should an open avatar session be allowed to hold the graphics card without a limit?
+
+## Update of 29 December 2026
+
+On `main` after 0.1.37, not released.
+
+**SoftN v0.0.67, ZIPP v0.0.57 and XDB v0.1.8**
+- The Agent's runtime, guide and examples come from this release. Web apps can print, and their mail and phone links reach OAIY's link bar.
+
+**Low VRAM voice** ([how it works](platform/desktop/docs/lightweight-voice.md))
+- Services → OAIY Voice names the two lightweight engines as the Low VRAM option: about 17 MB of models, on WebGPU or on the CPU alone. Aokie's calls use them as they use Standard.
+- They run STT 1.3.0 and TTS 1.9.1. An existing installation keeps working offline with the files it has; **Reinstall** fetches the new ones.
+- In CPU mode, short words are recognised faster (612 test clips: 928 to 263 ms at the 90th percentile). A long reply starts with its first sentence, and work nobody waits for any more is dropped.
+
+**Calls closer to full duplex, with every engine** ([taking turns](docs/CALLS.md#taking-turns))
+- The caller's words are heard while they still say them. "Stop" or "wait" stops the reply at once; "yeah, sure" is talked over.
+- A quick "no", "yes" or "stop" is heard. Anything with under 200 ms of voice used to be thrown away as a noise.
+- What the caller says over the AI goes on a pad. The AI reads it with their next words, or answers it when they say nothing more.
+- When speech recognition fails twice, the AI asks the caller to say it again instead of leaving them waiting.
+
+**Apps the Agent builds** (`app/src/softn/webHabits.ts`, `app/tests/e2e/webapps.mjs`)
+- A Copy button in an app works in the preview. It could not before: the preview did not pass the browser's permission on.
+- `softn_check` names code that SoftN's web runtime quietly ignores or refuses, with what to write instead. The guide lists the same. Where the code leaves a doubt it says nothing, as a wrong warning would have the Agent change code that works.
+- It also says when a page shows nothing. That used to read as "rendered without reported errors".
+- The Agent can fill SoftN's `<Field>` inputs, choose in its `<Select>`, and tell icon buttons apart by their names. A choice that was not made (no value given, a disabled option) is said to be that.
+- In the preview of a plain web page, copying is refused as a browser refuses it. It used to throw an internal error.
+
+**The Agent's start-up**
+- When the page starts slowly, it no longer moves the cursor to the message box if the person has clicked or typed somewhere else meanwhile.
+
+**For the next SoftN version**, found while testing. `webapps.mjs` fails on a line when one of these starts to work, so the warning can then go:
+- `window.onload`, `<body onload>`, and the window's `onresize`, `onscroll`, key, mouse and pointer handlers are never called. `window.onerror`, `onhashchange`, `onpopstate` and the `document.on…` ones are.
+- A promise that rejects as the app starts (`load();` at the end of a script) is reported nowhere, and the app's own `unhandledrejection` listener does not hear it. One in a click handler or a timer is reported. This one matters most: such an app stays empty with no error.
+- `Intl` says it supports `en-AU` and `en-GB` but formats as US English: 1 February 2027 is 2/1/2027.
+- `navigator.clipboard.writeText()` is refused in web apps, where `softn.device.clipboardWrite()` works.
+- `confirm()`'s message suggests a `<Confirm>` component, which a web app does not have.
+- `crypto.subtle` and `showPopover()` are missing. Element sizes are 0 until the first drawing.
+- `<Field label>` names a group and not its input, so a screen reader may not announce the input's name.
+
+**Not tested:** a real phone call, the WebGPU mode of the lightweight engines on a graphics card, and the installed app.
 
 ## Update of 28 December 2026
 

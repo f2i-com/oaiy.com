@@ -706,6 +706,11 @@ section('working on the canvas');
   const seen = (locator, ms = 6000) => soon(locator.first().waitFor({ state: 'visible', timeout: ms }));
   const gone = (locator, ms = 6000) => soon(locator.first().waitFor({ state: 'hidden', timeout: ms }));
   const counts = (n) => soon(page.waitForFunction((k) => document.querySelectorAll('.react-flow__node').length === k, n, { timeout: 4000 }));
+  /** Keys as a person's hands bring them: once the focus of what just went (a step, a menu, a dialog) is the builder's, a frame later. */
+  const press = async (combination) => {
+    await soon(page.waitForFunction(() => document.activeElement && document.activeElement !== document.body, null, { timeout: 2000 }));
+    await page.keyboard.press(combination);
+  };
   /** Clicks a step by its card's head, so no field of it takes the keys. */
   const pick = (id, options = {}) => node(id).locator('.oaiy-node-head, .oaiy-node-kind').first().click(options);
   await nodes.first().waitFor();
@@ -736,7 +741,7 @@ section('working on the canvas');
   await chip.click();
   await asks.getByRole('button', { name: 'Trust this flow' }).click();
   ok('trusted, the mark is gone', await gone(chip));
-  await page.keyboard.press('Control+Enter');
+  await press('Control+Enter');
   ok('and the editor has the keys at once', await seen(run));
   await page.keyboard.press('Escape');
   await gone(run);
@@ -750,12 +755,12 @@ section('working on the canvas');
   await pick('blk');
   await page.keyboard.press('Delete');
   ok('Delete takes the step', await counts(2));
-  await page.keyboard.press('Control+z');
+  await press('Control+z');
   ok('and Ctrl+Z, at once, gives it back', await counts(3));
   await pick('blk');
   await page.keyboard.press('Control+d');
   ok('Ctrl+D duplicates it', await counts(4));
-  await page.keyboard.press('Control+z');
+  await press('Control+z');
   ok('and is undone like any edit', await counts(3));
 
   // the menu on a step is the step's
@@ -764,18 +769,18 @@ section('working on the canvas');
   ok('a right click on a step selects it and opens its menu', await seen(menu) && (await node('who').getAttribute('class')).includes('selected'));
   await menu.getByText('Duplicate', { exact: true }).click();
   ok('Duplicate from it', await counts(4));
-  await page.keyboard.press('Control+z');
+  await press('Control+z');
   await counts(3);
   await pick('who', { button: 'right' });
   await menu.getByText('Delete', { exact: true }).first().click();
   ok('Delete from it', await counts(2));
-  await page.keyboard.press('Control+z');
+  await press('Control+z');
   ok('and Ctrl+Z after a menu', await counts(3));
   await pick('blk');
   await page.locator('.oaiy-tool', { hasText: 'Properties' }).click();
   await page.getByRole('button', { name: 'Delete this node' }).click();
   ok('one step can be deleted without a keyboard, from its Properties', await counts(2));
-  await page.keyboard.press('Control+z');
+  await press('Control+z');
   await counts(3);
 
   // the map: its own button is over it, and takes the click

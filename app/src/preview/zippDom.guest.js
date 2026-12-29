@@ -616,6 +616,20 @@ var document = __host('document');
     });
   });
 })();
+// The clipboard: the preview is not given the person's. A page is told so as a browser tells it, by a promise that is
+// refused (the engine's own clipboard asks for a host this frame has not, and threw "__zippHostCall is not defined").
+(function () {
+  var refused = function () {
+    var e = new Error('Copying is not available in this preview. It works where the page is published, from a click.');
+    e.name = 'NotAllowedError';
+    return Promise.reject(e);
+  };
+  try {
+    __defineProp(navigator, 'clipboard', { value: { writeText: refused, readText: refused, write: refused, read: refused }, configurable: true });
+  } catch (e) {
+    // The engine's own is kept.
+  }
+})();
 var __setTimeout = window.setTimeout;
 var parent = window;
 var top = window;

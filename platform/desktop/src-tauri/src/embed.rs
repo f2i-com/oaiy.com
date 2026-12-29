@@ -1984,7 +1984,8 @@ mod tests {
     fn a_preview_is_allowed_by_its_answer_what_the_agents_frame_allows_it() {
         // `this.newFrame(title, `${import.meta.env.BASE_URL}<folder>/index.html?…`, '<flags>', '<allow>')` in the Agent: the
         // frame's attribute and the answer's directive are both applied, so a flag only one of them had would be lost.
-        // (`<allow>` is the frame's alone, and only SoftN's has one.)
+        // (`<allow>` is the frame's alone, and only SoftN's has one: its runtime gives an app gamepads while the person
+        // uses it, and the clipboard, to write only, from a click or a key press in the app.)
         let agent = include_str!("../../../../app/src/preview/preview.ts");
         let mut framed = 0;
         for line in agent.lines().filter(|l| l.contains("this.newFrame(")) {
@@ -1998,7 +1999,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("the frame's sandbox is not said in {line}"));
             assert_eq!(preview_sandbox(&format!("/{folder}/index.html")), Some(format!("sandbox {flags}").as_str()), "{folder}");
             assert!(!flags.contains("allow-same-origin"), "{folder}: the Agent's frame is opaque");
-            assert_eq!(line.contains(", 'gamepad');"), folder == "softn", "{folder}: only a SoftN app is allowed more than its sandbox says");
+            assert_eq!(line.contains(", 'gamepad; clipboard-write');"), folder == "softn", "{folder}: only a SoftN app is allowed more than its sandbox says");
             framed += 1;
         }
         assert_eq!(framed, 3, "the web page preview, the 3D model viewer and the SoftN preview");

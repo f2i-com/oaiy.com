@@ -1212,7 +1212,7 @@ export const TOOLS: ToolSpec[] = [
   },
   {
     name: 'sqlite_query',
-    description: 'Run a read-only SQL query (SELECT, WITH, EXPLAIN, PRAGMA, VALUES) against a SoftN app\'s XDB SQLite database and return columns and rows.',
+    description: 'Run a read-only SQL query (SELECT, WITH, EXPLAIN, PRAGMA, VALUES) against a SoftN app\'s XDB SQLite database in the project (its file or seeds) and return columns and rows. The running preview has its own copy: see what was entered there with softn_inspect.',
     parameters: {
       type: 'object',
       required: ['sql'],
@@ -3427,6 +3427,21 @@ function looksUpElements(vfs: Vfs, root: string): boolean {
   return appFiles(vfs, root).some(([path, data]) => /\.(js|logic|html)$/.test(path) && /getElementById\(|querySelector(All)?\(/.test(decoder.decode(data)));
 }
 
+/** What the preview's bridge (scripts/softn-bridge/bot-bridge.js) says of an empty page. */
+const PAGE_SHOWS_NOTHING = '(the page shows nothing)';
+
+/** Whether the app in the preview shows no text, control or picture, now and again a moment later. */
+async function showsNothing(ctx: ToolContext, root: string): Promise<boolean> {
+  for (const wait of [0, 800]) {
+    if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
+    ctx.signal?.throwIfAborted();
+    const report = await ctx.preview!.inspect({ kind: 'app', root }, ctx.signal).catch(() => null);
+    ctx.signal?.throwIfAborted();
+    if (!report?.ok || report.page.trim() !== PAGE_SHOWS_NOTHING) return false;
+  }
+  return true;
+}
+
 export async function checkApp(ctx: ToolContext, root: string): Promise<{ ok: boolean; text: string; signature: string }> {
   const dbFindings = isWebApp(ctx.vfs, root)
     ? await validateAppDatabases(ctx.vfs, root, ctx.signal).catch((err) => {
@@ -3451,6 +3466,8 @@ export async function checkApp(ctx: ToolContext, root: string): Promise<{ ok: bo
     problems.push(...result.errors);
     lines.push(result.ok ? 'Render: the app loaded and rendered without reported errors (the user sees it in the preview).' : `Render errors:\n${result.errors.map((e) => `- ${e}`).join('\n')}`);
     // (the frame kept the last version that started: what the page tools see is that one, not the files as they are now)
+    // A page that shows nothing has "rendered without errors" too. One that loads something first is given a moment.
+    if (result.ok && (await showsNothing(ctx, root))) lines.push('But the page has no text, control or picture on it. Unless it is meant to look like that, look for code that never ran (an event that does not come, an element it did not find) before you say the app works.');
     if (result.kept) lines.push('The preview still shows the last version that worked, because this one does not start: softn_inspect, softn_interact and preview_screenshot see that older version until the errors above are fixed.');
     if (!result.ok && !isWebApp(ctx.vfs, root) && result.errors.some((e) => /of null|is null|of undefined/.test(e)) && looksUpElements(ctx.vfs, root)) lines.push(ELEMENTS_HINT);
     if (result.warnings?.length) lines.push(`Warnings while it loaded (often a handler or name the logic does not define):\n${[...new Set(result.warnings)].slice(0, 8).map((w) => `- ${w}`).join('\n')}`);

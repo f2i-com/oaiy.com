@@ -23,6 +23,7 @@ import webGuide from './web-starters.md?raw';
 import { NetGate } from '../gate/netgate';
 import { SandboxHost } from '../sandbox/host';
 import { runInSandbox } from '../sandbox/runner';
+import { givesAll, pageGivesAll, pageHabits, scriptHabits } from './webHabits';
 
 export interface SoftnManifest {
   name?: unknown;
@@ -865,13 +866,22 @@ export function checkProject(vfs: Vfs, root = ''): Finding[] {
         }
       }
     }
+    const runtimeVue = present.has('vendor/vue.js');
+    // (The app's own code: a library's is as its authors wrote it, and is not the agent's to change.)
+    const ownCode = (path: string, bytes: Uint8Array): boolean =>
+      /\.(?:m?[jt]s|html?)$/i.test(path) && !/^(?:server|backend|private|__softn_generated__)\/|(?:^|\/)(?:vendors?|node_modules)\/|\.min\.m?js$/i.test(path) && bytes.byteLength <= 300_000;
+    const given = [...files].filter(([path, bytes]) => ownCode(path, bytes)).flatMap(([path]) => (/\.html?$/i.test(path) ? pageGivesAll : givesAll)(vfs.readText(inApp(root, path))));
     for (const [path, bytes] of files) {
       if (/\.(?:db|sqlite|sqlite3)$/i.test(path) && bytes.byteLength > 0 && !isSqliteHeader(bytes)) {
         err(path, 'Not a valid SQLite 3 database file (missing SQLite format 3 header).');
       }
       if (/^(?:server|backend|private|__softn_generated__)\//i.test(path)) continue;
       if (/\.(jsx|vue)$/i.test(path) && !present.has(`__softn_generated__/${path}.js`)) {
-        err(path, 'This component needs its prepared JavaScript module. Export it from SoftN Studio or Builder, or use a local JavaScript module.');
+        err(path, 'This component needs its prepared JavaScript module. Export it from SoftN Studio or Builder, or write it as a .js module (React.createElement for JSX, h(…) for a Vue template).');
+      }
+      if (ownCode(path, bytes)) {
+        const text = vfs.readText(inApp(root, path));
+        for (const { line, message } of /\.html?$/i.test(path) ? pageHabits(text, runtimeVue, given) : scriptHabits(text, runtimeVue, given)) warn(path, `line ${line}: ${message}`);
       }
       if (/\.html?$/i.test(path)) {
         for (const src of pageLogicSources(vfs.readText(inApp(root, path)))) {

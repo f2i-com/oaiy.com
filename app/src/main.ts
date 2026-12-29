@@ -4453,7 +4453,9 @@ With that done, Settings → Images, video and audio → Find OAIY sets it up.`)
     // Not when the person just agreed to leave (chose Reload for an update, which asked them, pwa/leaveGuard.ts).
     if ((controller || project.dirty || (frontDesk && frontDesk.dirty)) && !agreedToLeave()) e.preventDefault();
   });
-  chat.focusForTyping();
+  // The message box is ready to type in, unless the person is somewhere already: on a slow start they have pressed or
+  // typed something before this, and the keys they press next are meant for that.
+  if (!document.activeElement || document.activeElement === document.body) chat.focusForTyping();
   // The SoftN reference loads on first use; fetch it now so it is cached for offline use.
   (window.requestIdleCallback ?? ((f: () => void) => setTimeout(f, 3000)))(() => warmKnowledge());
 }

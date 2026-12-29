@@ -276,6 +276,12 @@ await check('errors and files that did not load are reported, and later scripts 
   expect(shown.content.includes('second script still runs'), shown.content);
 });
 
+await check("a Copy button's page is told that the preview does not copy, as a browser tells it, and carries on", async () => {
+  await write({ 'copy/index.html': '<!doctype html><html><body><button id="b">Copy</button><p id="p"></p><script>document.getElementById("b").onclick = function () { navigator.clipboard.writeText("x").then(function () { document.getElementById("p").textContent = "Copied"; }, function (e) { document.getElementById("p").textContent = e.name + ": select it instead"; }); };</script></body></html>' });
+  const used = await tool('page_interact', { path: 'copy/index.html', actions: [{ click: 'Copy' }, { wait: 200 }] });
+  expect(!used.isError && used.content.includes('NotAllowedError: select it instead'), used.content);
+});
+
 await check('an endless loop is stopped and said so; the page is still shown', async () => {
   const started = Date.now();
   const result = await tool('page_check', { path: 'loop' });
