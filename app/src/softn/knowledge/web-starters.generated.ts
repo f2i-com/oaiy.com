@@ -1,4 +1,4 @@
-// Copied by scripts/generate-softn-knowledge.mjs from softn.com (packages/@softn/editor-shared/src/starters and apps/softn-site/public/examples at b5c62675ed6c),
+// Copied by scripts/generate-softn-knowledge.mjs from softn.com (packages/@softn/editor-shared/src/starters and apps/softn-site/public/examples at d8dded20caf1),
 // Copyright f2i-com, Apache License 2.0. Do not edit by hand.
 
 import type { SoftnExample } from './examples.generated';
