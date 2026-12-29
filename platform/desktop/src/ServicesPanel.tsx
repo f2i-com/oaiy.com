@@ -716,10 +716,13 @@ function voiceHelp({ status, voiceBackend, voiceDevices, installed }: ServiceSna
   }
   if (voiceBackend === 'cpu') {
     return installed
-      ? 'This mode keeps GPU memory free. Choose Standard to use saved clips again.'
+      ? 'This engine uses no graphics memory. Choose Standard to use saved clips again.'
       : 'Install downloads verified models from stt.computer and tts.computer on GitHub. Requires Node 22 or later, available from Overview.';
   }
-  return 'Both lightweight options use Serena for English speech. Switching keeps your saved clips and installed models.';
+  if (status === 'errored') {
+    return 'Standard needs a graphics card with a few GB of free memory. On a smaller card, or none, choose a Low VRAM engine: calls work the same way.';
+  }
+  return 'Little graphics memory? Choose a Low VRAM engine. Calls work the same way, in English with the Serena voice, and the card stays free for your chat model. Switching keeps your saved clips and installed models.';
 }
 
 function ServiceCard({
@@ -821,15 +824,15 @@ function ServiceCard({
               <div>
                 <label>
                   <input type="radio" name="voice-backend" checked={service.voiceBackend === 'standard'} onChange={() => onVoiceBackend('standard')} />
-                  <span>Standard<small>GPU · Custom clips</small></span>
+                  <span>Standard<small>GPU · Your own voice clips</small></span>
                 </label>
                 <label>
                   <input type="radio" name="voice-backend" checked={service.voiceBackend === 'cpu'} onChange={() => onVoiceBackend('cpu')} />
-                  <span>Lightweight CPU<small>17 MB · Serena</small></span>
+                  <span>Lightweight CPU<small>Low VRAM: uses none · 17 MB</small></span>
                 </label>
                 <label>
                   <input type="radio" name="voice-backend" checked={service.voiceBackend === 'webgpu'} onChange={() => onVoiceBackend('webgpu')} />
-                  <span>Lightweight WebGPU<small>Automatic CPU fallback</small></span>
+                  <span>Lightweight WebGPU<small>Low VRAM · Automatic CPU fallback</small></span>
                 </label>
               </div>
               {service.voiceBackend === 'webgpu' && service.status === 'running' && <VoiceDevices devices={service.voiceDevices} />}

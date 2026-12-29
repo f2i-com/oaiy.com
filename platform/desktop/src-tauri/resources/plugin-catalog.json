@@ -6,7 +6,7 @@
       "name": "AI Receptionist",
       "plugin": "Aokie Phone Bridge",
       "publisher": "Aokie",
-      "description": "Pair your business phone with OAIY to handle calls, texts and booking requests. Choose Standard voice or use lightweight English speech with WebGPU and automatic CPU fallback.",
+      "description": "Pair your business phone with OAIY to handle calls, texts and booking requests. Choose Standard voice, or a Low VRAM engine (lightweight English speech on WebGPU or the CPU) for computers with little graphics memory.",
       "provides": ["phone", "calendar"],
       "needs": "A supported dedicated USB Bluetooth adapter and your phone.",
       "source": {

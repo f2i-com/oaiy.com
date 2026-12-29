@@ -106,6 +106,9 @@ describe('Voice engine selection', () => {
     listMock.mockResolvedValueOnce(voice('standard')).mockResolvedValue(voice('cpu'));
     await mount();
     expect(options()[0].checked).toBe(true);
+    // Found by what it is for, not only by its name.
+    expect(Array.from(options(), (o) => o.closest('label')!.textContent).map((label) => label!.includes('Low VRAM'))).toEqual([false, true, true]);
+    expect(host.querySelector('#voice-backend-help')?.textContent).toContain('Choose a Low VRAM engine');
     await act(async () => options()[1].click());
     expect(backendMock).toHaveBeenCalledWith('cpu');
     expect(options()[1].checked).toBe(true);
@@ -115,6 +118,12 @@ describe('Voice engine selection', () => {
     expect(text()).toContain('Install');
     await act(async () => options()[0].click());
     expect(backendMock).toHaveBeenLastCalledWith('standard');
+  });
+
+  it('says what to do when Standard does not start on this graphics card', async () => {
+    listMock.mockResolvedValue(voice('standard', 'errored'));
+    await mount();
+    expect(host.querySelector('#voice-backend-help')?.textContent).toMatch(/On a smaller card, or none, choose a Low VRAM engine/);
   });
 
   it('offers WebGPU independently of the CUDA picker and lets the user choose CPU instead', async () => {

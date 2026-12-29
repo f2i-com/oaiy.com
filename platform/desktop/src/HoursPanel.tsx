@@ -753,7 +753,7 @@ export function CallVoice({ phonePage, onOpenServices }: {
         <div className="voice-preset-name">
           <AudioLines size={18} aria-hidden />
           <strong>{preset}</strong>
-          <span>English · {engine?.remote ? 'Paired computer' : engine?.backend === 'webgpu' ? 'Lightweight WebGPU' : 'Lightweight CPU'}</span>
+          <span>English · {engine?.remote ? 'Paired computer' : engine?.backend === 'webgpu' ? 'Lightweight WebGPU · Low VRAM' : 'Lightweight CPU · Low VRAM'}</span>
         </div>
         {engine?.backend === 'webgpu' && engine.status === 'running' && <VoiceDevices devices={engine.devices} />}
         <p className="form-hint">

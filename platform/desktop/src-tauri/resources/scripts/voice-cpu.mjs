@@ -14,6 +14,17 @@ const sttModel = 'conformer-small-en';
 const ttsModel = 'tts.computer-neural';
 const rate = 24000;
 
+// The short words of a conversation, said alone, are the hardest to hear: with
+// nothing around them the recogniser tries eight more ways, up to a second or
+// two, and a caller's "yeah" over a reply waits for it. Told to expect them it
+// settles at once (typically 0.1 s). Words that sound like others a caller may
+// say ("right" and "wait", "great" and "three") are left out on purpose.
+const expected = ['okay', 'yeah', 'yep', 'yup', 'oh', 'mhm', 'mm', 'hmm', 'uhhuh', 'um', 'uh', 'wait', 'stop',
+  'no', 'hello', 'hang', 'hold', 'sorry', 'actually', 'what', 'excuse'];
+// An expected word heard less surely than this may be another one ("stop" on a
+// noisy line): the recording is heard again without the list.
+const unsure = 0.1;
+
 async function engine(dir, kind) {
   const stt = kind === 'stt';
   const bytes = await asset(dir, assets[stt ? 0 : 1], false, true);
@@ -29,12 +40,19 @@ async function engine(dir, kind) {
     return result;
   };
   if (stt) {
-    const handle = check(w.stt_new(0, 0, 0, 0));
-    return wav => {
+    const plain = check(w.stt_new(0, 0, 0, 0));
+    const told = check(w.stt_new(0, 0, 0, 0));
+    check(w.stt_set_word_hints(told, ...put(Buffer.from(JSON.stringify(expected)))));
+    const hear = (handle, wav) => {
       check(w.stt_transcribe_wav(handle, ...put(wav)));
-      const { text } = JSON.parse(take('stt_json').toString('utf8'));
-      if (typeof text !== 'string') throw new Error('Invalid transcript');
-      return text;
+      const heard = JSON.parse(take('stt_json').toString('utf8'));
+      if (typeof heard.text !== 'string') throw new Error('Invalid transcript');
+      return heard;
+    };
+    return wav => {
+      const heard = hear(told, wav);
+      const doubtful = heard.words?.some(({ word, confidence }) => confidence < unsure && expected.includes(word));
+      return (doubtful ? hear(plain, wav) : heard).text;
     };
   }
   const handle = check(w.tts_new(...put(Buffer.from(JSON.stringify('female')))));
@@ -49,20 +67,38 @@ async function engine(dir, kind) {
   };
 }
 
+// The recogniser spells by sound: "o okay great", "o k", "m mm", "uhhuh". Write
+// these as people do. A call goes on over an "okay" or "mm-hmm", and OAIY, the
+// phone plugin and the transcript all know them by their usual spelling.
+function spelled(text) {
+  if (/^m+(?: m+)+$/.test(text)) return 'mm-hmm';
+  return text.replace(/\bo o?k(?:ay)?\b/g, 'okay').replace(/\b(?:uhhuh|uh huh)(?: huh)?\b/g, 'uh-huh');
+}
+
 // Serialize each model's requests. A GPU device loss, hung shader or even a
 // native driver crash must leave the HTTP service and the other model alive.
 // Keep the first input queued until we have a complete result so CPU can
 // replay it exactly once without repeating audio already sent to a caller.
+// What waits behind it is let go when its asker is (a caller who spoke on, a
+// reply they cut off): on a slow computer it would hold up what is wanted now.
 async function lane(dir, kind, webgpu) {
   const pending = [];
   let current, timer, ready = false, started;
   const initialized = new Promise(resolve => { started = resolve; });
   const state = {
     device: webgpu ? 'webgpu' : 'cpu',
-    run(input) {
+    run(input, gone) {
       return new Promise((resolve, reject) => {
-        if (pending.length >= 4) return reject(failure(503, 'Speech engine busy'));
-        pending.push({ input, resolve, reject });
+        if (gone.aborted) return reject(failure(499, 'No longer wanted'));
+        if (pending.length >= 8) return reject(failure(503, 'Speech engine busy'));
+        const job = { input, resolve, reject };
+        gone.addEventListener('abort', () => {
+          const at = pending.indexOf(job);
+          if (at < 1) return;
+          pending.splice(at, 1);
+          reject(failure(499, 'No longer wanted'));
+        }, { once: true });
+        pending.push(job);
         if (pending.length === 1) dispatch();
       });
     },
@@ -194,9 +230,16 @@ function wavHeader(length) {
 
 // Bound the synthesis work left when a caller interrupts. Strip script controls
 // such as extended pauses from user/agent text before handing it to the synth.
+// The first sentence goes on its own, to be heard while the rest is made (not
+// at the dot of "Dr." or "p.m.").
 function* phrases(text) {
   let line = text.replace(/\[[^\]]*\]/g, ' ').replace(/\s+/g, ' ').trim();
   if (!line) throw failure(400, 'Supply words to speak');
+  const opening = /^.{20,235}?[a-z]{4}[.?!](?= [A-Z])/.exec(line)?.[0];
+  if (opening) {
+    yield opening;
+    line = line.slice(opening.length).trimStart();
+  }
   while (line.length > 240) {
     const first = line.slice(0, 240);
     const end = Math.max(first.lastIndexOf('. '), first.lastIndexOf('? '), first.lastIndexOf('! '));
@@ -211,6 +254,9 @@ async function serve(dir, port, webgpu) {
   const [stt, tts] = await Promise.all([lane(dir, 'stt', webgpu), lane(dir, 'tts', webgpu)]);
   let greeting;
   const server = createServer({ requestTimeout: 30000 }, async (req, res) => {
+    // The asker went away: what it still waits for is not made.
+    const gone = new AbortController();
+    res.once('close', () => gone.abort());
     function json(value, status = 200) {
       res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       res.end(JSON.stringify(value));
@@ -243,7 +289,7 @@ async function serve(dir, port, webgpu) {
           if (!isRecording(wav)) {
             throw failure(400, 'Send a 16 kHz mono 16-bit WAV');
           }
-          const text = await stt.run(wav);
+          const text = spelled(await stt.run(wav, gone.signal));
           if (format === 'text') return res.end(text);
           return json({ text });
         }
@@ -258,7 +304,7 @@ async function serve(dir, port, webgpu) {
           const cached = greeting?.input === input;
           for (const part of cached ? [input] : phrases(input)) {
             if (res.destroyed) return;
-            const pcm = cached ? greeting.pcm : await tts.run(part);
+            const pcm = cached ? greeting.pcm : await tts.run(part, gone.signal);
             if (res.destroyed) return;
             if (stream) {
               if (!res.headersSent) res.writeHead(200, { 'content-type': 'audio/pcm', 'x-sample-rate': rate });

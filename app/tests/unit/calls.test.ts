@@ -920,6 +920,120 @@ describe('a phone call answered by the agent', () => {
     expect(fake.bodies).toHaveLength(1);
   });
 
+  // What the desktop tells of a call: a line of ours played, and words of theirs over it (the call began just now).
+  const line = (callId: string, text: string, startMs: number, endMs: number) => ({ type: 'call.said', callId, itemId: 'out_1', text, startMs, endMs });
+  const over = (callId: string, text: string, startMs: number, more = {}) => ({ type: 'call.caller', callId, text, startMs, endMs: startMs + 300, over: true, cut: false, backchannel: true, ...more });
+  const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  it('a "yeah" said over the question it answers is answered once the caller stays quiet, not left in silence', async () => {
+    const fake = fakeProvider('openai', [
+      (body) => {
+        const sent = JSON.stringify(body.messages);
+        expect(sent).toContain('Caller [0:00, over you as you said \\"Would Tuesday suit you?\\"]: Yeah.\\n[OAIY] They said that while you were talking, and have been quiet since');
+        return { text: 'Great. What time is best?' };
+      },
+    ]);
+    const { sessions, calls } = setup();
+    sessions.padAfterMs = { answer: 40, asks: 40 };
+    await sessions.callEvent({ type: 'call.started', callId: 'call_p1', from: '+61400000031' });
+    await sessions.callEvent(line('call_p1', 'We mow on Tuesdays.', 0, 60));
+    await sessions.callEvent(line('call_p1', 'Would Tuesday suit you?', 60, 160));
+    await sessions.callEvent(over('call_p1', 'Yeah.', 130));
+    // Not while the question is still being heard.
+    await pause(40);
+    expect(fake.bodies).toHaveLength(0);
+    await pause(200);
+    await settled(sessions);
+    expect(fake.bodies).toHaveLength(1);
+    expect(calls).toEqual([['say', 'call_p1', 'Great.'], ['say', 'call_p1', 'What time is best?']]);
+    expect(sessions.list[0].callerUtterances).toEqual(['Yeah.']);
+  });
+
+  it('an "mm-hmm" over a statement, or said before the question came, is not answered on its own; it stays in the call\'s record', async () => {
+    const fake = fakeProvider('openai', [{ text: 'Should not be asked.' }]);
+    const { sessions } = setup();
+    sessions.padAfterMs = { answer: 20, asks: 20 };
+    const call = await sessions.callEvent({ type: 'call.started', callId: 'call_p2', from: '+61400000032' });
+    await sessions.callEvent(line('call_p2', 'We mow on Tuesdays and Fridays.', 0, 30));
+    await sessions.callEvent(over('call_p2', 'Mm-hmm.', 10));
+    await sessions.callEvent(line('call_p2', 'Which would you like?', 40, 60));
+    await pause(150);
+    await settled(sessions);
+    expect(fake.bodies).toHaveLength(0);
+    await sessions.callEvent({ type: 'call.ended', callId: 'call_p2', reason: 'hung up' });
+    expect(call!.agent.turns.slice(-2).map((t) => t.role === 'user' && t.text)).toEqual(['Caller [0:00, over you as you said "We mow on Tuesdays and Fridays."]: Mm-hmm.', '[OAIY] 📞 The call ended.']);
+  });
+
+  it('a request said before the greeting is answered after it when they say no more; a hello is not', async () => {
+    const fake = fakeProvider('openai', [
+      (body) => {
+        expect(JSON.stringify(body.messages)).toContain('Hi, can I book a mow for Tuesday?\\n[OAIY] They said that while you were talking');
+        return { text: 'Tuesday, of course.' };
+      },
+    ]);
+    const { sessions } = setup();
+    sessions.padAfterMs = { answer: 30, asks: 30 };
+    await sessions.callEvent({ type: 'call.started', callId: 'call_p3', from: '+61400000033', greeting: 'Thanks for calling.' });
+    await sessions.callEvent(over('call_p3', 'Hello? Is anyone there?', 0, { beforeGreeting: true, over: false }));
+    await sessions.callEvent(line('call_p3', 'Thanks for calling.', 10, 40));
+    await pause(120);
+    expect(fake.bodies).toHaveLength(0);
+    await sessions.callEvent({ type: 'call.ended', callId: 'call_p3' });
+    await sessions.callEvent({ type: 'call.started', callId: 'call_p4', from: '+61400000034', greeting: 'Thanks for calling.' });
+    await sessions.callEvent(over('call_p4', 'Hi, can I book a mow for Tuesday?', 0, { beforeGreeting: true, over: false }));
+    await sessions.callEvent(line('call_p4', 'Thanks for calling.', 10, 40));
+    await pause(150);
+    await settled(sessions);
+    expect(fake.bodies).toHaveLength(1);
+    expect(sessions.list.find((s) => s.callId === 'call_p4')?.callerUtterances).toEqual(['Hi, can I book a mow for Tuesday?']);
+  });
+
+  it('the pad waits while the caller speaks again, and goes with their words, once', async () => {
+    const fake = fakeProvider('openai', [
+      (body) => {
+        const sent = JSON.stringify(body.messages);
+        expect(sent).toContain(']: Yeah.\\nCaller [0:01]: Actually, make it Friday.');
+        expect(sent).not.toContain('have been quiet since');
+        return { text: 'Friday it is.' };
+      },
+      { text: 'Should not be asked.' },
+    ]);
+    const { sessions } = setup();
+    sessions.padAfterMs = { answer: 30, asks: 30 };
+    await sessions.callEvent({ type: 'call.started', callId: 'call_p5', from: '+61400000035' });
+    await sessions.callEvent(line('call_p5', 'Would Tuesday suit you?', 0, 20));
+    await sessions.callEvent(over('call_p5', 'Yeah.', 10));
+    await sessions.callEvent({ type: 'call.speech_started', callId: 'call_p5', atMs: 30, over: false });
+    await pause(120);
+    expect(fake.bodies).toHaveLength(0);
+    await sessions.callEvent({ type: 'call.caller', callId: 'call_p5', text: 'Actually, make it Friday.', startMs: 1_000, endMs: 2_000, over: false, cut: false, backchannel: false });
+    await pause(120);
+    await settled(sessions);
+    expect(fake.bodies).toHaveLength(1);
+  });
+
+  it('words the speech engine could not make out are asked for again, at once or when the agent has finished talking', async () => {
+    const fake = fakeProvider('openai', [
+      (body) => {
+        expect(JSON.stringify(body.messages)).toContain('[OAIY] The caller said something at 0:04 that could not be made out. Ask them, in a few words, to say it again.');
+        return { text: 'Sorry, could you say that again?' };
+      },
+      { text: 'Sorry, I missed that.' },
+    ]);
+    const { sessions, calls } = setup();
+    sessions.padAfterMs = { answer: 30, asks: 30 };
+    await sessions.callEvent({ type: 'call.started', callId: 'call_p6', from: '+61400000036' });
+    await sessions.callEvent({ type: 'call.unheard', callId: 'call_p6', startMs: 4_000, endMs: 5_000, over: false });
+    await settled(sessions);
+    expect(calls).toEqual([['say', 'call_p6', 'Sorry, could you say that again?']]);
+    await sessions.callEvent(line('call_p6', 'Sorry, could you say that again?', 0, 40));
+    await sessions.callEvent({ type: 'call.unheard', callId: 'call_p6', startMs: 20, endMs: 30, over: true });
+    expect(fake.bodies).toHaveLength(1);
+    await pause(150);
+    await settled(sessions);
+    expect(fake.bodies).toHaveLength(2);
+  });
+
   it('a reply cut off keeps only the sentences that had begun playing when the caller cut in', async () => {
     let cut!: () => void;
     const cutNow = new Promise<void>((r) => (cut = r));

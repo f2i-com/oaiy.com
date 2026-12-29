@@ -105,13 +105,19 @@ pub enum Heard {
     Started { at_ms: u64 },
     /// They have spoken long enough to mean it (`BARGE_IN_VOICED_MS` of voice): once an utterance.
     Sustained,
+    /// Begun over our voice, and going on: what they have said so far, for its words to say
+    /// whether they acknowledge us or want us to stop. At `PARTIAL_FIRST_MS` of voice, every
+    /// `PARTIAL_EVERY_MS` of it after, or `PARTIAL_GAP_MS` into a gap that comes before the first.
+    Partial { audio: Vec<i16>, voiced_ms: u64, brief: bool },
     /// Begun over our voice, they have paused (`SETTLE_MS`): what they have said so
     /// far, which may be all of it (an "okay, sure" is over by now). Once a pause;
-    /// the utterance goes on, and ends as ever unless they speak again.
-    Paused { audio: Vec<i16>, start_ms: u64, end_ms: u64 },
+    /// the utterance goes on, and ends as ever unless they speak again. `brief`: as an utterance's.
+    Paused { audio: Vec<i16>, start_ms: u64, end_ms: u64, brief: bool },
     /// They finished: the whole utterance, with a little from before it began,
     /// and when they spoke (their first voiced frame to the end of their last).
-    Utterance { audio: Vec<i16>, start_ms: u64, end_ms: u64 },
+    /// `brief`: with so little voice (`BRIEF_VOICED_MS`) that it is a quick "no" or "stop", or no
+    /// word at all: what it is heard as says which.
+    Utterance { audio: Vec<i16>, start_ms: u64, end_ms: u64, brief: bool },
 }
 
 /// Finds the caller's utterances in phone audio, frame by frame: an energy
@@ -141,6 +147,9 @@ pub struct Detector {
     sustained: bool,
     /// This utterance began over our voice.
     over_us: bool,
+    /// The voiced frames at which what they have said so far is next given (`Heard::Partial`), and whether any was.
+    next_partial: usize,
+    partial_given: bool,
     /// While our own voice plays, the threshold rises (what echo is left after Aokie's canceller).
     pub speaking_out: bool,
 }
@@ -163,10 +172,20 @@ const OVER_END_QUIET_MS: u32 = 500;
 pub const SETTLE_MS: u32 = 300;
 /// Kept from before the start (a soft first sound, like "that's", is quieter than the threshold).
 const PREROLL_MS: u32 = 500;
-/// An utterance with less voiced audio than this is a noise, not words.
-const MIN_VOICED_MS: u32 = 200;
+/// An utterance with less voiced audio than this may be a noise: a quick "no", "yes", "stop" or "wait" has 100 to 200 ms
+/// of voice (measured on two voices at three speeds; over us, where the threshold is higher, half of them), and so has a
+/// cough. It is heard, and counts only as one of the words said so quickly (`Utterance::brief`). They were all let go as
+/// noises before, and a caller's "no" was met with silence. (What starts an utterance is 100 ms of voice: `START_VOICED`.)
+const BRIEF_VOICED_MS: u32 = 200;
 /// This much voice over us is someone cutting in, not a cough or an "mm-hmm".
 pub const BARGE_IN_VOICED_MS: u32 = 600;
+/// Over us, this much voice is a word or two (with `PREROLL_MS` before it): enough to tell a "yeah" from a "stop",
+/// and early enough for a recogniser to have answered by `BARGE_IN_VOICED_MS`.
+pub const PARTIAL_FIRST_MS: u32 = 300;
+/// ...and more of it is heard each time this much voice has been added.
+pub const PARTIAL_EVERY_MS: u32 = 240;
+/// ...and this long into a gap in it, when they stopped before the first: a "stop" is over by then.
+pub const PARTIAL_GAP_MS: u32 = 120;
 /// The longest one utterance may run before it is cut and heard.
 const MAX_UTTERANCE_MS: u32 = 20_000;
 /// The quietest a voice can be counted (PCM16 RMS), whatever the floor.
@@ -191,6 +210,8 @@ impl Detector {
             last_voiced: 0,
             sustained: false,
             over_us: false,
+            next_partial: 0,
+            partial_given: false,
             speaking_out: false,
         }
     }
@@ -207,7 +228,7 @@ impl Detector {
 
     /// End the utterance now, as though its pause had gone on: its words are in
     /// already, and what the caller says next is a new utterance (with its own
-    /// start, and its own chance to be sustained). The utterance, if it had words.
+    /// start, and its own chance to be sustained). The utterance, if there was one.
     pub fn end_now(&mut self) -> Option<Heard> {
         if !self.speaking {
             return None;
@@ -216,7 +237,12 @@ impl Detector {
         self.quiet = 0;
         let audio = std::mem::take(&mut self.utterance);
         let voiced = std::mem::replace(&mut self.voiced, 0);
-        (voiced >= self.ms_frames(MIN_VOICED_MS)).then(|| Heard::Utterance { audio, start_ms: Self::frame_ms(self.first_voiced), end_ms: self.voice_end_ms() })
+        Some(Heard::Utterance { audio, start_ms: Self::frame_ms(self.first_voiced), end_ms: self.voice_end_ms(), brief: self.is_brief(voiced) })
+    }
+
+    /// So little voice that it is a quick word, or none.
+    fn is_brief(&self, voiced: usize) -> bool {
+        voiced < self.ms_frames(BRIEF_VOICED_MS)
     }
 
     fn ms_frames(&self, ms: u32) -> usize {
@@ -270,6 +296,8 @@ impl Detector {
                 self.speaking = true;
                 self.sustained = false;
                 self.over_us = self.speaking_out;
+                self.next_partial = self.ms_frames(PARTIAL_FIRST_MS);
+                self.partial_given = false;
                 self.utterance = self.preroll.drain(..).collect();
                 self.voiced = START_VOICED;
                 self.quiet = 0;
@@ -291,12 +319,19 @@ impl Detector {
         if self.quiet >= self.ms_frames(end_quiet) || too_long {
             return self.end_now().unwrap_or(Heard::Nothing);
         }
-        if self.over_us && self.quiet == self.ms_frames(SETTLE_MS) && self.voiced >= self.ms_frames(MIN_VOICED_MS) {
-            return Heard::Paused { audio: self.utterance.clone(), start_ms: Self::frame_ms(self.first_voiced), end_ms: self.voice_end_ms() };
+        if self.over_us && self.quiet == self.ms_frames(SETTLE_MS) {
+            return Heard::Paused { audio: self.utterance.clone(), start_ms: Self::frame_ms(self.first_voiced), end_ms: self.voice_end_ms(), brief: self.is_brief(self.voiced) };
         }
         if !self.sustained && self.voiced >= self.ms_frames(BARGE_IN_VOICED_MS) {
             self.sustained = true;
             return Heard::Sustained;
+        }
+        // (Only words that were over before the first look: later ones have the looks after it, and the pause.)
+        let in_a_gap = self.quiet == self.ms_frames(PARTIAL_GAP_MS) && !self.partial_given;
+        if self.over_us && ((loud && self.voiced >= self.next_partial) || in_a_gap) {
+            self.next_partial = self.next_partial.max(self.voiced + self.ms_frames(if in_a_gap { 0 } else { PARTIAL_EVERY_MS }));
+            self.partial_given = true;
+            return Heard::Partial { audio: self.utterance.clone(), voiced_ms: self.voiced as u64 * FRAME_MS as u64, brief: self.is_brief(self.voiced) };
         }
         Heard::Nothing
     }
@@ -324,8 +359,9 @@ mod tests {
             .map(|h| match h {
                 Heard::Started { at_ms } => format!("start at {at_ms}"),
                 Heard::Sustained => "sustained".into(),
+                Heard::Partial { voiced_ms, .. } => format!("so far, {voiced_ms} ms of voice"),
                 Heard::Paused { start_ms, end_ms, .. } => format!("paused, {start_ms} to {end_ms}"),
-                Heard::Utterance { audio, start_ms, end_ms } => format!("{} samples, {start_ms} to {end_ms}", audio.len()),
+                Heard::Utterance { audio, start_ms, end_ms, brief } => format!("{} samples, {start_ms} to {end_ms}{}", audio.len(), if *brief { ", brief" } else { "" }),
                 Heard::Nothing => "-".into(),
             })
             .collect()
@@ -354,7 +390,7 @@ mod tests {
         assert_eq!(
             heard.iter().map(|(at, h)| format!("{at}: {h}")).collect::<Vec<_>>(),
             // (Its audio: 500 ms from before, and the voice and quiet after the start was seen.)
-            vec!["1100: start at 1000", "1600: sustained", "2000: paused, 1000 to 1700", "2200: 38400 samples, 1000 to 1700"],
+            vec!["1100: start at 1000", "1300: so far, 300 ms of voice", "1540: so far, 540 ms of voice", "1600: sustained", "2000: paused, 1000 to 1700", "2200: 38400 samples, 1000 to 1700"],
         );
         // Not over our voice: no pause is heard, and 600 ms of quiet ends it, as ever.
         let mut d = Detector::new(24_000);
@@ -368,7 +404,7 @@ mod tests {
         d.speaking_out = true;
         let heard = fed(&mut d, &[(1000, 40.0), (400, 6000.0), (400, 40.0), (400, 6000.0), (1000, 40.0)]);
         let names: Vec<String> = heard.iter().map(|(_, h)| h.clone()).collect();
-        assert_eq!(names, vec!["start at 1000", "paused, 1000 to 1400", "sustained", "paused, 1000 to 2200", "50400 samples, 1000 to 2200"]);
+        assert_eq!(names, vec!["start at 1000", "so far, 300 ms of voice", "paused, 1000 to 1400", "so far, 540 ms of voice", "sustained", "so far, 780 ms of voice", "paused, 1000 to 2200", "50400 samples, 1000 to 2200"]);
         // Our voice stopping during it does not change how it ends: it began over us.
         let mut d = Detector::new(24_000);
         d.speaking_out = true;
@@ -393,7 +429,7 @@ mod tests {
         assert_eq!(d.end_now(), None, "ended once");
         // They speak again: a new utterance, which may be sustained in its turn.
         let heard: Vec<String> = fed(&mut d, &[(700, 6000.0)]).into_iter().map(|(_, h)| h).collect();
-        assert_eq!(heard, vec!["start at 2000", "sustained"]);
+        assert_eq!(heard, vec!["start at 2000", "so far, 300 ms of voice", "so far, 540 ms of voice", "sustained"]);
     }
 
     #[test]
@@ -409,7 +445,7 @@ mod tests {
         // It starts where the voice does, not where it was noticed.
         assert_eq!(heard[0], Heard::Started { at_ms: 1000 });
         assert_eq!(heard[1], Heard::Sustained);
-        let Heard::Utterance { audio, start_ms, end_ms } = &heard[2] else { panic!("no utterance") };
+        let Heard::Utterance { audio, start_ms, end_ms, .. } = &heard[2] else { panic!("no utterance") };
         // The phrase, its pre-roll, and the pause that ended it; its times are the voice's.
         let ms = audio.len() as u32 * 1000 / rate;
         assert!((1500..=2500).contains(&ms), "{ms} ms");
@@ -471,16 +507,34 @@ mod tests {
     }
 
     #[test]
-    fn a_noise_that_starts_like_speech_ends_without_words() {
+    fn a_quick_word_or_a_noise_like_one_is_given_as_brief() {
         let rate = 24_000;
         let mut d = Detector::new(rate);
         let mut heard = d.push(&tone(1000, rate, 40.0));
         heard.extend(d.push(&tone(140, rate, 6000.0)));
         assert_eq!(heard, vec![Heard::Started { at_ms: 1000 }]);
         assert!(d.in_speech());
-        // Too little voice for words: nothing is heard, and it is over.
-        assert!(d.push(&tone(1000, rate, 40.0)).is_empty());
+        // A quick "no", or a cough: what it is heard as decides, and it is over.
+        let heard = d.push(&tone(1000, rate, 40.0));
+        assert!(matches!(heard[..], [Heard::Utterance { start_ms: 1000, end_ms: 1140, brief: true, .. }]), "{:?}", names(&heard));
         assert!(!d.in_speech());
+        // 200 ms of it are words like any other.
+        let mut d = Detector::new(rate);
+        let mut heard = d.push(&tone(1000, rate, 40.0));
+        heard.extend(d.push(&tone(200, rate, 6000.0)));
+        heard.extend(d.push(&tone(1000, rate, 40.0)));
+        assert!(matches!(heard[1], Heard::Utterance { brief: false, .. }), "{:?}", names(&heard));
+    }
+
+    #[test]
+    fn a_quick_word_over_our_voice_is_heard_in_the_gap_after_it() {
+        let mut d = Detector::new(24_000);
+        d.speaking_out = true;
+        let heard = fed(&mut d, &[(1000, 40.0), (160, 6000.0), (1000, 40.0)]);
+        assert_eq!(
+            heard.iter().map(|(at, h)| format!("{at}: {h}")).collect::<Vec<_>>(),
+            vec!["1100: start at 1000", "1280: so far, 160 ms of voice", "1460: paused, 1000 to 1160", "1660: 25440 samples, 1000 to 1160, brief"],
+        );
     }
 
     #[test]

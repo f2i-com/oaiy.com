@@ -81,13 +81,22 @@ for (const [device, dir, flags] of [['cpu', models, []], ['webgpu', gpuModels, [
 
     // Use a human recording when supplied. The fallback exercises both engines
     // together by converting the speech to the 16 kHz WAV used by OAIY.
-    const audio = Buffer.alloc(44 + Math.floor(pcm.length / 6) * 4);
-    wav.copy(audio, 0, 0, 44);
-    audio.writeUInt32LE(audio.length - 8, 4);
-    audio.writeUInt32LE(16000, 24);
-    audio.writeUInt32LE(32000, 28);
-    audio.writeUInt32LE(audio.length - 44, 40);
-    for (let i = 0; i < audio.length - 44; i += 2) audio.writeInt16LE(pcm.readInt16LE(2 * Math.floor(i * 0.75)), 44 + i);
+    const heardAs = (pcm) => {
+      const audio = Buffer.alloc(44 + Math.floor(pcm.length / 6) * 4);
+      wav.copy(audio, 0, 0, 44);
+      audio.writeUInt32LE(audio.length - 8, 4);
+      audio.writeUInt32LE(16000, 24);
+      audio.writeUInt32LE(32000, 28);
+      audio.writeUInt32LE(audio.length - 44, 40);
+      // (three samples in, two out: the middle one of the pair is between its neighbours, not one of them)
+      for (let i = 0; i < audio.length - 44; i += 2) {
+        const at = i * 0.75;
+        const [a, b] = [Math.floor(at), Math.min(Math.ceil(at), pcm.length / 2 - 1)].map(n => pcm.readInt16LE(2 * n));
+        audio.writeInt16LE(Math.round(a + (b - a) * (at % 1)), 44 + i);
+      }
+      return audio;
+    };
+    const audio = heardAs(pcm);
     const padded = Buffer.concat([audio.subarray(0, 12), Buffer.from('JUNK\x01\x00\x00\x00x\x00'), audio.subarray(12)]);
     padded.writeUInt32LE(padded.length - 8, 4);
     for (const clip of [audio, padded, ...(process.env.OAIY_CPU_TEST_HENRY ? [await readFile(process.env.OAIY_CPU_TEST_HENRY)] : [])]) {
@@ -95,7 +104,33 @@ for (const [device, dir, flags] of [['cpu', models, []], ['webgpu', gpuModels, [
       t.diagnostic('STT heard “' + result.text + '”');
       assert.match(result.text, /return to england/i);
     }
+    // The words a call goes on over, in the spelling OAIY and the phone plugin know (the recogniser's own: "o okay great").
+    for (const [said, words] of [['Okay, great.', /^okay great$/], ['Yeah, sure.', /^(yeah|yes|yup) sure$/]]) {
+      const spoken = Buffer.from(await (await post('speech', { input: said, response_format: 'pcm' })).arrayBuffer());
+      const { text } = await post('transcriptions', { audio: heardAs(spoken).toString('base64') }).then(r => r.json());
+      t.diagnostic('“' + said + '” heard as “' + text + '”');
+      if (device === 'cpu') assert.match(text, words);
+    }
     assert.equal((await fetch(base + '/health').then(r => r.json())).device, device);
+
+    // A caller who speaks on, or cuts a reply off, leaves requests nobody waits for. They are let go: more of them than
+    // the service queues do not make it refuse, or keep waiting, what is asked for next.
+    const waste = Buffer.concat([audio, ...Array(4).fill(audio.subarray(44))]);
+    waste.writeUInt32LE(waste.length - 8, 4);
+    waste.writeUInt32LE(waste.length - 44, 40);
+    for (let round = 0; round < 4; round++) {
+      const gone = new AbortController();
+      const given = Array.from({ length: 5 }, () => fetch(base + '/v1/audio/transcriptions', {
+        method: 'POST', signal: gone.signal, headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ audio: waste.toString('base64') }),
+      }).then(r => r.status, () => 'let go'));
+      await new Promise(resolve => setTimeout(resolve, 60));
+      gone.abort();
+      assert.ok((await Promise.all(given)).every(answer => answer === 'let go' || answer === 200));
+    }
+    const wanted = await post('transcriptions', { audio: audio.toString('base64') });
+    assert.equal(wanted.status, 200);
+    assert.match((await wanted.json()).text, /return to england/i);
     child.stdin.end();
     assert.equal((await done).code, 0);
   });

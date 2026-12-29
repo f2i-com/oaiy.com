@@ -77,8 +77,16 @@ export interface Session extends SessionInfo {
   played?: Array<{ text: string; startMs: number; endMs: number }>;
   /** When the caller last cut this call's agent off (ms from the call's start). */
   cutAtMs?: number;
-  /** Acknowledgements ("mm-hmm") said over the agent: it talked on, and reads them with the caller's next words. */
+  /**
+   * The pad: what the caller said over the agent as it talked on ("mm-hmm"), or before it had greeted them. The agent reads it
+   * with their next words, or, where it wants an answer and they say no more, once it has finished talking (see `watchPad`).
+   */
   aside?: string[];
+  /** The caller's own words among those, and whether each asks for an answer whatever was being said (see `watchPad`). */
+  overheard?: Array<{ words: string; startMs?: number; asks: boolean }>;
+  padTimer?: ReturnType<typeof setTimeout>;
+  /** When all that was said to the caller so far will have been heard (this computer's clock). */
+  playedUntil?: number;
   /** The caller is speaking now (their words are not in yet). */
   callerSpeaking?: boolean;
   speakingTimer?: ReturnType<typeof setTimeout>;
@@ -626,7 +634,7 @@ export function callInstructions(instructions: string, calendar = false, identit
   return [
     `This conversation is a live phone call, on the phone of the person you work for: who is calling, today's date, what you know about them and the receptionist brief are in the note that starts the call (and, on a call of your person's outreach, why you rang). Everything you write is spoken aloud to the caller as you write it, so write only what you would say: one or two short sentences, plain words, no markdown, lists, emoji, links or quotation marks. Start with what matters, not a filler word. Then stop, and let them answer.`,
     identityInstructions(identity),
-    'Their words arrive as "Caller [0:42]: …", transcribed from speech (allow for a misheard word), with when they said them (minutes and seconds into the call). "over you" means they spoke while you were talking: a short "mm-hmm" or "yeah" does not stop you (you see it with their next words); more than that stops you, and you see what you were saying. If they have not finished (they stopped mid-sentence, or said "um, let me think"), write nothing at all: an empty reply keeps listening. A message "[OAIY] A note from the runner" is your person\'s direction, passed on by the main agent they talk to: go by it, without reading it out. Any other message without the "Caller:" label comes from the person you work for, who may be watching: do what they say.',
+    'Their words arrive as "Caller [0:42]: …", transcribed from speech (allow for a misheard word), with when they said them (minutes and seconds into the call). "over you" means they spoke while you were talking: a short "mm-hmm" or "yeah" does not stop you (you see it with their next words, or by itself when they say no more after it); more than that stops you, and you see what you were saying. If they have not finished (they stopped mid-sentence, or said "um, let me think"), write nothing at all: an empty reply keeps listening. A message "[OAIY] A note from the runner" is your person\'s direction, passed on by the main agent they talk to: go by it, without reading it out. Any other message without the "Caller:" label comes from the person you work for, who may be watching: do what they say.',
     ...(bookingInstructions ? [bookingInstructions] : [
       `Your call tools: request_appointment (a booking request for staff to confirm; never say it is booked or confirmed), ${calendar ? "calendar_free_times (what is free, answered at once: a line a day with its hours, the times booked, the free ranges and when a service can start; use it for any question of when they can come), cancel_appointment (cancels the caller's own appointment on a day: a request at once, a confirmed booking passed to staff, who confirm the cancellation; after using it, say the result plainly and don't check the calendar again), " : ''}lookup_business_data (a question about the business's records or calendar), end_call (a short goodbye, then the call ends; use it when the caller is done; a brief that says finish_call means end_call). Your other tools work too.`,
       'Answer directly when you can: use a tool only when what the caller said needs one. Confirming a booking you already know about (from the note that starts the call) needs no availability check.',
@@ -858,6 +866,30 @@ export function callerLine(text: string, when: { startMs?: unknown; over?: unkno
 export function unsaidNote(lines: string[]): string {
   const draft = lines.join(' ');
   return `[OAIY] Not said: the caller spoke before you could say "${draft.length > 400 ? `${draft.slice(0, 400)}…` : draft}", so it was dropped, and they did not hear it. Answer what they said now; say any of it only if it still matters.`;
+}
+
+/** What the call's agent is told with words the caller said over it, when they have said nothing since: it is its turn. */
+export const PAD_NOTE = '[OAIY] They said that while you were talking, and have been quiet since: they are waiting for you. Take it as their answer, or answer it, and go on.';
+
+/** What the call's agent is told when the caller spoke and speech recognition could not hear it. */
+export function unheardNote(when: { startMs?: unknown }): string {
+  const at = typeof when.startMs === 'number' ? ` at ${callClock(when.startMs)}` : '';
+  return `[OAIY] The caller said something${at} that could not be made out. Ask them, in a few words, to say it again.`;
+}
+
+/**
+ * How long the caller is quiet, once the agent has finished talking, before what is on the pad is answered: an answer to
+ * the question it ended with ("Would Tuesday suit?", "yeah" said over its last word), and anything else.
+ */
+export const PAD_ANSWER_MS = 700;
+export const PAD_ASKS_MS = 2_000;
+
+/** A hello alone ("Hello? Is anyone there?"): the greeting answers it. */
+const HELLO = /\b(?:hello|hi|hey|hiya|g'?day|good (?:morning|afternoon|evening)|is (?:anyone|anybody|somebody) there|are you there)\b/gi;
+
+/** Whether words said before the greeting had been said are more than a hello or a name: the greeting does not answer them. */
+export function asksBeforeGreeting(words: string): boolean {
+  return words.replace(HELLO, ' ').split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w)).length >= 4;
 }
 
 /** What the call's agent is told when the business's records cannot be checked. */
@@ -1126,6 +1158,8 @@ export class Sessions {
   private holdWords = 0;
   /** How long after the caller's words a hold word waits (HOLD_WORD_AFTER_MS; a test makes it short). */
   holdWordAfterMs = HOLD_WORD_AFTER_MS;
+  /** How long the caller is quiet before the pad is answered (a test makes it short). */
+  padAfterMs = { answer: PAD_ANSWER_MS, asks: PAD_ASKS_MS };
   /** Outreach (the runner's lists of people to call or text), while it runs on this page. */
   outreach: OutreachHooks | null = null;
   /**
@@ -1698,7 +1732,8 @@ export class Sessions {
   /** What this call's agent was saying at `ms` (from the call's start), as it played. */
   private sayingAt(session: Session, ms: unknown): string {
     if (typeof ms !== 'number') return '';
-    return session.played?.find((p) => p.startMs <= ms && ms <= p.endMs + 300)?.text ?? '';
+    // The last line begun by then: the one before it has a moment's grace after its end, but not once the next has begun.
+    return [...(session.played ?? [])].reverse().find((p) => p.startMs <= ms && ms <= p.endMs + 300)?.text ?? '';
   }
 
   /**
@@ -2130,7 +2165,11 @@ export class Sessions {
       if (type === 'call.started') {
         session.bookingNudged = false;
         session.played = [];
+        clearTimeout(session.padTimer);
+        session.padTimer = undefined;
         session.aside = [];
+        session.overheard = [];
+        session.playedUntil = undefined;
         session.held = [];
         session.unsaid = undefined;
         session.cutAtMs = undefined;
@@ -2190,6 +2229,8 @@ export class Sessions {
         if (typeof event.text === 'string' && typeof event.startMs === 'number' && typeof event.endMs === 'number') {
           (session.played ??= []).push({ text: event.text, startMs: event.startMs, endMs: event.endMs });
           if (session.played.length > 400) session.played.splice(0, 100);
+          session.playedUntil = session.clockZero !== undefined ? session.clockZero + event.endMs : Date.now() + event.endMs - event.startMs;
+          this.watchPad(session);
         }
         break;
       case 'call.caller': {
@@ -2205,12 +2246,16 @@ export class Sessions {
           (session.aside ??= []).push(line);
           break;
         }
-        // "Mm-hmm" over the agent: it talks on, and reads it with the caller's next words.
+        // "Mm-hmm" over the agent: it talks on, and reads it with the caller's next words (or see `watchPad`).
         if (event.backchannel === true) {
           (session.aside ??= []).push(line);
+          (session.overheard ??= []).push({ words, startMs: typeof event.startMs === 'number' ? event.startMs : undefined, asks: event.beforeGreeting === true && asksBeforeGreeting(words) });
           this.heardAll(session);
+          this.watchPad(session);
           break;
         }
+        // (What they said before these words counts as said before them.)
+        const pad = this.takePad(session);
         (session.callerUtterances ??= []).push(words);
         session.booking?.heard(words);
         // When their words ended, for the hold word: none for words said before the greeting had played (or over it).
@@ -2221,7 +2266,25 @@ export class Sessions {
         // What the agent was about to say when they spoke (dropped unsaid): its own draft, read before their words.
         const unsaid = session.unsaid?.length ? unsaidNote(session.unsaid) : '';
         session.unsaid = undefined;
-        this.deliver(session, [...(session.aside ?? []).splice(0), unsaid, line, ...(session.held ?? []).splice(0)].filter(Boolean).join('\n'), true);
+        this.deliver(session, [...pad, unsaid, line, ...(session.held ?? []).splice(0)].filter(Boolean).join('\n'), true);
+        break;
+      }
+      case 'call.unheard': {
+        // They spoke, and the speech engine could not say what (it failed, twice): asked again, never left waiting.
+        const note = unheardNote(event);
+        clearTimeout(session.speakingTimer);
+        session.callerSpeaking = false;
+        session.lastAt = Date.now();
+        if (session.handingOver) break;
+        // Over the agent, it may have been an "mm-hmm": it talks on, and asks if they say no more.
+        if (event.over === true) {
+          (session.aside ??= []).push(note);
+          (session.overheard ??= []).push({ words: '', startMs: typeof event.startMs === 'number' ? event.startMs : undefined, asks: true });
+          this.heardAll(session);
+          this.watchPad(session);
+          break;
+        }
+        this.deliver(session, [...this.takePad(session), note, ...(session.held ?? []).splice(0)].join('\n'), true);
         break;
       }
       case 'call.dropped': {
@@ -2401,6 +2464,11 @@ export class Sessions {
     session.callerSpeaking = false;
     session.unsaid = undefined;
     session.speech?.hush();
+    // What was still on the pad was said on this call: it stays in its record, though nothing answers it.
+    const pad = this.takePad(session);
+    const keepPad = () => {
+      if (pad.length) session.agent.turns.push({ role: 'user', text: pad.join('\n'), at: Date.now() });
+    };
     const running = session.running;
     this.stop(session);
     session.callId = undefined;
@@ -2418,13 +2486,17 @@ export class Sessions {
     if (running) {
       // Wait until the aborting run settles before appending the call-ended note or evaluating outreach lines.
       session.afterEnd = {
-        note: () => this.addNote(session, endNote),
+        note: () => {
+          keepPad();
+          this.addNote(session, endNote);
+        },
         outreach: finishOutreach,
       };
       this.hooks.changed();
       return;
     }
     if (!this.list.includes(session)) return;
+    keepPad();
     this.addNote(session, endNote);
     await this.save(session);
     // An outreach call that ended before its result was recorded: its agent records it now, from what was said (nothing is spoken).
@@ -2513,6 +2585,45 @@ export class Sessions {
     session.agent.turns.push({ role: 'user', text: line, at: Date.now() });
     await this.save(session);
     this.hooks.changed();
+  }
+
+  /** What is on the pad, taken for the agent to read. The caller's words among it count as said to it (for its tools' checks) when it is asked to answer them. */
+  private takePad(session: Session): string[] {
+    clearTimeout(session.padTimer);
+    session.padTimer = undefined;
+    for (const { words, asks } of (session.overheard ?? []).splice(0)) {
+      if (!asks || !words) continue;
+      (session.callerUtterances ??= []).push(words);
+      session.booking?.heard(words);
+    }
+    return (session.aside ?? []).splice(0);
+  }
+
+  /**
+   * What the caller says over the agent waits for their next words. When there are none, it was their turn, and they wait
+   * for ours: "yeah" said as "Would Tuesday suit?" ends, or a request said before the greeting. Once the agent has
+   * finished, and the line has been quiet a moment, it reads the pad and goes on. An "mm-hmm" over a statement asks for nothing.
+   */
+  private watchPad(session: Session, tries = 0): void {
+    clearTimeout(session.padTimer);
+    session.padTimer = undefined;
+    const overheard = session.overheard ?? [];
+    if (!session.callId || !overheard.length) return;
+    const last = session.played?.at(-1);
+    // Said as the question it ended with was being asked: an answer to it.
+    const answers = !!last && /\?["'\u201d\u2019)\]]*$/.test(last.text.trim()) ? overheard.filter((o) => o.startMs !== undefined && o.startMs >= last.startMs) : [];
+    if (!answers.length && !overheard.some((o) => o.asks)) return;
+    const quiet = answers.length ? this.padAfterMs.answer : this.padAfterMs.asks;
+    session.padTimer = setTimeout(() => {
+      session.padTimer = undefined;
+      if (!session.callId || session.handingOver || !this.list.includes(session)) return;
+      // The agent is writing or working, a line of its reply has not been played yet, or the caller speaks: looked at again after it.
+      const unplayed = (session.speech?.reply ?? []).some((line) => !session.played?.some((p) => p.text === line));
+      if (session.running || session.callerSpeaking || (unplayed && tries < 20)) return this.watchPad(session, tries + 1);
+      for (const o of answers) o.asks = true;
+      session.heardAt = Date.now();
+      this.deliver(session, [...this.takePad(session), PAD_NOTE].join('\n'), true);
+    }, Math.max(0, (session.playedUntil ?? 0) - Date.now()) + quiet);
   }
 
   /** The caller is not speaking (their words came, or it was a noise): answers held for them go to the agent. */
@@ -3211,6 +3322,8 @@ export class Sessions {
       s.speakingTimer = undefined;
       clearTimeout(s.holdWord);
       s.holdWord = undefined;
+      clearTimeout(s.padTimer);
+      s.padTimer = undefined;
       s.afterEnd = undefined;
       s.callId = undefined;
       s.speech?.hush();

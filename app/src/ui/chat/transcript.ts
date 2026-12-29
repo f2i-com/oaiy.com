@@ -70,7 +70,7 @@ export interface CallStart {
 }
 
 /** Up to three acknowledgement words, as CALLS.md lists them: heard, and talked on over. */
-const ACK = /^(?:(?:mm+-?hmm+|mhm+|uh-?huh|hmm+|yeah|yep|yes|okay|ok|right|sure|i see|got it|alright|cool)[\s,.!]*){1,3}$/i;
+const ACK = /^(?:(?:mm+-?hmm+|mm+|mhm+|uh[- ]?huh|hmm+|yeah|yep|yup|yes|okay|ok|right|sure|i see|got it|alright|all right|cool|great|nice)[\s,.!]*){1,3}$/i;
 
 /** Whether words are only an acknowledgement ("mm-hmm", "yeah, okay"). */
 export function isAcknowledgement(text: string): boolean {
@@ -250,6 +250,8 @@ const NOTES_FOR_PEOPLE: Array<[RegExp, (m: RegExpExecArray) => string]> = [
   [/^The owner handed the call back after (\S+?)\./, (m) => `You handed the call back after ${m[1]}.`],
   [/^Your line "([\s\S]*)" was not said: nobody has accepted the call[\s\S]*?The caller heard "([\s\S]*)" instead\./, (m) => `Not said: "${m[1]}" (nobody had taken the call). The caller heard "${m[2]}".`],
   [/^Not said: the caller spoke before you could say "([\s\S]*)", so it was dropped/, (m) => `Not said (the caller spoke first): "${m[1]}"`],
+  [/^They said that while you were talking, and have been quiet since/, () => 'Said while the agent was talking; it answers now, as they have been quiet since.'],
+  [/^The caller said something(?: at ([\d:]+))? that could not be made out/, (m) => `Something the caller said${m[1] ? ` at ${m[1]}` : ''} could not be made out: asked to say it again.`],
   [/^You said you would book it, but nothing is recorded/, () => 'The receptionist said it would book it without asking for the booking: reminded to.'],
   [/^The call ended before you recorded the result/, () => "The call ended before its result was recorded: the receptionist records it from what was said."],
   [/^A note from the runner \(the main agent your person talks to\): ([\s\S]*)/, (m) => `From the runner: ${m[1]}`],

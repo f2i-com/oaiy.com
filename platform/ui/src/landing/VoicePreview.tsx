@@ -96,7 +96,7 @@ export default function VoicePreview() {
       <div className="voice-intro">
         <p className="oaiy-kicker">OAIY Voice</p>
         <h2 id="voice-heading">Hear your receptionist.</h2>
-        <p>Pair your phone with <a href="https://aokie.com/">Aokie</a> and let OAIY answer in English. Lightweight speech runs locally on WebGPU and switches to CPU if needed. Choose CPU only to keep your GPU free.</p>
+        <p>Pair your phone with <a href="https://aokie.com/">Aokie</a> and let OAIY answer in English. The Low VRAM engines run locally on WebGPU and switch to CPU if needed. Choose CPU only to keep your GPU free.</p>
         <div className="voice-links">
           <a href="/tts/">Try text to speech <ArrowUpRight size={15} /></a>
           <a href="/stt/">Try transcription <ArrowUpRight size={15} /></a>

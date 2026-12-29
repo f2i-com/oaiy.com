@@ -614,7 +614,8 @@ fn prune(records: &mut HashMap<String, CallRecord>) {
 /// `call.said`, `call.speech_started`, `call.interrupted`, `call.resumed` (a
 /// reply cut off by an acknowledgement goes on: `itemId`, `fromSentence`,
 /// `sentences`), `call.line_replaced` (a line that promised a transfer nobody has
-/// accepted was not said, and this was: `wanted`, `said`), `call.error`,
+/// accepted was not said, and this was: `wanted`, `said`), `call.unheard` (the caller
+/// spoke, and what could not be heard: `startMs`, `endMs`, `over`), `call.error`,
 /// `call.ended`), `GET /api/voice/calls`, and per
 /// call `say`, `tool`, `finish`, `hush`.
 /// `PUT /api/voice/callers` keeps the name a caller is greeted by (the

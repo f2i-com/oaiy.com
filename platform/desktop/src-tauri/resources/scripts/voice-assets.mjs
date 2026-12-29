@@ -6,28 +6,37 @@ import { join } from 'node:path';
 
 const github = 'https://github.com/f2i-com/';
 export const assets = [
-  [github + 'stt/releases/download/v1.2.0', 'stt-small.wasm', 10568203, 'd1c92606beba28d9f4858664d4b82573f7cd0f3a1040eb065bbd41d125668fdd', 'stt-small-webgpu.wasm'],
-  [github + 'tts/releases/download/v1.8.0', 'tts.wasm', 2351039, 'aacff659f01175f5e2a3f935db72f3236f914bbfe5682db312e23deb995ea39c'],
-  [github + 'tts/releases/download/v1.8.0', 'neural-speech.ttsn', 4506483, '07c23404e72f83e9e80b2688d8ca1193081857bc75349d56e2723b27c5811710'],
+  [github + 'stt/releases/download/v1.3.0', 'stt-small.wasm', 10568203, '165e29c2945b447cd08b21355c3fdfc4fed6c7be4d3f8ab6c4a1428559064267', 'stt-small-webgpu.wasm'],
+  [github + 'tts/releases/download/v1.9.1', 'tts.wasm', 2350748, '027fa135d7b5aa4e1f9d2ec1fac461b54f57b12d2578052ebe91bf1ca256bbfb'],
+  [github + 'tts/releases/download/v1.9.1', 'neural-speech.ttsn', 4506483, '07c23404e72f83e9e80b2688d8ca1193081857bc75349d56e2723b27c5811710'],
 ];
 
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
-// 0.1.35 CPU installations must keep working on an offline upgrade. Only a
-// CPU worker may load those exact files. Install always fetches the new ABI.
+// An installation made by an earlier OAIY must keep working on an offline
+// upgrade, so its exact files are accepted too. Install always fetches the
+// newest. The files marked true predate the WebGPU ABI: CPU workers only.
 const previous = {
-  'stt-small.wasm': [10481345, 'f8d037eb73a96d553529e965287f4c95eb11f83139012bf1ca23a4b06281707f'],
-  'tts.wasm': [2341838, 'affb01cc88c5138fc75e63a95610b2a2b2f94ab9e4c39730ed77d3b2b8fa579e'],
+  'stt-small.wasm': [
+    [10568203, 'd1c92606beba28d9f4858664d4b82573f7cd0f3a1040eb065bbd41d125668fdd'], // v1.2.0
+    [10481345, 'f8d037eb73a96d553529e965287f4c95eb11f83139012bf1ca23a4b06281707f', true], // OAIY 0.1.35
+  ],
+  'tts.wasm': [
+    [2351039, 'aacff659f01175f5e2a3f935db72f3236f914bbfe5682db312e23deb995ea39c'], // v1.8.0
+    [2341838, 'affb01cc88c5138fc75e63a95610b2a2b2f94ab9e4c39730ed77d3b2b8fa579e', true], // OAIY 0.1.35
+  ],
 };
 
 export async function asset(dir, [base, file, size, digest, remote = file], install = false, cpu = false) {
   const path = join(dir, file);
   const verified = bytes => bytes.length === size && sha256(bytes) === digest;
   const existing = await lstat(path).catch(() => null);
-  const old = cpu && !install ? previous[file] : undefined;
-  if (existing?.isFile() && (existing.size === size || existing.size === old?.[0])) {
+  const older = install ? [] : (previous[file] ?? []).filter(([, , cpuOnly]) => cpu || !cpuOnly);
+  if (existing?.isFile() && [size, ...older.map(([length]) => length)].includes(existing.size)) {
     const bytes = await readFile(path);
-    if (verified(bytes) || (old && bytes.length === old[0] && sha256(bytes) === old[1])) return bytes;
+    if (verified(bytes)) return bytes;
+    const found = sha256(bytes);
+    if (older.some(([length, known]) => bytes.length === length && found === known)) return bytes;
   }
   if (!install) throw new Error(file + ' is missing or damaged. Reinstall lightweight voice in Services.');
   console.log('Downloading ' + file + ' (' + size + ' bytes)…');

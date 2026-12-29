@@ -1,12 +1,12 @@
-# Lightweight speech on WebGPU or CPU
+# Low VRAM voice: lightweight speech on WebGPU or CPU
 
-OAIY can transcribe English with the small Conformer from [stt.computer](https://github.com/f2i-com/stt) and speak replies with Serena from [tts.computer](https://tts.computer/). Both run locally. Choose the mode in **Services → OAIY Voice**.
+OAIY can transcribe English with the small Conformer from [stt.computer](https://github.com/f2i-com/stt) and speak replies with Serena from [tts.computer](https://tts.computer/). Both run locally, and calls through Aokie use them like the full-size models. Choose the mode in **Services → OAIY Voice**.
 
 | Local speech engine | When to choose it |
 |---|---|
-| Standard | The default. Use your saved reference clips and the full-size models. |
-| Lightweight WebGPU | Use the compact models and try hardware acceleration. Recognition and synthesis fall back to CPU independently. |
-| Lightweight CPU | Use the same compact models and keep the GPU free for other work. This mode never probes the GPU. |
+| Standard | The default. Use your saved reference clips and the full-size models (about 4.3 GB). The voice needs a graphics card with a few GB of free memory. |
+| Lightweight WebGPU (Low VRAM) | Use the compact models (about 17 MB) and try hardware acceleration. Recognition and synthesis fall back to CPU independently. |
+| Lightweight CPU (Low VRAM) | Use the same compact models and no graphics memory, so the card stays free for the chat model. This mode never probes the GPU. |
 
 ## Set up
 
@@ -23,6 +23,16 @@ A missing runtime, incompatible adapter or shader failure switches the affected 
 
 Switching engines keeps your installed models and reference clips. The lightweight engines always use Serena. Choose **Standard** for voice cloning. Uninstalling either lightweight option removes the shared speech files and optional runtime for both. It leaves Standard and your clips intact.
 
+## Conversation on a call
+
+A call runs the same way with every engine (see [Taking turns](../../../docs/CALLS.md#taking-turns)): the caller is heard while the AI talks, a "yeah, sure" is talked on over, "stop" or "wait" stops it, and what was said over it is kept and answered. The lightweight service is built for that:
+
+- **Short words.** "Yeah", "okay", "wait" and other words said alone are the slowest to recognise. In CPU mode the recogniser is told to expect them, which took 612 short test clips from 928 ms to 263 ms at the 90th percentile. A doubtful one is heard again without that list. (The recogniser's WebGPU path takes no such list.) They are written as people write them ("o okay" is "okay"), so OAIY and the phone plugin know them.
+- **Work nobody waits for is dropped.** When the caller speaks on, or cuts a reply off, the recordings and phrases still queued for it are let go, so a slow computer keeps up. The desktop asks once more if the engine is too busy, and has the agent ask the caller to repeat themselves if their words could not be heard.
+- **The first sentence is spoken first.** A long reply starts with its first sentence while the rest is made.
+
+These figures are from one desktop processor with synthetic voices. A slower one takes longer; where words are not in after 600 ms of speech over the AI, the time they have spoken decides, as before.
+
 ## Calls, plugins and local access
 
 The same `oaiy-voice` service handles Aokie calls and Agent transcription. A paired voice computer takes precedence when selected. The service listens on `127.0.0.1` at the configured port (default 8783), rejects browser origins and keeps audio in memory. It stops when its desktop parent closes the stdin pipe. Plugin voice sessions still require a running, ready service and explicit consent.
@@ -35,16 +45,16 @@ The installer verifies the size and SHA-256 digest of each model and native bina
 
 | Project | Release files | Credits |
 |---|---|---|
-| [STT 1.2.0](https://github.com/f2i-com/stt/releases/tag/v1.2.0) | `stt-small-webgpu.wasm` (stored as `stt-small.wasm`) | [STT model credits](https://github.com/f2i-com/stt/blob/v1.2.0/models/README.md) |
-| [TTS 1.8.0](https://github.com/f2i-com/tts/releases/tag/v1.8.0) | `tts.wasm`, `neural-speech.ttsn` | [Apache 2.0](https://github.com/f2i-com/tts/blob/v1.8.0/LICENSE), [CMU pronunciation data](https://github.com/f2i-com/tts/blob/v1.8.0/src/lexicon_common.LICENSE) |
+| [STT 1.3.0](https://github.com/f2i-com/stt/releases/tag/v1.3.0) | `stt-small-webgpu.wasm` (stored as `stt-small.wasm`) | [Apache 2.0](https://github.com/f2i-com/stt/blob/v1.3.0/LICENSE), [STT model credits](https://github.com/f2i-com/stt/blob/v1.3.0/models/README.md) |
+| [TTS 1.9.1](https://github.com/f2i-com/tts/releases/tag/v1.9.1) | `tts.wasm`, `neural-speech.ttsn` | [Apache 2.0](https://github.com/f2i-com/tts/blob/v1.9.1/LICENSE), [CMU pronunciation data](https://github.com/f2i-com/tts/blob/v1.9.1/src/lexicon_common.LICENSE) |
 
-The STT project publishes a release for embedding. Its repository has no project-wide license file at this revision. The model credits describe the data separately. NVIDIA’s [small English Conformer](https://huggingface.co/nvidia/stt_en_conformer_ctc_small) was quantized and converted by STT under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). STT also includes a filtered and hashed index of [david47k’s English word lists](https://github.com/david47k/top-english-wordlists) under [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), context scores from [LibriSpeech](https://www.openslr.org/11/), and speaker models trained with Speech Commands and LibriSpeech. See the upstream credits before redistributing binaries.
+STT is under the Apache License 2.0 since version 1.3.0. Its speech model and data keep their own licences and credits. NVIDIA’s [small English Conformer](https://huggingface.co/nvidia/stt_en_conformer_ctc_small) was quantized and converted by STT under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). STT also includes a filtered and hashed index of [david47k’s English word lists](https://github.com/david47k/top-english-wordlists) under [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), context scores from [LibriSpeech](https://www.openslr.org/11/), and speaker models trained with Speech Commands and LibriSpeech. See the upstream credits before redistributing binaries.
 
 ## Updating the WebGPU engines
 
 OAIY ships the two JavaScript hosts and WGSL kernels as `voice-stt.mjs` and `voice-tts.mjs` in `src-tauri/resources/scripts`. Each is the corresponding release’s `webgpu.mjs`. When updating, verify the release asset digests, review and copy both hosts, and update the release URLs, file sizes and SHA-256 pins in `voice-assets.mjs`. The two lightweight modes use the same WASM builds.
 
-An existing 0.1.35 CPU installation can still run its verified modules offline. Selecting WebGPU and choosing **Install** updates those modules and adds the runtime. A failed GPU request falls back to the CPU path without changing the saved preference.
+An installation made by an earlier OAIY keeps running its verified files offline (`previous` in `voice-assets.mjs`): STT 1.2.0 and TTS 1.8.0 on either device, whose engines are the same as in 1.3.0 and 1.9.1, and the older modules of OAIY 0.1.35 on the CPU. **Install** or **Reinstall** fetches the newest. A failed GPU request falls back to the CPU path without changing the saved preference.
 
 ## Test the actual speech engines
 

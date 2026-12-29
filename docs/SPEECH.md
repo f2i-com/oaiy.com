@@ -130,12 +130,13 @@ sounding the same from clip to clip. In the Playground's Video tab, pick
 
 ## Realtime speech: `oaiy-tts`
 
-> **Where it runs now.** `oaiy-media`'s speech (above) runs on WebGPU. The realtime
-> engine below (`oaiy-tts`, and `oaiy-voice` which serves it) has no WebGPU path yet:
-> since CUDA left the build it runs on the CPU (`oaiy-voice --device auto` or `cpu`;
-> a GPU by number is refused). The GPU path this section describes, its CUDA graphs
-> and its figures are the CUDA build's, which stands on the branch
-> `backup/cuda-support-2026-10-08`.
+> **Where it runs now.** `oaiy-media`'s speech (above) and the realtime engine below
+> (`oaiy-tts`, served by `oaiy-voice`) make speech on a graphics card through WebGPU;
+> `oaiy-voice`'s speech-to-text runs on the CPU. `oaiy-voice --device cpu` leaves
+> text-to-speech no card, and is refused unless it only transcribes (`--mode stt`).
+> The CUDA graphs this section describes and its figures are the CUDA build's, which
+> stands on the branch `backup/cuda-support-2026-10-08`. For a computer with little
+> graphics memory, or no card, calls have [Low VRAM engines](../platform/desktop/docs/lightweight-voice.md).
 
 Calls hear it through `crates/oaiy-voice`, OAIY's voice server (the desktop's
 `oaiy-voice` service), which also runs Parakeet speech-to-text. There a voice

@@ -15,7 +15,14 @@
 //! enough to mean it, or, when they stop sooner, once their words are heard
 //! and are more than an acknowledgement. Aokie does the stopping: told the
 //! caller speaks (`speech_started`), it cancels the item, and the rest of that
-//! reply is dropped. The greeting is not cut off: people say "hello?" as a
+//! reply is dropped.
+//!
+//! What they say over us is heard while they still say it ([`Heard::Partial`],
+//! [`SoFar`]): a "yeah, sure" is talked on over however long it takes to say, a
+//! "stop" or "wait" stops us as soon as it is heard, and anything else as above.
+//! Where the recogniser is too slow to have answered by then, the time they have
+//! spoken decides, as it did.
+//! The greeting is not cut off: people say "hello?" as a
 //! call connects; what they say is still heard and answered.
 //!
 //! What they say over us is heard at their first pause (`SETTLE_MS`), and
@@ -228,8 +235,12 @@ struct Settle {
     end_ms: u64,
     /// Its words (the transcriber waits for these, rather than hearing it again).
     words: Arc<tokio::sync::OnceCell<String>>,
+    /// So little voice that it is a quick word or none (see `a_quick_word`).
+    brief: bool,
     /// They are in, or could not be heard.
     heard: bool,
+    /// Hearing them: let go when they speak on, as what they said is heard again with the rest.
+    task: tokio::task::AbortHandle,
     /// The utterance, ended before its words were in, held while it may take up the reply it cut off.
     held: Option<Utterance>,
 }
@@ -249,6 +260,11 @@ const PLAYOUT_MARGIN: Duration = Duration::from_millis(250);
 /// cushion the speaker plays on while the engine, faster than real time, gets further ahead. The later sentences of
 /// an item follow while its sound still plays, so they hold nothing.
 const PREROLL_SAMPLES: usize = WIRE_RATE as usize * 240 / 1000;
+
+/// A speech engine that refused an utterance (busy, or just restarting) is asked once more after this long, so that
+/// what the caller said is not lost to a moment's trouble; one that took longer than `HEAR_AGAIN_WITHIN` to fail is not.
+const HEAR_AGAIN: Duration = Duration::from_millis(300);
+const HEAR_AGAIN_WITHIN: Duration = Duration::from_secs(5);
 
 /// How long the transcriber waits for a cut it asked Aokie for.
 const CUT_WAIT: Duration = Duration::from_millis(500);
@@ -490,6 +506,13 @@ impl Speaking {
     }
 }
 
+/// Whether we are heard now, and whether the caller cannot cut in yet (the greeting).
+fn heard_now(speaking: &Mutex<Speaking>) -> (bool, bool) {
+    let s = speaking.lock().unwrap();
+    let now = Instant::now();
+    (s.out(now), s.quiet(now))
+}
+
 /// The utterance being heard, and how it stands with our voice.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Hearing {
@@ -499,6 +522,8 @@ struct Hearing {
     may_cut: bool,
     /// It has stopped us.
     cut: bool,
+    /// Long enough to stop us, but only an acknowledgement so far (see `SoFar`): not yet.
+    held_back: bool,
 }
 
 impl Hearing {
@@ -511,9 +536,9 @@ impl Hearing {
             return (Self { over: out, ..Self::default() }, false);
         }
         if !out || ending {
-            return (Self { over: out, may_cut: false, cut: out }, true);
+            return (Self { over: out, cut: out, ..Self::default() }, true);
         }
-        (Self { over: true, may_cut: true, cut: false }, false)
+        (Self { over: true, may_cut: true, ..Self::default() }, false)
     }
 
     /// They have spoken long enough to mean it: whether Aokie is told now, and we stop.
@@ -522,8 +547,39 @@ impl Hearing {
         if tell {
             self.may_cut = false;
             self.cut = true;
+            self.held_back = false;
         }
         tell
+    }
+}
+
+/// What the caller's words over us are so far, while they still speak.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SoFar {
+    /// Only an acknowledgement ("yeah", "okay, sure"): we talk on.
+    Acknowledging,
+    /// They want us to stop ("wait", "no", "excuse me"): at once.
+    Stop,
+    /// Something else, or the start of it: decided by how long they speak.
+    More,
+}
+
+/// Said over someone to stop them, at the start of what is said or after an acknowledgement ("Yeah, hang on").
+const STOPS: [&str; 14] = ["stop", "wait", "no", "hang on", "hold on", "hold up", "excuse me", "sorry", "pardon", "actually", "one moment", "one second", "just a moment", "just a second"];
+
+impl SoFar {
+    /// None when no word is heard in it yet.
+    fn of(text: &str) -> Option<Self> {
+        let words = words_of(text);
+        if words.is_empty() {
+            return None;
+        }
+        if count_acknowledgements(&words, &HEARD_WORDS, &quick_pairs()).is_some() {
+            return Some(Self::Acknowledging);
+        }
+        let rest = &words[words.iter().take_while(|w| ACK_WORDS.contains(&w.as_str()) || HEARD_WORDS.contains(&w.as_str())).count()..];
+        let stops = |phrase: &&str| phrase.split(' ').zip(rest.iter().map(String::as_str).chain(std::iter::repeat(""))).all(|(a, b)| a == b);
+        Some(if STOPS.iter().any(|phrase| stops(&phrase)) { Self::Stop } else { Self::More })
     }
 }
 
@@ -545,6 +601,8 @@ struct Utterance {
     words: Option<Arc<tokio::sync::OnceCell<String>>>,
     /// Only an acknowledgement of a reply it cut off, which went on.
     resumed: bool,
+    /// So little voice that it is a quick word or none (see `a_quick_word`).
+    brief: bool,
     /// Its number among the utterances that ended (see `Caller`).
     seq: u64,
 }
@@ -555,24 +613,29 @@ const ACK_WORDS: [&str; 20] = ["mm", "mmm", "mhm", "hmm", "uhuh", "yeah", "yep",
 const ACK_PAIRS: [&str; 3] = ["uh huh", "i see", "got it"];
 /// Said quickly, these acknowledge too.
 const MORE_ACK_PAIRS: [&str; 2] = ["of course", "go on"];
+/// The same words as a recogniser may write them.
+const HEARD_WORDS: [&str; 5] = ["yup", "yah", "ya", "mmhmm", "uhhuh"];
+const HEARD_PAIRS: [&str; 1] = ["all right"];
 /// "Yeah, sure. Yeah, of course, yes.": any number of acknowledgements, said within this.
 const ACK_WITHIN_MS: u64 = 1_500;
 
-/// How many acknowledgements `text` is ("mm-hmm", "yeah", "got it": one of these
-/// words, or a pair of them), or None when it says anything else.
-fn acknowledgements(text: &str, pairs: &[&str]) -> Option<usize> {
-    // "Mm-hmm." is "mm hmm": hyphens part words, other punctuation goes.
-    let words: Vec<String> = text
-        .to_lowercase()
+/// The words of `text`: "Mm-hmm." is "mm hmm" (hyphens part words, other punctuation goes).
+fn words_of(text: &str) -> Vec<String> {
+    text.to_lowercase()
         .split(|c: char| c.is_whitespace() || matches!(c, '-' | '\u{2010}' | '\u{2011}' | '\u{2013}'))
         .map(|w| w.chars().filter(|c| c.is_alphanumeric()).collect::<String>())
         .filter(|w| !w.is_empty())
-        .collect();
+        .collect()
+}
+
+/// How many acknowledgements `words` are ("mm-hmm", "yeah", "got it": one of these words
+/// (or of `more`), or a pair of them), or None when they say anything else.
+fn count_acknowledgements(words: &[String], more: &[&str], pairs: &[&str]) -> Option<usize> {
     let (mut at, mut said) = (0, 0);
     while at < words.len() {
         if words.get(at + 1).is_some_and(|next| pairs.contains(&format!("{} {next}", words[at]).as_str())) {
             at += 2;
-        } else if ACK_WORDS.contains(&words[at].as_str()) {
+        } else if ACK_WORDS.contains(&words[at].as_str()) || more.contains(&words[at].as_str()) {
             at += 1;
         } else {
             return None;
@@ -582,10 +645,29 @@ fn acknowledgements(text: &str, pairs: &[&str]) -> Option<usize> {
     Some(said)
 }
 
+/// Words said in under 200 ms of voice, alone or two together.
+const QUICK_WORDS: [&str; 44] = [
+    "yes", "yeah", "yep", "yup", "yah", "ya", "no", "nope", "nah", "ok", "okay", "right", "sure", "great", "good", "fine", "cool", "nice", "stop", "wait", "what", "who", "when", "where", "why", "how", "hi",
+    "hey", "hello", "bye", "sorry", "please", "thanks", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "correct",
+];
+const QUICK_PAIRS: [&str; 12] = ["hang on", "hold on", "got it", "go on", "go ahead", "i see", "of course", "all right", "excuse me", "thank you", "not yet", "that one"];
+
+/// Whether what so brief a sound was heard as (`Heard::Utterance`'s `brief`) is one of the words people say that quickly.
+/// A cough or a knock is mostly heard as nothing, and what else it may be heard as ("the", "mm", "uh") is not one of them.
+fn a_quick_word(text: &str) -> bool {
+    let words = words_of(text);
+    (1..=2).contains(&words.len()) && (words.iter().all(|w| QUICK_WORDS.contains(&w.as_str())) || QUICK_PAIRS.contains(&words.join(" ").as_str()))
+}
+
 /// Whether the caller only acknowledged us ("mm-hmm", "yeah, okay"): one to
 /// three of these words and nothing else. "Stop", "wait" and "no" are not.
 pub fn is_backchannel(text: &str) -> bool {
-    acknowledgements(text, &ACK_PAIRS).is_some_and(|n| (1..=3).contains(&n))
+    count_acknowledgements(&words_of(text), &[], &ACK_PAIRS).is_some_and(|n| (1..=3).contains(&n))
+}
+
+/// The pairs that acknowledge when they are said quickly over us.
+fn quick_pairs() -> Vec<&'static str> {
+    [ACK_PAIRS.as_slice(), HEARD_PAIRS.as_slice(), MORE_ACK_PAIRS.as_slice()].concat()
 }
 
 /// Whether words said over us, from their first voice to their last in `span_ms`,
@@ -593,8 +675,7 @@ pub fn is_backchannel(text: &str) -> bool {
 /// ("Yeah, sure. Yeah, of course, yes.", "Of course, go on."). "Yes please" asks for
 /// something, and "yeah, but wait" stops us.
 pub fn acknowledges(text: &str, span_ms: u64) -> bool {
-    let pairs = [ACK_PAIRS.as_slice(), MORE_ACK_PAIRS.as_slice()].concat();
-    is_backchannel(text) || (span_ms <= ACK_WITHIN_MS && acknowledgements(text, &pairs).is_some_and(|n| n > 0))
+    is_backchannel(text) || (span_ms <= ACK_WITHIN_MS && count_acknowledgements(&words_of(text), &HEARD_WORDS, &quick_pairs()).is_some_and(|n| n > 0))
 }
 
 #[derive(Clone, Debug)]
@@ -1022,12 +1103,20 @@ where
         tokio::spawn(async move {
             while let Some(utterance) = utter_rx.recv().await {
                 // Heard at its pause already (or being heard): those words, not heard again.
-                let heard = match &utterance.words {
-                    Some(words) => words.get_or_try_init(|| engines.transcribe(&utterance.audio)).await.cloned(),
-                    None => engines.transcribe(&utterance.audio).await,
+                let hear = || async {
+                    match &utterance.words {
+                        Some(words) => words.get_or_try_init(|| engines.transcribe(&utterance.audio)).await.cloned(),
+                        None => engines.transcribe(&utterance.audio).await,
+                    }
                 };
+                let asked = Instant::now();
+                let mut heard = hear().await;
+                if heard.is_err() && asked.elapsed() < HEAR_AGAIN_WITHIN {
+                    tokio::time::sleep(HEAR_AGAIN).await;
+                    heard = hear().await;
+                }
                 let text = match heard {
-                    Ok(text) if !text.is_empty() => text,
+                    Ok(text) if !text.is_empty() && (!utterance.brief || a_quick_word(&text)) => text,
                     // No words (a cough, the line): what waits to be said goes on.
                     Ok(_) => {
                         caller.heard(utterance.seq);
@@ -1036,6 +1125,13 @@ where
                     Err(e) => {
                         caller.heard(utterance.seq);
                         hub.emit(json!({"type": "call.error", "callId": ids.call, "message": e}));
+                        // (So brief a sound may have been no word at all: nobody is asked to say a cough again.)
+                        if utterance.brief {
+                            continue;
+                        }
+                        // They said something, and nobody knows what: the app asks them to say it again, rather than
+                        // leave them waiting for an answer.
+                        hub.emit(json!({"type": "call.unheard", "callId": ids.call, "startMs": utterance.start_ms, "endMs": utterance.end_ms, "over": utterance.over}));
                         continue;
                     }
                 };
@@ -1048,9 +1144,8 @@ where
                 let backchannel = utterance.early || utterance.resumed || acknowledged;
                 let mut cut = utterance.cut;
                 let still_out = || {
-                    let s = speaking.lock().unwrap();
-                    let now = Instant::now();
-                    s.out(now) && !s.quiet(now)
+                    let (out, quiet) = heard_now(&speaking);
+                    out && !quiet
                 };
                 if utterance.decides && !backchannel && still_out() {
                     // More than an "mm-hmm": Aokie cuts what still plays. The app hears of
@@ -1133,6 +1228,12 @@ where
     // What they said over us, heard at a pause in it (its words come on `words_rx`, by when it was said).
     let mut settle: Option<Settle> = None;
     let (words_tx, mut words_rx) = mpsc::unbounded_channel::<(u64, u64)>();
+    // What they are saying over us, heard while they still say it (`Heard::Partial`): one hearing at a time, its words on
+    // `partial_rx` with the number of the utterance they are from.
+    let mut so_far: Option<SoFar> = None;
+    let mut said_over: u64 = 0;
+    let mut partial: Option<tokio::task::JoinHandle<()>> = None;
+    let (partial_tx, mut partial_rx) = mpsc::unbounded_channel::<(u64, String)>();
     // To the speaker, and kept in the ledger; a job from a reply that was cut since is dropped.
     let say = |job: SpeakJob| {
         if job.epoch == epoch.load(Ordering::SeqCst) {
@@ -1347,11 +1448,7 @@ where
                         if !begun || speak_only {
                             continue;
                         }
-                        let (out, quiet) = {
-                            let s = speaking.lock().unwrap();
-                            let now = Instant::now();
-                            (s.out(now), s.quiet(now))
-                        };
+                        let (out, quiet) = heard_now(&speaking);
                         detector.speaking_out = out;
                         for heard in detector.push(&audio::samples(&bytes)) {
                             match heard {
@@ -1367,6 +1464,8 @@ where
                                     // Over the rest of what we say, not yet: it may be an "mm-hmm".
                                     let (next, tell) = Hearing::began(out, quiet, ending);
                                     hearing = next;
+                                    so_far = None;
+                                    said_over += 1;
                                     early = opening.is_some();
                                     if tell {
                                         let _ = out_tx.send(ids.event("formlogic.realtime.speech_started", json!({}))).await;
@@ -1375,29 +1474,63 @@ where
                                 }
                                 Heard::Sustained => {
                                     // They mean to cut in: Aokie cancels what plays, and tells us (`cancel_output`).
-                                    if hearing.went_on(out, quiet) {
+                                    // Unless all they have said so far is "yeah, sure": then what more they say decides.
+                                    if so_far == Some(SoFar::Acknowledging) {
+                                        hearing.held_back = hearing.may_cut;
+                                    } else if hearing.went_on(out, quiet) {
                                         let _ = out_tx.send(ids.event("formlogic.realtime.speech_started", json!({}))).await;
                                     }
                                 }
-                                Heard::Paused { audio, start_ms, end_ms } => {
+                                Heard::Partial { audio, voiced_ms, brief } => {
+                                    // Acknowledging on and on: they want a word.
+                                    if hearing.held_back && voiced_ms >= ACK_WITHIN_MS && hearing.went_on(out, quiet) {
+                                        let _ = out_tx.send(ids.event("formlogic.realtime.speech_started", json!({}))).await;
+                                    }
+                                    if hearing.may_cut && partial.as_ref().map_or(true, |p| p.is_finished()) {
+                                        let (engines, partial_tx) = (engines.clone(), partial_tx.clone());
+                                        partial = Some(tokio::spawn(async move {
+                                            if let Ok(words) = engines.transcribe(&audio).await {
+                                                if !brief || a_quick_word(&words) {
+                                                    let _ = partial_tx.send((said_over, words));
+                                                }
+                                            }
+                                        }));
+                                    }
+                                }
+                                Heard::Paused { audio, start_ms, end_ms, brief } => {
                                     // Over us, they have paused: what they said so far is heard now, while the utterance
                                     // may yet go on. It may be all of it, and only an acknowledgement.
+                                    // (What was being heard of less of it is let go: a slow engine is not kept from this.)
+                                    if let Some(p) = partial.take() {
+                                        p.abort();
+                                    }
+                                    if let Some(old) = settle.take() {
+                                        old.task.abort();
+                                    }
                                     let words = Arc::new(tokio::sync::OnceCell::new());
                                     let (engines, cell, words_tx) = (engines.clone(), words.clone(), words_tx.clone());
-                                    tokio::spawn(async move {
+                                    let task = tokio::spawn(async move {
                                         let _ = cell.get_or_try_init(|| engines.transcribe(&audio)).await;
                                         let _ = words_tx.send((start_ms, end_ms));
-                                    });
-                                    settle = Some(Settle { start_ms, end_ms, words, heard: false, held: None });
+                                    })
+                                    .abort_handle();
+                                    settle = Some(Settle { start_ms, end_ms, words, brief, heard: false, task, held: None });
                                 }
-                                Heard::Utterance { audio, start_ms, end_ms } => {
+                                Heard::Utterance { audio, start_ms, end_ms, brief } => {
                                     // Their "Hello?" is over: the greeting waiting for the line is said now.
                                     if let Some(o) = opening.as_mut() {
                                         o.heard = true;
                                     }
-                                    let paused = settle.as_mut().filter(|s| (s.start_ms, s.end_ms) == (start_ms, end_ms));
+                                    if let Some(p) = partial.take() {
+                                        p.abort();
+                                    }
+                                    // (They spoke on after the pause it was heard at: heard again, with the rest.)
+                                    if let Some(old) = settle.take_if(|s| (s.start_ms, s.end_ms) != (start_ms, end_ms)) {
+                                        old.task.abort();
+                                    }
+                                    let paused = settle.as_mut();
                                     let words = paused.as_ref().map(|s| s.words.clone());
-                                    let utterance = Utterance { audio, start_ms, end_ms, over: hearing.over, cut: hearing.cut, decides: hearing.may_cut, early, words, resumed: false, seq: caller.ended() };
+                                    let utterance = Utterance { audio, start_ms, end_ms, over: hearing.over, cut: hearing.cut, decides: hearing.may_cut, early, words, resumed: false, brief, seq: caller.ended() };
                                     match paused {
                                         // It cut off a reply that may yet go on: it waits for its words, heard at its pause.
                                         Some(s) if resume.is_some() => {
@@ -1638,6 +1771,23 @@ where
                 }
             }
             // The words of what they said over us, heard at a pause in it.
+            // What they are saying over us, while they still say it.
+            Some((of, words)) = partial_rx.recv() => {
+                if of != said_over || !detector.in_speech() {
+                    continue;
+                }
+                so_far = SoFar::of(&words).or(so_far);
+                let stop = match so_far {
+                    Some(SoFar::Stop) => true,
+                    // They had spoken long enough, and it is more than an acknowledgement after all.
+                    Some(SoFar::More) => hearing.held_back,
+                    _ => false,
+                };
+                let (out, quiet) = heard_now(&speaking);
+                if stop && hearing.went_on(out, quiet) {
+                    let _ = out_tx.send(ids.event("formlogic.realtime.speech_started", json!({}))).await;
+                }
+            }
             Some((start_ms, end_ms)) = words_rx.recv() => {
                 let Some(s) = settle.as_mut().filter(|s| (s.start_ms, s.end_ms) == (start_ms, end_ms)) else { continue };
                 s.heard = true;
@@ -1646,6 +1796,13 @@ where
                     continue;
                 }
                 let acknowledged = hearing.cut && s.words.get().is_some_and(|w| acknowledges(w, end_ms.saturating_sub(start_ms)));
+                // Too short to have stopped us, but more than an acknowledgement: we stop now, not when their pause ends.
+                if hearing.may_cut && s.words.get().is_some_and(|w| !w.is_empty() && !acknowledges(w, end_ms.saturating_sub(start_ms)) && (!s.brief || a_quick_word(w))) {
+                    let (out, quiet) = heard_now(&speaking);
+                    if hearing.went_on(out, quiet) {
+                        let _ = out_tx.send(ids.event("formlogic.realtime.speech_started", json!({}))).await;
+                    }
+                }
                 match resume.take() {
                     Some(r) if acknowledged => {
                         // Only an acknowledgement, and it is over: heard as one (ended now, if its pause
@@ -1660,7 +1817,7 @@ where
                         };
                         let seq = caller.ended();
                         caller.speaking.store(detector.in_speech(), Ordering::SeqCst);
-                        let _ = utter_tx.send(Utterance { audio, start_ms, end_ms, over: hearing.over, cut: false, decides: false, early: false, words: Some(s.words), resumed: true, seq });
+                        let _ = utter_tx.send(Utterance { audio, start_ms, end_ms, over: hearing.over, cut: false, decides: false, early: false, words: Some(s.words), resumed: true, brief: false, seq });
                         hearing = Hearing::default();
                         hub.emit(json!({"type": "call.resumed", "callId": ids.call, "itemId": r.item, "fromSentence": r.from, "sentences": r.lines, "atMs": clock.ms(Instant::now())}));
                         for line in r.lines {
@@ -2123,6 +2280,8 @@ mod tests {
     #[derive(Clone)]
     struct SpeechServer {
         heard: Arc<Mutex<String>>,
+        /// What the next hearings are answered with, before `heard`: words, or None for a refusal (busy).
+        next: Arc<Mutex<VecDeque<Option<String>>>>,
         hearing_ms: Arc<AtomicU64>,
         line_ms: Arc<AtomicU64>,
         /// Where not 0: each line streamed as the engine streams it, 80 ms of it this many ms after the last.
@@ -2135,12 +2294,17 @@ mod tests {
 
     impl SpeechServer {
         fn new() -> Self {
-            Self { heard: Arc::new(Mutex::new("Hello?".into())), hearing_ms: Arc::new(AtomicU64::new(0)), line_ms: Arc::new(AtomicU64::new(LINE_MS)), piece_ms: Arc::default(), prepared: Arc::default(), spoken: Arc::default() }
+            Self { heard: Arc::new(Mutex::new("Hello?".into())), next: Arc::default(), hearing_ms: Arc::new(AtomicU64::new(0)), line_ms: Arc::new(AtomicU64::new(LINE_MS)), piece_ms: Arc::default(), prepared: Arc::default(), spoken: Arc::default() }
         }
 
         /// What the caller's utterances are heard as, from now on.
         fn hears(&self, words: &str) {
             *self.heard.lock().unwrap() = words.to_string();
+        }
+
+        /// The next hearings: these words, one each (None: refused), and then what it `hears`.
+        fn hears_first(&self, words: &[Option<&str>]) {
+            self.next.lock().unwrap().extend(words.iter().map(|w| w.map(str::to_string)));
         }
 
         fn hearing_takes(&self, ms: u64) {
@@ -2163,7 +2327,7 @@ mod tests {
         async fn serve(&self) -> String {
             use axum::routing::post;
             let (line_ms, spoken, piece_ms, prepared) = (self.line_ms.clone(), self.spoken.clone(), self.piece_ms.clone(), self.prepared.clone());
-            let (heard, hearing_ms) = (self.heard.clone(), self.hearing_ms.clone());
+            let (heard, next, hearing_ms) = (self.heard.clone(), self.next.clone(), self.hearing_ms.clone());
             let app = axum::Router::new()
                 .route(
                     "/v1/audio/speech",
@@ -2191,10 +2355,14 @@ mod tests {
                     // (The upload is read, as a real server reads it: one answered without being read and then closed resets the connection under
                     // a body larger than the socket's buffers, and the call would see an error for an utterance longer than about six seconds.)
                     post(move |_upload: axum::body::Bytes| {
-                        let (text, wait) = (heard.lock().unwrap().clone(), hearing_ms.load(Ordering::SeqCst));
+                        let text = next.lock().unwrap().pop_front().unwrap_or_else(|| Some(heard.lock().unwrap().clone()));
+                        let wait = hearing_ms.load(Ordering::SeqCst);
                         async move {
                             tokio::time::sleep(Duration::from_millis(wait)).await;
-                            axum::Json(json!({"text": text}))
+                            match text {
+                                Some(text) => Ok(axum::Json(json!({"text": text}))),
+                                None => Err((axum::http::StatusCode::SERVICE_UNAVAILABLE, "Speech engine busy")),
+                            }
                         }
                     }),
                 );
@@ -2872,6 +3040,8 @@ mod tests {
         let (item, first) = a_reply_playing(&mut aokie, &REPLY).await;
         // Into its second line: the first was heard whole.
         tokio::time::sleep_until((first + Duration::from_millis(1_700)).into()).await;
+        // (Not made out while they still speak, as with a slow recogniser: the time they speak decides.)
+        aokie.speech.hears_first(&[Some(""), Some("")]);
         aokie.speech.hears("Yeah, sure.");
         // Long enough over the reply (600 ms of voice) to cut it off.
         let began = aokie.caller_live(saying(800));
@@ -2923,11 +3093,211 @@ mod tests {
         assert!(!told.iter().any(|v| v["type"] == "call.interrupted" || v["type"] == "call.resumed"), "{told:?}");
     }
 
+    #[test]
+    fn what_is_said_over_us_so_far_acknowledges_stops_us_or_is_more() {
+        for said in ["Yeah", "yeah sure", "Mm-hmm.", "all right", "yup", "okay great", "of course", "uh huh yeah okay right"] {
+            assert_eq!(SoFar::of(said), Some(SoFar::Acknowledging), "{said}");
+        }
+        for said in ["Stop.", "wait", "No", "yeah hang on", "Okay, stop", "Excuse me", "Sorry?", "actually it's", "just a second"] {
+            assert_eq!(SoFar::of(said), Some(SoFar::Stop), "{said}");
+        }
+        for said in ["What about", "yeah but", "is", "Tuesday", "hang", "just a", "know", "nobody"] {
+            assert_eq!(SoFar::of(said), Some(SoFar::More), "{said}");
+        }
+        assert_eq!((SoFar::of(""), SoFar::of("...")), (None, None));
+    }
+
+    #[test]
+    fn a_sound_too_brief_for_words_is_one_only_when_it_is_said_that_quickly() {
+        for said in ["No.", "Yes", "stop", "Wait!", "Yes please", "no no", "Okay", "Hang on", "two", "Hello?"] {
+            assert!(a_quick_word(said), "{said}");
+        }
+        for said in ["", "the", "uh", "mm", "Thank you for watching", "no it is not", "I", "you"] {
+            assert!(!a_quick_word(said), "{said}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_quick_no_is_answered_a_quick_stop_stops_and_a_cough_does_neither() {
+        // On a quiet line.
+        let mut aokie = Aokie::start(json!({})).await;
+        greeted(&mut aokie).await;
+        aokie.speech.hears("the");
+        aokie.caller_live([tone(140, 6_000.0), tone(1_000, 40.0)].concat());
+        let told = aokie.events_within(Duration::from_millis(1_500)).await;
+        assert!(!told.iter().any(|v| v["type"] == "call.caller" || v["type"] == "call.unheard"), "{told:?}");
+        aokie.speech.hears("No.");
+        aokie.caller_live([tone(140, 6_000.0), tone(1_000, 40.0)].concat());
+        let heard = aokie.event("call.caller", secs(5)).await.expect("their word, for the app");
+        assert_eq!((heard["text"].as_str(), heard["backchannel"].as_bool()), (Some("No."), Some(false)), "{heard}");
+        // Over a reply.
+        let mut aokie = Aokie::start(json!({})).await;
+        aokie.speech.hearing_takes(60);
+        let (_, first) = a_reply_playing(&mut aokie, &REPLY).await;
+        tokio::time::sleep_until((first + Duration::from_millis(300)).into()).await;
+        aokie.speech.hears("the");
+        aokie.caller_live([tone(140, 6_000.0), tone(900, 40.0)].concat());
+        let told = aokie.events_within(Duration::from_millis(1_300)).await;
+        assert!(!told.iter().any(|v| v["type"] == "call.caller" || v["type"] == "call.interrupted"), "{told:?}");
+        aokie.speech.hears("Stop.");
+        let (after, heard) = { let began = aokie.caller_live([tone(160, 6_000.0), tone(1_000, 40.0)].concat()); cut_after(&mut aokie, began).await };
+        eprintln!("TIMING a quick stop: cut {} ms after they began", after.as_millis());
+        assert!(after < Duration::from_millis(480), "cut {after:?} after they began");
+        assert_eq!((heard["text"].as_str(), heard["cut"].as_bool()), (Some("Stop."), Some(true)), "{heard}");
+    }
+
+    #[test]
+    fn an_acknowledgement_is_one_however_the_recogniser_writes_it() {
+        for said in ["All right.", "yup", "Yah", "ya okay", "uhhuh", "all right yeah sure great"] {
+            assert!(acknowledges(said, 900), "{said}");
+        }
+        assert!(!acknowledges("all right yeah sure great", 2_000), "said slowly, it is something to say");
+        for said in ["all", "all of it", "right wait", "yup but"] {
+            assert!(!acknowledges(said, 900), "{said}");
+        }
+        // (The rule shared with the phone plugin is not widened: it is the fixture's.)
+        assert!(!is_backchannel("All right."));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn yeah_sure_heard_while_it_is_said_never_stops_the_reply() {
+        let mut aokie = Aokie::start(json!({})).await;
+        aokie.speech.hearing_takes(120);
+        let (item, first) = a_reply_playing(&mut aokie, &REPLY).await;
+        tokio::time::sleep_until((first + Duration::from_millis(400)).into()).await;
+        aokie.speech.hears("Yeah, sure.");
+        // Longer than it takes to cut in (600 ms of voice): its words say it does not.
+        aokie.caller_live(saying(900));
+        let heard = aokie.event("call.caller", secs(5)).await.expect("their words, for the app");
+        assert_eq!((heard["over"].as_bool(), heard["cut"].as_bool(), heard["backchannel"].as_bool(), heard.get("resumed")), (Some(true), Some(false), Some(true), None), "{heard}");
+        let sent = aokie.sent_within(Duration::from_millis(4_000)).await;
+        assert!(!sent.iter().any(|v| v["type"] == "formlogic.realtime.speech_started" || v["type"] == "formlogic.realtime.output_item_started"), "{sent:?}");
+        assert!(sent.iter().any(|v| v["type"] == "formlogic.realtime.output_item_done" && v["itemId"] == item.as_str()), "{sent:?}");
+        assert_eq!(aokie.speech.spoken(), [&[GREETING][..], &REPLY].concat(), "nothing was said twice");
+        let told = aokie.events_within(Duration::from_millis(100)).await;
+        assert!(!told.iter().any(|v| v["type"] == "call.interrupted" || v["type"] == "call.resumed"), "{told:?}");
+    }
+
+    /// How long after the caller began the reply was cut (`call.interrupted`), and what the app was then told they said.
+    async fn cut_after(aokie: &mut Aokie, began: Instant) -> (Duration, Value) {
+        aokie.event("call.interrupted", secs(5)).await.expect("the reply was cut");
+        let after = began.elapsed();
+        (after, aokie.event("call.caller", secs(5)).await.expect("their words, for the app"))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stop_is_obeyed_as_it_is_heard_and_a_question_at_its_first_pause() {
+        let mut aokie = Aokie::start(json!({})).await;
+        aokie.speech.hearing_takes(60);
+        let (_, first) = a_reply_playing(&mut aokie, &REPLY).await;
+        tokio::time::sleep_until((first + Duration::from_millis(400)).into()).await;
+        aokie.speech.hears("Stop, stop.");
+        let (after, heard) = { let began = aokie.caller_live(saying(1_200)); cut_after(&mut aokie, began).await };
+        eprintln!("TIMING a stop: cut {} ms after they began", after.as_millis());
+        assert!(after >= Duration::from_millis(300) && after < Duration::from_millis(560), "cut {after:?} after they began");
+        assert_eq!((heard["cut"].as_bool(), heard["backchannel"].as_bool()), (Some(true), Some(false)), "{heard}");
+
+        // Short, and not a word to stop for: their first pause (300 ms) decides, not the end of it (500 ms).
+        let mut aokie = Aokie::start(json!({})).await;
+        aokie.speech.hearing_takes(60);
+        let (_, first) = a_reply_playing(&mut aokie, &REPLY).await;
+        tokio::time::sleep_until((first + Duration::from_millis(400)).into()).await;
+        aokie.speech.hears("Is Tuesday free?");
+        let (after, heard) = { let began = aokie.caller_live(saying(450)); cut_after(&mut aokie, began).await };
+        eprintln!("TIMING a short question: cut {} ms after they began", after.as_millis());
+        assert!(after >= Duration::from_millis(750) && after < Duration::from_millis(940), "cut {after:?} after they began");
+        assert_eq!((heard["text"].as_str(), heard["cut"].as_bool()), (Some("Is Tuesday free?"), Some(true)), "{heard}");
+        assert!(!aokie.fence_broken.load(Ordering::SeqCst), "an item started before the cancelled one was done");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_yeah_that_turns_into_a_question_cuts_in_as_it_does_and_so_does_acknowledging_on_and_on() {
+        let mut aokie = Aokie::start(json!({})).await;
+        aokie.speech.hearing_takes(60);
+        let (_, first) = a_reply_playing(&mut aokie, &REPLY).await;
+        tokio::time::sleep_until((first + Duration::from_millis(300)).into()).await;
+        aokie.speech.hears_first(&[Some("Yeah"), Some("Yeah"), Some("Yeah, but what")]);
+        aokie.speech.hears("Yeah, but what about Friday?");
+        let (after, heard) = { let began = aokie.caller_live(saying(1_400)); cut_after(&mut aokie, began).await };
+        eprintln!("TIMING yeah, but: cut {} ms after they began", after.as_millis());
+        assert!(after >= Duration::from_millis(780) && after < Duration::from_millis(1_100), "cut {after:?} after they began");
+        assert_eq!((heard["text"].as_str(), heard["cut"].as_bool(), heard["backchannel"].as_bool()), (Some("Yeah, but what about Friday?"), Some(true), Some(false)), "{heard}");
+
+        let mut aokie = Aokie::start(json!({})).await;
+        let (_, first) = a_reply_playing(&mut aokie, &REPLY).await;
+        tokio::time::sleep_until((first + Duration::from_millis(300)).into()).await;
+        aokie.speech.hears("Yeah yeah yeah yeah yeah");
+        let (after, heard) = { let began = aokie.caller_live(saying(2_200)); cut_after(&mut aokie, began).await };
+        assert!(after >= Duration::from_millis(1_450) && after < Duration::from_millis(1_950), "cut {after:?} after they began");
+        assert_eq!(heard["cut"].as_bool(), Some(true), "{heard}");
+    }
+
+    /// The real Low VRAM engines on both sides of a call: they speak the receptionist's lines and the caller's, and hear the
+    /// caller over the receptionist. Set `OAIY_LIGHTWEIGHT_VOICE` to the address of a running `voice-cpu.mjs` (see
+    /// `docs/lightweight-voice.md`); without it nothing is tested here.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn on_the_low_vram_engines_an_acknowledgement_is_talked_over_and_a_word_to_stop_stops() {
+        let Ok(at) = std::env::var("OAIY_LIGHTWEIGHT_VOICE") else { return };
+        let engines = Engines::at(&at, &at);
+        // (what they say, whether it stops the reply)
+        for (words, stops) in [("Yeah, sure.", false), ("Okay, great.", false), ("Yeah, yeah, okay.", false), ("Stop.", true), ("Wait a second.", true), ("Is Tuesday free?", true), ("Yeah, but what about Friday afternoon?", true)] {
+            let (tx, mut rx) = mpsc::channel(64);
+            let (made, voice) = tokio::join!(async { let made = engines.speak(words, None, &tx).await; drop(tx); made }, async {
+                let mut voice: Vec<i16> = Vec::new();
+                while let Some(samples) = rx.recv().await {
+                    voice.extend(samples);
+                }
+                voice
+            });
+            made.unwrap();
+            // Its voice alone, from its first sound to its last.
+            let loud = |s: &i16| s.unsigned_abs() > 500;
+            let voice = &voice[voice.iter().position(loud).unwrap()..=voice.iter().rposition(loud).unwrap()];
+            let hub = VoiceHub::new(Engines::at(&at, &at), |_| None);
+            let mut aokie = Aokie::open(hub, SpeechServer::new(), at.clone(), format!("call_{}", next_item("test")), json!({})).await;
+            let (_, first) = a_reply_playing(&mut aokie, &["We are open from nine in the morning until five in the afternoon.", "And on Sundays we rest, all day."]).await;
+            tokio::time::sleep_until((first + Duration::from_millis(700)).into()).await;
+            let began = aokie.caller_live([voice, &tone(1_500, 40.0)].concat());
+            let mut cut = None;
+            let heard = loop {
+                let v = tokio::time::timeout(secs(8), aokie.events.recv()).await.unwrap_or_else(|_| panic!("{words}: nothing heard")).unwrap();
+                match v["type"].as_str() {
+                    Some("call.interrupted") => cut = Some(began.elapsed().as_millis()),
+                    Some("call.caller") => break v,
+                    _ => {}
+                }
+            };
+            eprintln!("TIMING low VRAM engines: \"{words}\" ({} ms long) heard as \"{}\", its words in {} ms after it ended; the reply {}", voice.len() * 1000 / WIRE_RATE as usize, heard["text"].as_str().unwrap_or(""), (began.elapsed().as_millis() as i64 - voice.len() as i64 * 1000 / WIRE_RATE as i64), cut.map_or("went on".into(), |ms| format!("stopped after {ms} ms")));
+            assert_eq!((cut.is_some(), heard["backchannel"].as_bool()), (stops, Some(!stops)), "{words}: {heard}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn words_a_busy_engine_refused_are_heard_again_and_the_app_is_told_when_they_never_are() {
+        let mut aokie = Aokie::start(json!({})).await;
+        greeted(&mut aokie).await;
+        // Busy once: asked again, and heard.
+        aokie.speech.hears_first(&[None]);
+        aokie.speech.hears("Is Tuesday free?");
+        aokie.caller_live(saying(700));
+        let heard = aokie.event("call.caller", secs(5)).await.expect("their words, for the app");
+        assert_eq!(heard["text"].as_str(), Some("Is Tuesday free?"));
+        let told = aokie.events_within(Duration::from_millis(1_500)).await;
+        assert!(!told.iter().any(|v| v["type"] == "call.unheard" || v["type"] == "call.error"), "{told:?}");
+        // Refused twice: nobody knows what they said, and the app is told so.
+        aokie.speech.hears_first(&[None, None]);
+        aokie.caller_live(saying(700));
+        let unheard = aokie.event("call.unheard", secs(5)).await.expect("the app is told");
+        assert_eq!(unheard["over"].as_bool(), Some(false), "{unheard}");
+        assert!(unheard["endMs"].as_u64() > unheard["startMs"].as_u64(), "{unheard}");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_reply_from_the_app_while_the_caller_settles_stops_the_cut_one_going_on_and_their_words_drop_it() {
         let mut aokie = Aokie::start(json!({})).await;
         let (_, first) = a_reply_playing(&mut aokie, &REPLY).await;
         tokio::time::sleep_until((first + Duration::from_millis(400)).into()).await;
+        aokie.speech.hears_first(&[Some(""), Some("")]);
         aokie.speech.hears("Yeah, sure.");
         aokie.caller_live(saying(800));
         aokie.event("call.interrupted", secs(5)).await.expect("the reply was cut");
@@ -3215,6 +3585,7 @@ mod tests {
         let mut aokie = Aokie::start(json!({})).await;
         let (_, first) = a_reply_playing(&mut aokie, &REPLY).await;
         tokio::time::sleep_until((first + Duration::from_millis(400)).into()).await;
+        aokie.speech.hears_first(&[Some(""), Some("")]);
         aokie.speech.hears("Yeah, sure.");
         aokie.caller_live(saying(800));
         aokie.event("call.interrupted", secs(5)).await.expect("the reply was cut");

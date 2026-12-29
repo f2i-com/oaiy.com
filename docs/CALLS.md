@@ -15,10 +15,10 @@ phone ── Bluetooth ── Aokie ── formlogic.realtime (24 kHz PCM16) ─
                                                         Agent page → Front desk → the call's sub-agent
 ```
 
-**Services → OAIY Voice** offers Standard (GPU with a reference clip) and
-[lightweight speech](../platform/desktop/docs/lightweight-voice.md) (English recognition and Serena).
+**Services → OAIY Voice** offers Standard (GPU with a reference clip) and two
+[Low VRAM engines](../platform/desktop/docs/lightweight-voice.md) (English recognition and Serena).
 Lightweight WebGPU falls back to CPU separately for recognition and synthesis.
-Choose Lightweight CPU to keep GPU memory free. The call protocol stays the same.
+Choose Lightweight CPU to keep GPU memory free. The call protocol, and everything below, stays the same.
 
 ## Always listening
 
@@ -37,6 +37,7 @@ Everything carries a time, in milliseconds from the moment the call began:
 | `call.caller` | `startMs`, `endMs`: first and last voiced frame | `over`, `cut`: it made us stop, `backchannel`: an "mm-hmm" we talked on over |
 | `call.said` | `startMs`, `endMs`: when that sentence plays | `itemId` |
 | `call.interrupted` | `atMs`: when we stopped | `playedMs` from Aokie |
+| `call.unheard` | `startMs`, `endMs` | They spoke, and the speech engine failed twice to say what: the agent asks them to repeat it |
 
 The agent reads the caller's words with their time and how they fell
 against its own speech: `Caller [0:42]: …`, or `Caller [0:42, over you as
@@ -49,11 +50,29 @@ knows exactly what was heard of its reply.
 Who speaks is decided, not reflexive.
 
 - **The caller speaks over the agent.** The agent does not stop at the first
-  sound. It stops once the caller has spoken for 600 ms, or, when they stop
-  sooner, once their words are heard and are more than an acknowledgement.
-  "Mm-hmm", "yeah", "okay", "right" and "I see" (up to three such words) are
-  heard and the agent talks on: they start no reply, and reach the agent
-  with the caller's next words. "Wait", "stop", "no" and "sorry" stop it.
+  sound. Their words are heard while they still say them (from 300 ms of
+  voice, then every 240 ms; `Heard::Partial` in `voice/audio.rs`), and decide:
+  - "Stop", "wait", "no", "hang on", "excuse me" stop it at once, also after a
+    "yeah".
+  - "Mm-hmm", "yeah", "okay", "right" and "I see" do not stop it, however long
+    they take to say (up to 1.5 seconds: then the caller wants a word).
+  - Anything else stops it after 600 ms of voice, or at the caller's first
+    pause (300 ms) when they say less.
+  Where the recogniser has not answered by then, 600 ms of voice stops it all
+  the same; if the words turn out to be only an acknowledgement, the reply is
+  taken up again from the first line the caller did not hear.
+- **A quick word.** "No", "yes" or "stop" said quickly has under 200 ms of
+  voice, as a cough has. It is heard, and counts when it is one of the words
+  people say that quickly (`a_quick_word` in `voice/call.rs`); anything else so
+  short is taken for a noise.
+- **The pad.** What the caller says while the agent talks on is kept, with
+  when it was said and what the agent was saying, and reaches the agent with
+  the caller's next words. If they say nothing more, the agent reads it when
+  it was an answer ("yeah" over the end of "Would Tuesday suit?": 0.7 seconds
+  after the agent has finished) or a request made before the greeting (2
+  seconds after), so the caller is not left waiting (`watchPad` in
+  `app/src/sessions.ts`). An "mm-hmm" over a statement asks for nothing. What
+  is still on the pad when the call ends stays in its record.
 - **The greeting** is never cut off: people say "hello?" as a call connects.
   What they say is still heard and answered.
 - **The goodbye**: Aokie hears the caller at once, so "wait, one more thing"
