@@ -4,7 +4,9 @@
 
 **28 December 2026:** SoftN v0.0.66, ZIPP v0.0.56, fixes for current Claude models, checks on what the phone agent asks for and dependency updates. See [the update](#update-of-28-december-2026) and [draft notes for 0.1.37](#draft-release-notes-for-0137).
 
-**29 December 2026:** SoftN v0.0.67, a Low VRAM voice for calls, calls closer to full duplex, and checks for the web apps the Agent builds. See [the update](#update-of-29-december-2026). Not released yet: the next SoftN version comes first.
+**29 December 2026:** SoftN v0.0.67, a Low VRAM voice for calls, calls closer to full duplex, and checks for the web apps the Agent builds. See [the update](#update-of-29-december-2026). Not released yet.
+
+**30 December 2026:** SoftN v0.0.69 with ZIPP v0.0.58, XDB v0.1.9 and new runtime packs. See [the update](#update-of-30-december-2026). Not released yet.
 
 **Before running saved flows**, review [the changes in saved flows](#saved-flows-that-answer-differently-now). In particular, steps after a loop that used to be skipped can now send messages or write files. Check those steps before running a flow with real data.
 
@@ -133,6 +135,27 @@ After those runs only documents changed: this file and one paragraph of `docs/AG
 - Should the shell get `mapfile`, `readarray`, `shopt` and `exec`?
 - Should an open avatar session be allowed to hold the graphics card without a limit?
 
+## Update of 30 December 2026
+
+On `main` after 0.1.37, not released.
+
+**SoftN v0.0.69, ZIPP v0.0.58 and XDB v0.1.9**
+- The preview, the Agent's engine, both flow engines, their notices, and the Agent's guide and reference come from these releases. The runtime packs are .NET 0.0.6, Flash 0.0.8, Android 0.0.7, Office 0.0.2 and BI 0.0.2; iOS stays at 0.0.3.
+- Now works in web apps: the window's own handlers and `<body onload>`, `navigator.clipboard.writeText()` after a click, popovers, `crypto.subtle`, dates and money in other languages, and sizes from the first line of a script. Most failures at the start are reported.
+- `softn_check` no longer warns of any of these, and the Agent's guide says how they work. `webapps.mjs` holds them to it.
+- It still names `confirm()` and `prompt()`, a Vue template without its compiler, and one new thing: an async function that the window's `load` event runs (the second point below).
+
+**For the next SoftN version**, found while testing v0.0.69. The first two come from `packages/@softn/core/src/document-shell/shell-source.ts`. The causes are read from the code, and no fix was tried.
+- **`ResizeObserver` is called when an element only moves.** A box of a fixed size below one that grew 30 times: Chrome calls its observer 0 times, SoftN on nearly every frame. An app that changes the page in the callback can go round without end. `boxesMeasured()` passes on every box it is sent, and the page sends one for a new position too: only a new width or height should count.
+- **A failure in an async `load` handler is lost.** `window.onload = async () => …` and `addEventListener('load', load)` leave an empty page and no error. `ready()` drops what the listener returns, where a call in `onclick="…"` is kept in `__softnHeld`. `webapps.mjs` fails when this works, so the warning can then go.
+- A failed promise is also not heard from `queueMicrotask(load)`, from an async function given to `forEach`, and from one kept in a variable.
+- A `<dialog>` just opened measures 0 in the next frame if the app never asked for its size before.
+- Australian dollars in US English are written `-AUD 1,234.50`, where Chrome writes `-A$1,234.50`. Of 630 comparisons in 30 languages and regions, 627 were the same as Chrome's.
+
+**Known in OAIY:** the preview of a plain web page (not a SoftN app) still writes every date and amount as US English, as ZIPP does by itself. SoftN asks the browser for the others (`guest-intl.ts`).
+
+**Not tested:** the runtime packs with programs of their own, and what the update of 29 December names.
+
 ## Update of 29 December 2026
 
 On `main` after 0.1.37, not released.
@@ -161,14 +184,7 @@ On `main` after 0.1.37, not released.
 **The Agent's start-up**
 - When the page starts slowly, it no longer moves the cursor to the message box if the person has clicked or typed somewhere else meanwhile.
 
-**For the next SoftN version**, found while testing. `webapps.mjs` fails on a line when one of these starts to work, so the warning can then go:
-- `window.onload`, `<body onload>`, and the window's `onresize`, `onscroll`, key, mouse and pointer handlers are never called. `window.onerror`, `onhashchange`, `onpopstate` and the `document.on…` ones are.
-- A promise that rejects as the app starts (`load();` at the end of a script) is reported nowhere, and the app's own `unhandledrejection` listener does not hear it. One in a click handler or a timer is reported. This one matters most: such an app stays empty with no error.
-- `Intl` says it supports `en-AU` and `en-GB` but formats as US English: 1 February 2027 is 2/1/2027.
-- `navigator.clipboard.writeText()` is refused in web apps, where `softn.device.clipboardWrite()` works.
-- `confirm()`'s message suggests a `<Confirm>` component, which a web app does not have.
-- `crypto.subtle` and `showPopover()` are missing. Element sizes are 0 until the first drawing.
-- `<Field label>` names a group and not its input, so a screen reader may not announce the input's name.
+**What SoftN v0.0.67 could not do** was listed here. SoftN v0.0.68 fixed nearly all of it: see [30 December](#update-of-30-december-2026).
 
 **Not tested:** a real phone call, the WebGPU mode of the lightweight engines on a graphics card, and the installed app.
 

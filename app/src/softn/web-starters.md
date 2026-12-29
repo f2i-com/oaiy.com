@@ -149,22 +149,14 @@ These tools read and change the database file (or its seeds) in the project. The
 
 ## What differs from a browser
 
-An engine 2 app runs in SoftN's own sandbox. Nearly all of the browser's names work as they do on a web site: ES modules, `fetch` of the app's own files, `localStorage`, `sessionStorage`, IndexedDB, workers, canvas, SVG, forms, `<dialog>`, `history`, observers, `structuredClone`, downloads from a `Blob`, `window.print()`, and links to other pages of the app. TypeScript files run as they are, and `import React from 'react'` works. `softn_check` names the habits below where it finds them. Write these instead:
+An engine 2 app runs in SoftN's own sandbox. Nearly all of the browser's names work as they do on a web site: ES modules, `fetch` of the app's own files, `localStorage`, `sessionStorage`, IndexedDB, workers, canvas, SVG, forms, `<dialog>`, popovers, `history`, observers, `crypto.subtle`, `structuredClone`, downloads from a `Blob`, `window.print()`, and links to other pages of the app. TypeScript files run as they are, and `import React from 'react'` works. `softn_check` names the habits below where it finds them. Write these instead:
 
-- **Starting up:** `window.onload = …` and `<body onload>` are never called. Run the code at the end of a module script, or use `window.addEventListener('load', …)`. The same goes for `window.onresize`, `window.onscroll`, `window.onkeydown` and the mouse and touch ones: use `addEventListener`.
-- **Failing at the start:** when `load();` at the end of a script fails, nothing reports it. Write `load().catch(showError)` with the error put on the page, or `await load();` as the last line of a module script.
+- **Failing at the start:** an error as the app starts is in `softn_check`, but for one: the failure of an async function that the window's `load` event runs (`window.onload = async () => …`, `window.addEventListener('load', load)`) is lost, and the page stays empty. Write `load();` as the last line of a module script.
 - **Asking:** `confirm()` and `prompt()` throw. Show your own `<dialog>` (`showModal()`, `close()`) and carry on from its buttons. `alert()` works.
-- **Copying:** `navigator.clipboard.writeText()` is refused. In the click handler, `await softn.device.clipboardWrite(text)`.
-- **Sizes:** `getBoundingClientRect()`, `offsetWidth` and `clientWidth` are 0 while the app starts, in its first `requestAnimationFrame` too. Take the size a `ResizeObserver` gives, which comes once the page is drawn and whenever it changes. In a click or key handler they are right.
-- **Dates and money:** every locale is formatted as US English, `'en-AU'` and `'en-GB'` too: 1 February comes out as 2/1/2027. For a person elsewhere, put the parts together:
-
-```js
-const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-const day = (d) => `${d.getDate()} ${months[d.getMonth()]} ${d.getFullYear()}`; // 1 Feb 2027
-const money = (n) => `${n < 0 ? '-' : ''}$${Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`; // $1,234.50
-```
-
-- **Not there:** `crypto.subtle` (`crypto.randomUUID()` and `getRandomValues()` are), popovers, cookies, `speechSynthesis`, `Notification`, and other sites unless `permission.json` allows them.
+- **Copying:** `navigator.clipboard.writeText(text)` works within a few seconds of the person's click or key, and is refused at any other time. The clipboard is never read: let the person paste into a field.
+- **Sizes:** the elements in the HTML have their size from the first line of the script. One the script adds, changes or shows (a `<dialog>` just opened too) measures as before, or 0, until the page is drawn again. Take what a `ResizeObserver` gives, which comes then and at every change. It also comes when the element only moved: draw again only if the size is another than last time.
+- **Dates and money:** they follow the locale you name, and the person's own when you name none. Name one (`'en-AU'`) where the app is for one country, and the currency always: `n.toLocaleString('en-AU', { style: 'currency', currency: 'AUD' })`.
+- **Not there:** cookies, `speechSynthesis`, `Notification`, and other sites unless `permission.json` allows them.
 - **Vue:** the starter's Vue has no template compiler. Return `h(…)` from `setup()`; a `template` string or `{{ }}` in the page shows nothing.
 
 ## Sound, mouse, gamepads and WebAssembly

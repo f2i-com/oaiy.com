@@ -65,18 +65,15 @@ try {
   const habits = [
     ['confirm', "try { confirm('Sure?'); say('works'); } catch { say('fails'); }", 'confirm() throws here'],
     ['prompt', "try { prompt('Name'); say('works'); } catch { say('fails'); }", 'prompt() throws here'],
-    ['clipboard', "(async () => { try { await navigator.clipboard.writeText('x'); say('works'); } catch { say('fails'); } })();", 'copying this way is refused'],
-    ['execCommand', "say(document.execCommand('copy') ? 'works' : 'fails');", 'copying this way is refused'],
-    ['subtle', "Promise.resolve().then(() => crypto.subtle.digest('SHA-256', new Uint8Array(1))).then(() => say('works'), () => say('fails'));", 'crypto.subtle is not here'],
-    ['popover', "try { document.querySelector('ul').showPopover(); say('works'); } catch { say('fails'); }", 'popovers are not here'],
-    ['date', "say(new Date(2027, 1, 1).toLocaleDateString('en-GB') === '01/02/2027' ? 'works' : 'fails');", '"en-GB" is formatted as US English'],
-    ['money', "say(new Intl.NumberFormat('en-AU', { style: 'currency', currency: 'AUD' }).format(5) === '$5.00' ? 'works' : 'fails');", '"en-AU" is formatted as US English'],
   ];
-  await check('each habit the check warns of does not work in this runtime, and the check names it', async () => {
-    await app('habits', {
-      'index.html': html(`${habits.map(([name]) => `<button id="${name}">${name}</button>`).join('')}<ul></ul><script type="module" src="./app.js"></script>`),
-      'app.js': habits.map(([name, code]) => `document.getElementById('${name}').onclick = () => { const say = (t) => document.querySelector('ul').insertAdjacentHTML('beforeend', '<li>${name} ' + t + '</li>'); ${code} };`).join('\n'),
+  /** An app with a button for each: a press runs its code, which says its name and how it went. */
+  const buttons = (root, all, first = '') =>
+    app(root, {
+      'index.html': html(`${all.map(([name]) => `<button id="${name}">${name}</button>`).join('')}<ul></ul><div id="menu" popover>The menu</div><input id="field" value="from the field"><script type="module" src="./app.js"></script>`),
+      'app.js': `${first}\n` + all.map(([name, code]) => `document.getElementById('${name}').onclick = () => { const say = (t) => document.querySelector('ul').insertAdjacentHTML('beforeend', '<li>${name} ' + t + '</li>'); ${code} };`).join('\n'),
     });
+  await check('each habit the check warns of does not work in this runtime, and the check names it', async () => {
+    await buttons('habits', habits);
     const checked = await tool('softn_check', { app: 'habits' });
     for (const [name, , words] of habits) expect(checked.content.includes(words), `${name} was not named:\n${checked.content}`);
     for (const [name] of habits) {
@@ -87,7 +84,32 @@ try {
     for (const [name] of habits) expect(page.includes(`${name} fails`), `${name} works now: take it out of webHabits.ts and web-starters.md`);
   });
 
-  await check("the window's own handlers are never called, and the listeners the check names instead are", async () => {
+  await check('what pages commonly do works, and the check says nothing of it: copying, popovers, crypto.subtle, dates and money', async () => {
+    const works = [
+      ['copy', "navigator.clipboard.writeText('copied by the app').then(() => say('works'), (e) => say(e.message));"],
+      ['execute', "const f = document.getElementById('field'); f.focus(); f.select(); say(document.execCommand('copy') ? 'works' : 'fails');"],
+      ['subtle', "crypto.subtle.digest('SHA-256', new TextEncoder().encode('a')).then((b) => say(new Uint8Array(b)[0] === 202 ? 'works' : 'is wrong'), (e) => say(e.message));"],
+      ['popover', "const m = document.getElementById('menu'); m.showPopover(); say(m.matches(':popover-open') ? 'works' : 'fails'); m.hidePopover();"],
+      ['date', "say(new Date(2027, 1, 1).toLocaleDateString('en-GB') === '01/02/2027' && new Date(2027, 1, 1).toLocaleDateString('de-DE') === '1.2.2027' ? 'works' : 'fails');"],
+      ['money', "say((1234.5).toLocaleString('en-AU', { style: 'currency', currency: 'AUD' }) === '$1,234.50' ? 'works' : 'fails');"],
+      ['read', "navigator.clipboard.readText().then(() => say('reads what the person copied'), () => say('works'));"],
+    ];
+    // Without a click, the clipboard is not the app's to write.
+    await buttons('works', works, "navigator.clipboard.writeText('taken unasked').then(() => document.body.append('took the clipboard'), () => document.body.append('asked in vain'));");
+    const checked = await tool('softn_check', { app: 'works' });
+    expect(!checked.isError && checked.content.includes('no problems found in the files'), checked.content);
+    await until('works', 'asked in vain');
+    const held = () => page.evaluate(async () => { window.focus(); return navigator.clipboard.readText(); });
+    for (const [name] of works) {
+      await press(name);
+      const said = (await until('works', `\n${name} `)).split('\n').find((line) => line.startsWith(`${name} `));
+      expect(said === `${name} works`, said);
+      if (name === 'copy') expect((await held()) === 'copied by the app', `the clipboard holds: ${await held()}`);
+      if (name === 'execute') expect((await held()) === 'from the field', `the clipboard holds: ${await held()}`);
+    }
+  });
+
+  await check("the window's own handlers are called, as its listeners are", async () => {
     const events = ['load', 'resize', 'scroll', 'keydown', 'keyup', 'click', 'mousemove', 'pointerdown'];
     await app('handlers', {
       'index.html': html('<button>Go</button><ul></ul><div style="height:3000px"></div><script type="module" src="./app.js"></script>'),
@@ -96,7 +118,7 @@ const say = (t) => { if (!seen.has(t)) { seen.add(t); document.querySelector('ul
 ${events.map((e) => `window.on${e} = () => say('handler ${e}'); window.addEventListener('${e}', () => say('listener ${e}'));`).join('\n')}`,
     });
     const checked = await tool('softn_check', { app: 'handlers' });
-    for (const e of events) expect(checked.content.includes(`window.on${e} is never called`), `${e} was not named:\n${checked.content}`);
+    expect(!checked.isError && checked.content.includes('no problems found in the files'), checked.content);
     await press('Go');
     await page.keyboard.press('k');
     const box = await page.evaluate(() => { const r = window.harness.frame().getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; });
@@ -104,60 +126,60 @@ ${events.map((e) => `window.on${e} = () => say('handler ${e}'); window.addEventL
     await page.mouse.move(box[0] + 20, box[1] + 20);
     await page.mouse.wheel({ deltaY: 200 });
     await page.setViewport({ width: 1100, height: 800 });
-    for (const e of events) await until('handlers', `listener ${e}`);
-    const worked = (await shown('handlers')).match(/handler \w+/g) ?? [];
-    expect(!worked.length, `these work now, take them out of webHabits.ts and web-starters.md: ${worked.join(', ')}`);
+    for (const e of events) for (const kind of ['listener', 'handler']) await until('handlers', `${kind} ${e}`);
   });
 
-  await check('a failure as the app starts is told to nobody, unless it is awaited, as the check says', async () => {
+  await check('a failure as the app starts is in the check, but for an async function the load event runs, which the check names', async () => {
     const load = "async function load() {\n  const r = await fetch('./none.json');\n  if (!r.ok) throw new Error('no such file');\n}\n";
     const files = (call) => ({ 'index.html': html('<p>Page</p><script type="module" src="./app.js"></script>'), 'app.js': `${load}${call}` });
-    await app('unheard', files('load();'));
-    const unheard = await tool('softn_check', { app: 'unheard' });
-    expect(unheard.content.includes('if load() fails as the app starts, nothing reports it'), unheard.content);
-    await new Promise((r) => setTimeout(r, 500));
-    expect(!(await shown('unheard')).includes('no such file'), 'the runtime reports it now: take it out of webHabits.ts and web-starters.md');
-    await app('heard', files('await load();'));
-    const heard = await tool('softn_check', { app: 'heard' });
-    expect(heard.content.includes('Render errors:') && heard.content.includes('no such file') && !heard.content.includes('warning'), heard.content);
+    const heard = { called: 'load();', awaited: 'await load();', waited: "window.addEventListener('load', () => { load(); });", ready: "document.addEventListener('DOMContentLoaded', load);" };
+    for (const [name, call] of Object.entries(heard)) {
+      await app(name, files(call));
+      const { content } = await tool('softn_check', { app: name });
+      expect(content.includes('Render errors:') && content.includes('no such file') && !content.includes('warning'), `${call}\n${content}`);
+    }
+    for (const [name, call] of Object.entries({ given: "window.addEventListener('load', load);", onload: 'window.onload = async () => {\n  await load();\n};' })) {
+      await app(name, files(call));
+      const { content } = await tool('softn_check', { app: name });
+      expect(content.includes('fails as the app starts, nothing reports it'), `${call}\n${content}`);
+      await new Promise((r) => setTimeout(r, 500));
+      expect(!(await shown(name)).includes('no such file'), `the runtime reports ${call} now: take it out of webHabits.ts and web-starters.md`);
+    }
   });
 
-  await check('a page whose code never ran is said to show nothing, with the reason; one that shows something late is not', async () => {
-    await app('empty', { 'index.html': html('<div id="app"></div><script>function start() { document.getElementById("app").textContent = "Started"; }</script>', '<body onload="start()">') });
+  await check('a page whose code never ran is said to show nothing; one that begins with its body, or shows something late, is not', async () => {
+    const start = '<div id="app"></div><script>function start() { document.getElementById("app").textContent = "Started"; }</script>';
+    await app('empty', { 'index.html': html(start) });
     const empty = await tool('softn_check', { app: 'empty' });
-    expect(empty.content.includes("the body's onload is never called") && empty.content.includes('But the page has no text, control or picture on it'), empty.content);
+    expect(empty.content.includes('But the page has no text, control or picture on it'), empty.content);
+    await app('body', { 'index.html': html(start, '<body onload="start()">') });
     await app('late', { 'index.html': html('<div id="app"></div><script>window.addEventListener("load", () => setTimeout(() => { document.getElementById("app").textContent = "Started"; }, 300));</script>') });
-    const late = await tool('softn_check', { app: 'late' });
-    expect(!late.isError && !late.content.includes('no text, control or picture') && !late.content.includes('warning'), late.content);
+    for (const name of ['body', 'late']) {
+      const { isError, content } = await tool('softn_check', { app: name });
+      expect(!isError && !content.includes('no text, control or picture') && !content.includes('warning'), content);
+      await until(name, 'Started');
+    }
   });
 
-  await check('what the guide says to write instead works: copying, asking, sizes, dates and money', async () => {
+  await check('what the guide says of asking and of sizes is so', async () => {
     await app('instead', {
-      'index.html': html('<div id="box" style="width:300px;height:20px"></div><button id="copy">Copy</button><button id="ask">Ask</button><dialog id="d"><p>Delete it?</p><button id="yes">Delete</button></dialog><ul></ul><script type="module" src="./app.js"></script>'),
+      'index.html': html('<div id="box" style="width:300px;height:20px"></div><button id="ask">Ask</button><dialog id="d" style="width:240px;padding:0;border:0"><p>Delete it?</p><button id="yes">Delete</button></dialog><ul></ul><script type="module" src="./app.js"></script>'),
       'app.js': `const $ = (id) => document.getElementById(id);
 const say = (t) => document.querySelector('ul').insertAdjacentHTML('beforeend', '<li>' + t + '</li>');
-$('copy').onclick = async () => { await softn.device.clipboardWrite('copied in the app'); say('copied'); };
-softn.device.clipboardWrite('taken unasked').then((r) => say(r?.ok ? 'took the clipboard' : 'not unasked'), () => say('not unasked'));
-$('ask').onclick = () => { say('box ' + $('box').offsetWidth); $('d').showModal(); };
-$('yes').onclick = () => { $('d').close(); say('deleted'); };
-new ResizeObserver(() => say('width ' + $('box').getBoundingClientRect().width)).observe($('box'));
-const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-const day = (d) => \`\${d.getDate()} \${months[d.getMonth()]} \${d.getFullYear()}\`;
-const money = (n) => \`\${n < 0 ? '-' : ''}$\${Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}\`;
-say(day(new Date(2027, 1, 1)) + ' ' + money(1234.5) + ' ' + money(-2));`,
+say('first line ' + $('box').offsetWidth);
+const made = document.createElement('div');
+made.style.cssText = 'width:120px;height:10px';
+document.body.append(made);
+new ResizeObserver(() => say('made ' + made.offsetWidth)).observe(made);
+new ResizeObserver(() => say('dialog ' + $('d').getBoundingClientRect().width)).observe($('d'));
+$('ask').onclick = () => $('d').showModal();
+$('yes').onclick = () => { $('d').close(); say('deleted'); };`,
     });
     const checked = await tool('softn_check', { app: 'instead' });
     expect(!checked.isError && checked.content.includes('no problems found in the files'), checked.content);
-    await until('instead', 'width 300');
-    await until('instead', '1 Feb 2027 $1,234.50 -$2.00');
-    // Without a click, the clipboard is not the app's to write.
-    await until('instead', 'not unasked');
-    await press('Copy');
-    await until('instead', 'copied');
-    const held = await page.evaluate(async () => { window.focus(); return navigator.clipboard.readText(); });
-    expect(held === 'copied in the app', `the clipboard holds: ${held}`);
+    for (const words of ['first line 300', 'made 120']) await until('instead', words);
     await press('Ask');
-    await until('instead', 'box 300');
+    await until('instead', 'dialog 240');
     await press('Delete');
     await until('instead', 'deleted');
   });

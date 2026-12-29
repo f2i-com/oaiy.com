@@ -32,34 +32,55 @@ describe('what is code in a script', () => {
 
 describe("habits SoftN's web runtime does not have", () => {
   it('names each with its line, the same one once a file', () => {
-    expect(said('let a = 1;\nwindow.onload = () => {};\nwindow.onload = null;')).toEqual(['2: window.onload']);
-    expect(said('window.onkeydown = (e) => {}\nwindow.onresize = fit')).toEqual(['1: window.onkeydown', '2: window.onresize']);
     expect(said("if (confirm('Delete?')) go();\nconst n = window.prompt('Name');")).toEqual(['1: confirm()', '2: prompt()']);
-    expect(said('await navigator.clipboard.writeText(t)')).toEqual(['1: copying']);
-    expect(said("document.execCommand('copy')")).toEqual(['1: copying']);
-    expect(said("await crypto.subtle.digest('SHA-256', b)")).toEqual(['1: crypto.subtle']);
-    expect(said('menu.showPopover()')).toEqual(['1: popovers']);
-    expect(said("d.toLocaleDateString('en-AU')\nnew Intl.NumberFormat(\"de-DE\", {})")).toEqual(['1: "en-AU"', '2: "de-DE"']);
-    expect(said('async function load() {\n  draw(await get());\n}\nload();')).toEqual(['4: if']);
-    expect(said('const start = async () => {\n  await go();\n}\nstart()')).toEqual(['4: if']);
-    expect(said("d.toLocaleString('en-AU', { day: 'numeric', month: 'short' })\nn.toLocaleString('en-GB', { style: 'currency', currency: 'GBP' })")).toEqual(['1: "en-AU"', '2: "en-GB"']);
-    expect(said("new Date(t).toLocaleString('en-GB')\nitem.createdAt.toLocaleString('en-NZ')")).toEqual(['1: "en-GB"', '2: "en-NZ"']);
     expect(said("if (!confirm('Sure?')) return;\nconst ok = quiet ? confirm('A') : true;")).toEqual(['1: confirm()']);
     expect(said("const ok = quiet ? confirm('A') : true;")).toEqual(['1: confirm()']);
-    expect(said("async function load() {\n  await go();\n}\nload()\nnext();")).toEqual(['4: if']);
     expect(said("createApp({ template: '<b>{{ n }}</b>' })", true)).toEqual(['1: this']);
+  });
+
+  it('names an async function the load event runs, whose failure is lost', () => {
+    const load = 'async function load() {\n  draw(await get());\n}\n';
+    for (const lost of ['window.onload = load;', 'window.onload = load', "window.addEventListener('load', load);", 'addEventListener("load", load, { once: true })', "globalThis.addEventListener( 'load' , load )"]) {
+      const [habit, ...more] = scriptHabits(load + lost);
+      expect(habit?.line, lost).toBe(4);
+      expect(habit.message, lost).toContain('if load() fails as the app starts, nothing reports it');
+      expect(habit.message, lost).toContain('`load();`');
+      expect(more).toEqual([]);
+    }
+    expect(said('const start = async () => {\n  await go();\n}\nwindow.onload = start;')).toEqual(['4: if']);
+    for (const lost of ['window.onload = async () => {\n  await go();\n};', "window.addEventListener('load', async function () {\n  await go();\n});", 'window.onload = async (): Promise<void> => {\n  await go();\n};']) {
+      expect(scriptHabits(lost).map((h) => h.message.split(' as ')[0]), lost).toEqual(['if this async function fails']);
+    }
+    for (const heard of [
+      'load();',
+      'load().catch(show);',
+      'await load();',
+      "window.addEventListener('load', () => { load(); });",
+      "document.addEventListener('DOMContentLoaded', load);",
+      "button.addEventListener('click', load);",
+      "image.addEventListener('load', load); image.onload = load; frame.onload = async () => { await go(); };",
+      'window.onload = load();',
+      'window.onload = later;',
+      'if (window.onload === load) go();',
+      'setTimeout(load, 10);',
+    ])
+      expect(said(load + heard), heard).toEqual([]);
+    // One that hears its own failures, and one that never ends.
+    expect(said('window.onload = async () => {\n  try {\n    await go();\n  } catch (e) {\n    show(e);\n  }\n};')).toEqual([]);
+    expect(said('async function loop() {\n  while (true) {\n    await tick();\n  }\n}\nwindow.onload = loop;')).toEqual([]);
   });
 
   it('leaves alone what works, and what is the app\'s own', () => {
     for (const fine of [
-      "window.addEventListener('load', go); img.onload = go; window.onerror = log; window.onhashchange = route; document.onkeydown = key; if (window.onload === null) go();",
+      "window.onload = () => {}; window.onload = go; window.addEventListener('load', go); img.onload = go; window.onerror = log; window.onresize = fit; window.onkeydown = key; document.onkeydown = key;",
+      "await navigator.clipboard.writeText(t); document.execCommand('copy'); await crypto.subtle.digest('SHA-256', b); menu.showPopover();",
+      "d.toLocaleDateString('en-AU'); new Intl.NumberFormat('de-DE', {}); n.toLocaleString('en-GB', { style: 'currency', currency: 'GBP' });",
       "function confirm(text) { return ask(text); }\nconfirm('Delete?').then(go);",
       "import { confirm } from './ask.js';\nconfirm('Delete?').then(go);",
       "function Row({ confirm }) { return () => confirm('x'); }",
       "const go = (confirm) => confirm('x');",
       "class Ask { confirm(text) { return text; } }\nnew Ask().confirm('x'); dialog.confirm('x');",
       "alert('Saved'); softn.device.clipboardWrite(t); crypto.randomUUID(); d.toLocaleDateString(); d.toLocaleString('en-US'); n.toLocaleString('en', {}); n.toLocaleString(undefined, {});",
-      "document.execCommand('bold'); // navigator.clipboard.writeText(t)",
       "const help = 'press confirm() to go on';",
       "const card = { template: 'plain' };",
       'async function load() {\n  draw(await get());\n}\nawait load();\nload().catch(show);\nbutton.onclick = () => {\n  load();\n};',
@@ -70,9 +91,6 @@ describe("habits SoftN's web runtime does not have", () => {
       "class Ask { confirm(text, onYes = () => {}) { onYes(); } }",
       "window.confirm = showDialog;\nconfirm('x');\nwindow.confirm('y');",
       "const later = confirm; ",
-      "d.toLocaleString('default', { month: 'long' }); d.toLocaleDateString('en-US-u-hc-h23');",
-      "n.toLocaleString('en-GB'); n.toLocaleString('en-AU', { minimumFractionDigits: 2 }); d.toLocaleDateString('en-GB', { month: 'long' }); d.toLocaleDateString('en-AU', { weekday: 'short' });",
-      'class Menu { open() { this.showPopover(); } showPopover() { this.shown = true; } }\nmenu.showPopover();',
       'var self = this;\nself.onclick = go; self.onload = go;',
       'async function load() {\n  draw(await get());\n}\nload()\n  .then(render)\n  .catch(showError);',
       'async function loop() {\n  while (true) {\n    await tick();\n  }\n}\nloop();',
@@ -83,7 +101,7 @@ describe("habits SoftN's web runtime does not have", () => {
   });
 
   it('takes a moment at most over a long file, whatever is in it', () => {
-    for (const long of [`f()${' '.repeat(200_000)}x`, 'load()\n'.repeat(40_000), 'confirm('.repeat(30_000), '`${'.repeat(60_000), "async function a() {\n}\n".repeat(12_000)]) {
+    for (const long of [`f()${' '.repeat(200_000)}x`, 'window.onload = load\n'.repeat(40_000), 'confirm('.repeat(30_000), '`${'.repeat(60_000), "async function a() {\n}\n".repeat(12_000)]) {
       const from = performance.now();
       scriptHabits(long, true);
       expect(performance.now() - from, long.slice(0, 20)).toBeLessThan(3000);
@@ -95,13 +113,13 @@ describe("habits SoftN's web runtime does not have", () => {
     expect(performance.now() - from).toBeLessThan(3000);
   });
 
-  it('reads a page: its own scripts, its body and its Vue marks', () => {
-    const page = '<!doctype html>\n<body onload="go()">\n<p title="{{ a }}">{{ n }}</p>\n<script>\n  window.onload = go;\n</script>\n<script src="a.js"></script>\n<script type="application/json">{"a": "confirm(1)"}</script></body>';
-    expect(pageHabits(page).map((h) => h.line)).toEqual([2, 5]);
-    expect(pageHabits(page, true).map((h) => h.line)).toEqual([2, 5, 3]);
+  it('reads a page: its own scripts and its Vue marks', () => {
+    const page = '<!doctype html>\n<body onload="go()">\n<p title="{{ a }}">{{ n }}</p>\n<script>\n  confirm("a");\n</script>\n<script src="a.js"></script>\n<script type="application/json">{"a": "confirm(1)"}</script></body>';
+    expect(pageHabits(page).map((h) => h.line)).toEqual([5]);
+    expect(pageHabits(page, true).map((h) => h.line)).toEqual([5, 3]);
     // What is not the page: a comment, and text in a script. A script written in from the page's edge is read as one that is not.
     expect(pageHabits('<!-- <body onload="a()"> <script>confirm(1)</script> {{ a }} -->\n<body>\n<script>const w = \'<body onload="print()">\';</script>', true)).toEqual([]);
-    expect(pageHabits('<body>\n  <script type="module">\n    async function load() {\n      await go();\n    }\n    load();\n  </script>').map((h) => h.line)).toEqual([6]);
+    expect(pageHabits('<body>\n  <script type="module">\n    async function load() {\n      await go();\n    }\n    window.onload = load;\n  </script>').map((h) => h.line)).toEqual([6]);
     expect(pageHabits('<main><img src="a.png" onload="fit(this)"><a href="mailto:me@example.com">me@x</a></main>', true)).toEqual([]);
   });
 
@@ -111,8 +129,8 @@ describe("habits SoftN's web runtime does not have", () => {
       'manifest.json': JSON.stringify({ name: 'A', version: '1.0.0', engine: 2, main: 'index.html' }),
       'index.html': '<script type="module" src="./app.js"></script>',
       'app.js': "if (confirm('Sure?')) go();",
-      'vendor/big.js': "window.onload = go; confirm('x');",
-      'lib/chart.min.js': "window.onload = go; confirm('x');",
+      'vendor/big.js': "confirm('x');",
+      'lib/chart.min.js': "confirm('x');",
       'backend/server.js': "confirm('x');",
       // (one script's own prompt is every script's of its page)
       'ask.js': 'function prompt(text) { return ask(text); }',

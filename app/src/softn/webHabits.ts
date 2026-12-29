@@ -1,12 +1,13 @@
 /**
  * What a web page's code commonly does that SoftN's web runtime does not (engine 2 apps). Each of these fails
  * quietly, or only once somebody presses the button: the app is said to have rendered, and its page stays empty or
- * its Copy button does nothing. `softn_check` names them with what to write instead.
+ * its Delete button does nothing. `softn_check` names them with what to write instead.
  *
  * A warning about code that works would have the agent change it, so where the code leaves a doubt nothing is said.
  *
  * tests/e2e/webapps.mjs tries every one in the installed runtime ("each habit the check warns of..."): when a SoftN
- * release makes one work, that test fails, and the habit goes from here and from web-starters.md.
+ * release makes one work, that test fails, and the habit goes from here and from web-starters.md. (SoftN v0.0.68 made
+ * most of them work: the window's own handlers, copying, popovers, crypto.subtle, other countries' dates and money.)
  */
 
 /** The words a value follows. */
@@ -99,9 +100,6 @@ export function codeOnly(source: string): string {
   return out.join('');
 }
 
-/** The events whose `window.on…` is never called. (`onerror`, `onhashchange` and `onpopstate` are, and `document.on…`.) */
-const WINDOW_EVENTS = 'load|resize|scroll|wheel|key(?:down|up|press)|(?:dbl)?click|mouse(?:down|up|move)|pointer(?:down|up|move)|touch(?:start|end|move)';
-
 /** Where the parenthesis opened at `open` closes, or the code's end where that is nowhere near. */
 function closing(code: string, open: number): number {
   let depth = 0;
@@ -134,9 +132,6 @@ export function givesAll(source: string): string[] {
   return ['confirm', 'prompt'].filter((name) => new RegExp(`(?<![.\\w$])(?:window|globalThis)\\s*\\.\\s*${name}\\s*=(?!=)|^(?:async\\s+)?function\\s+${name}(?![\\w$])`, 'm').test(code));
 }
 
-/** English that is written as US English is, but for the order of a date, its clock and its money. */
-const LIKE_US = /^en-(?:gb|au|ca|nz|ie)$/i;
-
 interface Habit {
   line: number;
   message: string;
@@ -157,49 +152,28 @@ export function scriptHabits(source: string, runtimeVue = false, given: readonly
       if (said && !out.some((h) => h.message === said)) out.push({ line: lineAt(m.index), message: said });
     }
   };
-  find(new RegExp(`(?<![.\\w$])(?:window|globalThis)\\.on(${WINDOW_EVENTS})\\s*=(?!=)`), (m) =>
-    m[1] === 'load'
-      ? 'window.onload is never called here. Run the code directly at the end of a module script (the page is there already), or use window.addEventListener("load", …).'
-      : `window.on${m[1]} is never called here. Use window.addEventListener("${m[1]}", …).`);
   for (const name of ['confirm', 'prompt']) {
     if (given.includes(name) || givesAll(source).includes(name)) continue;
     const own = isOwn(code, name);
     find(new RegExp(`(?<![.\\w$])(window\\.)?${name}\\s*\\(`), (m) =>
       own && !m[1] ? null : `${name}() throws here: an app cannot stop to wait for an answer. Show ${name === 'confirm' ? 'your own <dialog> with its buttons' : 'a field in your own <dialog>'}, and carry on from its answer.`);
   }
-  find(/navigator\s*\.\s*clipboard\s*(?:\?\.|\.)\s*write(?:Text)?\b|document\s*\.\s*execCommand\s*\(\s*(["'])\s*\1/, (m) =>
-    m[1] && !/^execCommand\s*\(\s*["']copy["']/.test(source.slice(m.index).replace(/^document\s*\.\s*/, ''))
-      ? null
-      : 'copying this way is refused here. Use `await softn.device.clipboardWrite(text)`, called straight from the click.');
-  find(/(?<![.\w$])(?:(?:window|self|globalThis)\.)?crypto\s*\.\s*subtle\b/, () => 'crypto.subtle is not here. crypto.randomUUID() and crypto.getRandomValues() are; for a hash, put a small JavaScript one in the app.');
-  if (!['showPopover', 'togglePopover', 'hidePopover'].some((name) => isOwn(code, name))) find(/(?<!(?<![\w$])this\s{0,9})\.\s*(?:showPopover|togglePopover|hidePopover)\s*\(/, () => 'popovers are not here. Use a <dialog> (showModal() and close()), or show and hide an element.');
-  find(/(?:\.\s*toLocale(?:Date|Time)?String|Intl\s*\.\s*(?:NumberFormat|DateTimeFormat))\s*\(\s*["']/, (m) => {
-    const at = m.index + m[0].length;
-    const locale = /^([A-Za-z]{2,3}(?:-[A-Za-z\d]+)*)["']/.exec(source.slice(at, at + 60))?.[1];
-    if (!locale || /^en(?:-us(?:-.*)?)?$/i.test(locale)) return null;
-    if (LIKE_US.test(locale)) {
-      const options = code.slice(at, closing(code, m.index + m[0].indexOf('(')));
-      const fields = options.match(/\b(?:weekday|year|month|day|hour|minute|second|dateStyle|timeStyle|currency)\b/g) ?? [];
-      const ofDate = /toLocale(?:Date|Time)String|DateTimeFormat/.test(m[0]) || /(?:Date\s*\([^()]*\)|[dD]ate|[tT]ime|At)\s*$/.test(code.slice(Math.max(0, m.index - 80), m.index));
-      // A plain number is the same in all of these, and so is a month's name or a year by itself.
-      if (fields.length ? fields.length === 1 && /weekday|year|month|day|minute|second/.test(fields[0]) : !ofDate) return null;
-    }
-    return `"${locale}" is formatted as US English here (1 February is 2/1/2027, and A$5 is AUD 5.00). Put the day, month, separators and currency sign together yourself.`;
-  });
-  // `async function load() {…}` and then `load();`: a failure as the app starts is told to nobody, and its page stays empty.
-  const unheard = new Set<string>();
-  for (const m of code.matchAll(/^(?:async\s+function\s+([\w$]+)|(?:const|let|var)\s+([\w$]+)\s*=\s*async\b)/gm)) {
-    const end = code.indexOf('\n}', m.index);
+  // `window.onload = async () => {…}`: what fails in an async function the window's load event runs is told to nobody,
+  // and the page stays empty. (Called straight, by another event or by a timer, it is told.)
+  const deaf = (from: number) => {
+    const end = code.indexOf('\n}', from);
     // (one that hears its own failures; one that never ends, which nothing can wait for)
-    if (!/\bcatch\b|\bwhile\s*\(\s*(?:true|1)\s*\)|\bfor\s*\(\s*;\s*;/.test(code.slice(m.index, end < 0 ? code.length : end))) unheard.add(m[1] ?? m[2]);
-  }
-  if (unheard.size) find(/^([\w$]+)[ \t]*\([^()\n]*\)/m, (m) => {
-    if (!unheard.has(m[1])) return null;
-    const rest = code.slice(m.index + m[0].length);
-    const next = rest.search(/\S/);
-    // (`load()` with `.catch(…)` on its next line is one statement; without a semicolon the line's end has to end it)
-    if (next >= 0 && rest[next] !== ';' && !(rest.slice(0, next).includes('\n') && /[\w$}]/.test(rest[next]))) return null;
-    return `if ${m[1]}() fails as the app starts, nothing reports it and the page stays as it is. Write \`${m[1]}().catch(…)\` and show the error on the page, or \`await ${m[1]}()\` as the last line of a module script.`;
+    return !/\bcatch\b|\bwhile\s*\(\s*(?:true|1)\s*\)|\bfor\s*\(\s*;\s*;/.test(code.slice(from, end < 0 ? code.length : end));
+  };
+  const unheard = new Set<string>();
+  for (const m of code.matchAll(/^(?:async\s+function\s+([\w$]+)|(?:const|let|var)\s+([\w$]+)\s*=\s*async\b)/gm)) if (deaf(m.index)) unheard.add(m[1] ?? m[2]);
+  find(/(?<![.\w$])(?:(?:window|globalThis)\s*\.\s*onload\s*=(?!=)|(?:(?:window|globalThis)\s*\.\s*)?addEventListener\s*\(\s*(["'])\s*\1\s*,)\s*([\w$]+)/, (m) => {
+    if (m[1] && !/^[^"']*["']load["']/.test(source.slice(m.index, m.index + m[0].length))) return null;
+    const name = m[2] === 'async' ? '' : m[2];
+    // (`load`, and not `load()` or `load.bind(app)`)
+    const after = m.index + m[0].length;
+    if (name ? !unheard.has(name) || !/^\s*(?:[;,)\n]|$)/.test(code.slice(after, after + 80)) : !deaf(m.index)) return null;
+    return `if ${name ? `${name}()` : 'this async function'} fails as the app starts, nothing reports it and the page stays as it is: the load event drops it. ${name ? 'Call it' : 'Give it a name and call it'} straight instead, as the last line of a module script: \`${name || 'start'}();\`.`;
   });
   if (runtimeVue && /\b(?:createApp|defineComponent|components|setup|data|props|methods)\b/.test(code))
     find(/(?<![.\w$])template\s*:\s*["'`]/, (m) =>
@@ -242,13 +216,11 @@ function partsOf(html: string): { scripts: Array<{ line: number; text: string }>
 /** The names a page's own scripts give to every script of it ({@link givesAll}). */
 export const pageGivesAll = (html: string): string[] => partsOf(html).scripts.flatMap(({ text }) => givesAll(text));
 
-/** The habits in one page: its own scripts, its body's onload, and Vue's template marks. */
+/** The habits in one page: its own scripts, and Vue's template marks. */
 export function pageHabits(html: string, runtimeVue = false, given: readonly string[] = []): Habit[] {
   const { scripts, markup } = partsOf(html);
   const out: Habit[] = [];
   const lineAt = (index: number) => html.slice(0, index).split('\n').length;
-  const onload = /<body\s[^>]{0,2000}\bonload\s*=/i.exec(markup);
-  if (onload) out.push({ line: lineAt(onload.index), message: "the body's onload is never called here. Call it at the end of the page's last script." });
   for (const { line, text } of scripts) for (const habit of scriptHabits(text, runtimeVue, given)) out.push({ line: line - 1 + habit.line, message: habit.message });
   if (runtimeVue) {
     const marks = /\s(?:v-(?:if|for|model|show|on|bind|text|html)\b|@[a-z]+(?:\.[a-z]+)*\s*=)|\{\{/.exec(markup.replace(/<style\b[\s\S]*?<\/style>/gi, (style) => style.replace(/[^\n]/g, ' ')));
