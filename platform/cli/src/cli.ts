@@ -6,9 +6,10 @@
  *   oaiy capabilities      — what this build is and can run (--json)
  *   oaiy script            — leaf scripts on the ZIPP engine (--request <file> | --serve)
  */
-import { Command, InvalidArgumentError } from 'commander';
+import { Command, InvalidArgumentError, Option } from 'commander';
 import fs from 'node:fs';
 import { version } from '../package.json';
+import { knownZone, ownZone } from 'oaiy-core/src/flow-clock';
 import { loadFlowFile, discoverInputs, parseInputs, gatherConstants, structureProblems, unknownInputs } from './flow-io';
 import { registerManageCommands } from './manage';
 // Node builtins only (see its imports), so a `--help` still costs nothing.
@@ -113,6 +114,14 @@ program
     "a permission a .oaiy package's flow may use (network, network:local, filesystem, filesystem:read, code:execute, …; repeatable). A package is given none otherwise",
     collect,
   )
+  .option(
+    '--time-zone <zone>',
+    "the time zone the flow's code runs in, by its name (Australia/Sydney, UTC), over the one saved with the flow (default: that one, else this computer's, or TZ)",
+    (v) => {
+      if (!ownZone(v) || !knownZone(v.trim())) throw new InvalidArgumentError('--time-zone must be a time zone this computer knows, like Australia/Sydney, America/New_York or UTC');
+      return v.trim();
+    },
+  )
   .option('--quiet', 'suppress progress logs on stderr', false)
   .action(async (flowPath: string, opts: Record<string, any>) => {
     // The profile is loaded, checked and reconciled with --instruction-budget
@@ -121,7 +130,7 @@ program
     const { loadScriptProfile, resolveInstructionBudget } = await import('./zipp/profile');
     const profile = opts.profile ? loadScriptProfile(opts.profile) : undefined;
     resolveInstructionBudget(profile, opts.instructionBudget); // refuses the pair; `runFlow` resolves the figure
-    const { graph, name, flows, package: pkg } = loadFlowFile(flowPath);
+    const { graph, name, flows, package: pkg, timeZone } = loadFlowFile(flowPath);
     // A package is anyone's file: confined as `oaiy worker`'s runs are (its absolute paths in the CLI's own folders,
     // on this computer and its network nothing but OAIY_SERVER_URL), read before the engine loads.
     // (OAIY_FS_ALLOW_ABSOLUTE=1 still lifts that, where it is read: what stays is that the run is not the person's own)
@@ -155,6 +164,7 @@ program
       timeoutMs: opts.timeout ? opts.timeout * 1000 : undefined,
       instructionBudgetSteps: opts.instructionBudget,
       profile,
+      timeZone: opts.timeZone ?? timeZone,
     });
 
     const payload: Record<string, unknown> = {
@@ -247,6 +257,10 @@ program
   .option('--request <file>', 'a script-request JSON document; the response goes to --out or stdout')
   .option('-o, --out <file>', 'write the response JSON to a file (default: stdout)')
   .option('--serve', 'keep one warm engine worker and speak NDJSON on stdin/stdout ({op:"batch"|"ping"|"shutdown"})', false)
+  .addOption(
+    // (the desktop asks for it by the variable, which a CLI older than the option passes over)
+    new Option('--local-time', "give JavaScript jobs this computer's time (or TZ's), which is UTC without this").env('OAIY_SCRIPT_LOCAL_TIME').default(false),
+  )
   .action(async (opts: Record<string, any>) => {
     if (opts.serve && opts.request) throw new InvalidArgumentError('script: pass --request <file> or --serve, not both');
     if (!opts.serve && !opts.request) throw new InvalidArgumentError('script: pass --request <file> or --serve');
@@ -255,12 +269,12 @@ program
     // engine.ts, so no __TAURI__ is installed and no module registry loads.
     const { runScriptFile, serveScript } = await import('./script');
     if (opts.serve) {
-      const code = await serveScript(process.stdin, process.stdout);
+      const code = await serveScript(process.stdin, process.stdout, opts.localTime);
       // Like `worker`: the streams are blocking, the worker has been
       // terminated, and a paused stdin pipe must not keep the process alive.
       process.exit(code);
     }
-    process.exitCode = await runScriptFile(opts.request, opts.out);
+    process.exitCode = await runScriptFile(opts.request, opts.out, opts.localTime);
   });
 
 program

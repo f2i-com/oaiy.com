@@ -39,6 +39,7 @@ import { hookFlowId, isUntrustedOrPkgFlow, oaiyDesktop, toolFlowId } from '../li
 import { withNodeServices, withoutNodeServices } from '../bundled-modules/core-service/contract';
 import { withoutProviderSeeds } from '../utils/NodeDefaults';
 import { macroMetadataOf, withMacroPorts } from '../utils/macroPorts';
+import { ownZone } from 'oaiy-core/src/flow-clock';
 
 const PULL_MS = 15_000;
 const SETTLE_MS = 1_200;
@@ -51,6 +52,7 @@ type Doc = {
   tags?: unknown;
   oaiyRemote?: unknown;
   isMacro?: unknown;
+  timeZone?: unknown;
   nodes?: unknown[];
   edges?: unknown[];
   oaiyTool?: unknown;
@@ -75,8 +77,9 @@ function digest(text: string): string {
 }
 
 /** What of a flow the desktop keeps, as a short key: a change to any of it is sent. */
-export function flowKey(f: Pick<Flow, 'name' | 'graph' | 'description' | 'tags' | 'remote' | 'isMacro'>): string {
-  return digest(JSON.stringify([f.name, f.description ?? '', f.tags ?? [], !!f.remote, !!f.isMacro, f.graph?.nodes ?? [], f.graph?.edges ?? []]));
+export function flowKey(f: Pick<Flow, 'name' | 'graph' | 'description' | 'tags' | 'remote' | 'isMacro' | 'timeZone'>): string {
+  // (a time zone only where it has one: the keys kept for the others stay what they are)
+  return digest(JSON.stringify([f.name, f.description ?? '', f.tags ?? [], !!f.remote, !!f.isMacro, f.graph?.nodes ?? [], f.graph?.edges ?? [], ...(f.timeZone ? [f.timeZone] : [])]));
 }
 
 /** A flow as the desktop's document of it: `doc` (as it is stored there) with this flow's part put in. */
@@ -88,6 +91,7 @@ export function toDoc(f: Flow, doc: Doc | null = null): Doc {
     tags: f.tags?.length ? f.tags : undefined,
     oaiyRemote: f.remote ? true : undefined,
     isMacro: f.isMacro ? true : undefined,
+    timeZone: f.timeZone || undefined,
     nodes: withNodeServices(f.graph.nodes),
     edges: f.graph.edges,
   };
@@ -124,6 +128,7 @@ export function fromDoc(id: string, doc: Doc, now: string): Flow | null {
     ...(tags.length ? { tags } : {}),
     ...(doc.oaiyRemote === true ? { remote: true } : {}),
     ...(doc.isMacro === true ? { isMacro: true, macroMetadata: macroMetadataOf(nodes) } : {}),
+    ...(ownZone(doc.timeZone) ? { timeZone: ownZone(doc.timeZone) } : {}),
     createdAt: now,
     updatedAt: now,
     graph: { nodes, edges: (Array.isArray(doc.edges) ? doc.edges : []) as Flow['graph']['edges'] },
@@ -268,6 +273,7 @@ export function reconcile(
         remote: theirs.remote,
         isMacro: theirs.isMacro,
         macroMetadata: theirs.isMacro ? macroMetadataOf(theirs.graph.nodes) : undefined,
+        timeZone: theirs.timeZone,
         graph: theirs.graph,
       });
       synced.set(id, theirKey);

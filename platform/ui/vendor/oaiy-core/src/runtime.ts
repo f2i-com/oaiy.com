@@ -19,6 +19,7 @@ import {
 } from './runtime/BuiltinModules.js';
 import { runtimeLogger, redactSensitive, formatPathForLog, type LogPathPolicy } from './logger.js';
 import { spawnUntrustedWorker, type UntrustedWorkerFactory } from './untrusted-executor.js';
+import { flowClock, isOtherZone, ownZone } from './flow-clock.js';
 import type { ScriptExecutor } from './script-executor.js';
 import { WORKFLOW_TRAMPOLINE } from './workflow-trampoline.js';
 import { parse as acornParse } from 'acorn';
@@ -91,6 +92,13 @@ export interface RuntimeConfig {
    * falling back to in-thread `new Function`. Independent of `Worker`.
    */
   requireScriptExecutor?: boolean;
+  /**
+   * The time zone the flow's code runs in (`Flow.timeZone`). Absent, this
+   * computer's. A zone other than this computer's needs ZIPP, which can be given
+   * a clock: such a flow runs there whatever `runTrustedFlowsInWorker` says, and
+   * is refused by a host that has no engine to give it.
+   */
+  timeZone?: string;
 }
 
 declare global {
@@ -1411,6 +1419,7 @@ export class OAIYRuntime {
   private runTrustedFlowsInWorker: boolean = false;
   private scriptExecutor: ScriptExecutor | null = null;
   private requireScriptExecutor: boolean = false;
+  private timeZone: string | undefined;
 
   constructor(configOrOnToken?: RuntimeConfig | StreamCallback, ...legacyArgs: unknown[]) {
     if (configOrOnToken && typeof configOrOnToken === 'object' && !('call' in configOrOnToken)) {
@@ -1439,6 +1448,7 @@ export class OAIYRuntime {
       if (config.requireScriptExecutor !== undefined) {
         this.requireScriptExecutor = config.requireScriptExecutor;
       }
+      this.timeZone = ownZone(config.timeZone);
       if (config.useWorkerForUntrusted !== undefined) {
         this.useWorkerForUntrusted = config.useWorkerForUntrusted;
       }
@@ -2659,7 +2669,7 @@ export class OAIYRuntime {
     script = await compiler.resolveDeferred(script);
 
     try {
-      const result = await this.executeScript(script);
+      const result = await this.executeScript(script, ownZone(flow.timeZone) ?? this.timeZone);
       return extractDeepValue(result);
     } catch (e) {
       const error = e instanceof Error ? e.message : String(e);
@@ -2940,6 +2950,11 @@ export class OAIYRuntime {
     this.requireScriptExecutor = required;
   }
 
+  /** Equivalent to `RuntimeConfig.timeZone`; see that field. */
+  setTimeZone(timeZone: string | null | undefined): void {
+    this.timeZone = ownZone(timeZone);
+  }
+
   private getModulesShim(): string {
     let shimCode = `
 
@@ -2963,7 +2978,7 @@ export class OAIYRuntime {
     return shimCode;
   }
 
-  private async executeScript(script: string): Promise<unknown> {
+  private async executeScript(script: string, timeZone: string | undefined = this.timeZone): Promise<unknown> {
     return await new Promise<unknown>((resolve, reject) => {
       let isDone = false;
       let abortListener: (() => void) | null = null;
@@ -3167,6 +3182,17 @@ function* __run_workflow() {
 
 ${WORKFLOW_TRAMPOLINE}`;
 
+      // The clock the flow has: this computer's, or that of the zone it is set to. The engine it runs on is told it (it
+      // knows UTC alone); the browser's own engine has this computer's already.
+      const otherZone = isOtherZone(timeZone);
+      let clock: string;
+      try {
+        clock = flowClock(timeZone);
+      } catch (e) {
+        fail(e);
+        return;
+      }
+
       // ----- Host script engine (preempts every path below) -----
       //
       // A host that supplied a `scriptExecutor` gets every flow, trusted or
@@ -3177,7 +3203,7 @@ ${WORKFLOW_TRAMPOLINE}`;
       const executor = this.scriptExecutor;
       if (executor) {
         try {
-          this.runInWorker(fullScript, host, consoleProxy, fail, executor);
+          this.runInWorker(fullScript, host, consoleProxy, fail, clock, executor);
         } catch (e) {
           fail(e);
         }
@@ -3223,14 +3249,22 @@ ${WORKFLOW_TRAMPOLINE}`;
       // Trusted flows take the Worker path only when the host asked for it AND
       // supplied an engine. Nothing about the hardened decision changes: that
       // branch still fails closed below if no Worker can be had.
+      // (a flow with a clock of its own runs there either way: see `timeZone`)
       const trustedWantsWorker =
-        !isHardened && this.runTrustedFlowsInWorker && this.untrustedWorkerFactory !== null;
+        !isHardened && (this.runTrustedFlowsInWorker || otherZone) && this.untrustedWorkerFactory !== null;
       const canUseWorker =
         ((isHardened && this.useWorkerForUntrusted) || trustedWantsWorker) && workerAvailable;
 
+      // A clock other than this computer's cannot be given to the browser's engine: refused, not run at another time.
+      if (otherZone && !(canUseWorker && this.untrustedWorkerFactory)) {
+        fail(new Error(`This flow is set to the time zone "${timeZone}", and this host has no flow engine that can be given another clock than its own`));
+        return;
+      }
+
       if (canUseWorker) {
+        const factory = this.untrustedWorkerFactory ?? spawnUntrustedWorker;
         try {
-          this.runInWorker(fullScript, host, consoleProxy, fail);
+          this.runInWorker(fullScript, host, consoleProxy, fail, clock, () => factory({ clock: otherZone }));
         } catch (e) {
           // Anything that breaks during worker spin-up should fail the
           // execution; we deliberately do *not* fall back to in-thread
@@ -3291,9 +3325,10 @@ ${WORKFLOW_TRAMPOLINE}`;
     host: { call: (kind: string, args: unknown[], cb: (res: unknown) => void) => void },
     consoleProxy: { log: (...a: unknown[]) => void; warn: (...a: unknown[]) => void; error: (...a: unknown[]) => void; debug: (...a: unknown[]) => void; info: (...a: unknown[]) => void },
     fail: (err: unknown) => void,
+    clock: string,
     // The host's `scriptExecutor` when set; otherwise the Worker factory the
     // routing above chose. A real `Worker` satisfies `WorkerLike` as-is.
-    spawn: ScriptExecutor = this.untrustedWorkerFactory ?? spawnUntrustedWorker,
+    spawn: ScriptExecutor,
   ): void {
     const { worker, cleanup } = spawn();
 
@@ -3387,11 +3422,13 @@ ${WORKFLOW_TRAMPOLINE}`;
     // strict mode and null-prototype `this` (see `buildZippScript`). Derived
     // from the package context rather than passed in, so it stays correct if
     // the routing above ever admits a non-hardened caller. The default
-    // Blob-URL Worker ignores it.
+    // Blob-URL Worker ignores it, and `clock`: it is on the browser's engine,
+    // which has this computer's time.
     worker.postMessage({
       type: 'init',
       script: fullScript,
       hardened: !!this.currentPackageId,
+      ...(clock ? { clock } : {}),
     });
   }
 

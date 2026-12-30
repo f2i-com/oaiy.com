@@ -15,7 +15,7 @@
  * Protocol with `script-host.ts` (internal, never on the wire):
  *
  *   worker → main:  { type: 'ready', engine }                       once, at start
- *   main → worker:  { type: 'job', seq, job, profile? }             one validated job
+ *   main → worker:  { type: 'job', seq, job, profile?, clock? }     one validated job
  *   worker → main:  { type: 'done', seq, result, usage }            its result and the
  *                                                                   instance's usage
  *
@@ -126,7 +126,7 @@ function parseOneExpression(source: string): void {
 }
 
 port.on('message', (raw: unknown) => {
-  const message = raw as { type?: unknown; seq?: unknown; job?: ScriptJob; profile?: ScriptProfile } | null;
+  const message = raw as { type?: unknown; seq?: unknown; job?: ScriptJob; profile?: ScriptProfile; clock?: unknown } | null;
   if (!message || typeof message !== 'object' || message.type !== 'job') return;
   const seq = typeof message.seq === 'number' ? message.seq : -1;
   const id = typeof message.job?.id === 'string' ? message.job.id : '';
@@ -141,6 +141,7 @@ port.on('message', (raw: unknown) => {
         profile: message.profile,
         languages: engine.languages,
         parseExpression: parseOneExpression,
+        clock: typeof message.clock === 'string' ? message.clock : undefined,
         onEngineTrap: () => {
           trapped = true;
         },

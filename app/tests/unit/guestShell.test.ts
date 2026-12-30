@@ -247,6 +247,38 @@ describe('curl and wget', () => {
   });
 });
 
+describe.runIf(HAVE_ZIPP)("the person's clock", () => {
+  // Five and a half hours ahead of UTC all year, as India is.
+  const india = { zipp: true, ahead: () => 330 };
+  const there = () => new Date(Date.now() + 330 * 60_000);
+
+  it('is what date goes by, and -u or TZ=UTC is UTC', async () => {
+    const day = there().toISOString().slice(0, 10), utcDay = new Date().toISOString().slice(0, 10);
+    const r = await shell(project(), "date +'%F %z %Z'; date -u +'%F %z %Z'; TZ=UTC date +'%F %:z'; date -Iseconds; date", india);
+    const lines = r.stdout.trim().split('\n');
+    expect(r).toMatchObject({ stderr: '', exit_code: 0 });
+    // (a day can turn between the command and here)
+    if (there().toISOString().startsWith(day)) expect(lines[0]).toBe(`${day} +0530 +0530`);
+    if (new Date().toISOString().startsWith(utcDay)) expect(lines.slice(1, 3)).toEqual([`${utcDay} +0000 UTC`, `${utcDay} +00:00`]);
+    expect(lines[3]).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+05:30$/);
+    expect(Math.abs(Date.parse(lines[3]) - Date.now())).toBeLessThan(60_000);
+    expect(lines[4]).toContain('GMT+0530');
+  });
+
+  it('is the only one but UTC: another zone is refused, not answered with the wrong hour', async () => {
+    expect(await shell(project(), 'TZ=America/New_York date +%H', india)).toMatchObject({ stdout: '', stderr: expect.stringContaining('TZ=America/New_York is not available') });
+  });
+
+  it('gives the day of the year of the day it says it is, on both sides of a clock put forward', async () => {
+    // Half past midnight and half past eleven at night, in a zone an hour ahead in one half of the year.
+    for (const [now, ahead, want] of [[Date.UTC(2026, 6, 1, 0, 30), 60, '2026-07-01 182'], [Date.UTC(2026, 6, 1, 21, 30), 120, '2026-07-01 182']] as const) {
+      const winter = ahead === 60 ? 0 : 180, zone = (minute: number) => (minute > Date.UTC(2026, 3, 1) / 60_000 && minute < Date.UTC(2026, 9, 1) / 60_000 ? ahead : winter);
+      const at = `var __now = ${now - (ahead === 60 ? 60 : 0) * 60_000}; Date.now = function () { return __now; }; Date = (function (D) { function N(a) { return arguments.length ? new (Function.prototype.bind.apply(D, [null].concat([].slice.call(arguments))))() : new D(__now); } N.prototype = D.prototype; N.UTC = D.UTC; N.now = D.now; N.parse = D.parse; return N; })(Date);`;
+      expect((await shell(project(), "date +'%F %j'", { zipp: true, ahead: zone, before: at })).stdout.trim()).toBe(want);
+    }
+  });
+});
+
 describe('what grep did not search', () => {
   it('is said, so that finding nothing is not taken for there being nothing', async () => {
     const vfs = project({ 'big.log': `${'x'.repeat(99)}\n`.repeat(45_000), 'a.txt': 'x\n' });

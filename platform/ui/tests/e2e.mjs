@@ -84,8 +84,8 @@ browser.newContext = async (...args) => {
 };
 
 /** A fresh context with the theme pinned and first-run gates pre-dismissed. */
-async function open(theme, { skipBoot = false, width = 1440, height = 900 } = {}) {
-  const ctx = await browser.newContext({ viewport: { width, height } });
+async function open(theme, { skipBoot = false, width = 1440, height = 900, context = {} } = {}) {
+  const ctx = await browser.newContext({ viewport: { width, height }, ...context });
   const page = await ctx.newPage();
   const errors = [];
   page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
@@ -888,6 +888,69 @@ section('working on the canvas');
   });
   ok('an imported flow says so on a phone', await chip.isVisible());
   ok('the header is one row at 390px, nothing of it out of reach', bar.height <= 64 && bar.outside.length === 0 && bar.names >= 100 && bar.wide <= 391, JSON.stringify(bar));
+  await ctx.close();
+}
+
+// ---------------------------------------------------------------------------
+// The time a flow's code goes by: the person's own computer's, or the zone the flow is set to in its menu.
+section('a flow’s time zone');
+{
+  // What the clock says at 1970-01-01T00:00Z.
+  const code = 'return "hour " + new Date(0).getHours() + ", offset " + new Date(0).getTimezoneOffset() + ", run at " + Date.now()';
+  const project = {
+    version: '1.0.0', name: 'Mine', description: '', createdAt: '2026-12-01T00:00:00.000Z', updatedAt: '2026-12-01T00:00:00.000Z',
+    flows: [{
+      id: 'clock', name: 'Clock', createdAt: '2026-12-01T00:00:00.000Z', updatedAt: '2026-12-01T00:00:00.000Z',
+      graph: {
+        nodes: [
+          { id: 'blk', type: 'logic_block', position: { x: 60, y: 80 }, data: { label: 'Clock', code } },
+          { id: 'out', type: 'output', position: { x: 480, y: 80 }, data: { label: 'Result' } },
+        ],
+        edges: [{ id: 'e1', source: 'blk', sourceHandle: 'output', target: 'out', targetHandle: 'result' }],
+      },
+    }],
+    constants: [], llmEndpoints: [], imageGenEndpoints: [], httpPresets: [],
+  };
+  const { ctx, page, errors } = await open('dark', { skipBoot: true, context: { timezoneId: 'Asia/Kolkata' } });
+  await page.addInitScript((seed) => {
+    if (!localStorage.getItem('oaiy_project')) localStorage.setItem('oaiy_project', seed);
+  }, JSON.stringify(project));
+  await page.goto(`${BASE}/app.html`, { waitUntil: 'domcontentloaded' });
+  const result = page.locator('.react-flow__node[data-id="out"]');
+  await result.waitFor();
+  const shows = (text) => result.getByText(text).first().waitFor({ state: 'visible', timeout: 30000 }).then(() => true, () => false);
+  const runIt = async () => {
+    await page.locator('.react-flow__node[data-id="blk"]').locator('.oaiy-node-head, .oaiy-node-kind').first().click();
+    await page.keyboard.press('Control+Enter');
+  };
+  const zoneItem = async () => {
+    await page.locator('.oaiy-flow-item').filter({ hasText: 'Clock' }).first().click({ button: 'right' });
+    return page.getByRole('menuitem', { name: /Time zone…/ });
+  };
+  await runIt();
+  ok('code has the time of this computer', await shows('hour 5, offset -330'), await result.innerText());
+  const item = await zoneItem();
+  ok('its menu says so', /goes by this computer’s time/.test(await item.innerText()));
+  await item.click();
+  const dialog = page.getByRole('dialog', { name: 'Time zone' });
+  ok('and opens on it, by its name', /This computer’s time \(Asia\/(Kolkata|Calcutta)\)/.test(await dialog.locator('select option').first().innerText()) && (await dialog.locator('select').inputValue()) === '');
+  await dialog.locator('select').selectOption('America/New_York');
+  ok('choosing another says what time it is there', new RegExp(`There it is ${new Date().toLocaleString('en-US', { timeZone: 'America/New_York', weekday: 'long' })}`).test(await dialog.innerText()), await dialog.innerText());
+  if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/flow-time-zone.png` });
+  await dialog.getByRole('button', { name: 'Save' }).click();
+  await runIt();
+  ok('and its code then has that one', await shows('hour 19, offset 300'), await result.innerText());
+  // The sandbox switched off: the browser's own engine cannot be given a clock, so this flow keeps to the one that can.
+  await page.evaluate(() => localStorage.setItem('oaiy.sandbox.zippEnabled', 'false'));
+  const before = await result.innerText();
+  await runIt();
+  await page.waitForFunction((was) => { const now = document.querySelector('.react-flow__node[data-id="out"]')?.innerText ?? ''; return now !== was && /hour/.test(now); }, before, { timeout: 30000 }).catch(() => {});
+  ok('with the flow sandbox off as well', (await result.innerText()) !== before && (await result.innerText()).includes('hour 19, offset 300'), await result.innerText());
+  await page.waitForFunction(() => JSON.parse(localStorage.getItem('oaiy_project')).flows.find((f) => f.id === 'clock')?.timeZone === 'America/New_York', null, { timeout: 10000 }).catch(() => {});
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await result.waitFor();
+  ok('and it is kept with the flow', /goes by America\/New York/.test(await (await zoneItem()).innerText()));
+  ok('all of it with a clean console', errors.length === 0, errors.slice(0, 2).join(' | '));
   await ctx.close();
 }
 

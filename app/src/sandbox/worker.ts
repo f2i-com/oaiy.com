@@ -11,6 +11,7 @@
  */
 import { blockingCall } from './channel';
 import { installPythonPackage } from './pystd/package';
+import { clockSource } from './guest-clock';
 import type { ConsoleLine, FromWorker, GuestSources, RunRequest, RunResult, ToWorker } from './protocol';
 
 declare const self: DedicatedWorkerGlobalScope;
@@ -109,14 +110,16 @@ function isLimit(engine: ZippEngine, message: string): string | undefined {
   return undefined;
 }
 
+// Each begins with the person's clock (guest-clock.ts, SoftN's): the engine knows UTC alone, and this Worker is the
+// browser's, which knows theirs. (Python has UTC still: Zipp's datetime.now() reads no other clock.)
 function jsProgram(request: RunRequest, guest: GuestSources): string {
   const json = (v: unknown) => JSON.stringify(v);
-  return `${HOSTCALL}var __coder_input = ${json({ cwd: request.cwd ?? '/', stdin: request.stdin ?? '', env: request.env ?? {} })}, __coder_argv = ${json(request.argv ?? [])}, __coder_file = ${json(request.fileName ?? 'main.js')}, __coder_source = ${json(request.source)};\n${guest.prelude}\n__coder_main();\n`;
+  return `${clockSource()}\n${HOSTCALL}var __coder_input = ${json({ cwd: request.cwd ?? '/', stdin: request.stdin ?? '', env: request.env ?? {} })}, __coder_argv = ${json(request.argv ?? [])}, __coder_file = ${json(request.fileName ?? 'main.js')}, __coder_source = ${json(request.source)};\n${guest.prelude}\n__coder_main();\n`;
 }
 
 function shellProgram(request: RunRequest, guest: GuestSources): string {
   const input = { command: request.source, cwd: request.cwd ?? '/', env: request.env ?? {}, stdin: request.stdin ?? '' };
-  return `${HOSTCALL}var __coder_input = ${JSON.stringify(input)};\nvar __shell_tools = ${guest.tools};\nvar __shell_result = ${guest.shell}\n`;
+  return `${clockSource()}\n${HOSTCALL}var __coder_input = ${JSON.stringify(input)};\nvar __shell_tools = ${guest.tools};\nvar __shell_result = ${guest.shell}\n`;
 }
 
 async function run(message: Extract<ToWorker, { type: 'run' }>): Promise<RunResult> {

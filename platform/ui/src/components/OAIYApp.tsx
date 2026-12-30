@@ -968,6 +968,7 @@ export default function OAIYApp() {
                 if (remote && target && isUntrustedOrPkgFlow(target, project.flows)) return;
                 updateFlow(flowId, { remote });
               }}
+              onSetFlowTimeZone={(flowId, timeZone) => updateFlow(flowId, { timeZone })}
               examples={EXAMPLE_FLOWS}
               onAddExample={(example) => {
                 // (on the models this computer has: a step whose model is not here takes the default of its kind)

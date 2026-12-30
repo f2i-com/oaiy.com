@@ -125,6 +125,11 @@ export interface RunOptions {
    * budget. Loaded and checked by `loadScriptProfile` before the flow is read.
    */
   profile?: ScriptProfile;
+  /**
+   * The time zone the flow's code runs in (`Flow.timeZone`, or `--time-zone` over
+   * it). Absent, this computer's: the process's, which `TZ` sets.
+   */
+  timeZone?: string;
 }
 
 export interface RunResult {
@@ -226,6 +231,7 @@ export async function runFlow(graph: WorkflowGraph, opts: RunOptions = {}): Prom
       opts.packageContext
         ? { packageId: opts.packageContext.packageId, grantedPermissions: opts.packageContext.grantedPermissions, packageTrustLevel: 'untrusted' }
         : undefined,
+      opts.timeZone,
     );
     let timedOut = false;
 

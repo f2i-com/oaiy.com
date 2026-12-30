@@ -220,8 +220,14 @@ const KIND_CONSOLE = '__system.console';
  * that nothing but the flow's own program reaches the guest, so a preamble
  * there is refused, not silently dropped or applied. Absent, the program is
  * byte-identical to one built without the option.
+ *
+ * `clock` is the clock the flow has (`flowClock`, flow-clock.ts): OAIY's own
+ * text, before everything else, so that whatever is compiled later, at run time
+ * too, has the one `Date`. A hardened flow has it as well: it tells the flow the
+ * time of day, which its code had in the browser's engine, and nothing else.
+ * Absent or '', the engine's own clock (UTC) stays.
  */
-export function buildZippScript(fullScript: string, hardened: boolean, opts: { preamble?: string } = {}): string {
+export function buildZippScript(fullScript: string, hardened: boolean, opts: { preamble?: string; clock?: string } = {}): string {
   const strict = hardened ? `'use strict';\n` : '';
   const thisArg = hardened ? 'Object.create(null)' : 'undefined';
   // Trusted: the shims are program-level `var`s, so a `Function(...)` body the
@@ -256,8 +262,9 @@ export function buildZippScript(fullScript: string, hardened: boolean, opts: { p
     throw new Error('A profile preamble cannot be applied to a hardened (untrusted) flow');
   }
   const preamble = opts.preamble ? `${opts.preamble}\n` : '';
+  const clock = opts.clock ? `${opts.clock}\n` : '';
 
-  return `${STEP_MARK_PRELUDE}${topLevelShims}${preamble}var __oaiyConsole = {};
+  return `${clock}${STEP_MARK_PRELUDE}${topLevelShims}${preamble}var __oaiyConsole = {};
 (function () {
   var levels = ${JSON.stringify(CONSOLE_LEVELS)};
   for (var i = 0; i < levels.length; i++) {

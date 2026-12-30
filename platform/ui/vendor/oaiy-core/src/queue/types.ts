@@ -91,6 +91,11 @@ export interface Job {
   graph: WorkflowGraph;
   /** Optional inputs for the workflow */
   inputs?: WorkflowInputs;
+  /**
+   * The time zone to run it in, over the flow's own (`Flow.timeZone`): what `oaiy run --time-zone` says. Absent, the
+   * flow's, and this computer's for a flow with none.
+   */
+  timeZone?: string;
   /** Current job status */
   status: JobStatus;
   /** Job priority (higher = more urgent, used for queue ordering) */

@@ -529,6 +529,12 @@ export interface Flow {
    */
   remote?: boolean;
   /**
+   * The time zone the flow's code runs in, by its name (`Australia/Sydney`, `UTC`): what `new Date().getHours()` and
+   * `toLocaleDateString()` go by. Absent, the time of the computer the flow runs on. A flow another flow runs that has
+   * none of its own goes by the first one's; a macro is part of the flow it is in.
+   */
+  timeZone?: string;
+  /**
    * Flow arrived from an untrusted source (shared link, imported project/flow, or loaded package).
    * Executed under hardened sandbox restrictions with minimal permissions.
    */

@@ -101,6 +101,14 @@ function spawnZippWorker(): ReturnType<UntrustedWorkerFactory> {
  * reload. Falls back to oaiy-core's default Worker when the toggle is off or
  * the browser cannot host WebAssembly, so the untrusted path never silently
  * loses its isolation.
+ *
+ * A flow set to another time zone than this computer's has a clock of its own,
+ * which only the Zipp engine can be given: it runs there with the toggle off as
+ * well, rather than at the wrong time.
  */
-export const untrustedWorkerFactory: UntrustedWorkerFactory = () =>
-  zippSandboxEnabled() ? spawnZippWorker() : spawnUntrustedWorker();
+export const untrustedWorkerFactory: UntrustedWorkerFactory = (needs) => {
+  if (needs?.clock && !zippSandboxSupported()) {
+    throw new Error('This flow is set to a time zone other than this computer’s, which needs the Zipp engine, and this browser cannot run it. Set the flow back to this computer’s time (its menu, Time zone).');
+  }
+  return needs?.clock || zippSandboxEnabled() ? spawnZippWorker() : spawnUntrustedWorker();
+};

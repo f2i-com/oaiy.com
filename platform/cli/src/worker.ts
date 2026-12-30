@@ -6,6 +6,7 @@
  * a box with no browser open.
  */
 import { runFlow } from './engine';
+import { flowTimeZone } from './flow-io';
 import type { Flow, WorkflowGraph } from 'oaiy-core';
 
 interface QueuedRun {
@@ -127,6 +128,7 @@ export async function runWorker(opts: WorkerOptions): Promise<{ fatal: boolean }
   }
   const graph = extractGraph(flow.flow_json);
   const availableFlows = extractFlows(flow.flow_json);
+  const timeZone = flowTimeZone(flow.flow_json);
   const flowName = flow.title || 'queued-run';
   log(`listening on ${base} · flow ${opts.hashEdit} (${graph.nodes.length} nodes)`);
 
@@ -203,6 +205,7 @@ export async function runWorker(opts: WorkerOptions): Promise<{ fatal: boolean }
           constants: opts.constants,
           availableFlows,
           flowName,
+          timeZone,
           // Untrusted queue inputs: deny local-network access by default on the engine's
           // policyFetch path (the Node host independently SSRF-guards direct http_request).
           // Operators with trusted local-service flows opt in with OAIY_HTTP_ALLOW_LOCAL=1.

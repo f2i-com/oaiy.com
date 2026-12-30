@@ -1122,7 +1122,7 @@ export const TOOLS: ToolSpec[] = [
     description:
       'Run JavaScript or Python on the Zipp VM, sandboxed in a Worker, to compute, transform data or answer with code. Paths are project-relative ("/" is the root). ' +
       'JavaScript: Node-style require("fs"|"path"), fs.readFileSync/writeFileSync/readdirSync/statSync, fs.walkSync, fs.grepSync, global fetch(), process.argv; top-level await works; the last expression\'s value is returned as `result`. ' +
-      'Python 3 subset (math, json, re, csv, collections, itertools, dataclasses, statistics, fractions, hashlib; no pip, and no exec, eval, compile or runpy): open() sees the project\'s files (one over 2 MiB is read as it is opened; `files` picks which ones listings show) and files it writes are saved back. ' +
+      'Python 3 subset (math, json, re, csv, collections, itertools, dataclasses, statistics, fractions, hashlib; no pip, and no exec, eval, compile or runpy; its clock is UTC, where JavaScript and the shell have local time): open() sees the project\'s files (one over 2 MiB is read as it is opened; `files` picks which ones listings show) and files it writes are saved back. ' +
       'Python `code` runs at the project root, where a project module imports by its path (from apps.game import main loads /apps/game/main.py; sys.path changes nothing); a script run with `file` imports the modules beside it by name, and one named test_*.py runs its test_ functions as pytest does. ' +
       'Network requests go through the /internet gate and only reach sites that allow cross-origin requests from a browser.',
     parameters: {

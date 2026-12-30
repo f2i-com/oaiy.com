@@ -358,6 +358,86 @@ await withWorkerGlobal(false, async () => {
 });
 
 // ---------------------------------------------------------------------------
+// 6. The clock: this computer's, or the zone's a flow is set to.
+// ---------------------------------------------------------------------------
+console.log('\ntime zones');
+const HERE = new Intl.DateTimeFormat().resolvedOptions().timeZone;
+const ELSEWHERE = HERE === 'Asia/Tokyo' ? 'America/New_York' : 'Asia/Tokyo';
+const zoneIn = (init) => /__softnZone = (\{.*?\});/.exec(init?.clock ?? '')?.[1];
+const failure = async (promise) => { try { await promise; return ''; } catch (e) { return String(e?.message ?? e); } };
+
+/** A factory as the editor's: it is told what the run needs. */
+function needsFactory() {
+  const { factory, log } = spyFactory();
+  log.needs = [];
+  return { log, factory: (needs) => { log.needs.push(needs); return factory(); } };
+}
+
+// 6a. No zone of its own: this computer's time, on the engine the flow would have run on anyway.
+await withWorkerGlobal(true, async () => {
+  const { factory, log } = needsFactory();
+  const runtime = createRuntime({ untrustedWorkerFactory: factory, runTrustedFlowsInWorker: true });
+  runtime.setFlowContext('flow-6a', null);
+  await run(runtime, 'let workflow_context = {};');
+  const init = log.posted.find(m => m?.type === 'init');
+  const utc = new Date(Date.UTC(2026, 0, 1)).getTimezoneOffset() === 0 && new Date(Date.UTC(2026, 6, 1)).getTimezoneOffset() === 0;
+  check('the engine is told the time of this computer', utc || JSON.parse(zoneIn(init) ?? '{}').name === HERE, zoneIn(init)?.slice(0, 60));
+  check('and may be either Worker', log.needs[0]?.clock === false, JSON.stringify(log.needs));
+});
+
+// 6b. Set to another zone, a trusted flow runs on the engine with the sandbox off as well: the browser's own cannot be given a clock.
+await withWorkerGlobal(true, async () => {
+  const { factory, log } = needsFactory();
+  const runtime = createRuntime({ untrustedWorkerFactory: factory, timeZone: ELSEWHERE });
+  runtime.setFlowContext('flow-6b', null);
+  const result = await run(runtime, 'let workflow_context = { engine: "in-thread" };');
+  const init = log.posted.find(m => m?.type === 'init');
+  check('a flow set to another zone runs on the engine', result?.engine === 'fake-worker', JSON.stringify(result));
+  check('with the clock of that zone', JSON.parse(zoneIn(init) ?? '{}').name === ELSEWHERE, zoneIn(init)?.slice(0, 60));
+  check('which it asks its Worker for', log.needs[0]?.clock === true, JSON.stringify(log.needs));
+  runtime.setTimeZone(HERE);
+  check('and one set to this computer\'s zone runs where it did', (await run(runtime, 'let workflow_context = { engine: "in-thread" };'))?.engine === 'in-thread');
+});
+
+// 6c. A host with nothing to give the clock to refuses, rather than run it at another time; so does a zone nobody knows.
+await withWorkerGlobal(true, async () => {
+  for (const [what, packageId] of [['trusted', null], ['package', 'pkg-6c']]) {
+    const runtime = createRuntime({ timeZone: ELSEWHERE });
+    runtime.setFlowContext('flow-6c', packageId);
+    const said = await failure(run(runtime, 'let workflow_context = { leaked: true };'));
+    check(`a ${what} flow set to another zone is refused by a host with no engine`, said.includes(`set to the time zone "${ELSEWHERE}"`), said.slice(0, 90));
+  }
+  const runtime = createRuntime({ timeZone: 'Mars/Base' });
+  runtime.setFlowContext('flow-6c', null);
+  const said = await failure(run(runtime, 'let workflow_context = { leaked: true };'));
+  check('a zone this computer does not know is refused by name', said.includes('"Mars/Base", which this computer does not know'), said.slice(0, 90));
+});
+
+// 6d. A job goes by its flow's zone, and by the one it is given over that; a flow it runs by its own, or the first one's.
+await withWorkerGlobal(false, async () => {
+  const { factory: scriptExecutor, log } = spyFactory();
+  const flow = (id, timeZone) => ({ id, name: id, createdAt: '', updatedAt: '', graph: { nodes: [], edges: [] }, ...(timeZone ? { timeZone } : {}) });
+  const manager = new JobManager({ databaseHandler: async () => ({}), scriptExecutor, availableFlows: [flow('plain'), flow('zoned', ELSEWHERE)] });
+  const zoneOfJob = async (...args) => {
+    log.posted.length = 0;
+    const id = manager.submit(...args);
+    for (let i = 0; i < 200 && !['completed', 'failed'].includes(manager.getJob(id)?.status); i++) await new Promise(r => setTimeout(r, 10));
+    return JSON.parse(zoneIn(log.posted.find(m => m?.type === 'init')) ?? '{}').name;
+  };
+  const graph = { nodes: [], edges: [] };
+  check('a job goes by the zone its flow is set to', (await zoneOfJob('zoned', 'zoned', graph)) === ELSEWHERE);
+  check('or by the one it is given', (await zoneOfJob('zoned', 'zoned', graph, undefined, 1, false, undefined, 'Asia/Dubai')) === 'Asia/Dubai');
+  const plain = await zoneOfJob('plain', 'plain', graph);
+  check('and one with neither by this computer\'s', plain === undefined || plain === HERE, String(plain));
+
+  const runtime = createRuntime({ scriptExecutor, flows: [flow('plain'), flow('zoned', 'Asia/Dubai')], timeZone: ELSEWHERE });
+  runtime.setFlowContext('outer', null);
+  const inner = async (id) => { log.posted.length = 0; await runtime.executeSubflow(id, {}); return JSON.parse(zoneIn(log.posted.find(m => m?.type === 'init')) ?? '{}').name; };
+  check('a flow another runs goes by its own zone', (await inner('zoned')) === 'Asia/Dubai');
+  check('or by the first one\'s, when it has none', (await inner('plain')) === ELSEWHERE);
+});
+
+// ---------------------------------------------------------------------------
 fs.rmSync(bundlePath, { force: true });
 console.log(`\n${pass} passed, ${failures.length} failed`);
 if (failures.length) {

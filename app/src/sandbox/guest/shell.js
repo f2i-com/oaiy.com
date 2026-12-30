@@ -2986,7 +2986,9 @@
     if (odd !== undefined) throw new ShellError("only the time now is known here, so '" + odd + "' is not available; use code_run for another date");
     const iso = args.find((a) => /^(-I|--iso)/.test(a));
     const fmt = iso ? (/seconds$/.test(iso) ? "+%FT%T%:z" : "+%F") : args.some((a) => /^(-R|--rfc-email)$/.test(a)) ? "+%a, %d %b %Y %T %z" : args.find((a) => a.startsWith("+"));
-    const utc = args.some((a) => /^(-u|--utc|--universal)$/.test(a));
+    // (TZ=UTC date is the one other clock there is here: any other would print the person's own time under its name)
+    const tz = state.env.TZ || "", utc = args.some((a) => /^(-u|--utc|--universal)$/.test(a)) || /^:?(UTC|GMT|Etc\/UTC|Z)0?$/i.test(tz);
+    if (tz && !utc) throw new ShellError("only this computer's time and UTC are known here, so TZ=" + tz + " is not available");
     if (!fmt) return R((utc ? d.toUTCString() : d.toString()) + "\n");
     const pad = (x, n) => String(x).padStart(n || 2, "0");
     const get = (k) => utc ? d["getUTC" + k]() : d["get" + k]();
@@ -2996,7 +2998,7 @@
       s: String(Math.floor(d.getTime() / 1000)), F: get("FullYear") + "-" + pad(get("Month") + 1) + "-" + pad(get("Date")), T: pad(get("Hours")) + ":" + pad(get("Minutes")) + ":" + pad(get("Seconds")),
       D: pad(get("Month") + 1) + "/" + pad(get("Date")) + "/" + String(get("FullYear")).slice(2), a: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][get("Day")], A: ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][get("Day")],
       b: ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][get("Month")], B: ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"][get("Month")],
-      j: pad(Math.floor((d - new Date(d.getFullYear(), 0, 0)) / 86400000), 3), n: "\n", t: "\t", "%": "%", z: zone + pad(Math.abs(off) % 60), ":z": zone + ":" + pad(Math.abs(off) % 60), Z: utc ? "UTC" : "",
+      j: pad((Date.UTC(get("FullYear"), get("Month"), get("Date")) - Date.UTC(get("FullYear"), 0, 0)) / 86400000, 3), n: "\n", t: "\t", "%": "%", z: zone + pad(Math.abs(off) % 60), ":z": zone + ":" + pad(Math.abs(off) % 60), Z: off === 0 ? "UTC" : zone + (off % 60 ? pad(Math.abs(off) % 60) : ""),
       y: String(get("FullYear")).slice(2), I: pad(h12), p: get("Hours") < 12 ? "AM" : "PM", N: pad(d.getTime() % 1000, 3) + "000000", R: pad(get("Hours")) + ":" + pad(get("Minutes")), e: String(get("Date")).padStart(2), u: String(get("Day") || 7), w: String(get("Day")),
     };
     const out = fmt.slice(1).replace(/%([-_^#0-9]*)(:*[a-zA-Z%])/g, (m, how, c) => {

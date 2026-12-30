@@ -407,6 +407,7 @@ export class JobManager {
    * @param priority - Job priority (higher = more urgent)
    * @param useClaudeForAI - Enable Claude-as-AI mode where AI nodes yield for external responses
    * @param packageContext - Package identity + granted permissions, or undefined for trusted local flows
+   * @param timeZone - The time zone to run it in, over the flow's own (`Flow.timeZone`)
    */
   submit(
     flowId: string,
@@ -419,7 +420,8 @@ export class JobManager {
       packageId?: string;
       grantedPermissions?: string[];
       packageTrustLevel?: 'untrusted' | 'trusted' | 'verified' | 'blocked';
-    }
+    },
+    timeZone?: string,
   ): string {
     const job: Job = {
       id: uuidv4(),
@@ -435,6 +437,7 @@ export class JobManager {
       packageId: packageContext?.packageId,
       grantedPermissions: packageContext?.grantedPermissions,
       packageTrustLevel: packageContext?.packageTrustLevel,
+      ...(timeZone ? { timeZone } : {}),
     };
 
     if (logger.isDebugEnabled) {
@@ -862,6 +865,7 @@ export class JobManager {
       // host that requires its engine is refused even with no factory set.
       runtime.setScriptExecutor(this.scriptExecutor);
       runtime.setRequireScriptExecutor(this.requireScriptExecutor);
+      runtime.setTimeZone(job.timeZone ?? this.availableFlows.find((f) => f.id === job.flowId)?.timeZone);
 
       // Wire the Tauri invoke broker so workflows submitted via the API can
       // reach native commands (browser_v2_*, terminal, database, etc.). Without

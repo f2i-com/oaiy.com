@@ -2,7 +2,7 @@
   "id": "logic_block",
   "name": "Logic Block",
   "description": "Custom JavaScript code block for advanced processing. Write JavaScript code to transform data.",
-  "doc": "Write custom JavaScript to transform data.\n\nInput Access:\n• $input or input - the value connected to the first input\n• input2 to input8 - the others, also by the names given to them on the step\n\nReturn Value:\nThe last expression is returned as output.\n\nExample:\n// Parse JSON and extract field\nlet data = JSON.parse($input);\ndata.items.map(i => i.name)\n\nUse Cases:\n• Transform data structures\n• Apply custom logic not covered by other nodes\n• Parse and format complex data\n\nNote: Code runs in a sandboxed environment.",
+  "doc": "Write custom JavaScript to transform data.\n\nInput Access:\n• $input or input - the value connected to the first input\n• input2 to input8 - the others, also by the names given to them on the step\n\nReturn Value:\nThe last expression is returned as output.\n\nExample:\n// Parse JSON and extract field\nlet data = JSON.parse($input);\ndata.items.map(i => i.name)\n\nThe Time:\nnew Date() goes by this computer's clock, or by the time zone the flow is set to (Time zone… in the flow's menu).\n\nUse Cases:\n• Transform data structures\n• Apply custom logic not covered by other nodes\n• Parse and format complex data\n\nNote: Code runs in a sandboxed environment.",
   "icon": "code",
   "color": "blue",
   "tags": ["code", "logic", "custom", "script"],

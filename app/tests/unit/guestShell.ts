@@ -7,6 +7,7 @@ import { NetGate } from '../../src/gate/netgate';
 import { archive } from '../../src/sandbox/archive';
 import { SandboxHost } from '../../src/sandbox/host';
 import { Vfs } from '../../src/vfs/vfs';
+import { clockSource, zoneOf } from '../../src/sandbox/guest-clock';
 
 export interface ShellReport {
   stdout: string;
@@ -22,6 +23,10 @@ export interface ShellOptions {
   env?: Record<string, string>;
   /** Run it on Zipp rather than on Node's JavaScript. */
   zipp?: boolean;
+  /** On Zipp: how many minutes ahead of UTC the person's clock is, at a minute since 1970 (as worker.ts gives it theirs). */
+  ahead?: (minute: number) => number;
+  /** On Zipp: a program to run ahead of the shell's. */
+  before?: string;
   /** Answers net.fetch, which there is none of without it. */
   fetch?: (request: { url: string; method: string; headers: Record<string, string>; body: string | null; save_to?: string; ok_only?: boolean }) => object;
 }
@@ -166,7 +171,7 @@ export async function shell(vfs: Vfs, command: string, options: ShellOptions = {
   }
   const engine = await bridgedEngine(answer);
   try {
-    engine.initScript(program);
+    engine.initScript(`${options.ahead ? clockSource(zoneOf(options.ahead, 'Test/Zone')) : ''}\n${options.before ?? ''}\n${program}`);
     return JSON.parse(String(engine.evalInContext('__shell_result')));
   } finally {
     engine.dispose();

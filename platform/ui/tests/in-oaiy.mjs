@@ -108,6 +108,21 @@ check("a desktop flow's description, tags and sharing come with it, and go back 
   for (const change of [{ description: 'Other' }, { tags: ['x'] }, { remote: false }]) assert.notEqual(flowKey(f), flowKey({ ...f, ...change }), JSON.stringify(change));
 });
 
+check("a flow's own time zone goes to the desktop with it, and comes back", () => {
+  const doc = { name: 'Orders', timeZone: 'America/New_York', nodes: [], edges: [] };
+  const f = fromDoc('orders', doc, '');
+  assert.equal(f.timeZone, 'America/New_York');
+  assert.equal(JSON.parse(JSON.stringify(toDoc(f, doc))).timeZone, 'America/New_York');
+  assert.equal('timeZone' in JSON.parse(JSON.stringify(toDoc({ ...f, timeZone: undefined }, doc))), false, "set back to this computer's: taken out");
+  for (const none of ['', '  ', 7, null, undefined]) assert.equal('timeZone' in fromDoc('x', { ...doc, timeZone: none }, ''), false);
+  // A change to send; and a flow with none has the key it had before there were any (nothing is sent again).
+  assert.notEqual(flowKey(f), flowKey({ ...f, timeZone: undefined }));
+  assert.equal(flowKey({ ...f, timeZone: undefined }), flowKey(fromDoc('orders', { ...doc, timeZone: undefined }, '')));
+  // Changed there and not here: theirs.
+  const r = reconcile(new Map([['orders', { ...f, timeZone: 'UTC' }]]), [f], new Map([['orders', flowKey(f)]]));
+  assert.equal(r.put[0].timeZone, 'UTC');
+});
+
 check("demos, built-in (macros among them) and local-only flows stay the editor's own; the person's macros go", () => {
   assert.equal(shared(flow()), true);
   assert.equal(shared(flow({ isMacro: true })), true, "a macro of the person's own: the flows using it run on the desktop with it");

@@ -4,7 +4,7 @@
  * `runInWorker` (runtime.ts) speaks one protocol to whatever runs a script for
  * it, and does not know or care which engine answers:
  *
- *   main → worker:  { type: 'init', script, hardened }
+ *   main → worker:  { type: 'init', script, hardened, clock? }
  *   worker → main:  { type: 'host_call',    id, kind, args }
  *   main → worker:  { type: 'host_result',  id, result }
  *   worker → main:  { type: 'console',      level, args }
@@ -56,6 +56,8 @@ export interface ZippWorkflowInit {
   type: 'init';
   script: string;
   hardened?: boolean;
+  /** The clock the flow has (`flowClock`), made on the main thread, which knows the zone. Absent: UTC, the engine's own. */
+  clock?: string;
 }
 
 export type ZippWorkflowIncoming =
@@ -125,7 +127,10 @@ export function serveZippWorkflow(
         sessionOptions,
       );
 
-      await session.run(buildZippScript(message.script, message.hardened !== false, { preamble }));
+      await session.run(buildZippScript(message.script, message.hardened !== false, {
+        preamble,
+        clock: typeof message.clock === 'string' ? message.clock : undefined,
+      }));
     } catch (e) {
       port.post({
         type: 'finish_error',

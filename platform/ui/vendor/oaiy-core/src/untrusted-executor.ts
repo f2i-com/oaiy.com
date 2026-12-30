@@ -177,7 +177,17 @@ function runScript(script) {
  * Worker — without oaiy-core needing bundler-resolved URLs. Any implementation
  * must speak the protocol documented at the top of this file.
  */
-export type UntrustedWorkerFactory = () => { worker: Worker; cleanup: () => void };
+export type UntrustedWorkerFactory = (needs?: UntrustedWorkerNeeds) => { worker: Worker; cleanup: () => void };
+
+/** What a run asks of the Worker it is given. */
+export interface UntrustedWorkerNeeds {
+  /**
+   * The run has a clock of its own (the flow is set to another time zone than
+   * this computer's), which a Worker on the browser's engine cannot be given:
+   * one on ZIPP, or a throw that says why there is none.
+   */
+  clock?: boolean;
+}
 
 /**
  * Construct a Worker from the bootstrap source above. Returns the Worker

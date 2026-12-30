@@ -320,6 +320,14 @@ export interface ScriptRunOptions {
    * never a refusal of the request: answering "no" is what this mode is FOR.
    */
   parseExpression?: (source: string) => void;
+  /**
+   * The clock a JavaScript job has (`flowClock`, flow-clock.ts). Absent, UTC:
+   * what the envelope promises a requester, whose answer must not depend on
+   * where the host is. A host that runs its own person's conditions gives them
+   * the computer's time (`oaiy script --local-time`). Python has UTC either way:
+   * its `datetime.now()` reads no other clock.
+   */
+  clock?: string;
 }
 
 export interface ScriptHostOptions {
@@ -839,8 +847,13 @@ function modeBody(job: ScriptJsJob): string {
  * for trusted flows) → profile preamble → data bootstrap → `prepare` → mode
  * body. Only `source`, `globals` and `args` are the requester's, and each is
  * a JSON literal.
+ *
+ * `clock` (`flowClock`, flow-clock.ts) goes before all of it, for a host whose
+ * scripts have the computer's time rather than the engine's UTC, and only where
+ * the job can tell: one that names nothing of dates is the program it was, and
+ * is not kept waiting for a clock it does not look at.
  */
-export function buildScriptProgram(job: ScriptJsJob, profile?: ScriptProfile): string {
+export function buildScriptProgram(job: ScriptJsJob, profile?: ScriptProfile, clock?: string): string {
   const globals = JSON.stringify(JSON.stringify(job.globals ?? {}));
   const args = JSON.stringify(JSON.stringify(job.args ?? []));
   const target = job.mode === 'entry' ? '__args' : '__ctx';
@@ -852,7 +865,8 @@ export function buildScriptProgram(job: ScriptJsJob, profile?: ScriptProfile): s
   }
 `
     : '';
-  return `${EMIT_PREAMBLE}${ZIPP_GUEST_SHIMS}
+  const dated = !!clock && /Date|Intl|toLocale/.test(`${job.source}\n${profile?.preamble ?? ''}\n${globals}\n${args}`);
+  return `${dated ? `${clock}\n` : ''}${EMIT_PREAMBLE}${ZIPP_GUEST_SHIMS}
 ${profile?.preamble ?? ''}
 var __out;
 try {
@@ -994,6 +1008,7 @@ function runJs(
   profile: ScriptProfile | undefined,
   onEngineTrap?: (e: unknown) => void,
   parseExpression?: (source: string) => void,
+  clock?: string,
 ): ScriptJobResult {
   // Mode `parse`'s real check, when the host has a parser. Before the Engine,
   // because a source that is not one expression has already failed and there
@@ -1005,7 +1020,7 @@ function runJs(
       return { id: job.id, ok: false, errorKind: 'guest', error: errText(e) };
     }
   }
-  const program = buildScriptProgram(job, profile);
+  const program = buildScriptProgram(job, profile, clock);
   const out = attempt(
     Engine,
     steps,
@@ -1205,7 +1220,7 @@ export function runScriptJob(Engine: ScriptEngineCtor, job: ScriptJob, opts: Scr
       ? runPythonModes(Engine, job, steps, opts.profile, opts.onEngineTrap)
       : runPython(Engine, job, steps, opts.onEngineTrap);
   }
-  return runJs(Engine, job, steps, opts.profile, opts.onEngineTrap, opts.parseExpression);
+  return runJs(Engine, job, steps, opts.profile, opts.onEngineTrap, opts.parseExpression, opts.clock);
 }
 
 /**

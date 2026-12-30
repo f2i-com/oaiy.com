@@ -1092,6 +1092,10 @@ impl ScriptHost {
         let mut cmd = worker::cli_command(&cli, node_exe.as_deref());
         cmd.arg("script").arg("--serve");
         worker::harden_child(&mut cmd);
+        // A condition of the person's own, "after six in the evening", goes by their clock, as their flows do. (Its
+        // `--local-time`, said in a way that a CLI from before there was one takes no notice of: it answers in UTC, where
+        // an option it does not know would have it answer nothing.)
+        cmd.env("OAIY_SCRIPT_LOCAL_TIME", "1");
         // `harden_child` gives a run a null stdin; this child is driven through it.
         cmd.stdin(Stdio::piped());
         // A leaf script calls nobody: no API URL, and never this process's
@@ -1580,7 +1584,7 @@ rl.on('line', (line) => {{
       if (src === 'env') {{
         results.push({{ id: job.id, ok: true, value: {{
           token: process.env.OAIY_SERVER_TOKEN ?? null, url: process.env.OAIY_SERVER_URL ?? null,
-          leak: process.env.OPENAI_API_KEY ?? null, asset: process.env.OAIY_ZIPP_ASSET_DIR ?? null,
+          leak: process.env.OPENAI_API_KEY ?? null, localTime: process.env.OAIY_SCRIPT_LOCAL_TIME ?? null, asset: process.env.OAIY_ZIPP_ASSET_DIR ?? null,
           path: process.env.PATH !== undefined || process.env.Path !== undefined,
         }} }});
         continue;
@@ -1695,6 +1699,7 @@ rl.on('close', () => {{ if (!IGNORE_SHUTDOWN) queue.then(() => process.exit(0));
         assert_eq!(seen["leak"], Value::Null, "a NEVER_FORWARD key reached the child: {seen}");
         assert_eq!(seen["asset"], Value::Null, "OAIY_ZIPP_ASSET_DIR reached the child: {seen}");
         assert_eq!(seen["path"], json!(true), "the child still has a PATH");
+        assert_eq!(seen["localTime"], json!("1"), "a condition goes by this computer's time");
         host.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

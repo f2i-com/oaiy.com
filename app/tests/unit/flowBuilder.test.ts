@@ -103,6 +103,16 @@ describe('the agent builds flows', () => {
     expect((doc.nodes as Array<{ position: { x: number } }>)[0].position.x).toBe(900);
     // the read gives the positions back
     expect(await tools.flow_read.run({ id: 'greet-a-person' }, signal)).toContain('"position"');
+    // Its time zone too, which it can be given, and have taken away again; one nobody knows is not written.
+    const zoned = { ...saved, timeZone: 'America/New_York' };
+    desktop.flow = async () => zoned;
+    expect(await tools.flow_read.run({ id: 'greet-a-person' }, signal)).toContain('"timeZone": "America/New_York"');
+    const write = async (more: object) => (await tools.flow_write.run({ id: 'greet-a-person', name: 'Greet a person', ...greeting, ...more }, signal), stored.at(-1)![1].timeZone);
+    expect(await write({})).toBe('America/New_York');
+    expect(await write({ timeZone: 'UTC' })).toBe('UTC');
+    expect(await write({ timeZone: '' })).toBeUndefined();
+    await expect(write({ timeZone: 'Mars/Base' })).rejects.toThrow('"Mars/Base" is not a time zone this computer knows');
+    desktop.flow = async (id: string) => (id === 'greet-a-person' ? saved : { name: 'Greet', nodes: [], edges: [] });
     // "Greet!" makes "greet", which another flow ("Greet") has: a number of its own
     const out = await tools.flow_write.run({ name: 'Greet!', ...greeting }, signal);
     expect(out).toContain('Wrote flow greet-2 ');

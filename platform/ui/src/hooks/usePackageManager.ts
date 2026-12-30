@@ -18,6 +18,7 @@ import type {
   ProjectSettings,
   PackageNodeModule,
 } from 'oaiy-core';
+import { ownZone } from 'oaiy-core/src/flow-clock';
 import { createLogger } from '../utils/logger';
 import { parseJsonFile, registerImportedServices } from '../utils/ProjectIO';
 import { rewriteFlowRefs } from '../lib/flowIds';
@@ -291,6 +292,7 @@ export function normalizeFlowData(data: Record<string, unknown>): Partial<Flow> 
       description: data.description as string | undefined,
       tags: data.tags as string[] | undefined,
       localOnly: data.localOnly as boolean | undefined,
+      ...(ownZone(data.timeZone) ? { timeZone: ownZone(data.timeZone) } : {}),
       ...(data.isMacro === true ? { isMacro: true, macroMetadata: data.macroMetadata as Flow['macroMetadata'] } : {}),
       graph: {
         nodes: withoutRunOutputs(data.nodes as WorkflowGraph['nodes']),
@@ -624,6 +626,7 @@ export function usePackageManager(options: UsePackageManagerOptions) {
           if (data.description) updates.description = data.description;
           if (data.tags) updates.tags = data.tags;
           if (data.localOnly) updates.localOnly = data.localOnly;
+          if (ownZone(data.timeZone)) updates.timeZone = ownZone(data.timeZone);
           if (data.isMacro) {
             updates.isMacro = true;
             if (data.macroMetadata) updates.macroMetadata = data.macroMetadata;

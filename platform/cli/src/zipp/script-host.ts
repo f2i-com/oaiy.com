@@ -49,6 +49,7 @@ import {
   type ScriptRefusal,
   type ScriptResponse,
 } from 'oaiy-core/src/zipp-script';
+import { flowClock } from 'oaiy-core/src/flow-clock';
 import type { ZippArtifact } from './artifact';
 import { sha256Hex } from './profile';
 import type { ScriptWorkerUsage } from './script-worker';
@@ -78,6 +79,11 @@ export interface ScriptHostOptions {
   maxRespawnFailures?: number;
   /** Override base early-death respawn backoff in ms (default: `SCRIPT_RESPAWN_BASE_BACKOFF_MS`). */
   respawnBackoffMs?: number;
+  /**
+   * Give JavaScript jobs this computer's time (`oaiy script --local-time`): the
+   * Desktop's own conditions. Off, UTC, as the envelope has it for a requester.
+   */
+  localTime?: boolean;
 }
 
 /** Why a worker was retired, for the stderr log. */
@@ -123,11 +129,13 @@ export class ScriptHost {
   private readonly keepWarm: boolean;
   private readonly maxRespawnFailures: number;
   private readonly respawnBackoffMs: number;
+  private readonly localTime: boolean;
 
   constructor(private readonly artifact: ZippArtifact, opts: ScriptHostOptions = {}) {
     this.keepWarm = opts.keepWarm === true;
     this.maxRespawnFailures = Math.max(1, Math.trunc(opts.maxRespawnFailures ?? SCRIPT_RESPAWN_MAX_FAILURES));
     this.respawnBackoffMs = Math.max(0, Math.trunc(opts.respawnBackoffMs ?? SCRIPT_RESPAWN_BASE_BACKOFF_MS));
+    this.localTime = opts.localTime === true;
     this.engine = identityFromBuild(artifact);
   }
 
@@ -206,7 +214,7 @@ export class ScriptHost {
         });
       }, budgetMs + SCRIPT_WATCHDOG_GRACE_MS);
       this.pending = { seq, jobId: job.id, timer, settle };
-      worker.postMessage({ type: 'job', seq, job, profile });
+      worker.postMessage({ type: 'job', seq, job, profile, clock: this.localTime ? flowClock() : undefined });
     });
     // Credited to the worker that ran it: a death handler may already have
     // cleared or replaced it.

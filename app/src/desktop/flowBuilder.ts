@@ -207,6 +207,16 @@ function shown(setting: Setting, valueOf: (id: string) => unknown): boolean {
   });
 }
 
+/** Whether this computer knows a time zone of that name. */
+function knownZone(name: string): boolean {
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: name });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** When a setting is one the editor shows only then, in words. */
 function when(setting: Setting): string {
   const words: Record<string, string> = { equals: 'is', notEquals: 'is not', in: 'is', startsWith: 'starts with', notStartsWith: 'does not start with' };
@@ -479,14 +489,14 @@ export function flowBuilderTools(desktop: () => Desktop | null, toolsChanged: ()
         if (!isRecord(doc)) return 'No such flow.';
         // (with where each node is in the editor, so writing it back keeps the layout the person made)
         const nodes = Array.isArray(doc.nodes) ? doc.nodes.filter(isRecord).map((n) => ({ id: n.id, type: n.type, data: n.data, ...(isRecord(n.position) ? { position: n.position } : {}) })) : [];
-        return JSON.stringify({ name: doc.name, ...(doc.oaiyTool ? { tool: doc.oaiyTool } : {}), nodes, edges: doc.edges }, null, 1);
+        return JSON.stringify({ name: doc.name, ...(doc.oaiyTool ? { tool: doc.oaiyTool } : {}), ...(doc.timeZone ? { timeZone: doc.timeZone } : {}), nodes, edges: doc.edges }, null, 1);
       },
     },
     {
       spec: {
         name: 'flow_write',
         description:
-          'Write a flow to OAIY Desktop (made; or, given the id of one, changed: what you do not pass, its description, tags, sharing, tool, node positions and the settings you leave out of a node it has, is kept): it then opens in the flow editor, and flow_run runs it. Nodes are {id, type, data} (data holds the node\'s settings by their ids; an input node\'s data.label names its input); edges are {source, sourceHandle, target, targetHandle}, the handles being the node types\' output and input ids. It is checked against the node types first, and a new node\'s settings you leave out get the defaults flow_nodes shows. Give tool {name, description} to make it one of your tools.',
+          'Write a flow to OAIY Desktop (made; or, given the id of one, changed: what you do not pass, its description, tags, sharing, tool, time zone, node positions and the settings you leave out of a node it has, is kept): it then opens in the flow editor, and flow_run runs it. Nodes are {id, type, data} (data holds the node\'s settings by their ids; an input node\'s data.label names its input); edges are {source, sourceHandle, target, targetHandle}, the handles being the node types\' output and input ids. It is checked against the node types first, and a new node\'s settings you leave out get the defaults flow_nodes shows. Give tool {name, description} to make it one of your tools.',
         parameters: {
           type: 'object',
           required: ['name', 'nodes', 'edges'],
@@ -496,6 +506,7 @@ export function flowBuilderTools(desktop: () => Desktop | null, toolsChanged: ()
             nodes: { type: 'array', items: { type: 'object' } },
             edges: { type: 'array', items: { type: 'object' } },
             tool: { type: 'object', description: '{name, description}: make it a tool of yours', properties: { name: { type: 'string' }, description: { type: 'string' } } },
+            timeZone: { type: 'string', description: 'The time zone its code runs in, like America/New_York or UTC, when it is not to be this computer\'s own ("" for that again)' },
           },
         },
       },
@@ -506,6 +517,8 @@ export function flowBuilderTools(desktop: () => Desktop | null, toolsChanged: ()
         // The person's switch, as the desktop holds its own tools to it (the editor writes by the same route, so the check is here).
         await mayChange(d, signal);
         const name = String(input.name);
+        const zone = typeof input.timeZone === 'string' ? input.timeZone.trim() : undefined;
+        if (zone && !knownZone(zone)) throw new Error(`the flow was not written: "${zone}" is not a time zone this computer knows. Use a name like Australia/Sydney, America/New_York or UTC, or leave timeZone out for this computer's own.`);
         const given = typeof input.id === 'string' && input.id.trim() ? input.id.trim() : null;
         // A flow of its own: an id made from its name that a flow of another name has gets a number (one of this
         // name is this flow, written again).
@@ -548,7 +561,8 @@ export function flowBuilderTools(desktop: () => Desktop | null, toolsChanged: ()
         const problems = checkFlow(laid, edges).filter((p) => !known.has(p));
         if (problems.length) throw new Error(`the flow was not written:\n- ${problems.join('\n- ')}`);
         const tool = isRecord(input.tool) && typeof input.tool.name === 'string' ? { name: input.tool.name, description: String(input.tool.description ?? '') } : null;
-        await d.putFlow(id, { ...kept, name, ...(tool ? { oaiyTool: tool } : {}), nodes: layOut(nameTemplateInputs(laid, edges), edges), edges }, signal);
+        if (zone === '') delete kept.timeZone;
+        await d.putFlow(id, { ...kept, name, ...(tool ? { oaiyTool: tool } : {}), ...(zone ? { timeZone: zone } : {}), nodes: layOut(nameTemplateInputs(laid, edges), edges), edges }, signal);
         const listing = (of: string[]) => (of.join('; ').length > 800 ? `${of.join('; ').slice(0, 800)}… (flow_read shows them all)` : of.join('; '));
         const inputs = laid.filter((n) => n.type.startsWith('input_')).map((n) => String(n.data.label ?? n.id));
         // A tool: it is the agent's from its next step.

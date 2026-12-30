@@ -180,7 +180,7 @@ impl FlowStore {
     }
 
     /// The flow `id` and every stored flow it runs (its subflow and macro nodes' flows, and theirs), as one project
-    /// document the CLI reads (`{ flows: [{ id, name, graph }, …] }`, the flow first), or `None` when it runs no
+    /// document the CLI reads (`{ flows: [{ id, name, graph, timeZone? }, …] }`, the flow first), or `None` when it runs no
     /// other flow. The CLI was handed the flow's own file alone, so its subflows were nowhere to be found: every
     /// subflow and macro failed here ("Subflow not found"), on every lane, while the editor ran them. A flow named
     /// but not stored is left out (the run says which). At most [`MAX_PROJECT_FLOWS`] flows.
@@ -205,11 +205,15 @@ impl FlowStore {
                     queue.push(t.to_string());
                 }
             }
-            let entry = serde_json::json!({
+            let mut entry = serde_json::json!({
                 "id": next,
                 "name": doc.get("name").and_then(Value::as_str).unwrap_or(&next),
                 "graph": { "nodes": nodes, "edges": graph.get("edges").cloned().unwrap_or(Value::Array(Vec::new())) },
             });
+            // (the time zone each is set to goes with it: without it the flow would run at this computer's time)
+            if let Some(zone) = doc.get("timeZone").filter(|z| z.is_string()) {
+                entry["timeZone"] = zone.clone();
+            }
             order.push((next, entry));
         }
         (order.len() > 1).then(|| serde_json::json!({ "flows": order.into_iter().map(|(_, e)| e).collect::<Vec<_>>() }))
@@ -1920,7 +1924,7 @@ mod tests {
         // (a macro written from the node's definition names it macroId; the child runs the parent: a loop)
         store.put("child", &doc(vec![node("d", "macro", serde_json::json!({ "macroId": "mac2" })), node("e", "subflow", serde_json::json!({ "flowId": "parent" }))])).unwrap();
         store.put("mac", &doc(vec![])).unwrap();
-        store.put("mac2", &doc(vec![])).unwrap();
+        store.put("mac2", r#"{"name":"n","timeZone":"UTC","nodes":[],"edges":[]}"#).unwrap();
         store.put("alone", &doc(vec![node("x", "template", serde_json::json!({}))])).unwrap();
         let project = store.project_of("parent").expect("a project");
         let ids: Vec<&str> = project["flows"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap()).collect();
@@ -1929,6 +1933,8 @@ mod tests {
         rest.sort();
         assert_eq!(rest, ["child", "mac", "mac2"], "each flow it runs once, the one not stored left out");
         assert!(project["flows"][0]["graph"]["nodes"].is_array() && project["flows"][0]["graph"]["edges"].is_array());
+        let zones: Vec<(&str, Option<&str>)> = project["flows"].as_array().unwrap().iter().map(|f| (f["id"].as_str().unwrap(), f.get("timeZone").and_then(Value::as_str))).collect();
+        assert!(zones.iter().all(|(id, zone)| *zone == (*id == "mac2").then_some("UTC")), "the time zone a flow is set to goes with it, and with no other: {zones:?}");
         assert!(store.project_of("alone").is_none(), "a flow that runs no other is handed as it is");
         let _ = std::fs::remove_dir_all(&dir);
     }

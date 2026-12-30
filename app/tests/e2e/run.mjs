@@ -82,6 +82,24 @@ try {
     expect(r.outcome.result?.value === '1+4+9', `value: ${JSON.stringify(r.outcome.result)}`);
   });
 
+  await check("JavaScript and the shell have the person's clock", async () => {
+    const page = await browser.newPage();
+    try {
+      await page.emulateTimezone('Asia/Kolkata');
+      await page.goto(`${base}/tests/e2e/harness.html`);
+      await page.waitForFunction(() => window.__bot !== undefined, { timeout: 30_000 });
+      const r = await page.evaluate(async () => {
+        const js = (await window.__bot.run('js', '[new Date(0).getHours(), new Date(0).getMinutes(), new Date(2026, 0, 5, 9).toISOString()].join(" ")')).outcome.result;
+        return { zone: Intl.DateTimeFormat().resolvedOptions().timeZone, own: new Date(0).getHours(), js, sh: (await window.__bot.shell("date +%z; date -u +%z; node -e 'console.log(new Date(0).getHours())'")).report };
+      });
+      expect(r.own === 5, `the page itself is not in India: ${r.zone} ${r.own}`);
+      expect(r.js?.value === '5 30 2026-01-05T03:30:00.000Z', `value: ${JSON.stringify(r.js)}`);
+      expect(r.sh.stdout === '+0530\n+0000\n5\n', `stdout: ${JSON.stringify(r.sh.stdout)} stderr: ${r.sh.stderr}`);
+    } finally {
+      await page.close();
+    }
+  });
+
   await check('Python: open() over the project, writes saved back', async () => {
     const r = await page.evaluate(() =>
       window.__bot.run('python', "import statistics\nwith open('data.csv') as f:\n    temps=[int(l.split(',')[1]) for l in f.read().splitlines()[1:]]\nprint(statistics.mean(temps))\nwith open('mean.txt','w') as f:\n    f.write(str(round(statistics.mean(temps),2)))\n"),

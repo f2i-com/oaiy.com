@@ -184,10 +184,18 @@ On `main` after 0.1.37, not released.
 - A form sent as `FormData` does not reach PHP's `$_POST` or `$_FILES`. JSON does, and so does a file sent as the request's body.
 - A PHP backend is not asked for a path that ends like a file (`/api/export.csv`): the app gets a 404. JavaScript and Rust backends are asked.
 - A JavaScript, TypeScript or Python backend is a single file: it cannot import another file of the app.
+- ZIPP's Python: `datetime.now()`, `date.today()` and `astimezone()` are always UTC (`lib/datetime.py`), while `time.localtime()` goes by the engine's `Date`. With a clock given to it the two would disagree.
 
 **Adding a model by a pasted path.** Engines → Models → Add a model refused a path in quotes, which is what Windows' "Copy as path" gives, as a name Windows does not allow. It now takes the path with or without them. A Neutrino-2 folder is also recognised by the folder above its `weights` folder.
 
-**Still in UTC:** code in a flow's logic block, and the scripts and shell the Agent runs. There `new Date().getHours()` is the hour in UTC, and before 10 or 11 in the morning in Sydney "today" is yesterday. Changing it would change what saved flows answer, so it is left for the owner to decide.
+**Flows run on local time** (the owner's decision, 30 December). Code in a flow had the engine's clock, UTC: before 10 or 11 in the morning in Sydney "today" was yesterday.
+- It now has the time of the computer it runs on. So do the conditions of the desktop's triggers and tools, and the JavaScript and the shell the Agent runs.
+- A flow can be set to another zone: **Time zone…** in its menu in Flows, `timeZone` in its document, `timeZone` in the Agent's `flow_write`, or `oaiy run --time-zone` for one run. The setting goes with the flow to the desktop, into exports and into packages. A flow run by another one, with no zone of its own, goes by the first one's.
+- A zone the computer does not know stops the run and is named. It is never run at another time in silence.
+- **This changes what saved flows answer** where their code reads the hour or the day. One that worked round UTC by adding hours is now that many hours out: take the hours out, or set the flow to UTC.
+- `oaiy script` still gives an outside program UTC, as its contract says; `--local-time` changes that.
+- **Python is still in UTC**, in the Agent's scripts: ZIPP's own `datetime.now()` reads no other clock, so this needs a change in ZIPP. The Agent is told.
+- How: SoftN's clock for apps (`guest-clock.ts`), put at the front of the program by `platform/ui/vendor/oaiy-core/src/flow-clock.ts`. It adds about 4 ms to a run. `npm run test:flow-clock` holds it against Node's in ten zones, around the days clocks change too.
 
 **Two of the desktop's tests** (`services/registry.rs`) failed now and then on a busy computer, because they allowed 2 seconds. They now allow 20.
 

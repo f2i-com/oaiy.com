@@ -6,6 +6,7 @@ import path from 'node:path';
 import { unzipSync, strFromU8 } from 'fflate';
 import type { Flow, WorkflowGraph } from 'oaiy-core';
 import { inputLabel } from 'oaiy-core/modules/core-input/compiler';
+import { ownZone } from 'oaiy-core/src/flow-clock';
 
 export interface LoadedFlow {
   graph: WorkflowGraph;
@@ -26,6 +27,14 @@ export interface LoadedFlow {
    * (only the permissions granted to it on the command line, confined), never as the person's own flow.
    */
   package?: { id: string };
+  /** The time zone saved with the flow (`Flow.timeZone`), for its code to run in. Absent: this computer's. */
+  timeZone?: string;
+}
+
+/** The time zone the flow `normalizeGraph` takes from the same data is set to. */
+export function flowTimeZone(data: any): string | undefined {
+  if (Array.isArray(data?.nodes) || Array.isArray(data?.graph?.nodes)) return ownZone(data.timeZone);
+  return ownZone(data?.flows?.[0]?.timeZone);
 }
 
 /** Accept the common on-disk shapes a saved flow can take. */
@@ -65,7 +74,7 @@ export function loadFlowFile(file: string): LoadedFlow {
   const name = path.basename(file, ext);
   if (ext === '.oaiy') return loadPackage(file, name);
   const data = parseJson(fs.readFileSync(file, 'utf-8'), file);
-  return { graph: normalizeGraph(data), name, flows: siblingFlows(data) };
+  return { graph: normalizeGraph(data), name, flows: siblingFlows(data), timeZone: flowTimeZone(data) };
 }
 
 /** Hard caps on `.oaiy` zip package extraction to prevent zip-bomb / entry-flood OOMs. */
@@ -176,7 +185,7 @@ function loadPackage(file: string, fallbackName: string): LoadedFlow {
   // package is trusted with those, not with the process. Custom-node packages
   // are refused above: the CLI does not compile them.
   const id = typeof manifest.id === 'string' && manifest.id ? manifest.id : manifest.name || fallbackName;
-  return { graph, name: manifest.name || fallbackName, flows: flows.length > 0 ? flows : undefined, package: { id } };
+  return { graph, name: manifest.name || fallbackName, flows: flows.length > 0 ? flows : undefined, package: { id }, timeZone: flowTimeZone(flowData) };
 }
 
 const INPUT_NODE_TYPES = new Set([

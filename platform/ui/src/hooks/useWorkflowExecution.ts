@@ -16,7 +16,8 @@ import {
   useJobStreamTokens,
   useJobImageUpdates,
 } from '../contexts/JobQueueContext';
-import type { WorkflowGraph, LogEntry, OAIYPackageManifest } from 'oaiy-core';
+import type { Flow, WorkflowGraph, LogEntry, OAIYPackageManifest } from 'oaiy-core';
+import { ownZone } from 'oaiy-core/src/flow-clock';
 import { createLogger } from '../utils/logger';
 import { afterUnfinishedRun, beforeRun, type NodeRunStatus } from '../lib/runResults';
 import { stepName } from '../lib/stepName';
@@ -438,13 +439,15 @@ export function useWorkflowExecution({
       1,
       false,
       packagePermissionContext ?? undefined,
+      // (a package's flow is not among the project's, where a flow's own time zone is looked up)
+      ownZone((packageMode?.flow as Partial<Flow> | undefined)?.timeZone),
     );
     setManualJobId(jobId);
     setLocalLogs([]); // Clear local logs when starting new job
     // The last run's results and marks go as this one starts: a run that fails showed the one before's result, as
     // though it were this one's.
     setNodes((nds) => nds.map(beforeRun));
-  }, [getWorkflowGraph, jobManager, flowId, flowName, onShowToast, packagePermissionContext, isFlowRunning, getJobForFlow, setNodes]);
+  }, [getWorkflowGraph, jobManager, flowId, flowName, onShowToast, packagePermissionContext, packageMode?.flow, isFlowRunning, getJobForFlow, setNodes]);
 
   // Proceed with run after inputs are confirmed (handles service check)
   const proceedWithRun = useCallback(async () => {

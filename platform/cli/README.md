@@ -53,6 +53,9 @@ node bin/oaiy.mjs run flow.json --inputs in.json --constant OPENAI_API_KEY=sk-..
 # A flow whose nodes come from a linked provider (see "Connectors" below).
 node bin/oaiy.mjs run flow.json --connector connector.json
 
+# The time its code goes by: this computer's (or TZ's), the zone saved with the flow, or the one given here over it.
+node bin/oaiy.mjs run flow.json --time-zone America/New_York
+
 # Inspect a flow without running it.
 node bin/oaiy.mjs inputs flow.json      # list the inputs it expects
 node bin/oaiy.mjs validate flow.json    # parse + structural check
@@ -74,6 +77,10 @@ node bin/oaiy.mjs capabilities --json
 # warm engine served over stdin/stdout as NDJSON.
 node bin/oaiy.mjs script --request request.json -o response.json
 node bin/oaiy.mjs script --serve
+
+# Its JavaScript has UTC, wherever it runs, unless it is given this computer's time (as the desktop's own conditions
+# are, by OAIY_SCRIPT_LOCAL_TIME=1).
+node bin/oaiy.mjs script --serve --local-time
 ```
 
 Constants (API keys etc.) are also read from `OAIY_CONST_<NAME>` env vars.

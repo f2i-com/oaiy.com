@@ -5,6 +5,7 @@
  *
  *   oaiy script --request <file> [-o <file>]   one request, one response
  *   oaiy script --serve                        requests in, responses out, NDJSON
+ *   … --local-time                             JavaScript jobs have this computer's time, not UTC
  *
  * Imports `zipp/artifact` and `zipp/script-host` and nothing of the workflow
  * engine: no `engine.ts`, no `node-host/core` (which installs `__TAURI__`),
@@ -67,7 +68,7 @@ const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v ===
  * refused request, an unreadable or non-JSON file, or no engine — in which
  * last case nothing is written to `out` and the reason is on stderr.
  */
-export async function runScriptFile(requestPath: string, out?: string): Promise<number> {
+export async function runScriptFile(requestPath: string, out?: string, localTime = false): Promise<number> {
   let text: string;
   try {
     text = fs.readFileSync(requestPath, 'utf8');
@@ -87,7 +88,7 @@ export async function runScriptFile(requestPath: string, out?: string): Promise<
   const { ScriptHost } = await import('./zipp/script-host');
   let host: InstanceType<typeof ScriptHost>;
   try {
-    host = new ScriptHost(await loadZippArtifact());
+    host = new ScriptHost(await loadZippArtifact(), { localTime });
   } catch (e) {
     if (e instanceof EngineUnavailableError) {
       process.stderr.write(`oaiy script: ${e.message}\n`);
@@ -114,7 +115,7 @@ export async function runScriptFile(requestPath: string, out?: string): Promise<
  * with the exit code once the stream has ended (EOF or `shutdown`) and every
  * accepted batch has been answered: 0, or 1 when the engine could not load.
  */
-export async function serveScript(input: Readable, output: Writable): Promise<number> {
+export async function serveScript(input: Readable, output: Writable, localTime = false): Promise<number> {
   const write = (line: unknown) => {
     output.write(JSON.stringify(line) + '\n');
   };
@@ -123,7 +124,7 @@ export async function serveScript(input: Readable, output: Writable): Promise<nu
   const { ScriptHost } = await import('./zipp/script-host');
   let host: InstanceType<typeof ScriptHost> | undefined;
   try {
-    host = new ScriptHost(await loadZippArtifact(), { keepWarm: true });
+    host = new ScriptHost(await loadZippArtifact(), { keepWarm: true, localTime });
     // The worker is up and has reported the engine before the first line is
     // read, so a first-line ping has an identity to answer with.
     await host.warm();

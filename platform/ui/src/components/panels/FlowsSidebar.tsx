@@ -6,6 +6,7 @@ import {
   ChevronRight,
   ChevronsLeft,
   ChevronsRight,
+  Clock,
   Copy,
   FileText,
   Globe,
@@ -32,6 +33,7 @@ import type { ExampleFlow } from '../../lib/exampleFlows';
 import ConfirmDialog from '../ui/ConfirmDialog';
 import Menu, { MenuItem } from '../ui/Menu';
 import AgentToolDialog from '../dialogs/AgentToolDialog';
+import FlowTimeZoneDialog from '../dialogs/FlowTimeZoneDialog';
 import { useToast } from '../Toast';
 import PackageServicesPanel from './PackageServicesPanel';
 
@@ -90,6 +92,8 @@ interface FlowsSidebarProps {
   onExportAsPackage?: (flowId: string) => void;
   /** In OAIY: share a flow with apps (FormLogic, the API), or stop. */
   onSetFlowRemote?: (flowId: string, remote: boolean) => void;
+  /** The time zone a flow's code runs in; undefined for this computer's. */
+  onSetFlowTimeZone?: (flowId: string, timeZone: string | undefined) => void;
   /** The examples OAIY ships, and adding one to the project. */
   examples?: ExampleFlow[];
   onAddExample?: (example: ExampleFlow) => void;
@@ -148,6 +152,7 @@ export default function FlowsSidebar({
   onClosePackage,
   onExportAsPackage,
   onSetFlowRemote,
+  onSetFlowTimeZone,
   examples = [],
   onAddExample,
 }: FlowsSidebarProps) {
@@ -291,6 +296,7 @@ export default function FlowsSidebar({
   // In OAIY's window: a flow can be given to the agent, as a tool or in front of one.
   const { addToast } = useToast();
   const [agentFlow, setAgentFlow] = useState<Flow | null>(null);
+  const [zoneFlow, setZoneFlow] = useState<Flow | null>(null);
 
   const flowIcon = (flow: Flow) => {
     if (flow.isMacro) {
@@ -658,6 +664,15 @@ export default function FlowsSidebar({
                   onSelect={() => onSetFlowRemote(menuFlow.id, !menuFlow.remote)}
                 />
               )}
+              {/* (a macro has the time of the flow it is in) */}
+              {onSetFlowTimeZone && !menuFlow.isMacro && (
+                <MenuItem
+                  icon={<Clock size={14} />}
+                  label="Time zone…"
+                  hint={menuFlow.timeZone ? `Its code goes by ${menuFlow.timeZone.replaceAll('_', ' ')}` : 'Its code goes by this computer’s time'}
+                  onSelect={() => setZoneFlow(menuFlow)}
+                />
+              )}
               {onExportAsPackage && (
                 <MenuItem icon={<Package size={14} />} label="Export as a package" onSelect={() => onExportAsPackage(menuFlow.id)} />
               )}
@@ -704,6 +719,18 @@ export default function FlowsSidebar({
 
         {agentFlow && !isUntrustedOrPkgFlow(agentFlow, flows) && (
           <AgentToolDialog flow={agentFlow} allFlows={flows} onClose={() => setAgentFlow(null)} onDone={(message) => addToast(message, 'success')} />
+        )}
+
+        {zoneFlow && (
+          <FlowTimeZoneDialog
+            flow={zoneFlow}
+            onClose={() => setZoneFlow(null)}
+            onSet={(timeZone) => {
+              onSetFlowTimeZone?.(zoneFlow.id, timeZone);
+              setZoneFlow(null);
+              addToast(`“${zoneFlow.name}” goes by ${timeZone ? `the time in ${timeZone.replaceAll('_', ' ')}` : 'this computer’s time'}.`, 'success');
+            }}
+          />
         )}
 
         <ConfirmDialog
