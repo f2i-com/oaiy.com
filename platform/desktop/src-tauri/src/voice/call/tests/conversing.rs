@@ -239,18 +239,51 @@ async fn a_tool_it_calls_is_the_apps_to_run_after_the_callers_words_are_in() {
     h.model.given("nothing more", |u| u["results"] == json!([]) && u["notes"] == json!([])).await;
 }
 
-#[tokio::test]
-async fn it_says_the_goodbye_and_then_the_phone_hangs_up() {
-    let mut h = Held::held().await;
-    let finished = {
-        let (reply, answer) = oneshot::channel();
-        h.aokie.hub.command(&h.aokie.call).unwrap().send(CallCommand::Finish { goodbye: "Thanks, bye!".into(), reply }).unwrap();
-        answer
-    };
+/// `end_call`, as the app asks for it and the phone allows it: which call it is.
+async fn finishes(h: &mut Held, goodbye: &str) -> Value {
+    let (reply, finished) = oneshot::channel();
+    h.aokie.hub.command(&h.aokie.call).unwrap().send(CallCommand::Finish { goodbye: goodbye.into(), reply }).unwrap();
     let asked = h.aokie.text("formlogic.realtime.tool_call", secs(3)).await.unwrap();
     assert_eq!(asked["name"], "finish_call");
     h.aokie.send(json!({"type": "formlogic.realtime.tool_result", "toolCallId": asked["toolCallId"], "ok": true, "output": {"accepted": true}}));
     assert_eq!(finished.await.unwrap().unwrap()["ok"], true);
+    asked["toolCallId"].clone()
+}
+
+#[test]
+fn a_goodbye_is_known_among_the_last_words() {
+    let said = "I've requested Tuesday at nine, staff will confirm it. You're welcome, Jane. Have a good evening.";
+    for goodbye in ["You're welcome, Jane. Have a good evening.", "Have a good evening, Jane!", "have a good evening"] {
+        assert!(converse::parted(said, goodbye), "{goodbye}");
+    }
+    for goodbye in ["Thanks, Jane. We'll be in touch.", "Goodbye!", "", "I've requested Tuesday at nine."] {
+        assert!(!converse::parted(said, goodbye), "{goodbye}");
+    }
+}
+
+/// It says goodbye in the turn it ends the call in: the phone hangs up after that, and the caller is not told it twice,
+/// whether the turn was still being said as the call's end was asked for, or was over.
+#[tokio::test]
+async fn a_goodbye_it_has_said_itself_is_not_said_again() {
+    for over in [false, true] {
+        let mut h = Held::held().await;
+        h.model.then([says("It is requested.", 880, false), says(" Thanks, Jane.", 1_000, false), says(" Have a good evening!", 1_100, true)]);
+        h.model.given("the turn", |_| h.model.plan.lock().unwrap().len() == if over { 0 } else { 2 }).await;
+        let id = finishes(&mut h, "Thanks, Jane. Have a good evening.").await;
+        let sent = h.aokie.sent_within(secs(6)).await;
+        let texts: Vec<&Value> = sent.iter().filter(|v| v["type"] == "formlogic.realtime.output_transcript").collect();
+        assert!(texts.len() <= 1 && texts.iter().all(|v| v["transcript"] == "It is requested. Thanks, Jane. Have a good evening!"), "{over}: {texts:?}");
+        let last: Vec<&Value> = sent.iter().filter(|v| v.get("audio").is_none()).rev().take(2).collect();
+        assert_eq!((&last[0]["type"], &last[0]["toolCallId"]), (&json!("formlogic.realtime.hangup_requested"), &id), "{over}: {sent:?}");
+        assert_eq!(last[1]["type"], "formlogic.realtime.output_item_done", "{over}");
+        assert!(h.model.units().iter().all(|u| !u["say"].to_string().contains("evening")), "{over}: it was not asked to say it");
+    }
+}
+
+#[tokio::test]
+async fn it_says_the_goodbye_and_then_the_phone_hangs_up() {
+    let mut h = Held::held().await;
+    let asked = json!({"toolCallId": finishes(&mut h, "Thanks, bye!").await});
     let mut last = Vec::new();
     for v in h.aokie.sent_within(secs(3)).await {
         last.push((v["type"].as_str().unwrap_or("audio").to_string(), v));

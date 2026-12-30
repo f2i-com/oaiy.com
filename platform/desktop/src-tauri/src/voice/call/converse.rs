@@ -31,6 +31,17 @@ pub(super) const OPENS_WITHIN: Duration = Duration::from_secs(5);
 const MOST_BEHIND: u64 = 6;
 /// How long a tool call waits for the words the caller said before it to be written out.
 const WORDS_WAIT: Duration = Duration::from_secs(3);
+/// How long what it said last may be the goodbye it then asks for.
+const PARTED_WITHIN: Duration = Duration::from_secs(5);
+
+/// Whether `said` ends with `goodbye`, or as good as. (The model often says its goodbye in the turn it calls `end_call`
+/// in; the caller is not told it twice.)
+pub(super) fn parted(said: &str, goodbye: &str) -> bool {
+    let words = |s: &str| s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+    let (said, goodbye) = (words(said), words(goodbye));
+    let end = &said[said.len().saturating_sub(goodbye.len() + 4)..];
+    !goodbye.is_empty() && 4 * goodbye.iter().filter(|w| end.contains(w)).count() >= 3 * goodbye.len()
+}
 
 /// A model that can hold a call, and where.
 #[derive(Clone, Debug)]
@@ -255,6 +266,8 @@ struct Holding {
     /// A turn is being said, and its words so far, when the caller hears it from, and whether any of its sound was there.
     turn: bool,
     said: String,
+    /// The words of its last turn of its own, and when that was over.
+    said_last: Option<(String, Instant)>,
     heard_from: Option<Instant>,
     sounded: bool,
     open: Option<OpenItem>,
@@ -288,6 +301,7 @@ pub(super) async fn hold(stage: Stage, mut talk: Conversation, mut to: mpsc::Unb
         line: None,
         turn: false,
         said: String::new(),
+        said_last: None,
         heard_from: None,
         sounded: false,
         open: None,
@@ -300,6 +314,7 @@ pub(super) async fn hold(stage: Stage, mut talk: Conversation, mut to: mpsc::Unb
     };
     let why = loop {
         h.cut_if_stale().await;
+        h.hang_up_if_parted().await;
         let wake = h.next_look();
         let left = tokio::select! {
             t = to.recv() => match t {
@@ -361,6 +376,10 @@ impl Holding {
             if !job.greeting && self.stage.caller.busy() && since.elapsed() < HOLD_MAX {
                 break;
             }
+            // (the turn it is saying may have the goodbye in it, and the line would come after the turn all the same)
+            if job.then_hangup.is_some() && self.turn && self.line.is_none() {
+                break;
+            }
             say.push(job.text.clone());
             self.given.extend(self.waiting.pop_front().map(|(job, _)| job));
         }
@@ -387,6 +406,29 @@ impl Holding {
         self.stop_the_model();
         if let Some(item) = self.open.take() {
             self.stage.close(item, true).await;
+        }
+    }
+
+    /// The goodbye it asked for was said already, in its own turn: the call ends as that has played.
+    async fn hang_up_if_parted(&mut self) {
+        if self.turn || self.line.is_some() || !self.given.is_empty() {
+            return;
+        }
+        let Some((said, _)) = self.said_last.as_ref().filter(|(_, at)| at.elapsed() < PARTED_WITHIN) else { return };
+        if !self.waiting.front().is_some_and(|(job, _)| job.then_hangup.is_some() && parted(said, &job.text)) {
+            return;
+        }
+        let Some((job, _)) = self.waiting.pop_front() else { return };
+        if self.open.is_none() {
+            self.start().await;
+        }
+        if let (Some(item), Some(tool_call_id)) = (self.open.take(), &job.then_hangup) {
+            {
+                let mut ledger = self.stage.ledger.lock().unwrap();
+                ledger.began(job.job, &item.id);
+                ledger.went(job.job, item.samples * 1000 / WIRE_RATE as u64);
+            }
+            self.stage.hang_up(item, tool_call_id).await;
         }
     }
 
@@ -555,6 +597,9 @@ impl Holding {
             }
             if line.as_ref().is_some_and(|l| l.greeting) {
                 self.stage.speaking.lock().unwrap().quiet_until = Some(item.played_by() - PLAYOUT_MARGIN);
+            }
+            if line.is_none() {
+                self.said_last = Some((said.clone(), Instant::now()));
             }
             self.stage.said(item, said, self.heard_from);
         }
