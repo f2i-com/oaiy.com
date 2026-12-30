@@ -204,6 +204,21 @@ describe('what the model is offered about reaching the owner', () => {
     expect(toolNames(fake.bodies[1])).toEqual(toolNames(fake.bodies[0]));
   });
 
+  it('laughs and whispers on a call only while the voice that speaks there can, and keeps that from call to call', async () => {
+    const { sessions } = setup();
+    const told = { sounds: [{ name: 'laugh', label: 'Laugh', group: 'laughter' }], deliveries: ['whisper'] };
+    await sessions.callEvent({ type: 'hello', calls: [] });
+    expect(sessions.effects).toBeNull();
+    await sessions.callEvent({ type: 'hello', calls: [], voiceEffects: told });
+    expect(sessions.effects).toEqual({ sounds: ['laugh'], deliveries: ['whisper'] });
+    // (what the owner allows says nothing of the voice)
+    await sessions.callEvent({ type: 'voice.features', transfer: false, messages: false });
+    expect(sessions.effects).not.toBeNull();
+    // Another engine was chosen since: the call's start says so.
+    await sessions.callEvent({ type: 'call.started', callId: 'call_v', from: '+61400000000', greeting: 'Hi', voiceEffects: null });
+    expect(sessions.effects).toBeNull();
+  });
+
   it('follows what the desktop says as it connects and when the owner changes it; an older desktop says nothing and nothing is offered', async () => {
     const { sessions } = setup();
     expect(sessions.features).toEqual({ transfer: false, messages: false });

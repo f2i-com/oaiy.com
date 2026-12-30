@@ -1966,6 +1966,8 @@ export interface LightweightVoices {
   /** What can be changed, and how far. */
   changes: { key: string; min: number; max: number; step: number }[];
   engine: CallVoiceInfo;
+  /** What the voice does besides say words, each written as a tag in a line ("[laugh]"). Missing on an older desktop, null where the engine says words alone. */
+  effects?: { sounds: { name: string; label: string; group: string }[]; deliveries: string[] } | null;
 }
 
 const lightweightVoice = (name: string) => `/api/voice/lightweight/${encodeURIComponent(name)}`;

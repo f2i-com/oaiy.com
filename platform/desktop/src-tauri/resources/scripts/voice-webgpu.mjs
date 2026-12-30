@@ -3,6 +3,7 @@
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { asset, assets, runtime } from './voice-assets.mjs';
+import { performer } from './voice-effects.mjs';
 
 async function webgpu(dir) {
   if (globalThis.navigator?.gpu) return globalThis.navigator.gpu;
@@ -34,16 +35,22 @@ async function synthesizer(wasmBytes, model, options) {
   const handle = check(w.tts_new(...put(Buffer.from(JSON.stringify('female')))));
   check(w.tts_load_overlay(handle, ...put(model)));
   const renderer = await createSpeechRenderer(w, handle, null, options);
+  const perform = performer(w, handle, put, check);
   let voice;
   return {
     get backend() { return renderer.backend; },
     get fallbackReason() { return renderer.fallbackReason; },
-    speakWav({ text, settings }) {
+    async speak({ text, script, settings }) {
       if (settings !== voice) {
         check(w.tts_configure(handle, ...put(Buffer.from(settings))));
         voice = settings;
       }
-      return renderer.speak(text);
+      if (script) return perform(text);
+      const wav = Buffer.from(await renderer.speak(text));
+      if (wav.length <= 44 || wav.readUInt32LE(24) !== 24000 || wav.toString('ascii', 36, 40) !== 'data') {
+        throw new Error('Invalid speech audio');
+      }
+      return wav.subarray(44);
     },
   };
 }
@@ -74,11 +81,7 @@ async function serve(dir, kind) {
         if (typeof text !== 'string') throw new Error('Invalid transcript');
         result = text;
       } else {
-        const wav = Buffer.from(await model.speakWav(input));
-        if (wav.length <= 44 || wav.readUInt32LE(24) !== 24000 || wav.toString('ascii', 36, 40) !== 'data') {
-          throw new Error('Invalid speech audio');
-        }
-        result = wav.subarray(44);
+        result = await model.speak(input);
       }
       if (model.backend !== 'webgpu') return fallback(model.fallbackReason);
       if (!failed) process.send(result);

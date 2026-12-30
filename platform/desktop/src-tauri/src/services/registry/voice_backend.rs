@@ -136,6 +136,7 @@ impl Registry {
             "remote": false,
             "preset": backend.is_lightweight(),
             "voiceChoice": backend.is_lightweight(),
+            "voiceEffects": backend.is_lightweight(),
             "backend": backend,
             "installed": self.run_installed(&svc.template, svc.port),
             "status": svc.status,

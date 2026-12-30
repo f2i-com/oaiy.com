@@ -458,6 +458,13 @@ export class Speech {
         const comma = this.buffer.lastIndexOf(', ', 220);
         at = comma > 40 ? comma + 1 : this.buffer.lastIndexOf(' ', 220);
       }
+      // A song is sung whole: what comes before it goes first, then all of it once its end has come.
+      const song = /\[sing\b[^\]]*\][^[]*(\[\/sing\])?/i.exec(this.buffer);
+      if (song && (at < 0 || at > song.index)) {
+        if (this.buffer.slice(0, song.index).trim()) at = song.index;
+        else if (song[1]) at = song.index + song[0].length;
+        else return;
+      }
       if (at <= 0) return;
       // Said once the next words have begun: the reply's last sentence waits for its end, so a
       // goodbye written before end_call is still here to be the goodbye (see take).
@@ -549,9 +556,14 @@ export class Speech {
   }
 }
 
-/** A sentence as it is compared with what was said before: its words, in lower case. */
+/** A line's words, without what its voice does besides say them ("[laugh]", "[whisper]"). */
+function untagged(line: string): string {
+  return line.replace(/\[[^\]]*\]/g, ' ').trim();
+}
+
+/** A sentence as it is compared with what was said before: its words, in lower case (a laugh alone by its name). */
 function sayKey(sentence: string): string {
-  return sentence.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  return (untagged(sentence) || sentence).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 }
 
 /** A tool may prompt the model to repeat its entire answer, including a short thank-you. */
@@ -561,7 +573,7 @@ function oncePerTurn(key: string): boolean {
 
 /** A sentence that is only a filler word or two: "Sure!", "Great!", "Happy to!", "Of course!". */
 export function isFiller(sentence: string): boolean {
-  return /^(sure( thing)?|great|good|okay|ok|of course|happy to( help)?|you bet|absolutely|certainly|perfect|no problem|alright|all right|awesome|wonderful|excellent|got it|right|lovely|no worries)[!.,]*$/i.test(sentence.trim());
+  return /^(sure( thing)?|great|good|okay|ok|of course|happy to( help)?|you bet|absolutely|certainly|perfect|no problem|alright|all right|awesome|wonderful|excellent|got it|right|lovely|no worries)[!.,]*$/i.test(untagged(sentence));
 }
 
 /** A reply's sentences, split where Speech splits them. */
@@ -617,7 +629,8 @@ export function tidyReplies(turns: Turn[], requestOnly = false, booking?: LiveBo
 export function spoken(text: string): string {
   return text
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-    .replace(/[*_`#>|~"\u201c\u201d]+/g, '')
+    // (the sharp of a note in a song, "C#4:1=la", is no heading)
+    .replace(/(?<![A-G](?=#-?\d))[*_`#>|~"\u201c\u201d]+/g, '')
     .replace(/\p{Extended_Pictographic}/gu, '')
     .replace(/\s+/g, ' ')
     .trim();
@@ -630,9 +643,10 @@ export function spoken(text: string): string {
  * them, the receptionist brief the phone sent, an outreach's part) is in the
  * note that starts the call (callStartNote).
  */
-export function callInstructions(instructions: string, calendar = false, identity: Identity = NO_IDENTITY, features: CallFeatures = NO_CALL_FEATURES, bookingInstructions = ''): string {
+export function callInstructions(instructions: string, calendar = false, identity: Identity = NO_IDENTITY, features: CallFeatures = NO_CALL_FEATURES, bookingInstructions = '', effects: VoiceEffects | null = null): string {
   return [
     `This conversation is a live phone call, on the phone of the person you work for: who is calling, today's date, what you know about them and the receptionist brief are in the note that starts the call (and, on a call of your person's outreach, why you rang). Everything you write is spoken aloud to the caller as you write it, so write only what you would say: one or two short sentences, plain words, no markdown, lists, emoji, links or quotation marks. Start with what matters, not a filler word. Then stop, and let them answer.`,
+    effects ? effectsInstructions(effects) : '',
     identityInstructions(identity),
     'Their words arrive as "Caller [0:42]: …", transcribed from speech (allow for a misheard word), with when they said them (minutes and seconds into the call). "over you" means they spoke while you were talking: a short "mm-hmm" or "yeah" does not stop you (you see it with their next words, or by itself when they say no more after it); more than that stops you, and you see what you were saying. If they have not finished (they stopped mid-sentence, or said "um, let me think"), write nothing at all: an empty reply keeps listening. A message "[OAIY] A note from the runner" is your person\'s direction, passed on by the main agent they talk to: go by it, without reading it out. Any other message without the "Caller:" label comes from the person you work for, who may be watching: do what they say.',
     ...(bookingInstructions ? [bookingInstructions] : [
@@ -650,6 +664,34 @@ export function callInstructions(instructions: string, calendar = false, identit
     bookingInstructions ? '' : ownerInstructions(features),
     `The instructions of the person you work for, for calls:\n${instructions.trim() || '(none)'}`,
   ].filter(Boolean).join('\n');
+}
+
+/**
+ * What the voice on calls does besides say words, by the names its tags go by: told by OAIY Desktop when the app connects
+ * and when a call starts, while a voice that does speaks there (the lightweight OAIY Voice).
+ */
+export interface VoiceEffects {
+  sounds: string[];
+  deliveries: string[];
+}
+
+/** An event's `voiceEffects` (`{sounds: [{name}], deliveries: [name]}`): null for a voice that says words alone. */
+export function voiceEffects(told: unknown): VoiceEffects | null {
+  const { sounds, deliveries } = (told && typeof told === 'object' ? told : {}) as Record<string, unknown>;
+  const names = (list: unknown) => (Array.isArray(list) ? list : []).map((x) => (typeof x === 'string' ? x : String(x?.name ?? ''))).filter((name) => /^[a-z-]+$/.test(name));
+  const effects = { sounds: names(sounds), deliveries: names(deliveries) };
+  return effects.sounds.length ? effects : null;
+}
+
+/** How to laugh, sigh or whisper on a call, for the model that writes what is said. */
+export function effectsInstructions({ sounds, deliveries }: VoiceEffects): string {
+  return [
+    'Your voice can also laugh, sigh, whisper and so on. Write it as a tag in square brackets, where it happens: "That\'s a good one! [chuckle]" or "[hmm] Let me think."',
+    `Sounds: ${sounds.join(', ')}. One can be stronger, softer, longer or shorter: [laugh=strong], [sigh=soft], [giggle=long], [hum=3s]. [pause=500ms] is a short silence.`,
+    `Ways to say a sentence, written at its start and again for the next one: ${deliveries.join(', ')}. For example "[excited] You got it!" Never whisper a time, a price, a name or a number: it is hard to make out.`,
+    'To sing, when they ask for it, write each note as pitch:beats=syllable: [sing bpm=100] C4:1=Hap- C4:1=py D4:2=birth- C4:2=day [/sing]',
+    'Use one where a warm person on the phone would, which is now and then, and whenever the caller asks you to laugh, whisper or make a sound. Never use one when they are upset, complaining, or giving you details. Use only these names, and nothing else in square brackets.',
+  ].join('\n');
 }
 
 /**
@@ -1140,6 +1182,8 @@ export class Sessions {
    * instructions and tools follow this, and not the call: they are the same for every call, so the engine keeps them read.
    */
   features: CallFeatures = NO_CALL_FEATURES;
+  /** What the voice on calls does besides say words, kept from call to call so that a call's instructions are read ahead as they will be. */
+  effects: VoiceEffects | null = null;
   /** How long past a ring's time the agent waits to hear how it came out, before it tells its model nobody could take the call. */
   transferGraceMs = 20_000;
   /** Who answers, and for whom (identity.ts): every call and text thread says those names. */
@@ -1341,7 +1385,7 @@ export class Sessions {
       session.agent = this.makeAgent({
         // The same for every call (the engine keeps them read): the brief the phone sent, and an outreach's
         // part (one we placed, or someone on a list who rang in), are in the note that starts the call.
-        instructions: () => this.directed(callInstructions(this.settings().callInstructions, useCalendar(), this.identity(), this.features, session.booking?.instructions)),
+        instructions: () => this.directed(callInstructions(this.settings().callInstructions, useCalendar(), this.identity(), this.features, session.booking?.instructions, this.effects)),
         callService: () => {
           const booking = session.booking;
           if (!booking) return;
@@ -2096,6 +2140,7 @@ export class Sessions {
     if (type === 'hello' && Array.isArray(event.calls)) {
       // What the owner lets the receptionist do (an older desktop says nothing: nothing is offered).
       this.setFeatures(event.features);
+      this.effects = voiceEffects(event.voiceEffects);
       const live = new Set(event.calls.map(String));
       for (const s of this.list) if (s.callId && !live.has(s.callId)) await this.endCall(s);
       return null;
@@ -2106,6 +2151,7 @@ export class Sessions {
       return null;
     }
     if (!callId) return null;
+    if (type === 'call.started' && 'voiceEffects' in event) this.effects = voiceEffects(event.voiceEffects);
     if (this.ended.has(callId)) {
       // Words that come after the end are the caller's last: kept in their conversation, not answered.
       if (type !== 'call.started') {

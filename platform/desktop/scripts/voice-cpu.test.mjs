@@ -227,7 +227,7 @@ test('WebGPU mode starts offline on CPU without the optional runtime', fallback,
 
 test('a lost GPU worker replays pending requests on CPU without restarting the other engine', fallback, async t => {
   const dir = await temporaryModels(t);
-  for (const name of ['voice-cpu.mjs', 'voice-assets.mjs', 'voice-presets.json']) {
+  for (const name of ['voice-cpu.mjs', 'voice-assets.mjs', 'voice-presets.json', 'voice-effects.mjs', 'voice-effects.json']) {
     await copyFile(join(dirname(script), name), join(dir, name));
   }
   // Simulate a native crash on the first synthesis, leaving STT healthy.

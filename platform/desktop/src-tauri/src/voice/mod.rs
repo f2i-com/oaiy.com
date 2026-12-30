@@ -15,6 +15,7 @@ pub mod audio;
 pub mod call;
 pub mod callers;
 pub mod contacts;
+pub mod effects;
 pub mod engines;
 pub mod lightweight;
 pub mod plugin_session;
@@ -260,6 +261,11 @@ impl VoiceHub {
     /// The ring (the owner's settings for transfers and messages) this hub answers to.
     pub fn ring(&self) -> Arc<crate::ring::Ring> {
         self.inner.ring.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// What the voice that speaks on calls can do besides say words ([`effects::shown`]): null where it says words alone.
+    pub(crate) fn voice_effects(&self) -> Value {
+        if self.inner.engines.call_voice_info()["voiceEffects"] == true { effects::shown() } else { Value::Null }
     }
 
     /// Use another ring (tests set one with transfers on; a desktop uses the one it opened). It learns of this hub's calls.
@@ -696,13 +702,15 @@ fn preset_voice(engine: &Value) -> String {
     if engine["voiceChoice"] == true { lightweight::chosen().name } else { lightweight::first().to_string() }
 }
 
-/// `GET /api/voice/lightweight`: `{chosen, presets, own, changes, engine}` ([`lightweight`]), `engine` being what speaks on calls.
+/// `GET /api/voice/lightweight`: `{chosen, presets, own, changes, engine, effects}` ([`lightweight`]), `engine` being what
+/// speaks on calls and `effects` what it can do besides say words.
 async fn lightweight_voices(State(hub): State<VoiceHub>) -> Json<Value> {
     Json(with_engine(&hub, lightweight::shown()))
 }
 
 fn with_engine(hub: &VoiceHub, mut shown: Value) -> Value {
     shown["engine"] = hub.inner.engines.call_voice_info();
+    shown["effects"] = hub.voice_effects();
     shown
 }
 
@@ -852,8 +860,9 @@ async fn transcribe(State(hub): State<VoiceHub>, body: axum::body::Bytes) -> axu
 }
 
 async fn events(State(hub): State<VoiceHub>) -> impl IntoResponse {
-    // `features`: what the receptionist may do (transfer calls, take messages), for an app that has just connected.
-    let hello = json!({"type": "hello", "calls": hub.live_calls(), "features": hub.ring().features()});
+    // `features`: what the receptionist may do (transfer calls, take messages), for an app that has just connected, and
+    // `voiceEffects`: what its voice can do (laugh, sigh, whisper).
+    let hello = json!({"type": "hello", "calls": hub.live_calls(), "features": hub.ring().features(), "voiceEffects": hub.voice_effects()});
     let rx = hub.inner.events.subscribe();
     let stream = futures_util::stream::unfold((Some(hello), rx), |(first, mut rx)| async move {
         if let Some(h) = first {

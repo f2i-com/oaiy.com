@@ -98,6 +98,8 @@ const BUILTIN_SCRIPTS: &[(&str, &str)] = &[
     ("voice-stt.mjs", include_str!("../../resources/scripts/voice-stt.mjs")),
     ("voice-tts.mjs", include_str!("../../resources/scripts/voice-tts.mjs")),
     ("voice-presets.json", include_str!("../../resources/scripts/voice-presets.json")),
+    ("voice-effects.mjs", include_str!("../../resources/scripts/voice-effects.mjs")),
+    ("voice-effects.json", include_str!("../../resources/scripts/voice-effects.json")),
     // (Python install is now native Rust — see Python::install_runtime in
     // services/python.rs — so there's no install-python.ps1 to seed.)
     (

@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { isMainThread, parentPort, workerData, Worker } from 'node:worker_threads';
 import util from 'node:util';
 import { asset, assets, runtime } from './voice-assets.mjs';
+import { performer, phrases } from './voice-effects.mjs';
 
 // The voices of tts.computer, the first of them spoken in unless another is
 // asked for. The desktop reads the same file to list them.
@@ -79,12 +80,14 @@ async function engine(dir, kind) {
   }
   const handle = check(w.tts_new(...put(Buffer.from(JSON.stringify('female')))));
   check(w.tts_load_overlay(handle, ...put(await asset(dir, assets[2]))));
+  const perform = performer(w, handle, put, check);
   let voice;
-  return ({ text, settings }) => {
+  return ({ text, script, settings }) => {
     if (settings !== voice) {
       check(w.tts_configure(handle, ...put(Buffer.from(settings))));
       voice = settings;
     }
+    if (script) return perform(text);
     check(w.tts_speak_wav(handle, ...put(Buffer.from(text))));
     const wav = take('tts_bytes');
     if (wav.length <= 44 || wav.readUInt32LE(24) !== rate || wav.toString('ascii', 36, 40) !== 'data') {
@@ -255,28 +258,6 @@ function wavHeader(length) {
   return header;
 }
 
-// Bound the synthesis work left when a caller interrupts. Strip script controls
-// such as extended pauses from user/agent text before handing it to the synth.
-// The first sentence goes on its own, to be heard while the rest is made (not
-// at the dot of "Dr." or "p.m.").
-function* phrases(text) {
-  let line = text.replace(/\[[^\]]*\]/g, ' ').replace(/\s+/g, ' ').trim();
-  if (!line) throw failure(400, 'Supply words to speak');
-  const opening = /^.{20,235}?[a-z]{4}[.?!](?= [A-Z])/.exec(line)?.[0];
-  if (opening) {
-    yield opening;
-    line = line.slice(opening.length).trimStart();
-  }
-  while (line.length > 240) {
-    const first = line.slice(0, 240);
-    const end = Math.max(first.lastIndexOf('. '), first.lastIndexOf('? '), first.lastIndexOf('! '));
-    const cut = end >= 40 ? end + 1 : first.lastIndexOf(' ') > 0 ? first.lastIndexOf(' ') : 240;
-    yield line.slice(0, cut);
-    line = line.slice(cut).trimStart();
-  }
-  if (line) yield line;
-}
-
 async function serve(dir, port, webgpu) {
   const [stt, tts] = await Promise.all([lane(dir, 'stt', webgpu), lane(dir, 'tts', webgpu)]);
   let greeting;
@@ -329,9 +310,12 @@ async function serve(dir, port, webgpu) {
           const stream = !prepare && format === 'pcm';
           const chunks = [];
           const cached = greeting?.input === input && greeting.settings === settings;
-          for (const part of cached ? [input] : phrases(input)) {
+          const parts = phrases(input);
+          // (tags alone, which change how nothing is said, are silence)
+          if (!parts.length && !input.includes('[')) throw failure(400, 'Supply words to speak');
+          for (const part of cached ? [input] : parts) {
             if (res.destroyed) return;
-            const pcm = cached ? greeting.pcm : await tts.run({ text: part, settings }, gone.signal);
+            const pcm = cached ? greeting.pcm : await tts.run({ ...part, settings }, gone.signal);
             if (res.destroyed) return;
             if (stream) {
               if (!res.headersSent) res.writeHead(200, { 'content-type': 'audio/pcm', 'x-sample-rate': rate });

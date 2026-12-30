@@ -936,3 +936,14 @@
 .lw-actions > form > input { width: 160px; }
 .lw-actions > span { display: inline-flex; align-items: center; gap: 6px; }
 .lw-adjust > .form-hint { margin: 0; }
+.lw-effects { border: 1px solid var(--border); border-radius: var(--r-ctl); background: var(--surface-solid); padding: 12px 14px; }
+.lw-effects > summary { color: var(--text); font-weight: 620; cursor: pointer; }
+.lw-effects > summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; border-radius: var(--r-sm); }
+.lw-effects > .form-hint { margin: 10px 0 0; }
+.lw-effects > div { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+.lw-effects > div > h4 { flex: 0 0 100%; }
+.lw-effect { border: 1px solid var(--border); border-radius: 99px; background: transparent; padding: 4px 11px; color: var(--text); font: inherit; cursor: pointer; }
+.lw-effect:hover:not(:disabled) { border-color: var(--strong-border); background: var(--primary-soft); }
+.lw-effect:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.lw-effect:disabled { opacity: 0.55; cursor: default; }
+.lw-effect.is-playing { border-color: var(--primary); background: var(--primary-soft); color: var(--primary-text); }

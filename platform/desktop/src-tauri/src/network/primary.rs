@@ -1037,6 +1037,8 @@ pub struct ServiceTarget {
     pub cpu_voice: bool,
     /// Its lightweight engine speaks in the voice it is asked for (an older OAIY's speaks in one alone).
     pub voice_choice: bool,
+    /// It laughs, sighs and whispers where a line asks for it (an older one leaves the tags out).
+    pub voice_effects: bool,
     pub client: reqwest::Client,
     pub root: String,
     pub base: String,
@@ -1070,7 +1072,8 @@ pub(crate) fn service_target_of(net: &Network, service: &str) -> Option<ServiceT
         .and_then(|list| list.iter().find(|s| s["id"] == service));
     let cpu_voice = lent.is_some_and(|s| s["voiceBackend"] == "cpu");
     let voice_choice = lent.is_some_and(|s| s["voiceChoice"] == true);
-    Some(ServiceTarget { base: format!("{root}/worker/v1/services/{service}"), root, client, node_name: peer.name, fingerprint: peer.fingerprint, offline, cpu_voice, voice_choice })
+    let voice_effects = lent.is_some_and(|s| s["voiceEffects"] == true);
+    Some(ServiceTarget { base: format!("{root}/worker/v1/services/{service}"), root, client, node_name: peer.name, fingerprint: peer.fingerprint, offline, cpu_voice, voice_choice, voice_effects })
 }
 
 /// The services used on workers, as the Services and Networking pages show them: by service, the worker.

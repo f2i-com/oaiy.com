@@ -1320,6 +1320,8 @@ where
                                 // app does not offer a tool the call cannot use), and that it is the owner handing it back.
                                 started["allowTransfer"] = json!(allow_transfer);
                                 started["takeMessages"] = json!(features.messages);
+                                // Its voice may have changed since the app connected.
+                                started["voiceEffects"] = hub.voice_effects();
                                 if let Some(resume) = resume {
                                     started["resume"] = resume;
                                 }

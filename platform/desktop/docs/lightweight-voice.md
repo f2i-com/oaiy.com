@@ -30,6 +30,24 @@ The engine has more settings (warmth, breathiness and others), but they do not c
 
 A paired computer that runs a lightweight engine speaks in the voice chosen on this one. With an older OAIY there it speaks as Serena until it is updated.
 
+## Laughs, sighs and ways to speak
+
+A lightweight voice can laugh, sigh, hum, whisper, sound excited, pause and sing, with the voice effects of [tts.computer](https://tts.computer/). **Laughs, sighs and ways to speak**, under the voice’s sliders, plays each one in the chosen voice.
+
+| Written in the text | What is heard |
+|---|---|
+| `[laugh]`, `[sigh]`, `[hmm]` and 50 others | That sound, once |
+| `[whisper] It is a surprise.` and 24 other ways to speak | The words after it, spoken that way, until another way to speak, `[reset]` or the end of what is said |
+| `[pause=300ms]` | A silence, up to 2 seconds |
+| `[sing bpm=100] C4:1=Hap- C4:1=py [/sing]` | A song: note, beats and syllable |
+
+- **On calls,** the Agent is told of them when the engine speaking can make them. It uses one where a person would, or when the caller asks, and is told not to whisper a time, price, name or number: in our tests a speech recogniser misheard 11 to 22 of 66 whispered words, against 1 to 5 spoken any other way.
+- **In a greeting** or a line you write yourself, put the tag in the text.
+- **Limits.** A sound is cut at 6 seconds, a song at 64 beats, and a line at 40 effects. A tag that is not known is left out, never read aloud.
+- **Standard** cannot make them, and a paired computer only once its OAIY is updated. The tags are then taken out of what it is given.
+
+The names are in `voice-effects.json` beside the engines, which the speech service, the desktop (`src/voice/effects.rs`) and the dashboard read. Lines without a tag take the same path as before; a line with one is spoken by the engine’s own script player, on the CPU.
+
 ## What happens when WebGPU is unavailable?
 
 A missing runtime, incompatible adapter or shader failure switches the affected engine to CPU. OAIY keeps each unfinished phrase or recording until it has the complete result. If a worker fails, the service can retry that input on CPU without repeating audio already sent. It does not download larger models. **Logs** shows which engine switched and why. Restart OAIY Voice to retry the GPU, or stop the service and use **Reinstall** to retry a failed runtime download.

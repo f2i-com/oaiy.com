@@ -16,7 +16,8 @@ phone ── Bluetooth ── Aokie ── formlogic.realtime (24 kHz PCM16) ─
 ```
 
 **Services → OAIY Voice** offers Standard (GPU with a reference clip) and two
-[Low VRAM engines](../platform/desktop/docs/lightweight-voice.md) (English recognition and a choice of 13 voices you can adjust).
+[Low VRAM engines](../platform/desktop/docs/lightweight-voice.md) (English recognition and a choice of 13 voices you can adjust, which can also
+[laugh, sigh, whisper and sing](../platform/desktop/docs/lightweight-voice.md#laughs-sighs-and-ways-to-speak)).
 Lightweight WebGPU falls back to CPU separately for recognition and synthesis.
 Choose Lightweight CPU to keep GPU memory free. The call protocol, and everything below, stays the same.
 

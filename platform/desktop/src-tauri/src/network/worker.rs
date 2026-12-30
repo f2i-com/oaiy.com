@@ -913,6 +913,7 @@ pub(crate) fn shared_services(net: &Network) -> Vec<Value> {
                 shared["voiceBackend"] = json!("cpu");
                 // (it speaks in the voice its primary asks for)
                 shared["voiceChoice"] = json!(true);
+                shared["voiceEffects"] = json!(true);
             }
             shared
         })

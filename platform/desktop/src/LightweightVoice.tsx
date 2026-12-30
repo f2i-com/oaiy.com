@@ -23,6 +23,11 @@ const WORDS: Record<string, { label: string; ends: [string, string]; unit: strin
   pauses: { label: 'Pauses', ends: ['Shorter', 'Longer'], unit: '%' },
 };
 
+/** The kinds of sound the voice makes besides words, in the order they are shown. */
+const SOUNDS: Record<string, string> = { laughter: 'Laughs', breath: 'Breaths', reaction: 'Reactions', voice: 'With the voice', mouth: 'With the mouth', body: 'Coughs and so on' };
+/** What a way of speaking is heard on, where there is no short line of the person's own. */
+const LINE = 'Hi, thanks for calling! How can I help you today?';
+
 /** What a slider says: the change it is ("+10%", "−3 dB", "+1 semitone"). */
 function sayChange(key: string, value: number): string {
   const unit = key === 'pitch' && Math.abs(value) === 1 ? ' semitone' : WORDS[key].unit;
@@ -158,6 +163,15 @@ export default function LightweightVoice({ stamp, line, onChosen }: {
     if (await ask(() => voices.removeLightweight(voice.name), (e) => fail('Not deleted', e))) chosenSaid.current?.(voice.base!);
   };
 
+  // A sound alone, or the line said a certain way, in the voice as its sliders are now.
+  const perform = (tag: string, text: string) => (speaking === tag ? stop() : void hear(tag, () => voices.hear(voice.name, text, voice.changes)));
+  const effect = (tag: string, label: string, text: string) => (
+    <button key={tag} type="button" className={speaking === tag ? 'lw-effect is-playing' : 'lw-effect'} disabled={!!why} title={tag} aria-label={speaking === tag ? `Stop ${label}` : `Hear ${label}`} onClick={() => perform(tag, text)}>
+      {label}
+    </button>
+  );
+  const spokenLine = line && line.length <= 300 ? line : LINE;
+
   const groups: [string, Voice[]][] = [
     ['Your own', shown.own],
     ['Female', shown.presets.filter((v) => v.gender === 'female')],
@@ -267,6 +281,26 @@ export default function LightweightVoice({ stamp, line, onChosen }: {
         </div>
         <p className="form-hint">{why ?? 'Saved as you change it, and used from the next call.'}</p>
       </div>
+
+      {shown.effects && (
+        <details className="lw-effects">
+          <summary>Laughs, sighs and ways to speak</summary>
+          <p className="form-hint">On a call, the Agent uses these where a person would, or when the caller asks. To put one in a greeting, write its name in square brackets, like [chuckle].</p>
+          {Object.entries(SOUNDS).map(([group, title]) => {
+            const sounds = shown.effects!.sounds.filter((s) => s.group === group);
+            return sounds.length > 0 && (
+              <div key={group} role="group" aria-label={title}>
+                <h4>{title}</h4>
+                {sounds.map((s) => effect(`[${s.name}]`, s.label, `[${s.name}]`))}
+              </div>
+            );
+          })}
+          <div role="group" aria-label="Ways to speak">
+            <h4>Ways to speak</h4>
+            {shown.effects.deliveries.map((d) => effect(`[${d}]`, d[0].toUpperCase() + d.slice(1), `[${d}] ${spokenLine}`))}
+          </div>
+        </details>
+      )}
     </div>
   );
 }

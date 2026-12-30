@@ -968,6 +968,7 @@
       "triggers.json": "triggers",
       "trusted-plugins.json": "plugins",
       "venvs": "programs",
+      "voice-effects.json": "rebuilt",
       "voice-presets.json": "rebuilt",
       "voices": "voices",
       "voices/backend.json": "voices",

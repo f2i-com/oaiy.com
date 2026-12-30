@@ -32,6 +32,7 @@ export default defineConfig({
       'scripts/check-release.test.mjs',
       'scripts/smoke-token.test.mjs',
       'scripts/voice-cpu.test.mjs',
+      'scripts/voice-effects.test.mjs',
     ],
     setupFiles: ['./src/test-setup.ts'],
   },

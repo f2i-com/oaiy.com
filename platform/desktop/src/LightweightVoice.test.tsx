@@ -22,6 +22,7 @@ const fresh = (): LightweightVoices => ({
     { key: 'speed', min: -25, max: 50, step: 5 },
   ],
   engine: { ...here },
+  effects: { sounds: [{ name: 'laugh', label: 'Laugh', group: 'laughter' }, { name: 'guffaw', label: 'Belly laugh', group: 'laughter' }, { name: 'sigh', label: 'Sigh', group: 'breath' }], deliveries: ['whisper', 'excited'] },
 });
 
 let kept: LightweightVoices;
@@ -262,5 +263,26 @@ describe('A voice of one’s own', () => {
     await copy('Kit');
     expect(document.body.textContent).toContain('there is a voice called Kit already');
     expect(host.querySelector<HTMLInputElement>('input[aria-label="Name of the copy"]')!.value).toBe('Kit');
+  });
+});
+
+describe('Laughs, sighs and ways to speak', () => {
+  it('are heard one at a time in the voice as its sliders are, in the person’s own line where one is said', async () => {
+    kept.chosen = 'Kit';
+    await mount();
+    await type(slider('Pitch'), -2);
+    await press(button('Hear Belly laugh'));
+    expect(heard().at(-1)).toEqual(['Kit/try', { text: '[guffaw]', changes: { pitch: -2 } }]);
+    await press(button('Hear Whisper'));
+    const [, asked] = heard().at(-1)!;
+    expect(asked.text).toMatch(/^\[whisper\] \w/);
+    expect([...host.querySelectorAll('.lw-effects h4')].map((h) => h.textContent)).toEqual(['Laughs', 'Breaths', 'Ways to speak']);
+  });
+
+  it('are not offered where the engine only says words, or by an older desktop', async () => {
+    kept.effects = null;
+    await mount();
+    expect(host.querySelector('.lw-effects')).toBeNull();
+    expect(radio('Serena').checked).toBe(true);
   });
 });
