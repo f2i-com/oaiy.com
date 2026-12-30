@@ -37,6 +37,9 @@ describe('reading a phone tool\'s arguments', () => {
 
   it('refuses what is certainly wrong, and says what to do', () => {
     for (const date of ['2027-02-29', '2027-2-28', '2027-02-30', 'Friday', '2026-12-27']) expect(why('request_appointment', { ...booking, date }), date).toMatch(/real day|has passed/);
+    // January written in the year that is ending, as a model does in December: the day it means is named. One gone by is only refused.
+    expect(why('request_appointment', { ...booking, date: '2026-01-05' })).toContain('the coming one is 2027-01-05');
+    expect(why('request_appointment', { ...booking, date: '2026-12-27' })).toMatch(/has passed \(today is [\d-]+\)$/);
     for (const time of ['24:00', '14:60', '4:30', '2:30 pm']) expect(why('request_appointment', { ...booking, time }), time).toContain('24-hour');
     for (const callerName of ['', undefined, 'unknown', 'Caller']) expect(why('request_appointment', { ...booking, callerName })).toContain('ask the caller their name');
     for (const input of [null, [], 'text', { message: '  ' }, { message: 4 }]) expect(why('take_message', input)).toBeTruthy();

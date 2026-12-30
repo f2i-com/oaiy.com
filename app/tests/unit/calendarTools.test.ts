@@ -117,6 +117,15 @@ describe("the calendar as the agent's tools", () => {
     expect(out).toContain('Staff will confirm it');
   });
 
+  it('a day that has passed is refused, naming the coming one it must mean', async () => {
+    const { desktop } = calendarDesktop({ now: '2026-12-30T18:00' });
+    const [free, cancel] = callCalendarTools(() => desktop, () => '+61491570006');
+    await expect(free.run({ from: '2026-01-05', days: 1, time: '09:00' }, signal)).rejects.toThrow('that date has passed (today is 2026-12-30): the coming one is 2027-01-05');
+    await expect(cancel.run({ date: '2026-01-05' }, signal)).rejects.toThrow('the coming one is 2027-01-05');
+    // A week that has begun still has days ahead.
+    expect(await free.run({ from: '2026-12-28', days: 7 }, signal)).toContain('What is free');
+  });
+
   it('the main agent lists, books and changes appointments', async () => {
     const created: Array<Record<string, unknown>> = [];
     const changed: Array<[string, Record<string, unknown>]> = [];

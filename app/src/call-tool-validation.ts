@@ -1,4 +1,4 @@
-import { callerSlot, saysDayOfMonth, saysHour, spokenSlots, validDate } from './call-slot-candidates';
+import { callerSlot, hasPassed, saysDayOfMonth, saysHour, spokenSlots, validDate } from './call-slot-candidates';
 
 /**
  * What the model asks a phone call's tools to do, checked before the desktop hears of it.
@@ -93,7 +93,7 @@ export function callToolInput<K extends keyof CallToolInputs>(name: K, input: un
       if (!allowed.includes(value)) throw new Error(field + ' is ' + allowed.join(' or '));
     } else if (field === 'date') {
       if (!validDate(value)) throw new Error('date is YYYY-MM-DD and a real day');
-      if (today && value < today) throw new Error('that date has passed (today is ' + today + ')');
+      if (today && value < today) throw new Error(hasPassed(value, today));
     } else if (field === 'time') {
       if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value)) throw new Error('time is HH:MM on the 24-hour clock, such as 14:30');
     } else {

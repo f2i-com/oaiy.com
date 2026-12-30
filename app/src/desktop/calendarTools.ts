@@ -5,7 +5,7 @@
  * changes appointments for the person it works for.
  */
 import type { SessionTool } from '../agent/agent';
-import { localDate, validDate } from '../call-slot-candidates';
+import { hasPassed, localDate, validDate } from '../call-slot-candidates';
 import type { Desktop } from './bridge';
 import { addDays, dayLabel, freeRule, parseClock, planDay, readRules, repeatNote, sayClock, sayDate, sayDay, sayDays, sayStarts, sayTime, stepOf, whyNot, type Audience } from './freeSummary';
 
@@ -25,6 +25,9 @@ const localNow = () => {
   const d = new Date();
   return `${localDate(d)}T${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 };
+
+/** The time by the desktop's own clock, which it says beside its calendar. */
+const deskNow = (said: string | undefined) => (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(said ?? '') ? said! : localNow());
 
 function connected(desktop: () => Desktop | null): Desktop {
   const d = desktop();
@@ -55,8 +58,10 @@ export async function freeTimes(d: Desktop, input: Record<string, unknown>, sign
   const [cal, free] = await Promise.all([d.calendar(addDays(from, -1), addDays(from, days), signal), d.calendarFree(from, days, service, signal)]);
   const rules = readRules(cal.settings);
   const step = stepOf(rules, free.days);
-  const now = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(cal.now ?? '') ? cal.now : localNow();
+  const now = deskNow(cal.now);
   const onDesk = now.slice(0, 10);
+  // (nothing is free on days gone by, and "nothing fits" would send the caller to another day)
+  if (addDays(from, days - 1) < onDesk) throw new Error(hasPassed(from, onDesk));
   const what = `a ${free.minutes}-min ${free.service ?? 'appointment'}`;
   const times = new Map(free.days.map((day) => [day.date, day.times]));
   const plans = Array.from({ length: days }, (_, i) => addDays(from, i)).map((date) => planDay(date, rules, cal.appointments ?? [], times.get(date), now, step));
@@ -186,7 +191,9 @@ function cancelTool(desktop: () => Desktop | null, phone: () => string, audience
       const tail = numberTail(phone());
       if (!tail) return `Their number is hidden, so their appointments can't be found: nothing was cancelled. Offer to take a message for staff.`;
       const d = connected(desktop);
-      const { appointments } = await d.calendar(date, addDays(date, 1), signal);
+      const { appointments, now } = await d.calendar(date, addDays(date, 1), signal);
+      const onDesk = deskNow(now).slice(0, 10);
+      if (date < onDesk) throw new Error(hasPassed(date, onDesk));
       const startOf = (a: Record<string, unknown>) => String(a.start ?? '');
       const theirs = appointments.filter(
         (a) => (a.status === 'requested' || a.status === 'confirmed') && startOf(a).startsWith(date) && String(a.phone ?? '').replace(/\D/g, '').endsWith(tail),

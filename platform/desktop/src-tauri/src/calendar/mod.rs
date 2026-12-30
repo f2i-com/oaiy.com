@@ -434,7 +434,8 @@ fn merge_ranges(mut ranges: Vec<(NaiveTime, NaiveTime)>) -> Vec<(NaiveTime, Naiv
 /// The start windows come from the free start times (`times`, "HH:MM", which
 /// already keep the notice, the booking rules and the clashes), grouped where
 /// they follow one another by the slot step.
-fn day_summary(date: NaiveDate, settings: &Settings, appointments: &[Appointment], times: &[String], minutes: u32, what: &str) -> String {
+fn day_summary(date: NaiveDate, today: NaiveDate, settings: &Settings, appointments: &[Appointment], times: &[String], minutes: u32, what: &str) -> String {
+    let day = say_coming(date, today);
     let spans: Vec<(NaiveTime, NaiveTime)> = settings
         .hours
         .get(date.weekday().num_days_from_monday() as usize)
@@ -477,14 +478,14 @@ fn day_summary(date: NaiveDate, settings: &Settings, appointments: &[Appointment
     let fits = format!("a {minutes}-min {what} can start {starts}");
     let all_day = booked.is_empty() && free == spans;
     if all_day {
-        return format!("{}: free all day, {} ({fits}).", say_date(date), open);
+        return format!("{day}: free all day, {open} ({fits}).");
     }
     let mut parts = vec![format!("open {open}")];
     if !booked.is_empty() {
         parts.push(format!("booked {}", booked.iter().map(|(a, b)| say_range(*a, *b)).collect::<Vec<_>>().join(" and ")));
     }
     parts.push(format!("free {}", free.iter().map(|(a, b)| say_range(*a, *b)).collect::<Vec<_>>().join(" and ")));
-    format!("{}: {} ({fits}).", say_date(date), parts.join("; "))
+    format!("{day}: {} ({fits}).", parts.join("; "))
 }
 
 /// "9:30 am", as a receptionist says it.
@@ -500,6 +501,12 @@ pub fn say_time(t: NaiveTime) -> String {
 /// "Tue 29 Sep".
 pub fn say_date(d: NaiveDate) -> String {
     d.format("%a %-d %b").to_string()
+}
+
+/// [`say_date`] with its year where that is not `today`'s: in December a model writes January's days in the year that
+/// is ending (seen on a call).
+fn say_coming(d: NaiveDate, today: NaiveDate) -> String {
+    if d.year() == today.year() { say_date(d) } else { format!("{} {}", say_date(d), d.year()) }
 }
 
 fn now_rfc3339() -> String {
@@ -848,7 +855,7 @@ impl Calendar {
             .take(7)
             .filter_map(|d| {
                 let date = NaiveDate::parse_from_str(&d.date, "%Y-%m-%d").ok()?;
-                Some(day_summary(date, &settings, &booked, &d.times, minutes, what))
+                Some(day_summary(date, now.date(), &settings, &booked, &d.times, minutes, what))
             })
             .collect();
         if open_days.is_empty() {
@@ -867,7 +874,7 @@ impl Calendar {
                 .filter(|a| a.status.holds_time() && digits(&a.phone).ends_with(tail))
                 .filter_map(|a| {
                     let t = a.starts()?;
-                    Some(format!("{} at {}, {}{}", say_date(t.date()), say_time(t.time()), a.service, if a.status == Status::Requested { " (requested, not yet confirmed)" } else { " (confirmed)" }))
+                    Some(format!("{} at {}, {}{}", say_coming(t.date(), now.date()), say_time(t.time()), a.service, if a.status == Status::Requested { " (requested, not yet confirmed)" } else { " (confirmed)" }))
                 })
                 .collect();
             out.push(if theirs.is_empty() { "This caller has no upcoming appointments.".into() } else { format!("This caller's appointments: {}.", theirs.join("; ")) });
@@ -1088,6 +1095,15 @@ mod tests {
     }
 
     #[test]
+    fn in_december_the_days_of_january_are_said_with_their_year() {
+        let (cal, dir) = calendar();
+        cal.record_request(&json!({"requestId": "r1", "from": "+61491570006", "callerName": "Liam", "service": "Mow", "date": "2027-01-04", "time": "10:00"})).unwrap();
+        let digest = cal.lookup("", "0491570006", at("2026-12-30T08:00"));
+        assert!(digest.contains("\nThu 31 Dec: ") && digest.contains("\nTue 5 Jan 2027: ") && digest.contains("Mon 4 Jan 2027 at 10 am, Mow"), "{digest}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn the_receptionist_is_aokie_until_it_is_named() {
         let (cal, dir) = calendar();
         assert_eq!(Settings::default().receptionist_name(), "Aokie");
@@ -1194,7 +1210,7 @@ mod tests {
         let tue = NaiveDate::from_ymd_opt(2026, 9, 29).unwrap();
         let free = cal.free(mon, 2, 30, at("2026-09-28T20:00"));
 
-        let mon_summary = day_summary(mon, &s, &appts, &free[0].times, 30, "Night shift");
+        let mon_summary = day_summary(mon, mon, &s, &appts, &free[0].times, 30, "Night shift");
         assert!(
             mon_summary.contains("booked 11 pm to 11:59 pm"),
             "start day must show evening portion booked: {mon_summary}"
@@ -1204,7 +1220,7 @@ mod tests {
             "start day must not claim free all day: {mon_summary}"
         );
 
-        let tue_summary = day_summary(tue, &s, &appts, &free[1].times, 30, "Night shift");
+        let tue_summary = day_summary(tue, mon, &s, &appts, &free[1].times, 30, "Night shift");
         assert!(
             tue_summary.contains("booked 12 am to 1 am"),
             "next day must show after-midnight portion booked: {tue_summary}"

@@ -55,6 +55,16 @@ export function localDate(day: Date): string {
   return day.getFullYear() + '-' + pad(day.getMonth() + 1) + '-' + pad(day.getDate());
 }
 
+/**
+ * What a model is told of a day that has passed. In December one writes January's days in the year that is ending: the
+ * day it means is named, where that is the coming one of the same date.
+ */
+export function hasPassed(date: string, today: string): string {
+  const coming = [today, String(Number(today.slice(0, 4)) + 1)].map((y) => y.slice(0, 4) + date.slice(4)).find((d) => validDate(d) && d >= today);
+  const near = coming && Date.parse(coming) - Date.parse(today) < 183 * 86_400_000;
+  return 'that date has passed (today is ' + today + ')' + (near ? ': the coming one is ' + coming : '');
+}
+
 export function validDate(s: unknown): s is string {
   return typeof s === 'string' && /^[1-9]\d{3}-\d\d-\d\d$/.test(s) && Number.isFinite(Date.parse(s)) &&
     new Date(s).toISOString().slice(0, 10) === s;
