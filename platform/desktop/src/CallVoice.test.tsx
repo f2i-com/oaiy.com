@@ -281,8 +281,8 @@ describe('the greeting a voice says', () => {
   it('lets a lightweight voice be chosen and heard saying the greeting, and names it at once', async () => {
     const engine = { remote: false, preset: true, voiceChoice: true, backend: 'cpu', installed: true, status: 'running' };
     const shown = (chosen: string) => ({ body: {
-      chosen, own: [], changes: [{ key: 'pitch', min: -6, max: 6, step: 0.5 }], lowestHz: 60, engine,
-      presets: ['Serena', 'Kit'].map((name) => ({ name, about: '', gender: 'female', pitchHz: 190.5, changes: {} })),
+      chosen, own: [], changes: [{ key: 'pitch', min: -6, max: 6, step: 0.5 }], engine,
+      presets: ['Serena', 'Kit'].map((name) => ({ name, about: '', gender: 'female', lowestPitch: -6, changes: {} })),
     } });
     routes['GET /api/voice/voices'] = list({ cpuVoice: 'Serena', greetingDelayMs: 1500, engine });
     routes['GET /api/voice/lightweight'] = () => shown('Serena');

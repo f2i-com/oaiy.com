@@ -1953,7 +1953,8 @@ export interface LightweightVoice {
   about?: string;
   base?: string;
   gender: 'female' | 'male';
-  pitchHz: number;
+  /** How far down its pitch goes, in semitones. */
+  lowestPitch: number;
   changes: VoiceChanges;
 }
 
@@ -1964,8 +1965,6 @@ export interface LightweightVoices {
   own: LightweightVoice[];
   /** What can be changed, and how far. */
   changes: { key: string; min: number; max: number; step: number }[];
-  /** The lowest pitch there is, whatever the voice. */
-  lowestHz: number;
   engine: CallVoiceInfo;
 }
 

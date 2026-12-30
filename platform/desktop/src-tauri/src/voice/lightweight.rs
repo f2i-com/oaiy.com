@@ -17,7 +17,8 @@ const FILE: &str = "lightweight.json";
 /// The most voices kept under names of one's own, and the longest such a name.
 const MAX_OWN: usize = 24;
 const MAX_NAME: usize = 40;
-/// The lowest pitch the engine speaks at.
+/// The lowest pitch the engine can be set to. (Not what is heard: its neural male voice speaks some 1.4 times higher than
+/// it is set to, so a pitch is shown as a change, in semitones, and never in Hz.)
 const LOWEST_HZ: f64 = 60.0;
 /// The most expression it speaks with.
 const MOST_EXPRESSIVE: f64 = 3.0;
@@ -109,12 +110,18 @@ pub fn first() -> &'static str {
     &PRESETS[0].name
 }
 
+/// How far down `base` goes, in semitones: to the slider's end, or to its last step above the engine's lowest pitch.
+fn lowest_pitch(base: &Preset) -> f64 {
+    let (_, least, _, step) = CHANGES[0];
+    least.max((12.0 * (LOWEST_HZ / base.settings.pitch_hz).log2() / step).ceil() * step)
+}
+
 /// `changes` as they are kept: what can be changed, within its limits, and nothing that changes nothing.
 fn clean(base: &Preset, changes: &Changes) -> Changes {
     CHANGES
         .iter()
         .filter_map(|(key, least, most, _)| {
-            let least = if *key == "pitch" { least.max(12.0 * (LOWEST_HZ / base.settings.pitch_hz).log2()) } else { *least };
+            let least = if *key == "pitch" { lowest_pitch(base) } else { *least };
             let by = changes.get(*key).filter(|v| v.is_finite())?.clamp(least, *most);
             let by = (by * 100.0).round() / 100.0;
             (by != 0.0).then(|| (key.to_string(), by))
@@ -176,16 +183,16 @@ impl Store {
     fn shown(&self) -> Value {
         let presets: Vec<Value> = PRESETS
             .iter()
-            .map(|p| json!({ "name": p.name, "about": p.about, "gender": p.gender, "pitchHz": p.settings.pitch_hz, "changes": self.kept(&p.name).map(|k| k.changes.clone()).unwrap_or_default() }))
+            .map(|p| json!({ "name": p.name, "about": p.about, "gender": p.gender, "lowestPitch": lowest_pitch(p), "changes": self.kept(&p.name).map(|k| k.changes.clone()).unwrap_or_default() }))
             .collect();
         let own: Vec<Value> = self
             .kept
             .iter()
             .filter(|k| preset(&k.name).is_none())
-            .filter_map(|k| preset(&k.base).map(|p| json!({ "name": k.name, "base": p.name, "gender": p.gender, "pitchHz": p.settings.pitch_hz, "changes": k.changes })))
+            .filter_map(|k| preset(&k.base).map(|p| json!({ "name": k.name, "base": p.name, "gender": p.gender, "lowestPitch": lowest_pitch(p), "changes": k.changes })))
             .collect();
         let changes: Vec<Value> = CHANGES.iter().map(|(key, min, max, step)| json!({ "key": key, "min": min, "max": max, "step": step })).collect();
-        json!({ "chosen": self.chosen().name, "presets": presets, "own": own, "changes": changes, "lowestHz": LOWEST_HZ })
+        json!({ "chosen": self.chosen().name, "presets": presets, "own": own, "changes": changes })
     }
 
     fn choose(&mut self, name: &str) -> Result<(), String> {
@@ -315,15 +322,18 @@ mod tests {
         store.choose("Cedar").unwrap();
         // (117 Hz up six semitones, 0.925 and a tenth)
         assert_eq!(asked(&store.chosen())["voice_settings"], json!({ "pitchHz": 165.463, "speed": 1.018 }));
-        // The deepest voice goes down to the engine's own floor, where its slider ends too.
+        // The deepest voice goes down as far as the engine does, where its slider ends too (74 Hz down three and a half).
         let low = store.voice("Rowan", Some(&by(&[("pitch", -6.0)]))).unwrap();
-        assert!((asked(&low)["voice_settings"]["pitchHz"].as_f64().unwrap() - LOWEST_HZ).abs() < 0.1);
+        assert_eq!(asked(&low)["voice_settings"], json!({ "pitchHz": 60.455 }));
+        let shown = store.shown();
+        let lowest: Vec<f64> = shown["presets"].as_array().unwrap().iter().map(|p| p["lowestPitch"].as_f64().unwrap()).collect();
+        assert_eq!((lowest.iter().filter(|l| **l == -6.0).count(), lowest[12]), (12, -3.5));
         // Fullness reaches both of the engine's ends, from wherever the voice is.
         for (name, percent, to) in [("Rowan", 100.0, 1.0), ("Rowan", -100.0, -1.0), ("Nell", 100.0, 1.0), ("Nell", -100.0, -1.0), ("Serena", 50.0, 0.5)] {
             assert_eq!(asked(&store.voice(name, Some(&by(&[("fullness", percent)]))).unwrap())["voice_settings"], json!({ "neuralWeight": to }), "{name} {percent}");
         }
         // Every one of them, at both ends and for every voice, is within the engine's own limits.
-        let limits = [("pitchHz", 59.9, 350.0), ("tractLengthCm", 12.2, 21.5), ("speed", 0.55, 1.75), ("expressiveness", 0.0, 3.0), ("pauses", 0.3, 3.0), ("brightness", -12.0, 12.0), ("neuralWeight", -1.0, 1.0)];
+        let limits = [("pitchHz", LOWEST_HZ, 350.0), ("tractLengthCm", 12.2, 21.5), ("speed", 0.55, 1.75), ("expressiveness", 0.0, 3.0), ("pauses", 0.3, 3.0), ("brightness", -12.0, 12.0), ("neuralWeight", -1.0, 1.0)];
         for p in PRESETS.iter() {
             for end in [-1000.0, 1000.0] {
                 let sent = spoken(&p.name, p, &CHANGES.iter().map(|(k, ..)| (k.to_string(), end)).collect()).settings;

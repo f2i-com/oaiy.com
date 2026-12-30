@@ -52,7 +52,7 @@ The same `oaiy-voice` service handles Aokie calls and Agent transcription. A pai
 
 For local diagnostics, `GET /health` reports `devices.stt` and `devices.tts`. The desktop reads `x-oaiy-voice-stt` and `x-oaiy-voice-tts` on `GET /v1/models`. The legacy `x-oaiy-voice-backend: cpu` header tells paired computers to skip reference clips for either lightweight mode.
 
-`POST /v1/audio/speech` takes `voice` (one of the names in `GET /v1/audio/voices`; any other speaks as Serena) and `voice_settings`, the engine’s own values in place of that voice’s: `pitchHz`, `tractLengthCm`, `speed`, `expressiveness`, `pauses`, `brightness` and `neuralWeight`. Nothing carries over to the next request. What you choose is in `voices/lightweight.json` in OAIY’s data folder, which a backup with voices includes, and is read and changed through `/api/voice/lightweight`.
+`POST /v1/audio/speech` takes `voice` (one of the names in `GET /v1/audio/voices`; any other speaks as Serena) and `voice_settings`, the engine’s own values in place of that voice’s: `pitchHz`, `tractLengthCm`, `speed`, `expressiveness`, `pauses`, `brightness` and `neuralWeight`. Nothing carries over to the next request. (`pitchHz` is where the engine is set, not what is heard: its neural male voices speak about 1.4 times higher.) What you choose is in `voices/lightweight.json` in OAIY’s data folder, which a backup with voices includes, and is read and changed through `/api/voice/lightweight`.
 
 ## Files and attribution
 

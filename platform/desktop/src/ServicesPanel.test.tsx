@@ -126,8 +126,8 @@ describe('Voice engine selection', () => {
 
   it('offers the voices with a lightweight engine selected, and not with Standard', async () => {
     voicesMock.mockResolvedValue({
-      chosen: 'Kit', own: [], changes: [{ key: 'pitch', min: -6, max: 6, step: 0.5 }], lowestHz: 60, engine: { remote: false, preset: true, voiceChoice: true, installed: true },
-      presets: [{ name: 'Kit', about: 'Brisk', gender: 'male', pitchHz: 136, changes: {} }],
+      chosen: 'Kit', own: [], changes: [{ key: 'pitch', min: -6, max: 6, step: 0.5 }], engine: { remote: false, preset: true, voiceChoice: true, installed: true },
+      presets: [{ name: 'Kit', about: 'Brisk', gender: 'male', lowestPitch: -6, changes: {} }],
     });
     listMock.mockResolvedValueOnce(voice('standard')).mockResolvedValue(voice('cpu', 'running', { installed: true }));
     await mount();

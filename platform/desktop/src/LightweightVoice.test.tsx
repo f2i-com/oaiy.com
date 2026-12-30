@@ -12,16 +12,15 @@ const here = { remote: false, preset: true, voiceChoice: true, backend: 'webgpu'
 const fresh = (): LightweightVoices => ({
   chosen: 'Serena',
   presets: [
-    { name: 'Serena', about: 'Soft', gender: 'female', pitchHz: 190.5, changes: {} },
-    { name: 'Kit', about: 'Brisk', gender: 'male', pitchHz: 136, changes: {} },
-    { name: 'Rowan', about: 'Deep, slow', gender: 'male', pitchHz: 74, changes: {} },
+    { name: 'Serena', about: 'Soft', gender: 'female', lowestPitch: -6, changes: {} },
+    { name: 'Kit', about: 'Brisk', gender: 'male', lowestPitch: -6, changes: {} },
+    { name: 'Rowan', about: 'Deep, slow', gender: 'male', lowestPitch: -3.5, changes: {} },
   ],
   own: [],
   changes: [
     { key: 'pitch', min: -6, max: 6, step: 0.5 },
     { key: 'speed', min: -25, max: 50, step: 5 },
   ],
-  lowestHz: 60,
   engine: { ...here },
 });
 
@@ -39,7 +38,7 @@ const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
   if (pathname.endsWith('/try')) return new Response(new Uint8Array([1]), { status: 200 });
   if (method === 'PUT' && !name) kept.chosen = body.voice;
   if (method === 'PUT' && name && body.base) {
-    kept.own.push({ name, base: body.base, gender: 'male', pitchHz: 136, changes: body.changes });
+    kept.own.push({ name, base: body.base, gender: 'male', lowestPitch: -6, changes: body.changes });
     kept.chosen = name;
   } else if (method === 'PUT' && name) find(name)!.changes = body.changes;
   if (method === 'DELETE') {
@@ -156,10 +155,10 @@ describe('Choosing a lightweight voice', () => {
 describe('Adjusting it', () => {
   it('says what a slider does, hears it before it is saved, and saves once it rests', async () => {
     await mount();
-    expect([said('Pitch'), said('Speed')]).toEqual(['191 Hz', '0%']);
+    expect([said('Pitch'), said('Speed')]).toEqual(['0 semitones', '0%']);
     await type(slider('Pitch'), 6);
     await type(slider('Pitch'), 2);
-    expect(said('Pitch')).toBe('214 Hz');
+    expect(said('Pitch')).toBe('+2 semitones');
     expect(asked('PUT')).toEqual([]);
     await press(button('Hear it'));
     expect(heard()).toEqual([['Serena/try', { changes: { pitch: 2 } }]]);
@@ -171,7 +170,7 @@ describe('Adjusting it', () => {
     expect(kept.presets[0].changes).toEqual({ pitch: 2, speed: -10 });
     expect(radio('Serena').closest('label')!.textContent).toContain('Adjusted');
     await press(button('Reset'));
-    expect(said('Pitch')).toBe('191 Hz');
+    expect(said('Pitch')).toBe('0 semitones');
     await rest();
     expect(kept.presets[0].changes).toEqual({});
     expect(button('Reset')!.disabled).toBe(true);
@@ -242,7 +241,7 @@ describe('A voice of one’s own', () => {
     await type(slider('Pitch'), -2);
     await copy('Front desk');
     const mine: VoiceChanges = { pitch: -2 };
-    expect(kept.own).toEqual([{ name: 'Front desk', base: 'Kit', gender: 'male', pitchHz: 136, changes: mine }]);
+    expect(kept.own).toEqual([{ name: 'Front desk', base: 'Kit', gender: 'male', lowestPitch: -6, changes: mine }]);
     expect(radio('Front desk').checked).toBe(true);
     expect(chosen).toHaveBeenLastCalledWith('Front desk');
     expect(text()).toContain('From Kit');

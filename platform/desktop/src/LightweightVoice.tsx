@@ -14,7 +14,7 @@ const MAX_NAME = 40;
 
 /** Each thing that can be changed: its name, what its two ends are, and what it is counted in. */
 const WORDS: Record<string, { label: string; ends: [string, string]; unit: string }> = {
-  pitch: { label: 'Pitch', ends: ['Lower', 'Higher'], unit: 'Hz' },
+  pitch: { label: 'Pitch', ends: ['Lower', 'Higher'], unit: ' semitones' },
   speed: { label: 'Speed', ends: ['Slower', 'Faster'], unit: '%' },
   expression: { label: 'Expression', ends: ['Calmer', 'Livelier'], unit: '%' },
   size: { label: 'Voice size', ends: ['Smaller', 'Larger'], unit: '%' },
@@ -23,10 +23,10 @@ const WORDS: Record<string, { label: string; ends: [string, string]; unit: strin
   pauses: { label: 'Pauses', ends: ['Shorter', 'Longer'], unit: '%' },
 };
 
-/** What a slider says: a pitch as it will be ("151 Hz"), the others as the change they are ("+10%", "−3 dB"). */
-function sayChange(key: string, value: number, voice: Voice): string {
-  if (key === 'pitch') return `${Math.round(voice.pitchHz * 2 ** (value / 12))} Hz`;
-  return `${value > 0 ? '+' : value < 0 ? '−' : ''}${Math.abs(value)}${WORDS[key].unit}`;
+/** What a slider says: the change it is ("+10%", "−3 dB", "+1 semitone"). */
+function sayChange(key: string, value: number): string {
+  const unit = key === 'pitch' && Math.abs(value) === 1 ? ' semitone' : WORDS[key].unit;
+  return `${value > 0 ? '+' : value < 0 ? '−' : ''}${Math.abs(value)}${unit}`;
 }
 
 const changed = (voice: Voice) => Object.values(voice.changes).some((by) => by !== 0);
@@ -209,9 +209,9 @@ export default function LightweightVoice({ stamp, line, onChosen }: {
             const { label, ends } = WORDS[c.key];
             const value = voice.changes[c.key] ?? 0;
             // (a deep voice reaches the lowest pitch there is before the slider's own end)
-            const min = c.key === 'pitch' ? Math.max(c.min, Math.ceil((12 * Math.log2(shown.lowestHz / voice.pitchHz)) / c.step) * c.step) : c.min;
+            const min = c.key === 'pitch' ? voice.lowestPitch : c.min;
             const at = (v: number) => `${((v - min) / (c.max - min)) * 100}%`;
-            const words = sayChange(c.key, value, voice);
+            const words = sayChange(c.key, value);
             return (
               <div key={c.key} className="lw-slider">
                 <label htmlFor={`${id}-${c.key}`}>{label}</label>
