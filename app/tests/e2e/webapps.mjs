@@ -129,21 +129,22 @@ ${events.map((e) => `window.on${e} = () => say('handler ${e}'); window.addEventL
     for (const e of events) for (const kind of ['listener', 'handler']) await until('handlers', `${kind} ${e}`);
   });
 
-  await check('a failure as the app starts is in the check, but for an async function the load event runs, which the check names', async () => {
+  await check('a failure as the app starts is in the check, wherever the async function is called from', async () => {
     const load = "async function load() {\n  const r = await fetch('./none.json');\n  if (!r.ok) throw new Error('no such file');\n}\n";
-    const files = (call) => ({ 'index.html': html('<p>Page</p><script type="module" src="./app.js"></script>'), 'app.js': `${load}${call}` });
-    const heard = { called: 'load();', awaited: 'await load();', waited: "window.addEventListener('load', () => { load(); });", ready: "document.addEventListener('DOMContentLoaded', load);" };
-    for (const [name, call] of Object.entries(heard)) {
-      await app(name, files(call));
+    const calls = {
+      called: 'load();',
+      awaited: 'await load();',
+      ready: "document.addEventListener('DOMContentLoaded', load);",
+      given: "window.addEventListener('load', load);",
+      onload: 'window.onload = async () => {\n  await load();\n};',
+      microtask: 'queueMicrotask(load);',
+      each: '[1].forEach(async () => {\n  await load();\n});',
+      kept: 'const loading = load();',
+    };
+    for (const [name, call] of Object.entries({ ...calls, caught: 'load().catch(() => {});' })) {
+      await app(name, { 'index.html': html('<p>Page</p><script type="module" src="./app.js"></script>'), 'app.js': `${load}${call}` });
       const { content } = await tool('softn_check', { app: name });
-      expect(content.includes('Render errors:') && content.includes('no such file') && !content.includes('warning'), `${call}\n${content}`);
-    }
-    for (const [name, call] of Object.entries({ given: "window.addEventListener('load', load);", onload: 'window.onload = async () => {\n  await load();\n};' })) {
-      await app(name, files(call));
-      const { content } = await tool('softn_check', { app: name });
-      expect(content.includes('fails as the app starts, nothing reports it'), `${call}\n${content}`);
-      await new Promise((r) => setTimeout(r, 500));
-      expect(!(await shown(name)).includes('no such file'), `the runtime reports ${call} now: take it out of webHabits.ts and web-starters.md`);
+      expect(!content.includes('warning') && (name in calls ? content.includes('Render errors:') && content.includes('no such file') : !content.includes('no such file')), `${call}\n${content}`);
     }
   });
 
@@ -163,17 +164,24 @@ ${events.map((e) => `window.on${e} = () => say('handler ${e}'); window.addEventL
 
   await check('what the guide says of asking and of sizes is so', async () => {
     await app('instead', {
-      'index.html': html('<div id="box" style="width:300px;height:20px"></div><button id="ask">Ask</button><dialog id="d" style="width:240px;padding:0;border:0"><p>Delete it?</p><button id="yes">Delete</button></dialog><ul></ul><script type="module" src="./app.js"></script>'),
+      'index.html': html('<div id="box" style="width:300px;height:20px"></div><div id="above"></div><div id="below" style="width:200px;height:20px"></div><button id="ask">Ask</button><button id="move">Move</button><dialog id="d" style="width:240px;padding:0;border:0"><p>Delete it?</p><button id="yes">Delete</button></dialog><ul></ul><script type="module" src="./app.js"></script>'),
       'app.js': `const $ = (id) => document.getElementById(id);
 const say = (t) => document.querySelector('ul').insertAdjacentHTML('beforeend', '<li>' + t + '</li>');
 say('first line ' + $('box').offsetWidth);
 const made = document.createElement('div');
 made.style.cssText = 'width:120px;height:10px';
 document.body.append(made);
-new ResizeObserver(() => say('made ' + made.offsetWidth)).observe(made);
-new ResizeObserver(() => say('dialog ' + $('d').getBoundingClientRect().width)).observe($('d'));
-$('ask').onclick = () => $('d').showModal();
-$('yes').onclick = () => { $('d').close(); say('deleted'); };`,
+requestAnimationFrame(() => say('made ' + made.offsetWidth));
+new ResizeObserver(([entry]) => say('box ' + entry.contentRect.width)).observe($('box'));
+$('ask').onclick = () => { $('d').showModal(); requestAnimationFrame(() => say('dialog ' + $('d').getBoundingClientRect().width)); };
+$('yes').onclick = () => { $('d').close(); $('box').style.width = '310px'; say('deleted'); };
+let told = 0;
+new ResizeObserver(() => told++).observe($('below'));
+$('move').onclick = async () => {
+  const before = told;
+  for (let i = 1; i <= 20; i++) { $('above').style.height = i + 'px'; await new Promise(requestAnimationFrame); }
+  setTimeout(() => say('told of ' + (told - before) + ' moves at ' + $('below').getBoundingClientRect().top), 200);
+};`,
     });
     const checked = await tool('softn_check', { app: 'instead' });
     expect(!checked.isError && checked.content.includes('no problems found in the files'), checked.content);
@@ -181,7 +189,10 @@ $('yes').onclick = () => { $('d').close(); say('deleted'); };`,
     await press('Ask');
     await until('instead', 'dialog 240');
     await press('Delete');
-    await until('instead', 'deleted');
+    for (const words of ['deleted', 'box 310']) await until('instead', words);
+    // An observer of sizes is not told of a move: an app that draws again as it is told would never end.
+    await press('Move');
+    await until('instead', 'told of 0 moves at 4');
   });
 
   await check("a Vue template is named, as the starter's Vue shows nothing for it", async () => {

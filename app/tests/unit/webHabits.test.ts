@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { checkProject } from '../../src/softn/softn';
 import { WEB_STARTER_EXAMPLES } from '../../src/softn/knowledge/web-starters.generated';
-import { codeOnly, pageHabits, scriptHabits } from '../../src/softn/webHabits';
+import { codeOnly, pageGivesAll, pageHabits, scriptHabits } from '../../src/softn/webHabits';
 import { Vfs } from '../../src/vfs/vfs';
 
 const said = (source: string, vue = false) => scriptHabits(source, vue).map((h) => `${h.line}: ${h.message.split(' ')[0]}`);
@@ -38,38 +38,6 @@ describe("habits SoftN's web runtime does not have", () => {
     expect(said("createApp({ template: '<b>{{ n }}</b>' })", true)).toEqual(['1: this']);
   });
 
-  it('names an async function the load event runs, whose failure is lost', () => {
-    const load = 'async function load() {\n  draw(await get());\n}\n';
-    for (const lost of ['window.onload = load;', 'window.onload = load', "window.addEventListener('load', load);", 'addEventListener("load", load, { once: true })', "globalThis.addEventListener( 'load' , load )"]) {
-      const [habit, ...more] = scriptHabits(load + lost);
-      expect(habit?.line, lost).toBe(4);
-      expect(habit.message, lost).toContain('if load() fails as the app starts, nothing reports it');
-      expect(habit.message, lost).toContain('`load();`');
-      expect(more).toEqual([]);
-    }
-    expect(said('const start = async () => {\n  await go();\n}\nwindow.onload = start;')).toEqual(['4: if']);
-    for (const lost of ['window.onload = async () => {\n  await go();\n};', "window.addEventListener('load', async function () {\n  await go();\n});", 'window.onload = async (): Promise<void> => {\n  await go();\n};']) {
-      expect(scriptHabits(lost).map((h) => h.message.split(' as ')[0]), lost).toEqual(['if this async function fails']);
-    }
-    for (const heard of [
-      'load();',
-      'load().catch(show);',
-      'await load();',
-      "window.addEventListener('load', () => { load(); });",
-      "document.addEventListener('DOMContentLoaded', load);",
-      "button.addEventListener('click', load);",
-      "image.addEventListener('load', load); image.onload = load; frame.onload = async () => { await go(); };",
-      'window.onload = load();',
-      'window.onload = later;',
-      'if (window.onload === load) go();',
-      'setTimeout(load, 10);',
-    ])
-      expect(said(load + heard), heard).toEqual([]);
-    // One that hears its own failures, and one that never ends.
-    expect(said('window.onload = async () => {\n  try {\n    await go();\n  } catch (e) {\n    show(e);\n  }\n};')).toEqual([]);
-    expect(said('async function loop() {\n  while (true) {\n    await tick();\n  }\n}\nwindow.onload = loop;')).toEqual([]);
-  });
-
   it('leaves alone what works, and what is the app\'s own', () => {
     for (const fine of [
       "window.onload = () => {}; window.onload = go; window.addEventListener('load', go); img.onload = go; window.onerror = log; window.onresize = fit; window.onkeydown = key; document.onkeydown = key;",
@@ -94,6 +62,9 @@ describe("habits SoftN's web runtime does not have", () => {
       'var self = this;\nself.onclick = go; self.onload = go;',
       'async function load() {\n  draw(await get());\n}\nload()\n  .then(render)\n  .catch(showError);',
       'async function loop() {\n  while (true) {\n    await tick();\n  }\n}\nloop();',
+      // (a failure in one of these is reported since SoftN v0.0.70)
+      "async function load() {\n  draw(await get());\n}\nwindow.onload = load;\nwindow.addEventListener('load', load);\nqueueMicrotask(load);\nconst loading = load();",
+      'window.onload = async () => {\n  await go();\n};\nrows.forEach(async (row) => {\n  await send(row);\n});',
       'async function load() {\n  try {\n    draw(await get());\n  } catch (e) {\n    show(e);\n  }\n}\nload();',
     ])
       expect(said(fine), fine).toEqual([]);
@@ -119,7 +90,7 @@ describe("habits SoftN's web runtime does not have", () => {
     expect(pageHabits(page, true).map((h) => h.line)).toEqual([5, 3]);
     // What is not the page: a comment, and text in a script. A script written in from the page's edge is read as one that is not.
     expect(pageHabits('<!-- <body onload="a()"> <script>confirm(1)</script> {{ a }} -->\n<body>\n<script>const w = \'<body onload="print()">\';</script>', true)).toEqual([]);
-    expect(pageHabits('<body>\n  <script type="module">\n    async function load() {\n      await go();\n    }\n    window.onload = load;\n  </script>').map((h) => h.line)).toEqual([6]);
+    expect(pageGivesAll('<body>\n  <script>\n    function prompt(text) {\n      return ask(text);\n    }\n  </script>')).toEqual(['prompt']);
     expect(pageHabits('<main><img src="a.png" onload="fit(this)"><a href="mailto:me@example.com">me@x</a></main>', true)).toEqual([]);
   });
 

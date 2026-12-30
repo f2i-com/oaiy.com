@@ -7,7 +7,8 @@
  *
  * tests/e2e/webapps.mjs tries every one in the installed runtime ("each habit the check warns of..."): when a SoftN
  * release makes one work, that test fails, and the habit goes from here and from web-starters.md. (SoftN v0.0.68 made
- * most of them work: the window's own handlers, copying, popovers, crypto.subtle, other countries' dates and money.)
+ * most of them work: the window's own handlers, copying, popovers, crypto.subtle, other countries' dates and money.
+ * v0.0.70 reports what fails in an async function that the window's load event runs.)
  */
 
 /** The words a value follows. */
@@ -158,23 +159,6 @@ export function scriptHabits(source: string, runtimeVue = false, given: readonly
     find(new RegExp(`(?<![.\\w$])(window\\.)?${name}\\s*\\(`), (m) =>
       own && !m[1] ? null : `${name}() throws here: an app cannot stop to wait for an answer. Show ${name === 'confirm' ? 'your own <dialog> with its buttons' : 'a field in your own <dialog>'}, and carry on from its answer.`);
   }
-  // `window.onload = async () => {…}`: what fails in an async function the window's load event runs is told to nobody,
-  // and the page stays empty. (Called straight, by another event or by a timer, it is told.)
-  const deaf = (from: number) => {
-    const end = code.indexOf('\n}', from);
-    // (one that hears its own failures; one that never ends, which nothing can wait for)
-    return !/\bcatch\b|\bwhile\s*\(\s*(?:true|1)\s*\)|\bfor\s*\(\s*;\s*;/.test(code.slice(from, end < 0 ? code.length : end));
-  };
-  const unheard = new Set<string>();
-  for (const m of code.matchAll(/^(?:async\s+function\s+([\w$]+)|(?:const|let|var)\s+([\w$]+)\s*=\s*async\b)/gm)) if (deaf(m.index)) unheard.add(m[1] ?? m[2]);
-  find(/(?<![.\w$])(?:(?:window|globalThis)\s*\.\s*onload\s*=(?!=)|(?:(?:window|globalThis)\s*\.\s*)?addEventListener\s*\(\s*(["'])\s*\1\s*,)\s*([\w$]+)/, (m) => {
-    if (m[1] && !/^[^"']*["']load["']/.test(source.slice(m.index, m.index + m[0].length))) return null;
-    const name = m[2] === 'async' ? '' : m[2];
-    // (`load`, and not `load()` or `load.bind(app)`)
-    const after = m.index + m[0].length;
-    if (name ? !unheard.has(name) || !/^\s*(?:[;,)\n]|$)/.test(code.slice(after, after + 80)) : !deaf(m.index)) return null;
-    return `if ${name ? `${name}()` : 'this async function'} fails as the app starts, nothing reports it and the page stays as it is: the load event drops it. ${name ? 'Call it' : 'Give it a name and call it'} straight instead, as the last line of a module script: \`${name || 'start'}();\`.`;
-  });
   if (runtimeVue && /\b(?:createApp|defineComponent|components|setup|data|props|methods)\b/.test(code))
     find(/(?<![.\w$])template\s*:\s*["'`]/, (m) =>
       /^\s*</.test(source.slice(m.index + m[0].length, m.index + m[0].length + 200)) ? "this app's Vue has no template compiler: a component with a `template` shows nothing. Return h(…) from setup() instead." : null);

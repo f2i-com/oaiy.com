@@ -6,7 +6,7 @@
 
 **29 December 2026:** SoftN v0.0.67, a Low VRAM voice for calls, calls closer to full duplex, and checks for the web apps the Agent builds. See [the update](#update-of-29-december-2026). Not released yet.
 
-**30 December 2026:** SoftN v0.0.69 with ZIPP v0.0.58, XDB v0.1.9 and new runtime packs. See [the update](#update-of-30-december-2026). Not released yet.
+**30 December 2026:** SoftN v0.0.70 with ZIPP v0.0.58, XDB v0.1.9 and new runtime packs. See [the update](#update-of-30-december-2026). Not released yet.
 
 **Before running saved flows**, review [the changes in saved flows](#saved-flows-that-answer-differently-now). In particular, steps after a loop that used to be skipped can now send messages or write files. Check those steps before running a flow with real data.
 
@@ -139,18 +139,13 @@ After those runs only documents changed: this file and one paragraph of `docs/AG
 
 On `main` after 0.1.37, not released.
 
-**SoftN v0.0.69, ZIPP v0.0.58 and XDB v0.1.9**
+**SoftN v0.0.70, ZIPP v0.0.58 and XDB v0.1.9**
 - The preview, the Agent's engine, both flow engines, their notices, and the Agent's guide and reference come from these releases. The runtime packs are .NET 0.0.6, Flash 0.0.8, Android 0.0.7, Office 0.0.2 and BI 0.0.2; iOS stays at 0.0.3.
-- Now works in web apps: the window's own handlers and `<body onload>`, `navigator.clipboard.writeText()` after a click, popovers, `crypto.subtle`, dates and money in other languages, and sizes from the first line of a script. Most failures at the start are reported.
-- `softn_check` no longer warns of any of these, and the Agent's guide says how they work. `webapps.mjs` holds them to it.
-- It still names `confirm()` and `prompt()`, a Vue template without its compiler, and one new thing: an async function that the window's `load` event runs (the second point below).
+- Now works in web apps: the window's own handlers and `<body onload>`, `navigator.clipboard.writeText()` after a click, popovers, `crypto.subtle`, and sizes from the first line of a script. Dates and money are the same as Chrome's in all 630 comparisons made, in 30 languages and regions.
+- `softn_check` no longer warns of any of these, and the Agent's guide says how they work. `webapps.mjs` holds them to it. It still names `confirm()` and `prompt()`, and a Vue template without its compiler.
+- What testing v0.0.69 found is fixed in v0.0.70: a `ResizeObserver` is no longer told of a move, a failure in an async `load` handler (or from `queueMicrotask`, `forEach` or a promise kept in a variable) is in the check, and a `<dialog>` just opened has its size in the next frame.
 
-**For the next SoftN version**, found while testing v0.0.69. The first two come from `packages/@softn/core/src/document-shell/shell-source.ts`. The causes are read from the code, and no fix was tried.
-- **`ResizeObserver` is called when an element only moves.** A box of a fixed size below one that grew 30 times: Chrome calls its observer 0 times, SoftN on nearly every frame. An app that changes the page in the callback can go round without end. `boxesMeasured()` passes on every box it is sent, and the page sends one for a new position too: only a new width or height should count.
-- **A failure in an async `load` handler is lost.** `window.onload = async () => …` and `addEventListener('load', load)` leave an empty page and no error. `ready()` drops what the listener returns, where a call in `onclick="…"` is kept in `__softnHeld`. `webapps.mjs` fails when this works, so the warning can then go.
-- A failed promise is also not heard from `queueMicrotask(load)`, from an async function given to `forEach`, and from one kept in a variable.
-- A `<dialog>` just opened measures 0 in the next frame if the app never asked for its size before.
-- Australian dollars in US English are written `-AUD 1,234.50`, where Chrome writes `-A$1,234.50`. Of 630 comparisons in 30 languages and regions, 627 were the same as Chrome's.
+**For the next SoftN version**, one small thing: an element that was on the page from the start, and that the app makes larger or smaller, gives its old size the first time it is asked (`offsetWidth` in `requestAnimationFrame`). It is right a frame later and from then on. Chrome gives the new size at once. The Agent's guide says to take the size from a `ResizeObserver`.
 
 **Known in OAIY:** the preview of a plain web page (not a SoftN app) still writes every date and amount as US English, as ZIPP does by itself. SoftN asks the browser for the others (`guest-intl.ts`).
 
