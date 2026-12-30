@@ -991,6 +991,39 @@ fn halves_alone_case(n_h: usize, n_kv: usize) {
     assert_eq!(bits(&got[1]), bits(&got[0]), "a prompt's attention over the halves is the f32 cache's");
 }
 
+/// Rows stored as the nearest halves are the CPU's (`half`'s, ties to even), bit for bit on any adapter: numbers of
+/// every size a half has, those halfway between two of them, just beside halfway, and under its least normal one.
+#[test]
+fn rows_stored_as_the_nearest_halves_are_the_cpus() {
+    let Ok(b) = WgpuBackend::new(Some(1 << 28)) else { return };
+    let mut r = rng(17);
+    let mut values: Vec<f32> = (0..4096).map(|i| r() * 2f32.powi(i % 40 - 26)).filter(|v| v.abs() < 65504.0).collect();
+    for bits in (0u16..0x7bff).step_by(97) {
+        let (lo, hi) = (half::f16::from_bits(bits).to_f32(), half::f16::from_bits(bits + 1).to_f32());
+        let mid = (lo + hi) / 2.0;
+        values.extend([lo, mid, f32::from_bits(mid.to_bits() + 1), f32::from_bits(mid.to_bits() - 1), -mid, -hi]);
+    }
+    let (len, start, at) = (6usize, 3usize, 4usize);
+    let stride = at + len + 2;
+    values.truncate(values.len() / len * len);
+    let rows = values.len() / len;
+    let (src, dst) = (b.vec(values.len()), b.vec((start + rows) * stride / 2));
+    DeviceChain::upload(&b, &src, &values);
+    b.zero(&dst);
+    let mut rec = b.begin();
+    rec.store_rows_halved_nearest(&src, &dst, rows, len, start, stride, at);
+    rec.read(&dst);
+    let got: Vec<u16> = rec.finish()[0].iter().flat_map(|w| [w.to_bits() as u16, (w.to_bits() >> 16) as u16]).collect();
+    let mut want = vec![0u16; (start + rows) * stride];
+    for (row, v) in values.chunks_exact(len).enumerate() {
+        for (i, v) in v.iter().enumerate() {
+            want[(start + row) * stride + at + i] = half::f16::from_f32(*v).to_bits();
+        }
+    }
+    let off = got.iter().zip(&want).position(|(a, b)| a != b);
+    assert_eq!(off.map(|i| (i, got[i], want[i], values[(i / stride - start) * len + i % stride - at])), None, "of {} values", values.len());
+}
+
 /// A causal attention of heads 384 and 512 wide (Gemma 4's global layers' 512, 8 query heads on one KV head) as
 /// matmuls on the tensor cores ([`Recorder::attention_rows_wide`] with its mask) gives the f32 runs' kernel's within
 /// f16's rounding: from the cache's start and past it, within a window and not, the window inside the rows.

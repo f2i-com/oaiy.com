@@ -140,7 +140,7 @@ impl Hearing {
 
     fn memory(&self, room: usize) -> Memory {
         match self.chained() {
-            Some((tower, chain)) => Memory::Device(tower.memory(chain, room)),
+            Some((tower, chain)) => Memory::Device(tower.memory(chain)),
             None => Memory::Host(self.encoder.memory(room)),
         }
     }

@@ -365,6 +365,13 @@ pub trait ChainRecorder {
     fn keep_groups(&mut self, keep: bool) {
         let _ = keep;
     }
+    /// Whether the sizes that differ from one recording to the next (how far a cache has filled, say) come round again,
+    /// over the same vectors (false at first): the bind groups of the ops that read them, a full attention's few rows'
+    /// and [`Self::unhalve`]'s, are then kept too. Left off where they do not (a reply's cache grows with every token,
+    /// and none of its groups would be used twice).
+    fn sizes_recur(&mut self, on: bool) {
+        let _ = on;
+    }
     /// A step's row by the kernels a check's few rows take (int8 activations, where a weight's type has kernels for
     /// them), so that a check's rows are a step's bit for bit and a reply is the same drafted or not. For a model
     /// whose step is not the slower for it: Flash-Next's IQ4_XS matrices are the faster from int8 (as llama.cpp's and
@@ -433,6 +440,13 @@ pub trait ChainRecorder {
     /// where [`DeviceChain::halves_only`].
     #[allow(clippy::too_many_arguments)]
     fn store_rows_halved(&mut self, src: &DeviceVec, dst: &DeviceVec, rows: usize, len: usize, start: usize, stride: usize, at: usize) {
+        let _ = (src, dst, rows, len, start, stride, at);
+        unreachable!("chain: no f16 halves on this device")
+    }
+    /// [`Self::store_rows_halved`], each value rounded to the nearest half (ties to even) on every device, where that
+    /// one's rounding is the adapter's own.
+    #[allow(clippy::too_many_arguments)]
+    fn store_rows_halved_nearest(&mut self, src: &DeviceVec, dst: &DeviceVec, rows: usize, len: usize, start: usize, stride: usize, at: usize) {
         let _ = (src, dst, rows, len, start, stride, at);
         unreachable!("chain: no f16 halves on this device")
     }

@@ -298,6 +298,15 @@ fn the_device_hears_what_the_cpu_does() {
             c.unit(&gpu, &pcm[..RATE]).unwrap();
         }
     }
+    // a conversation that is over leaves its memory to the next (two were held at once)
+    drop((b, c));
+    for _ in 0..3 {
+        let mut l = gpu.listen();
+        assert_eq!(l.memory.rows(), 0);
+        let (cosine, off) = against(&l.unit(&gpu, &pcm[..RATE]).unwrap(), &cpu.listen().unit(&cpu, &pcm[..RATE]).unwrap(), OUT);
+        assert!(cosine > 0.9999, "after another conversation: {cosine}, {off}");
+    }
+    assert_eq!(gpu.device.as_ref().unwrap().idle(), 2);
     for samples in [1_700, 5 * RATE + 777, LONGEST + 2 * RATE + 777] {
         let (cosine, off) = against(&gpu.clip(&pcm[..samples.min(pcm.len())]).unwrap(), &cpu.clip(&pcm[..samples.min(pcm.len())]).unwrap(), OUT);
         assert!(cosine > 0.9999, "a clip of {samples}: {cosine}, {off}");
