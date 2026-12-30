@@ -108,6 +108,32 @@ pub struct Job {
     pub session: Option<String>,
     /// Not a request: wipe the session's state (the end of an incognito session).
     pub wipe: bool,
+    /// Not a request but a live conversation, for a model that hears and speaks itself. (Behind a lock for the threads
+    /// that read the rest of a job side by side: its channels are one thread's.)
+    pub live: Option<Box<std::sync::Mutex<crate::omni::live::Live>>>,
+}
+
+impl Job {
+    /// A job that asks for nothing, for one that is no request to be made from.
+    pub fn none(events: Sender<Event>) -> Job {
+        Job {
+            tools: Vec::new(),
+            tool_precision: false,
+            observer_context: String::new(),
+            prompt: Vec::new(),
+            images: Vec::new(),
+            max_tokens: 0,
+            think_budget: None,
+            think_closing: Vec::new(),
+            sampling: Sampling { temperature: 0.0, top_p: 1.0, top_k: 0, seed: 0, reasoning_repeat_penalty: 1.0, reasoning_repeat_last_n: 0, repeat_penalty: 1.0, repeat_last_n: 0, presence_penalty: 0.0, frequency_penalty: 0.0 },
+            cancel: Arc::new(AtomicBool::new(false)),
+            events,
+            forget: false,
+            session: None,
+            wipe: false,
+            live: None,
+        }
+    }
 }
 
 /// How long an incognito request's state is kept in memory unused before it is wiped: an agent's steps, a minute or

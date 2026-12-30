@@ -2,6 +2,7 @@
 
 // Host checkpoints of the hybrid attention/recurrent cache.
 pub(crate) mod cache;
+mod live;
 // Conversations Qwen3.8-Flash-Next sets aside in host RAM.
 pub(crate) mod park;
 // The vision tower an EXL3 checkpoint comes with (OrcaSAQ's, Flash-Next's), on the model's backend.
@@ -1445,6 +1446,8 @@ pub struct QwenEngine {
     minicpmv: Option<MiniCpmV>,
     /// Its model's calls: Qwen's XML, or LFM2's Python list.
     calls: Calls,
+    /// Its model's ears and voice (MiniCPM-o's), for a live conversation.
+    speech: Option<Box<dyn crate::omni::live::Speech>>,
 }
 
 /// How a model writes its tool calls: Qwen's `<tool_call>` XML, LFM2's Python list between
@@ -1486,7 +1489,7 @@ impl QwenEngine {
     pub fn new(model: impl Into<Hybrid>, projector: Option<MmProj>, max_seq: usize, log: bool) -> Self {
         let model = model.into();
         let kv = model.new_kv_cache(max_seq);
-        Self { model, projector, kv, covered: Vec::new(), vision_cache: Default::default(), log, checkpoints: Vec::new(), disk: None, image_disk_cache:false, private_session: None, private_at: std::time::Instant::now(), parking: Parking::new(0, log), aside: None, cycles: true, replying: false, unsaved: Vec::new(), building: None, minicpmv: None, calls: Calls::Qwen }
+        Self { model, projector, kv, covered: Vec::new(), vision_cache: Default::default(), log, checkpoints: Vec::new(), disk: None, image_disk_cache:false, private_session: None, private_at: std::time::Instant::now(), parking: Parking::new(0, log), aside: None, cycles: true, replying: false, unsaved: Vec::new(), building: None, minicpmv: None, calls: Calls::Qwen, speech: None }
     }
     /// A MiniCPM-V 4.7 model: its pictures laid out on their canvases ([`prepare_minicpmv`], [`positions`]).
     pub fn minicpmv(mut self, layout: Option<MiniCpmV>) -> Self {
@@ -1517,7 +1520,7 @@ impl QwenEngine {
             // at 26,000 tokens)
             // (an incognito request's state unused for long enough: wiped, waiting no longer than that)
             if self.private_session.is_some() && self.private_at.elapsed() >= crate::engines::job::INCOGNITO_KEPT { self.forget_state(); }
-            let job = if self.unsaved.is_empty() && self.building.is_none() {
+            let mut job = if self.unsaved.is_empty() && self.building.is_none() {
                 match self.private_session.as_ref().map(|_| crate::engines::job::INCOGNITO_KEPT.saturating_sub(self.private_at.elapsed())) {
                     Some(left) => match jobs.recv_timeout(left) { Ok(job) => job, Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue, Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break },
                     None => match jobs.recv() { Ok(job) => job, Err(_) => break },
@@ -1530,6 +1533,10 @@ impl QwenEngine {
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => { while self.save_guarded() {} break; }
                 }
             };
+            if let Some(live) = job.live.take() {
+                self.converse(live.into_inner().unwrap_or_else(|p| p.into_inner()));
+                continue;
+            }
             // The end of an incognito session: wipe what is held of it.
             if job.wipe {
                 if self.private_session.as_ref().is_some_and(|s| *s == job.session) { self.forget_state(); }

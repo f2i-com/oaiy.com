@@ -482,6 +482,7 @@ pub fn start_listening(mut o: Options, listening: impl FnOnce(SocketAddr)) -> oa
         incognito,
         ctx,
         loopback,
+        talks: Default::default(),
     });
     log(format!("serving {default_name} at http://{addr}/v1"));
     let activity = Arc::new(Activity { active: AtomicUsize::new(0), last: AtomicU64::new(0), epoch: Instant::now() });

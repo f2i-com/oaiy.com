@@ -36,6 +36,8 @@ use oaiy_engine::json::Json;
 use crate::engines::job::{Event, Finish, Job, JobImage, Sampling};
 use oaiy_engine::http::{respond, Refusal, Request, Stream};
 
+pub mod live;
+
 pub struct Config {
     pub model_name: String,
     pub api_key: Option<String>,
@@ -65,6 +67,8 @@ pub struct Config {
     /// every id is some model's token, and id 0 is `!` in a byte-level vocabulary, so a text-only model that said 0
     /// refused any prompt with a `!` in it.)
     pub image_token_id: Option<u32>,
+    /// Whether it hears and speaks itself, and holds live conversations ([`live`]).
+    pub speech: bool,
     /// Whether an image may name a file on this machine (a path or file://
     /// URL); off unless the server only listens on loopback.
     pub local_images: bool,
@@ -119,6 +123,8 @@ pub struct Server {
     pub ctx: usize,
     /// Whether it listens on loopback only: a request then has to name loopback as its `Host` (see [`Server::gate`]).
     pub loopback: bool,
+    /// The live conversation there is.
+    pub talks: live::Talks,
 }
 
 struct ApiError {
@@ -411,6 +417,7 @@ impl Server {
             ("GET", "/v1/model-status") => return json_response(w, 200, &self.models.status()),
             ("POST", "/v1/chat/completions") => self.chat(req, w),
             ("POST", "/v1/completions") => self.completions(req, w),
+            (_, p) if p == "/v1/omni/sessions" || p.starts_with("/v1/omni/sessions/") => self.live(req, w, &p["/v1/omni/sessions".len()..]),
             (_, "/v1/models" | "/v1/chat/completions" | "/v1/completions") => {
                 Err(ApiError { status: 405, message: format!("{} not allowed here", req.method), code: "method_not_allowed" })
             }
@@ -444,6 +451,8 @@ impl Server {
                     // Not OpenAI's, but a client switching models wants to know
                     // which one is resident: the others cost a load.
                     ("loaded", Json::Bool(is_loaded)),
+                    // Whether it hears and speaks itself (`/v1/omni/sessions`), loaded or not.
+                    ("speech", Json::Bool(self.models.speaks(&name))),
                 ])
             })
             .collect();
@@ -456,6 +465,9 @@ impl Server {
     /// — which is why `/v1/models` says which one is already resident.
     fn active(&self, body: &Json) -> Result<crate::models::Active, ApiError> {
         let want = body.get("model").and_then(Json::as_str).filter(|s| !s.is_empty());
+        if self.models.on_call() {
+            return Err(ApiError { status: 503, message: crate::models::ON_CALL.into(), code: "busy" });
+        }
         self.models.activate(want).map_err(|message| ApiError {
             status: 400,
             message,
@@ -858,7 +870,7 @@ impl Server {
         let cancel = Arc::new(AtomicBool::new(false));
         // (the words a thought cut off at its budget is closed with, in this model's own tokens)
         let think_closing = if think_budget.is_some() { a.flavour.encode(crate::engines::job::THINK_CLOSING) } else { Vec::new() };
-        let job = Job { tools, tool_precision, observer_context, prompt, images, max_tokens, think_budget, think_closing, sampling, cancel: Arc::clone(&cancel), events: tx, forget, session: session.filter(|_| forget), wipe: false };
+        let job = Job { tools, tool_precision, observer_context, prompt, images, max_tokens, think_budget, think_closing, sampling, cancel: Arc::clone(&cancel), events: tx, forget, session: session.filter(|_| forget), wipe: false, live: None };
         a.jobs
             .send(job)
             .map_err(|_| ApiError { status: 503, message: "the model worker has stopped".into(), code: "unavailable" })?;
@@ -874,9 +886,7 @@ impl Server {
             let mut wiped = true;
             if let Some(a) = self.models.live() {
                 let (tx, rx) = mpsc::channel();
-                let job = Job { tools: Vec::new(), tool_precision: false, observer_context: String::new(), prompt: Vec::new(), images: Vec::new(), max_tokens: 0, think_budget: None, think_closing: Vec::new(),
-                    sampling: Sampling { temperature: 0.0, top_p: 1.0, top_k: 0, seed: 0, reasoning_repeat_penalty: 1.0, reasoning_repeat_last_n: 0, repeat_penalty: 1.0, repeat_last_n: 0, presence_penalty: 0.0, frequency_penalty: 0.0 },
-                    cancel: Arc::new(AtomicBool::new(false)), events: tx, forget: true, session: Some(session.to_owned()), wipe: true };
+                let job = Job { forget: true, session: Some(session.to_owned()), wipe: true, ..Job::none(tx) };
                 a.jobs.send(job).map_err(|_| ApiError { status: 503, message: "the model worker has stopped".into(), code: "unavailable" })?;
                 // Still busy after two minutes: the wipe waits its turn, and the reply says it has not happened yet.
                 wiped = !matches!(rx.recv_timeout(std::time::Duration::from_secs(120)), Err(RecvTimeoutError::Timeout));

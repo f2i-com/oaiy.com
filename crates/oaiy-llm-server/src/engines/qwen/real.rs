@@ -208,7 +208,7 @@ impl Engine {
             tools, tool_precision: false, observer_context: String::new(), prompt, images: vec![], max_tokens, think_budget: None, think_closing: vec![],
             sampling: Sampling { temperature: 0.0, reasoning_repeat_penalty: 1.0, reasoning_repeat_last_n: 0, repeat_penalty: 1.0, repeat_last_n: 0,
                 presence_penalty: 0.0, frequency_penalty: 0.0, top_p: 1.0, top_k: 0, seed: 1 },
-            cancel: Arc::new(std::sync::atomic::AtomicBool::new(cancel)), events, forget, session: session.map(str::to_owned), wipe,
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(cancel)), events, forget, session: session.map(str::to_owned), wipe, live: None,
         };
         self.tx.as_ref().unwrap().send(job).unwrap();
         let mut reply = Reply::default();

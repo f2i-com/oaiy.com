@@ -766,6 +766,28 @@ pub struct Models {
     /// Held through a switch, unload and load: one at a time.
     switch: Mutex<()>,
     timings: Mutex<std::collections::BTreeMap<String, oaiy_engine::json::Json>>,
+    /// Whether the loaded model is holding a live conversation ([`Models::begin_call`]).
+    on_call: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// What a request is told while the model holds a live conversation: it has no time for anything else, and is not
+/// unloaded under it.
+pub const ON_CALL: &str = "the model is on a call: it answers again when the call is over";
+
+/// Held as long as a live conversation is: the model is asked nothing else until it is dropped.
+pub struct OnCall(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for OnCall {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Why no live conversation began.
+#[derive(Debug)]
+pub enum NoCall {
+    Busy(String),
+    Failed(String),
 }
 
 impl Models {
@@ -824,6 +846,7 @@ impl Models {
             live: Mutex::new(None),
             switch: Mutex::new(()),
             timings: Mutex::new(Default::default()),
+            on_call: Default::default(),
         })
     }
 
@@ -921,6 +944,31 @@ impl Models {
         self.activate_inner(target().as_deref())
     }
 
+    /// Whether the model is holding a live conversation.
+    pub fn on_call(&self) -> bool {
+        self.on_call.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// `want` made the running model as [`Self::activate`] does, for a live conversation: until the [`OnCall`] is
+    /// dropped it is not switched for another. One at a time, and none while pictures are being made.
+    pub fn begin_call(&self, want: Option<&str>) -> std::result::Result<(Active, OnCall), NoCall> {
+        // (under the lock a switch is made under: none goes on, and the next one sees that there is a call)
+        let _switching = self.switch.lock().unwrap_or_else(|p| p.into_inner());
+        if self.image_route.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+            return Err(NoCall::Busy("the model is making pictures or video".into()));
+        }
+        if self.on_call.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Err(NoCall::Busy(ON_CALL.into()));
+        }
+        let on = OnCall(Arc::clone(&self.on_call));
+        self.switch_to(want).map(|a| (a, on)).map_err(NoCall::Failed)
+    }
+
+    /// Whether the model `name` hears and speaks itself: the files it does so with are beside it.
+    pub fn speaks(&self, name: &str) -> bool {
+        self.specs.iter().any(|s| s.name == name && matches!(s.kind, Kind::Gguf) && Kind::gguf_path(&s.path).is_ok_and(|p| crate::omni::live::Parts::beside(&p).is_some()))
+    }
+
     pub fn image_config(&self) -> Option<&crate::media::Config> { self.image_config.as_ref() }
 
     pub fn begin_images(&self) -> std::result::Result<(), String> {
@@ -935,8 +983,15 @@ impl Models {
 
     pub fn release_images(&self) { *self.image_route.lock().unwrap_or_else(|p|p.into_inner())=None; }
 
-    /// [`Self::activate`]'s switch, `switch` held.
+    /// [`Self::activate`]'s switch, `switch` held: none while the model is on a call.
     fn activate_inner(&self, want: Option<&str>) -> std::result::Result<Active, String> {
+        if self.on_call() {
+            return Err(ON_CALL.into());
+        }
+        self.switch_to(want)
+    }
+
+    fn switch_to(&self, want: Option<&str>) -> std::result::Result<Active, String> {
         let want = want.unwrap_or(&self.default_name);
         let spec = self
             .specs
@@ -1071,6 +1126,7 @@ impl Models {
             inkling_vision: None,
             unlimited_svg_vision: None,
             image_token_id: None,
+            speech: false,
             local_images: o.local_images_or_default(self.loopback),
         }
     }

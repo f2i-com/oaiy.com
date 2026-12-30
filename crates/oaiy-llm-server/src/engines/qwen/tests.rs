@@ -825,7 +825,7 @@ fn run_fake_model(stuck: Option<(Vec<u32>, u32)>, budget: Option<usize>, max_tok
     let (events, got) = channel();
     let prompt: Vec<u32> = std::iter::once(super::real::IM).chain(20..40).chain(tail.iter().copied()).collect();
     let sampling = Sampling { temperature: 0.0, reasoning_repeat_penalty: 1.0, reasoning_repeat_last_n: 0, repeat_penalty: 1.0, repeat_last_n: 0, presence_penalty: 0.0, frequency_penalty: 0.0, top_p: 1.0, top_k: 0, seed: 1 };
-    jobs.send(Job { tools: vec![], tool_precision: false, observer_context: String::new(), prompt, images: vec![], max_tokens, think_budget: budget, think_closing, sampling, cancel: Arc::new(AtomicBool::new(false)), events, forget: false, session: None, wipe: false }).unwrap();
+    jobs.send(Job { tools: vec![], tool_precision: false, observer_context: String::new(), prompt, images: vec![], max_tokens, think_budget: budget, think_closing, sampling, cancel: Arc::new(AtomicBool::new(false)), events, forget: false, session: None, wipe: false, live: None }).unwrap();
     drop(jobs);
     let (mut text, mut counts, mut done) = (String::new(), Vec::new(), false);
     for event in got {
