@@ -34,7 +34,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> => Boolean(v
 const refused = (status: number, code: string, message: string): Answer => ({ status, body: { error: { code, message } } });
 
 /** What of the API an app may ask for: its session and its runs. (`/requests` is answered here.) */
-const OWN = /^\/(?:session(?:\/end)?|runs(?:\/[A-Za-z0-9._:-]+(?:\/(?:resume|cancel|commits|replay|decisions(?:\/[A-Za-z0-9._:%-]+)?))?)?)(?:\?[A-Za-z0-9=&.]*)?$/;
+const OWN = /^\/(?:session(?:\/end)?|runs(?:\/[A-Za-z0-9._:-]+(?:\/(?:resume|cancel|commits|replay|decisions(?:\/[A-Za-z0-9._:%-]+(?:\/cancel)?)?|pictures(?:\/[A-Za-z0-9_]+)?))?)?)(?:\?[A-Za-z0-9=&.]*)?$/;
 
 export class AgentsHost {
   /** Each app's session, by its key, for as long as this page is open. */

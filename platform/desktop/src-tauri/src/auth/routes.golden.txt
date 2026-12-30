@@ -396,12 +396,18 @@ POST /api/orchestration/runs/:id/resume public 2 all  # added since the appendix
 POST /api/orchestration/runs/:id/cancel public 2 all  # added since the appendix
 POST /api/orchestration/runs/:id/decisions public 2 all  # added since the appendix
 GET /api/orchestration/runs/:id/decisions/:request public 2 all  # added since the appendix
+POST /api/orchestration/runs/:id/decisions/:request/cancel public 2 all  # added since the appendix
+POST /api/orchestration/runs/:id/pictures public 2 all  # added since the appendix
+GET /api/orchestration/runs/:id/pictures/:picture public 2 all  # added since the appendix
 POST /api/orchestration/runs/:id/commits public 2 all  # added since the appendix
 GET /api/orchestration/runs/:id/replay public 2 all  # added since the appendix
 GET /api/orchestration/v1/models public 2 all  # added since the appendix
 POST /api/orchestration/v1/chat/completions public 2 all  # added since the appendix
+POST /api/orchestration/v1/images/generations public 2 all  # added since the appendix
+POST /api/orchestration/v1/images/edits public 2 all  # added since the appendix
 GET /api/ai/orchestration scope:auth.read 1 all  # added since the appendix
 GET /api/ai/orchestration/runs/:id scope:auth.read 1 all  # added since the appendix
+GET /api/ai/orchestration/runs/:id/pictures/:picture scope:auth.read 1 all  # added since the appendix
 POST /api/ai/orchestration/requests scope:agent.serve 1 all  # added since the appendix
 POST /api/ai/orchestration/requests/:id/approve scope:auth.manage 1 all  # added since the appendix
 POST /api/ai/orchestration/routes scope:auth.manage 1 all  # added since the appendix
@@ -409,6 +415,7 @@ POST /api/ai/orchestration/sessions/:id/routes scope:auth.manage 1 all  # added 
 POST /api/ai/orchestration/trial scope:auth.manage 1 all  # added since the appendix
 POST /api/ai/orchestration/requests/:id/deny scope:auth.revoke 1 all  # added since the appendix
 DELETE /api/ai/orchestration/sessions/:id scope:auth.revoke 1 all  # added since the appendix
+DELETE /api/ai/orchestration/queue/:run/:request scope:auth.revoke 1 all  # added since the appendix
 POST /api/ai/orchestration/prices scope:ai.admin 1 all  # added since the appendix
 POST /api/ai/orchestration/charges/settle scope:ai.admin 1 all  # added since the appendix
 DELETE /api/ai/orchestration/runs/:id scope:auth.revoke 1 all  # added since the appendix

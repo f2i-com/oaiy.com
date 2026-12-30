@@ -63,7 +63,23 @@ impl Reply {
     }
 }
 
-/// A server that answers chats, and (as the engines do) says where it is and which model it has chosen.
+/// The model every stand-in makes pictures with.
+const PAINTER: &str = "painter";
+
+fn a_picture(width: u32, height: u32) -> Vec<u8> {
+    let mut png = Vec::new();
+    image::RgbImage::new(width, height).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    png
+}
+
+/// `pictures`, as a server that made them gives them.
+fn paints(pictures: &[Vec<u8>]) -> Reply {
+    let data: Vec<Value> = pictures.iter().map(|p| json!({ "b64_json": pictures::in_base64(p) })).collect();
+    Reply { status: 200, body: json!({ "created": 1, "model": PAINTER, "data": data }), after: Duration::ZERO }
+}
+
+/// A server that answers chats and makes pictures, and (as the engines do) says where it is and which models it has chosen.
+/// What it is asked for pictures is kept with its `route`; a form, as its text under `form`.
 struct Model {
     base: String,
     port: u16,
@@ -73,6 +89,8 @@ struct Model {
     at_once: Arc<Mutex<(usize, usize)>>,
     /// The models it says it has; `None` where it has no such list.
     lists: Arc<Mutex<Option<Vec<&'static str>>>>,
+    /// What it says its engines have.
+    has: Arc<Mutex<Value>>,
     server: tokio::task::JoinHandle<()>,
 }
 
@@ -91,9 +109,13 @@ impl Model {
         let script: Arc<Mutex<Script>> = Arc::new(Mutex::new(Box::new(script)));
         let at_once: Arc<Mutex<(usize, usize)>> = Arc::default();
         let (log, answers, now, gateway) = (asked.clone(), script.clone(), at_once.clone(), base.clone());
-        let chat = move |Json(body): Json<Value>| {
+        let answer = move |uri: axum::http::Uri, bytes: axum::body::Bytes| {
             let (log, answers, now) = (log.clone(), answers.clone(), now.clone());
             async move {
+                let mut body: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({ "form": String::from_utf8_lossy(&bytes) }));
+                if uri.path() != "/v1/chat/completions" {
+                    body["route"] = json!(uri.path());
+                }
                 log.lock().unwrap().push(body.clone());
                 {
                     let mut n = now.lock().unwrap();
@@ -108,6 +130,12 @@ impl Model {
         };
         let lists: Arc<Mutex<Option<Vec<&'static str>>>> = Arc::default();
         let listed = lists.clone();
+        let has = Arc::new(Mutex::new(json!({
+            "endpoints": [{ "name": "images", "path": "/v1/images/generations" }, { "name": "edits", "path": "/v1/images/edits" }],
+            "defaults": { "llm": model, "image": PAINTER, "image_edit": PAINTER },
+            "models": { "llm": [{ "id": model, "files_present": true, "vision": true }], "image": [{ "id": PAINTER, "files_present": true, "edits": true }] },
+        })));
+        let said = has.clone();
         let app = Router::new()
             .route("/v1/models", get(move || async move {
                 match listed.lock().unwrap().as_ref() {
@@ -116,12 +144,13 @@ impl Model {
                 }
             }))
             .route("/api/state", get(move || async move { Json(json!({ "gateway_url": gateway })) }))
-            .route("/v1/discovery", get(move || async move {
-                Json(json!({ "defaults": { "llm": model }, "models": { "llm": [{ "id": model, "files_present": true }] } }))
-            }))
-            .route("/v1/chat/completions", post(chat));
+            .route("/v1/discovery", get(move || async move { Json(said.lock().unwrap().clone()) }))
+            .route("/v1/chat/completions", post(answer.clone()))
+            .route("/v1/images/generations", post(answer.clone()))
+            .route("/v1/images/edits", post(answer))
+            .layer(axum::extract::DefaultBodyLimit::disable());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        Model { base, port, asked, script, at_once, lists, server }
+        Model { base, port, asked, script, at_once, lists, has, server }
     }
 
     fn answers(&self, script: impl FnMut(&Value) -> Reply + Send + 'static) {
@@ -958,6 +987,19 @@ async fn a_paired_computers_engine_takes_questions_like_this_ones() {
     assert_eq!((&shown["name"], &shown["model"], &shown["available"]), (&json!("the worker"), &json!(NEAR), &json!(true)), "{shown}");
     assert_eq!(shown["destination"], json!({ "kind": "network", "host": "the worker" }));
 
+    // It makes pictures as well, and hands them over.
+    let png = a_picture(4, 4);
+    let made = png.clone();
+    near.answers(move |body| if body.get("route").is_some() { paints(std::slice::from_ref(&made)) } else { says(NEAR, r#"{"action":"wait"}"#) });
+    assert_eq!(order(&w, "picture", json!([way])).await.0, 204);
+    let (painter, easel) = studio(&w, false, 0.0).await;
+    let (_, d) = painter.pictures(&easel, json!({ "requestId": "p", "agentId": "painter", "prompt": "a cat" })).await;
+    assert_eq!((&d["status"], &d["model"]["where"], &d["pictures"][0]["bytes"]), (&json!("decided"), &json!("network"), &json!(png.len())), "{d}");
+    assert_eq!(near.asked.lock().unwrap()[0]["route"], "/v1/images/generations");
+    near.asked.lock().unwrap().clear();
+    painter.call("POST", "/session/end", json!({})).await;
+    w.core.lock().sessions.clear();
+
     // It needs no price, and stands before this computer's engine.
     let (status, said) = order(&w, "everyday", json!([way, { "provider": "oaiy-engine" }])).await;
     assert_eq!(status, 204, "{said}");
@@ -979,11 +1021,23 @@ async fn a_paired_computers_engine_takes_questions_like_this_ones() {
     assert_eq!((status, code(&said)), (409, "not_local"));
 
     // A call has its engine: the next model takes the question.
-    near.answers(|_| Reply { status: 503, body: json!({ "error": "busy" }), after: Duration::ZERO });
+    near.answers(|_| Reply { status: 503, body: json!({ "error": { "code": "busy" } }), after: Duration::ZERO });
     let (_, said) = app.decide(&run, question("two", "blue", 0)).await;
     assert_eq!(said["model"]["answered"], LOCAL, "{said}");
     let (_, seen) = w.owner("GET", &format!("/api/ai/orchestration/runs/{run}"), Value::Null).await;
     assert!(seen.to_string().contains("the worker's engine is taken by something that comes first"), "{seen}");
+
+    // Both taken: they are gone back to for as long as the question may wait, with a pause between, and no longer.
+    let busy = || Reply { status: 503, body: json!({ "error": { "code": "busy" } }), after: Duration::ZERO };
+    w.engine.answers(move |_| busy());
+    let (before, began) = (near.count(), std::time::Instant::now());
+    let (_, said) = app.decide(&run, with(question("two", "blue", 0), json!({ "requestId": "both", "queueSeconds": 1 }))).await;
+    assert_eq!((&said["status"], code(&said)), (&json!("failed"), "busy"), "{said}");
+    assert!(began.elapsed() < Duration::from_secs(5) && (2..40).contains(&(near.count() - before)), "{:?}, asked {} times", began.elapsed(), near.count() - before);
+    let (_, seen) = w.owner("GET", &format!("/api/ai/orchestration/runs/{run}"), Value::Null).await;
+    assert_eq!(seen["decisions"].as_array().unwrap().last().unwrap()["passed"].as_array().map(Vec::len), Some(2), "each is told of once: {seen}");
+    w.engine.answers(|_| says(LOCAL, r#"{"action":"wait"}"#));
+    let asked_before = near.count();
 
     // Switched off, it is passed over too, and the page says why.
     near.answers(|_| says(NEAR, r#"{"action":"wait"}"#));
@@ -991,7 +1045,7 @@ async fn a_paired_computers_engine_takes_questions_like_this_ones() {
     let (_, said) = app.decide(&run, question("three", "blue", 0)).await;
     assert_eq!(said["model"]["answered"], LOCAL, "{said}");
     let shown = choice(w.owner("GET", "/api/ai/orchestration?choices=true", Value::Null).await.1);
-    assert_eq!((&shown["available"], &shown["why"], near.count()), (&json!(false), &json!("the worker does not answer"), 2), "{shown}");
+    assert_eq!((&shown["available"], &shown["why"], near.count()), (&json!(false), &json!("the worker does not answer"), asked_before), "{shown}");
     NETWORK.with(|n| *n.borrow_mut() = None);
 }
 
@@ -1077,7 +1131,7 @@ async fn a_server_is_found_at_whichever_address_of_its_name_it_listens() {
 async fn what_runs_on_one_computer_takes_turns() {
     use crate::network::store::Role;
     use crate::network::tests::{node, pair};
-    let at = |base: &str| super::work::lane_of(&super::binding::Way { provider: "mine".into(), provider_name: "Mine".into(), model: "m".into(), base_url: base.into(), destination: super::binding::Destination::Network { host: "x".into() } }).0;
+    let at = |base: &str| super::call::lane_of(&super::binding::Way { provider: "mine".into(), provider_name: "Mine".into(), model: "m".into(), base_url: base.into(), destination: super::binding::Destination::Network { host: "x".into() } }).0;
     assert_eq!(at("http://192.168.77.5:11434/v1"), at("http://192.168.77.5:1234/v1"));
     assert_ne!(at("http://192.168.77.5:11434/v1"), at("http://192.168.77.6:11434/v1"));
     // This computer by its address on the network, and (as these two "computers" are one) a paired one by its own.
@@ -1235,7 +1289,7 @@ async fn an_app_that_is_put_out_asks_nothing_more_in_a_run_another_session_goes_
     let w = world().await;
     let old = w.duel(1.0).await;
     let run = old.opens().await;
-    w.cloud.answers(|_| says(HOSTED, r#"{"action":"wait","arguments":{}}"#).after(Duration::from_millis(300)));
+    w.cloud.answers(|_| says(HOSTED, r#"{"action":"wait","arguments":{}}"#).after(Duration::from_secs(3)));
     for i in 0..6 {
         assert_eq!(old.call("POST", &format!("/runs/{run}/decisions"), question(&format!("s{i}"), "blue", 0)).await.0, 200);
     }
@@ -1440,12 +1494,18 @@ async fn a_program_that_speaks_openais_chat_is_answered_by_the_agents_model_with
 
 #[test]
 fn money_is_exact_and_rounds_against_the_app() {
-    let price = |input, output| money::Price { provider: String::new(), base_url: String::new(), model: String::new(), input: money::Price::per_million(input).unwrap(), output: money::Price::per_million(output).unwrap(), version: 1, set_ms: 0 };
-    assert_eq!(price(3.0, 15.0).cost(1_000_000, 1_000_000), 18 * money::DOLLAR);
-    assert_eq!(price(0.0375, 0.15).cost(1, 0), 38, "37.5 billionths, rounded up");
-    assert_eq!(price(10_000.0, 10_000.0).cost(u64::MAX, u64::MAX), u64::MAX);
+    use money::{Amount, Rate};
+    let at = |rate: Rate| money::Price { provider: String::new(), base_url: String::new(), model: String::new(), rate, version: 1, set_ms: 0 };
+    let price = |input, output| at(Rate::tokens(input, output).unwrap());
+    assert_eq!(price(3.0, 15.0).cost(Amount::Tokens(1_000_000, 1_000_000)), 18 * money::DOLLAR);
+    assert_eq!(price(0.0375, 0.15).cost(Amount::Tokens(1, 0)), 38, "37.5 billionths, rounded up");
+    assert_eq!(price(10_000.0, 10_000.0).cost(Amount::Tokens(u64::MAX, u64::MAX)), u64::MAX);
+    assert_eq!(at(Rate::picture(0.04).unwrap()).cost(Amount::Pictures(3)), 120_000_000);
+    // A price as it was kept before there were any for pictures is read as one for tokens.
+    let kept: money::Price = serde_json::from_value(json!({ "provider": "p", "model": "m", "input": 5, "output": 7, "version": 2, "setMs": 3 })).unwrap();
+    assert_eq!(kept.rate, Rate::Tokens { input: 5, output: 7 });
     for odd in [f64::NAN, f64::INFINITY, -1.0, 1e9] {
-        assert!(money::from_usd(odd, money::MAX_CEILING_USD).is_none() && money::Price::per_million(odd).is_none(), "{odd}");
+        assert!(money::from_usd(odd, money::MAX_CEILING_USD).is_none() && Rate::tokens(odd, 1.0).is_none() && Rate::picture(odd).is_none(), "{odd}");
     }
     assert!(money::most_tokens(&[json!({ "role": "user", "content": "日本語" })]) >= 9);
 }
@@ -1505,11 +1565,445 @@ async fn runs_take_turns_and_a_turn_nobody_waits_for_is_passed_on() {
     tokio::time::timeout(Duration::from_secs(1), lanes.enter("engine", 1, "after")).await.expect("free, and still standing");
 }
 
-/// A model that plays along: the first action it is allowed, with the values it may have in turn.
+/// The bytes at `path`, and their type.
+async fn fetched(app: &Router, path: &str, token: &str, origin: Option<&str>) -> (u16, String, Vec<u8>) {
+    let mut request = Request::builder().uri(path).header("authorization", format!("Bearer {token}"));
+    if let Some(origin) = origin {
+        request = request.header("origin", origin);
+    }
+    let r = app.clone().oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+    let kind = r.headers().get("content-type").and_then(|t| t.to_str().ok()).unwrap_or("").to_string();
+    (r.status().as_u16(), kind, axum::body::to_bytes(r.into_body(), 1 << 24).await.unwrap().to_vec())
+}
+
+/// An app with an agent that makes pictures, one that changes them and one that answers questions; and its run.
+async fn studio(w: &World, cloud: bool, ceiling: f64) -> (Client, String) {
+    let agents = json!([{ "id": "painter", "wants": { "work": "picture" } }, { "id": "retoucher", "wants": { "work": "edit" } }, { "id": "judge" }]);
+    let ask = w.asks(json!({ "schemaVersion": 1, "app": { "id": "studio", "name": "Studio" }, "purpose": "Pictures.", "agents": agents })).await;
+    let (status, said) = w.owner("POST", &format!("/api/ai/orchestration/requests/{ask}/approve"), approval(json!({}), cloud, ceiling)).await;
+    assert_eq!(status, 204, "{said}");
+    let (_, said) = send(&w.app, "GET", &format!("/api/orchestration/requests/{ask}"), None, Some(PAGE), Value::Null).await;
+    let app = Client { app: w.app.clone(), token: said["token"].as_str().unwrap().into(), origin: Some(PAGE) };
+    let run = app.open(json!({ "requestId": "one", "appId": "studio", "schemaVersion": 1, "agents": [{ "id": "painter", "instructions": "In ink." }, { "id": "retoucher" }, { "id": "judge" }] })).await;
+    (app, run)
+}
+
+impl Client {
+    async fn pictures(&self, run: &str, body: Value) -> (u16, Value) {
+        self.call("POST", &format!("/runs/{run}/pictures?waitSeconds=20"), body).await
+    }
+    /// How `request` stands once it is over.
+    async fn over(&self, run: &str, request: &str) -> Value {
+        for _ in 0..3 {
+            let (_, d) = self.call("GET", &format!("/runs/{run}/decisions/{request}?waitSeconds=20"), Value::Null).await;
+            if d["status"] != "queued" && d["status"] != "running" {
+                return d;
+            }
+        }
+        panic!("{request} goes on and on")
+    }
+}
+
+#[tokio::test]
+async fn a_picture_is_made_then_changed_and_then_looked_at() {
+    let w = world().await;
+    let (first, second) = (a_picture(12, 8), a_picture(6, 4));
+    let (a, b) = (first.clone(), second.clone());
+    w.engine.answers(move |body| match body["route"].as_str() {
+        Some("/v1/images/generations") => paints(std::slice::from_ref(&a)),
+        Some("/v1/images/edits") => paints(std::slice::from_ref(&b)),
+        _ => says(LOCAL, r#"{"action":"hit","arguments":{"target":"left"}}"#),
+    });
+    let (app, run) = studio(&w, false, 0.0).await;
+    let wish = json!({ "requestId": "p1", "agentId": "painter", "prompt": "a cat", "size": "1024x1024" });
+    let (status, made) = app.pictures(&run, wish.clone()).await;
+    assert_eq!((status, &made["status"], &made["model"]["answered"], &made["settlement"]), (200, &json!("decided"), &json!(PAINTER), &json!("free")), "{made}");
+    let picture = made["pictures"][0].clone();
+    assert_eq!((&picture["type"], &picture["width"], &picture["height"], &picture["bytes"]), (&json!("image/png"), &json!(12), &json!(8), &json!(first.len())), "{made}");
+    assert!(made.get("action").is_none() && made.get("arguments").is_none(), "{made}");
+    let asked = w.engine.asked.lock().unwrap()[0].clone();
+    assert_eq!((&asked["prompt"], &asked["size"], &asked["incognito"], asked.get("model")), (&json!("In ink.\n\na cat"), &json!("1024x1024"), &json!(true), Some(&json!(PAINTER))), "{asked}");
+    // Asked for again it is the same one, and another wish needs another name.
+    assert_eq!((app.pictures(&run, wish.clone()).await.1, w.engine.count()), (made.clone(), 1));
+    assert_eq!(code(&app.pictures(&run, with(wish, json!({ "prompt": "a dog" }))).await.1), "request_reused");
+
+    // Its bytes are the app's alone: no other app's, and not the owner's to look at.
+    let id = picture["id"].as_str().unwrap().to_string();
+    let at = format!("/api/orchestration/runs/{run}/pictures/{id}");
+    assert_eq!(fetched(&w.app, &at, &app.token, Some(PAGE)).await, (200, "image/png".into(), first.clone()));
+    assert_eq!(app.call("GET", &format!("/runs/{run}/pictures/{id}?as=url"), Value::Null).await.1["url"], json!(pictures::as_url("image/png", &first)));
+    let (other, own) = studio(&w, false, 0.0).await;
+    assert_eq!(fetched(&w.app, &at, &other.token, Some(PAGE)).await.0, 404);
+    assert_eq!(other.call("GET", &format!("/runs/{own}/pictures/{id}"), Value::Null).await.0, 404);
+    assert_eq!(code(&other.pictures(&own, json!({ "requestId": "p", "agentId": "retoucher", "prompt": "x", "images": [id] })).await.1), "not_found");
+    assert_eq!(w.owner("GET", &format!("/api/ai/orchestration/runs/{run}/pictures/{id}"), Value::Null).await.0, 404);
+
+    // Changed, by its id; and both looked at, one by its id and one the app sends.
+    let (_, changed) = app.pictures(&run, json!({ "requestId": "p2", "agentId": "retoucher", "prompt": "make it blue", "images": [id] })).await;
+    assert_eq!((&changed["status"], &changed["pictures"][0]["width"]), (&json!("decided"), &json!(6)), "{changed}");
+    let url = pictures::as_url("image/png", &first);
+    assert_eq!(w.engine.asked.lock().unwrap()[1]["images"], json!([{ "image_url": url }]));
+    let sent = pictures::as_url("image/jpeg", &second);
+    let (_, d) = app.decide(&run, with(question("one", "judge", 0), json!({ "images": [id, sent] }))).await;
+    assert_eq!(d["action"], "hit", "{d}");
+    let asked = w.engine.asked.lock().unwrap()[2].clone();
+    let shown = asked["messages"].as_array().unwrap().last().unwrap()["content"].clone();
+    assert_eq!((shown[0]["type"].as_str(), &shown[1]["image_url"]["url"], &shown[2]["image_url"]["url"]), (Some("text"), &json!(url), &json!(pictures::as_url("image/png", &second))), "what it says it is counts for nothing: {shown}");
+    // Its next question tells it that there were pictures, and shows none of them again.
+    app.commit(&run, "one-judge", 1, "h").await;
+    app.decide(&run, question("two", "judge", 1)).await;
+    let asked = w.engine.asked.lock().unwrap()[3].to_string();
+    assert!(asked.contains(r#"\"picturesShown\":2"#) && !asked.contains("base64"), "{asked}");
+    assert!(!std::fs::read_to_string(w.core.run_path(&run).unwrap()).unwrap().contains("base64"), "the record holds none of them");
+
+    // Each agent does what it was let in for.
+    for (body, why) in [
+        (json!({ "requestId": "n1", "agentId": "judge", "prompt": "a cat" }), "agent_not_approved"),
+        (json!({ "requestId": "n2", "agentId": "retoucher", "prompt": "a cat" }), "invalid_request"),
+        (json!({ "requestId": "n3", "agentId": "painter", "prompt": " " }), "invalid_request"),
+        (json!({ "requestId": "n4", "agentId": "painter", "prompt": "a cat", "size": "big" }), "invalid_request"),
+        (json!({ "requestId": "n5", "agentId": "painter", "prompt": "a cat", "count": 9 }), "invalid_request"),
+        (json!({ "requestId": "n6", "agentId": "retoucher", "prompt": "a cat", "images": ["https://example.com/a.png"] }), "invalid_request"),
+        (json!({ "requestId": "n7", "agentId": "retoucher", "prompt": "a cat", "images": ["data:image/png;base64,PHN2Zz4="] }), "invalid_request"),
+    ] {
+        assert_eq!(code(&app.pictures(&run, body.clone()).await.1), why, "{body}");
+    }
+    assert_eq!(code(&app.decide(&run, question("three", "painter", 1)).await.1), "agent_not_approved");
+    // Forgotten with its run.
+    let file = w.core.dir.as_ref().unwrap().join("pictures").join(&id);
+    assert!(file.is_file());
+    app.call("POST", "/session/end", json!({})).await;
+    let (status, said) = w.owner("DELETE", &format!("/api/ai/orchestration/runs/{run}"), Value::Null).await;
+    assert_eq!((status, file.is_file()), (204, false), "{said}");
+}
+
+#[tokio::test]
+async fn a_companys_pictures_are_paid_for_by_the_piece_and_only_with_a_price() {
+    let w = world().await;
+    let one = a_picture(4, 4);
+    let png = one.clone();
+    w.cloud.answers(move |body| paints(&vec![png.clone(); body["n"].as_u64().unwrap_or(1) as usize]));
+    let painters = json!([{ "provider": "company", "model": "art-1" }]);
+    w.price("art-1", 1.0, 2.0).await;
+    assert_eq!(code(&order(&w, "picture", painters.clone()).await.1), "price_missing", "its price for words is none for pictures");
+    let priced = |usd: f64| w.owner("POST", "/api/ai/orchestration/prices", json!({ "provider": "company", "model": "art-1", "pictureUsd": usd }));
+    assert_eq!(priced(0.04).await.0, 204);
+    let (_, all) = w.owner("GET", "/api/ai/orchestration", Value::Null).await;
+    assert_eq!(all["prices"].as_array().unwrap().iter().map(|p| (p["inputUsd"].as_f64(), p["pictureUsd"].as_f64())).collect::<Vec<_>>(), [(Some(1.0), None), (None, Some(0.04))], "{all}");
+    assert_eq!(order(&w, "picture", painters).await.0, 204);
+
+    let (app, run) = studio(&w, true, 0.1).await;
+    let (_, d) = app.pictures(&run, json!({ "requestId": "p1", "agentId": "painter", "prompt": "a cat", "count": 2 })).await;
+    assert_eq!((d["pictures"].as_array().map(Vec::len), d["costUsd"].as_f64(), &d["settlement"]), (Some(2), Some(0.08), &json!("settled")), "{d}");
+    let (status, said) = app.pictures(&run, json!({ "requestId": "p2", "agentId": "painter", "prompt": "a cat" })).await;
+    assert_eq!((status, code(&said), w.cloud.count()), (402, "over_budget", 1), "{said}");
+
+    // Changing one goes the same way, as a form; what was lost on its way back may have been charged.
+    let (app, run) = studio(&w, true, 0.1).await;
+    let (_, d) = app.pictures(&run, json!({ "requestId": "e1", "agentId": "retoucher", "prompt": "bluer", "images": [pictures::as_url("image/png", &one)] })).await;
+    assert_eq!((&d["status"], d["costUsd"].as_f64()), (&json!("decided"), Some(0.04)), "{d}");
+    let form = w.cloud.asked.lock().unwrap()[1]["form"].as_str().unwrap().to_string();
+    assert!(form.contains("name=\"image\"; filename=\"picture-1.png\"") && form.contains("name=\"model\"\r\n\r\nart-1\r\n"), "{form}");
+    w.cloud.answers(|_| Reply { status: 200, body: json!({ "data": [] }), after: Duration::ZERO });
+    let (_, d) = app.pictures(&run, json!({ "requestId": "p1", "agentId": "painter", "prompt": "a cat" })).await;
+    assert_eq!((code(&d), &d["settlement"], d["heldUsd"].as_f64()), ("answer_lost", &json!("uncertain"), Some(0.04)), "{d}");
+    // Without the owner's word, nothing goes to a company, for pictures no more than for words.
+    let ask = w.asks(json!({ "schemaVersion": 1, "app": { "id": "studio" }, "agents": [{ "id": "painter", "wants": { "work": "picture" } }] })).await;
+    let (status, said) = w.owner("POST", &format!("/api/ai/orchestration/requests/{ask}/approve"), approval(json!({}), false, 1.0)).await;
+    assert_eq!((status, code(&said)), (409, "model_unavailable"), "{said}");
+}
+
+/// A question with a picture goes to a model that sees; one that says it cannot is passed over.
+#[tokio::test]
+async fn a_model_that_cannot_see_is_shown_no_picture() {
+    let w = world().await;
+    w.price(HOSTED, 1.0, 2.0).await;
+    w.engine.has.lock().unwrap()["models"]["llm"][0]["vision"] = json!(false);
+    let picture = json!({ "images": [pictures::as_url("image/png", &a_picture(512, 512))] });
+    let (app, run) = studio(&w, true, 1.0).await;
+    let (_, d) = app.decide(&run, with(question("one", "judge", 0), picture.clone())).await;
+    assert_eq!((code(&d), w.engine.count()), ("model_unavailable", 0), "{d}");
+    let (_, seen) = w.owner("GET", &format!("/api/ai/orchestration/runs/{run}"), Value::Null).await;
+    assert!(seen.to_string().contains("small-local cannot look at pictures"), "{seen}");
+    // The owner has a model for pictures: they go there, and words where they went before.
+    assert_eq!(order(&w, "look", json!([company_agent()])).await.0, 204);
+    let (_, d) = app.decide(&run, with(question("two", "judge", 0), picture)).await;
+    assert_eq!((&d["model"]["answered"], w.cloud.count()), (&json!(HOSTED), 1), "{d}");
+    let (_, d) = app.decide(&run, question("three", "judge", 0)).await;
+    assert_eq!(d["model"]["answered"], LOCAL, "{d}");
+    // What a picture may come to is held with the words.
+    assert!(money::picture_tokens((512, 512)) == 2_524);
+    let (_, all) = w.owner("GET", "/api/ai/orchestration?choices=true", Value::Null).await;
+    let works = &all["choices"][0]["works"];
+    assert_eq!((&works["look"]["available"], &works["picture"]["model"], &works["edit"]["model"]), (&json!(false), &json!(PAINTER), &json!(PAINTER)), "{works}");
+}
+
+#[tokio::test]
+async fn jobs_queue_and_are_done_one_after_another_and_the_owner_can_take_one_out() {
+    let w = world().await;
+    let png = a_picture(4, 4);
+    w.engine.answers(move |_| paints(std::slice::from_ref(&png)).after(Duration::from_millis(250)));
+    let (app, run) = studio(&w, false, 0.0).await;
+    let wish = |i: usize| json!({ "requestId": format!("p{i}"), "agentId": "painter", "prompt": format!("cat {i}") });
+    for i in 1..=5 {
+        assert_eq!(app.call("POST", &format!("/runs/{run}/pictures"), wish(i)).await.0, 200);
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (_, all) = w.owner("GET", "/api/ai/orchestration", Value::Null).await;
+    let line = |of: &str| all[of].as_array().unwrap().iter().map(|j| (j["requestId"].as_str().unwrap().to_string(), j["status"].as_str().unwrap().to_string(), j["queue"]["ahead"].as_u64())).collect::<Vec<_>>();
+    let waits = |i: usize, ahead| (format!("p{i}"), "queued".to_string(), Some(ahead));
+    assert_eq!(line("queue"), [("p1".into(), "running".into(), None), waits(2, 1), waits(3, 2), waits(4, 3), waits(5, 4)], "{all}");
+    assert_eq!((&all["queue"][0]["work"], &all["queue"][0]["agent"], &all["queue"][0]["app"]["name"], &all["queue"][0]["model"]), (&json!("picture"), &json!("painter"), &json!("Studio"), &json!(PAINTER)), "{all}");
+    assert_eq!(app.is(&run).await["decisions"][3]["queue"]["ahead"], json!(3), "its app sees it too");
+    // The owner takes one out, and the app another: the rest are done, each in its turn.
+    assert_eq!(w.owner("DELETE", &format!("/api/ai/orchestration/queue/{run}/p2"), Value::Null).await.0, 204);
+    assert_eq!(app.call("POST", &format!("/runs/{run}/decisions/p4/cancel"), json!({})).await.1["status"], "cancelled");
+    for i in [1, 3, 5] {
+        assert_eq!(app.over(&run, &format!("p{i}")).await["status"], "decided");
+    }
+    let prompts = w.engine.asked.lock().unwrap().iter().map(|b| b["prompt"].as_str().unwrap().replace("In ink.\n\n", "")).collect::<Vec<_>>();
+    assert_eq!((prompts, w.engine.at_once.lock().unwrap().1), (vec!["cat 1".to_string(), "cat 3".into(), "cat 5".into()], 1));
+    let (_, all) = w.owner("GET", "/api/ai/orchestration", Value::Null).await;
+    assert_eq!(all["queue"], json!([]));
+    let recent = all["recent"].as_array().unwrap().iter().map(|j| j["requestId"].as_str().unwrap()).collect::<Vec<_>>();
+    assert_eq!(recent, ["p5", "p3", "p1", "p4", "p2"], "{all}");
+    assert_eq!(std::fs::read_dir(w.core.dir.as_ref().unwrap().join("jobs")).unwrap().count(), 0, "nothing is kept of what is over");
+}
+
+/// One that is stopped the moment it was asked leaves nothing behind; and one whose end cannot be written down has ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_that_is_stopped_at_once_leaves_nothing_behind() {
+    let w = world().await;
+    w.engine.answers(|_| paints(&[]).after(Duration::from_secs(60)));
+    let (app, run) = studio(&w, false, 0.0).await;
+    let picture = pictures::as_url("image/png", &a_picture(400, 400));
+    let wish = |i: usize| json!({ "requestId": format!("p{i}"), "agentId": "retoucher", "prompt": "bluer", "images": [picture] });
+    for i in 0..12 {
+        app.call("POST", &format!("/runs/{run}/pictures"), wish(i)).await;
+        assert_eq!(app.call("POST", &format!("/runs/{run}/decisions/p{i}/cancel"), json!({})).await.1["status"], "cancelled");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let jobs = w.core.dir.as_ref().unwrap().join("jobs");
+    assert_eq!(std::fs::read_dir(&jobs).map_or(0, |all| all.count()), 0);
+    assert_eq!(w.core.lock().queue.weights(""), (0, 0));
+
+    app.call("POST", &format!("/runs/{run}/pictures"), wish(20)).await;
+    std::fs::remove_file(w.core.run_path(&run).unwrap()).unwrap();
+    let (status, said) = app.call("POST", &format!("/runs/{run}/decisions/p20/cancel"), json!({})).await;
+    assert_eq!((status, code(&said)), (500, "not_kept"), "{said}");
+    let d = app.over(&run, "p20").await;
+    assert_eq!((&d["status"], &d["settlement"]), (&json!("failed"), &json!("free")), "{d}");
+}
+
+/// The first in the line waits for an engine that has a call: closed meanwhile, OAIY goes on with that one too.
+#[tokio::test]
+async fn a_question_that_waits_for_a_busy_engine_outlives_a_restart() {
+    let w = world().await;
+    w.engine.answers(|_| Reply { status: 503, body: json!({ "error": { "code": "busy" } }), after: Duration::ZERO });
+    let app = w.duel(1.0).await;
+    let run = app.opens().await;
+    app.call("POST", &format!("/runs/{run}/decisions"), question("one", "red", 0)).await;
+    for _ in 0..200 {
+        let (_, all) = w.owner("GET", "/api/ai/orchestration", Value::Null).await;
+        if all["queue"][0]["queue"]["paused"] == json!(true) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    w.core.lock().queue.close();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (router, core) = w.restarted();
+    w.engine.answers(|_| says(LOCAL, r#"{"action":"wait"}"#));
+    core.go_on(&w.ai);
+    let d = Client { app: router, ..app }.over(&run, "one-red").await;
+    assert_eq!((&d["status"], &d["action"]), (&json!("decided"), &json!("wait")), "{d}");
+}
+
+/// A plain call whose caller is gone is taken back, unless it can be asked for again by its name.
+#[tokio::test]
+async fn a_plain_call_nobody_waits_for_any_more_is_taken_back() {
+    let w = world().await;
+    w.engine.answers(|_| says(LOCAL, "Hello.").after(Duration::from_millis(400)));
+    let app = w.duel(1.0).await;
+    let hung_up = |named: Option<&'static str>| {
+        let mut request = Request::post("/api/orchestration/v1/chat/completions").header("authorization", format!("Bearer {}", app.token)).header("origin", PAGE);
+        if let Some(name) = named {
+            request = request.header("idempotency-key", name);
+        }
+        let body = json!({ "model": "red", "messages": [{ "role": "user", "content": "Hi" }] }).to_string();
+        tokio::time::timeout(Duration::from_millis(100), w.app.clone().oneshot(request.header("content-type", "application/json").body(Body::from(body)).unwrap()))
+    };
+    assert!(hung_up(None).await.is_err() && hung_up(Some("mine")).await.is_err());
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let (_, all) = w.owner("GET", "/api/ai/orchestration", Value::Null).await;
+    let became = all["recent"].as_array().unwrap().iter().map(|j| (j["requestId"] == "mine", j["status"].as_str().unwrap())).collect::<Vec<_>>();
+    assert_eq!((became, &all["queue"]), (vec![(true, "decided"), (false, "cancelled")], &json!([])), "{all}");
+}
+
+/// Two programs on one folder would send what waits there twice: the second leaves it alone.
+#[test]
+fn only_one_oaiy_at_a_time_has_what_is_kept() {
+    let dir = TempDir::new("orchestrate");
+    let first = Core::open_alone(&dir.0, Duration::ZERO);
+    let second = Core::open_alone(&dir.0, Duration::ZERO);
+    assert_eq!((first.dir.is_some(), second.dir.is_some()), (true, false));
+    drop(first);
+    assert!(Core::open_alone(&dir.0, Duration::ZERO).dir.is_some());
+}
+
+/// How long an answer may take is counted from its turn, and how long it may wait for that is another matter.
+#[tokio::test]
+async fn waiting_for_a_turn_is_not_being_late() {
+    let w = world().await;
+    w.engine.answers(|_| says(LOCAL, r#"{"action":"wait"}"#).after(Duration::from_millis(600)));
+    let app = w.duel(1.0).await;
+    let run = app.opens().await;
+    let ask = |i: usize, more: Value| {
+        let (app, run) = (app.clone(), run.clone());
+        async move { app.decide(&run, with(question(&format!("s{i}"), "red", 0), more)).await }
+    };
+    let a_second = || json!({ "timeoutSeconds": 1 });
+    let said = futures_util::future::join_all([ask(0, a_second()), ask(1, a_second()), ask(2, a_second()), ask(3, json!({ "queueSeconds": 1 }))]).await;
+    let ends = said.iter().map(|(_, d)| d["status"].as_str().unwrap()).collect::<Vec<_>>();
+    assert_eq!(ends, ["decided", "decided", "decided", "failed"], "{said:?}");
+    assert_eq!((code(&said[3].1), w.engine.count()), ("timeout", 3));
+    assert_eq!(app.decide(&run, with(question("odd", "red", 0), json!({ "queueSeconds": 0 }))).await.0, 400);
+}
+
+/// An engine that is taken is waited for; one that says something is wrong is asked a few times and no more.
+#[tokio::test]
+async fn a_model_that_will_not_load_does_not_hold_the_queue() {
+    let w = world().await;
+    w.engine.answers(|_| Reply { status: 503, body: json!({ "error": { "message": "not enough memory", "code": "unavailable" } }), after: Duration::ZERO });
+    let app = w.duel(1.0).await;
+    let run = app.opens().await;
+    let (_, d) = app.decide(&run, question("one", "red", 0)).await;
+    assert_eq!((code(&d), w.engine.count()), ("model_unavailable", 5), "{d}");
+    let (_, seen) = w.owner("GET", &format!("/api/ai/orchestration/runs/{run}"), Value::Null).await;
+    assert!(seen.to_string().contains("not enough memory") && !d.to_string().contains("not enough memory"), "the owner is told why: {seen}");
+}
+
+/// Closed while jobs wait, OAIY does them once it is open again; and none that may have been paid for is sent twice.
+#[tokio::test]
+async fn what_waits_when_oaiy_is_closed_is_done_when_it_is_open_again() {
+    let w = world().await;
+    let priced = json!({ "provider": "company", "model": "art-1", "pictureUsd": 0.04 });
+    assert_eq!(w.owner("POST", "/api/ai/orchestration/prices", priced).await.0, 204);
+    let late = |_: &Value| paints(&[]).after(Duration::from_secs(60));
+    w.engine.answers(late);
+    w.cloud.answers(late);
+    let (app, run) = studio(&w, true, 1.0).await;
+    let wish = |i: usize| json!({ "requestId": format!("p{i}"), "agentId": "painter", "prompt": format!("cat {i}") });
+    for i in 1..=3 {
+        app.call("POST", &format!("/runs/{run}/pictures"), wish(i)).await;
+    }
+    assert_eq!(order(&w, "edit", json!([{ "provider": "company", "model": "art-1" }])).await.0, 204);
+    app.call("POST", &format!("/runs/{run}/pictures"), json!({ "requestId": "paid", "agentId": "retoucher", "prompt": "bluer", "images": [pictures::as_url("image/png", &a_picture(4, 4))] })).await;
+    for _ in 0..100 {
+        if w.engine.count() + w.cloud.count() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (router, core) = w.restarted();
+    let png = a_picture(4, 4);
+    w.engine.answers(move |_| paints(std::slice::from_ref(&png)));
+    let app = Client { app: router, ..app };
+    let states = |whole: &Value| whole["decisions"].as_array().unwrap().iter().map(|d| (d["requestId"].as_str().unwrap().to_string(), d["status"].as_str().unwrap().to_string())).collect::<Vec<_>>();
+    let is = |name: &str, status: &str| (name.to_string(), status.to_string());
+    assert_eq!(states(&app.is(&run).await), [is("p1", "queued"), is("p2", "queued"), is("p3", "queued"), is("paid", "failed")]);
+    core.go_on(&w.ai);
+    for i in 1..=3 {
+        let d = app.over(&run, &format!("p{i}")).await;
+        assert_eq!((&d["status"], d["pictures"].as_array().map(Vec::len)), (&json!("decided"), Some(1)), "{d}");
+    }
+    let paid = app.over(&run, "paid").await;
+    assert_eq!((code(&paid), &paid["settlement"], w.cloud.count()), ("interrupted", &json!("uncertain"), 1), "{paid}");
+    // Asked for once more it is the same as before, and once more closed and opened nothing is left to do.
+    assert_eq!(app.pictures(&run, wish(2)).await.1["status"], "decided");
+    assert_eq!((w.engine.count(), w.restarted().1.lock().queue.waited.len()), (4, 0), "the first was begun twice, the others once");
+}
+
+#[tokio::test]
+async fn a_program_that_speaks_openais_makes_pictures_and_shows_them() {
+    let w = world().await;
+    let png = a_picture(4, 4);
+    let made = png.clone();
+    w.engine.answers(move |body| if body.get("route").is_some() { paints(std::slice::from_ref(&made)) } else { says(LOCAL, "A cat.") });
+    let (app, _) = studio(&w, false, 0.0).await;
+    let (status, said) = app.call("POST", "/v1/images/generations", json!({ "model": "painter", "prompt": "a cat", "n": 1, "size": "auto", "response_format": "b64_json" })).await;
+    assert_eq!((status, &said["data"], &said["model"]), (200, &json!([{ "b64_json": pictures::in_base64(&png) }]), &json!(PAINTER)), "{said}");
+    let url = pictures::as_url("image/png", &png);
+    let (status, said) = app.call("POST", "/v1/images/edits", json!({ "model": "retoucher", "prompt": "bluer", "images": [{ "image_url": url }] })).await;
+    assert_eq!((status, said["data"].as_array().map(Vec::len)), (200, Some(1)), "{said}");
+    assert_eq!(app.call("POST", "/v1/images/edits", json!({ "model": "retoucher", "prompt": "bluer" })).await.0, 400);
+    let chat = |parts: Value| json!({ "model": "judge", "messages": [{ "role": "user", "content": parts }] });
+    let (status, said) = app.call("POST", "/v1/chat/completions", chat(json!([{ "type": "text", "text": "What is it?" }, { "type": "image_url", "image_url": { "url": url } }]))).await;
+    assert_eq!((status, &said["choices"][0]["message"]["content"]), (200, &json!("A cat.")), "{said}");
+    let asked = w.engine.asked.lock().unwrap().last().unwrap()["messages"][0]["content"].clone();
+    assert_eq!(asked, json!([{ "type": "text", "text": "What is it?" }, { "type": "image_url", "image_url": { "url": url } }]));
+    assert_eq!(app.call("POST", "/v1/chat/completions", chat(json!([{ "type": "image_url", "image_url": { "url": "https://example.com/a.png" } }]))).await.0, 400);
+    assert_eq!(code(&app.call("POST", "/v1/chat/completions", json!({ "model": "painter", "messages": [{ "role": "user", "content": "Hi" }] })).await.1), "agent_not_approved");
+}
+
+/// Every kind of work can be tried, more than once; and what was made for the owner is theirs to see.
+#[tokio::test]
+async fn the_owner_tries_pictures_too_as_often_as_they_like() {
+    let w = world().await;
+    let png = a_picture(4, 4);
+    let made = png.clone();
+    w.engine.answers(move |body| if body.get("route").is_some() { paints(std::slice::from_ref(&made)) } else { says(LOCAL, r#"{"action":"answer","arguments":{"text":"A square."}}"#) });
+    let ask = |body: Value| w.owner("POST", "/api/ai/orchestration/trial", body);
+    let over = |run: String| {
+        let w = &w;
+        async move {
+            for _ in 0..200 {
+                let (_, seen) = w.owner("GET", &format!("/api/ai/orchestration/runs/{run}"), Value::Null).await;
+                if seen["decisions"].as_array().unwrap().iter().all(|d| d["status"] == "decided") {
+                    return seen;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the try is never over")
+        }
+    };
+    let (status, said) = ask(json!({ "work": "picture", "question": "a cat", "size": "512x512", "models": [null], "times": 3 })).await;
+    assert_eq!(status, 200, "{said}");
+    let run = said["runId"].as_str().unwrap().to_string();
+    let seen = over(run.clone()).await;
+    assert_eq!((seen["decisions"].as_array().unwrap().len(), w.engine.at_once.lock().unwrap().1), (3, 1), "{seen}");
+    let asked = w.engine.asked.lock().unwrap()[0].clone();
+    assert_eq!((asked["prompt"].as_str(), asked["size"].as_str()), (Some("a cat"), Some("512x512")));
+    let id = seen["decisions"][2]["pictures"][0]["id"].as_str().unwrap();
+    assert_eq!(fetched(&w.app, &format!("/api/ai/orchestration/runs/{run}/pictures/{id}"), OWNER, Some(WINDOW)).await, (200, "image/png".into(), png.clone()));
+    let picture = json!([pictures::as_url("image/png", &png)]);
+    let (_, said) = ask(json!({ "work": "edit", "question": "bluer", "images": picture, "models": [engine_agent()] })).await;
+    over(said["runId"].as_str().unwrap().to_string()).await;
+    let (_, said) = ask(json!({ "work": "look", "question": "What is it?", "images": picture, "models": [null] })).await;
+    let seen = over(said["runId"].as_str().unwrap().to_string()).await;
+    assert_eq!(seen["decisions"][0]["arguments"]["text"], "A square.", "{seen}");
+    assert!(w.engine.asked.lock().unwrap().last().unwrap().to_string().contains("image_url"));
+    for wrong in [json!({ "work": "edit", "question": "bluer", "models": [null] }), json!({ "question": "Hi", "models": [null, null], "times": 5 }), json!({ "question": "Hi", "models": [null], "times": 0 }), json!({ "question": "Hi", "models": [null, null, null, null], "times": 1u64 << 62 })] {
+        assert_eq!(ask(wrong).await.0, 400);
+    }
+}
+
+/// A model that plays along: the first action it is allowed, with the values it may have in turn; and pictures of the size
+/// they are asked in, each of another colour.
 fn plays_along(model: &'static str, mut turn: usize, by: usize) -> impl FnMut(&Value) -> Reply + Send + 'static {
     move |body| {
         turn += by;
-        let asked = body.pointer("/messages").and_then(Value::as_array).and_then(|m| m.last()).and_then(|m| m["content"].as_str()).unwrap_or("");
+        if body.get("route").is_some() {
+            let size = body["size"].as_str().and_then(|s| s.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+            let (width, height) = size.unwrap_or((512, 512));
+            let mut png = Vec::new();
+            let color = |x: u32, y: u32| image::Rgb([(x * 200 / width) as u8 + 40, (y * 160 / height) as u8, (turn * 90 % 256) as u8]);
+            image::RgbImage::from_fn(width, height, color).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+            return paints(&[png]).after(Duration::from_millis(1_500));
+        }
+        let content = body.pointer("/messages").and_then(Value::as_array).and_then(|m| m.last()).map(|m| &m["content"]).unwrap_or(&Value::Null);
+        // (one with pictures has its words in a part of their own)
+        let asked = content.as_str().or_else(|| content.as_array()?.iter().find_map(|part| part["text"].as_str())).unwrap_or("");
         let now: Value = asked.lines().last().and_then(|l| serde_json::from_str(l).ok()).unwrap_or(Value::Null);
         let Some(action) = now.pointer("/allowedActions/0") else { return says(model, "Hello.") };
         let arguments = action["arguments"].as_object().into_iter().flatten().map(|(name, a)| {

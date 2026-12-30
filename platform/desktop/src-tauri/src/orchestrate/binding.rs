@@ -5,11 +5,13 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ai::gateway::{chat_told, models_told, ChatFailure, Told};
+use super::routing::Work;
+use crate::ai::gateway::{chat_told, models_told, ChatFailure, GatewayError, Told};
+use crate::ai::pictures::{for_engines, pictures_told, Made, Wanted};
 use crate::ai::providers::{AiProvider, Capability, Protocol};
 use crate::ai::routes::ENGINE_PROVIDER_ID;
 use crate::ai::AiState;
-use crate::network::{chat_told_by, lent_models, Lent, Network};
+use crate::network::{chat_told_by, lent_models, pictures_told_by, Lent, Network};
 
 /// How a paired computer's engine is named among the providers, before its node id. (No stored provider's id has a colon.)
 pub(super) const LENT: &str = "oaiy-network:";
@@ -152,10 +154,28 @@ impl Provider {
             Provider::Known(provider) => chat_told(provider, body, most, direct, false).await,
             Provider::Lent(node) => match network() {
                 Some(net) => chat_told_by(&net, node, &body, most).await,
-                None => Err(ChatFailure::NotSent(crate::ai::gateway::GatewayError::Upstream("OAIY Network is not on".into()))),
+                None => Err(no_network()),
             },
         }
     }
+
+    /// Have it make pictures, and wait for all of them.
+    pub async fn pictures(&self, wanted: &Wanted<'_>, direct: bool) -> Result<Made, ChatFailure> {
+        match self {
+            Provider::Known(provider) => pictures_told(provider, wanted, direct).await,
+            Provider::Lent(node) => match network() {
+                Some(net) => {
+                    let (path, body) = for_engines(wanted);
+                    pictures_told_by(&net, node, path, &body).await
+                }
+                None => Err(no_network()),
+            },
+        }
+    }
+}
+
+fn no_network() -> ChatFailure {
+    ChatFailure::NotSent(GatewayError::Upstream("OAIY Network is not on".into()))
 }
 
 fn yes() -> bool {
@@ -188,29 +208,53 @@ pub(super) fn set_up(ai: &AiState, id: &str) -> Result<AiProvider, String> {
     stored.filter(|p| p.supports(Capability::Chat)).ok_or_else(|| format!("there is no AI provider {id:?} for text"))
 }
 
-/// The provider of `way` and the model to ask it for now, or why it cannot be asked.
-pub(super) async fn look_up(ai: &AiState, way: &Way) -> Result<(Provider, String), String> {
+/// The model an OAIY's engines have chosen for `work`, by what they say they have (`has`, their discovery document), or why
+/// there is none. `whose` is what they are called.
+pub(super) fn chosen_for(work: Work, has: &Value, whose: &str) -> Result<String, String> {
+    let (kind, default, what) = match work {
+        Work::Picture => ("image", "image", "picture model"),
+        Work::Edit => ("image", "image_edit", "model that changes pictures"),
+        _ => ("llm", "llm", "language model"),
+    };
+    let chosen = match kind {
+        "llm" => crate::ai::routes::chosen_model(has),
+        _ => has.pointer(&format!("/defaults/{default}")).and_then(Value::as_str).unwrap_or("").to_string(),
+    };
+    if chosen.is_empty() {
+        return Err(format!("no {what} is chosen in {whose} Engines"));
+    }
+    let model = has.pointer(&format!("/models/{kind}")).and_then(Value::as_array).into_iter().flatten().find(|m| m.get("id").and_then(Value::as_str) == Some(chosen.as_str()));
+    let says = |what: &str| model.and_then(|m| m.get(what)).and_then(Value::as_bool);
+    if says("files_present") == Some(false) {
+        return Err(format!("the files of {chosen} are missing"));
+    }
+    if work == Work::Look && says("vision") == Some(false) {
+        return Err(format!("{chosen} cannot look at pictures"));
+    }
+    Ok(chosen)
+}
+
+/// The model a paired computer has for `work`, or why it cannot be asked.
+pub(super) fn lends(lent: &Lent, work: Work) -> Result<String, String> {
+    lent.off.clone().map_or_else(|| chosen_for(work, &lent.has, &format!("{}'s", lent.name)), Err)
+}
+
+/// The provider of `way` and the model to ask it for now for `work`, or why it cannot be asked.
+pub(super) async fn look_up(ai: &AiState, way: &Way, work: Work) -> Result<(Provider, String), String> {
     if let Some(node) = way.lender() {
         let lent = lent_by(node, &way.provider_name)?;
-        return match lent.why {
-            Some(why) => Err(why),
-            None => Ok((Provider::Lent(lent.node_id), lent.model)),
-        };
+        let model = lends(&lent, work)?;
+        return Ok((Provider::Lent(lent.node_id), model));
     }
     if way.is_engine() {
         let (gateway, discovery) = crate::ai::routes::engine_discovery(ai).await?;
-        let chosen = crate::ai::routes::chosen_model(&discovery);
-        if chosen.is_empty() {
-            return Err("no language model is chosen in OAIY's Engines".into());
-        }
-        let missing = discovery.pointer("/models/llm").and_then(Value::as_array).into_iter().flatten()
-            .any(|m| m.get("id").and_then(Value::as_str) == Some(chosen.as_str()) && m.get("files_present") == Some(&Value::Bool(false)));
-        if missing {
-            return Err(format!("the files of {chosen} are missing"));
-        }
+        let chosen = chosen_for(work, &discovery, "OAIY's")?;
         return Ok((Provider::Known(crate::ai::routes::engine_provider(gateway, chosen.clone())), chosen));
     }
     let provider = set_up(ai, &way.provider)?;
+    if work.is_pictures() {
+        makes_pictures(&provider)?;
+    }
     if !provider.enabled {
         return Err(format!("{} is switched off", provider.name));
     }
@@ -224,9 +268,22 @@ pub(super) async fn look_up(ai: &AiState, way: &Way) -> Result<(Provider, String
     Ok((Provider::Known(provider), way.model.clone()))
 }
 
-/// Whether `way` can be asked now, as far as can be told without asking it anything.
-pub(super) async fn offered(ai: &AiState, way: &Way) -> Result<(), String> {
-    match look_up(ai, way).await? {
+/// Whether `provider` has a way to be asked for pictures at all.
+pub(super) fn makes_pictures(provider: &AiProvider) -> Result<(), String> {
+    match provider.protocol {
+        Protocol::OpenAi => Ok(()),
+        Protocol::Anthropic => Err(format!("{} makes no pictures", provider.name)),
+    }
+}
+
+/// Whether `way` can be asked now for `work`, as far as can be told without asking it anything.
+pub(super) async fn offered(ai: &AiState, way: &Way, work: Work) -> Result<(), String> {
+    match look_up(ai, way, work).await? {
+        // (a company's list of models often leaves out those that make pictures: only whether it answers is looked at)
+        (Provider::Known(provider), _) if !way.is_engine() && work.is_pictures() => match tokio::time::timeout(LIST_WAIT, models_told(&provider)).await {
+            Ok(Err(ChatFailure::NotSent(_))) => Err(format!("{} could not be reached", provider.name)),
+            _ => Ok(()),
+        },
         (Provider::Known(provider), model) if !way.is_engine() => offers(&provider, &model).await,
         _ => Ok(()),
     }

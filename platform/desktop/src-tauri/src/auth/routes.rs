@@ -198,10 +198,15 @@ pub static ROUTES: &[Route] = &[
     public_new(Verb::Post, "/api/orchestration/runs/:id/cancel"),
     public_new(Verb::Post, "/api/orchestration/runs/:id/decisions"),
     public_new(Verb::Get, "/api/orchestration/runs/:id/decisions/:request"),
+    public_new(Verb::Post, "/api/orchestration/runs/:id/decisions/:request/cancel"),
+    public_new(Verb::Post, "/api/orchestration/runs/:id/pictures"),
+    public_new(Verb::Get, "/api/orchestration/runs/:id/pictures/:picture"),
     public_new(Verb::Post, "/api/orchestration/runs/:id/commits"),
     public_new(Verb::Get, "/api/orchestration/runs/:id/replay"),
     public_new(Verb::Get, "/api/orchestration/v1/models"),
     public_new(Verb::Post, "/api/orchestration/v1/chat/completions"),
+    public_new(Verb::Post, "/api/orchestration/v1/images/generations"),
+    public_new(Verb::Post, "/api/orchestration/v1/images/edits"),
     public_new(Verb::Get, "/api/auth/info"),
     public_new(Verb::Get, "/api/auth/session"),
     public_new(Verb::Post, "/api/auth/login"),
@@ -441,6 +446,7 @@ pub static ROUTES: &[Route] = &[
     // until they approve it.)
     scope(Verb::Get, "/api/ai/orchestration", "auth.read"),
     scope(Verb::Get, "/api/ai/orchestration/runs/:id", "auth.read"),
+    scope(Verb::Get, "/api/ai/orchestration/runs/:id/pictures/:picture", "auth.read"),
     scope(Verb::Post, "/api/ai/orchestration/requests", "agent.serve"),
     scope(Verb::Post, "/api/ai/orchestration/requests/:id/approve", "auth.manage"),
     scope(Verb::Post, "/api/ai/orchestration/routes", "auth.manage"),
@@ -448,6 +454,7 @@ pub static ROUTES: &[Route] = &[
     scope(Verb::Post, "/api/ai/orchestration/trial", "auth.manage"),
     scope(Verb::Post, "/api/ai/orchestration/requests/:id/deny", "auth.revoke"),
     scope(Verb::Delete, "/api/ai/orchestration/sessions/:id", "auth.revoke"),
+    scope(Verb::Delete, "/api/ai/orchestration/queue/:run/:request", "auth.revoke"),
     scope(Verb::Post, "/api/ai/orchestration/prices", "ai.admin"),
     scope(Verb::Post, "/api/ai/orchestration/charges/settle", "ai.admin"),
     scope(Verb::Delete, "/api/ai/orchestration/runs/:id", "auth.revoke"),
@@ -1119,10 +1126,15 @@ mod tests {
                 "POST /api/orchestration/runs/:id/cancel",
                 "POST /api/orchestration/runs/:id/decisions",
                 "GET /api/orchestration/runs/:id/decisions/:request",
+                "POST /api/orchestration/runs/:id/decisions/:request/cancel",
+                "POST /api/orchestration/runs/:id/pictures",
+                "GET /api/orchestration/runs/:id/pictures/:picture",
                 "POST /api/orchestration/runs/:id/commits",
                 "GET /api/orchestration/runs/:id/replay",
                 "GET /api/orchestration/v1/models",
                 "POST /api/orchestration/v1/chat/completions",
+                "POST /api/orchestration/v1/images/generations",
+                "POST /api/orchestration/v1/images/edits",
                 "GET /api/auth/info",
                 "GET /api/auth/session",
                 "POST /api/auth/login",
@@ -1225,11 +1237,11 @@ mod tests {
         // seven of the receptionist's transfers and messages).
         assert_eq!(
             want.len(),
-            161 + 41 + 60 - 1 + 4 + 7 + 8 + 3 + 6 + 1 + 19 + 1 + 4 + 6 + 5 + 12 + 14,
+            161 + 41 + 60 - 1 + 4 + 7 + 8 + 3 + 6 + 1 + 19 + 1 + 4 + 6 + 5 + 14 + 19,
             "the rows of the design and its documented differences"
         );
         assert_eq!(
-            added, 64 + 12 + 14,
+            added, 64 + 14 + 19,
             "the routes added since the appendix include the local voice backend choice, the lightweight voices, the model that holds calls itself, the speech engines and the orchestration (its owner's side and its apps')"
         );
         // Four rows the appendix reserves were built (the messages and the ring's settings): the scope is the

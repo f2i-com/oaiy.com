@@ -17,10 +17,12 @@ use serde_json::{json, Value};
 
 use super::asks::{Approval, AskBody, From};
 use super::decision::{Question, MAX_ASKED};
-use super::run::{Commit, Outcome};
+use super::pictures::{as_url, in_base64, Picture, MAX_BODY};
 use super::routing::{OrderBody, Routing};
-use super::work::{OpenBody, MAX_WAIT};
-use super::{money, Answer, Core, Refusal, Session};
+use super::run::{Commit, Outcome};
+use super::work::{OpenBody, PictureBody, MAX_WAIT};
+use super::money::{self, Rate};
+use super::{Answer, Core, Refusal, Session};
 use crate::ai::AiState;
 use crate::auth::principal::{Principal, PrincipalKind};
 use crate::bridge::pairing::asking_origin;
@@ -36,7 +38,9 @@ struct Api {
 
 /// Every route, over what is kept in `data_dir`.
 pub fn router(data_dir: &std::path::Path, ai: AiState, window: bool) -> Router {
-    router_over(Core::open(data_dir), ai, window)
+    let core = Core::open_alone(data_dir, super::HOLD_WAIT);
+    core.go_on(&ai);
+    router_over(core, ai, window)
 }
 
 pub(super) fn router_over(core: Arc<Core>, ai: AiState, window: bool) -> Router {
@@ -50,9 +54,11 @@ pub(super) fn router_over(core: Arc<Core>, ai: AiState, window: bool) -> Router 
         .route("/api/ai/orchestration/prices", post(set_price))
         .route("/api/ai/orchestration/routes", post(set_order))
         .route("/api/ai/orchestration/sessions/:id/routes", post(reroute))
-        .route("/api/ai/orchestration/trial", post(trial))
+        .route("/api/ai/orchestration/trial", post(trial).layer(DefaultBodyLimit::max(MAX_BODY)))
+        .route("/api/ai/orchestration/queue/:run/:request", delete(cancel_one))
         .route("/api/ai/orchestration/charges/settle", post(settle))
         .route("/api/ai/orchestration/runs/:id", get(owner_run).delete(delete_run))
+        .route("/api/ai/orchestration/runs/:id/pictures/:picture", get(owners_picture))
         // An app's.
         .route("/api/orchestration/requests", post(ask))
         .route("/api/orchestration/requests/:id", get(answer))
@@ -64,11 +70,16 @@ pub(super) fn router_over(core: Arc<Core>, ai: AiState, window: bool) -> Router 
         .route("/api/orchestration/runs/:id/cancel", post(cancel_run))
         .route("/api/orchestration/runs/:id/decisions", post(decide))
         .route("/api/orchestration/runs/:id/decisions/:request", get(decision))
+        .route("/api/orchestration/runs/:id/decisions/:request/cancel", post(cancel_asked))
+        .route("/api/orchestration/runs/:id/pictures", post(make_pictures))
+        .route("/api/orchestration/runs/:id/pictures/:picture", get(picture))
         .route("/api/orchestration/runs/:id/commits", post(commit))
         .route("/api/orchestration/runs/:id/replay", get(replay))
         // The same models for a program that already speaks OpenAI's: `model` names one of the session's agents.
         .route("/api/orchestration/v1/models", get(models))
         .route("/api/orchestration/v1/chat/completions", post(chat))
+        .route("/api/orchestration/v1/images/generations", post(images))
+        .route("/api/orchestration/v1/images/edits", post(edits))
         .layer(DefaultBodyLimit::max(MAX_ASKED))
         .with_state(Api { core, ai, window })
 }
@@ -165,11 +176,13 @@ async fn end_session(State(api): State<Api>, Path(id): Path<String>) -> Response
 struct PriceBody {
     provider: String,
     model: String,
-    /// Dollars for a million tokens; both left out forgets the price.
+    /// Dollars for a million tokens, or for a picture; all left out forgets what is known of it.
     #[serde(default)]
     input_usd: Option<f64>,
     #[serde(default)]
     output_usd: Option<f64>,
+    #[serde(default)]
+    picture_usd: Option<f64>,
 }
 
 async fn set_price(
@@ -182,13 +195,15 @@ async fn set_price(
         if p.provider.is_empty() || p.model.trim().is_empty() || p.provider.len() > 64 || p.model.len() > 256 {
             return Err(Refusal::invalid("say which provider's model"));
         }
-        let price = match (p.input_usd, p.output_usd) {
-            (None, None) => None,
-            (Some(input), Some(output)) => Some(money::Price::per_million(input).zip(money::Price::per_million(output))
-                .ok_or_else(|| Refusal::invalid(format!("a price is from 0 to {} dollars for a million tokens", money::MAX_PRICE_USD)))?),
-            _ => return Err(Refusal::invalid("a price is for the tokens in and the tokens out")),
+        let rate = match (p.input_usd, p.output_usd, p.picture_usd) {
+            (None, None, None) => None,
+            (Some(input), Some(output), None) => {
+                Some(Rate::tokens(input, output).ok_or_else(|| Refusal::invalid(format!("a price is from 0 to {} dollars for a million tokens", money::MAX_PRICE_USD)))?)
+            }
+            (None, None, Some(usd)) => Some(Rate::picture(usd).ok_or_else(|| Refusal::invalid(format!("a price is from 0 to {} dollars for a picture", money::MAX_PICTURE_USD)))?),
+            _ => return Err(Refusal::invalid("a price is for the tokens in and the tokens out, or for a picture")),
         };
-        api.core.set_price(&api.ai, &p.provider, &p.model, price)
+        api.core.set_price(&api.ai, &p.provider, &p.model, rate)
     }))
 }
 
@@ -239,6 +254,15 @@ async fn trial(
         Ok(body) => told(api.core.trial(&api.ai, body).await),
         Err(e) => e.into_response(),
     }
+}
+
+/// Take one question out of the queue, or stop its answer.
+async fn cancel_one(State(api): State<Api>, Path((run, request)): Path<(String, String)>) -> Response {
+    done(api.core.cancel_one(&run, &request))
+}
+
+async fn owners_picture(State(api): State<Api>, Path((run, id)): Path<(String, String)>, Query(waits): Query<As>) -> Response {
+    shown(api.core.owners_picture(&run, &id), &waits)
 }
 
 async fn owner_run(State(api): State<Api>, Path(id): Path<String>) -> Response {
@@ -306,7 +330,7 @@ async fn open_run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<V
 }
 
 async fn run(State(api): State<Api>, headers: HeaderMap, Path(id): Path<String>) -> Response {
-    told(api.session(&headers).and_then(|s| api.core.with_run(&s, &id, |r| r.whole())))
+    told(api.session(&headers).and_then(|s| api.core.whole_run(&s, &id)))
 }
 
 async fn resume_run(State(api): State<Api>, headers: HeaderMap, Path(id): Path<String>) -> Response {
@@ -335,12 +359,50 @@ impl Waits {
     }
 }
 
+/// A picture as it is, or (`as=url`) as JSON with a `data:` URL, for a page that can take only that.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct As {
+    r#as: Option<String>,
+}
+
+fn shown(what: Answer<(Picture, Vec<u8>)>, how: &As) -> Response {
+    match what {
+        Ok((picture, bytes)) if how.r#as.as_deref() == Some("url") => {
+            let mut told = json!(picture);
+            told["url"] = json!(as_url(&picture.kind, &bytes));
+            ([(header::CACHE_CONTROL, "private, no-store")], Json(told)).into_response()
+        }
+        Ok((picture, bytes)) => {
+            let kind = header::HeaderValue::from_str(&picture.kind).unwrap_or(header::HeaderValue::from_static("application/octet-stream"));
+            let own = [(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, header::HeaderValue::from_static("private, no-store")), (header::X_CONTENT_TYPE_OPTIONS, header::HeaderValue::from_static("nosniff"))];
+            (own, bytes).into_response()
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
+/// The session and the JSON of a request that may hold pictures: a body that large is read for nobody but an app that was let
+/// in.
+async fn large(api: &Api, request: Request) -> Answer<(Session, HeaderMap, Value)> {
+    let (parts, body) = request.into_parts();
+    let session = api.session(&parts.headers)?;
+    let bytes = axum::body::to_bytes(body, MAX_BODY).await.map_err(|_| Refusal::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", format!("a request holds at most {} MB, pictures and all", MAX_BODY >> 20)))?;
+    let body = serde_json::from_slice(&bytes).map_err(|e| Refusal::invalid(format!("the body is JSON: {e}")))?;
+    Ok((session, parts.headers, body))
+}
+
+/// Which attempt at its request a body says it is, taken out of it.
+fn attempt_of(body: &mut Value) -> Answer<u32> {
+    let attempt = body.as_object_mut().and_then(|b| b.remove("attempt")).map_or(Some(1), |a| a.as_u64().and_then(|a| u32::try_from(a).ok()));
+    attempt.ok_or_else(|| Refusal::invalid("attempt is a number from 1"))
+}
+
 /// Ask an agent. Answered at once with where it stands, or held open for the decision as long as `waitSeconds` says. The
 /// question goes on whether or not anyone waits for it.
-async fn decide(State(api): State<Api>, headers: HeaderMap, Path(id): Path<String>, Query(waits): Query<Waits>, Json(mut body): Json<Value>) -> Response {
-    let attempt = body.as_object_mut().and_then(|b| b.remove("attempt")).map_or(Some(1), |a| a.as_u64().and_then(|a| u32::try_from(a).ok()));
-    let asked = api.session(&headers).and_then(|session| {
-        let attempt = attempt.ok_or_else(|| Refusal::invalid("attempt is a number from 1"))?;
+async fn decide(State(api): State<Api>, Path(id): Path<String>, Query(waits): Query<Waits>, request: Request) -> Response {
+    let asked = large(&api, request).await.and_then(|(session, _, mut body)| {
+        let attempt = attempt_of(&mut body)?;
         let question = read::<Question>(body)?;
         let request = question.request_id.clone();
         api.core.decide(&api.ai, &session, &id, question, attempt)?;
@@ -348,6 +410,32 @@ async fn decide(State(api): State<Api>, headers: HeaderMap, Path(id): Path<Strin
     });
     match asked {
         Ok((session, request)) => told(api.core.told_of(&session, &id, &request, waits.time()).await),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// Have an agent make pictures, or change some: answered as a decision is, and asked after at the same route.
+async fn make_pictures(State(api): State<Api>, Path(id): Path<String>, Query(waits): Query<Waits>, request: Request) -> Response {
+    let asked = large(&api, request).await.and_then(|(session, _, mut body)| {
+        let attempt = attempt_of(&mut body)?;
+        let wanted = read::<PictureBody>(body)?;
+        let request = wanted.request_id.clone();
+        api.core.make(&api.ai, &session, &id, wanted, attempt)?;
+        Ok((session, request))
+    });
+    match asked {
+        Ok((session, request)) => told(api.core.told_of(&session, &id, &request, waits.time()).await),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn picture(State(api): State<Api>, headers: HeaderMap, Path((run, id)): Path<(String, String)>, Query(how): Query<As>) -> Response {
+    shown(api.session(&headers).and_then(|s| api.core.picture(&s, &run, &id)), &how)
+}
+
+async fn cancel_asked(State(api): State<Api>, headers: HeaderMap, Path((id, request)): Path<(String, String)>) -> Response {
+    match api.session(&headers) {
+        Ok(session) => told(api.core.cancel_asked(&session, &id, &request).await),
         Err(e) => e.into_response(),
     }
 }
@@ -397,41 +485,41 @@ async fn models(State(api): State<Api>, headers: HeaderMap) -> Response {
     }))
 }
 
-/// OpenAI's own chat, buffered: held open until it is answered (at most two minutes), since that is what its callers wait
-/// for. `Idempotency-Key` names it, so that one whose answer was lost on the way is not paid for twice.
-async fn chat(State(api): State<Api>, request: Request) -> Response {
-    let (parts, body) = request.into_parts();
-    let session = match api.session(&parts.headers) {
-        Ok(session) => session,
-        Err(e) => return e.into_response(),
-    };
-    let body: Value = match axum::body::to_bytes(body, MAX_ASKED).await.ok().and_then(|b| serde_json::from_slice(&b).ok()) {
-        Some(body) => body,
-        None => return Refusal::invalid(format!("the body is JSON of at most {MAX_ASKED} bytes")).into_response(),
-    };
-    let named = parts.headers.get("idempotency-key").and_then(|k| k.to_str().ok()).map(str::to_string);
-    let request = named.unwrap_or_else(|| super::new_id("chat_"));
-    let agent = body.get("model").and_then(Value::as_str).unwrap_or("").to_string();
-    let run = match api.core.chat(&api.ai, &session, &agent, &request, &body) {
-        Ok(run) => run,
-        Err(e) => return e.into_response(),
-    };
+/// A plain call that gave itself no name: nobody can ask for its answer again. Its caller gone, it is taken back, unless it has
+/// left for a model that is paid for, which is paid for either way.
+struct Unnamed {
+    core: Arc<Core>,
+    run: String,
+    request: String,
+}
+
+impl Drop for Unnamed {
+    fn drop(&mut self) {
+        if self.core.is_free_to_stop(&self.run, &self.request) {
+            if let Err(e) = self.core.cancel_one(&self.run, &self.request) {
+                log::warn!("orchestration: {}: {}", self.request, e.message);
+            }
+        }
+    }
+}
+
+/// Wait for a plain call to be over, since that is what its callers do, and tell of it as `told` says.
+async fn held_open(api: &Api, session: &Session, run: &str, asked: &Named, told: impl FnOnce(Value) -> Answer<Value>) -> Response {
+    let request = asked.request.as_str();
+    let _gone = (!asked.by_its_caller).then(|| Unnamed { core: api.core.clone(), run: run.into(), request: request.into() });
     loop {
-        let d = match api.core.told_of(&session, &run, &request, MAX_WAIT).await {
+        let d = match api.core.told_of(session, run, request, MAX_WAIT).await {
             Ok(d) => d,
             Err(e) => return e.into_response(),
         };
         match d["status"].as_str() {
             Some("queued" | "running") => {}
             Some("decided") => {
-                let count = |name: &str| d["usage"][name].as_u64().unwrap_or(0);
-                let (input, output) = (count("inputTokens"), count("outputTokens"));
-                return Json(json!({
-                    "id": request, "object": "chat.completion", "created": super::now_ms() / 1000, "model": d["model"]["answered"],
-                    "choices": [{ "index": 0, "message": { "role": "assistant", "content": d["arguments"]["text"] }, "finish_reason": "stop" }],
-                    "usage": { "prompt_tokens": input, "completion_tokens": output, "total_tokens": input + output },
-                    "oaiy": { "costUsd": d["costUsd"], "heldUsd": d["heldUsd"], "settlement": d["settlement"] },
-                })).into_response();
+                let paid = json!({ "costUsd": d["costUsd"], "heldUsd": d["heldUsd"], "settlement": d["settlement"] });
+                return self::told(told(d).map(|mut answer| {
+                    answer["oaiy"] = paid;
+                    answer
+                }));
             }
             _ => {
                 let mut error = d["error"].clone();
@@ -440,4 +528,64 @@ async fn chat(State(api): State<Api>, request: Request) -> Response {
             }
         }
     }
+}
+
+/// What a plain call is known by: its `Idempotency-Key`, so that one whose answer was lost on the way is not paid for twice, or
+/// a name of its own.
+struct Named {
+    request: String,
+    by_its_caller: bool,
+}
+
+/// What a program that speaks OpenAI's sent: whose it is, its name, the agent it names as its model, and the rest.
+async fn plain(api: &Api, request: Request, prefix: &str) -> Answer<(Session, Named, String, Value)> {
+    let (session, headers, body) = large(api, request).await?;
+    let named = headers.get("idempotency-key").and_then(|k| k.to_str().ok()).map(str::to_string);
+    let agent = body.get("model").and_then(Value::as_str).unwrap_or("").to_string();
+    let name = Named { by_its_caller: named.is_some(), request: named.unwrap_or_else(|| super::new_id(prefix)) };
+    Ok((session, name, agent, body))
+}
+
+/// OpenAI's own chat, buffered: held open until it is answered.
+async fn chat(State(api): State<Api>, request: Request) -> Response {
+    let asked = plain(&api, request, "chat_").await.and_then(|(session, request, agent, body)| Ok((api.core.chat(&api.ai, &session, &agent, &request.request, &body)?, session, request)));
+    let (run, session, request) = match asked {
+        Ok(asked) => asked,
+        Err(e) => return e.into_response(),
+    };
+    held_open(&api, &session, &run, &request, |d| {
+        let count = |name: &str| d["usage"][name].as_u64().unwrap_or(0);
+        let (input, output) = (count("inputTokens"), count("outputTokens"));
+        Ok(json!({
+            "id": request.request, "object": "chat.completion", "created": super::now_ms() / 1000, "model": d["model"]["answered"],
+            "choices": [{ "index": 0, "message": { "role": "assistant", "content": d["arguments"]["text"] }, "finish_reason": "stop" }],
+            "usage": { "prompt_tokens": input, "completion_tokens": output, "total_tokens": input + output },
+        }))
+    }).await
+}
+
+async fn images(State(api): State<Api>, request: Request) -> Response {
+    pictures_told(api, request, false).await
+}
+
+async fn edits(State(api): State<Api>, request: Request) -> Response {
+    let form = request.headers().get(header::CONTENT_TYPE).and_then(|t| t.to_str().ok()).is_some_and(|t| t.starts_with("multipart/"));
+    match form {
+        true => Refusal::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_request", "send it as JSON, the pictures under images: [{\"image_url\": \"data:…\"}]").into_response(),
+        false => pictures_told(api, request, true).await,
+    }
+}
+
+/// OpenAI's own pictures: held open until they are made, and answered with them in base64.
+async fn pictures_told(api: Api, request: Request, edits: bool) -> Response {
+    let asked = plain(&api, request, "picture_").await.and_then(|(session, request, agent, body)| Ok((api.core.plain_pictures(&api.ai, &session, &agent, &request.request, &body, edits)?, session, request)));
+    let (run, session, request) = match asked {
+        Ok(asked) => asked,
+        Err(e) => return e.into_response(),
+    };
+    held_open(&api, &session, &run, &request, |d| {
+        let made = d["pictures"].as_array().into_iter().flatten().filter_map(|p| p["id"].as_str());
+        let data = made.map(|id| api.core.picture(&session, &run, id).map(|(_, bytes)| json!({ "b64_json": in_base64(&bytes) }))).collect::<Answer<Vec<_>>>()?;
+        Ok(json!({ "created": super::now_ms() / 1000, "model": d["model"]["answered"], "data": data }))
+    }).await
 }

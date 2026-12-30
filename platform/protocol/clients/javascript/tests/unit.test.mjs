@@ -67,6 +67,22 @@ test('an answer lost on the way is asked for again under the same name, and a re
   await assert.rejects(run.decide({ requestId: 'r2' }), { code: 'over_budget', status: 402, leftUsd: 0.1, message: 'that is too much' });
 });
 
+test('a job is left in the queue, looked after and taken back by its name, and its place is told', async () => {
+  const oaiy = scripted([
+    [200, { runId: 'run_1' }], [200, { status: 'queued', requestId: 'p1', queue: { ahead: 2, paused: false } }],
+    [200, { status: 'queued', queue: { ahead: 1, paused: false } }], [200, { status: 'running' }], [200, { status: 'decided', pictures: [{ id: 'pic_1' }] }],
+    [200, { url: 'data:image/png;base64,AA==' }], [200, { status: 'cancelled' }],
+  ]);
+  const run = await OaiyAgents.http({ origin: '', fetch: oaiy.fetch }).openRun({ requestId: 'g' });
+  assert.equal((await run.picture({ requestId: 'p1', agentId: 'painter', prompt: 'a cat' }, { wait: false })).queue.ahead, 2);
+  const places = [];
+  const made = await run.wait('p1', { onWait: (queue) => places.push(queue && queue.ahead) });
+  assert.deepEqual([places, await run.pictureUrl(made.pictures[0].id), (await run.withdraw('p2')).status], [[1, null], 'data:image/png;base64,AA==', 'cancelled']);
+  assert.deepEqual(oaiy.asked.slice(1).map((a) => a.call.replace('/api/orchestration/runs/run_1', '')), [
+    'POST /pictures?waitSeconds=0', 'GET /decisions/p1', 'GET /decisions/p1?waitSeconds=2', 'GET /decisions/p1?waitSeconds=2', 'GET /pictures/pic_1?as=url', 'POST /decisions/p2/cancel',
+  ]);
+});
+
 test('the person is asked once, though the answer to the asking was lost', async () => {
   const oaiy = scripted([[401, { error: { code: 'no_session', message: 'no' } }], new TypeError('fetch failed'), new TypeError('fetch failed')]);
   await assert.rejects(OaiyAgents.http({ origin: '', fetch: oaiy.fetch }).connect({ app: { id: 'x' }, agents: [{ id: 'a' }] }), { code: 'not_reached' });

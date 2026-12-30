@@ -24,6 +24,34 @@ function apply(state, { action, arguments: given }) {
   return null;
 }
 
+test('a picture is made, two more queue behind it and one is taken back, and another agent is asked about the first', async () => {
+  const client = OaiyAgents.http({ origin: oaiy.origin, fetch: page });
+  const session = await client.connect({
+    app: { id: 'studio', name: 'Studio' }, agents: [{ id: 'painter', wants: { work: 'picture' } }, { id: 'critic', wants: { work: 'look' } }], onCode: (code) => oaiy.letIn(code),
+  });
+  assert.deepEqual([session.agents.map((a) => a.work), session.capabilities.pictures, session.capabilities.queue], [['picture', 'look'], true, true]);
+  const run = await client.openRun({ requestId: 'poster', appId: 'studio', schemaVersion: 1, agents: [{ id: 'painter' }, { id: 'critic' }] });
+  const wish = (n) => ({ requestId: `p${n}`, agentId: 'painter', prompt: `a lighthouse, ${n}`, size: '96x64' });
+  const places = [];
+  const first = run.picture(wish(1), { wait: false });
+  await first;
+  const [second, third] = [await run.picture(wish(2), { wait: false }), await run.picture(wish(3), { wait: false })];
+  assert.deepEqual([second.queue?.ahead, third.queue?.ahead], [1, 2]);
+  assert.equal((await run.withdraw('p2')).status, 'cancelled');
+  const made = await run.wait('p3', { onWait: (queue) => places.push(queue && queue.ahead) });
+  assert.deepEqual([made.status, places.includes(1), places.at(-1)], ['decided', true, null]);
+  const { id, width, height, type } = (await run.wait('p1')).pictures[0];
+  assert.deepEqual([width, height, type], [96, 64, 'image/png']);
+  const url = await run.pictureUrl(id);
+  assert.match(url, /^data:image\/png;base64,/);
+  // Shown to another agent by its name, or as what it is.
+  for (const [i, image] of [id, url].entries()) {
+    const said = await run.decide({ requestId: `look-${i}`, stepId: `look-${i}`, agentId: 'critic', stateVersion: 0, images: [image], allowedActions: [{ name: 'rate', arguments: { verdict: { type: 'string', enum: ['good', 'poor'] } } }] });
+    assert.deepEqual([said.status, said.action, said.model.answered], ['decided', 'rate', oaiy.local], JSON.stringify(said));
+  }
+  await client.end();
+});
+
 test('reception logs an enquiry and sales quotes for it, once each, and it replays with the models off', async () => {
   const client = OaiyAgents.http({ origin: oaiy.origin, fetch: page });
   const session = await connect(client);

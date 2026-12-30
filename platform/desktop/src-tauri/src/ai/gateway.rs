@@ -67,7 +67,7 @@ pub fn streamable(provider: &AiProvider) -> bool {
 
 /// Inject auth into a request builder, server-side, per protocol. A keyless
 /// provider (e.g. a local model server) gets no auth header.
-fn apply_auth(
+pub(super) fn apply_auth(
     rb: reqwest::RequestBuilder,
     provider: &AiProvider,
     key: Option<&str>,
@@ -83,7 +83,7 @@ fn apply_auth(
 
 /// Attach a JSON body without reqwest's `json` feature (OAIY builds reqwest
 /// without it — see lib.rs). Serializes with serde_json and sets Content-Type.
-fn with_json_body(rb: reqwest::RequestBuilder, value: &Value) -> Result<reqwest::RequestBuilder, GatewayError> {
+pub(super) fn with_json_body(rb: reqwest::RequestBuilder, value: &Value) -> Result<reqwest::RequestBuilder, GatewayError> {
     let bytes = serde_json::to_vec(value).map_err(|e| GatewayError::BadRequest(format!("invalid request body: {e}")))?;
     Ok(rb.header(reqwest::header::CONTENT_TYPE, "application/json").body(bytes))
 }
@@ -93,12 +93,12 @@ async fn read_capped(resp: reqwest::Response) -> Result<Vec<u8>, GatewayError> {
     read_capped_with_limit(resp, MAX_RESPONSE_BYTES).await
 }
 
-pub(super) async fn read_capped_with_limit(resp: reqwest::Response, limit: u64) -> Result<Vec<u8>, GatewayError> {
+pub(crate) async fn read_capped_with_limit(resp: reqwest::Response, limit: u64) -> Result<Vec<u8>, GatewayError> {
     let mut stream = resp.bytes_stream();
     let mut out = Vec::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| GatewayError::Upstream(format!("read failed: {e}")))?;
-        if out.len() as u64 + chunk.len() as u64 > limit.min(MAX_RESPONSE_BYTES) {
+        if out.len() as u64 + chunk.len() as u64 > limit {
             return Err(GatewayError::Upstream("upstream response exceeded the size cap".into()));
         }
         out.extend_from_slice(&chunk);
@@ -148,8 +148,9 @@ pub(crate) struct Told {
 pub(crate) enum ChatFailure {
     /// It never left this computer: nothing was asked, so nothing is owed.
     NotSent(GatewayError),
-    /// The provider answered with an error (`status`, and what it said).
-    Refused { status: u16, detail: String },
+    /// The provider answered with an error (`status`, and what it said). `busy` is an engine of OAIY's saying that something
+    /// else has it for now: asked later, it answers.
+    Refused { status: u16, detail: String, busy: bool },
     /// It was sent, and what came of it is not known (the connection broke, or the answer made no sense).
     Unknown(String),
 }
@@ -216,13 +217,18 @@ pub(crate) async fn chat_told(
     read_told(rb.send().await.map_err(unsent)?, provider.protocol, max_response_bytes, text_only).await
 }
 
+/// Whether an error an engine of OAIY's answered with is that it is taken for now.
+pub(super) fn says_busy(said: &Value) -> bool {
+    said.pointer("/error/code").and_then(Value::as_str) == Some("busy")
+}
+
 /// The whole of a buffered chat's answer, as [`chat_told`] gives it back.
 pub(crate) async fn read_told(resp: reqwest::Response, protocol: Protocol, max_response_bytes: u64, text_only: bool) -> Result<Told, ChatFailure> {
     let status = resp.status();
     // (an error's own body is only its words: one that cannot be read is still that error)
     let unread = |said: String| match status.is_success() {
         true => ChatFailure::Unknown(said),
-        false => ChatFailure::Refused { status: status.as_u16(), detail: said },
+        false => ChatFailure::Refused { status: status.as_u16(), detail: said, busy: false },
     };
     let bytes = read_capped_with_limit(resp, max_response_bytes).await.map_err(|e| unread(e.message().to_string()))?;
     let value: Value = serde_json::from_slice(&bytes)
@@ -232,7 +238,7 @@ pub(crate) async fn read_told(resp: reqwest::Response, protocol: Protocol, max_r
             .get("error")
             .map(|e| e.to_string())
             .unwrap_or_else(|| status.to_string());
-        return Err(ChatFailure::Refused { status: status.as_u16(), detail: format!("upstream {status}: {detail}") });
+        return Err(ChatFailure::Refused { status: status.as_u16(), detail: format!("upstream {status}: {detail}"), busy: says_busy(&value) });
     }
     let usage = told_usage(protocol, &value);
     let answer = match protocol {
@@ -322,7 +328,7 @@ pub(crate) async fn models_told(provider: &AiProvider) -> Result<Value, ChatFail
     let value: Value = serde_json::from_slice(&bytes)
         .map_err(|e| ChatFailure::Unknown(format!("non-JSON upstream ({status}): {e}")))?;
     if !status.is_success() {
-        return Err(ChatFailure::Refused { status: status.as_u16(), detail: format!("upstream {status}") });
+        return Err(ChatFailure::Refused { status: status.as_u16(), detail: format!("upstream {status}"), busy: false });
     }
     if anthropic {
         // (as every other provider's list is written, without what each of its models can do)
@@ -413,6 +419,16 @@ fn message_text(content: Option<&Value>) -> String {
     }
 }
 
+/// The pictures among a message's parts, in Anthropic's words. They were left out without a word, and the model answered
+/// about a picture it had not seen.
+fn pictures_in(content: Option<&Value>) -> Vec<Value> {
+    let urls = content.and_then(Value::as_array).into_iter().flatten().filter_map(|p| p.pointer("/image_url/url").and_then(Value::as_str));
+    urls.map(|url| match url.strip_prefix("data:").and_then(|u| u.split_once(";base64,")) {
+        Some((kind, data)) => json!({ "type": "image", "source": { "type": "base64", "media_type": kind, "data": data } }),
+        None => json!({ "type": "image", "source": { "type": "url", "url": url } }),
+    }).collect()
+}
+
 /// Whether a model takes `temperature` and `top_p`. Claude has not from 4.7 on:
 /// Anthropic answers 400 to one that is not the default, and its newest models
 /// to any, so a client that always sends one (a flow's AI step did) could not
@@ -460,6 +476,12 @@ fn openai_chat_to_anthropic(body: &Value) -> Value {
             } else {
                 // Anthropic accepts only user/assistant roles.
                 let role = if role == "assistant" { "assistant" } else { "user" };
+                let pictures = pictures_in(m.get("content"));
+                let content = match pictures.is_empty() {
+                    true => json!(content),
+                    // (its models read a picture best before what is asked about it)
+                    false => pictures.into_iter().chain((!content.is_empty()).then(|| json!({ "type": "text", "text": content }))).collect(),
+                };
                 messages.push(json!({ "role": role, "content": content }));
             }
         }
@@ -771,6 +793,20 @@ mod tests {
         let a = openai_chat_to_anthropic(&body);
         assert_eq!(a["system"], "be terse");
         assert_eq!(a["messages"][0]["content"], "What is 2+2?", "array parts must be flattened, not dropped");
+    }
+
+    #[test]
+    fn openai_to_anthropic_keeps_the_pictures() {
+        let body = json!({ "model": "m", "messages": [{ "role": "user", "content": [
+            { "type": "text", "text": "What is it?" },
+            { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAEC" } },
+            { "type": "image_url", "image_url": { "url": "https://example.com/a.png" } },
+        ] }] });
+        assert_eq!(openai_chat_to_anthropic(&body)["messages"][0]["content"], json!([
+            { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AAEC" } },
+            { "type": "image", "source": { "type": "url", "url": "https://example.com/a.png" } },
+            { "type": "text", "text": "What is it?" },
+        ]));
     }
 
     #[test]

@@ -3,7 +3,8 @@ import { Bot } from 'lucide-react';
 import { orchestration, type AgentRouting, type OrchestrationDecision, type OrchestrationRun, type OrchestrationSession } from './api';
 import { ask } from './ask';
 import type { Orchestrating } from './OrchestrationPanel';
-import { WORK, askingWho, dollars, isHere, isOaiy, keyOf, modelOptions, placeWords, priceOf, quoted, routeOf, wayName } from './orchestrationWords';
+import { askingWho, dollars, isHere, isOaiy, keyOf, optionsFor, placeWords, priceOf, quoted, routeOf, wayName, forWork, workName, type ModelOption } from './orchestrationWords';
+import { lasted, placeInQueue } from './OrchestrationQueue';
 import { shownName } from './pairingWords';
 
 /**
@@ -113,13 +114,11 @@ export default function OrchestrationApps({ all, busy, act }: Orchestrating) {
 /** Who answers each agent: OAIY's order, unless the person fixes one to a model. */
 function Agents({ session, all, busy, act }: Orchestrating & { session: OrchestrationSession }) {
   const choices = all.choices ?? [];
-  const options = modelOptions(choices, all.routes);
   const route = (change: Partial<AgentRouting>, done: string) => {
     const agents = Object.fromEntries(session.agents.flatMap((a) => (a.pinned ? [[a.id, { provider: a.pinned.provider, model: a.pinned.model }]] : [])));
     return act(() => orchestration.reroute(session.id, { agents, cloud: session.cloud, ...change }), done);
   };
-  const fix = (id: string, key: string) => {
-    const option = options.find((o) => o.key === key);
+  const fix = (id: string, option: ModelOption | undefined) => {
     const agents = Object.fromEntries(session.agents.flatMap((a) => (a.id !== id && a.pinned ? [[a.id, { provider: a.pinned.provider, model: a.pinned.model }]] : [])));
     if (option) agents[id] = { provider: option.provider, model: option.model };
     return route({ agents }, option ? `${option.model} answers it from now on` : 'OAIY chooses for it from now on');
@@ -133,14 +132,14 @@ function Agents({ session, all, busy, act }: Orchestrating & { session: Orchestr
         {session.agents.map((a) => {
           const pinned = a.pinned && keyOf(a.pinned);
           // (a model with no price is asked nothing: it is given one under "Which model does what", or on the approval)
-          const fits = options.filter((o) => (!a.local || isHere(o.destination)) && (isOaiy(o.provider) || priceOf(all.prices, o.provider, o.model)) && o.key !== pinned);
+          const fits = optionsFor(choices, all.routes, a.work).filter((o) => (!a.local || isHere(o.destination)) && (isOaiy(o.provider) || priceOf(all.prices, o.provider, o.model, a.work)) && o.key !== pinned);
           return (
             <li key={a.id}>
               <label className="form-row">
                 <span>{shownName(a.label) || a.id}</span>
-                <select value={pinned ?? ''} disabled={busy} onChange={(e) => void fix(a.id, e.target.value)}>
-                  <option value="">OAIY chooses ({WORK.find((w) => w.id === a.work)?.name.toLowerCase()})</option>
-                  {a.pinned && <option value={pinned!}>Always {wayName(a.pinned, choices)}</option>}
+                <select value={pinned ?? ''} disabled={busy} onChange={(e) => void fix(a.id, fits.find((o) => o.key === e.target.value))}>
+                  <option value="">OAIY chooses ({workName(a.work).toLowerCase()})</option>
+                  {a.pinned && <option value={pinned!}>Always {wayName(a.pinned, forWork(choices, a.work))}</option>}
                   {fits.map((o) => (
                     <option key={o.key} value={o.key}>
                       Always {o.model} · {o.name}
@@ -192,7 +191,7 @@ function Asked({ session }: { session: OrchestrationSession }) {
   return (
     <details className="setup-more" open={open} onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary>
-        {count === 1 ? '1 question' : `${count} questions`}: who answered
+        {count === 1 ? '1 job' : `${count} jobs`}: who did what
       </summary>
       {error && <p className="form-hint">{error}</p>}
       <ul className="asked-list">
@@ -218,12 +217,13 @@ function becameOf(d: OrchestrationDecision): string {
   const cost = d.settlement === 'uncertain' ? ', cost not known' : d.costUsd > 0 ? `, ${dollars(d.costUsd)}` : '';
   switch (d.status) {
     case 'decided':
+      if (d.pictures) return `${model} made ${d.pictures.length === 1 ? 'a picture' : `${d.pictures.length} pictures`} in ${lasted(d.latencyMs)}${cost}`;
       return `${model} chose “${quoted(d.action)}” in ${(d.latencyMs / 1000).toFixed(1)} s${cost}`;
     case 'failed':
       return `no answer${model ? ` from ${model}` : ''}: ${d.error?.message ?? 'it failed'}${cost}`;
     case 'cancelled':
       return `was stopped${cost}`;
     default:
-      return model ? `${model} is thinking…` : 'is waiting for its turn…';
+      return d.status === 'running' && model ? `${model} has it…` : placeInQueue(d.queue);
   }
 }

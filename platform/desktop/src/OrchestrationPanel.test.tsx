@@ -3,7 +3,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { api, ai, openExternal, push, askPerson } = vi.hoisted(() => ({
-  api: { overview: vi.fn(), setPrice: vi.fn(), setRoute: vi.fn(), reroute: vi.fn(), end: vi.fn(), settle: vi.fn(), run: vi.fn(), trial: vi.fn() },
+  api: { overview: vi.fn(), setPrice: vi.fn(), setRoute: vi.fn(), reroute: vi.fn(), end: vi.fn(), settle: vi.fn(), run: vi.fn(), trial: vi.fn(), withdraw: vi.fn(), picture: vi.fn() },
   ai: { list: vi.fn(), upsert: vi.fn(), setKey: vi.fn(), delete: vi.fn(), models: vi.fn() },
   openExternal: vi.fn(), push: vi.fn(), askPerson: vi.fn(),
 }));
@@ -15,16 +15,20 @@ import OrchestrationPanel from './OrchestrationPanel';
 let container: HTMLDivElement;
 let root: Root;
 const network = vi.fn();
-const engine = { provider: 'oaiy-engine', name: 'OAIY engine', model: 'small', destination: { kind: 'engine' }, available: true };
-const company = { provider: 'co', name: 'A company', model: 'big', destination: { kind: 'cloud', host: 'api.example.com' }, available: true };
+const paints = { model: 'painter', available: true };
+const engine = { provider: 'oaiy-engine', name: 'OAIY engine', model: 'small', destination: { kind: 'engine' }, available: true, works: { look: { model: 'small', available: true }, picture: paints, edit: { model: null, available: false, why: 'no model that changes pictures is chosen in OAIY\'s Engines' } } };
+const company = { provider: 'co', name: 'A company', model: 'big', destination: { kind: 'cloud', host: 'api.example.com' }, available: true, works: { picture: { model: '', available: true }, edit: { model: '', available: true } } };
 const off = { provider: 'near', name: 'Ollama', model: 'llama', destination: { kind: 'thisComputer', host: '127.0.0.1:11434' }, available: false, why: 'Ollama is switched off' };
 const office = { provider: 'oaiy-network:node1', name: 'Office PC', model: 'large', destination: { kind: 'network', host: 'Office PC' }, available: true };
 const way = (c: { provider: string; name: string; model: string; destination: object }) => ({ provider: c.provider, providerName: c.name, model: c.provider.startsWith('oaiy-') ? '' : c.model, destination: c.destination });
 const price = { provider: 'co', model: 'big', inputUsd: 3, outputUsd: 15, version: 1, setAtMs: 1 };
-const routes = (...everyday: (typeof engine)[]) => [
+const routes = (...everyday: { provider: string; name: string; model: string; destination: object }[]) => [
   { work: 'everyday', own: true, models: everyday.map(way), waits: false },
   { work: 'quick', own: false, models: everyday.map(way), waits: false },
   { work: 'careful', own: false, models: everyday.map(way), waits: false },
+  { work: 'look', own: false, models: everyday.map(way), waits: false },
+  { work: 'picture', own: false, models: [way(engine)], waits: false },
+  { work: 'edit', own: false, models: [way(engine)], waits: false },
 ];
 const session = (more: object = {}) => ({
   id: 's1', app: { id: 'duel', name: 'Duel' }, from: { kind: 'program' }, live: true, cloud: false, createdAtMs: 1, expiresAtMs: 2, ceilingUsd: 1, spentUsd: 0.25, heldUsd: 0, uncertain: [], runs: [],
@@ -41,7 +45,7 @@ const decision = (more: object) => ({
 beforeEach(() => {
   vi.clearAllMocks();
   vi.useFakeTimers();
-  for (const done of [api.setPrice, api.setRoute, api.reroute, api.end, api.settle, ai.upsert, ai.setKey, ai.delete]) done.mockResolvedValue(undefined);
+  for (const done of [api.setPrice, api.setRoute, api.reroute, api.end, api.settle, api.withdraw, ai.upsert, ai.setKey, ai.delete]) done.mockResolvedValue(undefined);
   ai.list.mockResolvedValue({ providers: [] });
   ai.models.mockResolvedValue([]);
   askPerson.mockResolvedValue(true);
@@ -71,6 +75,7 @@ async function put(el: HTMLInputElement | HTMLSelectElement, value: string) {
 }
 const field = (label: string, within: ParentNode = container) =>
   Array.from(within.querySelectorAll('label')).find((l) => l.textContent?.includes(label))!.querySelector<HTMLInputElement | HTMLSelectElement>('input, select')!;
+const tick = (text: string) => act(async () => Array.from(container.querySelectorAll<HTMLElement>('.try-model')).find((l) => l.textContent?.includes(text))!.querySelector('input')!.click());
 const work = (name: string) => container.querySelector(`.route[aria-label="${name}"]`)!;
 
 describe('OrchestrationPanel', () => {
@@ -82,6 +87,8 @@ describe('OrchestrationPanel', () => {
     expect(Array.from(everyday.querySelectorAll('.route-ways > li strong')).map((n) => n.textContent)).toEqual(['small', 'big']);
     expect(everyday.textContent).toContain('A company. $3.00 for a million tokens in, $15.00 for a million out.');
     expect(work('Quick work').textContent).toContain('Goes to the same models as everyday work.');
+    expect(work('Making pictures').textContent).toContain('painter OAIY engineThis computer. Costs nothing. Whichever picture model your engine has is used.');
+    expect(work('Changing pictures').textContent).toContain('Goes to the same models as making pictures.');
     await press('Ask big earlier');
     expect(api.setRoute).toHaveBeenCalledExactlyOnceWith('everyday', [{ provider: 'co', model: 'big' }, { provider: 'oaiy-engine', model: '' }], false);
     await press('Take big out');
@@ -116,11 +123,11 @@ describe('OrchestrationPanel', () => {
     const everyday = work('Everyday work');
     await press('Add a model', everyday);
     await put(field('From', everyday), 'oaiy-network:node1');
-    expect(everyday.textContent).toContain('Whichever model Office PC has when a question comes, now large.');
+    expect(everyday.textContent).toContain('Whichever model Office PC has for this when a job comes, now large.');
     await press('Add', everyday);
     expect(api.setPrice).not.toHaveBeenCalled();
     expect(api.setRoute).toHaveBeenCalledExactlyOnceWith('everyday', [{ provider: 'oaiy-engine', model: '' }, { provider: 'oaiy-network:node1', model: '' }], false);
-    shows({ routes: routes(engine, { ...office, available: true }), choices: [engine, { ...office, available: false, why: 'Office PC does not answer' }] });
+    shows({ routes: routes(engine, office), choices: [engine, { ...office, available: false, why: 'Office PC does not answer' }] });
     await wait(3000);
     expect(everyday.textContent).toContain('large Office PCYour network. Costs nothing. Whichever model its engine has is used.');
     expect(everyday.textContent).toContain('Passed over now: Office PC does not answer.');
@@ -303,7 +310,7 @@ describe('OrchestrationPanel', () => {
     shows({ sessions: [session({ from: { kind: 'own' }, app: { id: 'oaiy-trial', name: 'Try it' } })] });
     await mount();
     expect(container.textContent, 'the person’s own question is no app').toContain('None now.');
-    await put(field('And at the same time'), 'co\nbig');
+    await tick('A company');
     await put(field('Spend at most'), '0.02');
     api.trial.mockResolvedValue({ runId: 'run_9', sessionId: 's9' });
     api.run.mockResolvedValue({ runId: 'run_9', status: 'open', agents: [], decisions: [
@@ -311,11 +318,11 @@ describe('OrchestrationPanel', () => {
       decision({ requestId: 'model-2', status: 'running', model: { asked: 'big', answered: null }, provider: 'A company' }),
     ] });
     await press('Ask');
-    expect(api.trial).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ answers: ['urgent', 'can wait'], models: [null, { provider: 'co', model: 'big' }], ceilingUsd: 0.02 }));
+    expect(api.trial).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ work: 'everyday', answers: ['urgent', 'can wait'], images: [], models: [null, { provider: 'co', model: 'big' }], times: 1, ceilingUsd: 0.02 }));
     await wait(700);
     const answers = () => Array.from(container.querySelectorAll('.try-answers > li')).map((n) => n.textContent);
-    expect(answers()).toEqual(['small · OAIY engineurgent1.2 s, cost nothing', 'big · A companyThinking…']);
-    expect(button('Asking…').disabled).toBe(true);
+    expect(answers()).toEqual(['small · OAIY engineurgent1.2 s, cost nothing', 'big · A companyUnder way…']);
+    expect(button('Under way…').disabled).toBe(true);
     api.run.mockResolvedValue({ runId: 'run_9', status: 'ended', agents: [], decisions: [
       decision({ requestId: 'model-1', action: 'answer', arguments: { choice: 'urgent' } }),
       decision({ requestId: 'model-2', status: 'failed', model: { asked: 'big', answered: null }, provider: 'A company', error: { code: 'x', message: 'A company could not be reached' } }),
@@ -326,6 +333,110 @@ describe('OrchestrationPanel', () => {
     await wait(3000);
     expect(api.run.mock.calls.length, 'it stops looking once both have ended').toBe(looked);
     expect(button('Ask').disabled).toBe(false);
+  });
+
+  it('shows the jobs that wait and are under way, whose they are and where each stands, and stops one', async () => {
+    const job = (more: object) => ({ runId: 'run_1', requestId: 'r1', agent: 'Red', work: 'quick', status: 'running', app: { name: 'Duel', from: { kind: 'program' } }, askedAtMs: Date.now(), sentAtMs: Date.now() - 12_000, endedAtMs: null, model: 'small', provider: 'OAIY engine', latencyMs: 0, costUsd: 0, settlement: 'free', error: null, ...more });
+    shows({
+      queue: [job({}), job({ requestId: 'r2', agent: 'Painter', work: 'picture', status: 'queued', queue: { ahead: 2, paused: false } }), job({ requestId: 'r3', app: { name: 'Try it', from: { kind: 'own' } }, status: 'queued', queue: { ahead: 0, paused: true } })],
+      recent: [job({ requestId: 'r0', status: 'decided', latencyMs: 1500 }), job({ requestId: 'r00', work: 'picture', status: 'failed', error: 'it is out of memory', costUsd: 0.04, settlement: 'settled' })],
+    });
+    await mount();
+    const jobs = container.querySelector('.orchestration-queue')!;
+    expect(Array.from(jobs.querySelectorAll('.job-what')).map((n) => n.textContent)).toEqual([
+      '“Duel”, Red quick worksmall · OAIY engine has it, for 12 s.',
+      '“Duel”, Painter making picturesWaits, 2 before it.',
+      'Your try quick workWaits for the model, which is busy with something else.',
+    ]);
+    expect(jobs.textContent).toContain('1 under way, 2 waiting');
+    expect(Array.from(jobs.querySelectorAll('.asked-list > li')).map((n) => n.textContent)).toEqual(['“Duel”, Red small · OAIY engine answered in 1.5 s', '“Duel”, Red making pictures: it is out of memory, $0.04']);
+    // While something is under way it is looked at every second, without looking every model up.
+    api.overview.mockClear();
+    await wait(1000);
+    expect(api.overview.mock.calls).toEqual([[]]);
+    await press('Stop making pictures for “Duel”, Painter');
+    expect(api.withdraw).toHaveBeenCalledExactlyOnceWith('run_1', 'r2');
+  });
+
+  it('takes a company’s picture model into the order for making pictures, at a price for each picture', async () => {
+    ai.models.mockResolvedValue(['words-1', 'image-1']);
+    shows({});
+    await mount();
+    const making = work('Making pictures');
+    await press('Add a model', making);
+    await put(field('From', making), 'co');
+    await wait(10);
+    expect((field('Model', making) as HTMLInputElement).value, 'the model it was set up with is for words').toBe('');
+    expect(Array.from(making.querySelectorAll('datalist option')).map((o) => o.getAttribute('value'))).toEqual(['image-1', 'words-1']);
+    await put(field('Model', making), 'image-1');
+    expect(making.textContent).toContain('What image-1 costs (A company), in dollars for one picture');
+    await put(field('A picture', making), '0.04');
+    await press('Add', making);
+    expect(api.setPrice).toHaveBeenCalledExactlyOnceWith('co', 'image-1', { pictureUsd: 0.04 });
+    expect(api.setRoute).toHaveBeenCalledExactlyOnceWith('picture', [{ provider: 'oaiy-engine', model: '' }, { provider: 'co', model: 'image-1' }], false);
+    expect(button('Take painter out', making), 'it always has a model').toBeUndefined();
+  });
+
+  it('tries any kind of work from its row: a picture is made at a price, shown, and asked about', async () => {
+    const withCompany = routes(engine, company).map((r) => (r.work === 'picture' ? { ...r, own: true, models: [way(engine), way({ ...company, model: 'image-1' })] } : r));
+    shows({ routes: withCompany, prices: [price, { provider: 'co', model: 'image-1', inputUsd: null, outputUsd: null, pictureUsd: 0.04, version: 1, setAtMs: 1 }] });
+    await mount();
+    expect(work('Making pictures').textContent).toContain('image-1 A companyA company. $0.04 for a picture.');
+    await press('Test making pictures');
+    const trying = container.querySelector('.orchestration-try')!;
+    expect(trying.querySelector('[aria-pressed="true"]')!.textContent).toBe('Make a picture');
+    expect(Array.from(trying.querySelectorAll('.try-model')).map((n) => n.textContent)).toEqual(['OAIY chooses painter, then image-1', 'painter OAIY engine', 'image-1 A company']);
+    await tick('OAIY chooses');
+    expect(button('Make it').disabled).toBe(true);
+    await tick('image-1 A company');
+    await put(field('Size'), '1024x1024');
+    await put(field('Each'), '3');
+    await put(field('Spend at most'), '0.2');
+    api.trial.mockResolvedValue({ runId: 'run_9', sessionId: 's9' });
+    api.run.mockResolvedValue({ runId: 'run_9', status: 'open', agents: [], decisions: [
+      decision({ requestId: 'model-1', action: undefined, model: { asked: 'image-1', answered: 'image-1' }, provider: 'A company', pictures: [{ id: 'pic_1', type: 'image/png', width: 1024, height: 1024, bytes: 9 }], costUsd: 0.04, settlement: 'settled' }),
+      decision({ requestId: 'model-2', status: 'running', model: { asked: 'image-1', answered: null }, provider: 'A company' }),
+      decision({ requestId: 'model-3', status: 'queued', model: { asked: null, answered: null }, provider: null, queue: { ahead: 1, paused: false } }),
+    ] });
+    api.picture.mockResolvedValue({ url: 'data:image/png;base64,AA==' });
+    await press('Make it');
+    expect(api.trial).toHaveBeenCalledExactlyOnceWith({ work: 'picture', question: expect.stringContaining('lighthouse'), answers: [], images: [], size: '1024x1024', models: [{ provider: 'co', model: 'image-1' }], times: 3, ceilingUsd: 0.2 });
+    await wait(710);
+    expect(api.picture).toHaveBeenCalledExactlyOnceWith('run_9', 'pic_1');
+    const answers = Array.from(trying.querySelectorAll('.try-answers > li')).map((n) => n.textContent);
+    expect(answers[0]).toContain('1024 × 1024');
+    expect(answers[0]).toContain('1.2 s, $0.04');
+    expect(answers[2]).toBe('WaitingIt waits, 1 before it.');
+    await press('Stop', trying);
+    expect(api.withdraw.mock.calls).toEqual([['run_9', 'model-2'], ['run_9', 'model-3']]);
+    await press('Ask about it', trying);
+    expect(trying.querySelector('[aria-pressed="true"]')!.textContent).toBe('About a picture');
+    expect(trying.querySelector('.try-thumb img')!.getAttribute('src')).toBe('data:image/png;base64,AA==');
+  });
+
+  it('asks about a picture only with one, and takes no file that is not one', async () => {
+    shows({ routes: routes(engine) });
+    await mount();
+    await press('Test looking at pictures');
+    const trying = container.querySelector('.orchestration-try')!;
+    expect(button('Ask', trying).disabled).toBe(true);
+    expect(trying.textContent).toContain('Add a picture first.');
+    vi.useRealTimers();
+    const choose = async (file: File) => {
+      const input = trying.querySelector<HTMLInputElement>('input[type="file"]')!;
+      Object.defineProperty(input, 'files', { value: [file], configurable: true });
+      await act(async () => {
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+        await new Promise((done) => setTimeout(done, 50));
+      });
+    };
+    await choose(new File(['x'], 'notes.txt', { type: 'text/plain' }));
+    expect(trying.querySelector('[role="alert"]')!.textContent).toBe('“notes.txt” is not a PNG, JPEG or WebP picture.');
+    await choose(new File(['x'], 'a.png', { type: 'image/png' }));
+    expect(trying.querySelector('[role="alert"]')).toBeNull();
+    api.trial.mockResolvedValue({ runId: 'run_9', sessionId: 's9' });
+    await press('Ask', trying);
+    expect(api.trial).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ work: 'look', answers: [], images: ['data:image/png;base64,eA=='], models: [null], ceilingUsd: 0 }));
   });
 
   it('says where an app connects and where the docs are, with no code on the page', async () => {

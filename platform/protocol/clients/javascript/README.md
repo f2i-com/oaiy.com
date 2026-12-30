@@ -1,6 +1,6 @@
 # oaiy-agents.js
 
-The client for apps that ask OAIY's AI models for decisions: [docs/ORCHESTRATION.md](../../../../docs/ORCHESTRATION.md).
+The client for apps that ask OAIY's AI models for decisions and pictures: [docs/ORCHESTRATION.md](../../../../docs/ORCHESTRATION.md).
 
 One plain file with no dependencies. It is a classic script that makes the global `OaiyAgents`, and
 `import './oaiy-agents.js'` does the same. It runs in a browser, in Node, and in a SoftN app.
@@ -13,10 +13,17 @@ const oaiy = OaiyAgents.web(api);        // a Container v2 SoftN app, with `api`
 await oaiy.connect({ app: { id: 'duel', name: 'Duel' }, agents: [{ id: 'red', wants: { work: 'quick' } }], budgetUsd: 0.5, onCode: show });
 const run = await oaiy.openRun({ requestId: 'game-1', appId: 'duel', schemaVersion: 1, agents: [{ id: 'red' }] });
 const d = await run.decide({ requestId: 't1', stepId: 't1', agentId: 'red', stateVersion: 0, allowedActions: [{ name: 'wait' }] });
+
+// with an agent let in for `wants: { work: 'picture' }`
+const made = await run.picture({ requestId: 'p1', agentId: 'painter', prompt: 'a lighthouse in ink' }, { onWait: (queue) => show(queue) });
+image.src = await run.pictureUrl(made.pictures[0].id);
 ```
 
-OAIY chooses the model for each question. The app says what the work is (`work`: `everyday`, `quick` or `careful`) and what
-must stay on this computer (`where: 'local'`), and is told with each answer which model gave it.
+OAIY chooses the model for each job. The app says what the work is (`work`: `everyday`, `quick`, `careful`, `look`, `picture` or
+`edit`) and what must stay on this computer (`where: 'local'`), and is told with each answer which model gave it.
+
+Jobs queue. `decide` and `picture` wait for the end of theirs. With `{ wait: false }` they return at once, `run.wait(requestId)` has
+the end of it later, and `run.withdraw(requestId)` takes it back.
 
 In the Agent's preview the Agent asks OAIY for a SoftN app and holds its token. Anywhere else the app asks the OAIY on this
 computer itself, which needs a

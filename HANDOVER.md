@@ -228,10 +228,12 @@ On `main` after 0.1.37, not released.
 - **Not tested:** a real phone call with TinyASR.
 
 **Apps that have AI agents of their own** ([how it works](docs/ORCHESTRATION.md))
-- An app asks OAIY for decisions from several agents. It can be a SoftN app, a web page such as FormLogic's, or a program. It says what each agent's work is (everyday, quick or careful) and what must stay on this computer. It never names a model or sees a key.
+- An app asks OAIY for decisions from several agents, shows them pictures, and has pictures made or changed. It can be a SoftN app, a web page such as FormLogic's, or a program. It says what each agent's work is and what must stay on this computer. It never names a model or sees a key.
 - **OAIY chooses the model for every question.** The owner keeps an order of models for each kind of work, and a question goes to the first that can take it. One that is off, taken by a call, or too dear for what the app has left is passed over. The order can change while apps run.
 - The owner lets each app in once, in OAIY's window, with a spending limit, a time, and whether a company's models may be asked at all. One agent can be fixed to one model.
-- **Connections → Orchestration** is the page for it: the orders and prices, the apps with who answered each question, and one question tried on two models at once.
+- **There are six kinds of work, each with an order of its own:** everyday, quick, careful, and looking at pictures for questions; making and changing for pictures. OAIY's own picture models do it here or on a paired computer, and OpenAI, OpenRouter, Google AI Studio or an OpenAI-compatible server by their API. A company's picture model has a price for each picture.
+- **Jobs queue.** An engine does one job at a time, in turn. An app sees how many are before each of its jobs and can take one back. Those that wait are gone on with after OAIY was closed. One that may have been paid for is not sent twice.
+- **Connections → Orchestration** is the page for it: the jobs under way and waiting, the orders and prices, and the apps with who did each job. **Try it** does any of the six kinds of work, with up to four models at once and up to eight jobs.
 - **An order can hold** OAIY's engine, the engine of a paired computer with OAIY, and external APIs such as OpenAI and Anthropic. An API's key is entered where the model is added. An example for connecting an app is in the docs, not on the page.
 - **The owner's own computers share the work.** While the first model in an order is answering, the next question goes to the next free one that is OAIY's engine here, a paired computer's, or a server of the owner's that costs nothing. A company's model never takes a question for that reason. **Share it out**, under each order, turns it off.
 - **SoftN apps hosted on softn.com can use it too**, on a computer where OAIY runs. Tried on the live site in Chrome with a classic app and a Container v2 app. They need a `permission.json` ([which](docs/ORCHESTRATION.md#a-softn-app-on-softncom)); the starter has it.
@@ -239,7 +241,7 @@ On `main` after 0.1.37, not released.
 - To try it: New SoftN app → **Rock Paper Scissors**. The Agent can build such apps, and its guide says how.
 - The client is one file, `platform/protocol/clients/javascript/oaiy-agents.js`. The core is `platform/desktop/src-tauri/src/orchestrate/`.
 - **Tested on two real computers** on 31 December: a stand-in model on a PC and MiniCPM-V 4.7 35B on a Mac mini's eGPU. Two questions asked together were answered side by side. One question on its own went to the first in the order.
-- **Not tested:** a real company's model.
+- **Not tested:** a real company's model, for questions or for pictures. The ways the companies are asked for pictures are from their documentation.
 - **Not built:** what the brief has for FormLogic's servers (managed workers, credits, separate customers, a person's own computer answering for a server). It needs work on FormLogic's side, and can use the same operations.
 
 **MiniCPM-o no longer takes "next Tuesday" for a day in October.** On a real call it did, on 30 December: the date was in its note, but the caller's saved notes after it were full of bookings from October.

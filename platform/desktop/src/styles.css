@@ -2340,11 +2340,22 @@ input.is-mono { font-family: var(--font-mono); font-size: 12px; }
 .ask-cloud { align-items: flex-start; margin-top: 12px; }
 .ask-cloud input[type='checkbox'] { flex: none; margin-top: 2px; }
 .ask-cloud > span { white-space: normal; overflow-wrap: anywhere; }
-/* Orchestration: the order of models for each kind of work, the apps that are let in, and one question to two models. */
+/* Orchestration: the jobs under way, the order of models for each kind of work, any of it tried, and the apps let in. */
+.job-list { display: grid; margin: 0; padding: 0; list-style: none; }
+.job-list > li { display: flex; align-items: flex-start; gap: 10px; padding: 8px 0; font-size: 13px; }
+.job-list > li + li { border-top: 1px solid var(--border); }
+.job-list > li > button { flex: none; margin-left: auto; }
+.job-dot { flex: none; width: 8px; height: 8px; margin-top: 6px; border: 1.5px solid var(--faint); border-radius: 50%; }
+.is-working > .job-dot { border-color: var(--green); background: var(--green); }
+.job-what { min-width: 0; overflow-wrap: anywhere; }
+.route-group { display: grid; gap: 8px; }
+.route-group > h4 { margin: 4px 0 0; color: var(--muted); font-size: 12.5px; font-weight: 600; }
 .route-list { display: grid; margin: 0; padding: 0; gap: 10px; list-style: none; }
-.route { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; border: 1px solid var(--border); border-radius: var(--r-ctl); background: var(--surface-soft); padding: 12px 14px; }
-.route-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; }
-.route-head small { color: var(--faint); font-size: 12px; }
+.route { display: flex; flex-direction: column; align-items: stretch; gap: 8px; border: 1px solid var(--border); border-radius: var(--r-ctl); background: var(--surface-soft); padding: 12px 14px; }
+.route.is-following { background: none; }
+.route-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+.route-head > span:first-child { display: flex; min-width: 0; flex: 1 1 280px; flex-direction: column; gap: 2px; }
+.route-head small { color: var(--faint); font-size: 12px; line-height: 1.5; }
 .route-ways { display: flex; align-self: stretch; flex-direction: column; margin: 0; padding: 0; gap: 8px; list-style: none; }
 .route-ways > li { display: flex; align-items: flex-start; gap: 10px; font-size: 13px; }
 .route-share { display: flex; align-items: flex-start; gap: 8px; color: var(--muted); font-size: 13px; }
@@ -2367,9 +2378,28 @@ input.is-mono { font-family: var(--font-mono); font-size: 12px; }
 .asked-list { display: flex; flex-direction: column; margin: 6px 0; padding: 0; gap: 6px; list-style: none; color: var(--muted); font-size: 12.5px; }
 .pairing-list .asked-list li { display: block; border: 0; padding: 0; font-size: 12.5px; overflow-wrap: anywhere; }
 .ask-limit input { width: 90px; }
-.try-answers { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); margin: 0; padding: 0; gap: 10px; list-style: none; }
+.try-answers { display: grid; align-items: start; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); margin: 0; padding: 0; gap: 10px; list-style: none; }
 .try-answers li { display: flex; min-width: 0; flex-direction: column; gap: 4px; border: 1px solid var(--border); border-radius: var(--r-ctl); background: var(--surface-soft); padding: 12px 14px; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 .try-answers strong { font-size: 15px; white-space: pre-wrap; }
+.orchestration-try .seg-tabs { align-self: flex-start; }
+.try-pictures { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; border: 1px dashed var(--border); border-radius: var(--r-ctl); padding: 10px 12px; }
+.try-thumb { position: relative; display: inline-flex; }
+.try-thumb img { width: 96px; height: 96px; border: 1px solid var(--border); border-radius: var(--r-sm); object-fit: cover; }
+.try-thumb button { position: absolute; top: 4px; right: 4px; }
+.try-choose { position: relative; cursor: pointer; }
+.try-choose input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.try-choose:focus-within { outline: 2px solid var(--primary); outline-offset: 2px; }
+.try-models { display: flex; flex-wrap: wrap; min-width: 0; margin: 0; padding: 0; gap: 8px; border: 0; }
+.try-models > legend { margin-bottom: 6px; padding: 0; color: var(--muted); font-size: 12.5px; font-weight: 600; }
+.try-model { display: inline-flex; min-width: 0; align-items: center; gap: 8px; border: 1px solid var(--border); border-radius: var(--r-ctl); padding: 7px 11px; font-size: 13px; cursor: pointer; }
+.try-model:has(input:checked) { border-color: color-mix(in srgb, var(--primary) 55%, transparent); background: color-mix(in srgb, var(--primary) 10%, transparent); }
+.try-model input { flex: none; margin: 0; }
+.try-model > span { min-width: 0; overflow-wrap: anywhere; }
+.try-model small { color: var(--faint); font-size: 12px; }
+.try-go { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+.try-made { display: grid; margin: 0; gap: 6px; }
+.try-made img { width: 100%; height: auto; border-radius: var(--r-sm); }
+.try-made figcaption { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; color: var(--faint); font-size: 12px; }
 .ask-card .pairing-actions { flex-wrap: wrap; align-items: center; }
 .pairing-list { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .pairing-list li { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 13px; }

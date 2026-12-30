@@ -724,10 +724,10 @@ fn the_walker_finds_the_routes_the_design_counted_and_the_ones_added_since() {
     // `info`, `whoami` and `derive`, and the web login's fifteen (`login.rs`, `console.rs`). The last one is the
     // eGPU's model (`PUT /api/engines/egpu`, `control/engines.rs`), then OAIY Network's nineteen (`network/primary.rs`)
     // the lightweight engines' own voices, four, and a model that holds calls itself, six, and the speech engines' own five (`voice/mod.rs`).
-    // The orchestration (`orchestrate/routes.rs`) is twelve for the owner and fourteen for the apps they let in (`since: 2`).
+    // The orchestration (`orchestrate/routes.rs`) is fourteen for the owner and nineteen for the apps they let in (`since: 2`).
     assert_eq!(
         pairs.len(),
-        165 + 11 + 8 + 3 + 15 + 3 + 6 + 1 + 19 + 1 + 4 + 6 + 5 + 12 + 14,
+        165 + 11 + 8 + 3 + 15 + 3 + 6 + 1 + 19 + 1 + 4 + 6 + 5 + 14 + 19,
         "main-router (method, path) pairs"
     );
     let mut built: Vec<String> = ROUTES
@@ -768,10 +768,15 @@ fn the_walker_finds_the_routes_the_design_counted_and_the_ones_added_since() {
         "POST /api/orchestration/runs/:id/cancel",
         "POST /api/orchestration/runs/:id/decisions",
         "GET /api/orchestration/runs/:id/decisions/:request",
+        "POST /api/orchestration/runs/:id/decisions/:request/cancel",
+        "POST /api/orchestration/runs/:id/pictures",
+        "GET /api/orchestration/runs/:id/pictures/:picture",
         "POST /api/orchestration/runs/:id/commits",
         "GET /api/orchestration/runs/:id/replay",
         "GET /api/orchestration/v1/models",
         "POST /api/orchestration/v1/chat/completions",
+        "POST /api/orchestration/v1/images/generations",
+        "POST /api/orchestration/v1/images/edits",
     ];
     expected.sort();
     assert_eq!(built, expected, "the routes of the model that exist");
@@ -810,12 +815,12 @@ fn the_table_has_a_row_for_every_route_the_boot_test_probes_and_the_counts_the_d
     let new_or_reserved = ROUTES.iter().filter(|r| r.since == 2).count();
     // 161 in the design, the eleven routes the code gained since (see above), the eight of the encrypted backup, and
     // the eGPU's model.
-    assert_eq!(existing, 165 + 11 + 8 + 3 + 6 + 1 + 19 + 1 + 4 + 6 + 5 + 12, "including the owner's voice engine choice, the lightweight voices, the model that holds calls itself, the speech engines and the owner's side of the orchestration");
+    assert_eq!(existing, 165 + 11 + 8 + 3 + 6 + 1 + 19 + 1 + 4 + 6 + 5 + 14, "including the owner's voice engine choice, the lightweight voices, the model that holds calls itself, the speech engines and the owner's side of the orchestration");
     // 41 new and 60 reserved in the design; `GET /api/update` (reserved) is gone, replaced by the
     // real `GET /api/update/status`, and four reserved rows (`GET|PATCH /api/messages`,
     // `GET|PUT /api/ring/settings`) are `since: 1` now that their routes exist.
-    // The apps' side of the orchestration adds fourteen.
-    assert_eq!(new_or_reserved, 100 - 4 + 14);
+    // The apps' side of the orchestration adds nineteen.
+    assert_eq!(new_or_reserved, 100 - 4 + 19);
     assert_eq!(ROUTES.iter().filter(|r| r.only == Only::Server).count(), 28);
 }
 

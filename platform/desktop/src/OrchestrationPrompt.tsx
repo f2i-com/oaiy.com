@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Bot, Check, X } from 'lucide-react';
-import { orchestration, type ModelChoice, type ModelPrice, type OrchestrationAsk, type WorkRoute } from './api';
+import { orchestration, type ModelChoice, type ModelPrice, type ModelRate, type OrchestrationAsk, type WorkRoute } from './api';
 import { useToast } from './Toasts';
 import { useVisiblePoll } from './useVisiblePoll';
 import { PriceFields, usePriceDraft } from './PriceFields';
-import { WORK, askingWho, dollars, isHere, isOaiy, modelOptions, placeWords, priceOf, priceWords, quoted, routeOf, wayName, waysFor, type ModelOption } from './orchestrationWords';
+import { askingWho, dollars, forWork, isFree, isHere, isOaiy, isPictures, optionsFor, placeWords, priceOf, priceWords, quoted, routeOf, wayName, waysFor, workName } from './orchestrationWords';
 
 /**
  * An app wants to put questions to AI models through OAIY. Nothing reaches a model before the person answers here: whether
@@ -66,29 +66,33 @@ function Asking({ ask, choices, prices, routes, moving, onAnswered }: { ask: Orc
   const [busy, setBusy] = useState(false);
   const draft = usePriceDraft();
 
-  const options = modelOptions(choices.filter((c) => c.available), routes);
   const given = ask.agents.map((agent) => {
-    const local = agent.wants.where === 'local';
-    const order = routeOf(routes, agent.wants.work);
-    return { agent, local, order, ways: waysFor(order, local, cloud), option: options.find((o) => o.key === picked[agent.id]) };
+    const { work, where } = agent.wants;
+    const local = where === 'local';
+    const order = routeOf(routes, work);
+    const options = optionsFor(choices, routes, work).filter((o) => o.available && (!local || isHere(o.destination)));
+    return { agent, work, local, order, options, ways: waysFor(order, local, cloud), option: options.find((o) => o.key === picked[agent.id]) };
   });
   const routed = given.filter(({ agent }) => !picked[agent.id]);
   // The companies OAIY's order would send some of this to, if the person lets it.
   const companies = [...new Set(routed.flatMap(({ order, local }) => (local ? [] : order.filter((w) => w.destination.kind === 'cloud').map((w) => `${w.model} (${w.providerName})`))))];
   // A model an agent is fixed to needs a price before it may be asked, each once however many agents have it; one in
   // OAIY's order has had its price since it was put there.
-  const paid = given.reduce<ModelOption[]>((all, { option }) => (option && !isOaiy(option.provider) && !all.some((o) => o.key === option.key) ? [...all, option] : all), []);
-  const unpriced = paid.filter((o) => !priceOf(prices, o.provider, o.model));
-  const isPaid = (price: { inputUsd: number; outputUsd: number } | null | undefined) => !price || price.inputUsd > 0 || price.outputUsd > 0;
+  // (one that answers questions and makes pictures has a price for each)
+  const paid = given.flatMap(({ option, work }) => (option && !isOaiy(option.provider) ? [{ option, work, id: `${option.key} ${isPictures(work) ? 'pictures' : 'tokens'}` }] : [])).filter((p, i, all) => all.findIndex((other) => other.id === p.id) === i);
+  const priceNow = ({ option, work }: (typeof paid)[number]) => priceOf(prices, option.provider, option.model, work);
+  const typedFor = ({ id, work }: (typeof paid)[number]) => draft.read(id, isPictures(work));
+  const unpriced = paid.filter((p) => !priceNow(p));
+  const isPaid = (price: ModelRate | null | undefined) => !price || !isFree(price);
   const costs =
-    paid.some((o) => isPaid(priceOf(prices, o.provider, o.model) ?? draft.read(o.key))) ||
-    routed.some(({ ways }) => ways.some((w) => !isOaiy(w.provider) && isPaid(priceOf(prices, w.provider, w.model))));
+    paid.some((p) => isPaid(priceNow(p) ?? typedFor(p))) ||
+    routed.some(({ ways, work }) => ways.some((w) => !isOaiy(w.provider) && isPaid(priceOf(prices, w.provider, w.model, work))));
   const most = Number(ceiling);
   const missing = given.some(({ agent, option }) => picked[agent.id] && !option)
     ? 'A model you chose is not there any more: choose again.'
     : routed.some(({ ways }) => ways.length === 0)
       ? 'OAIY has no model for one of these agents: choose one, or allow a company’s.'
-      : unpriced.some((o) => !draft.read(o.key))
+      : unpriced.some((p) => !typedFor(p))
         ? 'Say what each model costs, so that OAIY can stop at your limit.'
         : costs && !(most > 0)
           ? 'Say the most it may spend.'
@@ -107,7 +111,7 @@ function Asking({ ask, choices, prices, routes, moving, onAnswered }: { ask: Orc
   };
   const approve = () =>
     answer(async () => {
-      for (const o of unpriced) await orchestration.setPrice(o.provider, o.model, draft.read(o.key));
+      for (const p of unpriced) await orchestration.setPrice(p.option.provider, p.option.model, typedFor(p));
       await orchestration.approve(ask.id, {
         routing: { agents: Object.fromEntries(given.flatMap(({ agent, option }) => (option ? [[agent.id, { provider: option.provider, model: option.model }]] : []))), cloud: cloud && companies.length > 0 },
         ceilingUsd: costs ? most : 0,
@@ -129,7 +133,10 @@ function Asking({ ask, choices, prices, routes, moving, onAnswered }: { ask: Orc
         </span>
         <span>It calls itself “{name}”.{ask.purpose ? ' In its own words:' : ''}</span>
         {ask.purpose && <q className="ask-words">{quoted(ask.purpose)}</q>}
-        <span>It can put questions to your AI models, and OAIY sends each to one. It reaches nothing else of OAIY: no files, phone, tools or settings.</span>
+        <span>
+          It can put questions to your AI models{ask.agents.some((a) => isPictures(a.wants.work)) && ' and have them make pictures'}, and OAIY sends each to one. It reaches nothing else of OAIY: no files,
+          phone, tools or settings.
+        </span>
         {ask.resumes && (
           <span>
             It goes on with what it began on {new Date(ask.resumes.openedAtMs).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}, which has cost {dollars(ask.resumes.spentUsd)} so far.
@@ -141,14 +148,14 @@ function Asking({ ask, choices, prices, routes, moving, onAnswered }: { ask: Orc
       </div>
 
       <ul className="ask-agents" aria-label="Its agents, and who answers each">
-        {given.map(({ agent, local, order, ways, option }) => (
+        {given.map(({ agent, work, local, order, options, ways, option }) => (
           <li key={agent.id}>
             <label className="form-row">
               <span>{quoted(agent.label) || agent.id}</span>
               <select value={picked[agent.id] ?? ''} disabled={busy} onChange={(e) => setPicked((p) => ({ ...p, [agent.id]: e.target.value }))}>
                 <option value="">OAIY chooses</option>
                 {picked[agent.id] && !option && <option value={picked[agent.id]}>Not there any more</option>}
-                {options.filter((o) => !local || isHere(o.destination)).map((o) => (
+                {options.map((o) => (
                   <option key={o.key} value={o.key}>
                     Always {o.model} · {o.name}
                   </option>
@@ -158,7 +165,7 @@ function Asking({ ask, choices, prices, routes, moving, onAnswered }: { ask: Orc
             <p className="form-hint">
               {option
                 ? placeWords(option.destination)
-                : `${WORK.find((w) => w.id === agent.wants.work)?.name ?? 'Work'}: ${ways.length ? ways.map((w) => wayName(w, choices)).join(', then ') : order.length ? 'nothing in OAIY’s order that may answer it' : 'reading OAIY’s order…'}.`}
+                : `${workName(work)}: ${ways.length ? ways.map((w) => wayName(w, forWork(choices, work))).join(', then ') : order.length ? 'nothing in OAIY’s order that may answer it' : 'reading OAIY’s order…'}.`}
               {local && ' It asked to stay on this computer.'}
             </p>
           </li>
@@ -172,14 +179,14 @@ function Asking({ ask, choices, prices, routes, moving, onAnswered }: { ask: Orc
         </label>
       )}
 
-      {paid.map((o) => {
-        const price = priceOf(prices, o.provider, o.model);
+      {paid.map((p) => {
+        const price = priceNow(p);
         return price ? (
-          <p key={o.key} className="form-hint">
-            {o.model}: {priceWords(price)} You can change this under Connections, Orchestration.
+          <p key={p.id} className="form-hint">
+            {p.option.model}: {priceWords(price)} You can change this under Connections, Orchestration.
           </p>
         ) : (
-          <PriceFields key={o.key} title={`What ${o.model} costs (${o.name})`} draft={draft} id={o.key} disabled={busy} />
+          <PriceFields key={p.id} title={`What ${p.option.model} costs (${p.option.name})`} draft={draft} id={p.id} pictures={isPictures(p.work)} disabled={busy} />
         );
       })}
 

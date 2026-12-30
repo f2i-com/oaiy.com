@@ -11,8 +11,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use super::binding::{Binding, Way};
+use super::call::PICTURES;
 use super::decision::{Event, Question, Told, Turn};
 use super::money::Spent;
+use super::pictures::Picture;
+use super::routing::Work;
 use super::{now_ms, sha256, usd, Answer, Refusal};
 
 /// The version of the contract an app says it is written for.
@@ -92,7 +95,7 @@ pub(super) enum Record {
     Opened { run: String, open_id: String, session: String, app: String, origin: Option<String>, budget: u64, deadline_ms: i64, agents: Vec<Agent>, bindings: Vec<Binding> },
     /// Gone on with under a newer session, which the owner approved for it.
     Resumed { session: String, bindings: Vec<Binding>, deadline_ms: i64, budget: u64 },
-    Asked { request: String, attempt: u32, step: String, agent: String, session: String, state_version: u64, hash: String, held: u64, #[serde(default)] private: Vec<String>, #[serde(default)] events: Vec<Event>, #[serde(default)] told: Option<Told> },
+    Asked { request: String, attempt: u32, step: String, agent: String, session: String, state_version: u64, hash: String, held: u64, #[serde(default)] private: Vec<String>, #[serde(default)] events: Vec<Event>, #[serde(default)] told: Option<Told>, #[serde(default)] work: Option<Work> },
     /// It left for this model: from here on it may cost what is held.
     Sent { request: String, way: Way, held: u64, price_version: Option<u32> },
     /// That model did not take it, which cost nothing: the next in the order is asked.
@@ -129,7 +132,9 @@ pub(super) struct Decision {
     pub request: String,
     pub step: String,
     pub agent: String,
-    session: String,
+    pub session: String,
+    /// The kind of work it is, where it is said (an older record does not).
+    work: Option<Work>,
     state_version: u64,
     hash: String,
     pub attempt: u32,
@@ -152,13 +157,24 @@ pub(super) struct Decision {
     latency_ms: u64,
     pub failure: Option<(String, String)>,
     pub commit: Option<Commit>,
-    asked_ms: i64,
+    pub asked_ms: i64,
+    sent_ms: i64,
+    pub ended_ms: i64,
     told: Option<Told>,
 }
 
 impl Decision {
     pub fn under_way(&self) -> bool {
         matches!(self.status, Status::Queued | Status::Running)
+    }
+    /// Whether it can go on where OAIY was closed: it never left, or left for a model that costs nothing.
+    pub fn may_go_on(&self) -> bool {
+        self.status == Status::Queued || (self.status == Status::Running && self.held == 0)
+    }
+    /// The pictures that were made for it.
+    fn pictures(&self) -> Vec<Picture> {
+        let made = self.arguments.get(PICTURES).filter(|_| self.told.is_none() && self.action.as_deref() == Some(PICTURES));
+        made.and_then(|all| serde_json::from_value(all.clone()).ok()).unwrap_or_default()
     }
     pub fn charged(&self) -> u64 {
         self.paid.values().fold(0, |sum, c| sum.saturating_add(*c))
@@ -281,6 +297,7 @@ impl Run {
 
     fn apply(&mut self, line: Line) {
         self.seq = line.seq;
+        let at = line.at_ms;
         match line.record {
             Record::Opened { run, open_id, session, app, origin, budget, deadline_ms, agents, bindings } => {
                 (self.id, self.open_id, self.session, self.app, self.origin) = (run, open_id, session, app, origin);
@@ -289,7 +306,7 @@ impl Run {
             Record::Resumed { session, bindings, deadline_ms, budget } => {
                 (self.session, self.bindings, self.deadline_ms, self.budget, self.stopped) = (session, bindings, deadline_ms, budget, None);
             }
-            Record::Asked { request, attempt, step, agent, session, state_version, hash, held, private, events, told } => {
+            Record::Asked { request, attempt, step, agent, session, state_version, hash, held, private, events, told, work } => {
                 if state_version > self.version {
                     self.version = state_version;
                     self.raised.push((state_version, step.clone()));
@@ -304,29 +321,32 @@ impl Run {
                 }
                 let before = self.decisions.iter().position(|d| d.request == request).map(|i| self.decisions.remove(i));
                 self.decisions.push(Decision {
-                    request, step, agent, session, state_version, hash, attempt, status: Status::Queued, held, private,
+                    request, step, agent, session, work, state_version, hash, attempt, status: Status::Queued, held, private,
                     way: None, price_version: None, passed: Vec::new(),
                     paid: before.as_ref().map(|d| d.paid.clone()).unwrap_or_default(), told: before.and_then(|d| d.told).or(told),
-                    action: None, arguments: Map::new(), model: None, usage: None, latency_ms: 0, failure: None, commit: None, asked_ms: line.at_ms,
+                    action: None, arguments: Map::new(), model: None, usage: None, latency_ms: 0, failure: None, commit: None, asked_ms: at, sent_ms: 0, ended_ms: 0,
                 });
             }
             Record::Sent { request, way, held, price_version } => self.change(&request, |d| {
-                (d.status, d.way, d.held, d.price_version) = (Status::Running, Some(way), held, price_version);
+                (d.status, d.way, d.held, d.price_version, d.sent_ms) = (Status::Running, Some(way), held, price_version, at);
             }),
             Record::Passed { request, model, why } => self.change(&request, |d| {
                 (d.status, d.way, d.held, d.price_version) = (Status::Queued, None, 0, None);
-                d.passed.push((model, why));
+                // (one that is busy is gone back to, and found busy again)
+                if !d.passed.contains(&(model.clone(), why.clone())) {
+                    d.passed.push((model, why));
+                }
             }),
             Record::Decided { request, action, arguments, ended } => self.change(&request, |d| {
-                d.end(ended);
+                d.end(ended, at);
                 (d.status, d.action, d.arguments) = (Status::Decided, Some(action), arguments);
             }),
             Record::Failed { request, code, message, ended } => self.change(&request, |d| {
-                d.end(ended);
+                d.end(ended, at);
                 (d.status, d.failure) = (Status::Failed, Some((code, message)));
             }),
             Record::Cancelled { request, held } => self.change(&request, |d| {
-                (d.status, d.held, d.failure) = (Status::Cancelled, held, Some(("cancelled".into(), "it was stopped before it had answered".into())));
+                (d.status, d.held, d.ended_ms, d.failure) = (Status::Cancelled, held, at, Some(("cancelled".into(), "it was stopped before it had answered".into())));
             }),
             Record::Settled { request, charged } => self.change(&request, |d| {
                 d.held = 0;
@@ -353,6 +373,14 @@ impl Run {
 
     pub fn decision(&self, request: &str) -> Option<&Decision> {
         self.decisions.iter().find(|d| d.request == request)
+    }
+
+    /// A picture that was made in it.
+    pub fn picture(&self, id: &str) -> Option<Picture> {
+        self.decisions.iter().flat_map(Decision::pictures).find(|p| p.id == id)
+    }
+    pub fn pictures(&self) -> Vec<Picture> {
+        self.decisions.iter().flat_map(Decision::pictures).collect()
     }
 
     pub fn open(&self, now: i64) -> bool {
@@ -410,15 +438,14 @@ impl Run {
         }
     }
 
-    /// How `q` stands with what the run holds: known already, to be asked, or refused (the state has moved on, an event is
-    /// not this agent's to know, another question about the same turn is open).
-    pub fn standing(&self, q: &Question, hash: &str, attempt: u32) -> Answer<Standing> {
-        if let Some(d) = self.decision(&q.request_id) {
+    /// Whether `request` was asked before, as this same question (`hash`) at this `attempt`; or why it may not be asked now.
+    pub fn knows(&self, request: &str, hash: &str, attempt: u32) -> Answer<bool> {
+        if let Some(d) = self.decision(request) {
             if d.hash != hash {
                 return Err(Refusal::conflict("request_reused", "this requestId was used for another question"));
             }
             if attempt == d.attempt {
-                return Ok(Standing::Known);
+                return Ok(true);
             }
             if attempt != d.attempt + 1 || d.under_way() || d.status == Status::Decided {
                 return Err(Refusal::conflict("not_retried", format!("this request is at attempt {} and is {}", d.attempt, json!(d.status).as_str().unwrap_or(""))));
@@ -429,7 +456,15 @@ impl Run {
         } else if attempt != 1 {
             return Err(Refusal::invalid("attempt begins at 1"));
         }
-        self.must_be_open()?;
+        self.must_be_open().map(|()| false)
+    }
+
+    /// How `q` stands with what the run holds: known already, to be asked, or refused (the state has moved on, an event is
+    /// not this agent's to know, another question about the same turn is open).
+    pub fn standing(&self, q: &Question, hash: &str, attempt: u32) -> Answer<Standing> {
+        if self.knows(&q.request_id, hash, attempt)? {
+            return Ok(Standing::Known);
+        }
         if self.agent(&q.agent_id).is_none() {
             return Err(Refusal::invalid(format!("{} is not one of this run's agents", q.agent_id)));
         }
@@ -469,7 +504,7 @@ impl Run {
 
     /// What `q` tells its agent: what is new to it, each event only where it may know of it, and never one that changed.
     fn tell(&self, q: &Question) -> Answer<Told> {
-        let mut told = Told { step: q.step_id.clone(), events: Vec::new(), observation: q.observation.clone() };
+        let mut told = Told { step: q.step_id.clone(), events: Vec::new(), observation: q.observation.clone(), pictures: q.images.len() };
         for event in &q.visible_events {
             if let Some((_, before)) = self.events.iter().find(|(_, e)| e.id == event.id) {
                 if before != event {
@@ -506,7 +541,13 @@ impl Run {
     /// An answer that could not be written down: it is not given out (nothing would remember it), and what it may have
     /// cost stays held. The file says the same once it is read again (it was sent, and never answered).
     pub fn lose(&mut self, request: &str) {
-        self.change(request, |d| (d.status, d.failure) = (Status::Failed, Some(("not_kept".into(), "OAIY could not write the answer down".into()))));
+        self.change(request, |d| {
+            // (what had not left cost nothing)
+            if d.status == Status::Queued {
+                d.held = 0;
+            }
+            (d.status, d.ended_ms, d.failure) = (Status::Failed, now_ms(), Some(("not_kept".into(), "OAIY could not write the answer down".into())));
+        });
     }
 
     /// The app put a decision into effect, or its rules turned it down. Once: said again it is the same answer.
@@ -540,25 +581,34 @@ impl Run {
 
     /// Over, and what was under way with it.
     pub fn stop(&mut self, why: Why) -> std::io::Result<()> {
-        if self.stopped.is_none() {
-            self.add(Record::Stopped { why })?;
-        }
-        self.cancel(None)
+        let stopped = if self.stopped.is_none() { self.add(Record::Stopped { why }) } else { Ok(()) };
+        self.cancel(None).and(stopped)
+    }
+
+    /// `request` was stopped: `held` of what it could cost may still be charged for. Its call has ended whether or not that
+    /// could be written down.
+    pub fn cancelled(&mut self, request: &str, held: u64) -> std::io::Result<()> {
+        self.add(Record::Cancelled { request: request.into(), held }).inspect_err(|_| self.lose(request))
     }
 
     /// Cancel what is under way, or the part of it that `session` asked. What had left may still be charged for.
     pub fn cancel(&mut self, session: Option<&str>) -> std::io::Result<()> {
         let going: Vec<(String, u64)> = self.decisions.iter().filter(|d| d.under_way() && session.is_none_or(|s| d.session == s))
             .map(|d| (d.request.clone(), if d.status == Status::Running { d.held } else { 0 })).collect();
-        for (request, held) in going {
-            self.add(Record::Cancelled { request, held })?;
-        }
-        Ok(())
+        going.into_iter().map(|(request, held)| self.cancelled(&request, held)).fold(Ok(()), |all, one| all.and(one))
     }
 
-    /// What was under way when OAIY stopped: what had not left is free to be asked again; what had may have been charged.
-    pub fn settle_interrupted(&mut self) {
+    /// What was under way when OAIY stopped: what waits still (`goes_on`) keeps its place in the queue; what had not left is
+    /// free to be asked again; what had may have been charged.
+    pub fn settle_interrupted(&mut self, goes_on: impl Fn(&str) -> bool) {
         for d in self.decisions.clone().into_iter().filter(Decision::under_way) {
+            if goes_on(&d.request) && d.may_go_on() {
+                let model = d.way.as_ref().map(|w| w.name().to_string());
+                let waits = model.map_or(Ok(()), |model| self.add(Record::Passed { request: d.request.clone(), model, why: "OAIY was closed before it had answered".into() }));
+                if waits.is_ok() {
+                    continue;
+                }
+            }
             let held = if d.status == Status::Running { d.held } else { 0 };
             let message = match held {
                 0 => "OAIY was stopped before it was answered: ask again with the next attempt",
@@ -580,7 +630,10 @@ impl Run {
             "model": { "asked": answered.map(|w| &w.model), "answered": answered.and(d.model.as_ref()), "where": answered.map(|w| w.destination.place()) }, "usage": d.usage, "latencyMs": d.latency_ms,
             "settlement": d.settlement(), "costUsd": usd(d.charged()), "heldUsd": usd(d.held), "priceVersion": d.price_version,
         });
-        if let Some(action) = &d.action {
+        let pictures = d.pictures();
+        if !pictures.is_empty() {
+            v[PICTURES] = json!(pictures);
+        } else if let Some(action) = &d.action {
             v["action"] = json!(action);
             v["arguments"] = json!(d.arguments);
         }
@@ -637,6 +690,18 @@ impl Run {
         }).collect();
         json!({ "runId": self.id, "appId": self.app, "status": self.state(), "openedAtMs": self.opened_ms, "deadlineMs": self.deadline_ms,
             "agents": self.bindings.iter().map(shown_binding).collect::<Vec<_>>(), "budget": self.budget(), "decisions": decisions })
+    }
+
+    /// A question as the owner's queue shows it: what kind of work it is, for whom, and which model has it or did it.
+    pub fn in_queue(&self, d: &Decision) -> Value {
+        let binding = self.bindings.iter().find(|b| b.agent == d.agent);
+        let way = d.way.as_ref();
+        json!({
+            "runId": self.id, "requestId": d.request, "agent": binding.map_or(&d.agent, |b| &b.label), "work": d.work.or(binding.map(|b| b.work)).unwrap_or_default(), "status": d.status,
+            "askedAtMs": d.asked_ms, "sentAtMs": (d.sent_ms > 0).then_some(d.sent_ms), "endedAtMs": (d.ended_ms > 0).then_some(d.ended_ms),
+            "model": d.model.as_deref().or(way.map(Way::name)), "provider": way.map(|w| &w.provider_name), "latencyMs": d.latency_ms,
+            "costUsd": usd(d.charged()), "settlement": d.settlement(), "error": d.failure.as_ref().map(|(_, message)| message),
+        })
     }
 
     /// What it takes to play the run again without asking a model: the actions put into effect, in order, with the state
@@ -724,8 +789,9 @@ impl Decision {
 }
 
 impl Decision {
-    fn end(&mut self, ended: Ended) {
+    fn end(&mut self, ended: Ended, at: i64) {
         self.pay(ended.charged);
+        self.ended_ms = at;
         (self.held, self.model, self.usage, self.latency_ms) = (ended.held, ended.model, ended.usage, ended.latency_ms);
     }
 }

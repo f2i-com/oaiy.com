@@ -174,6 +174,22 @@ describe('OrchestrationPrompt', () => {
     expect(approve.mock.calls[0][1].ceilingUsd).toBe(0);
   });
 
+  it('asks for a price for each picture of a model an agent that makes them is fixed to, beside its price for words', async () => {
+    const paints = { ...company, works: { picture: { model: '', available: true } } };
+    const drawn = [...routes(engine), { work: 'picture', own: true, models: [way(engine), { ...way(company), model: 'image-1' }] }];
+    shows({ prices: [price], choices: [{ ...engine, works: { picture: { model: 'painter', available: true } } }, paints], routes: drawn, requests: [request({ agents: [agent('red'), agent('painter', { work: 'picture' })] })] });
+    await mount(<OrchestrationPrompt />);
+    expect(container.textContent).toContain('It can put questions to your AI models and have them make pictures');
+    expect(container.textContent).toContain('Making pictures: painter.');
+    expect(Array.from(selects()[1].options).map((o) => o.textContent)).toEqual(['OAIY chooses', 'Always painter · OAIY engine', 'Always image-1 · A company']);
+    await put(selects()[1], 'co\nimage-1');
+    await put(field('A picture'), '0.04');
+    await put(field('Spend at most'), '1');
+    await press('Approve');
+    expect(setPrice).toHaveBeenCalledExactlyOnceWith('co', 'image-1', { pictureUsd: 0.04 });
+    expect(approve).toHaveBeenCalledExactlyOnceWith('ask_1', { routing: { agents: { painter: { provider: 'co', model: 'image-1' } }, cloud: false }, ceilingUsd: 1, hours: 4 });
+  });
+
   it('says what an app that goes on has cost, and can always turn it away', async () => {
     shows({ requests: [request({ resumes: { runId: 'run_1', openedAtMs: 1, spentUsd: 0.004 } })] });
     await mount(<OrchestrationPrompt />);

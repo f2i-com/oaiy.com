@@ -34,7 +34,7 @@ use serde_json::{json, Value};
 use self::identity::Identity;
 use self::store::{Peers, Role, Settings};
 
-pub(crate) use primary::{chat_told_by, lent_models, worker_at, Lent};
+pub(crate) use primary::{chat_told_by, lent_models, pictures_told_by, worker_at, Lent};
 pub use primary::{apply_defaults, chat_on_worker, choose_default, default_chat_entry, remote_services, router, service_target, ServiceTarget};
 
 /// The protocol a worker and a primary speak (`/worker/v1`).

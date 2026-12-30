@@ -1045,19 +1045,19 @@ pub async fn chat_on_worker(node_id: &str, mut body: Value) -> Response {
     chat_on(net, node_id, axum::body::Bytes::from(body.to_string())).await
 }
 
-/// A paired worker's language model, as an app's questions can go to it (`orchestrate`): whichever its engine has.
+/// A paired worker's engines, as an app's questions can go to them (`orchestrate`).
 #[derive(Clone, Debug)]
 pub(crate) struct Lent {
     pub node_id: String,
     /// The worker's name.
     pub name: String,
-    /// The model it has, as last heard; empty where it has none, or was not heard from yet.
-    pub model: String,
-    /// Why it cannot be asked now.
-    pub why: Option<String>,
+    /// What its engines last said they have (their discovery document).
+    pub has: Value,
+    /// Why none of them can be asked now.
+    pub off: Option<String>,
 }
 
-/// The language model of each paired worker, while this computer uses others.
+/// The engines of each paired worker, while this computer uses others.
 pub(crate) fn lent_models(net: &Network) -> Vec<Lent> {
     if !net.settings().uses() {
         return Vec::new();
@@ -1067,17 +1067,33 @@ pub(crate) fn lent_models(net: &Network) -> Vec<Lent> {
     let lent = |p: Peer| {
         let state = nodes.get(&p.node_id);
         let heard = state.and_then(|s| s.capabilities.as_ref());
-        let model = heard.and_then(|c| c.pointer("/discovery/defaults/llm")).and_then(Value::as_str).unwrap_or("").to_string();
-        let why = if !state.is_some_and(|s| s.online) {
+        let off = if !state.is_some_and(|s| s.online) {
             Some(format!("{} does not answer", p.name))
         } else if heard.is_some_and(|c| c.get("enginesDown") == Some(&json!(true)) || c.get("discovery").is_none_or(Value::is_null)) {
             Some(format!("{}'s engine is not running", p.name))
         } else {
-            model.is_empty().then(|| format!("no language model is chosen in {}'s Engines", p.name))
+            None
         };
-        Lent { node_id: p.node_id, name: p.name, model, why }
+        let has = heard.and_then(|c| c.get("discovery")).cloned().unwrap_or(Value::Null);
+        Lent { node_id: p.node_id, name: p.name, has, off }
     };
     workers.into_iter().map(lent).collect()
+}
+
+/// Ask a paired worker's engines for pictures (`ai::pictures::pictures_told`, for a worker): `path` is one of their
+/// gateway's routes. Dropping the future drops the request, and the worker stops making them.
+pub(crate) async fn pictures_told_by(net: &Network, node_id: &str, path: &str, body: &Value) -> Result<crate::ai::pictures::Made, ChatFailure> {
+    let (peer, client) = worker_of(net, node_id).map_err(|_| ChatFailure::NotSent(GatewayError::BadRequest(format!("{node_id} is not a computer this one uses"))))?;
+    let sent = client.post(url(&peer.address, &format!("/worker/v1/gateway{path}"))).header("content-type", "application/json").body(body.to_string()).send().await;
+    let answer = sent.map_err(|e| {
+        if e.is_connect() {
+            went_offline(net, &peer, &e);
+        }
+        unsent(e)
+    })?;
+    let status = answer.status().as_u16();
+    let bytes = crate::ai::gateway::read_capped_with_limit(answer, crate::ai::pictures::MAX_ANSWER).await.map_err(|e| ChatFailure::Unknown(e.message().to_string()))?;
+    crate::ai::pictures::read_made(status, &bytes)
 }
 
 /// The paired worker at `ip`, by its node id.

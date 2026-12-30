@@ -76,6 +76,19 @@ describe('AgentsHost', () => {
     expect(sent).toHaveLength(before);
   });
 
+  it('has pictures made and taken back for the app, and gives it those of its runs', async () => {
+    await letIn();
+    answers['POST /api/orchestration/runs/run_1/pictures'] = [200, { status: 'queued', queue: { ahead: 1, paused: false } }];
+    answers['GET /api/orchestration/runs/run_1/pictures/pic_1'] = [200, { url: 'data:image/png;base64,AA==' }];
+    answers['POST /api/orchestration/runs/run_1/decisions/p1/cancel'] = [200, { status: 'cancelled' }];
+    const wish = { requestId: 'p1', agentId: 'painter', prompt: 'a cat' };
+    expect((await host.answer(app, { method: 'POST', path: '/runs/run_1/pictures?waitSeconds=0', body: wish })).body).toMatchObject({ status: 'queued' });
+    expect(sent.at(-1)).toMatchObject({ body: wish, token: 'Bearer oaiyorc_secret' });
+    expect((await host.answer(app, { method: 'GET', path: '/runs/run_1/pictures/pic_1?as=url' })).body).toEqual({ url: 'data:image/png;base64,AA==' });
+    expect((await host.answer(app, { method: 'POST', path: '/runs/run_1/decisions/p1/cancel' })).status).toBe(200);
+    for (const path of ['/runs/run_1/pictures/../x', '/runs/run_1/pictures/a/b', '/runs/run_1/decisions/p1/cancel/x']) expect((await host.answer(app, { method: 'GET', path })).status, path).toBe(404);
+  });
+
   it('forgets a session OAIY has ended', async () => {
     await letIn();
     answers['GET /api/orchestration/session'] = [401, { error: { code: 'session_ended', message: 'no' } }];

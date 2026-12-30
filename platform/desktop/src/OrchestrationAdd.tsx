@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react';
 import { Loader2, Plug } from 'lucide-react';
-import { aiProviders, type ModelWay } from './api';
+import { aiProviders, type AgentWork, type ModelRate, type ModelWay } from './api';
 import type { Orchestrating } from './OrchestrationPanel';
 import { PriceFields, usePriceDraft } from './PriceFields';
-import { ENGINE, isOaiy, keyOf, modelOptions, placeName, priceOf } from './orchestrationWords';
+import { ENGINE, isOaiy, isPictures, keyOf, modelOptions, placeName, priceOf } from './orchestrationWords';
 import { ANOTHER_SERVER, PROVIDER_PRESETS, connectProvider, notReady, savedAs, type ProviderPreset } from './providerSetup';
 import { errorText } from './SetupParts';
 
@@ -16,16 +16,21 @@ const NEW = 'new:';
 /** Another computer with OAIY, before one is paired. */
 const PAIR = 'pair';
 
+/** A name that says the model makes pictures: a company's list has all its models in one. */
+const PICTURE_MODEL = /image|picture|paint/i;
+
 type Props = Pick<Orchestrating, 'all' | 'busy'> & {
+  /** The work it is to do; `all.choices` say how each stands for it. */
+  work: AgentWork;
   refresh: () => Promise<void>;
   /** The models the order has already. */
   taken: ModelWay[];
-  onAdd: (way: ModelWay, price: { inputUsd: number; outputUsd: number } | null) => Promise<void>;
+  onAdd: (way: ModelWay, price: ModelRate | null) => Promise<void>;
   onCancel: () => void;
   onOpenNetwork: () => void;
 };
 
-export default function OrchestrationAdd({ taken, all, busy, refresh, onAdd, onCancel, onOpenNetwork }: Props) {
+export default function OrchestrationAdd({ work, taken, all, busy, refresh, onAdd, onCancel, onOpenNetwork }: Props) {
   const choices = all.choices ?? [];
   const options = modelOptions(choices);
   // (a provider that was set up without a model of its own is one to choose from all the same)
@@ -38,11 +43,12 @@ export default function OrchestrationAdd({ taken, all, busy, refresh, onAdd, onC
 
   const chosen = choices.find((c) => c.provider === from);
   const preset = from.startsWith(NEW) ? PROVIDER_PRESETS.find((p) => NEW + p.id === from) : undefined;
-  const presets = PROVIDER_PRESETS.filter((p) => p.id === ANOTHER_SERVER || !providers.some((c) => c.provider === p.id));
+  const pictures = isPictures(work);
+  const presets = PROVIDER_PRESETS.filter((p) => (p.id === ANOTHER_SERVER || !providers.some((c) => c.provider === p.id)) && !(pictures && p.protocol === 'anthropic'));
   const way: ModelWay | null = chosen ? { provider: from, providerName: chosen.name, model: isOaiy(from) ? '' : model.trim(), destination: chosen.destination } : null;
   const key = way ? keyOf(way) : '';
-  const priced = !way || isOaiy(from) || Boolean(priceOf(all.prices, from, way.model));
-  const typed = priced ? null : draft.read(key);
+  const priced = !way || isOaiy(from) || Boolean(priceOf(all.prices, from, way.model, work));
+  const typed = priced ? null : draft.read(key, pictures);
   const twice = taken.some((w) => keyOf(w) === key);
   const ready = way && (isOaiy(from) || way.model) && !twice && (priced || typed);
 
@@ -68,7 +74,8 @@ export default function OrchestrationAdd({ taken, all, busy, refresh, onAdd, onC
     </option>
   );
   const paired = options.some((o) => isOaiy(o.provider) && o.provider !== ENGINE);
-  const models = listed?.of === from ? (listed.models ?? []) : null;
+  // (those that make pictures come first where one is to be chosen)
+  const models = listed?.of === from ? [...(listed.models ?? [])].sort((a, b) => (pictures ? Number(PICTURE_MODEL.test(b)) - Number(PICTURE_MODEL.test(a)) : 0)) : null;
 
   return (
     <div className="route-add">
@@ -118,7 +125,7 @@ export default function OrchestrationAdd({ taken, all, busy, refresh, onAdd, onC
             setListed({ of: id, models: given });
             await refresh();
             setFrom(id);
-            setModel(given.length === 1 ? given[0] : '');
+            setModel(given.length === 1 && !pictures ? given[0] : '');
           }}
         />
       )}
@@ -134,10 +141,11 @@ export default function OrchestrationAdd({ taken, all, busy, refresh, onAdd, onC
           {way && isOaiy(from) && (
             <p className="form-hint">
               {from === ENGINE
-                ? 'Whichever model your engine has when a question comes. You choose it under Engines.'
-                : `Whichever model ${way.providerName} has when a question comes${chosen?.model ? `, now ${chosen.model}` : ''}. It is chosen on that computer.`}
+                ? `Whichever model your engine has for this when a job comes${chosen?.model ? `, now ${chosen.model}` : ''}. You choose it under Engines.`
+                : `Whichever model ${way.providerName} has for this when a job comes${chosen?.model ? `, now ${chosen.model}` : ''}. It is chosen on that computer.`}
             </p>
           )}
+          {way && chosen && !chosen.available && <p className="form-hint">Not ready now: {chosen.why}.</p>}
           {way && !isOaiy(from) && (
             <label className="form-row">
               <span>Model</span>
@@ -148,10 +156,10 @@ export default function OrchestrationAdd({ taken, all, busy, refresh, onAdd, onC
                 ))}
               </datalist>
               {models?.length === 0 && <small className="form-hint">{way.providerName} gives no list of its models now, so type the exact name.</small>}
-              {Boolean(models?.length && way.model && !models.includes(way.model)) && <small className="form-hint">{way.providerName} does not list this one.</small>}
+              {Boolean(!pictures && models?.length && way.model && !models.includes(way.model)) && <small className="form-hint">{way.providerName} does not list this one.</small>}
             </label>
           )}
-          {way?.model && !priced && <PriceFields title={`What ${way.model} costs (${way.providerName})`} draft={draft} id={key} disabled={busy} />}
+          {way?.model && !priced && <PriceFields title={`What ${way.model} costs (${way.providerName})`} draft={draft} id={key} pictures={pictures} disabled={busy} />}
           <span className="banner-actions">
             <button type="submit" className="btn-tiny btn-primary" disabled={busy || !ready}>
               Add

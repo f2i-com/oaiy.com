@@ -249,7 +249,7 @@ These tools read and change the database file (or its seeds) in the project. The
 
 ## AI agents in an app
 
-An app can put questions to AI models: players in a game, characters, the staff of a business, a chat. It asks through OAIY, which holds the models and the keys, and chooses the model for every question. Never write a provider's address, a model's name or an API key into an app, never ask the person for one, and offer no list of models. The app says what each agent's work is: `wants: { work: 'quick' }` for many small decisions, `'careful'` for few hard ones, nothing for the rest, and `where: 'local'` for what must stay on this computer. The person approves the app once in OAIY's own window and says how much it may spend; which model does which work they set there, under Connections, Orchestration.
+An app can put questions to AI models (players in a game, characters, the staff of a business, a chat), show them pictures, and have pictures made or changed. It asks through OAIY, which holds the models and the keys, and chooses the model for every job. Never write a provider's address, a model's name or an API key into an app, never ask the person for one, and offer no list of models. The app says what each agent's work is: `wants: { work: 'quick' }` for many small decisions, `'careful'` for few hard ones, `'picture'` to make pictures, `'edit'` to change them, nothing for the rest, and `where: 'local'` for what must stay on this computer. The person approves the app once in OAIY's own window and says how much it may spend; which model does which work they set there, under Connections, Orchestration.
 
 Start from `two-agents` (`softn_examples`), or copy its `oaiy-agents.js` into the app: it is the whole client. In a classic app, load it with `<script src="oaiy-agents.js"></script>` before the logic and use `OaiyAgents.softn(softn)`. In a Container v2 app:
 
@@ -293,6 +293,17 @@ if (d.status === 'decided') {
 - `d.model.answered` is the model OAIY sent that question to, and `d.model.where` is `local`, `network` or `cloud`. It can differ from one question to the next: show it where it is of interest, and rely on nothing else about it.
 - `to` on an event names who may see it. No other agent does, and it stays out of the public replay.
 - `d.status` is `failed` or `cancelled` where no decision came, with `d.error.code` and `d.error.message`. A refusal throws, with a `code` such as `over_budget`. Show the message, and let the person go on or stop. `run.cancel()` stops the run.
+- Show an agent pictures with `images: [url]` in the question: `data:` URLs (PNG, JPEG, WebP), or ids of pictures made in the run.
+- An agent whose work is `'picture'` or `'edit'` is asked with `run.picture`, not `decide`, and there is nothing to commit:
+
+```js
+const made = await run.picture({ requestId: 'p1', agentId: 'painter', prompt: 'a lighthouse in ink', size: '1024x1024' }, {
+  onWait: (queue) => { status = queue ? `${queue.ahead} before it` : 'being made'; },
+});
+if (made.status === 'decided') imageUrl = await run.pictureUrl(made.pictures[0].id);   // a data: URL; OAIY keeps it for a day
+```
+
+- Making a picture can take minutes, and jobs queue: show that it waits. `{ wait: false }` leaves a job in the queue, `run.wait(requestId)` has its end, and `run.withdraw(requestId)` takes it back. `images` with `edit` are the pictures to change.
 - `run.replay()` with `OaiyAgents.play(replay, start, apply)` plays a finished run again without asking a model.
 - It works in the preview when the Agent runs in OAIY or is connected to it. Elsewhere `connect` throws, and the app should say so.
 

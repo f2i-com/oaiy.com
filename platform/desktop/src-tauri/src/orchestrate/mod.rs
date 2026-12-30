@@ -14,8 +14,12 @@
 //! - `decision` what an app may ask in one go, what a model is told, and whether its reply is one of the allowed actions.
 //! - `run`      a run: its steps, each agent's own history, what was decided and put into effect. A file of records
 //!   (one line each, written before anything relies on it) is the run; what is in memory is read from it.
+//! - `pictures` the pictures an app sends, and those that were made for it.
+//! - `work`     what an app does: opens a run, asks its agents for decisions and pictures.
+//! - `queue`    what waits, what is being done, and stopping one of them; kept for when OAIY is closed in between.
 //! - `lanes`    whose turn it is: one call at a time on this computer's own models, runs in turn.
-//! - `work`     asking the model, and what is owed when that goes wrong.
+//! - `call`     asking the model, and what is owed when that goes wrong.
+//! - `owner`    the owner's page: who is let in, what was spent, the prices and the models to choose from.
 //! - `trial`    the owner's own question to a few models at once.
 //! - `routes`   the API: the owner's side (`/api/ai/orchestration`), and the app's (`/api/orchestration`).
 //!
@@ -23,9 +27,13 @@
 
 mod asks;
 mod binding;
+mod call;
 mod decision;
 mod lanes;
 mod money;
+mod owner;
+mod pictures;
+mod queue;
 mod routes;
 mod routing;
 mod run;
@@ -43,7 +51,6 @@ use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Notify;
-use tokio::task::AbortHandle;
 
 pub use routes::router;
 
@@ -134,8 +141,7 @@ struct Inner {
     prices: Vec<money::Price>,
     routes: Vec<routing::Order>,
     runs: HashMap<String, run::Run>,
-    /// The calls being made now, by run and request: what cancelling one stops.
-    flying: HashMap<(String, String), AbortHandle>,
+    queue: queue::Queue,
 }
 
 impl Inner {
@@ -148,9 +154,9 @@ impl Inner {
         let now = now_ms();
         self.sessions.iter().any(|s| s.live(now) && (run.session == s.id || run.has_cost(&s.id)))
     }
-    /// What `model` costs from `provider` at `base_url`.
-    fn price(&self, provider: &str, base_url: &str, model: &str) -> Option<&money::Price> {
-        self.prices.iter().find(|p| p.provider == provider && p.base_url == base_url && p.model == model)
+    /// What `model` costs from `provider` at `base_url`, for a token or for a picture.
+    fn price(&self, provider: &str, base_url: &str, model: &str, per: money::Per) -> Option<&money::Price> {
+        self.prices.iter().find(|p| p.provider == provider && p.base_url == base_url && p.model == model && p.rate.per() == per)
     }
 }
 
@@ -162,11 +168,32 @@ pub(crate) struct Core {
     lanes: lanes::Lanes,
     /// Said whenever a decision changes: what a caller that waits listens for.
     changed: Notify,
+    /// The hold on the folder, for as long as this lives.
+    holds: std::sync::OnceLock<std::fs::File>,
 }
 
+/// How long a second OAIY on the same folder waits for the first to be gone: one that is started again overlaps with itself.
+const HOLD_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 impl Core {
-    /// Open what is kept under `data_dir`. A call that was under way when OAIY stopped is settled now: it was never
-    /// sent, or what became of it is not known.
+    /// `open`, for as long as no other program has the folder open: two of them would send what waits there twice, and write
+    /// over each other's records of what was paid. The second keeps what it is asked in memory alone.
+    pub fn open_alone(data_dir: &Path, wait: std::time::Duration) -> Arc<Core> {
+        match hold(&data_dir.join(DIR), wait) {
+            Ok(held) => {
+                let core = Self::open(data_dir);
+                let _ = core.holds.set(held);
+                core
+            }
+            Err(e) => {
+                log::error!("orchestration: another OAIY has {} open ({e}): this one begins without what is there and keeps nothing", data_dir.display());
+                Self::with(Inner::default(), None)
+            }
+        }
+    }
+
+    /// Open what is kept under `data_dir`. A call that was under way when OAIY stopped is settled now: it waits still
+    /// (`go_on`), it was never sent, or what became of it is not known.
     pub fn open(data_dir: &Path) -> Arc<Core> {
         let dir = data_dir.join(DIR);
         let mut inner = Inner { sessions: read_list(&dir.join(SESSIONS_FILE)), prices: read_list(&dir.join(PRICES_FILE)), routes: read_list(&dir.join(ROUTES_FILE)), ..Inner::default() };
@@ -181,8 +208,7 @@ impl Core {
                 continue;
             }
             match run::Run::read(&path) {
-                Ok(mut run) => {
-                    run.settle_interrupted();
+                Ok(run) => {
                     inner.runs.insert(run.id.clone(), run);
                 }
                 Err(e) => {
@@ -196,7 +222,19 @@ impl Core {
                 }
             }
         }
+        let now = now_ms();
+        let mut waited = queue::read_jobs(&dir, |call| {
+            let d = inner.runs.get(&call.run)?.decision(&call.request).filter(|d| d.attempt == call.attempt && d.under_way() && d.may_go_on())?;
+            inner.sessions.iter().any(|s| s.id == d.session && s.live(now)).then_some(d.asked_ms)
+        });
+        for run in inner.runs.values_mut() {
+            let id = run.id.clone();
+            run.settle_interrupted(|request| waited.iter().any(|call| call.run == id && call.request == request));
+        }
+        waited.retain(|call| inner.runs.get(&call.run).is_some_and(|run| run.wants(&call.request, call.attempt)));
+        inner.queue.waited = waited;
         let core = Self::with(inner, Some(dir));
+        core.clear_pictures();
         if ended {
             if let Err(e) = core.save_sessions(&mut core.lock()) {
                 log::error!("orchestration: {e}");
@@ -206,7 +244,7 @@ impl Core {
     }
 
     fn with(inner: Inner, dir: Option<PathBuf>) -> Arc<Core> {
-        Arc::new(Core { inner: Mutex::new(inner), dir, lanes: lanes::Lanes::default(), changed: Notify::new() })
+        Arc::new(Core { inner: Mutex::new(inner), dir, lanes: lanes::Lanes::default(), changed: Notify::new(), holds: std::sync::OnceLock::new() })
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -249,7 +287,9 @@ impl Core {
     }
 
     fn forget_run(&self, inner: &mut Inner, id: &str) {
-        inner.runs.remove(id);
+        if let Some(run) = inner.runs.remove(id) {
+            self.drop_pictures(&run.pictures());
+        }
         if let Some(path) = self.run_path(id) {
             let _ = std::fs::remove_file(path);
         }
@@ -280,25 +320,30 @@ impl Core {
 
     /// Stop a run: what waits is dropped, what is under way is stopped (a model may charge for what it had done).
     fn stop_run(&self, inner: &mut Inner, id: &str, why: run::Why) -> Answer<()> {
-        let flying: Vec<(String, String)> = inner.flying.keys().filter(|(run, _)| run == id).cloned().collect();
-        for key in flying {
-            if let Some(call) = inner.flying.remove(&key) {
-                call.abort();
-            }
-        }
+        self.ground(inner, id, |_| true);
         let run = inner.runs.get_mut(id).ok_or_else(|| Refusal::missing("run"))?;
         run.stop(why).map_err(Refusal::not_kept)
     }
 
     /// Stop what `session` has under way in a run that another session goes on with.
     fn stop_asked(&self, inner: &mut Inner, id: &str, session: &str) -> Answer<()> {
+        let asked = inner.runs.get(id).ok_or_else(|| Refusal::missing("run"))?.asked_by(session);
+        self.ground(inner, id, |request| asked.iter().any(|a| a == request));
         let run = inner.runs.get_mut(id).ok_or_else(|| Refusal::missing("run"))?;
-        for request in run.asked_by(session) {
-            if let Some(call) = inner.flying.remove(&(id.to_string(), request)) {
-                call.abort();
-            }
-        }
         run.cancel(Some(session)).map_err(Refusal::not_kept)
+    }
+}
+
+fn hold(dir: &Path, wait: std::time::Duration) -> std::io::Result<std::fs::File> {
+    crate::secret_file::create_private_dir(dir)?;
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(".lock"))?;
+    let until = std::time::Instant::now() + wait;
+    loop {
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => return Ok(file),
+            Err(e) if std::time::Instant::now() >= until => return Err(e),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+        }
     }
 }
 

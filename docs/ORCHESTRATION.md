@@ -1,8 +1,9 @@
 # Apps that use OAIY's AI models
 
-One way for an app to put questions to AI models: a SoftN app, a FormLogic page, any web page, or a program on this
-computer. OAIY holds the models, the keys and the money, and chooses the model for every question. The app holds its rules
-and its state. It says what its agents' work is, never which model should do it.
+One way for an app to put questions to AI models, show them pictures, and have pictures made or changed: a SoftN app, a
+FormLogic page, any web page, or a program on this computer. OAIY holds the models, the keys and the money, chooses the
+model for every job, and queues what comes at once. The app holds its rules and its state. It says what its agents' work
+is, never which model should do it.
 
 ```
 app: rules, state, screen            OAIY: models, keys, spending
@@ -17,10 +18,12 @@ app: rules, state, screen            OAIY: models, keys, spending
 - [Being let in](#being-let-in)
 - [A run](#a-run)
 - [Decisions](#decisions)
+- [Pictures](#pictures)
+- [The queue](#the-queue)
 - [What it costs](#what-it-costs)
 - [When something goes wrong](#when-something-goes-wrong)
 - [Replay and resuming](#replay-and-resuming)
-- [Plain chat](#plain-chat)
+- [Plain calls, as OpenAI's](#plain-calls-as-openais)
 - [What is kept, and what is private](#what-is-kept-and-what-is-private)
 - [Codes](#codes)
 - [What is not built yet](#what-is-not-built-yet)
@@ -31,8 +34,10 @@ In the Agent, choose **New SoftN app → Rock Paper Scissors** (`app/starters/tw
 Approve it in OAIY. The screen shows which model played each round. Then switch the models off and press **Play it again
 from the record**.
 
-**Connections → Orchestration** has the rest: which model does which work, the apps that are let in and who answered each of
-their questions, and one question to try on two models at once.
+**Connections → Orchestration** has the rest: the jobs under way and waiting, which model does which work, and the apps that
+are let in and who did each of their jobs. **Try it** there does any kind of work the way an app has it done: a question, one
+about a picture, a picture to make or to change. It goes to the model OAIY chooses or to up to four at once, and more than
+once to see them queue. **Test** beside a kind of work opens it there.
 
 ## Connect an app
 
@@ -56,8 +61,8 @@ Only the first line depends on what the app is:
 | A Container v2 SoftN app | `OaiyAgents.web(api)`, with `import { api } from 'softn:api'` |
 | A web page (FormLogic included), or a program | `OaiyAgents.http()`, which asks `http://127.0.0.1:17972` |
 
-All three have the same operations: `connect`, `openRun`, and a run's `decide`, `commit`, `reject`, `cancel` and
-`replay`. The rest of this page is the HTTP API under them. Every body is JSON, in camelCase, and a field the API does
+All three have the same operations: `connect`, `openRun`, and a run's `decide`, `picture`, `wait`, `withdraw`, `commit`,
+`reject`, `cancel` and `replay`. The rest of this page is the HTTP API under them. Every body is JSON, in camelCase, and a field the API does
 not know is refused rather than ignored.
 
 ### A SoftN app on softn.com
@@ -84,16 +89,16 @@ The app says two things of each agent, in `wants`:
 
 | | |
 |---|---|
-| `work` | `everyday` (unless it says otherwise), `quick` for many small decisions, `careful` for few that are hard |
+| `work` | For questions: `everyday` (unless it says otherwise), `quick` for many small decisions, `careful` for few that are hard, `look` for questions about pictures. For pictures: `picture` to make them, `edit` to change them |
 | `where` | `any`, or `local` for what must stay on this computer |
 
 The owner keeps an order of models for each kind of work, under **Connections → Orchestration**. **Add a model** takes one
 from:
 
 - **OAIY's engine** on this computer, or on **another computer with OAIY** that is [paired with this one](NETWORK.md). Either
-  answers with whichever model it has at the time, and costs nothing;
+  works with whichever model it has for that kind of work at the time, and costs nothing;
 - **an external API**: OpenAI, Anthropic, OpenRouter, Google AI Studio, or any OpenAI-compatible server. Its key is entered
-  right there, and is kept with the other AI providers. No app sees it.
+  right there, and is kept with the other AI providers. No app sees it. Anthropic makes no pictures.
 
 Each question goes to the first model in the order, and to the next when that one:
 
@@ -102,14 +107,17 @@ Each question goes to the first model in the order, and to the next when that on
 - turns the question down, or breaks off before its whole answer is there, where that cost nothing, or
 - could cost more than the app has left, or has no price.
 
-**Several of the owner's computers share the work.** While the first model is still answering, the next question goes to
+**Several of the owner's computers share the work.** While the first model is still busy with a job, the next goes to
 the next model in the order that is free, if it is OAIY's engine or a server of the owner's that costs nothing. So two
 agents asked at the same time are answered side by side by this computer and a paired one. One question on its own always
 goes to the first. A computer that has not answered a shared question in half of its time gives it back to the others. A company's model never takes a question just because the others are busy. The owner can turn this off
 for each kind of work (**Share it out**): then a question waits for the first model.
 
-Until the owner sets an order, everyday work goes to the model OAIY's engine has. Quick and careful work go where everyday
-work does until they have an order of their own. A change counts from the next question on: the app does not ask again.
+Until the owner sets an order, everyday work and making pictures go to the models OAIY's engine has for them. The other
+questions go where everyday work does until they have an order of their own, and changing pictures where making them does. A
+question that comes with a picture is `look`, whatever its agent's work: without an order for that it goes by its agent's. A
+model that is known not to see pictures is passed over for it. A change counts from the next job on: the app does not ask
+again.
 
 What bounds it:
 
@@ -200,11 +208,12 @@ The answer has the `runId`. Opening again with the same `requestId` gives the sa
     { "name": "show", "description": "Show your hand.",
       "arguments": { "hand": { "type": "string", "enum": ["rock", "paper", "scissors"] } } }
   ],
-  "outputLimit": 1024, "timeoutSeconds": 60
+  "outputLimit": 1024, "timeoutSeconds": 60, "queueSeconds": 300
 }
 ```
 
-`status` is `queued` or `running` while it is under way, and `decided`, `failed` or `cancelled` once it is over.
+`timeoutSeconds` (120 unless given, 600 at most) is how long models may take for it. The time it waits for its turn does not
+count: that is `queueSeconds`. `status` is `queued` or `running` while it is under way, and `decided`, `failed` or `cancelled` once it is over.
 `GET …/decisions/:requestId?waitSeconds=15` waits for the rest (25 seconds at most a time). A decided one:
 
 ```json
@@ -242,18 +251,69 @@ refused (`already_committed`).
 - **A `requestId` is answered once.** Asked again, it is answered from what is kept, without a call. Used for another
   question, it is refused (`request_reused`). To try a failed one anew, send it with `"attempt": 2`.
 
-This computer's own models are asked one question at a time, with the runs taking turns, so that two apps do not push each
-other's models out of memory. A company's are asked at the same time. A session has at most 64 questions under way.
+`POST …/runs/:id/cancel` stops what waits, asks the active calls to stop, and ends the run. `POST …/decisions/:requestId/cancel`
+does so for one job alone. A company may charge for what it had begun.
 
-`POST …/runs/:id/cancel` stops what waits and asks the active calls to stop. A company may charge for what it had begun.
+## Pictures
+
+**Show an agent pictures** with a question's `images`: `data:` URLs (PNG, JPEG or WebP), or the ids of pictures made in the same
+run. At most 8, and 11 MB together. The answer is a decision like any other.
+
+**Have pictures made or changed** by an agent whose work is `picture` or `edit`. `POST /api/orchestration/runs/:id/pictures?waitSeconds=15`:
+
+```json
+{ "requestId": "poster-1", "agentId": "painter", "prompt": "a lighthouse in ink", "size": "1024x1024", "count": 1 }
+```
+
+With `images`, given as above, it changes those. `size` is `"WxH"` or `"auto"`; without it, it is the model's to choose. `count` is 4 at
+most. `timeoutSeconds` is 900 unless given, 3,600 at most. An agent's `instructions` go before every prompt. The job is waited for,
+asked again, tried again, cancelled and paid for like a decision, under the same `requestId` rules, and there is nothing to commit.
+A decided one has, in place of an action:
+
+```json
+"pictures": [{ "id": "pic_…", "type": "image/png", "width": 1024, "height": 1024, "bytes": 1843200 }]
+```
+
+`GET …/runs/:id/pictures/:id` gives the picture itself, and `?as=url` gives `{"url": "data:…"}`. OAIY keeps it for a day, so an app
+stores what it wants to keep. With the client:
+
+```js
+const made = await run.picture({ requestId: 'poster-1', agentId: 'painter', prompt: 'a lighthouse in ink' });
+image.src = await run.pictureUrl(made.pictures[0].id);
+await run.picture({ requestId: 'poster-2', agentId: 'retoucher', prompt: 'make it night', images: [made.pictures[0].id] });
+```
+
+## The queue
+
+What is asked waits for its turn and is done, one job after another, until all of it is. An OAIY's engine, and any other model on
+one computer, does one job at a time, with the runs taking turns, so that two apps do not push each other's models out of memory. A
+company's models do four at a time.
+
+A job that waits has `"status": "queued"` and `"queue": {"ahead": 2, "paused": false}`: how many are before it, and whether its model is
+busy with something else that comes first, such as a phone call. It waits as long as its run is open, or for `queueSeconds` (a day
+at most). With the client:
+
+```js
+for (const [i, prompt] of prompts.entries()) await run.picture({ requestId: `p${i}`, agentId: 'painter', prompt }, { wait: false });
+const first = await run.wait('p0', { onWait: (queue) => show(queue ? `${queue.ahead} before it` : 'under way') });
+await run.withdraw('p3');
+```
+
+- **Closed while jobs wait, OAIY goes on with them when it is open again.** A question that was being answered at that moment,
+  with none waiting behind it, is `interrupted` and can be tried again. So is one that had left for a model that is paid for:
+  it is not sent twice.
+- The owner sees every job under **Connections → Orchestration**, and can stop any of them.
+- A session has at most 64 jobs under way. The pictures that wait may take 128 MB of memory for one app and 256 MB for all.
 
 ## What it costs
 
 An OAIY's engine costs nothing, here or on a paired computer. For any other model, the owner enters its price (dollars for a
-million tokens in and out) when adding it or approving an app, or says that it is free. Without a price it cannot be asked
+million tokens in and out, or for a picture it makes) when adding it or approving an app, or says that it is free. A model that
+charges by a picture's size or quality is entered at the most it charges. Without a price it cannot be asked
 (`price_missing`). A price belongs to the provider's address: a provider that is moved to another one needs its prices again.
 
-1. Before a call, the most it could cost is worked out from its size and `outputLimit`, and held.
+1. Before a call, the most it could cost is worked out from its size, its pictures and `outputLimit`, or from the number of
+   pictures it is to make, and held.
 2. What is held and spent counts against both the run's budget and the session's limit, in one step. A call that does not
    fit is refused (`over_budget`, `402`, with `couldCostUsd` and `leftUsd`). Two calls at once cannot both take the last cent.
 3. When the provider says what was used, that is charged and the rest let go: `settlement` is `settled`.
@@ -292,17 +352,27 @@ then has what the new session may spend, beside what it has cost already.
 If a run's file cannot be read, OAIY sets it aside (`.unreadable`) and ends every session, since what they had left is not
 known. The apps ask again.
 
-## Plain chat
+## Plain calls, as OpenAI's
 
-For an app that only needs an answer in words, `POST /api/orchestration/v1/chat/completions` takes the OpenAI shape, with
-the agent's id as `model` and an `Idempotency-Key` header. It is counted, limited and stopped like the rest. Text only: no
-tools, and no streaming. `GET /api/orchestration/v1/models` lists the agents.
+For a program that speaks OpenAI's API already. The agent's id is the `model`, and `GET /api/orchestration/v1/models` lists the
+agents:
+
+| | |
+|---|---|
+| `POST /api/orchestration/v1/chat/completions` | An answer in words, with pictures as `image_url` parts (`data:` URLs). No tools, and no streaming |
+| `POST /api/orchestration/v1/images/generations` | `prompt`, `n`, `size`; answered with `b64_json` |
+| `POST /api/orchestration/v1/images/edits` | The same with `images: [{"image_url": "data:…"}]`. As JSON, not as a form |
+
+Each is held open until it is done, and waits ten minutes at most for its turn. It is counted, limited and stopped like the
+rest. Send an `Idempotency-Key`: a call whose answer was lost is then answered again, not done again. One without it is taken back
+when its caller hangs up, unless it had left for a model that is paid for.
 
 ## What is kept, and what is private
 
 Everything is in `orchestration/` in OAIY's data folder: `sessions.json` (tokens as hashes only), `prices.json`,
 `routes.json` (the orders of models), and one file for each run with the app's instructions, events and answers. The newest
-200 finished runs are kept. It is not part of a backup. What a company's model is asked goes to that company, and OAIY's
+200 finished runs are kept. Pictures that were made are in `pictures/` for a day, 2 GB at most, and jobs that wait in `jobs/`
+until they are done. It is not part of a backup. What a company's model is asked goes to that company, and OAIY's
 window says so before the owner approves. A paired computer keeps what it is asked by its own settings. The owner's page shows which model answered each question, and not what was said.
 
 The owner's side is under `/api/ai/orchestration`. Approving, routing, prices and settling answer to OAIY's own window alone, not to
@@ -316,19 +386,20 @@ a paired app or the Agent.
 | `session_ended` | 401 | No session, or it is over: ask to be let in |
 | `over_budget` | 402 | It could cost more than is left |
 | `origin_mismatch`, `wrong_app`, `owner_only` | 403 | The token is used from another place, for another app, or on the owner's side |
-| `not_found` | 404 | No such request, run or decision of this app's |
+| `not_found` | 404 | No such request, run, decision or picture of this app's |
 | `model_unavailable`, `not_local`, `price_missing`, `agent_not_approved` | 409 | The agent cannot be asked as it was approved |
 | `stale_state`, `step_version`, `being_decided`, `already_committed`, `not_decided` | 409 | It does not fit where the run stands |
 | `request_reused`, `event_changed`, `event_not_for_agent` | 409 | It contradicts what was said before |
 | `not_retried`, `reconcile_first` | 409 | This `attempt` is not the next one, or the last one's cost is not known yet |
 | `run_over`, `run_full`, `too_many_runs` | 409 | The run has ended or holds its 5,000 questions, or the session its 100 runs |
 | `run_open` | 409 | For the owner: a run cannot be deleted while its app is let in |
-| `rate_limited`, `too_many_at_once` | 429 | Too many apps are asking to be let in, or 64 questions are under way |
+| `rate_limited`, `too_many_at_once` | 429 | Too many apps are asking to be let in, or too many jobs are under way |
 | `not_kept` | 500 | OAIY could not write its record, so nothing was sent |
 
 | Failed | Meaning |
 |---|---|
-| `timeout`, `answer_lost`, `interrupted` | No whole answer came. A paid call stays held |
+| `timeout`, `answer_lost`, `interrupted` | No whole answer came, or its turn did not come in time. A paid call stays held |
+| `busy` | Every model that could take it was busy for as long as it could wait |
 | `provider_unreachable`, `provider_refused`, `provider_failed` | The provider could not be reached, said no, or broke off |
 | `model_unavailable`, `model_mismatch`, `model_unreported` | The model is gone, another one answered, or the provider does not say which did |
 | `output_too_large`, `invalid_reply`, `refused_by_model` | The answer was cut off, was no allowed action, or the model would not answer |
@@ -353,7 +424,7 @@ They can use the same operations: an app written against `openRun`, `decide`, `c
 |---|---|
 | The core | `cargo test --lib orchestrate::` in `platform/desktop/src-tauri` |
 | The client | `node --test platform/protocol/clients/javascript/tests/unit.test.mjs` |
-| The client against the desktop's code, a business enquiry from reception to sales | `node --test platform/protocol/clients/javascript/tests/live.test.mjs` |
+| The client against the desktop's code: a business enquiry from reception to sales, and pictures made in a queue | `node --test platform/protocol/clients/javascript/tests/live.test.mjs` |
 | An app in the Agent's preview, playing with two models | `node tests/e2e/agents.mjs` in `app` |
 
 The last two start a stand-in desktop: OAIY's own code with made-up models. No real model is asked.

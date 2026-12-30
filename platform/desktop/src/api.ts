@@ -787,8 +787,11 @@ export type AskingFrom = { kind: 'page'; origin: string } | { kind: 'program' } 
 /** Where what a model is told goes. */
 export type ModelPlace = { kind: 'engine' } | { kind: 'thisComputer' | 'network' | 'cloud'; host: string };
 
-/** The kind of work an agent does: OAIY has an order of models for each. */
-export type AgentWork = 'everyday' | 'quick' | 'careful';
+/**
+ * The kind of work an agent does: OAIY has an order of models for each. `look` is questions about pictures, `picture` makes
+ * them from words and `edit` out of others.
+ */
+export type AgentWork = 'everyday' | 'quick' | 'careful' | 'look' | 'picture' | 'edit';
 
 /** A model a question can go to. The engine's has no name here: it is whichever model the engine has. */
 export interface ModelWay {
@@ -798,7 +801,10 @@ export interface ModelWay {
   destination: ModelPlace;
 }
 
-/** The models for one kind of work, the first choice first. Without one of its `own`, work goes the way everyday work does. */
+/**
+ * The models for one kind of work, the first choice first. Without an order of its `own`, other questions go the way everyday
+ * work does, changing pictures the way making them does, and making them to OAIY's engine.
+ */
 export interface WorkRoute {
   work: AgentWork;
   own: boolean;
@@ -835,14 +841,19 @@ export interface ModelChoice {
   destination: ModelPlace;
   available: boolean;
   why?: string | null;
+  /** How it stands for the work that not every model does: an engine has another model for it. */
+  works?: Partial<Record<AgentWork, { model: string | null; available: boolean; why?: string | null }>>;
 }
 
-/** What a provider's model costs, in dollars for a million tokens. */
+/** What a model costs: in dollars for a million tokens, or for a picture it makes. */
+export type ModelRate = { inputUsd: number; outputUsd: number } | { pictureUsd: number };
+/** A price that was entered. A model can have one of each kind; what is not of its kind is null. */
 export interface ModelPrice {
   provider: string;
   model: string;
-  inputUsd: number;
-  outputUsd: number;
+  inputUsd: number | null;
+  outputUsd: number | null;
+  pictureUsd?: number | null;
   version: number;
   setAtMs: number;
 }
@@ -881,6 +892,35 @@ export interface OrchestrationOverview {
   routes: WorkRoute[];
   /** The models to choose from; there while a request waits, and when asked for. */
   choices?: ModelChoice[];
+  /** What waits and what is being answered, in the order it came; and what was done lately, the last first. */
+  queue?: OrchestrationJob[];
+  recent?: OrchestrationJob[];
+}
+
+/** Its place in OAIY's queue: how many are before it, and whether it waits for a model that is busy with something else. */
+export interface QueuePlace {
+  ahead: number;
+  paused: boolean;
+}
+
+/** One question or picture that waits, is under way or is over: what kind of work it is, not what was said. */
+export interface OrchestrationJob {
+  runId: string;
+  requestId: string;
+  agent: string;
+  work: AgentWork;
+  status: OrchestrationDecision['status'];
+  app: { name: string; from: AskingFrom | null };
+  askedAtMs: number;
+  sentAtMs: number | null;
+  endedAtMs: number | null;
+  model: string | null;
+  provider: string | null;
+  latencyMs: number;
+  costUsd: number;
+  settlement: OrchestrationDecision['settlement'];
+  error: string | null;
+  queue?: QueuePlace;
 }
 
 /** One question an app put to an agent, as its owner sees it: what became of it, not what was said. */
@@ -900,6 +940,10 @@ export interface OrchestrationDecision {
   settlement: 'free' | 'pending' | 'settled' | 'uncertain';
   error?: { code: string; message: string };
   askedAtMs: number;
+  /** While it is queued. */
+  queue?: QueuePlace;
+  /** What it made, where it was to make pictures. */
+  pictures?: { id: string; type: string; width: number; height: number; bytes: number }[];
 }
 
 export interface OrchestrationRun {
@@ -923,10 +967,16 @@ export const orchestration = {
   /** Route an app that is let in another way, from its next question on. */
   reroute: (id: string, routing: AgentRouting) =>
     request<void>(`/api/ai/orchestration/sessions/${encodeURIComponent(id)}/routes`, { method: 'POST', body: JSON.stringify(routing) }),
-  /** Put one question to a few models at once; `null` is whichever OAIY sends everyday work to. */
-  trial: (body: { question: string; answers: string[]; models: ({ provider: string; model: string } | null)[]; ceilingUsd: number }) =>
+  /** Take one job back, out of the queue or while it is under way. */
+  withdraw: (runId: string, requestId: string) =>
+    request<void>(`/api/ai/orchestration/queue/${encodeURIComponent(runId)}/${encodeURIComponent(requestId)}`, { method: 'DELETE' }),
+  /** A picture made in one of the owner's own tries, as a `data:` URL. */
+  picture: (runId: string, id: string) =>
+    request<{ url: string }>(`/api/ai/orchestration/runs/${encodeURIComponent(runId)}/pictures/${encodeURIComponent(id)}?as=url`),
+  /** Put one question, or one picture to make or change, to a few models at once, each `times` times; `null` is whichever OAIY sends that work to. */
+  trial: (body: { work: AgentWork; question: string; answers: string[]; images: string[]; size?: string; models: ({ provider: string; model: string } | null)[]; times: number; ceilingUsd: number }) =>
     request<{ runId: string; sessionId: string }>('/api/ai/orchestration/trial', { method: 'POST', body: JSON.stringify(body) }),
-  setPrice: (provider: string, model: string, price: { inputUsd: number; outputUsd: number } | null) =>
+  setPrice: (provider: string, model: string, price: ModelRate | null) =>
     request<void>('/api/ai/orchestration/prices', { method: 'POST', body: JSON.stringify({ provider, model, ...price }) }),
   /** The person looked at the provider's usage page: that call was charged, or was not. */
   settle: (runId: string, requestId: string, charged: boolean) =>

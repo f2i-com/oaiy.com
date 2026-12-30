@@ -645,7 +645,7 @@ mod tests {
         assert_eq!(
             reaches,
             [
-                ("owner", 165 + 11 + 8 + 3 + 6 + 1 + 19 + 1 + 4 + 6 + 5 + 12), // local voice backend
+                ("owner", 165 + 11 + 8 + 3 + 6 + 1 + 19 + 1 + 4 + 6 + 5 + 14), // local voice backend
                 ("agent", 78 + 5 + 7 + 3 + 5 + 2 + 4 + 4 + 4 + 1 + 1),
                 ("flows", 64 + 3 + 6 + 2 + 4),
                 ("flows-host", 54 + 3 + 6 + 2 + 4),

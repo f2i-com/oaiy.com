@@ -58,6 +58,12 @@ fn fail(status: u16, message: impl AsRef<str>) -> Reply {
     Reply { status, body: error_json(message.as_ref(), kind, code) }
 }
 
+/// 503 for as long as something else has the GPU or a model is on its way: whoever asks later is served. (Every other 503
+/// says what is wrong, and asking again changes nothing of it.)
+fn busy(message: impl AsRef<str>) -> Reply {
+    Reply { status: 503, body: error_json(message.as_ref(), "server_error", "busy") }
+}
+
 pub fn json_reply(w: &mut TcpStream, status: u16, v: &Json) -> io::Result<bool> {
     respond(w, status, "application/json", v.to_json().as_bytes(), true)?;
     Ok(true)
@@ -119,7 +125,7 @@ pub fn handle(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream, m: Matched
     // (a voice designed is a speech job too: `POST` on the voices' own route)
     let media = matches!(m.target.as_str(), "images" | "edits" | "videos" | "speech" | "voices" | "music" | "sound" | "model3d" | "background" | "upscale");
     if media && method == "POST" && m.rest.trim_matches('/').is_empty() && studio.media.queued() >= media::MAX_QUEUED {
-        return send(w, Err(fail(503, format!("the media queue is full ({} jobs waiting); try again soon", media::MAX_QUEUED))));
+        return send(w, Err(busy(format!("the media queue is full ({} jobs waiting); try again soon", media::MAX_QUEUED))));
     }
     match (m.target.as_str(), m.spec.as_str()) {
         ("chat", _) => proxy(studio, req, w, "/v1/chat/completions"),
@@ -272,7 +278,7 @@ fn egpu_chat(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream, cfg: &Json,
             here(&why);
             return None;
         }
-        Err(Unready::Loading(why)) => return Some(send(w, Err(fail(503, why)))),
+        Err(Unready::Loading(why)) => return Some(send(w, Err(busy(why)))),
     };
     let auth = format!("Bearer {}", endpoint.key);
     let thinking = if egpu::thinks(llm, &asked) { "1" } else { "0" };
@@ -539,7 +545,7 @@ fn plugin_llm_proxy(
     let _lease = if needs_gpu {
         let lease = match studio.media.chat_lease(true, CHAT_WAIT) {
             Ok(l) => l,
-            Err(e) => return send(w, Err(fail(503, e))),
+            Err(e) => return send(w, Err(busy(e))),
         };
         studio.media.let_go_local();
         if target.inference.gpu.device_policy == "pause_llm"
@@ -644,7 +650,7 @@ fn proxy(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream, upstream: &str)
         || (!studio.llm.is_running() && media::needs_media_gpu(&cfg, None));
     let lease = match studio.media.chat_lease(exclusive, CHAT_WAIT) {
         Ok(l) => l,
-        Err(e) => return send(w, Err(fail(503, e))),
+        Err(e) => return send(w, Err(busy(e))),
     };
     if let Some(name) = model.as_deref() {
         if let Err(e) = studio.llm.prepare_runtime(&llm, name) {
@@ -672,7 +678,7 @@ fn proxy(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream, upstream: &str)
     };
     // (held while it is answered: not stopped for being idle under a long reply)
     let Some((held, fermion)) = studio.llm.hold_endpoint(&endpoint) else {
-        return send(w, Err(fail(503, "The language model changed while loading. Please try again.")));
+        return send(w, Err(busy("The language model changed while loading. Please try again.")));
     };
     if fermion {
         if let Some(adapted) = neutrino_request(&body, &llm) {

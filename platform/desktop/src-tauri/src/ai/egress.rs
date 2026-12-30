@@ -28,6 +28,8 @@ const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// from a picture model takes a minute or two to load the language model again), so neither cap above may cut
 /// it: the whole request and the silence before its first token get the engine's wait.
 const ENGINE_WAIT: Duration = Duration::from_secs(15 * 60);
+/// Pictures are answered once all of them are made, with not a byte before: whoever asks says how long that may take.
+const PICTURE_WAIT: Duration = Duration::from_secs(60 * 60);
 
 /// Reject any address a proxy must never reach (identical predicate to
 /// `downloads::is_disallowed_ip`): loopback, RFC1918 private, link-local incl.
@@ -193,7 +195,7 @@ pub fn check_base_url_syntax(base_url: &str, allow_local: bool) -> Result<(), St
 /// Full request-time validation: join `base_url` + `path` (path can't escape the
 /// base), require https (or http when `allow_local`), reject creds, and reject a
 /// host that is / resolves to an internal address. Returns the outbound URL.
-fn request_url(base_url: &str, path: &str, allow_local: bool) -> Result<reqwest::Url, String> {
+pub(super) fn request_url(base_url: &str, path: &str, allow_local: bool) -> Result<reqwest::Url, String> {
     if base_url.len() > 4096 || base_url.chars().any(|c| c.is_control() || c == ' ') {
         return Err("provider base URL is invalid".into());
     }
@@ -329,14 +331,26 @@ pub(super) fn provider_client(streaming: bool, direct: bool, target: &Target) ->
 
 /// The client for OAIY's own engine (on this computer, so never through a proxy): see `ENGINE_WAIT`.
 pub(super) fn engine_client(streaming: bool, target: &Target) -> Result<reqwest::Client, String> {
+    waiting_client(ENGINE_WAIT, !streaming, true, target)
+}
+
+/// The client pictures are asked for with: see `PICTURE_WAIT`.
+pub(super) fn patient_client(direct: bool, target: &Target) -> Result<reqwest::Client, String> {
+    waiting_client(PICTURE_WAIT, true, direct, target)
+}
+
+/// A client that hears nothing for as long as `wait` before it gives up, or has the `whole` answer within it.
+fn waiting_client(wait: Duration, whole: bool, direct: bool, target: &Target) -> Result<reqwest::Client, String> {
     let mut builder = target.pin(reqwest::Client::builder())
         .user_agent(concat!("oaiy-desktop/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(ENGINE_WAIT)
-        .no_proxy();
-    if !streaming {
-        builder = builder.timeout(ENGINE_WAIT);
+        .read_timeout(wait);
+    if whole {
+        builder = builder.timeout(wait);
+    }
+    if direct {
+        builder = builder.no_proxy();
     }
     builder.build().map_err(|e| format!("http client build failed: {e}"))
 }

@@ -13,8 +13,8 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::binding::{engine_way, lent_by, lent_way, look_up, set_up, Binding, Destination, Way};
-use super::money::Price;
+use super::binding::{engine_way, lent_by, lent_way, look_up, makes_pictures, set_up, Binding, Destination, Way};
+use super::money::{Amount, Per, Price};
 use super::{now_ms, Answer, Core, Inner, Refusal, Session};
 use crate::ai::routes::ENGINE_PROVIDER_ID;
 use crate::ai::AiState;
@@ -32,9 +32,34 @@ pub(crate) enum Work {
     Quick,
     /// Few decisions that are hard to get right.
     Careful,
+    /// Questions about pictures. One that comes with a picture is this, whatever its agent does otherwise.
+    Look,
+    /// Making pictures from words.
+    Picture,
+    /// Making pictures out of others.
+    Edit,
 }
 
-const ALL: [Work; 3] = [Work::Everyday, Work::Quick, Work::Careful];
+const ALL: [Work; 6] = [Work::Everyday, Work::Quick, Work::Careful, Work::Look, Work::Picture, Work::Edit];
+
+impl Work {
+    /// Whether what comes of it is pictures, and not an answer.
+    pub fn is_pictures(self) -> bool {
+        matches!(self, Work::Picture | Work::Edit)
+    }
+    /// What its models are paid for.
+    pub fn per(self) -> Per {
+        if self.is_pictures() { Per::Picture } else { Per::Token }
+    }
+    /// The work whose order it goes by when it has none of its own.
+    fn follows(self) -> Option<Work> {
+        match self {
+            Work::Everyday | Work::Picture => None,
+            Work::Edit => Some(Work::Picture),
+            _ => Some(Work::Everyday),
+        }
+    }
+}
 
 /// The models for one kind of work, the first choice first.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -80,47 +105,54 @@ fn missing_price(model: &str) -> Refusal {
 }
 
 impl Inner {
-    /// The order for `work`: its own, else everyday work's, else the engine alone.
+    /// The order for `work`: its own, else that of the work it follows, else the engine alone.
     fn order(&self, work: Work) -> Order {
         let own = |work| self.routes.iter().find(|o| o.work == work && !o.ways.is_empty()).cloned();
-        own(work).or_else(|| own(Work::Everyday)).unwrap_or_else(|| Order { work, ways: vec![engine_way()], waits: false })
+        own(work).or_else(|| own(work.follows()?)).unwrap_or_else(|| Order { work, ways: vec![engine_way()], waits: false })
+    }
+
+    /// The order a question of `agent`'s goes by, being `work`: one that comes with a picture goes by its own order, and
+    /// without one by its agent's.
+    fn order_of(&self, agent: &Binding, work: Work) -> Order {
+        let own = self.routes.iter().any(|o| o.work == work && !o.ways.is_empty());
+        self.order(if work == Work::Look && !own { agent.work } else { work })
     }
 
     /// Which of `ways` a question to `agent` may be shared out among: where the first is on one of the owner's computers, all
     /// that are and cost nothing. A company's model is not asked to save a wait.
-    pub(super) fn shared(&self, agent: &Binding, ways: &[&Way]) -> Vec<usize> {
-        let costs_nothing = |w: &Way| w.is_oaiy() || self.price(&w.provider, &w.base_url, &w.model).is_some_and(Price::is_free);
+    pub(super) fn shared(&self, agent: &Binding, work: Work, ways: &[&Way]) -> Vec<usize> {
+        let costs_nothing = |w: &Way| w.is_oaiy() || self.price(&w.provider, &w.base_url, &w.model, work.per()).is_some_and(Price::is_free);
         let own = |w: &Way| !w.destination.is_cloud() && costs_nothing(w);
-        match agent.pinned.is_none() && ways.first().is_some_and(|w| own(w)) && !self.order(agent.work).waits {
+        match agent.pinned.is_none() && ways.first().is_some_and(|w| own(w)) && !self.order_of(agent, work).waits {
             true => (0..ways.len()).filter(|&i| own(ways[i])).collect(),
             false => vec![0],
         }
     }
 
-    /// The models a question to `agent` may go to, the first choice first. `cloud` is whether its app may be sent out to a
-    /// company. One the owner fixed the agent to is their word on that agent.
-    pub(super) fn ways(&self, cloud: bool, agent: &Binding) -> Vec<Way> {
+    /// The models a question to `agent` may go to, the first choice first, for the kind of `work` the question is. `cloud` is
+    /// whether its app may be sent out to a company. One the owner fixed the agent to is their word on that agent.
+    pub(super) fn ways(&self, cloud: bool, agent: &Binding, work: Work) -> Vec<Way> {
         match &agent.pinned {
             Some(way) => vec![way.clone()],
-            None => self.order(agent.work).ways.into_iter().filter(|w| match agent.local {
+            None => self.order_of(agent, work).ways.into_iter().filter(|w| match agent.local {
                 true => w.destination.is_here(),
                 false => cloud || !w.destination.is_cloud(),
             }).collect(),
         }
     }
 
-    /// What `way` would hold of the money for a question of `tokens` (the most in, the most out) in `run`, or why it cannot
-    /// be asked: its price is not known, or there is not that much left. What the question holds already is counted as left.
-    pub(super) fn room_for(&self, way: &Way, session: &Session, run: &str, request: &str, tokens: (u64, u64)) -> Answer<(Option<Price>, u64)> {
+    /// What `way` would hold of the money for a question that comes to `most` in `run`, or why it cannot be asked: its price
+    /// is not known, or there is not that much left. What the question holds already is counted as left.
+    pub(super) fn room_for(&self, way: &Way, session: &Session, run: &str, request: &str, most: Amount) -> Answer<(Option<Price>, u64)> {
         // (an OAIY's engine is the owner's own; anything else has a price they entered, if only "nothing")
         if way.is_oaiy() {
             return Ok((None, 0));
         }
-        let price = self.price(&way.provider, &way.base_url, &way.model).ok_or_else(|| missing_price(&way.model))?;
+        let price = self.price(&way.provider, &way.base_url, &way.model, most.per()).ok_or_else(|| missing_price(&way.model))?;
         if price.is_free() {
             return Ok((None, 0));
         }
-        let most = price.cost(tokens.0, tokens.1);
+        let most = price.cost(most);
         self.runs.get(run).ok_or_else(|| Refusal::missing("run"))?.has_room(most, request, (session.ceiling, self.spent_by(&session.id).total()))?;
         Ok((Some(price.clone()), most))
     }
@@ -142,7 +174,7 @@ impl Core {
         let mut ways: Vec<Way> = Vec::new();
         for given in &body.models {
             // (one that is switched off for now keeps its place)
-            let way = self.way(ai, given)?;
+            let way = self.way(ai, given, body.work)?;
             if ways.iter().any(|w| w.provider == way.provider && w.model == way.model) {
                 return Err(Refusal::invalid(format!("{} is there twice", way.name())));
             }
@@ -158,19 +190,19 @@ impl Core {
         })
     }
 
-    /// The model `given` names, where it is now. It has a price, unless it is an OAIY's own.
-    fn way(&self, ai: &AiState, given: &Given) -> Answer<Way> {
+    /// The model `given` names for `work`, where it is now. It has a price, unless it is an OAIY's own.
+    fn way(&self, ai: &AiState, given: &Given, work: Work) -> Answer<Way> {
         if given.provider == ENGINE_PROVIDER_ID {
             return Ok(engine_way());
         }
         if let Some(node) = given.provider.strip_prefix(super::binding::LENT) {
             return lent_by(node, "that computer").map(|l| lent_way(&l)).map_err(|why| Refusal::conflict("model_unavailable", why));
         }
-        let provider = set_up(ai, &given.provider).map_err(|why| Refusal::conflict("model_unavailable", why))?;
+        let provider = set_up(ai, &given.provider).and_then(|p| if work.is_pictures() { makes_pictures(&p).map(|()| p) } else { Ok(p) }).map_err(|why| Refusal::conflict("model_unavailable", why))?;
         if given.model.trim().is_empty() || given.model.len() > 256 {
             return Err(Refusal::invalid(format!("say which model of {}", provider.name)));
         }
-        if self.lock().price(&given.provider, &provider.base_url, &given.model).is_none() {
+        if self.lock().price(&given.provider, &provider.base_url, &given.model, work.per()).is_none() {
             return Err(missing_price(&given.model));
         }
         let destination = Destination::of(&provider.base_url);
@@ -181,7 +213,7 @@ impl Core {
     pub(super) async fn routed(&self, ai: &AiState, agents: Vec<Binding>, routing: &Routing) -> Answer<Vec<Binding>> {
         known(&agents, routing)?;
         let agents = self.fixed(ai, agents, routing).await?;
-        self.ready(ai, routing.cloud, &agents).await?;
+        self.ready(ai, routing.cloud, &agents, None).await?;
         Ok(agents)
     }
 
@@ -192,7 +224,7 @@ impl Core {
             let had = agent.pinned.take();
             let Some(given) = routing.agents.get(&agent.agent) else { continue };
             let had = had.filter(|w| w.provider == given.provider && (w.is_oaiy() || w.model == given.model));
-            let way = match (self.way(ai, given), had) {
+            let way = match (self.way(ai, given, agent.work), had) {
                 (Ok(way), Some(had)) if way == had => had,
                 (Err(_), Some(had)) => had,
                 (way, _) => {
@@ -200,7 +232,7 @@ impl Core {
                     if agent.local && !way.destination.is_here() {
                         return Err(Refusal::conflict("not_local", format!("{} was asked for on this computer only, and {} is not on it", agent.label, way.provider_name)));
                     }
-                    look_up(ai, &way).await.map_err(|why| Refusal::conflict("model_unavailable", format!("{} cannot have {}: {why}", agent.label, way.name())))?;
+                    look_up(ai, &way, agent.work).await.map_err(|why| Refusal::conflict("model_unavailable", format!("{} cannot have {}: {why}", agent.label, way.name())))?;
                     way
                 }
             };
@@ -210,23 +242,24 @@ impl Core {
     }
 
     /// Whether each of these agents has a model that can be asked now, looked at before an app is let in and before a run
-    /// begins, so that an app is not left with half of its agents.
-    pub(super) async fn ready(&self, ai: &AiState, cloud: bool, agents: &[Binding]) -> Answer<()> {
-        let mut there: Vec<(Way, Result<(), String>)> = Vec::new();
+    /// begins, so that an app is not left with half of its agents. It is for the work each does, or for `as_work`.
+    pub(super) async fn ready(&self, ai: &AiState, cloud: bool, agents: &[Binding], as_work: Option<Work>) -> Answer<()> {
+        let mut there: Vec<(Way, Work, Result<(), String>)> = Vec::new();
         for agent in agents {
-            let ways = self.lock().ways(cloud, agent);
+            let work = as_work.unwrap_or(agent.work);
+            let ways = self.lock().ways(cloud, agent, work);
             if ways.is_empty() {
                 let bound = if agent.local { "on this computer" } else { "without going to a company" };
                 return Err(Refusal::conflict("model_unavailable", format!("OAIY has no model for {} {bound}: its owner sets the order on Connections, Orchestration", agent.label)));
             }
             let mut whys = Vec::new();
             for way in &ways {
-                let known = there.iter().find(|(w, _)| w == way).map(|(_, said)| said.clone());
+                let known = there.iter().find(|(w, for_work, _)| w == way && *for_work == work).map(|(_, _, said)| said.clone());
                 let said = match known {
                     Some(said) => said,
                     None => {
-                        let said = super::binding::offered(ai, way).await;
-                        there.push((way.clone(), said.clone()));
+                        let said = super::binding::offered(ai, way, work).await;
+                        there.push((way.clone(), work, said.clone()));
                         said
                     }
                 };

@@ -1,6 +1,7 @@
 /**
  * OAIY's orchestration, for an app: put questions to AI models through OAIY, which chooses the model for each. The app says
- * what the work is (`work`: everyday, quick or careful) and what must stay on this computer (`where: 'local'`).
+ * what the work is (`work`: everyday, quick, careful or look for questions, picture or edit for pictures) and what must stay
+ * on this computer (`where: 'local'`). OAIY queues what is asked and does one job after another.
  * The contract is docs/ORCHESTRATION.md. One plain file with nothing to install: a classic script (it makes the global
  * `OaiyAgents`), or `import './oaiy-agents.js'` for the same.
  *
@@ -18,6 +19,10 @@
  *   if (d.status === 'decided' && legal(state, d)) { state = apply(state, d); await run.commit(d, 1, OaiyAgents.hash(state)); }
  *   else if (d.status === 'decided') await run.reject(d);
  *
+ *   // with an agent let in for `wants: { work: 'picture' }`:
+ *   const made = await run.picture({ requestId: 'p1', agentId: 'painter', prompt: 'a lighthouse in ink', size: '1024x1024' }, { onWait: (q) => show(q) });
+ *   if (made.status === 'decided') image.src = await run.pictureUrl(made.pictures[0].id);
+ *
  * The app keeps the rules: a decision is a proposal until the app has checked it against its state and committed it.
  */
 var OaiyAgents = (function () {
@@ -26,6 +31,8 @@ var OaiyAgents = (function () {
   var API = '/api/orchestration';
   /** How long an answer is waited for at a time, in seconds: under the time a SoftN app's host gives a call. */
   var WAIT = 15;
+  /** The same where the app shows its place in the queue: how often it hears of it. */
+  var WAIT_SHOWN = 2;
   var LOOK_MS = 1500;
   var TRIES = 3;
 
@@ -66,6 +73,21 @@ var OaiyAgents = (function () {
     function runOf(opened) {
       var id = opened.runId;
       var at = '/runs/' + encodeURIComponent(id);
+      function asked(requestId) { return at + '/decisions/' + encodeURIComponent(requestId); }
+      /** Wait for the end of what was asked as `requestId`, which stands as `d`. */
+      async function ended(requestId, d, options) {
+        var tell = options && options.onWait;
+        while (d.status === 'queued' || d.status === 'running') {
+          if (tell) tell(d.status === 'queued' ? d.queue || { ahead: 0, paused: false } : null);
+          d = await call('GET', asked(requestId) + '?waitSeconds=' + (tell ? WAIT_SHOWN : WAIT));
+        }
+        return d;
+      }
+      async function ask(path, body, options) {
+        var wait = options && options.wait === false ? 0 : options && options.onWait ? WAIT_SHOWN : WAIT;
+        var d = await call('POST', at + path + '?waitSeconds=' + wait, body);
+        return wait ? ended(body.requestId, d, options) : d;
+      }
       return {
         id: id,
         /** What it was opened with: its agents, the deadline, the budget. */
@@ -74,15 +96,24 @@ var OaiyAgents = (function () {
         look: function () { return call('GET', at); },
         /**
          * Ask an agent, and wait for the end of it: `status` is `decided` (with `action` and `arguments`), `failed` or
-         * `cancelled` (with `error`), and `model.answered` is the model OAIY sent it to. It throws where the question itself is refused, such as `over_budget`.
+         * `cancelled` (with `error`), and `model.answered` is the model OAIY sent it to. It throws where the question itself is
+         * refused, such as `over_budget`. `images` shows the agent pictures: `data:` URLs, or ids of pictures made in this run.
+         *
+         * `options.onWait` is told `{ahead, paused}` while it waits in OAIY's queue and `null` once a model has it;
+         * `options.wait: false` leaves it in the queue and returns at once (`wait` has the end of it).
          */
-        decide: async function (question) {
-          var d = await call('POST', at + '/decisions?waitSeconds=' + WAIT, question);
-          while (d.status === 'queued' || d.status === 'running') {
-            d = await call('GET', at + '/decisions/' + encodeURIComponent(question.requestId) + '?waitSeconds=' + WAIT);
-          }
-          return d;
-        },
+        decide: function (question, options) { return ask('/decisions', question, options); },
+        /**
+         * Have an agent make pictures (`prompt`, `size`, `count`), or change those in `images`; waited for as `decide` is. Once it
+         * is `decided`, `pictures` has the `id`, `type`, `width` and `height` of each.
+         */
+        picture: function (wanted, options) { return ask('/pictures', wanted, options); },
+        /** A picture that was made in this run, as a `data:` URL. OAIY keeps it for a day. */
+        pictureUrl: async function (id) { return (await call('GET', at + '/pictures/' + encodeURIComponent(id) + '?as=url')).url; },
+        /** The end of a question or picture that was asked for as `requestId`. */
+        wait: async function (requestId, options) { return ended(requestId, await call('GET', asked(requestId)), options); },
+        /** Take one back, out of the queue or while it is answered. The others go on. */
+        withdraw: function (requestId) { return call('POST', asked(requestId) + '/cancel', {}); },
         /** The app put `decision` into effect: its state is now at `stateVersion`, with this hash. */
         commit: function (decision, stateVersion, stateHash) {
           return call('POST', at + '/commits', { requestId: decision.requestId, outcome: 'committed', stateVersion: stateVersion, stateHash: stateHash });
