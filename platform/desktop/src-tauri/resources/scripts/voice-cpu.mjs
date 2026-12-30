@@ -2,6 +2,7 @@
 // Keep the original CPU-only mode available independently of WebGPU.
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
@@ -9,7 +10,12 @@ import { isMainThread, parentPort, workerData, Worker } from 'node:worker_thread
 import util from 'node:util';
 import { asset, assets, runtime } from './voice-assets.mjs';
 
-const voice = 'Serena';
+// The voices of tts.computer, the first of them spoken in unless another is
+// asked for. The desktop reads the same file to list them.
+const voices = JSON.parse(readFileSync(new URL('./voice-presets.json', import.meta.url), 'utf8'));
+// What a request may change of a voice (`voice_settings`): the settings its
+// neural voice follows. The engine keeps each to what it can speak.
+const adjustable = ['pitchHz', 'tractLengthCm', 'speed', 'expressiveness', 'pauses', 'brightness', 'neuralWeight'];
 const sttModel = 'conformer-small-en';
 const ttsModel = 'tts.computer-neural';
 const rate = 24000;
@@ -24,6 +30,22 @@ const expected = ['okay', 'yeah', 'yep', 'yup', 'oh', 'mhm', 'mm', 'hmm', 'uhhuh
 // An expected word heard less surely than this may be another one ("stop" on a
 // noisy line): the recording is heard again without the list.
 const unsure = 0.1;
+
+// The voice a request asks for. A name that is not one of them (a clip's, from
+// Standard) is never used to read a file: the first voice speaks. Its settings
+// are whole, so nothing of the voice before it is left in the engine.
+function spokenIn(name, changes) {
+  const asked = typeof name === 'string' ? name.trim().toLowerCase() : '';
+  const known = voices.find(voice => voice.name.toLowerCase() === asked) ?? voices[0];
+  const settings = { ...known.settings };
+  for (const key of adjustable) {
+    if (Number.isFinite(changes?.[key])) settings[key] = changes[key];
+  }
+  return {
+    name: known.name,
+    settings: JSON.stringify({ preset: known.gender, volume: 1, variation: 0.5, folds: false, seed: 0, ...settings }),
+  };
+}
 
 async function engine(dir, kind) {
   const stt = kind === 'stt';
@@ -57,7 +79,12 @@ async function engine(dir, kind) {
   }
   const handle = check(w.tts_new(...put(Buffer.from(JSON.stringify('female')))));
   check(w.tts_load_overlay(handle, ...put(await asset(dir, assets[2]))));
-  return text => {
+  let voice;
+  return ({ text, settings }) => {
+    if (settings !== voice) {
+      check(w.tts_configure(handle, ...put(Buffer.from(settings))));
+      voice = settings;
+    }
     check(w.tts_speak_wav(handle, ...put(Buffer.from(text))));
     const wav = take('tts_bytes');
     if (wav.length <= 44 || wav.readUInt32LE(24) !== rate || wav.toString('ascii', 36, 40) !== 'data') {
@@ -269,7 +296,7 @@ async function serve(dir, port, webgpu) {
       switch (req.method + ' ' + req.url) {
         case 'GET /v1/models':
           // Older peers use "cpu" to suppress uploads of reference clips.
-          // Both lightweight modes use Serena and must send that signal.
+          // Both lightweight modes have voices of their own and must send it.
           res.setHeader('x-oaiy-voice-backend', 'cpu');
           res.setHeader('x-oaiy-voice-stt', stt.device);
           res.setHeader('x-oaiy-voice-tts', tts.device);
@@ -281,7 +308,7 @@ async function serve(dir, port, webgpu) {
             stt: true, tts: true, model: sttModel, voice: ttsModel,
           });
         case 'GET /v1/audio/voices':
-          return json({ voices: [voice], default: voice });
+          return json({ voices: voices.map(voice => voice.name), default: voices[0].name });
         case 'POST /v1/audio/transcriptions': {
           const { audio, file, response_format: format = 'json' } = await body(req, 12 << 20);
           if (typeof (audio ?? file) !== 'string') throw failure(400, 'Supply a base64 WAV');
@@ -294,17 +321,17 @@ async function serve(dir, port, webgpu) {
           return json({ text });
         }
         case 'POST /v1/audio/speech': {
-          const { input, response_format: format = 'wav', prepare } = await body(req, 64 << 10);
+          const { input, voice, voice_settings: changes, response_format: format = 'wav', prepare } = await body(req, 64 << 10);
           if (typeof input !== 'string' || !input.trim() || input.length > 4096 || !['pcm', 'wav'].includes(format)) {
             throw failure(400, 'Supply up to 4096 characters and choose pcm or wav');
           }
-          // A clip name from Standard is never used to read a file.
+          const { name, settings } = spokenIn(voice, changes);
           const stream = !prepare && format === 'pcm';
           const chunks = [];
-          const cached = greeting?.input === input;
+          const cached = greeting?.input === input && greeting.settings === settings;
           for (const part of cached ? [input] : phrases(input)) {
             if (res.destroyed) return;
-            const pcm = cached ? greeting.pcm : await tts.run(part, gone.signal);
+            const pcm = cached ? greeting.pcm : await tts.run({ text: part, settings }, gone.signal);
             if (res.destroyed) return;
             if (stream) {
               if (!res.headersSent) res.writeHead(200, { 'content-type': 'audio/pcm', 'x-sample-rate': rate });
@@ -319,8 +346,8 @@ async function serve(dir, port, webgpu) {
           if (stream) return res.end();
           const pcm = Buffer.concat(chunks);
           if (prepare) {
-            greeting = { input, pcm };
-            return json({ prepared: true, voice });
+            greeting = { input, settings, pcm };
+            return json({ prepared: true, voice: name });
           }
           res.writeHead(200, { 'content-type': 'audio/wav', 'x-sample-rate': rate });
           return res.end(Buffer.concat([wavHeader(pcm.length), pcm]));

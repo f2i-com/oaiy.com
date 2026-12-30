@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import RemoteServices from './RemoteServices';
+import LightweightVoice from './LightweightVoice';
 import VoiceDevices from './VoiceDevices';
 import { useVisiblePoll } from './useVisiblePoll';
 import {
@@ -722,7 +723,7 @@ function voiceHelp({ status, voiceBackend, voiceDevices, installed }: ServiceSna
   if (status === 'errored') {
     return 'Standard needs a graphics card with a few GB of free memory. On a smaller card, or none, choose a Low VRAM engine: calls work the same way.';
   }
-  return 'Little graphics memory? Choose a Low VRAM engine. Calls work the same way, in English with the Serena voice, and the card stays free for your chat model. Switching keeps your saved clips and installed models.';
+  return 'Little graphics memory? Choose a Low VRAM engine. Calls work the same way, in English with a choice of 13 voices, and the card stays free for your chat model. Switching keeps your saved clips and installed models.';
 }
 
 function ServiceCard({
@@ -839,6 +840,7 @@ function ServiceCard({
               <p id="voice-backend-help">{voiceHelp(service)}</p>
             </fieldset>
           )}
+          {lightweight && <LightweightVoice stamp={`${service.voiceBackend} ${service.installed} ${service.status}`} />}
           {!lightweight && <GpuSelector serviceId={service.id} currentGpu={service.gpu} />}
           <AutostartToggle serviceId={service.id} autostart={service.autostart === true} />
         </div>

@@ -911,6 +911,8 @@ pub(crate) fn shared_services(net: &Network) -> Vec<Value> {
             // will not try to send a reference clip to either lightweight mode.
             if s.voice_backend.is_some_and(crate::services::registry::VoiceBackend::is_lightweight) {
                 shared["voiceBackend"] = json!("cpu");
+                // (it speaks in the voice its primary asks for)
+                shared["voiceChoice"] = json!(true);
             }
             shared
         })

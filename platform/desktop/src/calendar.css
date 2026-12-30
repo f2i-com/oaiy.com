@@ -797,9 +797,12 @@
 .voice-delay-text > label { color: var(--text); font-size: 13px; font-weight: 620; }
 .voice-delay-control { display: flex; min-width: 0; align-items: center; gap: 12px; }
 /* The slider drawn in the theme's colours (the native one's track is near-white in the dark
-   theme), without the text inputs' box: filled in the primary up to `--fill`, set from its value. */
-.voice-delay-control input[type='range'] {
+   theme), without the text inputs' box: filled in the primary up to `--fill`, set from its value, or
+   between `--from` and `--to` where 0 is not its start. */
+:is(.voice-delay-control, .lw-slider) input[type='range'] {
   --fill: 0%;
+  --from: 0%;
+  --to: var(--fill);
   min-width: 0;
   height: 22px;
   flex: 1;
@@ -812,12 +815,12 @@
   padding: 0;
   cursor: pointer;
 }
-.voice-delay-control input[type='range']::-webkit-slider-runnable-track {
+:is(.voice-delay-control, .lw-slider) input[type='range']::-webkit-slider-runnable-track {
   height: 4px;
   border-radius: 99px;
-  background: linear-gradient(to right, var(--primary) var(--fill), var(--strong-border) var(--fill));
+  background: linear-gradient(to right, var(--strong-border) var(--from), var(--primary) var(--from) var(--to), var(--strong-border) var(--to));
 }
-.voice-delay-control input[type='range']::-webkit-slider-thumb {
+:is(.voice-delay-control, .lw-slider) input[type='range']::-webkit-slider-thumb {
   width: 16px;
   height: 16px;
   margin-top: -6px;
@@ -828,12 +831,12 @@
   background: #fff;
   transition: transform 0.14s;
 }
-.voice-delay-control input[type='range']:hover::-webkit-slider-thumb { transform: scale(1.12); }
-.voice-delay-control input[type='range']:focus { box-shadow: none; }
-.voice-delay-control input[type='range']:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 4px var(--primary-soft); }
-.voice-delay-control input[type='range']:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; border-radius: var(--r-sm); }
+:is(.voice-delay-control, .lw-slider) input[type='range']:hover::-webkit-slider-thumb { transform: scale(1.12); }
+:is(.voice-delay-control, .lw-slider) input[type='range']:focus { box-shadow: none; }
+:is(.voice-delay-control, .lw-slider) input[type='range']:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 4px var(--primary-soft); }
+:is(.voice-delay-control, .lw-slider) input[type='range']:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; border-radius: var(--r-sm); }
 @media (prefers-reduced-motion: reduce) {
-  .voice-delay-control input[type='range']::-webkit-slider-thumb { transition: none; }
+  :is(.voice-delay-control, .lw-slider) input[type='range']::-webkit-slider-thumb { transition: none; }
 }
 .voice-delay-value {
   min-width: 6ch;
@@ -886,3 +889,50 @@
   .hours-savebar { flex-wrap: wrap; justify-content: flex-end; }
   .hours-savebar-text { flex-basis: 100%; }
 }
+
+/* The lightweight engines' voices (LightweightVoice.tsx, on this page and on the speech service's card): a small card
+   each, by group, then the chosen one's sliders. It fits itself to the room it is given. */
+.lw-voice { container-type: inline-size; display: grid; gap: 14px; min-width: 0; max-width: 820px; font-size: 12.5px; }
+.service-info > .lw-voice { margin: 4px 0 14px; }
+.lw-voice h4 { margin: 0; color: var(--text); font-size: 12.5px; font-weight: 620; }
+.lw-voices { display: grid; gap: 12px; }
+.lw-group { display: grid; gap: 6px; }
+.lw-group > ul { display: grid; gap: 6px; grid-template-columns: repeat(auto-fill, minmax(148px, 1fr)); margin: 0; padding: 0; list-style: none; }
+.lw-group li {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-ctl);
+  background: var(--surface-solid);
+  padding-right: 6px;
+}
+.lw-group li.is-chosen { border-color: color-mix(in srgb, var(--primary) 55%, var(--border)); background: var(--primary-soft); }
+.lw-group label { display: flex; flex: 1; align-items: center; gap: 9px; min-width: 0; padding: 7px 4px 7px 10px; cursor: pointer; }
+.lw-group input { flex: none; margin: 0; accent-color: var(--primary); }
+.lw-group label > span { display: grid; min-width: 0; }
+.lw-group strong { overflow: hidden; color: var(--text); font-size: 13px; font-weight: 620; text-overflow: ellipsis; white-space: nowrap; }
+.lw-group small { overflow: hidden; color: var(--muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.lw-group li.is-chosen small { color: var(--primary-text); }
+.lw-group .icon-button { flex: none; width: 28px; height: 28px; min-height: 0; }
+.lw-adjust { display: grid; gap: 12px; border: 1px solid var(--border); border-radius: var(--r-ctl); background: var(--surface-solid); padding: 14px; }
+.lw-adjust-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 16px; }
+.lw-adjust-head h4 { min-width: 0; overflow-wrap: anywhere; }
+.lw-each { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); cursor: pointer; }
+.lw-each input { margin: 0; accent-color: var(--primary); }
+.lw-sliders { display: grid; gap: 12px 28px; }
+@container (min-width: 520px) {
+  .lw-sliders { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+.lw-slider { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; column-gap: 12px; }
+.lw-slider > label { color: var(--text); font-weight: 580; }
+.lw-slider > output { color: var(--text); font-family: var(--font-mono); font-size: 12px; font-variant-numeric: tabular-nums; }
+.lw-slider > input { grid-column: 1 / -1; }
+.lw-slider > span { color: var(--muted); font-size: 11.5px; }
+.lw-slider > output,
+.lw-slider > span:last-child { justify-self: end; }
+.lw-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.lw-actions > form { display: flex; flex-wrap: wrap; gap: 8px; }
+.lw-actions > form > input { width: 160px; }
+.lw-actions > span { display: inline-flex; align-items: center; gap: 6px; }
+.lw-adjust > .form-hint { margin: 0; }

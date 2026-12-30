@@ -628,6 +628,7 @@ mod tests {
     /// two, for the nine presets that use this desktop's own engines), and the flows a worker shares, run there (`flows.read`,
     /// `runs.read`, `runs.write`: four for the presets that hold all three, two for `readonly`, which reads). `run` gave up
     /// `flows.read`, three of the routes the design counted and one of those: nothing a flow's process calls reads a flow.
+    /// The lightweight engines' own voices add four, `calls.read` (one) and `calls.write` (three), as the clips' routes are.
     #[test]
     fn what_each_preset_reaches_of_the_routes_that_existed() {
         let reaches: Vec<(&str, usize)> = ALL_PRESETS
@@ -637,8 +638,8 @@ mod tests {
         assert_eq!(
             reaches,
             [
-                ("owner", 165 + 11 + 8 + 3 + 6 + 1 + 19 + 1), // local voice backend
-                ("agent", 78 + 5 + 7 + 3 + 5 + 2 + 4),
+                ("owner", 165 + 11 + 8 + 3 + 6 + 1 + 19 + 1 + 4), // local voice backend
+                ("agent", 78 + 5 + 7 + 3 + 5 + 2 + 4 + 4),
                 ("flows", 64 + 3 + 6 + 2 + 4),
                 ("flows-host", 54 + 3 + 6 + 2 + 4),
                 ("flows-web", 38 + 3 + 6 + 2),
@@ -647,7 +648,7 @@ mod tests {
                 ("cli-admin", 86 + 1 + 3 + 1 + 1 + 2 + 4),
                 ("mcp", 7),
                 ("readonly", 28 + 1 + 1 + 2),
-                ("companion", 17 + 4),
+                ("companion", 17 + 4 + 1),
                 ("run", 29 + 3 + 6 + 2),
                 ("ceremony", 4),
             ]

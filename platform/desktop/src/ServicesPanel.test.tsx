@@ -8,13 +8,14 @@ import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { listMock, configMock, gpusMock, pushMock, autostartMock, backendMock } = vi.hoisted(() => ({
+const { listMock, configMock, gpusMock, pushMock, autostartMock, backendMock, voicesMock } = vi.hoisted(() => ({
   listMock: vi.fn(),
   configMock: vi.fn(),
   gpusMock: vi.fn(),
   pushMock: vi.fn(),
   autostartMock: vi.fn(),
   backendMock: vi.fn(),
+  voicesMock: vi.fn(),
 }));
 
 vi.mock('./api', () => ({
@@ -39,6 +40,8 @@ vi.mock('./api', () => ({
     listGpus: gpusMock,
     setServiceGpu: vi.fn(),
   },
+  voices: { lightweight: voicesMock },
+  isNotFound: () => true,
   openExternal: vi.fn(),
   NOT_ANSWERING: 'OAIY isn’t answering. It may still be starting, or it has stopped.',
 }));
@@ -82,6 +85,7 @@ beforeEach(() => {
   autostartMock.mockReset();
   autostartMock.mockResolvedValue(undefined);
   backendMock.mockReset().mockResolvedValue(undefined);
+  voicesMock.mockReset().mockRejectedValue(new Error('no such route'));
   listMock.mockResolvedValue(SNAPSHOT);
   configMock.mockResolvedValue({});
   gpusMock.mockResolvedValue([]);
@@ -118,6 +122,21 @@ describe('Voice engine selection', () => {
     expect(text()).toContain('Install');
     await act(async () => options()[0].click());
     expect(backendMock).toHaveBeenLastCalledWith('standard');
+  });
+
+  it('offers the voices with a lightweight engine selected, and not with Standard', async () => {
+    voicesMock.mockResolvedValue({
+      chosen: 'Kit', own: [], changes: [{ key: 'pitch', min: -6, max: 6, step: 0.5 }], lowestHz: 60, engine: { remote: false, preset: true, voiceChoice: true, installed: true },
+      presets: [{ name: 'Kit', about: 'Brisk', gender: 'male', pitchHz: 136, changes: {} }],
+    });
+    listMock.mockResolvedValueOnce(voice('standard')).mockResolvedValue(voice('cpu', 'running', { installed: true }));
+    await mount();
+    expect(voicesMock).not.toHaveBeenCalled();
+    await act(async () => options()[1].click());
+    expect(text()).toContain('Adjust Kit');
+    // (the engine cannot be changed while it runs: the voice can)
+    expect(options()[1].matches(':disabled')).toBe(true);
+    expect(host.querySelector('.lw-voice input')!.matches(':disabled')).toBe(false);
   });
 
   it('says what to do when Standard does not start on this graphics card', async () => {

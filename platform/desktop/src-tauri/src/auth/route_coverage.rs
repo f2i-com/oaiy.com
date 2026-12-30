@@ -722,10 +722,11 @@ fn the_walker_finds_the_routes_the_design_counted_and_the_ones_added_since() {
     // (`backup/routes.rs`: the status and the Agent page's hand-over of its storage), and the routes of
     // `/api/auth/` that the access model has built so far are the rows with `since: 2` that exist:
     // `info`, `whoami` and `derive`, and the web login's fifteen (`login.rs`, `console.rs`). The last one is the
-    // eGPU's model (`PUT /api/engines/egpu`, `control/engines.rs`), then OAIY Network's nineteen (`network/primary.rs`).
+    // eGPU's model (`PUT /api/engines/egpu`, `control/engines.rs`), then OAIY Network's nineteen (`network/primary.rs`)
+    // and the lightweight engines' own voices, four (`voice/mod.rs`).
     assert_eq!(
         pairs.len(),
-        165 + 11 + 8 + 3 + 15 + 3 + 6 + 1 + 19 + 1,
+        165 + 11 + 8 + 3 + 15 + 3 + 6 + 1 + 19 + 1 + 4,
         "main-router (method, path) pairs"
     );
     let mut built: Vec<String> = ROUTES
@@ -793,7 +794,7 @@ fn the_table_has_a_row_for_every_route_the_boot_test_probes_and_the_counts_the_d
     let new_or_reserved = ROUTES.iter().filter(|r| r.since == 2).count();
     // 161 in the design, the eleven routes the code gained since (see above), the eight of the encrypted backup, and
     // the eGPU's model.
-    assert_eq!(existing, 165 + 11 + 8 + 3 + 6 + 1 + 19 + 1, "including the owner's voice engine choice");
+    assert_eq!(existing, 165 + 11 + 8 + 3 + 6 + 1 + 19 + 1 + 4, "including the owner's voice engine choice and the lightweight voices");
     // 41 new and 60 reserved in the design; `GET /api/update` (reserved) is gone, replaced by the
     // real `GET /api/update/status`, and four reserved rows (`GET|PATCH /api/messages`,
     // `GET|PUT /api/ring/settings`) are `since: 1` now that their routes exist.

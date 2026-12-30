@@ -278,6 +278,26 @@ describe('the greeting a voice says', () => {
     expect(JSON.parse(String(tried[0][1]?.body)).text).toBe('Green Lawns, Aokie speaking.');
   });
 
+  it('lets a lightweight voice be chosen and heard saying the greeting, and names it at once', async () => {
+    const engine = { remote: false, preset: true, voiceChoice: true, backend: 'cpu', installed: true, status: 'running' };
+    const shown = (chosen: string) => ({ body: {
+      chosen, own: [], changes: [{ key: 'pitch', min: -6, max: 6, step: 0.5 }], lowestHz: 60, engine,
+      presets: ['Serena', 'Kit'].map((name) => ({ name, about: '', gender: 'female', pitchHz: 190.5, changes: {} })),
+    } });
+    routes['GET /api/voice/voices'] = list({ cpuVoice: 'Serena', greetingDelayMs: 1500, engine });
+    routes['GET /api/voice/lightweight'] = () => shown('Serena');
+    routes['PUT /api/voice/lightweight'] = (init) => shown(JSON.parse(String(init?.body)).voice);
+    routes['POST /api/voice/voices/Kit/try'] = () => ({ body: {} });
+    await mount();
+    await act(async () => {});
+    expect(text()).not.toContain('Hear the greeting');
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Hear Kit"]')!.click());
+    expect(JSON.parse(String(calls('POST', '/api/voice/voices/Kit/try')[0][1]?.body)).text).toBe('Green Lawns, Aokie speaking.');
+    await act(async () => host.querySelectorAll<HTMLInputElement>('.lw-voice input[type="radio"]')[1].click());
+    await act(async () => {});
+    expect(host.querySelector('.voice-preset-name strong')?.textContent).toBe('Kit');
+  });
+
   it('is the phone’s greeting, and the page says where it is set', async () => {
     expect(await heard()).toBe('Green Lawns, Aokie speaking.');
     // (where the phone's page is not known here, said in words: the page with it says where, CallVoice's own test below)

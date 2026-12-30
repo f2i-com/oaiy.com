@@ -10,6 +10,7 @@ use futures_util::StreamExt;
 use tokio::sync::mpsc;
 
 use super::audio::{self, Resampler};
+use super::lightweight::{self, Spoken};
 use crate::services::registry::RegistryHandle;
 
 /// The voice model can turn 0491570006 into a quantity, dropping digits and
@@ -83,6 +84,9 @@ pub struct Engines {
     pinned: Option<crate::network::ServiceTarget>,
     /// A call's own ([`Engines::for_call`]): where its speech was first heard, kept for the rest of the call.
     call: Option<std::sync::Arc<tokio::sync::Mutex<Option<Chosen>>>>,
+    /// The voice a lightweight engine speaks in, where it is not the one chosen now: a call's own, as it was chosen when
+    /// the call began, or one being tried.
+    lightweight: Option<Spoken>,
 }
 
 #[cfg(test)]
@@ -96,10 +100,10 @@ async fn the_live_cpu_probe_overrides_a_stale_heartbeat_before_copying_a_voice()
     let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let engines = Engines::via(crate::network::ServiceTarget {
         client: reqwest::Client::new(), root: base.clone(), base, node_name: "worker".into(),
-        fingerprint: "abcdef".into(), offline: false, cpu_voice: false,
+        fingerprint: "abcdef".into(), offline: false, cpu_voice: false, voice_choice: false,
     });
     let target = engines.target(TTS_SERVICE).await.unwrap();
-    assert_eq!(engines.voice_at(&target, "receptionist").await, "Serena");
+    assert_eq!(engines.voiced(serde_json::json!({}), &target, Some("receptionist")).await["voice"], "Serena");
     assert!(engines.copied.lock().unwrap().is_empty());
     task.abort();
 }
@@ -121,12 +125,18 @@ async fn a_paired_standard_voice_keeps_its_clip_and_a_local_lightweight_fallback
     registry.set_voice_backend(VoiceBackend::Webgpu).unwrap();
     let remote = crate::network::ServiceTarget {
         client: reqwest::Client::new(), root: String::new(), base: String::new(), node_name: "worker".into(),
-        fingerprint: "abcdef".into(), offline: false, cpu_voice: false,
+        fingerprint: "abcdef".into(), offline: false, cpu_voice: false, voice_choice: false,
     };
     let engines = Engines::via_or_here(remote, std::sync::Arc::new(std::sync::Mutex::new(registry)));
-    assert_eq!(engines.call_voice_info(), serde_json::json!({"remote": true, "preset": false}));
+    assert_eq!(engines.call_voice_info(), serde_json::json!({"remote": true, "preset": false, "voiceChoice": false}));
     let local = Target { http: reqwest::Client::new(), base: String::new(), remote: None };
-    assert_eq!(engines.voice_at(&local, "front-desk").await, "Serena");
+    assert_eq!(engines.voiced(serde_json::json!({}), &local, Some("front-desk")).await, serde_json::json!({"voice": "Serena"}));
+    // (with no clip in the folder too: its voice is no clip's)
+    assert_eq!(engines.voiced(serde_json::json!({}), &local, None).await["voice"], "Serena");
+    // One being tried is spoken in, changed as it is asked for, and a call keeps the voice it began in.
+    let changes = std::collections::BTreeMap::from([("speed".to_string(), 10.0)]);
+    let tried = engines.in_voice(lightweight::named("Kit", Some(&changes)).unwrap()).for_call();
+    assert_eq!(tried.voiced(serde_json::json!({}), &local, Some("front-desk")).await, serde_json::json!({"voice": "Kit", "voice_settings": {"speed": 1.183}}));
     std::fs::remove_dir_all(data).unwrap();
 }
 
@@ -152,7 +162,7 @@ impl Engines {
     /// WebGPU. Never fill those unknown fields with the local selection.
     pub(super) fn call_voice_info(&self) -> serde_json::Value {
         if let Some(remote) = self.remote_now(STT_SERVICE) {
-            return serde_json::json!({ "remote": true, "preset": remote.cpu_voice });
+            return serde_json::json!({ "remote": true, "preset": remote.cpu_voice, "voiceChoice": remote.cpu_voice && remote.voice_choice });
         }
         self.registry.as_ref()
             .and_then(|registry| registry.lock().ok())
@@ -161,31 +171,58 @@ impl Engines {
     }
 
     pub fn new(registry: RegistryHandle) -> Self {
-        Self { registry: Some(registry), http: reqwest::Client::new(), fixed: None, copied: Default::default(), pinned: None, call: None }
+        Self { registry: Some(registry), http: reqwest::Client::new(), fixed: None, copied: Default::default(), pinned: None, call: None, lightweight: None }
     }
 
     /// Speech on a paired worker, whatever the network's settings say (tests).
     pub fn via(remote: crate::network::ServiceTarget) -> Self {
-        Self { registry: None, http: reqwest::Client::new(), fixed: None, copied: Default::default(), pinned: Some(remote), call: None }
+        Self { registry: None, http: reqwest::Client::new(), fixed: None, copied: Default::default(), pinned: Some(remote), call: None, lightweight: None }
     }
 
     /// Speech on a paired worker, this computer's own (`registry`'s) answering where the worker does not (tests).
     #[cfg(test)]
     pub(crate) fn via_or_here(remote: crate::network::ServiceTarget, registry: RegistryHandle) -> Self {
-        Self { registry: Some(registry), http: reqwest::Client::new(), fixed: None, copied: Default::default(), pinned: Some(remote), call: None }
+        Self { registry: Some(registry), http: reqwest::Client::new(), fixed: None, copied: Default::default(), pinned: Some(remote), call: None, lightweight: None }
     }
 
     /// Speech at fixed addresses (tests, or a voice server run by hand).
     pub fn at(stt: &str, tts: &str) -> Self {
-        Self { registry: None, http: reqwest::Client::new(), fixed: Some((stt.to_string(), tts.to_string())), copied: Default::default(), pinned: None, call: None }
+        Self { registry: None, http: reqwest::Client::new(), fixed: Some((stt.to_string(), tts.to_string())), copied: Default::default(), pinned: None, call: None, lightweight: None }
     }
 
     /// The same speech for one call: where its speech is first heard (as the call begins) is kept for the rest of it,
     /// and each of its lines goes there. A line went wherever the network said then: one heartbeat missed sent the next
     /// to this computer's own OAIY Voice, which could be starting cold for minutes in the middle of the call, and the
     /// heartbeat after it sent the lines back, in another voice.
+    /// The voice it speaks in is kept the same way: one chosen in the middle of the call is the next call's.
     pub fn for_call(&self) -> Self {
-        Self { call: Some(Default::default()), ..self.clone() }
+        Self { call: Some(Default::default()), lightweight: Some(self.lightweight_voice()), ..self.clone() }
+    }
+
+    /// The same speech in `voice` where a lightweight engine speaks, whichever is chosen: one to try.
+    pub fn in_voice(&self, voice: Spoken) -> Self {
+        Self { lightweight: Some(voice), ..self.clone() }
+    }
+
+    fn lightweight_voice(&self) -> Spoken {
+        self.lightweight.clone().unwrap_or_else(lightweight::chosen)
+    }
+
+    /// `body`, a request to speak, with the voice it is to be spoken in at `target`: one of the lightweight engines' own
+    /// where one of them answers there (clips are Standard's), else `voice`, a clip's, as `target` knows it.
+    async fn voiced(&self, mut body: serde_json::Value, target: &Target, voice: Option<&str>) -> serde_json::Value {
+        // This target may be local after a paired computer dropped out.
+        // Only the engine that answers there determines whether it can use a clip.
+        let lightweight = match &target.remote {
+            Some(remote) => remote.cpu_voice,
+            None => self.registry.as_ref().and_then(|registry| registry.lock().ok()).is_some_and(|registry| registry.is_lightweight_voice(TTS_SERVICE)),
+        };
+        if lightweight {
+            self.lightweight_voice().ask_for(&mut body);
+        } else if let Some(voice) = voice {
+            body["voice"] = serde_json::Value::String(self.voice_at(target, voice).await);
+        }
+        body
     }
 
     /// Where a speech service answers now: a paired worker's chosen in place of this computer's (OAIY Network, Services
@@ -302,17 +339,7 @@ impl Engines {
     /// the first time it is used there, and again when its clip changes). A voice that cannot be copied is asked for
     /// by its own name (the worker may have it).
     async fn voice_at(&self, target: &Target, voice: &str) -> String {
-        let Some(remote) = &target.remote else {
-            // This target may be local after a paired computer dropped out.
-            // Only the local engine determines whether it can use a clip.
-            let preset = self.registry.as_ref()
-                .and_then(|registry| registry.lock().ok())
-                .is_some_and(|registry| registry.is_lightweight_voice(TTS_SERVICE));
-            return if preset { "Serena" } else { voice }.to_string();
-        };
-        if remote.cpu_voice {
-            return "Serena".to_string();
-        }
+        let Some(remote) = &target.remote else { return voice.to_string() };
         let Some(clip) = super::voices::list().into_iter().find(|c| c.name == voice) else { return voice.to_string() };
         let Some(dir) = super::voices::dir() else { return voice.to_string() };
         let path = dir.join(&clip.file);
@@ -428,10 +455,7 @@ impl Engines {
     /// Answers with what the server said of it (`prepared`, and where it was made, its `likeness` and `seed`).
     pub async fn prepare(&self, text: &str, voice: Option<&str>) -> Result<serde_json::Value, String> {
         let t = self.target(TTS_SERVICE).await?;
-        let mut body = serde_json::json!({ "input": speech_input(text), "response_format": "pcm", "prepare": true });
-        if let Some(v) = voice {
-            body["voice"] = serde_json::Value::String(self.voice_at(&t, v).await);
-        }
+        let body = self.voiced(serde_json::json!({ "input": speech_input(text), "response_format": "pcm", "prepare": true }), &t, voice).await;
         let resp = t.http.post(format!("{}/v1/audio/speech", t.base)).json(&body).timeout(Duration::from_secs(60)).send().await.map_err(|e| format!("text-to-speech: {e}"))?;
         if !resp.status().is_success() {
             self.forget_copies(&t, resp.status());
@@ -444,10 +468,7 @@ impl Engines {
     /// until done or `out` is closed (the item was cancelled).
     pub async fn speak(&self, text: &str, voice: Option<&str>, out: &mpsc::Sender<Vec<i16>>) -> Result<(), String> {
         let t = self.target(TTS_SERVICE).await?;
-        let mut body = serde_json::json!({ "input": speech_input(text), "response_format": "pcm" });
-        if let Some(v) = voice {
-            body["voice"] = serde_json::Value::String(self.voice_at(&t, v).await);
-        }
+        let body = self.voiced(serde_json::json!({ "input": speech_input(text), "response_format": "pcm" }), &t, voice).await;
         let resp = t.http.post(format!("{}/v1/audio/speech", t.base)).json(&body).timeout(Duration::from_secs(120)).send().await.map_err(|e| format!("text-to-speech: {e}"))?;
         if !resp.status().is_success() {
             let status = resp.status();

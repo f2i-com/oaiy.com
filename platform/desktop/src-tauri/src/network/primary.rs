@@ -1035,6 +1035,8 @@ pub struct ServiceTarget {
     /// The legacy "cpu" flag means the preset voice on either CPU or WebGPU.
     /// The live probe checks again before copying any clip.
     pub cpu_voice: bool,
+    /// Its lightweight engine speaks in the voice it is asked for (an older OAIY's speaks in one alone).
+    pub voice_choice: bool,
     pub client: reqwest::Client,
     pub root: String,
     pub base: String,
@@ -1063,10 +1065,12 @@ pub(crate) fn service_target_of(net: &Network, service: &str) -> Option<ServiceT
     let nodes = lock(&net.inner().nodes);
     let state = nodes.get(&node);
     let offline = state.is_some_and(|s| !s.online);
-    let cpu_voice = state.and_then(|s| s.capabilities.as_ref())
+    let lent = state.and_then(|s| s.capabilities.as_ref())
         .and_then(|c| c.get("services")).and_then(Value::as_array)
-        .is_some_and(|list| list.iter().any(|s| s["id"] == service && s["voiceBackend"] == "cpu"));
-    Some(ServiceTarget { base: format!("{root}/worker/v1/services/{service}"), root, client, node_name: peer.name, fingerprint: peer.fingerprint, offline, cpu_voice })
+        .and_then(|list| list.iter().find(|s| s["id"] == service));
+    let cpu_voice = lent.is_some_and(|s| s["voiceBackend"] == "cpu");
+    let voice_choice = lent.is_some_and(|s| s["voiceChoice"] == true);
+    Some(ServiceTarget { base: format!("{root}/worker/v1/services/{service}"), root, client, node_name: peer.name, fingerprint: peer.fingerprint, offline, cpu_voice, voice_choice })
 }
 
 /// The services used on workers, as the Services and Networking pages show them: by service, the worker.

@@ -81,6 +81,10 @@ trait Services: Send + Sync {
     fn live_calls(&self) -> usize {
         super::live_call_count()
     }
+    /// The voice chosen for a lightweight engine, where one speaks. (Standard's own server knows its voice.)
+    fn voice(&self) -> Option<super::lightweight::Spoken> {
+        None
+    }
 }
 struct RegisteredServices(RegistryHandle);
 impl Services for RegisteredServices {
@@ -99,6 +103,12 @@ impl Services for RegisteredServices {
                     .is_ok_and(|r| r.holds_running_service(super::engines::STT_SERVICE, &lease))
             }),
         })
+    }
+    fn voice(&self) -> Option<super::lightweight::Spoken> {
+        self.0
+            .lock()
+            .is_ok_and(|r| r.is_lightweight_voice(super::engines::TTS_SERVICE))
+            .then(super::lightweight::chosen)
     }
 }
 struct Session {
@@ -698,9 +708,13 @@ async fn speak(
                 UNAVAILABLE,
             ));
         }
+        let mut line = json!({"input":input.text,"voice":voice,"response_format":"pcm"});
+        if let Some(chosen) = st.services.voice() {
+            chosen.ask_for(&mut line);
+        }
         let response = client()?
             .post(format!("{}/v1/audio/speech", service.base))
-            .json(&json!({"input":input.text,"voice":voice,"response_format":"pcm"}))
+            .json(&line)
             .send()
             .await
             .map_err(|_| {
@@ -864,6 +878,7 @@ mod tests {
         service: Service,
         available: Arc<AtomicBool>,
         probes: Arc<AtomicUsize>,
+        voice: Arc<Mutex<Option<super::super::lightweight::Spoken>>>,
     }
     impl Services for TestServices {
         fn current(&self) -> Option<Service> {
@@ -877,12 +892,16 @@ mod tests {
         fn live_calls(&self) -> usize {
             0
         }
+        fn voice(&self) -> Option<super::super::lightweight::Spoken> {
+            self.voice.lock().unwrap().clone()
+        }
     }
     struct Fixture {
         state: Voice,
         app: Router,
         health: Arc<Mutex<Value>>,
         voices: Arc<Mutex<Value>>,
+        voice: Arc<Mutex<Option<super::super::lightweight::Spoken>>>,
         gate: Arc<AtomicBool>,
         available: Arc<AtomicBool>,
         valid: Arc<AtomicBool>,
@@ -986,6 +1005,7 @@ mod tests {
         let probes = Arc::new(AtomicUsize::new(0));
         let current = valid.clone();
         let running = available.clone();
+        let voice = Arc::new(Mutex::new(None));
         let state = Voice {
             gate: Arc::new(TestGate(gate.clone())),
             services: Arc::new(TestServices {
@@ -997,6 +1017,7 @@ mod tests {
                 },
                 available: available.clone(),
                 probes: probes.clone(),
+                voice: voice.clone(),
             }),
             memory: Default::default(),
             isolated: false,
@@ -1006,6 +1027,7 @@ mod tests {
             state,
             health,
             voices,
+            voice,
             gate,
             available,
             valid,
@@ -1080,7 +1102,14 @@ mod tests {
         assert_eq!(text.1["text"], "Synthetic transcript");
         let response = request(f.app.clone(), "POST", "speak", speech("reply")).await;
         assert_eq!(response.status(), StatusCode::OK);
+        axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         assert_eq!(f.posted.lock().unwrap()[1].1["voice"], "Serena");
+        // The voice the owner chose for calls is the one a plugin is spoken in too, as they changed it.
+        let changes = std::collections::BTreeMap::from([("speed".to_string(), 10.0)]);
+        *f.voice.lock().unwrap() = super::super::lightweight::named("Kit", Some(&changes));
+        assert_eq!(request(f.app.clone(), "POST", "speak", speech("again")).await.status(), StatusCode::OK);
+        let posted = f.posted.lock().unwrap();
+        assert_eq!((&posted[2].1["voice"], &posted[2].1["voice_settings"]), (&json!("Kit"), &json!({"speed": 1.183})));
     }
 
     #[tokio::test]
@@ -1143,6 +1172,7 @@ mod tests {
             service,
             available: Arc::new(AtomicBool::new(true)),
             probes: new_probes.clone(),
+            voice: Default::default(),
         });
         let app = routes(replacement);
         assert_eq!(

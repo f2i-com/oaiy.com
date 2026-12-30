@@ -1,7 +1,7 @@
 {
   "id": "oaiy-voice",
   "name": "OAIY Voice",
-  "description": "English speech for calls on this computer’s CPU (Low VRAM: it uses no graphics memory). The small Conformer model hears callers and the Serena neural voice speaks replies. Your saved voice clips stay available in Standard mode.",
+  "description": "English speech for calls on this computer’s CPU (Low VRAM: it uses no graphics memory). The small Conformer model hears callers, and one of 13 neural voices you can adjust speaks replies. Your saved voice clips stay available in Standard mode.",
   "category": "Speech",
   "defaultPort": 8783,
   "install": {

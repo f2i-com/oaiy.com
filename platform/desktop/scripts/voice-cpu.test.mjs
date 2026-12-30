@@ -2,12 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
 import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const script = fileURLToPath(new URL('../src-tauri/resources/scripts/voice-cpu.mjs', import.meta.url));
+const presets = JSON.parse(readFileSync(join(dirname(script), 'voice-presets.json'), 'utf8'));
 const models = process.env.OAIY_CPU_TEST_MODELS;
 const gpuModels = process.env.OAIY_WEBGPU_TEST_MODELS;
 
@@ -136,6 +138,59 @@ for (const [device, dir, flags] of [['cpu', models, []], ['webgpu', gpuModels, [
   });
 }
 
+for (const [device, dir, flags] of [['cpu', models, []], ['webgpu', gpuModels, ['--webgpu']]]) {
+  test(device + ' voice speaks in each of its voices, changed as asked and none left in the next', {
+    skip: !dir && 'Set OAIY_' + device.toUpperCase() + '_TEST_MODELS to a directory for the verified release files',
+    timeout: 180000,
+  }, async t => {
+    const base = await listen(t, dir, script, ...flags);
+    const input = 'Hi, thanks for calling.';
+    const speak = async (more = {}) => {
+      const response = await fetch(base + '/v1/audio/speech', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ input, response_format: 'pcm', ...more }),
+      });
+      assert.equal(response.status, 200);
+      return Buffer.from(await response.arrayBuffer());
+    };
+    const listed = await fetch(base + '/v1/audio/voices').then(r => r.json());
+    assert.deepEqual(listed.voices, presets.map(voice => voice.name));
+    assert.equal(listed.default, 'Serena');
+
+    const serena = await speak();
+    const spoken = new Map([['Serena', serena]]);
+    for (const voice of listed.voices.slice(1)) spoken.set(voice, await speak({ voice }));
+    assert.equal(new Set([...spoken.values()].map(pcm => pcm.toString('base64'))).size, presets.length);
+    // After every other voice, she is as she was. A clip's name, from Standard, is no voice here.
+    for (const voice of ['Serena', ' serena ', 'receptionist', '../voices/receptionist', 7, null]) {
+      assert.deepEqual(await speak({ voice }), serena, String(voice));
+    }
+
+    const seconds = pcm => pcm.length / 48000;
+    const quick = await speak({ voice: 'Basil', voice_settings: { speed: 1.35 } });
+    assert.ok(seconds(quick) < 0.8 * seconds(spoken.get('Basil')));
+    // (a pause is between phrases: two of them)
+    const two = { input: 'Hi there, thanks for calling.' };
+    const plain = await speak(two);
+    for (const [key, value] of Object.entries({ pitchHz: 220, tractLengthCm: 13, expressiveness: 0.3, pauses: 2.5, brightness: 6, neuralWeight: 0.8 })) {
+      assert.notDeepEqual(await speak({ ...two, voice_settings: { [key]: value } }), plain, key);
+    }
+    // What is not a number, or not one of these settings, changes nothing.
+    assert.deepEqual(await speak({ voice_settings: { pitchHz: 'high', speed: null, volume: 4, whisper: true, preset: 'male', seed: 9 } }), serena);
+    assert.deepEqual(await speak({ voice_settings: 'loud' }), serena);
+
+    // A greeting made ahead is said in the voice it was made in, not to a caller who is to hear another.
+    const prepared = await fetch(base + '/v1/audio/speech', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ input, voice: 'Cedar', prepare: true }),
+    }).then(r => r.json());
+    assert.deepEqual(prepared, { prepared: true, voice: 'Cedar' });
+    assert.deepEqual(await speak(), serena);
+    assert.deepEqual(await speak({ voice: 'Cedar' }), spoken.get('Cedar'));
+    const { devices } = await fetch(base + '/health').then(r => r.json());
+    assert.equal(devices.tts, device);
+  });
+}
+
 async function temporaryModels(t) {
   const dir = await mkdtemp(join(tmpdir(), 'voice-fallback-'));
   t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 3 }));
@@ -147,8 +202,8 @@ async function temporaryModels(t) {
 
 const fallback = { skip: !models && 'Set OAIY_CPU_TEST_MODELS to test fallback', timeout: 30000 };
 
-async function listen(t, dir, entry = script) {
-  const { child, done } = launch(entry, dir, '--port', '0', '--watch-stdin', '--webgpu');
+async function listen(t, dir, entry = script, ...flags) {
+  const { child, done } = launch(entry, dir, '--port', '0', '--watch-stdin', ...flags);
   t.after(async () => { child.stdin.end(); await done; });
   const ready = await Promise.race([
     once(child.stdout, 'data').then(([b]) => b.toString()),
@@ -159,7 +214,7 @@ async function listen(t, dir, entry = script) {
 }
 
 test('WebGPU mode starts offline on CPU without the optional runtime', fallback, async t => {
-  const base = await listen(t, await temporaryModels(t));
+  const base = await listen(t, await temporaryModels(t), script, '--webgpu');
   const health = await fetch(base + '/health').then(r => r.json());
   assert.deepEqual(health.devices, { stt: 'cpu', tts: 'cpu' });
   const speech = await fetch(base + '/v1/audio/speech', {
@@ -172,7 +227,7 @@ test('WebGPU mode starts offline on CPU without the optional runtime', fallback,
 
 test('a lost GPU worker replays pending requests on CPU without restarting the other engine', fallback, async t => {
   const dir = await temporaryModels(t);
-  for (const name of ['voice-cpu.mjs', 'voice-assets.mjs']) {
+  for (const name of ['voice-cpu.mjs', 'voice-assets.mjs', 'voice-presets.json']) {
     await copyFile(join(dirname(script), name), join(dir, name));
   }
   // Simulate a native crash on the first synthesis, leaving STT healthy.
@@ -181,7 +236,7 @@ test('a lost GPU worker replays pending requests on CPU without restarting the o
     process.on('message', () => setTimeout(() => process.exit(1), 100));
     process.send('ready');
   `);
-  const base = await listen(t, dir, join(dir, 'voice-cpu.mjs'));
+  const base = await listen(t, dir, join(dir, 'voice-cpu.mjs'), '--webgpu');
   const health = () => fetch(base + '/health').then(r => r.json());
   assert.equal((await health()).device, 'webgpu');
   const [short, long] = await Promise.all(['Hello.', 'Your booking has been confirmed for Friday morning.'].map(async input => {

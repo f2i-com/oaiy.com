@@ -16,6 +16,7 @@ pub mod call;
 pub mod callers;
 pub mod contacts;
 pub mod engines;
+pub mod lightweight;
 pub mod plugin_session;
 pub mod transfer;
 pub mod voices;
@@ -648,6 +649,9 @@ pub fn app_router(hub: VoiceHub) -> Router {
         .route("/api/voice/voices/chosen", put(voice_choose))
         .route("/api/voice/voices/:name", delete(voice_remove))
         .route("/api/voice/voices/:name/try", post(voice_try))
+        // The lightweight engines' own voices: the one chosen, a voice changed or kept as one's own, and either undone.
+        .route("/api/voice/lightweight", get(lightweight_voices).put(lightweight_choose))
+        .route("/api/voice/lightweight/:name", put(lightweight_keep).delete(lightweight_forget))
         // How long a call's greeting waits after the call connects (`greetingDelayMs`, 0 to 5000).
         .route("/api/voice/settings", get(call_settings).put(call_settings_set))
         .merge(phone)
@@ -683,7 +687,53 @@ fn voice_error(status: StatusCode, code: &str, message: impl Into<String>) -> ax
 async fn voices_list(State(hub): State<VoiceHub>) -> Json<Value> {
     let engine = hub.inner.engines.call_voice_info();
     Json(json!({"voices": voices::list(), "chosen": voices::chosen(), "greetingDelayMs": voices::greeting_delay_ms(),
-        "cpuVoice": (engine["preset"] == true).then_some("Serena"), "engine": engine}))
+        "cpuVoice": (engine["preset"] == true).then(|| preset_voice(&engine)), "engine": engine}))
+}
+
+/// The name of the voice a lightweight engine speaks in (`engine`: [`engines::Engines::call_voice_info`]): the one chosen,
+/// or a paired computer's only one where its OAIY is too old to be asked for another.
+fn preset_voice(engine: &Value) -> String {
+    if engine["voiceChoice"] == true { lightweight::chosen().name } else { lightweight::first().to_string() }
+}
+
+/// `GET /api/voice/lightweight`: `{chosen, presets, own, changes, engine}` ([`lightweight`]), `engine` being what speaks on calls.
+async fn lightweight_voices(State(hub): State<VoiceHub>) -> Json<Value> {
+    Json(with_engine(&hub, lightweight::shown()))
+}
+
+fn with_engine(hub: &VoiceHub, mut shown: Value) -> Value {
+    shown["engine"] = hub.inner.engines.call_voice_info();
+    shown
+}
+
+fn lightweight_answer(hub: &VoiceHub, done: Result<Value, String>) -> axum::response::Response {
+    match done {
+        Ok(shown) => Json(with_engine(hub, shown)).into_response(),
+        Err(e) => voice_error(StatusCode::BAD_REQUEST, "bad_voice", e),
+    }
+}
+
+/// `PUT /api/voice/lightweight {voice}`: the voice calls are answered in from the next one on.
+async fn lightweight_choose(State(hub): State<VoiceHub>, Json(body): Json<Chosen>) -> axum::response::Response {
+    lightweight_answer(&hub, lightweight::choose(&body.voice))
+}
+
+#[derive(Deserialize)]
+struct KeptVoice {
+    #[serde(default)]
+    changes: lightweight::Changes,
+    /// Make a new voice of one's own by this name, from this one, and choose it.
+    base: Option<String>,
+}
+
+/// `PUT /api/voice/lightweight/:name {changes, base?}`: a voice changed (`{pitch: -2, speed: 10}`; 0, or left out, is as it comes).
+async fn lightweight_keep(State(hub): State<VoiceHub>, Path(name): Path<String>, Json(body): Json<KeptVoice>) -> axum::response::Response {
+    lightweight_answer(&hub, lightweight::keep(&name, body.base.as_deref(), &body.changes))
+}
+
+/// `DELETE /api/voice/lightweight/:name`: a voice of one's own removed, or OAIY's set back as it comes.
+async fn lightweight_forget(State(hub): State<VoiceHub>, Path(name): Path<String>) -> axum::response::Response {
+    lightweight_answer(&hub, lightweight::forget(&name))
 }
 
 async fn call_settings() -> Json<Value> {
@@ -750,20 +800,29 @@ async fn voice_remove(Path(name): Path<String>) -> axum::response::Response {
 #[derive(Deserialize, Default)]
 struct TryLine {
     text: Option<String>,
+    /// A lightweight voice changed so, in place of how it is kept.
+    changes: Option<lightweight::Changes>,
 }
 
 /// A line spoken in a voice, as a WAV, to hear it before choosing it.
 async fn voice_try(State(hub): State<VoiceHub>, Path(name): Path<String>, body: Option<Json<TryLine>>) -> axum::response::Response {
-    if !(name == "Serena" && hub.inner.engines.call_voice_info()["preset"] == true) && !voices::list().iter().any(|v| v.name.eq_ignore_ascii_case(&name)) {
+    let TryLine { text, changes } = body.map(|b| b.0).unwrap_or_default();
+    // (one of the lightweight engines' own where one of them speaks, else a clip's)
+    let mut engines = hub.inner.engines.clone();
+    let there = if engines.call_voice_info()["preset"] == true {
+        lightweight::named(&name, changes.as_ref()).map(|voice| engines = engines.in_voice(voice)).is_some()
+    } else {
+        voices::list().iter().any(|v| v.name.eq_ignore_ascii_case(&name))
+    };
+    if !there {
         return voice_error(StatusCode::NOT_FOUND, "no_voice", format!("no voice called {name:?}"));
     }
-    let text = body.and_then(|b| b.0.text).map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    let text = text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
     let text = text.unwrap_or_else(|| "Hi, thanks for calling! How can I help you today?".to_string());
     if text.chars().count() > 400 {
         return voice_error(StatusCode::BAD_REQUEST, "too_long", "a line to try is at most 400 characters");
     }
     let (tx, mut rx) = mpsc::channel::<Vec<i16>>(64);
-    let engines = hub.inner.engines.clone();
     let speaking = tokio::spawn(async move { engines.speak(&text, Some(&name), &tx).await });
     let mut pcm: Vec<i16> = Vec::new();
     while let Some(piece) = rx.recv().await {
@@ -1237,6 +1296,8 @@ mod tests {
         assert!(listed["greetingDelayMs"].as_u64().is_some_and(|ms| ms <= voices::MAX_GREETING_DELAY_MS), "{listed}");
         assert_eq!(client.get(format!("{base}/api/voice/settings")).send().await.unwrap().status(), 200);
         assert_eq!(client.post(format!("{base}/api/voice/transcribe")).body("not a wav").send().await.unwrap().status(), 400);
+        let own: Value = client.get(format!("{base}/api/voice/lightweight")).send().await.unwrap().json().await.unwrap();
+        assert_eq!((own["presets"].as_array().unwrap().len(), own["changes"].as_array().unwrap().len()), (13, 7), "{own}");
         // An unknown path is still not found.
         assert_eq!(client.get(format!("{base}/api/voice/nothing")).send().await.unwrap().status(), 404);
     }

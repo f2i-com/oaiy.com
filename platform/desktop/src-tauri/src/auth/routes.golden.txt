@@ -12,6 +12,8 @@
 #
 # The differences from the appendix, decided on purpose and the only ones:
 #   + PUT /api/voice/backend changes the local voice engine, an owner's choice (calls.settings).
+#   + the four routes of the lightweight engines' own voices (GET and PUT /api/voice/lightweight, PUT and DELETE
+#       /api/voice/lightweight/:name; marked "added since the appendix"): calls.read and calls.write, as the clips'.
 #   + the eleven routes the code gained since the design counted them, besides the eight below (marked "added since the appendix"):
 #       GET /api/update/status (system.read), POST /api/update/check (services.control: it makes OAIY ask
 #       GitHub for a release, so a monitor's token must not do it), POST /api/update/agent-flushed
@@ -194,6 +196,7 @@ GET /api/voice/events scope:calls.read 1 all
 GET /api/voice/calls scope:calls.read 1 all
 GET /api/voice/voices scope:calls.read 1 all
 GET /api/voice/settings scope:calls.read 1 all
+GET /api/voice/lightweight scope:calls.read 1 all  # added since the appendix
 GET /api/messages scope:calls.read 1 all  # built since the appendix
 GET /api/ring/settings scope:calls.settings 1 all  # built since the appendix; scope changed since the appendix (the design: calls.read)
 POST /api/voice/calls/:id/say scope:calls.write 1 all
@@ -207,6 +210,9 @@ POST /api/voice/voices scope:calls.write 1 all
 PUT /api/voice/voices/chosen scope:calls.write 1 all
 DELETE /api/voice/voices/:name scope:calls.write 1 all
 POST /api/voice/voices/:name/try scope:calls.write 1 all
+PUT /api/voice/lightweight scope:calls.write 1 all  # added since the appendix
+PUT /api/voice/lightweight/:name scope:calls.write 1 all  # added since the appendix
+DELETE /api/voice/lightweight/:name scope:calls.write 1 all  # added since the appendix
 PATCH /api/messages/:id scope:calls.manage 1 all  # built since the appendix; scope changed since the appendix (the design: calls.write)
 PUT /api/ring/settings scope:calls.settings 1 all  # built since the appendix; scope changed since the appendix (the design: calls.write)
 GET /api/calendar scope:calendar.read 1 all

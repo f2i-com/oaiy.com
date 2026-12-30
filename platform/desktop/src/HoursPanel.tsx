@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { ArrowDown, ArrowUp, AudioLines, CalendarDays, Coffee, Copy, Plus, Trash2, Undo2, Volume2, X } from 'lucide-react';
 import { bridge, calendar, isNotFound, optional, voices, type CalendarService, type CalendarSettings, type CalendarSpan, type CallVoiceInfo, type VoiceClip } from './api';
+import LightweightVoice from './LightweightVoice';
 import VoiceDevices from './VoiceDevices';
 import {
   DAY_NAMES,
@@ -25,6 +26,7 @@ import { useToast } from './Toasts';
 import LoadError from './LoadError';
 import { useUnsaved } from './unsavedChanges';
 import { moduleOn, useModules } from './useModules';
+import { usePreview } from './usePreview';
 import { useVisiblePoll } from './useVisiblePoll';
 
 /**
@@ -588,9 +590,9 @@ export function CallVoice({ phonePage, onOpenServices }: {
   const toast = useToast();
   const [list, setList] = useState<VoiceClip[]>([]);
   const [chosen, setChosen] = useState<string | null>(null);
+  /** The lightweight voice that speaks, where one of those engines does. */
   const [preset, setPreset] = useState<string | null>(null);
   const [engine, setEngine] = useState<CallVoiceInfo | null>(null);
-  const [speaking, setSpeaking] = useState<string | null>(null);
   /** The voice whose Remove was pressed: asked again in its row before it is deleted. */
   const [confirming, setConfirming] = useState<string | null>(null);
   const [file, setFile] = useState<File | null>(null);
@@ -601,11 +603,11 @@ export function CallVoice({ phonePage, onOpenServices }: {
   const [voiceError, setVoiceError] = useState<string | null>(null);
   /** How long the greeting waits: unread yet, `null` on a desktop without the setting. */
   const [delay, setDelay] = useState<number | null | undefined>(undefined);
-  const player = useRef<HTMLAudioElement | null>(null);
   const fileInput = useRef<HTMLInputElement | null>(null);
   const mounted = useRef(true);
-  const hearSeq = useRef(0);
   const fail = (title: string, e: unknown) => toast.push({ kind: 'error', title, body: errText(e) });
+  const sample = usePreview((e) => fail('Could not speak', e));
+  const { speaking } = sample;
   // What a voice is heard saying is the phone's own greeting (Aokie's `greeting` setting, set in the Phone section under
   // Settings, Greeting & brief), read from it, so the sample is what callers hear. The phone's connector is the phone
   // module's provider's: `undefined` while the modules are not known yet, '' when the provider names no connector.
@@ -651,9 +653,6 @@ export function CallVoice({ phonePage, onOpenServices }: {
     mounted.current = true;
     return () => {
       mounted.current = false;
-      hearSeq.current += 1;
-      player.current?.pause();
-      player.current = null;
     };
   }, []);
   useVisiblePoll(() => {
@@ -671,45 +670,8 @@ export function CallVoice({ phonePage, onOpenServices }: {
     }, () => {});
   }, 10_000);
 
-  const hear = async (voice: string) => {
-    const seq = ++hearSeq.current;
-    setSpeaking(voice);
-    let url: string | null = null;
-    let revoked = false;
-    let audio: HTMLAudioElement | null = null;
-    const revoke = () => {
-      if (url && !revoked) {
-        revoked = true;
-        URL.revokeObjectURL(url);
-      }
-    };
-    try {
-      // What callers hear first: the phone's greeting.
-      const blob = await voices.hear(voice, greetingOf(greeting));
-      if (!mounted.current || seq !== hearSeq.current) return;
-      player.current?.pause();
-      url = URL.createObjectURL(blob);
-      audio = new Audio(url);
-      player.current = audio;
-      // "Speaking…" until it has been said (or stopped), and the clip let go then.
-      const done = () => {
-        revoke();
-        if (player.current === audio) {
-          player.current = null;
-          if (mounted.current && seq === hearSeq.current) setSpeaking(null);
-        }
-      };
-      for (const ev of ['ended', 'pause', 'error']) audio.addEventListener(ev, done, { once: true });
-      await audio.play();
-    } catch (e) {
-      revoke();
-      if (audio && player.current === audio) player.current = null;
-      if (mounted.current && seq === hearSeq.current) {
-        fail('Could not speak', e);
-        setSpeaking(null);
-      }
-    }
-  };
+  // What callers hear first: the phone's greeting.
+  const hear = (voice: string) => sample.hear(voice, () => voices.hear(voice, greetingOf(greeting)));
   const choose = async (voice: string) => {
     try {
       setChosen((await voices.choose(voice)).chosen);
@@ -748,6 +710,7 @@ export function CallVoice({ phonePage, onOpenServices }: {
   const installing = engine?.status === 'installing';
   const missing = engine?.installed === false;
   const voiceControls = preset ? (
+    <>
     <div className="voice-preset">
       <div className="voice-preset-info">
         <div className="voice-preset-name">
@@ -761,17 +724,23 @@ export function CallVoice({ phonePage, onOpenServices }: {
             : missing ? 'Install OAIY Voice in Services to answer calls and preview the greeting.'
             : engine?.status === 'errored' ? 'OAIY Voice stopped unexpectedly. Check its logs in Services.'
             : engine?.remote ? 'Your paired computer supplies the voice and transcription for calls.'
+            : engine?.voiceChoice ? 'Choose a voice and adjust it below: each says the phone’s greeting. To use a saved clip, switch to Standard in Services → OAIY Voice.'
             : 'To use a saved clip, switch to Standard in Services → OAIY Voice.'}
         </p>
       </div>
       <div className="voice-preset-actions">
-        <button type="button" className="btn btn-ghost" disabled={speaking !== null || installing || missing} onClick={() => void hear(preset)}>
-          <Volume2 size={14} /> {speaking ? 'Speaking…' : 'Hear the greeting'}
-        </button>
+        {/* (where a voice can be chosen, it is heard where it is chosen: below) */}
+        {!engine?.voiceChoice && (
+          <button type="button" className="btn btn-ghost" disabled={speaking !== null || installing || missing} onClick={() => void hear(preset)}>
+            <Volume2 size={14} /> {speaking ? 'Speaking…' : 'Hear the greeting'}
+          </button>
+        )}
         {onOpenServices && <button type="button" className="btn-link" onClick={onOpenServices}>Open Services</button>}
         {phonePage && <button type="button" className="btn-link" onClick={phonePage.open}>Edit greeting</button>}
       </div>
     </div>
+    <LightweightVoice stamp={`${engine?.remote} ${engine?.voiceChoice} ${engine?.installed} ${engine?.status}`} line={greetingOf(greeting)} onChosen={setPreset} />
+    </>
   ) : (
     <>
       <p className="form-hint">

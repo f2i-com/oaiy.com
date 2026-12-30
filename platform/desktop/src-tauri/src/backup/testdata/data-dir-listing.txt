@@ -82,6 +82,7 @@ voices/receptionist.wav	runs
 voices/receptionist.txt	runs
 voices/chosen	runs
 voices/settings.json	runs
+voices/lightweight.json	runs
 voices/front-desk.webm	runs
 voices/front-desk.aac	runs
 voices/run.exe	unknown

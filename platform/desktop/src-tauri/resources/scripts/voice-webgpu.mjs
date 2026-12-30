@@ -17,6 +17,37 @@ async function webgpu(dir) {
   return gpu;
 }
 
+// tts.computer's createSynthesizer, whose voice can be changed between phrases.
+// The parent sends one phrase at a time, so none is changed while it is made.
+async function synthesizer(wasmBytes, model, options) {
+  const { createSpeechRenderer } = await import('./voice-tts.mjs');
+  const { instance: { exports: w } } = await WebAssembly.instantiate(wasmBytes, {});
+  const put = data => {
+    const ptr = w.tts_alloc(data.length);
+    new Uint8Array(w.memory.buffer, ptr, data.length).set(data);
+    return [ptr, data.length];
+  };
+  const check = result => {
+    if (result < 0) throw new Error('tts could not process the input');
+    return result;
+  };
+  const handle = check(w.tts_new(...put(Buffer.from(JSON.stringify('female')))));
+  check(w.tts_load_overlay(handle, ...put(model)));
+  const renderer = await createSpeechRenderer(w, handle, null, options);
+  let voice;
+  return {
+    get backend() { return renderer.backend; },
+    get fallbackReason() { return renderer.fallbackReason; },
+    speakWav({ text, settings }) {
+      if (settings !== voice) {
+        check(w.tts_configure(handle, ...put(Buffer.from(settings))));
+        voice = settings;
+      }
+      return renderer.speak(text);
+    },
+  };
+}
+
 let failed = false;
 function fallback(reason) {
   if (failed) return;
@@ -33,7 +64,7 @@ async function serve(dir, kind) {
   const stt = kind === 'stt';
   const model = stt
     ? await (await import('./voice-stt.mjs')).createRecognizer(wasm, options)
-    : await (await import('./voice-tts.mjs')).createSynthesizer(wasm, await asset(dir, assets[2]), options);
+    : await synthesizer(wasm, await asset(dir, assets[2]), options);
   if (model.backend !== 'webgpu') return fallback(model.fallbackReason);
   process.on('message', async input => {
     try {

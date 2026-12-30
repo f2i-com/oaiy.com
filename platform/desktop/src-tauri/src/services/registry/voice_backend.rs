@@ -109,7 +109,7 @@ impl ServiceRuntime {
                         .installed_marker
                         .replace("${modelsDir}/oaiy-voice-cpu/.installed-webgpu-v1".into());
                     template.run.args.push(WEBGPU_FLAG.into());
-                    template.description = "English speech for calls with little graphics memory (Low VRAM): the small Conformer model hears callers and Serena speaks. Speech recognition and synthesis each switch to the CPU if WebGPU is unavailable.".into();
+                    template.description = "English speech for calls with little graphics memory (Low VRAM): the small Conformer model hears callers, and one of 13 voices you can adjust speaks. Speech recognition and synthesis each switch to the CPU if WebGPU is unavailable.".into();
                 }
                 let mut service = Self::new(template);
                 service.voice_override = Some(Box::new(VoiceOverride {
@@ -135,6 +135,7 @@ impl Registry {
         Some(serde_json::json!({
             "remote": false,
             "preset": backend.is_lightweight(),
+            "voiceChoice": backend.is_lightweight(),
             "backend": backend,
             "installed": self.run_installed(&svc.template, svc.port),
             "status": svc.status,

@@ -1940,7 +1940,36 @@ export interface CallVoiceInfo {
   installed?: boolean;
   status?: ServiceStatus;
   devices?: ServiceSnapshot['voiceDevices'] | null;
+  /** It speaks in the lightweight voice chosen here (a paired computer with an older OAIY speaks in one alone). */
+  voiceChoice?: boolean;
 }
+
+/** What a lightweight voice is changed by, from how it comes: `{pitch: -2, speed: 10}`. What is left out, or 0, is as it comes. */
+export type VoiceChanges = Record<string, number>;
+
+/** One of the lightweight engines' voices, or one of the person's own, made from one of those (`base`). */
+export interface LightweightVoice {
+  name: string;
+  about?: string;
+  base?: string;
+  gender: 'female' | 'male';
+  pitchHz: number;
+  changes: VoiceChanges;
+}
+
+export interface LightweightVoices {
+  /** The voice calls are answered in. */
+  chosen: string;
+  presets: LightweightVoice[];
+  own: LightweightVoice[];
+  /** What can be changed, and how far. */
+  changes: { key: string; min: number; max: number; step: number }[];
+  /** The lowest pitch there is, whatever the voice. */
+  lowestHz: number;
+  engine: CallVoiceInfo;
+}
+
+const lightweightVoice = (name: string) => `/api/voice/lightweight/${encodeURIComponent(name)}`;
 
 export const voices = {
   /** `greetingDelayMs` is there on a desktop that has `/api/voice/settings`. */
@@ -1957,15 +1986,25 @@ export const voices = {
       { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file },
     ),
   remove: (name: string) => request<{ chosen: string | null }>(`/api/voice/voices/${encodeURIComponent(name)}`, { method: 'DELETE' }),
-  /** A line spoken in a voice, as audio. The speech server starts if it has to (up to a minute the first time). */
-  hear: async (name: string, text?: string): Promise<Blob> => {
+  /** The lightweight engines' voices: each of these answers with all of them, as they are then. */
+  lightweight: () => request<LightweightVoices>('/api/voice/lightweight'),
+  chooseLightweight: (voice: string) => request<LightweightVoices>('/api/voice/lightweight', { method: 'PUT', body: JSON.stringify({ voice }) }),
+  /** Keep `changes` to a voice; with `base`, as a new voice of one's own, which is chosen. */
+  keepLightweight: (name: string, changes: VoiceChanges, base?: string) =>
+    request<LightweightVoices>(lightweightVoice(name), { method: 'PUT', body: JSON.stringify({ changes, base }) }),
+  removeLightweight: (name: string) => request<LightweightVoices>(lightweightVoice(name), { method: 'DELETE' }),
+  /**
+   * A line spoken in a voice, as audio. The speech server starts if it has to (up to a minute the first time).
+   * `changes`: a lightweight voice changed so, in place of how it is kept.
+   */
+  hear: async (name: string, text?: string, changes?: VoiceChanges): Promise<Blob> => {
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), 90_000);
     try {
       const resp = await windowFetch(`${API_BASE}/api/voice/voices/${encodeURIComponent(name)}/try`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(text ? { text } : {}),
+        body: JSON.stringify({ text: text || undefined, changes }),
         signal: ac.signal,
       });
       if (!resp.ok) {
