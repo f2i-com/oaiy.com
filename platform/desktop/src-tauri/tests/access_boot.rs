@@ -299,10 +299,15 @@ fn probe_every_row(server: &Server) -> Vec<Answer> {
     answers
 }
 
-/// The public routes of the model that exist in this build: `info`; and with the web login `login`, `setup`, `link` and
+/// The public routes of the model that exist in this build: `info`; the two by which an app asks to be let in to the
+/// owner's AI models, as one asks to pair (its session's own routes want the session's token: `401`); and with the web login `login`, `setup`, `link` and
 /// `session` (which answer a stranger something other than `401`: `404` on a host that serves no app, `200`).
 fn built_public_routes() -> Vec<&'static str> {
-    let mut routes = vec!["/api/auth/info"];
+    let mut routes = vec![
+        "/api/auth/info",
+        "/api/orchestration/requests",
+        "/api/orchestration/requests/:id",
+    ];
     if cfg!(feature = "web") {
         routes.extend([
             "/api/auth/login",
@@ -334,9 +339,10 @@ fn every_row_of_the_table_is_behind_the_guard_in_legacy_mode() {
         let refused = matches!(a.status, 401 | 403 | 421);
         let existed_and_open = a.row.class == Class::Public && a.row.since == 1;
         let legacy_open = OPEN_IN_LEGACY.contains(&a.name().as_str());
-        // The one route of the model that exists and is public (`GET /api/auth/info`): a stranger is answered.
-        let built_and_public =
-            a.row.class == Class::Public && a.row.since == 2 && a.row.pattern == "/api/auth/info";
+        // The routes of the model that exist and are public: a stranger is answered.
+        let built_and_public = a.row.class == Class::Public
+            && a.row.since == 2
+            && built_public_routes().contains(&a.row.pattern);
         if existed_and_open || legacy_open || built_and_public {
             // A public route answers a stranger (health 200, an unknown pairing id 404, ...).
             if refused {
@@ -435,9 +441,10 @@ fn every_row_of_the_table_is_behind_the_guard_in_scoped_mode() {
         let public_and_built = a.row.class == Class::Public
             && (a.row.since == 1 || built_public_routes().contains(&a.row.pattern));
         // With the web login and no owner yet the server is in setup-only mode (design 4.7.1): the public routes of the
-        // bridge (pairing, capabilities) are refused with 401 like everything else until there is an owner.
-        let closed_until_there_is_an_owner =
-            cfg!(feature = "web") && a.row.pattern.starts_with("/api/bridge/");
+        // bridge (pairing, capabilities) and the asking to be let in are refused with 401 like everything else until
+        // there is an owner.
+        let closed_until_there_is_an_owner = cfg!(feature = "web")
+            && ["/api/bridge/", "/api/orchestration/"].iter().any(|p| a.row.pattern.starts_with(p));
         if public_and_built && !closed_until_there_is_an_owner {
             if matches!(a.status, 401 | 403 | 421) {
                 answered.push(format!("public {} -> {}", a.name(), a.status));
