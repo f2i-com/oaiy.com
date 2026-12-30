@@ -52,8 +52,10 @@ it does right away unless a call is going on.
 - The model hears the call itself. It gets what your Agent would: your instructions for calls, the front desk's brief, what
   is known about the caller, and the call's tools (booking requests, business lookups, reaching the owner, messages,
   ending the call). Your Agent page runs those tools, with the same checks and your own flows before or in place of them.
-- OAIY Voice still writes down what the caller says, for the record and for the checks a booking goes through. So keep it
-  installed; a Low VRAM engine is enough.
+- **It writes down what the caller says, too.** That is the record Aokie checks a booking against, so it is written by the
+  one that heard them. Each thing they say takes it about 0.3 s, in the time between the call's seconds, and the
+  conversation does not know of it. OAIY Voice's speech recognition writes it instead when the model takes longer than
+  3.5 seconds or fails, so keep it installed; a Low VRAM engine is enough.
 - **OAIY Voice and your Agent take over** when the model is not loaded, does not take the call within five seconds, falls more than six
   seconds behind, or stops. The call goes on, in the other voice.
 - A model that is not loaded is never loaded during a call: it is loaded once the call is over, for the next one.
@@ -94,6 +96,10 @@ second of base64 PCM16 at 16 kHz; `results` is `[{id, content}]`; `notes` are th
 hear; `say` is lines to say word for word; `hush` stops what it is saying. Send a second each second, silence too: its sense
 of time is the seconds it is given. After 20 seconds with none the conversation ends. `DELETE /v1/omni/sessions/{id}`
 ends it at once.
+
+`POST /v1/omni/sessions/{id}/transcriptions` has the model write down something that was said: `{audio}`, up to 30 seconds
+of base64 PCM16 at 16 kHz, answered with `{text}` (empty where nobody speaks). It is done between the seconds, which come
+first, and leaves the conversation as it was. After 3 seconds without time for it the answer is an error.
 
 ## How it is built
 

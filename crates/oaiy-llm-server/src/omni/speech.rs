@@ -143,6 +143,10 @@ impl Senses for Body<'_> {
         self.listening.unit(&self.of.hearing, pcm)
     }
 
+    fn clip(&mut self, pcm: &[f32]) -> Result<Vec<f32>, String> {
+        self.of.hearing.clip(pcm)
+    }
+
     fn speak(&mut self, words: &[(u32, Vec<f32>)], end: bool, most: usize) -> Result<Vec<f32>, String> {
         let codes = self.of.talker.say(&mut self.talking, words, end, most)?;
         let turn = self.speaking.get_or_insert_with(|| self.voice.turn());

@@ -19,6 +19,8 @@ struct LiveModel {
     begins_after: Arc<AtomicU64>,
     /// The client has closed the stream.
     let_go: Arc<AtomicBool>,
+    /// What it writes down next of what was said, by turns; it has no time to where there is none.
+    writes: Arc<Mutex<VecDeque<String>>>,
 }
 
 /// `ms` of sound, as the engines send it.
@@ -38,7 +40,7 @@ impl LiveModel {
     async fn serve(&self) -> converse::Speaker {
         use axum::extract::Path;
         use axum::response::IntoResponse;
-        let (begun, given) = (self.clone(), self.clone());
+        let (begun, given, writes) = (self.clone(), self.clone(), self.writes.clone());
         let app = axum::Router::new()
             .route(
                 "/v1/omni/sessions",
@@ -71,6 +73,18 @@ impl LiveModel {
                 axum::routing::delete({
                     let ended = self.stream.clone();
                     move || async move { drop(ended.lock().unwrap().take()) }
+                }),
+            )
+            .route(
+                "/v1/omni/sessions/:id/transcriptions",
+                axum::routing::post(move |Path(id): Path<String>, axum::Json(said): axum::Json<Value>| async move {
+                    // (16 kHz: a second of it is 32,000 bytes)
+                    let sound = base64::engine::general_purpose::STANDARD.decode(said["audio"].as_str().unwrap()).unwrap();
+                    assert!(id == "omni-1" && (16_000..200_000).contains(&sound.len()), "{} bytes", sound.len());
+                    match writes.lock().unwrap().pop_front() {
+                        Some(text) => axum::Json(json!({"text": text})).into_response(),
+                        None => axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    }
                 }),
             )
             .route(
@@ -228,6 +242,22 @@ async fn it_speaks_a_turn_as_one_item_and_the_caller_speaking_over_it_cuts_nothi
     let told = h.aokie.events_within(Duration::from_millis(100)).await;
     assert!(told.iter().any(|e| e["type"] == "call.caller"), "{told:?}");
     assert!(told.iter().all(|e| e["type"] != "call.interrupted" && e["type"] != "call.dropped"), "{told:?}");
+}
+
+/// Aokie holds a booking against the record: the words are the model's, which heard them, and speech-to-text's only where it
+/// has not the time. What it says is no speech is none.
+#[tokio::test]
+async fn the_record_of_what_the_caller_said_is_the_models_own() {
+    let mut h = Held::held().await;
+    h.aokie.speech.hears("yes one thing that's perfect");
+    h.model.writes.lock().unwrap().extend(["Yes, one pm, that's perfect.".to_string(), String::new()]);
+    let mut written = Vec::new();
+    for _ in 0..3 {
+        h.aokie.caller(&[tone(900, 6_000.0), tone(1_200, 40.0)].concat());
+        let sent = h.aokie.sent_within(Duration::from_millis(1_500)).await;
+        written.push(sent.iter().find(|v| v["type"] == "formlogic.realtime.input_transcript").map(|v| v["transcript"].as_str().unwrap().to_string()));
+    }
+    assert_eq!(written, [Some("Yes, one pm, that's perfect.".to_string()), None, Some("yes one thing that's perfect".to_string())]);
 }
 
 #[tokio::test]

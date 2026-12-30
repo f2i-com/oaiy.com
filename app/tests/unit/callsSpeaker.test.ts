@@ -19,7 +19,7 @@ const GREETING = 'Hi, you have reached Green Lawns.';
 type Brief = { instructions: string; tools: Array<{ type: string; function: { name: string } }> };
 type Told = { results: Array<{ id: string; content: string }>; notes: string[] };
 
-function setup(opts: { refuses?: string; hooks?: ToolHook[] } = {}) {
+function setup(opts: { refuses?: string; hooks?: ToolHook[]; refusesBookings?: string } = {}) {
   const callers: CallerNote[] = [{ number: JANE, name: 'Jane Smith', nameBy: 'owner', facts: ['Prefers mornings'], updatedAt: 0 }];
   const project = {
     loadSessions: async () => [] as SessionInfo[],
@@ -50,6 +50,7 @@ function setup(opts: { refuses?: string; hooks?: ToolHook[] } = {}) {
       phone.push([name, args]);
       if (name === 'transfer_to_owner') return { ok: true, output: { status: 'ringing', requestId: 'assist_1', ringSeconds: 30 } };
       if (name === 'lookup_business_data') return { ok: true, output: { answer: 'Tuesday 9 to 12 is free.' } };
+      if (name === 'request_appointment' && opts.refusesBookings) return { ok: false, output: { error: opts.refusesBookings } };
       return { ok: true, output: { recorded: true } };
     },
   };
@@ -59,7 +60,7 @@ function setup(opts: { refuses?: string; hooks?: ToolHook[] } = {}) {
     (extra) => new Agent({ vfs: new Vfs(), gate: new NetGate(), provider: () => OPENAI, projectSummary: () => '', toolHooks: opts.hooks, ...extra }),
     () => messages,
     () => desktop as unknown as Desktop,
-    { changed: () => {}, event: (_s, e) => void (e.type === 'status' && statuses.push(e.message)), noted: (_s, turn) => void noted.push(turn) },
+    { changed: () => {}, event: (_s, e) => void ((e.type === 'status' || e.type === 'error') && statuses.push(e.message)), noted: (_s, turn) => void noted.push(turn) },
     () => 'We mow lawns.',
   );
   const event = (type: string, fields: Record<string, unknown> = {}) => sessions.callEvent({ type, callId: 'c1', ...fields });
@@ -213,6 +214,32 @@ describe('a call held by a model that hears and speaks itself', () => {
     await until(() => w.said.length === 1);
     expect(bodies.length).toBeGreaterThan(before);
     expect(w.said).toEqual(['We do hedges.']);
+  });
+
+  it('asks once about a booking the phone refuses, then leaves it to the owner', async () => {
+    fakeProvider('openai', []);
+    const w = setup({ refusesBookings: 'the caller said wednesday, which is Wednesday 30 December' });
+    await w.sessions.load();
+    await w.begin();
+    const request = async (id: string, time: string) => {
+      const before = w.told.length;
+      await w.event('call.tool', { id, name: 'request_appointment', arguments: { callerName: 'Jane', service: 'Lawn mowing', date: '2027-01-06', time, agreementPhrase: 'yes' } });
+      await until(() => w.told.length > before);
+      return w.told.at(-1)!.results[0].content;
+    };
+    await w.event('call.caller', { text: 'Can I book lawn mowing for one PM on Wednesday the sixth of January?', startMs: 1000, endMs: 4000 });
+    const first = await request('t1', '13:00');
+    expect(first).toMatch(/which is Wednesday 30 December[\s\S]*ask that in one short question, once\.\n\(The phone refused it\.\)$/);
+    // Asked again before the caller has said anything more, it is the same refusal.
+    expect(await request('t2', '13:00')).toBe(first);
+    expect(w.statuses.join()).not.toContain('not recorded');
+    await w.event('call.caller', { text: 'Yes, one PM on Wednesday the sixth.', startMs: 9000, endMs: 11000 });
+    const second = await request('t3', '13:00');
+    expect(second).toMatch(/do not ask them again[\s\S]*Do not say it is booked or requested\.\n\(The phone refused it\.\)$/);
+    expect(w.statuses.filter((s) => s.includes('A booking was not recorded: Jane, Lawn mowing, 2027-01-06 at 13:00'))).toHaveLength(1);
+    // Another time is another request.
+    await w.event('call.caller', { text: 'Or two PM on Wednesday the sixth?', startMs: 14000, endMs: 16000 });
+    expect(await request('t4', '14:00')).toContain('ask that in one short question, once');
   });
 
   it('goes on with the agent where the model leaves it: what the caller said last is answered', async () => {

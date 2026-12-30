@@ -1175,19 +1175,16 @@ where
     // The listener: finished utterances, one at a time, to text. One said over
     // us, and too short to have stopped us, is decided here by its words.
     let (utter_tx, mut utter_rx) = mpsc::unbounded_channel::<Utterance>();
-    // Whether a model that hears the caller itself holds the call: their words are written out for the record, and decide
-    // nothing.
-    let hears_itself = Arc::new(AtomicBool::new(false));
+    let scribe = converse::Scribe::new(engines.clone(), &ids.call);
     let transcriber = {
-        let hears_itself = hears_itself.clone();
-        let (out_tx, ids, hub, engines, speaking, epoch, caller, ledger, current_item, clock) = (out_tx.clone(), ids.clone(), hub.clone(), engines.clone(), speaking.clone(), epoch.clone(), caller.clone(), ledger.clone(), current_item.clone(), clock.clone());
+        let (out_tx, ids, hub, scribe, speaking, epoch, caller, ledger, current_item, clock) = (out_tx.clone(), ids.clone(), hub.clone(), scribe.clone(), speaking.clone(), epoch.clone(), caller.clone(), ledger.clone(), current_item.clone(), clock.clone());
         tokio::spawn(async move {
             while let Some(utterance) = utter_rx.recv().await {
                 // Heard at its pause already (or being heard): those words, not heard again.
                 let hear = || async {
                     match &utterance.words {
-                        Some(words) => words.get_or_try_init(|| engines.transcribe(&utterance.audio)).await.cloned(),
-                        None => engines.transcribe(&utterance.audio).await,
+                        Some(words) => words.get_or_try_init(|| scribe.write(&utterance.audio)).await.cloned(),
+                        None => scribe.write(&utterance.audio).await,
                     }
                 };
                 let asked = Instant::now();
@@ -1205,7 +1202,7 @@ where
                     }
                     Err(e) => {
                         caller.heard(utterance.seq);
-                        if hears_itself.load(Ordering::SeqCst) {
+                        if scribe.model_hears() {
                             // (heard all the same, by the model: the record lacks it)
                             log::warn!("voice: {}: what the caller said was not written out: {e}", ids.call);
                             continue;
@@ -1246,7 +1243,7 @@ where
                 }
                 // Their words make what the app gave us and we had not begun stale: it is dropped, and the app
                 // (told first) answers their words instead. An acknowledgement drops nothing (a reply taken up again, too).
-                if !backchannel && !hears_itself.load(Ordering::SeqCst) {
+                if !backchannel && !scribe.model_hears() {
                     if let Some(sentences) = drop_unstarted(&epoch, &ledger, &current_item) {
                         hub.emit(json!({"type": "call.dropped", "callId": ids.call, "sentences": sentences, "atMs": clock.ms(Instant::now())}));
                     }
@@ -1601,7 +1598,7 @@ where
                                     // Over the rest of what we say, not yet: it may be an "mm-hmm".
                                     let (next, tell) = Hearing::began(out, quiet, ending);
                                     // (over a model that hears them itself, it decides: nothing of ours stops it, but at the goodbye)
-                                    hearing = Hearing { may_cut: next.may_cut && !hears_itself.load(Ordering::SeqCst), ..next };
+                                    hearing = Hearing { may_cut: next.may_cut && !scribe.model_hears(), ..next };
                                     so_far = None;
                                     said_over += 1;
                                     early = opening.is_some();
@@ -1646,9 +1643,9 @@ where
                                         old.task.abort();
                                     }
                                     let words = Arc::new(tokio::sync::OnceCell::new());
-                                    let (engines, cell, words_tx) = (engines.clone(), words.clone(), words_tx.clone());
+                                    let (scribe, cell, words_tx) = (scribe.clone(), words.clone(), words_tx.clone());
                                     let task = tokio::spawn(async move {
-                                        let _ = cell.get_or_try_init(|| engines.transcribe(&audio)).await;
+                                        let _ = cell.get_or_try_init(|| scribe.write(&audio)).await;
                                         let _ = words_tx.send((start_ms, end_ms));
                                     })
                                     .abort_handle();
@@ -1938,9 +1935,9 @@ where
                     Ok(talk) => {
                         let (to, given) = mpsc::unbounded_channel();
                         let model = talk.model.clone();
+                        scribe.model_is(Some(talk.writer()));
                         holding = Some(tokio::spawn(converse::hold(stage.clone(), talk, given, from_live.clone(), allow_transfer)));
                         *live.lock().unwrap() = Some(to);
-                        hears_itself.store(true, Ordering::SeqCst);
                         may_speak = true;
                         log::info!("voice: {}: held by {model}, which hears and speaks itself, {} ms into the call", ids.call, clock.ms(Instant::now()));
                         Ok(json!({"model": model}))
@@ -1975,7 +1972,7 @@ where
                 converse::From::Left { why, unsaid } => {
                     log::warn!("voice: {}: the model that held the call left it ({why}): OAIY Voice goes on with it", ids.call);
                     *live.lock().unwrap() = None;
-                    hears_itself.store(false, Ordering::SeqCst);
+                    scribe.model_is(None);
                     hub.emit(json!({"type": "call.model_left", "callId": ids.call, "message": why}));
                     for job in unsaid {
                         let _ = speak_tx.send(Speak::Job(job));

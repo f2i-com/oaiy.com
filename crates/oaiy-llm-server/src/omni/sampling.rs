@@ -29,6 +29,11 @@ pub fn speaks(logits: &[f32], t: &Tokens) -> f32 {
     1.0 / (1.0 + (listen - speak).exp())
 }
 
+/// The likeliest token, whatever it is.
+pub fn likeliest_of_all(logits: &[f32]) -> u32 {
+    logits.iter().enumerate().fold((0, f32::NEG_INFINITY), |best, (i, &l)| if l > best.1 { (i, l) } else { best }).0 as u32
+}
+
 /// The likeliest of `allowed`'s tokens.
 pub fn likeliest(logits: &[f32], allowed: Allowed, t: &Tokens) -> u32 {
     let mut best = (f32::NEG_INFINITY, None);

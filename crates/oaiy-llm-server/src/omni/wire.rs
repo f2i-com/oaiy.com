@@ -94,6 +94,46 @@ pub fn events(tok: &Tokenizer, t: &Tokens, events: &[Event]) -> Result<Vec<u32>,
     Ok(ids)
 }
 
+/// What the model is told, and asked, with a sound it is to write down, and how its answer begins. Asked in the words of
+/// its publisher's transcription it answers the caller instead, as the conversation's instructions have it do: 106% of
+/// the words of a caller's test lines were wrong. Begun for it, 9%, digits for number words among them; and it writes
+/// [`NOTHING`] for a cough, a hum or a hiss.
+const TRANSCRIBER: &str = "system\nYou are now a transcriber. You write down recordings word for word. You never answer them.";
+const WRITE_DOWN: &str = "user\nWrite down, word for word, what the speaker says in this recording. Where nobody speaks, write (nothing).\n";
+const WRITTEN: &str = "\n\nTranscript:\n";
+const NOTHING: &str = "(nothing)";
+
+/// What stands before and after a sound the model is to write down: a turn of a chat, outside the units.
+pub fn written(tok: &Tokenizer, t: &Tokens) -> Result<(Vec<u32>, Vec<u32>), String> {
+    let mut before = vec![t.im_start];
+    before.extend(text(tok, TRANSCRIBER)?);
+    before.push(t.im_end);
+    before.extend(text(tok, "\n")?);
+    before.push(t.im_start);
+    before.extend(text(tok, WRITE_DOWN)?);
+    before.push(t.audio_start);
+    let mut after = vec![t.audio_end, t.im_end];
+    after.extend(text(tok, "\n")?);
+    after.push(t.im_start);
+    after.extend(text(tok, "assistant\n")?);
+    after.push(t.think);
+    after.extend(text(tok, "\n\n")?);
+    after.push(t.think_end);
+    after.extend(text(tok, WRITTEN)?);
+    Ok((before, after))
+}
+
+/// The words of what the model wrote down: none where it says that there are none, and without the quotation marks it
+/// may put around them.
+pub fn read_back(wrote: &str) -> String {
+    let wrote = wrote.trim();
+    if wrote.eq_ignore_ascii_case(NOTHING) || (wrote.starts_with('(') && wrote.ends_with(')')) {
+        return String::new();
+    }
+    let bare = wrote.strip_prefix('"').and_then(|w| w.strip_suffix('"')).filter(|w| !w.contains('"'));
+    bare.unwrap_or(wrote).trim().to_owned()
+}
+
 /// A call as the model wrote it: its function and its arguments, typed as `tools` declares them.
 pub fn call(wire: &str, tools: &[Json]) -> Result<(String, Json), String> {
     crate::engines::minicpm5::one_call(wire, tools)
@@ -130,6 +170,22 @@ mod tests {
             marks,
             [t.event, t.result, t.call_id, t.call_id_end, t.started, t.result_end, t.result, t.call_id, t.call_id_end, t.response, t.response_end, t.result_end, t.note, t.note_end, t.event_end]
         );
+    }
+
+    #[test]
+    fn what_was_written_down_is_the_words_alone() {
+        for (wrote, words) in [
+            ("Yes, one pm.\n", "Yes, one pm."),
+            ("\"Could you do Tuesday?\"", "Could you do Tuesday?"),
+            ("\"Hello,\" said Tom. \"Bye.\"", "\"Hello,\" said Tom. \"Bye.\""),
+            ("(Nothing)", ""),
+            ("(No audio provided)", ""),
+            ("(I think) yes", "(I think) yes"),
+            ("\"", "\""),
+            ("", ""),
+        ] {
+            assert_eq!(read_back(wrote), words, "{wrote}");
+        }
     }
 
     #[test]

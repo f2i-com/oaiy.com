@@ -439,7 +439,7 @@ so a speak-only session no longer unregisters a call or says it ended.
 
 **Hours & Services → How the phone sounds → Who talks to callers** can give calls to
 [MiniCPM-o 5.5](MINICPMO.md), which hears the caller and speaks itself (`GET` and `PUT /api/voice/speaker`; its voice: `/api/voice/speaker/voice`). Only the one who
-speaks changes: the desktop still hears for the record, times and cuts what is said, asks the phone for transfers and ends the
+speaks changes: the desktop still keeps the record, times and cuts what is said, asks the phone for transfers and ends the
 call; the Agent page still says what the call is about and runs its tools. In `voice/call/converse.rs`:
 
 1. `call.started` carries `converse: {model}` when that model is chosen and loaded. The greeting waits for it.
@@ -449,11 +449,16 @@ call; the Agent page still says what the call is about and runs its tools. In `v
 3. The caller's sound goes to the model a second at a time, silence too. What it says goes to the phone after 300 ms
    of its first sound are there, so that a slower second is not heard as a gap.
 4. A tool it calls is `call.tool {id, name, arguments}`, sent once the words the caller said before it are written down (the checks on a
-   booking read them). The page runs it and answers `POST /api/voice/calls/{id}/told {results, notes}`. Notes also bring it what comes
+   booking read them). They are the model's own: each utterance goes to its conversation's `/transcriptions`, and to
+   speech-to-text only where that fails (`converse::Scribe`). The page runs it and answers `POST /api/voice/calls/{id}/told {results, notes}`. Notes also bring it what comes
    later: a lookup's answer, how a try to reach the owner came out, a word from you.
 5. The desktop's own lines (the greeting, a goodbye, "Connecting you now") are said by the model word for word.
 6. `call.model_left {message}`: it failed or fell behind. The page's agent goes on with the call through OAIY Voice, and answers
    what the caller said last if nothing has.
+
+A booking request the phone refuses is asked about once. Refused again for the same day and time after the caller has
+answered, the receptionist stops asking, tells them it could not put the request through, and the call shows you what they
+wanted (`bookingRefused` in `sessions.ts`; the same on calls OAIY Voice answers).
 
 ## A line only to be said
 

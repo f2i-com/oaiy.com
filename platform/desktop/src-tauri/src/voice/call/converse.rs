@@ -31,7 +31,9 @@ pub(super) const OPENS_WITHIN: Duration = Duration::from_secs(5);
 /// The seconds given and not dealt with, past which the model is too slow to hold a call.
 const MOST_BEHIND: u64 = 6;
 /// How long a tool call waits for the words the caller said before it to be written out.
-const WORDS_WAIT: Duration = Duration::from_secs(3);
+const WORDS_WAIT: Duration = Duration::from_secs(4);
+/// How long the model may take to write them (its engine gives up a little sooner); speech-to-text has them after that.
+const WRITES_WITHIN: Duration = Duration::from_millis(3_500);
 /// How long what it said last may be the goodbye it then asks for.
 const PARTED_WITHIN: Duration = Duration::from_secs(5);
 
@@ -55,6 +57,61 @@ pub struct Speaker {
     /// The voice it speaks in ([`speaker_voices`](crate::voice::speaker_voices)); none is its own.
     voice: Option<Value>,
     http: reqwest::Client,
+}
+
+/// Has the model that holds a call write down what was said in it.
+#[derive(Clone)]
+pub(super) struct Writer {
+    http: reqwest::Client,
+    at: String,
+}
+
+impl Writer {
+    /// The words of an utterance, as the phone sent it: none, where nobody spoke in it.
+    async fn write(&self, utterance: &[i16]) -> Result<String, String> {
+        let pcm = Resampler::new(WIRE_RATE, STT_RATE).process(utterance);
+        let body = json!({"audio": base64::engine::general_purpose::STANDARD.encode(audio::bytes(&pcm))});
+        let answer = self.http.post(&self.at).timeout(WRITES_WITHIN).json(&body).send().await.and_then(reqwest::Response::error_for_status);
+        let said = answer.map_err(|e| e.without_url().to_string())?.json::<Value>().await.map_err(|e| e.without_url().to_string())?;
+        said["text"].as_str().map(|t| t.trim().to_string()).ok_or_else(|| "it wrote nothing that can be read".into())
+    }
+}
+
+/// Who writes down what the caller says: the model that holds the call, where one hears them itself. Aokie holds a booking
+/// against the record, and a lesser hearing of it refused what the caller had plainly said and the model had understood.
+/// Speech-to-text does where no model holds the call, or the one that does has no time for it.
+#[derive(Clone)]
+pub(super) struct Scribe {
+    engines: Engines,
+    call: String,
+    model: Arc<Mutex<Option<Writer>>>,
+}
+
+impl Scribe {
+    pub(super) fn new(engines: Engines, call: &str) -> Self {
+        Self { engines, call: call.into(), model: Arc::default() }
+    }
+
+    /// The call is held by a model that writes, from now on, or by none.
+    pub(super) fn model_is(&self, writer: Option<Writer>) {
+        *self.model.lock().unwrap() = writer;
+    }
+
+    /// Whether a model that hears the caller itself holds the call: their words are for the record then, and decide nothing.
+    pub(super) fn model_hears(&self) -> bool {
+        self.model.lock().unwrap().is_some()
+    }
+
+    pub(super) async fn write(&self, utterance: &[i16]) -> Result<String, String> {
+        let writer = self.model.lock().unwrap().clone();
+        if let Some(writer) = writer {
+            match writer.write(utterance).await {
+                Ok(words) => return Ok(words),
+                Err(e) => log::warn!("voice: {}: the model that holds the call did not write down what was said ({e}): speech-to-text does", self.call),
+            }
+        }
+        self.engines.transcribe(utterance).await
+    }
 }
 
 /// What the Agent's page has the model be on this call.
@@ -178,7 +235,7 @@ impl Speaker {
                 }
             }
         });
-        Ok(Conversation { model: self.model.clone(), told, units, tasks: [reading.abort_handle(), giving.abort_handle()], ends: self.http.delete(at).timeout(Duration::from_secs(5)) })
+        Ok(Conversation { model: self.model.clone(), told, units, tasks: [reading.abort_handle(), giving.abort_handle()], writer: Writer { http: self.http.clone(), at: format!("{at}/transcriptions") }, ends: self.http.delete(at).timeout(Duration::from_secs(5)) })
     }
 }
 
@@ -245,6 +302,7 @@ pub(super) struct Conversation {
     told: mpsc::Receiver<Value>,
     units: mpsc::UnboundedSender<Value>,
     tasks: [tokio::task::AbortHandle; 2],
+    writer: Writer,
     /// Said as it is over.
     ends: reqwest::RequestBuilder,
 }
@@ -262,6 +320,10 @@ impl Drop for Conversation {
 }
 
 impl Conversation {
+    pub(super) fn writer(&self) -> Writer {
+        self.writer.clone()
+    }
+
     /// Ends it, and waits until it has.
     async fn over(self) {
         if let Some(ends) = self.ends.try_clone() {

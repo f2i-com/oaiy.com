@@ -199,14 +199,18 @@ On `main` after 0.1.37, not released.
 
 **MiniCPM-o 5.5: a model that hears callers and speaks itself** ([how it works](docs/MINICPMO.md))
 - An optional model for calls. The caller's sound goes to it and its own voice comes back, both streamed a second at a time, with no speech recognition or text-to-speech in between. Chosen in Hours & Services → How the phone sounds → **Who talks to callers**.
-- The Agent page gives it the same instructions and tools as the Agent has on a call, and runs the tools it calls. OAIY Voice still writes down what the caller says, and takes the call over if the model is not loaded, is slow or stops.
+- The Agent page gives it the same instructions and tools as the Agent has on a call, and runs the tools it calls. OAIY Voice takes the call over if the model is not loaded, is slow or stops.
 - A desk that books on the call stays with the Agent, because its lines are checked before they are said.
 - Engines → Get models has it (23.6 GB). It needs a 32 GB card for calls. Programs can use it at `/v1/omni/sessions`.
 - **Tested with the real model on an RTX 5090**, through the desktop's own call code: whole made-up calls to a front desk, in real time. It greeted the caller, checked the calendar, asked, requested the appointment for the right day, said goodbye once and hung up. It waited for a caller who stopped in the middle of a sentence, stopped for one who interrupted, and kept to "never quote a price for hedges". Another speech recogniser heard its words in its voice.
 - A second of a call takes it 0.08 s to hear and about 0.2 s to speak. The greeting begins a second after it takes the call. It holds about 24 GB of the card.
 - What those calls changed for every model: in December, January's free days are said with their year, and a tool given a date that has passed answers with the coming one (it had asked about 5 January of the year that was ending).
 - **Eight voices, each at five pitches**, chosen and heard under Who talks to callers. The model's own is one; the other seven were designed from written descriptions, so no real person's voice is in them. The desktop has them (`voice/speaker_voices.rs`, 5 MB of files) and sends the chosen one with each conversation. Changing voice takes the model about 3 seconds, done when it is chosen; a call that comes in the middle waits for it.
-- **Not tested:** a real phone call, and any other card.
+- **The first real phone call (30 December) held to its end, but its booking was refused five times.** The caller asked for "next week, Wednesday the sixth of January", on a Wednesday. Three causes, each fixed:
+  - Aokie read any plain "Wednesday" as the coming one, so today, whatever else was said. Fixed in Aokie (`realtime_appointment.rs` and `calendar.rs` in the aokie.com repo), with this call as its test. It also reads times written in words ("one PM") now, which it had checked against nothing. **It needs an Aokie newer than 0.0.10.**
+  - The record it checks was written by the small speech recogniser ("weds th generate the sixth"). The model that hears the caller now writes it down itself, in about 0.3 s beside the call. On 38 test clips the two made about as many mistakes in all, but the model had every day and time right. A call was the same, sound for sound, with the writing and without.
+  - The receptionist asked again after every refusal. It now asks once, then tells the caller it could not put the request through, and shows you what they wanted.
+- **Not tested:** a real phone call with these fixes, and any other card.
 
 **An engine started for a request no longer holds that request's connection** (Windows). A copy of the connection went to every program started while it was open, so the client's never ended until the engine did.
 

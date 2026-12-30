@@ -8,17 +8,24 @@
 //!   A client that closes the stream has ended the conversation.
 //! - `POST /v1/omni/sessions/{id}/units` gives it a second: `{audio, results: [{id, content}], notes, say, hush}`, `audio`
 //!   16 kHz mono PCM16 in base64, a second at most (what is short of one is silence).
+//! - `POST /v1/omni/sessions/{id}/transcriptions` has the model write down something that was said, `{audio}` (30 seconds
+//!   at most, as a unit's is written): `{text}`. It does so in the time the seconds leave it, and the conversation does
+//!   not know of it.
 //! - `DELETE /v1/omni/sessions/{id}` ends it. One that is given nothing for [`ABANDONED`] ends by itself.
 //!
 //! There is one at a time, and the model answers nothing else while there is.
 
 use super::*;
-use crate::omni::live::{Live, Told, ABANDONED};
-use crate::omni::session::{Brief, Did, Unit, UNIT_SAMPLES};
+use crate::omni::live::{Given, Live, Told, Write, ABANDONED};
+use crate::omni::session::{Brief, Did, Unit, Writing, UNIT_SAMPLES};
 use crate::omni::speech::Other;
 
 /// The longest a conversation waits to begin: a reply being written, then its instructions read. A caller is waiting.
 const OPENS_WITHIN: Duration = Duration::from_secs(30);
+
+/// The longest something is waited for to be written down, and the longest it may be.
+const WRITTEN_WITHIN: Duration = Duration::from_secs(3);
+const WRITTEN_SECONDS: usize = 30;
 
 /// How often the client is looked for while the model has nothing to tell it. One that has hung up leaves the model busy
 /// until it is found gone, and the next caller may be ringing.
@@ -26,14 +33,14 @@ const LOOKS: Duration = Duration::from_millis(250);
 
 /// The conversation there is, if one is.
 #[derive(Default)]
-pub struct Talks(std::sync::Mutex<Option<(String, mpsc::Sender<Unit>)>>);
+pub struct Talks(std::sync::Mutex<Option<(String, mpsc::Sender<Given>)>>);
 
 impl Talks {
-    fn begin(&self, id: String, seconds: mpsc::Sender<Unit>) {
+    fn begin(&self, id: String, seconds: mpsc::Sender<Given>) {
         *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some((id, seconds));
     }
 
-    fn find(&self, id: &str) -> Option<mpsc::Sender<Unit>> {
+    fn find(&self, id: &str) -> Option<mpsc::Sender<Given>> {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).as_ref().filter(|(i, _)| i == id).map(|(_, s)| s.clone())
     }
 
@@ -114,13 +121,17 @@ fn voice(body: &Json) -> Result<Option<Other>, ApiError> {
     Other::read(&made, part("sample")?.as_deref()).map(Some).map_err(bad)
 }
 
-fn unit(body: &Json) -> Result<Unit, ApiError> {
-    let sound = body.get("audio").and_then(Json::as_str).unwrap_or("");
-    let bytes = crate::dsv41::vision::base64_decode(sound).map_err(|e| bad(format!("audio: {e}")))?;
-    if bytes.len() % 2 != 0 || bytes.len() / 2 > UNIT_SAMPLES {
-        return Err(bad(format!("audio is {} bytes, where a second of 16 kHz PCM16 is {}", bytes.len(), 2 * UNIT_SAMPLES)));
+/// The sound of `body`, `seconds` of it at most.
+fn sound(body: &Json, seconds: usize) -> Result<Vec<f32>, ApiError> {
+    let bytes = crate::dsv41::vision::base64_decode(body.get("audio").and_then(Json::as_str).unwrap_or("")).map_err(|e| bad(format!("audio: {e}")))?;
+    if bytes.len() % 2 != 0 || bytes.len() / 2 > seconds * UNIT_SAMPLES {
+        return Err(bad(format!("audio is {} bytes, where a second of 16 kHz PCM16 is {}, and {seconds} may be given", bytes.len(), 2 * UNIT_SAMPLES)));
     }
-    let mut pcm: Vec<f32> = bytes.chunks_exact(2).map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0).collect();
+    Ok(bytes.chunks_exact(2).map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0).collect())
+}
+
+fn unit(body: &Json) -> Result<Unit, ApiError> {
+    let mut pcm = sound(body, 1)?;
     pcm.resize(UNIT_SAMPLES, 0.0);
     let results = match body.get("results") {
         None | Some(Json::Null) => Vec::new(),
@@ -162,13 +173,14 @@ impl Server {
         match (req.method.as_str(), parts.as_slice()) {
             ("POST", []) => self.live_begins(req, w),
             ("POST", [id, "units"]) => self.live_goes_on(req, w, id),
+            ("POST", [id, "transcriptions"]) => self.live_writes(req, w, id),
             ("DELETE", [id]) => {
                 if !self.talks.end(id) {
                     return Err(gone(id));
                 }
                 json_response(w, 200, &Json::obj([("id", Json::str(*id)), ("deleted", Json::Bool(true))])).map_err(closed)
             }
-            (_, [] | [_] | [_, "units"]) => Err(ApiError { status: 405, message: format!("{} not allowed here", req.method), code: "method_not_allowed" }),
+            (_, [] | [_] | [_, "units" | "transcriptions"]) => Err(ApiError { status: 405, message: format!("{} not allowed here", req.method), code: "method_not_allowed" }),
             _ => Err(ApiError { status: 404, message: format!("no route {}", req.route()), code: "not_found" }),
         }
     }
@@ -238,8 +250,20 @@ impl Server {
     fn live_goes_on(&self, req: &Request, w: &mut TcpStream, id: &str) -> Result<bool, ApiError> {
         let unit = unit(&Self::parse_body(req)?)?;
         let seconds = self.talks.find(id).ok_or_else(|| gone(id))?;
-        seconds.send(unit).map_err(|_| gone(id))?;
+        seconds.send(Given::Second(unit)).map_err(|_| gone(id))?;
         json_response(w, 202, &Json::obj([("id", Json::str(id)), ("taken", Json::Bool(true))])).map_err(closed)
+    }
+
+    fn live_writes(&self, req: &Request, w: &mut TcpStream, id: &str) -> Result<bool, ApiError> {
+        let writing = Writing::of(sound(&Self::parse_body(req)?, WRITTEN_SECONDS)?);
+        let (wrote, written) = mpsc::channel();
+        let by = Instant::now() + WRITTEN_WITHIN;
+        self.talks.find(id).ok_or_else(|| gone(id))?.send(Given::Write(Write { writing, by, wrote })).map_err(|_| gone(id))?;
+        match written.recv_timeout(WRITTEN_WITHIN) {
+            Ok(Ok(text)) => json_response(w, 200, &Json::obj([("text", Json::Str(text))])).map_err(closed),
+            Ok(Err(message)) => Err(ApiError { status: 500, message, code: "server_error" }),
+            Err(_) => Err(ApiError { status: 503, message: "the conversation left no time to write it down".into(), code: "busy" }),
+        }
     }
 }
 

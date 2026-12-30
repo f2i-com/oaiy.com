@@ -13,7 +13,7 @@ use oaiy_engine::json::Json;
 use tokenizer::Tokenizer;
 
 use super::protocol::{Slots, Sym};
-use super::sampling::{likeliest, pick, speaks, Drawn};
+use super::sampling::{likeliest, likeliest_of_all, pick, speaks, Drawn};
 use super::talker::UNIT_CODES;
 use super::tokens::{text, Tokens};
 use super::wire::{self, Event};
@@ -44,6 +44,10 @@ pub trait Words {
     fn most(&self) -> usize;
     /// Everything read forgotten.
     fn forget(&mut self);
+    /// This place kept: [`Words::back`] goes back to it.
+    fn mark(&mut self);
+    /// Everything read since the last [`Words::mark`] forgotten, as though it had never been read.
+    fn back(&mut self) -> Result<(), String>;
 }
 
 /// The model's ears and voice, with the state a conversation leaves in them.
@@ -52,6 +56,8 @@ pub trait Senses {
     fn sample(&mut self) -> Result<Vec<f32>, String>;
     /// A unit's sound (16 kHz) as input rows.
     fn hear(&mut self, pcm: &[f32]) -> Result<Vec<f32>, String>;
+    /// A sound by itself (16 kHz), of no unit: what was heard in the conversation is left as it is.
+    fn clip(&mut self, pcm: &[f32]) -> Result<Vec<f32>, String>;
     /// The sound (24 kHz) of a unit's words, each with the state after it; `end`: the turn is over with them. `most`: the
     /// audio tokens it may take.
     fn speak(&mut self, words: &[(u32, Vec<f32>)], end: bool, most: usize) -> Result<Vec<f32>, String>;
@@ -86,6 +92,29 @@ pub struct Unit {
     pub say: Vec<String>,
     /// Stop speaking now, and leave out the lines given before that are not said yet.
     pub hush: bool,
+}
+
+/// Something that was said, to be written down by the model: the record of a call in the words of the one that heard it.
+/// The conversation does not know of it.
+pub struct Writing {
+    pcm: Vec<f32>,
+    /// The sound as the model reads it, once it has been heard.
+    heard: Option<Vec<f32>>,
+    /// What is written of it so far: a second of the conversation comes first, and it goes on after it.
+    written: Vec<u32>,
+}
+
+impl Writing {
+    /// `pcm`: 16 kHz, 30 seconds of it at most are read as one.
+    pub fn of(pcm: Vec<f32>) -> Self {
+        Self { pcm, heard: None, written: Vec::new() }
+    }
+
+    /// The most tokens there may be of it: speech is some four a second, and more than twice that is a model that repeats
+    /// itself.
+    fn most(&self) -> usize {
+        24 + 10 * self.pcm.len().div_ceil(UNIT_SAMPLES)
+    }
 }
 
 /// What the model did.
@@ -211,6 +240,51 @@ impl<'a> Session<'a> {
         let rows = self.unit.iter().map(|p| p.rows(words.width())).sum();
         self.units.push_back((rows, std::mem::take(&mut self.unit)));
         Ok(())
+    }
+
+    /// `writing` written down, or as much of it as there is time for before `wanted` (asked after each word: a second
+    /// waits): what was said, once it is all there. The conversation is left as it was.
+    pub fn write(&mut self, words: &mut dyn Words, senses: &mut dyn Senses, writing: &mut Writing, wanted: &mut dyn FnMut() -> bool) -> Result<Option<String>, String> {
+        let t = self.t.clone();
+        if writing.heard.is_none() {
+            writing.heard = Some(senses.clip(&writing.pcm)?);
+        }
+        let heard = writing.heard.as_deref().unwrap_or_default();
+        if heard.is_empty() {
+            // (too short a sound for the model to hear: nothing was said in it)
+            return Ok(Some(String::new()));
+        }
+        // (the rows the conversation has not read are read here too, and stay unread for it)
+        let mut rows = self.waiting.clone();
+        let (before, after) = wire::written(self.tok, &t)?;
+        rows.extend(words.rows(&before)?);
+        rows.extend_from_slice(heard);
+        rows.extend(words.rows(&after)?);
+        if !writing.written.is_empty() {
+            rows.extend(words.rows(&writing.written)?);
+        }
+        let most = writing.most();
+        if words.held() + rows.len() / words.width().max(1) + most > words.most() {
+            return Err("the conversation leaves no room to write in".into());
+        }
+        words.mark();
+        let wrote = (|| loop {
+            let (logits, _) = words.read(&rows)?;
+            let id = likeliest_of_all(&logits);
+            if !t.is_word(id) {
+                return Ok(true);
+            }
+            writing.written.push(id);
+            if writing.written.len() >= most {
+                return Err("what the model wrote has no end".to_owned());
+            }
+            if wanted() {
+                return Ok(false);
+            }
+            rows = words.rows(&[id])?;
+        })();
+        words.back()?;
+        Ok(wrote?.then(|| wire::read_back(&self.tok.decode(&writing.written))))
     }
 
     /// The unit's spoken slot: whether it spoke in it.

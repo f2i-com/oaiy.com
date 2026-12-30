@@ -11,6 +11,7 @@ struct Plan {
     most: usize,
     forgot: usize,
     asked: usize,
+    marked: usize,
 }
 
 const WIDTH: usize = 2;
@@ -18,7 +19,7 @@ const HEARD: u32 = 100_000;
 
 impl Plan {
     fn new(t: &Tokens, plan: &[u32]) -> Plan {
-        Plan { t: t.clone(), plan: plan.iter().copied().collect(), read: Vec::new(), most: 100_000, forgot: 0, asked: 0 }
+        Plan { t: t.clone(), plan: plan.iter().copied().collect(), read: Vec::new(), most: 100_000, forgot: 0, asked: 0, marked: 0 }
     }
 
     fn units(&self) -> Vec<Vec<u32>> {
@@ -64,6 +65,13 @@ impl Words for Plan {
         self.read.clear();
         self.forgot += 1;
     }
+    fn mark(&mut self) {
+        self.marked = self.read.len();
+    }
+    fn back(&mut self) -> Result<(), String> {
+        self.read.truncate(self.marked);
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -79,6 +87,9 @@ impl Senses for Sense {
     fn hear(&mut self, pcm: &[f32]) -> Result<Vec<f32>, String> {
         assert_eq!(pcm.len(), UNIT_SAMPLES);
         Ok([HEARD as f32, 0.0].repeat(10))
+    }
+    fn clip(&mut self, pcm: &[f32]) -> Result<Vec<f32>, String> {
+        Ok([HEARD as f32 + 2.0, 0.0].repeat(pcm.len() / 1600))
     }
     fn speak(&mut self, words: &[(u32, Vec<f32>)], end: bool, most: usize) -> Result<Vec<f32>, String> {
         // each word comes with the state after that very word
@@ -322,4 +333,46 @@ fn a_seconds_words_are_a_second_of_speech() {
     assert!((0.9..1.6).contains(&seconds("How may I help?")));
     assert!((0.9..1.3).contains(&seconds("你好吗啊")));
     assert!(seconds("0412 555 010") > 2.5);
+}
+
+/// What was said is written down by the model that heard it, in the time there is, and the conversation goes on as though
+/// it had not been.
+#[test]
+fn what_was_said_is_written_down_beside_the_conversation() {
+    let (tok, t) = tiny();
+    let hello = ids(&tok, "Yes, one pm.");
+    let talk = |between: &mut dyn FnMut(&mut Session, &mut Plan, &mut Sense)| {
+        let (mut m, mut e) = (Plan::new(&t, &[]), Sense::default());
+        let mut s = Session::open(&tok, brief("[]"), &mut m, &mut e).unwrap();
+        run(&mut s, &mut m, &mut e, second());
+        between(&mut s, &mut m, &mut e);
+        run(&mut s, &mut m, &mut e, second());
+        m.read
+    };
+    let alone = talk(&mut |_, _, _| {});
+    let beside = talk(&mut |s, m, e| {
+        let held = m.held();
+        m.plan = hello.iter().copied().chain([t.im_end]).collect();
+        let mut writing = Writing::of(vec![0.0; 2 * UNIT_SAMPLES]);
+        // (a second comes after its third word: the rest once that is dealt with)
+        let mut left = 3;
+        let mut wanted = || {
+            left -= 1;
+            left == 0
+        };
+        assert_eq!(s.write(m, e, &mut writing, &mut wanted).unwrap(), None);
+        assert_eq!((writing.written.as_slice(), m.held()), (&hello[..3], held));
+        assert_eq!(s.write(m, e, &mut writing, &mut || false).unwrap().as_deref(), Some("Yes, one pm."));
+        assert_eq!(m.held(), held);
+        // nothing to hear, a model that never stops, and no room: none of them is a transcript, and nothing is left behind
+        assert_eq!(s.write(m, e, &mut Writing::of(vec![0.0; 100]), &mut || false).unwrap().as_deref(), Some(""));
+        m.plan = std::iter::repeat_n(hello[0], 100).collect();
+        assert!(s.write(m, e, &mut Writing::of(vec![0.0; UNIT_SAMPLES]), &mut || false).unwrap_err().contains("no end"));
+        m.plan.clear();
+        let most = std::mem::replace(&mut m.most, held + 20);
+        assert!(s.write(m, e, &mut Writing::of(vec![0.0; UNIT_SAMPLES]), &mut || false).unwrap_err().contains("no room"));
+        m.most = most;
+        assert_eq!(m.held(), held);
+    });
+    assert_eq!(alone, beside);
 }

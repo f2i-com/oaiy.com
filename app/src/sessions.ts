@@ -62,6 +62,8 @@ export interface Session extends SessionInfo {
   callerUtterances?: string[];
   /** What a phone tool was refused over once, with how many times the caller had spoken by then (see checkCallTool). */
   doubts?: Map<string, number>;
+  /** The days and times the phone refused a booking request for, with how many times the caller had spoken by then (see bookingRefused). */
+  refusedBookings?: Map<string, number>;
   /** The day in the call's opening note (YYYY-MM-DD): "tomorrow" is counted from it, also past midnight or after a handoff. */
   callDate?: string;
   /** The receptionist brief the phone sent with the call. */
@@ -1886,6 +1888,25 @@ export class Sessions {
     return refuse(doubt);
   }
 
+  /**
+   * What the model is told of a booking request the phone refused. The phone holds it against its own record of the call, and
+   * either may be wrong: a caller was asked for their day five times on one call, having said it each time, and was told of
+   * dates the system flagged. So it is asked about once; refused again after they have answered, it is left to the owner.
+   */
+  private bookingRefused(session: Session, asked: CallToolInputs['request_appointment'], output: unknown): string {
+    const spoken = session.callerUtterances?.length ?? 0;
+    const slot = `${asked.date} ${asked.time}`;
+    const before = (session.refusedBookings ??= new Map()).get(slot);
+    session.refusedBookings.set(slot, before ?? spoken);
+    let next = 'Nothing is recorded yet. The caller knows nothing of this check: do not mention it, a system or an error. Where it says something must be asked, ask that in one short question, once.';
+    if (before !== undefined && spoken > before) {
+      next = 'Nothing is recorded, and they have answered this already: do not ask them again, and do not request this day and time again. Tell them once, plainly, that you have the day and time they want but could not put the request through, and that the person you work for can see it from this call. Do not say it is booked or requested.';
+      session.bookingNudged = true;
+      this.hooks.event(session, { type: 'error', message: `A booking was not recorded: ${asked.callerName}, ${asked.service}, ${asked.date} at ${asked.time}. The phone refused it twice, so the receptionist stopped asking. Get back to them about it.` });
+    }
+    return `${JSON.stringify(output ?? {}, null, 1)}\n${next}\n(The phone refused it.)`;
+  }
+
   /** A call's own tools: through the desktop to Aokie. */
   private callTools(session: Session): SessionTool[] {
     const live = () => {
@@ -1979,7 +2000,9 @@ export class Sessions {
           }
           // Only the five fields the phone's tool takes: it refuses a request with any other (a note, a phone number a
           // model added), and the caller would wait out a retry for it.
-          return outcome(await desktop.callTool(callId, 'request_appointment', { ...this.checkCallTool(session, 'request_appointment', input) }));
+          const asked = this.checkCallTool(session, 'request_appointment', input);
+          const answer = await desktop.callTool(callId, 'request_appointment', { ...asked });
+          return answer.ok ? outcome(answer) : this.bookingRefused(session, asked, answer.output);
         },
       },
       {
@@ -2268,6 +2291,7 @@ export class Sessions {
       session.callId = callId;
       session.callerUtterances = [];
       session.doubts = undefined;
+      session.refusedBookings = undefined;
       // Whether the owner can be rung on this call (the owner allows it and the phone can), and nothing of a request left from another call.
       if (type === 'call.started') {
         session.canTransfer = event.allowTransfer === true;
@@ -2671,6 +2695,7 @@ export class Sessions {
     if (session.callId !== callId) {
       session.callerUtterances = [];
       session.doubts = undefined;
+      session.refusedBookings = undefined;
       session.callDate = localDate(new Date());
     }
     session.callId = callId;
@@ -2756,6 +2781,7 @@ export class Sessions {
     session.callId = undefined;
     session.callerUtterances = undefined;
     session.doubts = undefined;
+    session.refusedBookings = undefined;
     session.callDate = undefined;
     session.booking = undefined;
     // A call that failed (the phone's voice link broke, say) says why: the person sees it in the call's record.

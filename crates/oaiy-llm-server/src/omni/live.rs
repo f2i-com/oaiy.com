@@ -2,13 +2,14 @@
 //! goes back as it does it. The engine answers nothing else until it is over, for its model holds one conversation at a
 //! time and has a second for each second of this one.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use tokenizer::Tokenizer;
 
-use super::session::{Brief, Did, Senses, Session, Unit, Words};
+use super::session::{Brief, Did, Senses, Session, Unit, Words, Writing};
 use super::speech::Other;
 
 /// How long the engine waits for a conversation's next second before it takes it for over: a client that went away
@@ -20,12 +21,26 @@ pub struct Live {
     pub brief: Brief,
     /// The voice it is spoken in; None, the model's own.
     pub voice: Option<Other>,
-    /// Its seconds, one after another. Closed, it is over.
-    pub seconds: Receiver<Unit>,
+    /// Its seconds, one after another, and what is to be written down beside them. Closed, it is over.
+    pub seconds: Receiver<Given>,
     /// What comes of it. Nobody there to be told, it is over.
     pub told: Sender<Told>,
     /// Let go of when the conversation is over: what keeps the model from being asked anything else meanwhile.
     pub holds: Box<dyn Send>,
+}
+
+/// What a conversation is given.
+pub enum Given {
+    Second(Unit),
+    Write(Write),
+}
+
+/// Something said in it that is to be written down, in the time its seconds leave.
+pub struct Write {
+    pub writing: Writing,
+    /// Not wanted any more after this.
+    pub by: Instant,
+    pub wrote: Sender<Result<String, String>>,
 }
 
 pub enum Told {
@@ -57,12 +72,44 @@ pub fn hold(live: Live, tok: &Tokenizer, words: &mut dyn Words, senses: &mut dyn
     if told.send(Told::Opened).is_err() {
         return;
     }
+    let mut to_write: VecDeque<Write> = VecDeque::new();
+    let mut next = None;
+    let mut last = Instant::now();
     loop {
-        let unit = match seconds.recv_timeout(ABANDONED) {
-            Ok(unit) => unit,
-            Err(RecvTimeoutError::Timeout) => return failed(format!("nothing came for {} seconds", ABANDONED.as_secs())),
-            Err(RecvTimeoutError::Disconnected) => return,
+        to_write.retain(|w| w.by > Instant::now());
+        // The seconds first: what is to be written waits for one of them to leave time, and stops as the next comes.
+        let given = match (next.take(), to_write.front_mut()) {
+            (Some(given), _) => given,
+            (None, None) => match seconds.recv_timeout(ABANDONED.saturating_sub(last.elapsed())) {
+                Ok(given) => given,
+                Err(RecvTimeoutError::Timeout) => return failed(format!("nothing came for {} seconds", ABANDONED.as_secs())),
+                Err(RecvTimeoutError::Disconnected) => return,
+            },
+            (None, Some(write)) => match seconds.try_recv() {
+                Ok(given) => given,
+                Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Empty) => {
+                    let wrote = session.write(words, senses, &mut write.writing, &mut || {
+                        next = seconds.try_recv().ok();
+                        next.is_some()
+                    });
+                    if let Some(wrote) = wrote.transpose() {
+                        // (nobody waits for it any more: nothing to do)
+                        let _ = write.wrote.send(wrote);
+                        to_write.pop_front();
+                    }
+                    continue;
+                }
+            },
         };
+        let unit = match given {
+            Given::Second(unit) => unit,
+            Given::Write(write) => {
+                to_write.push_back(write);
+                continue;
+            }
+        };
+        last = Instant::now();
         let began = Instant::now();
         let done = session.unit(words, senses, unit, &mut |did| {
             let _ = told.send(Told::Did(did));

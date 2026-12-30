@@ -3,6 +3,7 @@
 
 use ggml_rs::Tensor;
 
+use super::cache::RecurrentSnapshot;
 use super::{Hybrid, QwenEngine, PREFILL_CHUNK};
 use crate::llm::{KvCache, Model};
 use crate::omni::live::{hold, Live, Speech, Told};
@@ -12,6 +13,8 @@ use crate::omni::session::Words;
 struct Reader<'a> {
     model: &'a Hybrid,
     kv: &'a mut KvCache,
+    /// The place to go back to: its position, and what a later run changes of the state there.
+    marked: Option<(usize, RecurrentSnapshot)>,
 }
 
 impl Words for Reader<'_> {
@@ -59,6 +62,23 @@ impl Words for Reader<'_> {
 
     fn forget(&mut self) {
         self.kv.reset();
+        self.marked = None;
+    }
+
+    fn mark(&mut self) {
+        let backend = match self.model {
+            Hybrid::Qwen35(Model::Qwen35(m)) => Some(&m.backend),
+            _ => None,
+        };
+        self.marked = Some((self.kv.len, RecurrentSnapshot::capture_later(self.kv, backend)));
+    }
+
+    fn back(&mut self) -> Result<(), String> {
+        let (at, state) = self.marked.take().ok_or("no place is marked to go back to")?;
+        match self.model {
+            Hybrid::Qwen35(Model::Qwen35(m)) => state.restore(self.kv, at, &m.attention_layers, m.ssm_cfg, m.backend.as_ref()),
+            _ => state.restore_slots(self.kv, at),
+        }
     }
 }
 
@@ -92,7 +112,7 @@ impl QwenEngine {
                     return;
                 }
             };
-            hold(live, tok, &mut Reader { model, kv }, senses.as_mut());
+            hold(live, tok, &mut Reader { model, kv, marked: None }, senses.as_mut());
         }));
         self.forget_state();
         if ran.is_err() {
@@ -110,6 +130,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::{channel, Receiver, Sender};
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     use oaiy_engine::json::Json;
 
@@ -117,7 +138,8 @@ mod tests {
     use super::*;
     use crate::engines::job::{Event, Job};
     use crate::omni::sampling::Drawn;
-    use crate::omni::session::{Brief, Did, Senses, Unit};
+    use crate::omni::live::{Given, Write};
+    use crate::omni::session::{Brief, Did, Senses, Unit, Writing};
     use crate::omni::speech::Other;
     use crate::omni::tokens::tiny;
 
@@ -134,6 +156,9 @@ mod tests {
         fn hear(&mut self, pcm: &[f32]) -> Result<Vec<f32>, String> {
             // (a word of the prompt that makes the fake model fail, where the test asks for it)
             Ok([if pcm[0] > 0.5 { 7.0 } else { 65.0 }, 0.0, 0.0, 0.0].repeat(10))
+        }
+        fn clip(&mut self, pcm: &[f32]) -> Result<Vec<f32>, String> {
+            self.hear(pcm)
         }
         fn speak(&mut self, _: &[(u32, Vec<f32>)], _: bool, _: usize) -> Result<Vec<f32>, String> {
             Ok(vec![0.0; 240])
@@ -158,7 +183,7 @@ mod tests {
         (tx, std::thread::spawn(move || engine.run(rx)))
     }
 
-    fn call(jobs: &Sender<Job>) -> (Sender<Unit>, Receiver<Told>, Arc<AtomicBool>) {
+    fn call(jobs: &Sender<Job>) -> (Sender<Given>, Receiver<Told>, Arc<AtomicBool>) {
         let ((seconds, rx), (told, tells), free) = (channel(), channel(), Arc::new(AtomicBool::new(false)));
         let brief = Brief { task: "Be kind.".into(), tools: Vec::new(), drawn: Drawn::default(), speak_over: 0.3, seed: 1 };
         let live = Live { brief, voice: None, seconds: rx, told, holds: Box::new(Free(free.clone())) };
@@ -166,8 +191,8 @@ mod tests {
         (seconds, tells, free)
     }
 
-    fn second(seconds: &Sender<Unit>, tells: &Receiver<Told>, loud: f32) -> Vec<Told> {
-        seconds.send(Unit { pcm: vec![loud; 16_000], ..Unit::default() }).unwrap();
+    fn second(seconds: &Sender<Given>, tells: &Receiver<Told>, loud: f32) -> Vec<Told> {
+        seconds.send(Given::Second(Unit { pcm: vec![loud; 16_000], ..Unit::default() })).unwrap();
         let mut told = Vec::new();
         for t in tells.iter() {
             let last = matches!(t, Told::Done { .. } | Told::Failed(_));
@@ -214,12 +239,37 @@ mod tests {
     }
 
     #[test]
+    fn what_was_said_is_written_while_no_second_waits_and_the_call_goes_on() {
+        let (jobs, engine) = engine(true);
+        let (seconds, tells, _) = call(&jobs);
+        assert!(matches!(tells.recv(), Ok(Told::Opened)));
+        let held = |told: &[Told]| told.iter().find_map(|t| if let Told::Done { held, .. } = t { Some(*held) } else { None }).unwrap();
+        let first = held(&second(&seconds, &tells, 0.0));
+        let ask = |by: Duration| {
+            let (wrote, written) = channel();
+            let write = Write { writing: Writing::of(vec![0.0; 16_000]), by: Instant::now() + by, wrote };
+            seconds.send(Given::Write(write)).unwrap();
+            written
+        };
+        // (the fake's likeliest token is a mark: it has nothing to write, and ends at once)
+        assert_eq!(ask(Duration::from_secs(60)).recv().unwrap().as_deref(), Ok(""));
+        // (nobody wants this one any more)
+        assert!(ask(Duration::ZERO).recv().is_err());
+        let next = held(&second(&seconds, &tells, 0.0));
+        let after = held(&second(&seconds, &tells, 0.0));
+        assert_eq!(next - first, after - next);
+        drop(seconds);
+        drop(jobs);
+        engine.join().unwrap();
+    }
+
+    #[test]
     fn a_call_nobody_listens_to_any_more_is_over() {
         let (jobs, engine) = engine(true);
         let (seconds, tells, free) = call(&jobs);
         assert!(matches!(tells.recv(), Ok(Told::Opened)));
         drop(tells);
-        seconds.send(Unit { pcm: vec![0.0; 16_000], ..Unit::default() }).unwrap();
+        seconds.send(Given::Second(Unit { pcm: vec![0.0; 16_000], ..Unit::default() })).unwrap();
         assert!(answered(&chat(&jobs)) && free.load(Ordering::SeqCst));
         drop(jobs);
         engine.join().unwrap();
@@ -232,7 +282,7 @@ mod tests {
         assert!(matches!(tells.recv(), Ok(Told::Opened)));
         assert!(second(&seconds, &tells, 1.0).iter().all(|t| !matches!(t, Told::Done { .. })), "the model failed in it");
         assert!(answered(&chat(&jobs)) && free.load(Ordering::SeqCst));
-        assert!(seconds.send(Unit::default()).is_err() && tells.recv().is_err());
+        assert!(seconds.send(Given::Second(Unit::default())).is_err() && tells.recv().is_err());
         drop(jobs);
         engine.join().unwrap();
     }
@@ -315,7 +365,7 @@ mod tests {
             let mut second = pcm.get(n * 16_000..).map(|p| p[..p.len().min(16_000)].to_vec()).unwrap_or_default();
             second.resize(16_000, 0.0);
             let say = if n == 0 { vec![greeting.to_string()] } else { Vec::new() };
-            seconds.send(Unit { pcm: second, results: std::mem::take(&mut results), say, ..Unit::default() }).unwrap();
+            seconds.send(Given::Second(Unit { pcm: second, results: std::mem::take(&mut results), say, ..Unit::default() })).unwrap();
             let (mut line, mut over) = (String::new(), false);
             loop {
                 match tells.recv().unwrap() {
