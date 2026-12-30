@@ -67,6 +67,9 @@ const env = {
   XDG_DATA_HOME: path.join(home, '.local', 'share'), XDG_CONFIG_HOME: path.join(home, '.config'), XDG_CACHE_HOME: path.join(home, '.cache'),
   APPDATA: path.join(home, 'AppData', 'Roaming'), LOCALAPPDATA: path.join(home, 'AppData', 'Local'),
 };
+// Windows gives a program its AppData folders only where they exist. In a home without them the app fell back to
+// `OAIY` in the system's temp folder, which outlives this run, and looked for its settings there.
+if (process.platform === 'win32') for (const folder of [env.APPDATA, env.LOCALAPPDATA]) fs.mkdirSync(folder, { recursive: true });
 if (token) env.OAIY_SERVER_TOKEN = token;
 const ownNode = process.env.SMOKE_OWN_NODE === '1';
 if (ownNode) {
@@ -114,6 +117,8 @@ async function launch(round) {
     }
     assert.ok(up, `the app never answered on ${base}:\n${logs}`);
     assert.equal(up.product, 'oaiy-desktop', JSON.stringify(up));
+    // (before anything is written: this run's own home, not the person's or one an earlier run left)
+    assert.ok(fs.existsSync(dataDir), `the app does not keep its data in this run's own home: ${dataDir} is not there`);
 
     let node = await request('/api/node');
     if (!node.available) {
