@@ -6,7 +6,7 @@ const TIPS = { red: "Open with paper: most players start with rock.", blue: "Do 
 
 let players = [{ id: "red", label: "Red", model: "" }, { id: "blue", label: "Blue", model: "" }]
 let game = { rounds: [], wins: { red: 0, blue: 0 }, pending: {} }
-let status = "Press Play. OAIY asks you which model each player gets."
+let status = "Press Play. OAIY asks you first, and chooses a model for each player."
 let cost = ""
 let busy = false
 let finished = false
@@ -51,12 +51,11 @@ async function play() {
   try {
     if (!oaiy) oaiy = OaiyAgents.softn(softn)
     status = "Asking OAIY…"
-    const session = await oaiy.connect({
+    await oaiy.connect({
       app: { id: "rock-paper-scissors", name: "Rock paper scissors" }, purpose: "Two models play rock paper scissors.",
       agents: [{ id: "red", label: "Red", wants: { where: "local" } }, { id: "blue", label: "Blue" }], budgetUsd: 0.05, hours: 1,
       onCode: (code) => { status = "Approve this app in OAIY. The code there must be " + code + "." },
     })
-    players = players.map((p) => { const a = session.agents.find((s) => s.id === p.id); return { id: p.id, label: p.label, model: a.model + (a.where === "local" ? ", on this computer" : ", " + a.provider) } })
     games = games + 1
     run = await oaiy.openRun({
       requestId: "game-" + Date.now() + "-" + games, appId: "rock-paper-scissors", schemaVersion: 1,
@@ -69,6 +68,9 @@ async function play() {
       const both = await Promise.all(players.map((p) => run.decide(question(p.id, n, version))))
       for (const d of both) {
         if (d.status !== "decided") throw d.error || new Error("the round was stopped")
+        // Which model played is OAIY's to choose, round by round.
+        const by = d.model.answered + { local: ", on this computer", network: ", on your network", cloud: ", from a company" }[d.model.where]
+        players = players.map((p) => (p.id === d.agentId ? { id: p.id, label: p.label, model: by } : p))
         const next = apply(game, d)
         if (!next) { await run.reject(d); throw new Error("the rules do not allow that") }
         version = version + 1

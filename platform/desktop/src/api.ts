@@ -783,9 +783,33 @@ export const pairing = {
 // ----- orchestration (apps that put questions to the AI models: the desktop's `orchestrate/`) -----
 
 /** Where an app asks from: the part of its request it did not write. */
-export type AskingFrom = { kind: 'page'; origin: string } | { kind: 'program' } | { kind: 'preview'; origin: string; project: string };
+export type AskingFrom = { kind: 'page'; origin: string } | { kind: 'program' } | { kind: 'preview'; origin: string; project: string } | { kind: 'own' };
 /** Where what a model is told goes. */
 export type ModelPlace = { kind: 'engine' } | { kind: 'thisComputer' | 'network' | 'cloud'; host: string };
+
+/** The kind of work an agent does: OAIY has an order of models for each. */
+export type AgentWork = 'everyday' | 'quick' | 'careful';
+
+/** A model a question can go to. The engine's has no name here: it is whichever model the engine has. */
+export interface ModelWay {
+  provider: string;
+  providerName: string;
+  model: string;
+  destination: ModelPlace;
+}
+
+/** The models for one kind of work, the first choice first. Without one of its `own`, work goes the way everyday work does. */
+export interface WorkRoute {
+  work: AgentWork;
+  own: boolean;
+  models: ModelWay[];
+}
+
+/** How an app's agents are routed: the ones fixed to one model, and whether OAIY may send the others to a company. */
+export interface AgentRouting {
+  agents: Record<string, { provider: string; model: string }>;
+  cloud: boolean;
+}
 
 export interface OrchestrationAsk {
   id: string;
@@ -793,7 +817,8 @@ export interface OrchestrationAsk {
   app: { id: string; name: string };
   from: AskingFrom;
   purpose?: string | null;
-  agents: { id: string; label: string; wants: { where: 'any' | 'local' | 'cloud'; provider?: string; model?: string } }[];
+  /** What each agent's work is like, and whether it must stay on this computer. Which model does it is OAIY's to say. */
+  agents: { id: string; label: string; wants: { where: 'any' | 'local'; work: AgentWork } }[];
   budgetUsd: number;
   hours: number;
   /** The earlier run it asks to go on with. */
@@ -824,7 +849,18 @@ export interface OrchestrationSession {
   id: string;
   app: { id: string; name: string };
   from: AskingFrom;
-  agents: { agent: string; label: string; provider: string; providerName: string; model: string; destination: ModelPlace; substituted: boolean }[];
+  agents: {
+    id: string;
+    label: string;
+    work: AgentWork;
+    local: boolean;
+    /** The one model it is fixed to; else OAIY routes it. */
+    pinned: ModelWay | null;
+    /** The model that answered it last. */
+    last: { model: string; provider: string; destination: ModelPlace; atMs: number } | null;
+  }[];
+  /** Whether OAIY may send its questions to a company's model. */
+  cloud: boolean;
   live: boolean;
   createdAtMs: number;
   expiresAtMs: number;
@@ -840,17 +876,54 @@ export interface OrchestrationOverview {
   requests: OrchestrationAsk[];
   sessions: OrchestrationSession[];
   prices: ModelPrice[];
-  /** The models to choose from; there only while a request waits. */
+  routes: WorkRoute[];
+  /** The models to choose from; there while a request waits, and when asked for. */
   choices?: ModelChoice[];
 }
 
+/** One question an app put to an agent, as its owner sees it: what became of it, not what was said. */
+export interface OrchestrationDecision {
+  requestId: string;
+  agentId: string;
+  status: 'queued' | 'running' | 'decided' | 'failed' | 'cancelled';
+  action?: string;
+  /** Only for the owner's own question (`trial`). */
+  arguments?: Record<string, unknown>;
+  model: { asked: string | null; answered: string | null };
+  provider: string | null;
+  /** The models OAIY tried before that one, and why each did not take it. */
+  passed: { model: string; why: string }[];
+  latencyMs: number;
+  costUsd: number;
+  settlement: 'free' | 'pending' | 'settled' | 'uncertain';
+  error?: { code: string; message: string };
+  askedAtMs: number;
+}
+
+export interface OrchestrationRun {
+  runId: string;
+  status: string;
+  agents: { id: string; label: string }[];
+  decisions: OrchestrationDecision[];
+}
+
 export const orchestration = {
-  overview: () => request<OrchestrationOverview>('/api/ai/orchestration'),
-  /** Let an app in, with a model for each of its agents, the most it may spend, and for how long. */
-  approve: (id: string, answer: { agents: Record<string, { provider: string; model: string }>; ceilingUsd: number; hours: number }) =>
+  overview: (choices = false) => request<OrchestrationOverview>(`/api/ai/orchestration${choices ? '?choices=true' : ''}`),
+  /** Let an app in: how its agents are routed, the most it may spend, and for how long. */
+  approve: (id: string, answer: { routing: AgentRouting; ceilingUsd: number; hours: number }) =>
     request<void>(`/api/ai/orchestration/requests/${encodeURIComponent(id)}/approve`, { method: 'POST', body: JSON.stringify(answer) }),
   deny: (id: string) => request<void>(`/api/ai/orchestration/requests/${encodeURIComponent(id)}/deny`, { method: 'POST' }),
   end: (id: string) => request<void>(`/api/ai/orchestration/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  run: (id: string) => request<OrchestrationRun>(`/api/ai/orchestration/runs/${encodeURIComponent(id)}`),
+  /** OAIY's order of models for a kind of work; an empty one gives up its own. */
+  setRoute: (work: AgentWork, models: { provider: string; model: string }[]) =>
+    request<void>('/api/ai/orchestration/routes', { method: 'POST', body: JSON.stringify({ work, models }) }),
+  /** Route an app that is let in another way, from its next question on. */
+  reroute: (id: string, routing: AgentRouting) =>
+    request<void>(`/api/ai/orchestration/sessions/${encodeURIComponent(id)}/routes`, { method: 'POST', body: JSON.stringify(routing) }),
+  /** Put one question to a few models at once; `null` is whichever OAIY sends everyday work to. */
+  trial: (body: { question: string; answers: string[]; models: ({ provider: string; model: string } | null)[]; ceilingUsd: number }) =>
+    request<{ runId: string; sessionId: string }>('/api/ai/orchestration/trial', { method: 'POST', body: JSON.stringify(body) }),
   setPrice: (provider: string, model: string, price: { inputUsd: number; outputUsd: number } | null) =>
     request<void>('/api/ai/orchestration/prices', { method: 'POST', body: JSON.stringify({ provider, model, ...price }) }),
   /** The person looked at the provider's usage page: that call was charged, or was not. */

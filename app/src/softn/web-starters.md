@@ -249,7 +249,7 @@ These tools read and change the database file (or its seeds) in the project. The
 
 ## AI agents in an app
 
-An app can put questions to AI models: players in a game, characters, the staff of a business, a chat. It asks through OAIY, which holds the models and the keys. Never write a provider's address or API key into an app, and never ask the person for one. The person approves the app once in OAIY's own window, where they choose the model of each agent (on this computer, or a company's) and how much it may spend.
+An app can put questions to AI models: players in a game, characters, the staff of a business, a chat. It asks through OAIY, which holds the models and the keys, and chooses the model for every question. Never write a provider's address, a model's name or an API key into an app, never ask the person for one, and offer no list of models. The app says what each agent's work is: `wants: { work: 'quick' }` for many small decisions, `'careful'` for few hard ones, nothing for the rest, and `where: 'local'` for what must stay on this computer. The person approves the app once in OAIY's own window and says how much it may spend; which model does which work they set there, under Connections, Orchestration.
 
 Start from `two-agents` (`softn_examples`), or copy its `oaiy-agents.js` into the app: it is the whole client. In a classic app, load it with `<script src="oaiy-agents.js"></script>` before the logic and use `OaiyAgents.softn(softn)`. In a Container v2 app:
 
@@ -264,7 +264,7 @@ Then the same in both:
 ```js
 await oaiy.connect({
   app: { id: 'my-app', name: 'My app' }, purpose: 'Two characters talk.',
-  agents: [{ id: 'red', label: 'Red', wants: { where: 'local' } }, { id: 'blue', label: 'Blue' }],
+  agents: [{ id: 'red', label: 'Red', wants: { work: 'quick', where: 'local' } }, { id: 'blue', label: 'Blue' }],
   budgetUsd: 0.05, hours: 1,
   onCode: (code) => { status = `Approve this app in OAIY. The code there must be ${code}.`; },
 });
@@ -288,6 +288,7 @@ if (d.status === 'decided') {
 - Give every question a `requestId` that is its own (`turn-3-red`). Asked again with the same one, it is answered from what OAIY kept, at no cost. Use a new one to ask anew.
 - An argument has a `type` (`string`, `integer`, `number`, `boolean`) with `enum`, `minimum`, `maximum`, `maxLength` and `optional`. Offer only what is legal now.
 - Agents that choose at the same moment are asked together, on the same `stateVersion`: `Promise.all([run.decide(a), run.decide(b)])`. Commit them after.
+- `d.model.answered` is the model OAIY sent that question to, and `d.model.where` is `local`, `network` or `cloud`. It can differ from one question to the next: show it where it is of interest, and rely on nothing else about it.
 - `to` on an event names who may see it. No other agent does, and it stays out of the public replay.
 - `d.status` is `failed` or `cancelled` where no decision came, with `d.error.code` and `d.error.message`. A refusal throws, with a `code` such as `over_budget`. Show the message, and let the person go on or stop. `run.cancel()` stops the run.
 - `run.replay()` with `OaiyAgents.play(replay, start, apply)` plays a finished run again without asking a model.

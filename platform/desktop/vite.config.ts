@@ -27,6 +27,8 @@ export default defineConfig({
     // The Rust build lives under src-tauri: watching it crashes Vite on Windows
     // (EBUSY on a build script cargo holds open), and nothing there is UI.
     watch: { ignored: ['**/src-tauri/**'] },
+    // (the apps' client file, which the Orchestration page hands out, is beside this folder)
+    fs: { allow: ['.', '../protocol'] },
   },
   build: {
     outDir: 'dist',

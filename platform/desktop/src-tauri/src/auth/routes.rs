@@ -443,6 +443,9 @@ pub static ROUTES: &[Route] = &[
     scope(Verb::Get, "/api/ai/orchestration/runs/:id", "auth.read"),
     scope(Verb::Post, "/api/ai/orchestration/requests", "agent.serve"),
     scope(Verb::Post, "/api/ai/orchestration/requests/:id/approve", "auth.manage"),
+    scope(Verb::Post, "/api/ai/orchestration/routes", "auth.manage"),
+    scope(Verb::Post, "/api/ai/orchestration/sessions/:id/routes", "auth.manage"),
+    scope(Verb::Post, "/api/ai/orchestration/trial", "auth.manage"),
     scope(Verb::Post, "/api/ai/orchestration/requests/:id/deny", "auth.revoke"),
     scope(Verb::Delete, "/api/ai/orchestration/sessions/:id", "auth.revoke"),
     scope(Verb::Post, "/api/ai/orchestration/prices", "ai.admin"),
@@ -1222,11 +1225,11 @@ mod tests {
         // seven of the receptionist's transfers and messages).
         assert_eq!(
             want.len(),
-            161 + 41 + 60 - 1 + 4 + 7 + 8 + 3 + 6 + 1 + 19 + 1 + 4 + 6 + 5 + 9 + 14,
+            161 + 41 + 60 - 1 + 4 + 7 + 8 + 3 + 6 + 1 + 19 + 1 + 4 + 6 + 5 + 12 + 14,
             "the rows of the design and its documented differences"
         );
         assert_eq!(
-            added, 64 + 9 + 14,
+            added, 64 + 12 + 14,
             "the routes added since the appendix include the local voice backend choice, the lightweight voices, the model that holds calls itself, the speech engines and the orchestration (its owner's side and its apps')"
         );
         // Four rows the appendix reserves were built (the messages and the ring's settings): the scope is the

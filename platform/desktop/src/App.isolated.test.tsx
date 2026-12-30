@@ -98,7 +98,7 @@ describe('isolated local qualification navigation', () => {
     expect(h.phoneCalls).not.toHaveBeenCalled();
   });
 
-  it.each(['agent', 'flows', 'engines', 'overview', 'connections', 'providers', 'settings', 'setup', 'agent-settings', 'services', 'runs', 'models', 'python'])(
+  it.each(['agent', 'flows', 'engines', 'overview', 'connections', 'orchestration', 'providers', 'settings', 'setup', 'agent-settings', 'services', 'runs', 'models', 'python'])(
     'refuses the %s page without mounting live integration panels',
     async (view) => {
       await act(async () => h.navigate!({ kind: 'view', view }));

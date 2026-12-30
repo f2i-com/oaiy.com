@@ -40,6 +40,8 @@ export const NAV_VIEWS = [
   'network',
   'python',
   'connections',
+  /** Which model answers the apps that ask OAIY's, and what they asked. */
+  'orchestration',
   'providers',
   'plugins',
   'settings',

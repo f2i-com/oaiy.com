@@ -1,17 +1,18 @@
 # Apps that use OAIY's AI models
 
 One way for an app to put questions to AI models: a SoftN app, a FormLogic page, any web page, or a program on this
-computer. OAIY holds the models, the keys and the money. The app holds its rules and its state. Each of an app's agents
-can have a different model, on this computer or from a company, and the app does not need to know which.
+computer. OAIY holds the models, the keys and the money, and chooses the model for every question. The app holds its rules
+and its state. It says what its agents' work is, never which model should do it.
 
 ```
 app: rules, state, screen            OAIY: models, keys, spending
   what may be seen, what is allowed ->  a run, one agent's own history
-  <- one allowed action                 the model the owner chose for that agent
+  <- one allowed action                 the first model in OAIY's order that takes it
   checks it, applies it, commits  ->    the record, the replay
 ```
 
 - [Try it](#try-it)
+- [Which model answers](#which-model-answers)
 - [Being let in](#being-let-in)
 - [A run](#a-run)
 - [Decisions](#decisions)
@@ -26,8 +27,11 @@ app: rules, state, screen            OAIY: models, keys, spending
 ## Try it
 
 In the Agent, choose **New SoftN app → Rock Paper Scissors** (`app/starters/two-agents`) and press **Play five rounds**.
-Approve it in OAIY and give Red and Blue a model each. Then switch both models off and press **Play it again from the
-record**.
+Approve it in OAIY. The screen shows which model played each round. Then switch the models off and press **Play it again
+from the record**.
+
+**Connections → Orchestration** has the rest: which model does which work, the apps that are let in and who answered each of
+their questions, one question to try on two models at once, and an example to copy for a SoftN app, a page or a program.
 
 The client is one plain file, [`oaiy-agents.js`](../platform/protocol/clients/javascript/oaiy-agents.js), with nothing to
 install:
@@ -42,6 +46,39 @@ All three have the same operations: `connect`, `openRun`, and a run's `decide`, 
 `replay`. The rest of this page is the HTTP API under them. Every body is JSON, in camelCase, and a field the API does
 not know is refused rather than ignored.
 
+## Which model answers
+
+The app says two things of each agent, in `wants`:
+
+| | |
+|---|---|
+| `work` | `everyday` (unless it says otherwise), `quick` for many small decisions, `careful` for few that are hard |
+| `where` | `any`, or `local` for what must stay on this computer |
+
+The owner keeps an order of models for each kind of work, under **Connections → Orchestration**. Each question goes to the
+first model in the order, and to the next when that one:
+
+- is switched off, has no key, or cannot be reached,
+- is OAIY's engine while something that comes first has it, such as a phone call,
+- turns the question down, or
+- could cost more than the app has left, or has no price.
+
+Until the owner sets an order, everyday work goes to the model OAIY's engine has. Quick and careful work go where everyday
+work does until they have an order of their own. A change counts from the next question on: the app does not ask again.
+
+What bounds it:
+
+- **A company's model is asked only for an app that was allowed one**, when it was let in or later on the same page. For the
+  others it is passed over.
+- Taking a company's model away counts at once, whether or not another can take its place, and also for questions that
+  still wait for their turn. They fail.
+- **An agent with `"where": "local"` never leaves this computer**, whatever the order says or the owner chooses for it.
+- **A question that may have been charged for goes to no other model.** It fails, and the app decides whether to ask anew.
+- A model that answered badly (`invalid_reply`) is not passed over either. The question fails.
+- The owner can fix one agent of one app to one model. Then nothing takes that model's place.
+
+The app is told which model answered, with each answer, and not before.
+
 ## Being let in
 
 `POST /api/orchestration/requests`, with no credential:
@@ -52,8 +89,8 @@ not know is refused rather than ignored.
   "app": { "id": "duel", "name": "Duel" },
   "purpose": "Two models play each other.",
   "agents": [
-    { "id": "red", "label": "Red", "wants": { "where": "local" } },
-    { "id": "blue", "label": "Blue", "wants": { "where": "cloud", "model": "big-model" } }
+    { "id": "red", "label": "Red", "wants": { "work": "quick", "where": "local" } },
+    { "id": "blue", "label": "Blue" }
   ],
   "budgetUsd": 0.5,
   "hours": 2
@@ -61,9 +98,8 @@ not know is refused rather than ignored.
 ```
 
 The answer (`201`) has a `requestId` and a six-character `code`. The app shows the code. OAIY's own window shows the same
-code, where the app is asking from, its agents, and the models that each may have. The owner chooses a model for each
-agent, a spending limit and a time, or refuses. `wants` is a wish, except for `"where": "local"`: such an agent cannot be
-given a company's model.
+code, where the app is asking from, its agents, and the models OAIY would send each to. The owner says whether that may be a
+company's, sets a spending limit and a time, or refuses. A request that names a model or a provider is refused (`400`).
 
 The app asks `GET /api/orchestration/requests/:id` until `status` is `approved` or `denied`. A question waits five
 minutes, then it is gone (`404`). With `approved` comes the `token`, sent from then on as `Authorization: Bearer …`.
@@ -72,10 +108,10 @@ minutes, then it is gone (`404`). With `approved` comes the `token`, sent from t
   frame) cannot ask. An app in the Agent's preview is one, so the Agent asks for it, keeps the token, and never tells the
   app.
 - The token reaches the routes on this page and nothing else of OAIY's: no files, tools, flows, phone or settings.
-- It ends at the time the owner chose (24 hours at most), when the owner presses **Stop** under **Connections → Apps using
-  your AI models**, or when the app gives it up (`POST /api/orchestration/session/end`). What is under way is stopped too.
-- `GET /api/orchestration/session` says what the app was given: each agent's model, provider and place (`local`,
-  `network` or `cloud`), whether it is another model than the app asked for (`substituted`), and what is left to spend.
+- It ends at the time the owner chose (24 hours at most), when the owner presses **Stop** under **Connections →
+  Orchestration**, or when the app gives it up (`POST /api/orchestration/session/end`). What is under way is stopped too.
+- `GET /api/orchestration/session` says what the app was given: its agents with their `work` and `where`, until when, and
+  what is left to spend.
 
 ## A run
 
@@ -95,10 +131,10 @@ minutes, then it is gone (`404`). With `approved` comes the `token`, sent from t
 An agent may also have `topP` and `historyLimit` (bytes of its own history that the model is shown; the oldest goes
 first). The run's budget and deadline cannot pass the session's.
 
-Every agent is bound to one provider, one exact model and these settings for the whole run. Each model is looked for
-before the app is let in and again before the run opens: if its provider cannot be reached, or lists its models without
-it, there is no run (`model_unavailable`). If the owner moves a model or changes
-where a provider is, the run's calls to it are refused. OAIY never puts another model in its place.
+Before the app is let in, and again before the run opens, OAIY looks for a model that can take each agent's questions. An
+agent that has none stops it (`model_unavailable`): a provider that cannot be reached, or lists its models without that one,
+does not count. A provider that was pointed at another address since it was put in the order is passed over until the owner
+chooses it again.
 
 The answer has the `runId`. Opening again with the same `requestId` gives the same run.
 
@@ -129,7 +165,7 @@ The answer has the `runId`. Opening again with the same `requestId` gives the sa
 {
   "requestId": "round-1-red", "stepId": "round-1", "agentId": "red", "attempt": 1, "status": "decided", "stateVersion": 0,
   "action": "show", "arguments": { "hand": "paper" },
-  "model": { "asked": "small-model", "answered": "small-model" },
+  "model": { "asked": "small-model", "answered": "small-model", "where": "local" },
   "usage": { "inputTokens": 214, "outputTokens": 9 }, "latencyMs": 480,
   "settlement": "free", "costUsd": 0, "heldUsd": 0
 }
@@ -176,7 +212,7 @@ out) when approving, or says that it is free. Without a price it cannot be asked
 3. When the provider says what was used, that is charged and the rest let go: `settlement` is `settled`.
 4. If nobody can say whether the provider charged (the connection was lost, it timed out, OAIY was closed), the whole
    amount stays held: `uncertain`. That question is not asked again until the owner has looked at their provider's bill and
-   said in OAIY whether it was charged, under **Connections → Apps using your AI models**.
+   said in OAIY whether it was charged, under **Connections → Orchestration**.
 
 These are OAIY's own sums, from the prices the owner entered. The provider's bill is what counts. One call can still pass
 the limit if a provider does not keep to `outputLimit`; what it used is charged, and the next call is refused.
@@ -187,8 +223,9 @@ A question that is refused throws in the client and is an HTTP error with `{"err
 sent and nothing charged. A question that was put and came to nothing has `status` `failed` or `cancelled` with an `error`.
 OAIY does not decide what the app does then: it may pause, skip the agent, or try again.
 
-The message says what went wrong in OAIY's words. A provider's own are left out, as they can repeat its address, part of a
-key, or the question with its private events.
+The message says what it means for the app. Which models were tried, whose they are and why each did not take the question
+is on the owner's page only. A provider's own words are kept nowhere, as they can repeat its address, part of a key, or the
+question with its private events.
 
 ## Replay and resuming
 
@@ -216,12 +253,12 @@ tools, and no streaming. `GET /api/orchestration/v1/models` lists the agents.
 
 ## What is kept, and what is private
 
-Everything is in `orchestration/` in OAIY's data folder: `sessions.json` (tokens as hashes only), `prices.json`, and one
-file for each run with the app's instructions, events and answers. The newest 200 finished runs are kept. It is not part of
-a backup. What an agent with a company's model is told goes to that company, and OAIY's window says so before the owner
-approves.
+Everything is in `orchestration/` in OAIY's data folder: `sessions.json` (tokens as hashes only), `prices.json`,
+`routes.json` (the orders of models), and one file for each run with the app's instructions, events and answers. The newest
+200 finished runs are kept. It is not part of a backup. What a company's model is asked goes to that company, and OAIY's
+window says so before the owner approves. The owner's page shows which model answered each question, and not what was said.
 
-The owner's side is under `/api/ai/orchestration`. Approving, prices and settling answer to OAIY's own window alone, not to
+The owner's side is under `/api/ai/orchestration`. Approving, routing, prices and settling answer to OAIY's own window alone, not to
 a paired app or the Agent.
 
 ## Codes

@@ -14,7 +14,7 @@ after(() => oaiy?.stop());
 
 /** Requests as a page of the business' app sends them. */
 const page = (url, init) => fetch(url, { ...init, headers: { ...init.headers, origin: 'https://app.formlogic.example' } });
-const agents = [{ id: 'reception', label: 'Reception', wants: { where: 'local' } }, { id: 'sales', label: 'Sales' }];
+const agents = [{ id: 'reception', label: 'Reception', wants: { work: 'quick', where: 'local' } }, { id: 'sales', label: 'Sales' }];
 const connect = (client, more) => client.connect({ app: { id: 'enquiries', name: 'Enquiries' }, purpose: 'Answers repair enquiries.', agents, budgetUsd: 1, onCode: (code) => oaiy.letIn(code, ['sales']), ...more });
 
 /** The app's rules: the only code that changes its records. A step that its state does not allow is refused. */
@@ -27,7 +27,8 @@ function apply(state, { action, arguments: given }) {
 test('reception logs an enquiry and sales quotes for it, once each, and it replays with the models off', async () => {
   const client = OaiyAgents.http({ origin: oaiy.origin, fetch: page });
   const session = await connect(client);
-  assert.deepEqual(session.agents.map((a) => [a.id, a.where, a.model]), [['reception', 'local', oaiy.local], ['sales', 'cloud', oaiy.hosted]]);
+  // What each agent is, and not which model it will have: that is OAIY's to choose, and said with each answer.
+  assert.deepEqual(session.agents, [{ id: 'reception', label: 'Reception', work: 'quick', where: 'local' }, { id: 'sales', label: 'Sales', work: 'everyday', where: 'any' }]);
   const open = { requestId: 'enquiry-1', appId: 'enquiries', schemaVersion: 1, agents: [{ id: 'reception', instructions: 'Log what the caller needs.' }, { id: 'sales', instructions: 'Quote from the price list.' }] };
   const run = await client.openRun(open);
   let state = { ticket: null, quote: null };

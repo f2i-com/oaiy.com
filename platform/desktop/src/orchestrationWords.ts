@@ -1,9 +1,9 @@
-import type { AskingFrom, ModelChoice, ModelPrice, ModelPlace, OrchestrationAsk } from './api';
+import type { AgentWork, AskingFrom, ModelChoice, ModelPrice, ModelPlace, ModelWay, WorkRoute } from './api';
 import { shownName } from './pairingWords';
 
 /**
- * The words of the two screens where apps are let in to the AI models: the prompt (`OrchestrationPrompt`) and the list on
- * Connections (`OrchestrationApps`). The desktop's `orchestrate/` holds the rules they speak of.
+ * The words of the screens where apps are let in to the AI models and routed: the prompt (`OrchestrationPrompt`) and the
+ * Orchestration page (`OrchestrationPanel`). The desktop's `orchestrate/` holds the rules they speak of.
  */
 
 /** An app's own words, to stand between quotation marks: with some of its own it could end them, and go on as OAIY. */
@@ -16,7 +16,7 @@ const OWN_AGENT = /^(http:\/\/oaiy\.localhost|oaiy:\/\/localhost)$/;
 export function askingWho(from: AskingFrom): string {
   if (from.kind === 'page') return from.origin;
   if (from.kind === 'preview') return `the app you are building in the Agent${OWN_AGENT.test(from.origin) ? '' : ` at ${from.origin}`} (project “${quoted(from.project) || 'without a name'}”)`;
-  return 'a program on this computer';
+  return from.kind === 'own' ? 'you' : 'a program on this computer';
 }
 
 /** Where what an agent is told goes, with that model. */
@@ -40,62 +40,45 @@ export function dollars(usd: number): string {
   return `$${usd.toFixed(2)}`;
 }
 
-/** One model an agent could have. */
+/** The kinds of work an app can say an agent does, in the order they are shown. */
+export const WORK: { id: AgentWork; name: string; what: string }[] = [
+  { id: 'everyday', name: 'Everyday work', what: 'What an app asks for unless it says otherwise.' },
+  { id: 'quick', name: 'Quick work', what: 'Many small decisions, where a fast answer matters most.' },
+  { id: 'careful', name: 'Careful work', what: 'Few decisions that are hard to get right.' },
+];
+
+export const isHere = (place: ModelPlace) => place.kind === 'engine' || place.kind === 'thisComputer';
+/** Where a model is, in a word or two. */
+export const placeName = (place: ModelPlace) => (isHere(place) ? 'This computer' : place.kind === 'network' ? 'Your network' : 'A company');
+
+/** One model that can be chosen. */
 export interface ModelOption extends ModelChoice {
   key: string;
   model: string;
 }
 
-const keyOf = (provider: string, model: string) => `${provider}\n${model}`;
+/** OAIY's own engine, as the desktop names it among the providers. */
+export const ENGINE = 'oaiy-engine';
+export const keyOf = (way: { provider: string; model: string }) => (way.provider === ENGINE ? ENGINE : `${way.provider}\n${way.model}`);
 
-/**
- * The models to choose from for a request: the ones that can be used now, and each model the app named of a provider that
- * is there (its own choice is the model it was set up with, which need not be the one named).
- */
-export function modelOptions(choices: ModelChoice[], ask: OrchestrationAsk): ModelOption[] {
-  const options: ModelOption[] = [];
-  const add = (choice: ModelChoice, model: string) => {
-    const key = keyOf(choice.provider, model);
-    if (model && !options.some((o) => o.key === key)) options.push({ ...choice, model, key });
-  };
-  for (const choice of choices) if (choice.available) add(choice, choice.model ?? '');
-  for (const { wants } of ask.agents) {
-    if (!wants.provider || !wants.model || wants.provider === 'oaiy-engine') continue;
-    const choice = choices.find((c) => c.provider === wants.provider);
-    if (choice) add(choice, wants.model);
-  }
-  return options;
-}
+/** The models to choose from, each under a key of its own. The engine is one of them whatever model it has. */
+export const modelOptions = (choices: ModelChoice[]): ModelOption[] =>
+  choices.filter((c) => c.model || c.provider === ENGINE).map((c) => ({ ...c, model: c.model ?? '', key: keyOf({ provider: c.provider, model: c.model ?? '' }) }));
 
-const isHere = (place: ModelPlace) => place.kind === 'engine' || place.kind === 'thisComputer';
-
-/** Whether the desktop would let this agent have that model (it refuses a company's for an agent that asked to stay here). */
-export function mayHave(agent: OrchestrationAsk['agents'][number], option: ModelOption): boolean {
-  return agent.wants.where !== 'local' || isHere(option.destination);
+/** What a model is called where it is shown: the engine's by the model it has now. */
+export function wayName(way: { provider: string; model: string }, choices: ModelChoice[]): string {
+  if (way.provider !== ENGINE) return way.model;
+  return choices.find((c) => c.provider === ENGINE)?.model || 'the engine’s model';
 }
 
 /**
- * The model to offer first for an agent: the one it named, else one of the kind it asked for, else one that stays here. A
- * company's model is never offered first to an agent that did not ask for one: sending data away is chosen, not left as it is.
+ * The models of OAIY's order a question may go to: none past this computer for an agent that must stay on it, and no
+ * company's for an app that was not allowed one. (The desktop's own rule: `routing.rs`, `Inner::ways`.)
  */
-export function firstChoice(agent: OrchestrationAsk['agents'][number], options: ModelOption[]): string {
-  const { wants } = agent;
-  const fits = options.filter((o) => mayHave(agent, o));
-  const named = wants.model ? fits.find((o) => o.model === wants.model && (!wants.provider || o.provider === wants.provider)) : undefined;
-  const provided = wants.provider ? fits.find((o) => o.provider === wants.provider) : undefined;
-  const placed = wants.where === 'cloud' ? fits.find((o) => o.destination.kind === 'cloud') : fits.find((o) => isHere(o.destination));
-  return (named ?? provided ?? placed)?.key ?? '';
-}
+export const waysFor = (models: ModelWay[], local: boolean, cloud: boolean) =>
+  models.filter((w) => (local ? isHere(w.destination) : cloud || w.destination.kind !== 'cloud'));
 
-/** What the app asked for, where the model chosen is another: said, so that a substitution is approved and not missed. */
-export function askedFor(agent: OrchestrationAsk['agents'][number], option: ModelOption | undefined): string | null {
-  const { wants } = agent;
-  const elsewhere = Boolean(wants.provider && option && option.provider !== wants.provider);
-  if (wants.model && (elsewhere || option?.model !== wants.model)) return `It asked for ${quoted(wants.model)}${wants.provider ? ` from ${quoted(wants.provider)}` : ''}.`;
-  if (elsewhere) return `It asked for a model from ${quoted(wants.provider)}.`;
-  if (wants.where === 'cloud' && option && option.destination.kind !== 'cloud') return 'It asked for a company’s model.';
-  return null;
-}
+export const routeOf = (routes: WorkRoute[], work: AgentWork) => routes.find((r) => r.work === work)?.models ?? [];
 
 export const priceOf = (prices: ModelPrice[], provider: string, model: string) => prices.find((p) => p.provider === provider && p.model === model);
 

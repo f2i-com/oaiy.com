@@ -1,5 +1,6 @@
 /**
- * OAIY's orchestration, for an app: ask AI models on this computer or a company's for decisions, through one OAIY.
+ * OAIY's orchestration, for an app: put questions to AI models through OAIY, which chooses the model for each. The app says
+ * what the work is (`work`: everyday, quick or careful) and what must stay on this computer (`where: 'local'`).
  * The contract is docs/ORCHESTRATION.md. One plain file with nothing to install: a classic script (it makes the global
  * `OaiyAgents`), or `import './oaiy-agents.js'` for the same.
  *
@@ -8,7 +9,7 @@
  *
  *   await oaiy.connect({
  *     app: { id: 'duel', name: 'Duel' }, purpose: 'Two models play each other.',
- *     agents: [{ id: 'red', wants: { where: 'local' } }, { id: 'blue' }], budgetUsd: 0.5,
+ *     agents: [{ id: 'red', wants: { work: 'quick', where: 'local' } }, { id: 'blue' }], budgetUsd: 0.5,
  *     onCode: (code) => show(`Approve this app in OAIY. The code is ${code}.`),
  *   });
  *   const run = await oaiy.openRun({ requestId: 'game-1', appId: 'duel', schemaVersion: 1, agents: [{ id: 'red' }, { id: 'blue' }] });
@@ -66,13 +67,13 @@ var OaiyAgents = (function () {
       var at = '/runs/' + encodeURIComponent(id);
       return {
         id: id,
-        /** What it was opened with: its agents and their models, the deadline, the budget. */
+        /** What it was opened with: its agents, the deadline, the budget. */
         opened: opened,
         /** Where it stands: its budget, its state's version, and every decision so far. */
         look: function () { return call('GET', at); },
         /**
          * Ask an agent, and wait for the end of it: `status` is `decided` (with `action` and `arguments`), `failed` or
-         * `cancelled` (with `error`). It throws where the question itself is refused, such as `over_budget`.
+         * `cancelled` (with `error`), and `model.answered` is the model OAIY sent it to. It throws where the question itself is refused, such as `over_budget`.
          */
         decide: async function (question) {
           var d = await call('POST', at + '/decisions?waitSeconds=' + WAIT, question);

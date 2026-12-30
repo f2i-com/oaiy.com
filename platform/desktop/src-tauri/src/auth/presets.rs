@@ -633,8 +633,8 @@ mod tests {
     /// owner's choice of it and of its voice (`calls.settings`: two).
     /// The lightweight speech engines' versions add five: read with `calls.read` (one), and changed or asked after by the
     /// owner alone (`calls.settings`: four).
-    /// The owner's side of the orchestration adds nine: eight are the owner's alone (`auth.read`, `auth.manage`, `auth.revoke`,
-    /// `ai.admin`: who asks, letting an app in or out, prices and charges), and asking for an app in the Agent's preview is
+    /// The owner's side of the orchestration adds twelve: eleven are the owner's alone (`auth.read`, `auth.manage`, `auth.revoke`,
+    /// `ai.admin`: who asks, letting an app in or out, which models are asked, prices and charges), and asking for an app in the Agent's preview is
     /// `agent.serve` (one, for `agent`: the owner is told it is the Agent that asks, so no other app may).
     #[test]
     fn what_each_preset_reaches_of_the_routes_that_existed() {
@@ -645,7 +645,7 @@ mod tests {
         assert_eq!(
             reaches,
             [
-                ("owner", 165 + 11 + 8 + 3 + 6 + 1 + 19 + 1 + 4 + 6 + 5 + 9), // local voice backend
+                ("owner", 165 + 11 + 8 + 3 + 6 + 1 + 19 + 1 + 4 + 6 + 5 + 12), // local voice backend
                 ("agent", 78 + 5 + 7 + 3 + 5 + 2 + 4 + 4 + 4 + 1 + 1),
                 ("flows", 64 + 3 + 6 + 2 + 4),
                 ("flows-host", 54 + 3 + 6 + 2 + 4),

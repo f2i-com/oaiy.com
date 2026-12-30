@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use super::asks::{Approval, AskBody, From};
 use super::decision::{Question, MAX_ASKED};
 use super::run::{Commit, Outcome};
+use super::routing::{OrderBody, Routing};
 use super::work::{OpenBody, MAX_WAIT};
 use super::{money, Answer, Core, Refusal, Session};
 use crate::ai::AiState;
@@ -47,6 +48,9 @@ pub(super) fn router_over(core: Arc<Core>, ai: AiState, window: bool) -> Router 
         .route("/api/ai/orchestration/requests/:id/deny", post(deny))
         .route("/api/ai/orchestration/sessions/:id", delete(end_session))
         .route("/api/ai/orchestration/prices", post(set_price))
+        .route("/api/ai/orchestration/routes", post(set_order))
+        .route("/api/ai/orchestration/sessions/:id/routes", post(reroute))
+        .route("/api/ai/orchestration/trial", post(trial))
         .route("/api/ai/orchestration/charges/settle", post(settle))
         .route("/api/ai/orchestration/runs/:id", get(owner_run).delete(delete_run))
         // An app's.
@@ -100,10 +104,17 @@ fn told(what: Answer<Value>) -> Response {
 
 // ------- the owner's side -------
 
-async fn overview(State(api): State<Api>) -> Response {
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Looks {
+    /// With the models that can be given to an agent.
+    choices: bool,
+}
+
+async fn overview(State(api): State<Api>, Query(looks): Query<Looks>) -> Response {
     let mut all = api.core.overview();
-    // (the models are asked for only while a question waits: the page looks every few seconds)
-    if all["requests"].as_array().is_some_and(|r| !r.is_empty()) {
+    // (without being asked for, they come only while a question waits: every page looks here every few seconds)
+    if looks.choices || all["requests"].as_array().is_some_and(|r| !r.is_empty()) {
         all["choices"] = json!(api.core.choices(&api.ai).await);
     }
     Json(all).into_response()
@@ -196,6 +207,38 @@ async fn settle(
     Json(body): Json<Value>,
 ) -> Response {
     done(is_the_owner(&api, own.as_deref(), principal.as_deref()).and_then(|()| read::<SettleBody>(body)).and_then(|s| api.core.settle(&s.run_id, &s.request_id, s.charged)))
+}
+
+/// The owner's order of models for one kind of work.
+async fn set_order(State(api): State<Api>, own: Option<Extension<OwnWindow>>, principal: Option<Extension<Principal>>, Json(body): Json<Value>) -> Response {
+    done(is_the_owner(&api, own.as_deref(), principal.as_deref()).and_then(|()| read::<OrderBody>(body)).and_then(|body| api.core.set_order(&api.ai, body)))
+}
+
+/// How the agents of an app that is let in are routed from here on.
+async fn reroute(
+    State(api): State<Api>,
+    own: Option<Extension<OwnWindow>>,
+    principal: Option<Extension<Principal>>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    done(match is_the_owner(&api, own.as_deref(), principal.as_deref()).and_then(|()| read::<Routing>(body)) {
+        Ok(routing) => api.core.reroute(&api.ai, &id, routing).await,
+        Err(e) => Err(e),
+    })
+}
+
+/// The owner's own question to a few models at once (trial.rs).
+async fn trial(
+    State(api): State<Api>,
+    own: Option<Extension<OwnWindow>>,
+    principal: Option<Extension<Principal>>,
+    Json(body): Json<Value>,
+) -> Response {
+    match is_the_owner(&api, own.as_deref(), principal.as_deref()).and_then(|()| read(body)) {
+        Ok(body) => told(api.core.trial(&api.ai, body).await),
+        Err(e) => e.into_response(),
+    }
 }
 
 async fn owner_run(State(api): State<Api>, Path(id): Path<String>) -> Response {
@@ -349,7 +392,7 @@ async fn replay(State(api): State<Api>, headers: HeaderMap, Path(id): Path<Strin
 
 async fn models(State(api): State<Api>, headers: HeaderMap) -> Response {
     told(api.session(&headers).map(|s| {
-        let data: Vec<Value> = s.agents.iter().map(|a| json!({ "id": a.agent, "object": "model", "owned_by": a.provider_name, "runs": a.model })).collect();
+        let data: Vec<Value> = s.agents.iter().map(|a| json!({ "id": a.agent, "object": "model", "owned_by": "oaiy" })).collect();
         json!({ "object": "list", "data": data })
     }))
 }

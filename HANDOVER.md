@@ -228,9 +228,11 @@ On `main` after 0.1.37, not released.
 - **Not tested:** a real phone call with TinyASR.
 
 **Apps that have AI agents of their own** ([how it works](docs/ORCHESTRATION.md))
-- An app asks OAIY for decisions from several agents, each with its own model: one on this computer, another from a company. It can be a SoftN app, a web page such as FormLogic's, or a program. The app never sees a key.
-- The owner lets each app in once, in OAIY's window, choosing the models, a spending limit and a time. **Connections → Apps using your AI models** shows what each has spent, and stops it.
-- OAIY keeps each agent's history apart, gives back only an action the app allowed, answers a repeated question from its record, and holds the most a call could cost before sending it. It checks that each provider still has the model before the app is let in. A finished run can be played again with every model off.
+- An app asks OAIY for decisions from several agents. It can be a SoftN app, a web page such as FormLogic's, or a program. It says what each agent's work is (everyday, quick or careful) and what must stay on this computer. It never names a model or sees a key.
+- **OAIY chooses the model for every question.** The owner keeps an order of models for each kind of work, and a question goes to the first that can take it. One that is off, taken by a call, or too dear for what the app has left is passed over. The order can change while apps run.
+- The owner lets each app in once, in OAIY's window, with a spending limit, a time, and whether a company's models may be asked at all. One agent can be fixed to one model.
+- **Connections → Orchestration** is the page for it: the orders and prices, the apps with who answered each question, one question tried on two models at once, and examples to copy into an app.
+- OAIY keeps each agent's history apart, gives back only an action the app allowed, answers a repeated question from its record, and holds the most a call could cost before sending it. A question that may have been charged for is never sent to a second model. A finished run can be played again with every model off.
 - To try it: New SoftN app → **Rock Paper Scissors**. The Agent can build such apps, and its guide says how.
 - The client is one file, `platform/protocol/clients/javascript/oaiy-agents.js`. The core is `platform/desktop/src-tauri/src/orchestrate/`.
 - **Tested with made-up models only**, over HTTP and in the Agent's preview, including a business enquiry that goes from reception to sales. Not yet with a real model on this computer and a real company's together.

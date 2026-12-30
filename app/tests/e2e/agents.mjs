@@ -124,7 +124,7 @@ try {
     const text = (await act([])).content;
     assert.match(text, /Round 5: Red shows \w+, Blue shows \w+\./);
     assert.match(text, /small-local, on this computer/);
-    assert.match(text, /big-hosted, A company/);
+    assert.match(text, /big-hosted, from a company/);
     assert.match(text, /This game cost \$0\.0006\./);
     assert.deepEqual(await oaiy.asked(), [6, 5]);
     session = (await oaiy.asOwner('GET', '')).sessions[0];

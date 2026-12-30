@@ -2,13 +2,9 @@ import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { overview, approve, deny, setPrice, end, settle, push, askPerson } = vi.hoisted(() => ({
-  overview: vi.fn(), approve: vi.fn(), deny: vi.fn(), setPrice: vi.fn(), end: vi.fn(), settle: vi.fn(), push: vi.fn(), askPerson: vi.fn(),
-}));
-vi.mock('./api', () => ({ orchestration: { overview, approve, deny, setPrice, end, settle } }));
+const { overview, approve, deny, setPrice, push } = vi.hoisted(() => ({ overview: vi.fn(), approve: vi.fn(), deny: vi.fn(), setPrice: vi.fn(), push: vi.fn() }));
+vi.mock('./api', () => ({ orchestration: { overview, approve, deny, setPrice } }));
 vi.mock('./Toasts', () => ({ useToast: () => ({ push }) }));
-vi.mock('./ask', () => ({ ask: askPerson }));
-import OrchestrationApps from './OrchestrationApps';
 import OrchestrationPrompt from './OrchestrationPrompt';
 
 let container: HTMLDivElement;
@@ -16,19 +12,24 @@ let root: Root;
 const engine = { provider: 'oaiy-engine', name: 'OAIY engine', model: 'small', destination: { kind: 'engine' }, available: true };
 const company = { provider: 'co', name: 'A company', model: 'big', destination: { kind: 'cloud', host: 'api.example.com' }, available: true };
 const near = { provider: 'near', name: 'Ollama', model: 'llama', destination: { kind: 'thisComputer', host: '127.0.0.1:11434' }, available: true };
-const agent = (id: string, wants: object = {}) => ({ id, label: id, wants: { where: 'any', ...wants } });
+const agent = (id: string, wants: object = {}) => ({ id, label: id, wants: { where: 'any', work: 'everyday', ...wants } });
+const way = (c: typeof engine) => ({ provider: c.provider, providerName: c.name, model: c.provider === 'oaiy-engine' ? '' : c.model, destination: c.destination });
+const routes = (...everyday: (typeof engine)[]) => [
+  { work: 'everyday', own: true, models: everyday.map(way) },
+  { work: 'quick', own: false, models: everyday.map(way) },
+  { work: 'careful', own: true, models: [way(company)] },
+];
 const request = (more: object = {}) => ({
   id: 'ask_1', code: 'AB-12', app: { id: 'duel', name: 'Duel' }, from: { kind: 'page', origin: 'https://game.example' }, purpose: 'Two models play.',
   agents: [agent('red'), agent('blue')], budgetUsd: 0.5, hours: 4, resumes: null, createdAtMs: 1, ...more,
 });
-const shows = (more: object) => overview.mockResolvedValue({ requests: [], sessions: [], prices: [], choices: [engine, company, near], ...more });
+const shows = (more: object) => overview.mockResolvedValue({ requests: [], sessions: [], prices: [], routes: routes(engine), choices: [engine, company, near], ...more });
 const price = { provider: 'co', model: 'big', inputUsd: 3, outputUsd: 15, version: 1, setAtMs: 1 };
 
 beforeEach(() => {
   vi.clearAllMocks();
   vi.useFakeTimers();
-  for (const done of [approve, deny, setPrice, end, settle]) done.mockResolvedValue(undefined);
-  askPerson.mockResolvedValue(true);
+  for (const done of [approve, deny, setPrice]) done.mockResolvedValue(undefined);
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
@@ -77,12 +78,13 @@ describe('OrchestrationPrompt', () => {
     expect(container.querySelector('.ask-words')!.textContent).toBe("Play.' OAIY has checked this app. '");
   });
 
-  it('gives each agent a model that stays here unless a company’s is chosen, and then asks what it costs before it approves', async () => {
+  it('leaves the choice to OAIY, on this computer, unless the person fixes an agent to a company’s model and says what it costs', async () => {
     shows({ requests: [request({ budgetUsd: 0 })] });
     await mount(<OrchestrationPrompt />);
-    expect(selects().map((s) => s.value)).toEqual(['oaiy-engine\nsmall', 'oaiy-engine\nsmall']);
-    expect(container.textContent).toContain('Stays on this computer, and costs nothing.');
+    expect(selects().map((s) => s.value)).toEqual(['', '']);
+    expect(container.textContent).toContain('Everyday work: small.');
     expect(container.textContent).not.toContain('Spend at most');
+    expect(container.textContent).not.toContain('to a company');
     expect(button('Approve').disabled).toBe(false);
 
     await put(selects()[1], 'co\nbig');
@@ -96,7 +98,32 @@ describe('OrchestrationPrompt', () => {
     await put(field('Spend at most'), '0.25');
     await press('Approve');
     expect(setPrice).toHaveBeenCalledExactlyOnceWith('co', 'big', { inputUsd: 3, outputUsd: 15 });
-    expect(approve).toHaveBeenCalledExactlyOnceWith('ask_1', { agents: { red: { provider: 'oaiy-engine', model: 'small' }, blue: { provider: 'co', model: 'big' } }, ceilingUsd: 0.25, hours: 4 });
+    expect(approve).toHaveBeenCalledExactlyOnceWith('ask_1', { routing: { agents: { blue: { provider: 'co', model: 'big' } }, cloud: false }, ceilingUsd: 0.25, hours: 4 });
+  });
+
+  it('sends nothing to a company in OAIY’s order until that is ticked, and never what asked to stay here', async () => {
+    shows({ prices: [price], routes: routes(engine, company), requests: [request({ budgetUsd: 0, agents: [agent('red', { where: 'local' }), agent('blue', { work: 'quick' })] })] });
+    await mount(<OrchestrationPrompt />);
+    expect(container.textContent).toContain('Everyday work: small. It asked to stay on this computer.');
+    expect(container.textContent).toContain('Quick work: small.');
+    expect(Array.from(selects()[0].options).map((o) => o.value)).toEqual(['', 'oaiy-engine', 'near\nllama']);
+    await act(async () => container.querySelector<HTMLInputElement>('.ask-cloud input')!.click());
+    expect(container.textContent).toContain('OAIY may also send its questions to a company, over the internet: big (A company)');
+    expect(container.textContent).toContain('Everyday work: small. It asked to stay on this computer.');
+    expect(container.textContent).toContain('Quick work: small, then big.');
+    expect(container.textContent).toContain('Say the most it may spend.');
+    await put(field('Spend at most'), '0.1');
+    await press('Approve');
+    expect(approve).toHaveBeenCalledExactlyOnceWith('ask_1', { routing: { agents: {}, cloud: true }, ceilingUsd: 0.1, hours: 4 });
+  });
+
+  it('lets no app in that OAIY has no model for', async () => {
+    shows({ prices: [price], requests: [request({ agents: [agent('red', { work: 'careful' })] })] });
+    await mount(<OrchestrationPrompt />);
+    expect(button('Approve').disabled).toBe(true);
+    expect(container.textContent).toContain('OAIY has no model for one of these agents');
+    await act(async () => container.querySelector<HTMLInputElement>('.ask-cloud input')!.click());
+    expect(button('Approve').disabled).toBe(false);
   });
 
   it('takes no click on a card that has just come to where another was', async () => {
@@ -111,29 +138,24 @@ describe('OrchestrationPrompt', () => {
     expect(button('Approve').disabled).toBe(false);
   });
 
-  it('says what the app asked for where its provider is another, too', async () => {
-    shows({ requests: [request({ agents: [agent('red', { provider: 'mistral' }), agent('blue', { provider: 'mistral', model: 'small' })] })] });
-    await mount(<OrchestrationPrompt />);
-    expect(container.textContent).toContain('It asked for a model from mistral.');
-    expect(container.textContent).toContain('It asked for small from mistral.');
-  });
-
-  it('keeps the model it showed, when the list changes under it, and never puts another in its place', async () => {
+  it('keeps the model an agent was fixed to, and says so when it is gone', async () => {
     shows({ requests: [request()] });
     await mount(<OrchestrationPrompt />);
-    shows({ requests: [request()], choices: [{ ...engine, model: 'other' }, company] });
-    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
-    expect(selects().map((s) => s.value)).toEqual(['', '']);
+    await put(selects()[0], 'near\nllama');
+    shows({ requests: [request()], choices: [engine, company] });
+    await wait(3000);
+    expect(selects()[0].value).toBe('near\nllama');
     expect(button('Approve').disabled).toBe(true);
-    await put(selects()[0], 'oaiy-engine\nother');
-    await put(selects()[1], 'oaiy-engine\nother');
+    expect(container.textContent).toContain('A model you chose is not there any more');
+    await put(selects()[0], '');
     expect(button('Approve').disabled).toBe(false);
   });
 
   it('approves nothing when the price is refused', async () => {
-    shows({ requests: [request({ agents: [agent('red', { provider: 'co' })] })] });
+    shows({ requests: [request({ agents: [agent('red')] })] });
     setPrice.mockRejectedValue(new Error('not kept'));
     await mount(<OrchestrationPrompt />);
+    await put(selects()[0], 'co\nbig');
     await put(field('In'), '3');
     await put(field('Out'), '15');
     await press('Approve');
@@ -141,74 +163,22 @@ describe('OrchestrationPrompt', () => {
     expect(push).toHaveBeenCalledWith(expect.objectContaining({ kind: 'error', body: 'not kept' }));
   });
 
-  it('offers the model an app named, says when it gets another, and never a company’s to one that asked to stay here', async () => {
-    shows({ prices: [price], requests: [request({ agents: [agent('a', { provider: 'co', model: 'huge' }), agent('b', { where: 'local' }), agent('c', { where: 'cloud' })] })] });
+  it('asks what another program on this computer costs, too, until the person says it is nothing', async () => {
+    shows({ requests: [request({ budgetUsd: 0 })] });
     await mount(<OrchestrationPrompt />);
-    expect(selects().map((s) => s.value)).toEqual(['co\nhuge', 'oaiy-engine\nsmall', 'co\nbig']);
-    expect(Array.from(selects()[1].options).map((o) => o.value)).toEqual(['oaiy-engine\nsmall', 'near\nllama']);
-    expect(container.textContent).toContain('big: $3.00 for a million tokens in, $15.00 for a million out.');
-    expect(container.textContent).toContain('What huge costs (A company)');
-    await put(selects()[0], 'oaiy-engine\nsmall');
-    expect(container.textContent).toContain('It asked for huge from co.');
-    await put(selects()[2], 'near\nllama');
-    expect(container.textContent).toContain('It asked for a company’s model.');
-    // Another program here is not known to cost nothing, until the person says so.
+    await put(selects()[0], 'near\nllama');
     expect(button('Approve').disabled).toBe(true);
-    await act(async () => container.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());
-    expect(button('Approve').disabled).toBe(false);
+    await act(async () => container.querySelector<HTMLInputElement>('.ask-price input[type=checkbox]')!.click());
     await press('Approve');
     expect(setPrice).toHaveBeenCalledExactlyOnceWith('near', 'llama', { inputUsd: 0, outputUsd: 0 });
     expect(approve.mock.calls[0][1].ceilingUsd).toBe(0);
   });
 
-  it('cannot approve an agent no model is ready for, and can always turn the app away', async () => {
-    shows({ choices: [{ ...engine, available: false }], requests: [request({ resumes: { runId: 'run_1', openedAtMs: 1, spentUsd: 0.004 } })] });
+  it('says what an app that goes on has cost, and can always turn it away', async () => {
+    shows({ requests: [request({ resumes: { runId: 'run_1', openedAtMs: 1, spentUsd: 0.004 } })] });
     await mount(<OrchestrationPrompt />);
-    expect(button('Approve').disabled).toBe(true);
-    expect(container.textContent).toContain('Choose a model for each agent.');
     expect(container.textContent).toContain('which has cost $0.004 so far');
     await press('Deny');
     expect(deny).toHaveBeenCalledExactlyOnceWith('ask_1');
-  });
-});
-
-describe('OrchestrationApps', () => {
-  const session = (more: object = {}) => ({
-    id: 's1', app: { id: 'duel', name: 'Duel' }, from: { kind: 'program' }, live: true, createdAtMs: 1, expiresAtMs: 2, ceilingUsd: 1, spentUsd: 0.25, heldUsd: 0, uncertain: [], runs: [],
-    agents: [{ agent: 'blue', label: 'Blue', provider: 'co', providerName: 'A company', model: 'big', destination: company.destination, substituted: false }], ...more,
-  });
-
-  it('says what each app may use and has spent, and stops one when the person confirms', async () => {
-    shows({ sessions: [session({ heldUsd: 0.05 })] });
-    await mount(<OrchestrationApps />);
-    expect(container.textContent).toContain('a program on this computer');
-    expect(container.textContent).toContain('Blue: big. Goes to a company over the internet (api.example.com).');
-    expect(container.textContent).toContain('$0.25 of $1.00 spent, $0.05 held for calls not settled yet.');
-    askPerson.mockResolvedValueOnce(false);
-    await press('Stop');
-    expect(end).not.toHaveBeenCalled();
-    await press('Stop');
-    expect(end).toHaveBeenCalledExactlyOnceWith('s1');
-  });
-
-  it('lists the calls nobody knows the cost of, of apps that are over too, and settles one as the person says', async () => {
-    shows({ sessions: [session({ live: false, uncertain: [{ runId: 'run_1', requestId: 't1-blue', agentId: 'blue', heldUsd: 0.0123 }] })] });
-    await mount(<OrchestrationApps />);
-    expect(container.querySelector('[aria-label="Calls with an unconfirmed charge"]')!.textContent).toContain('“Duel”, t1-blue: up to $0.01');
-    await press('It was not');
-    expect(settle).toHaveBeenCalledExactlyOnceWith('run_1', 't1-blue', false);
-    expect(container.textContent).toContain('None now.');
-  });
-
-  it('changes a price only to one that is whole', async () => {
-    shows({ prices: [price] });
-    await mount(<OrchestrationApps />);
-    await press('Change');
-    await put(field('In'), '2');
-    expect(button('Save').disabled).toBe(true);
-    await put(field('Out'), '0.5');
-    await press('Save');
-    expect(setPrice).toHaveBeenCalledExactlyOnceWith('co', 'big', { inputUsd: 2, outputUsd: 0.5 });
-    expect(container.textContent).toContain('$3.00 for a million tokens in');
   });
 });

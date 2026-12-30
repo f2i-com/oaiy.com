@@ -26,6 +26,7 @@ import {
   ShieldCheck,
   Sparkles,
   Sun,
+  Waypoints,
   Workflow,
   X,
   type LucideIcon,
@@ -61,6 +62,7 @@ import ConnectionsPanel from './ConnectionsPanel';
 import WindowKeyBanner from './WindowKeyBanner';
 import { windowFetch } from './windowKey';
 import PairingPrompt from './PairingPrompt';
+import OrchestrationPanel from './OrchestrationPanel';
 import OrchestrationPrompt from './OrchestrationPrompt';
 import SettingsPanel, { BackupSettings, StorageSettings } from './SettingsPanel';
 import EmbeddedPage from './EmbeddedPage';
@@ -119,6 +121,8 @@ type BuiltinView =
   | 'python'
   | 'providers'
   | 'connections'
+  /** Connections → Orchestration: which model does which work, and the apps that ask them. */
+  | 'orchestration'
   /** Settings → General: setup, and About and updates. */
   | 'settings'
   /** Settings → Backup: backing up, restoring, and moving to a new computer. */
@@ -157,7 +161,7 @@ const SECTIONS: Section[] = [
   { id: 'engines', label: 'Engines', icon: Cpu, group: 'Setup', tabs: ['engines', 'engine-workers', 'models'] },
   { id: 'services', label: 'Services', icon: Server, group: 'Setup', tabs: ['services', 'python'] },
   { id: 'network', label: 'Networking', icon: Network, group: 'Setup', tabs: ['network'] },
-  { id: 'connections', label: 'Connections', icon: Plug, group: 'Setup', tabs: ['connections', 'providers', 'plugins'] },
+  { id: 'connections', label: 'Connections', icon: Plug, group: 'Setup', tabs: ['connections', 'orchestration', 'providers', 'plugins'] },
 ];
 const SETTINGS: Section = { id: 'settings', label: 'Settings', icon: Settings2, group: 'Setup', tabs: ['settings', 'backup', 'storage', 'agent-settings'] };
 
@@ -235,6 +239,7 @@ const PAGE: Record<BuiltinView, { tab: string; icon: LucideIcon; copy: string }>
   python: { tab: 'Python', icon: HardDrive, copy: 'Install the bundled Python runtime and manage virtual environments.' },
   network: { tab: 'Networking', icon: Network, copy: 'Pair computers on your network to share models, GPUs and flows.' },
   connections: { tab: 'Connections', icon: ShieldCheck, copy: 'Manage which apps and accounts can run flows and use plugins.' },
+  orchestration: { tab: 'Orchestration', icon: Waypoints, copy: 'Choose which model answers your apps, see what they ask and connect new ones.' },
   providers: { tab: 'AI providers', icon: Sparkles, copy: 'Connect your flows to local models and cloud providers.' },
   plugins: { tab: 'Plugins', icon: Puzzle, copy: 'Install and manage plugins that add connectors and events to your flows.' },
   settings: { tab: 'General', icon: Settings2, copy: 'Run setup, check for updates and find your local API address.' },
@@ -1211,6 +1216,7 @@ export default function App() {
             {view === 'models' && <ModelsPanel onOpenEngines={() => setView('engines')} />}
             {view === 'providers' && <AiProvidersPanel />}
             {view === 'connections' && <ConnectionsPanel />}
+            {view === 'orchestration' && <OrchestrationPanel onOpenProviders={() => setView('providers')} />}
             {view === 'python' && <PythonPanel />}
             {view === 'settings' && <SettingsPanel />}
             {view === 'backup' && <BackupSettings />}

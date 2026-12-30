@@ -404,6 +404,9 @@ GET /api/ai/orchestration scope:auth.read 1 all  # added since the appendix
 GET /api/ai/orchestration/runs/:id scope:auth.read 1 all  # added since the appendix
 POST /api/ai/orchestration/requests scope:agent.serve 1 all  # added since the appendix
 POST /api/ai/orchestration/requests/:id/approve scope:auth.manage 1 all  # added since the appendix
+POST /api/ai/orchestration/routes scope:auth.manage 1 all  # added since the appendix
+POST /api/ai/orchestration/sessions/:id/routes scope:auth.manage 1 all  # added since the appendix
+POST /api/ai/orchestration/trial scope:auth.manage 1 all  # added since the appendix
 POST /api/ai/orchestration/requests/:id/deny scope:auth.revoke 1 all  # added since the appendix
 DELETE /api/ai/orchestration/sessions/:id scope:auth.revoke 1 all  # added since the appendix
 POST /api/ai/orchestration/prices scope:ai.admin 1 all  # added since the appendix

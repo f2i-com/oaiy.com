@@ -10,7 +10,7 @@ use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use super::binding::Binding;
+use super::binding::{Binding, Way};
 use super::decision::{Event, Question, Told, Turn};
 use super::money::Spent;
 use super::{now_ms, sha256, usd, Answer, Refusal};
@@ -92,9 +92,11 @@ pub(super) enum Record {
     Opened { run: String, open_id: String, session: String, app: String, origin: Option<String>, budget: u64, deadline_ms: i64, agents: Vec<Agent>, bindings: Vec<Binding> },
     /// Gone on with under a newer session, which the owner approved for it.
     Resumed { session: String, bindings: Vec<Binding>, deadline_ms: i64, budget: u64 },
-    Asked { request: String, attempt: u32, step: String, agent: String, session: String, state_version: u64, hash: String, held: u64, price_version: Option<u32>, #[serde(default)] private: Vec<String>, #[serde(default)] events: Vec<Event>, #[serde(default)] told: Option<Told> },
-    /// It left for the model: from here on it may cost what is held.
-    Sent { request: String },
+    Asked { request: String, attempt: u32, step: String, agent: String, session: String, state_version: u64, hash: String, held: u64, #[serde(default)] private: Vec<String>, #[serde(default)] events: Vec<Event>, #[serde(default)] told: Option<Told> },
+    /// It left for this model: from here on it may cost what is held.
+    Sent { request: String, way: Way, held: u64, price_version: Option<u32> },
+    /// That model did not take it, which cost nothing: the next in the order is asked.
+    Passed { request: String, model: String, why: String },
     Decided { request: String, action: String, arguments: Map<String, Value>, #[serde(flatten)] ended: Ended },
     Failed { request: String, code: String, message: String, #[serde(flatten)] ended: Ended },
     Cancelled { request: String, held: u64 },
@@ -136,7 +138,11 @@ pub(super) struct Decision {
     pub held: u64,
     /// What its attempts did cost, by the session that asked: one that goes on with the run takes over none of it.
     paid: BTreeMap<String, u64>,
+    /// The model it was sent to last, and what the price it is charged at is.
+    way: Option<Way>,
     price_version: Option<u32>,
+    /// The models that did not take it before that one, and why.
+    pub passed: Vec<(String, String)>,
     pub action: Option<String>,
     pub arguments: Map<String, Value>,
     /// The actions whose arguments are for this agent and the app alone.
@@ -175,8 +181,8 @@ impl Decision {
     }
     fn settlement(&self) -> &'static str {
         match (self.under_way(), self.held, self.price_version) {
+            (true, 1.., _) => "pending",
             (_, _, None) => "free",
-            (true, ..) => "pending",
             (false, 0, _) => "settled",
             _ => "uncertain",
         }
@@ -283,7 +289,7 @@ impl Run {
             Record::Resumed { session, bindings, deadline_ms, budget } => {
                 (self.session, self.bindings, self.deadline_ms, self.budget, self.stopped) = (session, bindings, deadline_ms, budget, None);
             }
-            Record::Asked { request, attempt, step, agent, session, state_version, hash, held, price_version, private, events, told } => {
+            Record::Asked { request, attempt, step, agent, session, state_version, hash, held, private, events, told } => {
                 if state_version > self.version {
                     self.version = state_version;
                     self.raised.push((state_version, step.clone()));
@@ -298,12 +304,19 @@ impl Run {
                 }
                 let before = self.decisions.iter().position(|d| d.request == request).map(|i| self.decisions.remove(i));
                 self.decisions.push(Decision {
-                    request, step, agent, session, state_version, hash, attempt, status: Status::Queued, held, price_version, private,
+                    request, step, agent, session, state_version, hash, attempt, status: Status::Queued, held, private,
+                    way: None, price_version: None, passed: Vec::new(),
                     paid: before.as_ref().map(|d| d.paid.clone()).unwrap_or_default(), told: before.and_then(|d| d.told).or(told),
                     action: None, arguments: Map::new(), model: None, usage: None, latency_ms: 0, failure: None, commit: None, asked_ms: line.at_ms,
                 });
             }
-            Record::Sent { request } => self.change(&request, |d| d.status = Status::Running),
+            Record::Sent { request, way, held, price_version } => self.change(&request, |d| {
+                (d.status, d.way, d.held, d.price_version) = (Status::Running, Some(way), held, price_version);
+            }),
+            Record::Passed { request, model, why } => self.change(&request, |d| {
+                (d.status, d.way, d.held, d.price_version) = (Status::Queued, None, 0, None);
+                d.passed.push((model, why));
+            }),
             Record::Decided { request, action, arguments, ended } => self.change(&request, |d| {
                 d.end(ended);
                 (d.status, d.action, d.arguments) = (Status::Decided, Some(action), arguments);
@@ -346,8 +359,8 @@ impl Run {
         self.stopped.is_none() && now < self.deadline_ms
     }
 
-    pub fn agent(&self, id: &str) -> Option<(&Agent, &Binding)> {
-        Some((self.agents.iter().find(|a| a.id == id)?, self.bindings.iter().find(|b| b.agent == id)?))
+    pub fn agent(&self, id: &str) -> Option<&Agent> {
+        self.agents.iter().find(|a| a.id == id)
     }
 
     pub fn spent(&self) -> Spent {
@@ -369,6 +382,22 @@ impl Run {
     /// How many of `session`'s questions are under way in it.
     pub fn under_way(&self, session: &str) -> usize {
         self.decisions.iter().filter(|d| d.session == session && d.under_way()).count()
+    }
+
+    /// The questions of `session`'s that are under way in it.
+    pub fn asked_by(&self, session: &str) -> Vec<String> {
+        self.decisions.iter().filter(|d| d.session == session && d.under_way()).map(|d| d.request.clone()).collect()
+    }
+
+    /// What `session` asked of it that may have been charged for, which nobody has confirmed.
+    pub fn uncertain<'a>(&'a self, session: &'a str) -> impl Iterator<Item = &'a Decision> {
+        self.decisions.iter().filter(move |d| d.session == session && d.uncertain())
+    }
+
+    /// Whether this attempt is still wanted. A call that was stopped may be running yet for a moment, and must write nothing:
+    /// its question is settled, and would be under way again with nobody to end it.
+    pub fn wants(&self, request: &str, attempt: u32) -> bool {
+        self.decision(request).is_some_and(|d| d.attempt == attempt && d.under_way())
     }
 
     /// Whether anything new may be asked of it.
@@ -514,8 +543,13 @@ impl Run {
         if self.stopped.is_none() {
             self.add(Record::Stopped { why })?;
         }
-        let going: Vec<(String, u64)> =
-            self.decisions.iter().filter(|d| d.under_way()).map(|d| (d.request.clone(), if d.status == Status::Running { d.held } else { 0 })).collect();
+        self.cancel(None)
+    }
+
+    /// Cancel what is under way, or the part of it that `session` asked. What had left may still be charged for.
+    pub fn cancel(&mut self, session: Option<&str>) -> std::io::Result<()> {
+        let going: Vec<(String, u64)> = self.decisions.iter().filter(|d| d.under_way() && session.is_none_or(|s| d.session == s))
+            .map(|d| (d.request.clone(), if d.status == Status::Running { d.held } else { 0 })).collect();
         for (request, held) in going {
             self.add(Record::Cancelled { request, held })?;
         }
@@ -537,12 +571,13 @@ impl Run {
         }
     }
 
-    /// A decision as the app is told of it.
+    /// A decision as the app is told of it: the model once it has answered, and of a failure what it means to the app. Which
+    /// models were tried, from whom, and what each said is the owner's to know.
     pub fn view(&self, d: &Decision) -> Value {
-        let asked = self.bindings.iter().find(|b| b.agent == d.agent).map(|b| b.model.as_str());
+        let answered = d.way.as_ref().filter(|_| d.status == Status::Decided);
         let mut v = json!({
             "requestId": d.request, "stepId": d.step, "agentId": d.agent, "attempt": d.attempt, "status": d.status, "stateVersion": d.state_version,
-            "model": { "asked": asked, "answered": d.model }, "usage": d.usage, "latencyMs": d.latency_ms,
+            "model": { "asked": answered.map(|w| &w.model), "answered": answered.and(d.model.as_ref()), "where": answered.map(|w| w.destination.place()) }, "usage": d.usage, "latencyMs": d.latency_ms,
             "settlement": d.settlement(), "costUsd": usd(d.charged()), "heldUsd": usd(d.held), "priceVersion": d.price_version,
         });
         if let Some(action) = &d.action {
@@ -550,7 +585,7 @@ impl Run {
             v["arguments"] = json!(d.arguments);
         }
         if let Some((code, message)) = &d.failure {
-            v["error"] = json!({ "code": code, "message": message });
+            v["error"] = json!({ "code": code, "message": to_app(code, d.held > 0).unwrap_or(message) });
         }
         if let Some(commit) = &d.commit {
             v["commit"] = json!(commit);
@@ -584,18 +619,24 @@ impl Run {
     }
 
     /// The run as the owner looks at it: who was asked what kind of thing, which model answered, and what it cost. What an
-    /// app keeps private between its agents is not shown (it may be the owner's own game).
-    pub fn for_owner(&self) -> Value {
+    /// app and its agents tell each other is not shown (it may be the owner's own game), but for the owner's `own` question.
+    pub fn for_owner(&self, own: bool) -> Value {
         let decisions: Vec<Value> = self.decisions.iter().map(|d| {
             let mut v = self.view(d);
             v["askedAtMs"] = json!(d.asked_ms);
-            if let Some(o) = v.as_object_mut() {
+            v["provider"] = json!(d.way.as_ref().map(|w| &w.provider_name));
+            v["model"] = json!({ "asked": d.way.as_ref().map(|w| &w.model), "answered": d.model, "where": d.way.as_ref().map(|w| w.destination.place()) });
+            if let Some((_, message)) = &d.failure {
+                v["error"]["message"] = json!(message);
+            }
+            v["passed"] = d.passed.iter().map(|(model, why)| json!({ "model": model, "why": why })).collect();
+            if let Some(o) = v.as_object_mut().filter(|_| !own) {
                 o.remove("arguments");
             }
             v
         }).collect();
         json!({ "runId": self.id, "appId": self.app, "status": self.state(), "openedAtMs": self.opened_ms, "deadlineMs": self.deadline_ms,
-            "agents": self.bindings, "budget": self.budget(), "decisions": decisions })
+            "agents": self.bindings.iter().map(shown_binding).collect::<Vec<_>>(), "budget": self.budget(), "decisions": decisions })
     }
 
     /// What it takes to play the run again without asking a model: the actions put into effect, in order, with the state
@@ -632,7 +673,7 @@ impl Run {
         let last = steps.last().map(|s| s["after"].clone());
         let mut replay = json!({
             "format": "oaiy-replay/1", "appId": self.app, "runId": self.id, "openedAtMs": self.opened_ms, "audience": if all { "app" } else { "public" },
-            "agents": self.bindings.iter().map(|b| json!({ "id": b.agent, "label": b.label, "provider": b.provider_name, "model": b.model })).collect::<Vec<_>>(),
+            "agents": self.bindings.iter().map(|b| json!({ "id": b.agent, "label": b.label })).collect::<Vec<_>>(),
             "events": events, "steps": steps, "final": last, "withheld": withheld,
         });
         // (so that a replay that was changed on its way can be told from the one OAIY made)
@@ -640,9 +681,13 @@ impl Run {
         replay
     }
 
-    /// What `q` may cost at most against what the run and the session have left, or why it may not be asked.
-    pub fn has_room(&self, most: u64, session_left: u64) -> Answer<()> {
-        let left = self.budget.saturating_sub(self.spent().total()).min(session_left);
+    /// What `request` may cost at most against what the run and its session have left, or why it may not be asked. `session`
+    /// is the session's limit and what it has spent. What the question holds already is left to it, and taken out before
+    /// anything is subtracted: where others came to more than the limit, there is nothing left for this one either.
+    pub fn has_room(&self, most: u64, request: &str, session: (u64, u64)) -> Answer<()> {
+        let own = self.decision(request).filter(|d| d.under_way()).map_or(0, |d| d.held);
+        let left = |(limit, spent): (u64, u64)| limit.saturating_sub(spent.saturating_sub(own));
+        let left = left((self.budget, self.spent().total())).min(left(session));
         if most > left {
             return Err(Refusal::new(StatusCode::PAYMENT_REQUIRED, "over_budget", "this could cost more than is left to spend")
                 .with(json!({ "couldCostUsd": usd(most), "leftUsd": usd(left) })));
@@ -651,15 +696,31 @@ impl Run {
     }
 }
 
-/// An agent's model as its app is told of it: not where the provider is, only whether it is out on the internet.
+/// What an app is told of a failure whose own words name the owner's models and providers; none where the words are fit for it.
+/// `held` is whether it may have been charged for.
+pub(super) fn to_app(code: &str, held: bool) -> Option<&'static str> {
+    Some(match code {
+        "provider_failed" | "answer_lost" if held => "no whole answer came, and it may have been charged for: what it could cost stays held until OAIY's owner settles it",
+        "busy" | "model_unavailable" | "not_local" | "provider_unreachable" | "provider_refused" | "provider_failed" | "answer_lost" | "price_missing" =>
+            "OAIY has no model that can take this now: its owner sees why on Connections, Orchestration",
+        "over_budget" => "this could cost more than is left to spend",
+        "model_unreported" | "model_mismatch" => "it is not certain which model answered, so its answer was not taken",
+        "not_kept" => "OAIY could not write its record of this, so nothing was sent",
+        _ => return None,
+    })
+}
+
+/// An agent as its app is told of it. Which model it has is OAIY's to choose for each question, and said with each answer.
 pub(super) fn shown_binding(b: &Binding) -> Value {
-    use super::binding::Destination;
-    let place = match &b.destination {
-        Destination::Engine | Destination::ThisComputer { .. } => "local",
-        Destination::Network { .. } => "network",
-        Destination::Cloud { .. } => "cloud",
-    };
-    json!({ "id": b.agent, "label": b.label, "provider": b.provider_name, "model": b.model, "where": place, "substituted": b.substituted })
+    json!({ "id": b.agent, "label": b.label, "work": b.work, "where": if b.local { "local" } else { "any" } })
+}
+
+impl Decision {
+    /// The model that answered it, and when it was asked: what its owner sees of an agent at a glance.
+    pub fn answered_by(&self) -> Option<Value> {
+        let way = self.way.as_ref().filter(|_| self.status == Status::Decided)?;
+        Some(json!({ "model": self.model, "provider": way.provider_name, "destination": way.destination, "atMs": self.asked_ms }))
+    }
 }
 
 impl Decision {

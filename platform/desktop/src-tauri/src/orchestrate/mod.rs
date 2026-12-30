@@ -1,20 +1,22 @@
 //! Apps that ask several AI models for decisions: one way for a SoftN app, a FormLogic page or a program on this
-//! computer to put questions to models the owner chose, here or in the cloud, without ever holding a key.
+//! computer to put questions to AI models, here or in the cloud, without ever holding a key or naming a model.
 //!
 //! OAIY owns the models and the money; the app owns its rules and its state. An app asks to be let in (`session`), the
-//! owner approves it in OAIY's own window and says which model each of the app's agents gets and how much may be spent,
-//! and the app is given a token of its own that ends within a day. With it the app opens a run, asks for decisions, and
-//! tells OAIY which of them it put into effect. The token reaches nothing else of OAIY's: no tools, files, settings or
-//! phone.
+//! owner approves it in OAIY's own window and says how much may be spent and whether a company's models may be asked, and
+//! the app is given a token of its own that ends within a day. With it the app opens a run, asks for decisions (OAIY sends
+//! each to a model), and tells OAIY which of them it put into effect. The token reaches nothing else of OAIY's: no tools,
+//! files, settings or phone.
 //!
 //! - `money`    what a call may cost at most, what it did cost, and the prices the owner entered.
-//! - `binding`  which model an agent has, where that model really is, and whether it is still the one approved.
+//! - `binding`  a model a question can go to, where it really is, and whether it can be asked now.
+//! - `routing`  which of them a question goes to: the owner's order for each kind of work, and the agents fixed to one.
 //! - `asks`     what an app asks for, and the owner's answer.
 //! - `decision` what an app may ask in one go, what a model is told, and whether its reply is one of the allowed actions.
 //! - `run`      a run: its steps, each agent's own history, what was decided and put into effect. A file of records
 //!   (one line each, written before anything relies on it) is the run; what is in memory is read from it.
 //! - `lanes`    whose turn it is: one call at a time on this computer's own models, runs in turn.
 //! - `work`     asking the model, and what is owed when that goes wrong.
+//! - `trial`    the owner's own question to a few models at once.
 //! - `routes`   the API: the owner's side (`/api/ai/orchestration`), and the app's (`/api/orchestration`).
 //!
 //! The contract is docs/ORCHESTRATION.md.
@@ -25,7 +27,9 @@ mod decision;
 mod lanes;
 mod money;
 mod routes;
+mod routing;
 mod run;
+mod trial;
 mod work;
 
 #[cfg(test)]
@@ -47,6 +51,7 @@ pub use routes::router;
 pub const DIR: &str = "orchestration";
 const SESSIONS_FILE: &str = "sessions.json";
 const PRICES_FILE: &str = "prices.json";
+const ROUTES_FILE: &str = "routes.json";
 const RUNS_DIR: &str = "runs";
 /// Runs kept once they are over; the oldest go first.
 const KEEP_RUNS: usize = 200;
@@ -98,6 +103,9 @@ pub(crate) struct Session {
     pub app: asks::App,
     pub from: asks::From,
     pub agents: Vec<binding::Binding>,
+    /// Whether OAIY may send its questions to a company's model, where the order has one.
+    #[serde(default)]
+    pub cloud: bool,
     /// The most all of its runs may cost together, in billionths of a dollar.
     pub ceiling: u64,
     pub created_ms: i64,
@@ -124,6 +132,7 @@ struct Inner {
     asks: Vec<asks::Ask>,
     sessions: Vec<Session>,
     prices: Vec<money::Price>,
+    routes: Vec<routing::Order>,
     runs: HashMap<String, run::Run>,
     /// The calls being made now, by run and request: what cancelling one stops.
     flying: HashMap<(String, String), AbortHandle>,
@@ -159,8 +168,13 @@ impl Core {
     /// sent, or what became of it is not known.
     pub fn open(data_dir: &Path) -> Arc<Core> {
         let dir = data_dir.join(DIR);
-        let mut inner = Inner { sessions: read_list(&dir.join(SESSIONS_FILE)), prices: read_list(&dir.join(PRICES_FILE)), ..Inner::default() };
+        let mut inner = Inner { sessions: read_list(&dir.join(SESSIONS_FILE)), prices: read_list(&dir.join(PRICES_FILE)), routes: read_list(&dir.join(ROUTES_FILE)), ..Inner::default() };
+        // (a try of the owner's own ended with the window it was asked in: nobody waits for its answers any more)
         let mut ended = false;
+        for s in inner.sessions.iter_mut().filter(|s| s.from == asks::From::Own && s.ended_ms.is_none()) {
+            s.ended_ms = Some(now_ms());
+            ended = true;
+        }
         for path in std::fs::read_dir(dir.join(RUNS_DIR)).into_iter().flatten().flatten().map(|e| e.path()) {
             if path.extension().is_none_or(|e| e != "jsonl") {
                 continue;
@@ -202,13 +216,14 @@ impl Core {
         self.dir.as_ref().map(|d| d.join(RUNS_DIR).join(format!("{run}.jsonl")))
     }
 
-    /// Write the sessions as they are now. Called with the lock held, so two writers cannot cross.
+    /// Write the sessions as they are now. Called with the lock held, so two writers cannot cross. One whose charge the owner
+    /// has yet to settle is kept, as their page lists it by its session.
     fn save_sessions(&self, inner: &mut Inner) -> std::io::Result<()> {
         let over = inner.sessions.len().saturating_sub(KEEP_SESSIONS);
         if over > 0 {
             let now = now_ms();
-            let mut left = over;
-            inner.sessions.retain(|s| s.live(now) || left == 0 || { left -= 1; false });
+            let done: Vec<String> = inner.sessions.iter().filter(|s| !s.live(now) && inner.spent_by(&s.id).held == 0).take(over).map(|s| s.id.clone()).collect();
+            inner.sessions.retain(|s| !done.contains(&s.id));
         }
         self.save(SESSIONS_FILE, &inner.sessions)
     }
@@ -246,10 +261,13 @@ impl Core {
         if inner.sessions[at].ended_ms.is_none() {
             inner.sessions[at].ended_ms = Some(now_ms());
         }
-        let runs: Vec<String> = inner.runs.values().filter(|r| r.session == id && r.open(now_ms())).map(|r| r.id.clone()).collect();
-        for run in runs {
+        let now = now_ms();
+        let runs: Vec<(String, bool)> = inner.runs.values().map(|r| (r, r.session == id && r.open(now))).filter(|(r, own)| *own || r.under_way(id) > 0).map(|(r, own)| (r.id.clone(), own)).collect();
+        for (run, own) in runs {
+            // (a newer session may have gone on with the run: there only what this one had asked stops)
+            let stopped = if own { self.stop_run(&mut inner, &run, run::Why::SessionEnded) } else { self.stop_asked(&mut inner, &run, id) };
             // (the calls are stopped whether or not the record of it could be written)
-            if let Err(e) = self.stop_run(&mut inner, &run, run::Why::SessionEnded) {
+            if let Err(e) = stopped {
                 log::warn!("orchestration: run {run}: {}", e.message);
             }
         }
@@ -269,6 +287,17 @@ impl Core {
         }
         let run = inner.runs.get_mut(id).ok_or_else(|| Refusal::missing("run"))?;
         run.stop(why).map_err(Refusal::not_kept)
+    }
+
+    /// Stop what `session` has under way in a run that another session goes on with.
+    fn stop_asked(&self, inner: &mut Inner, id: &str, session: &str) -> Answer<()> {
+        let run = inner.runs.get_mut(id).ok_or_else(|| Refusal::missing("run"))?;
+        for request in run.asked_by(session) {
+            if let Some(call) = inner.flying.remove(&(id.to_string(), request)) {
+                call.abort();
+            }
+        }
+        run.cancel(Some(session)).map_err(Refusal::not_kept)
     }
 }
 

@@ -1,4 +1,5 @@
-//! Asking the model. Before a call leaves, the most it can cost is taken from what is left (all calls under way counted),
+//! Asking a model: the first in the agent's order that takes the question (`routing`). Before a call leaves, the most it
+//! can cost is taken from what is left (all calls under way counted),
 //! and written down; when it comes back, what it did cost takes that place. Where that is not known (the answer was lost,
 //! or says nothing of its tokens) the most stays taken, and the same request is not sent again until the owner has said
 //! what it came to.
@@ -10,10 +11,11 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use super::binding::{is_same_model, look_up, ready, still_bound, Binding};
+use super::binding::{engine_way, is_same_model, look_up, Binding, Destination, Way};
 use super::decision::{messages, read_reply, Action, Question, MAX_OUTPUT_TOKENS};
 use super::money::{most_tokens, Price};
-use super::run::{shown_binding, Agent, Ended, Record, Run, Standing, Status, Usage, CHAT_STEP, SCHEMA_VERSION};
+use super::routing::shown_to_owner;
+use super::run::{shown_binding, to_app, Agent, Ended, Record, Run, Standing, Status, Usage, CHAT_STEP, SCHEMA_VERSION};
 use super::{is_name, money, new_id, now_ms, sha256, usd, Answer, Core, Inner, Refusal, Session, MAX_RUNS_EACH};
 use crate::ai::gateway::{chat_told, ChatFailure};
 use crate::ai::AiState;
@@ -51,20 +53,31 @@ pub(super) struct OpenBody {
     budget_usd: Option<f64>,
 }
 
-/// A call to make: everything the model is sent is settled here, so that a run that changes meanwhile changes nothing of it.
+/// A call to make: everything a model is sent is settled here, so that a run that changes meanwhile changes nothing of it.
 struct Call {
+    session: Session,
     run: String,
     request: String,
     attempt: u32,
-    binding: Binding,
-    price: Option<Price>,
-    /// What is held for it.
-    held: u64,
-    body: Value,
+    /// The models it may go to, the first choice first.
+    ways: Vec<Way>,
+    agent: Agent,
+    messages: Vec<Value>,
+    output: u32,
     /// The actions it may answer with; none for a plain chat, whose answer is its text.
     actions: Option<Vec<Action>>,
     until: Instant,
 }
+
+impl Call {
+    /// The most tokens it can be, in and out.
+    fn tokens(&self) -> (u64, u64) {
+        (most_tokens(&self.messages), u64::from(self.output))
+    }
+}
+
+/// What a question that went no further with one model may be put to the next for: nothing answered it, and nothing is owed.
+const NOT_TAKEN: [&str; 8] = ["busy", "model_unavailable", "provider_unreachable", "provider_refused", "provider_failed", "answer_lost", "price_missing", "over_budget"];
 
 /// What came of a call, before it is written down.
 struct Came {
@@ -73,7 +86,7 @@ struct Came {
 }
 
 impl Core {
-    /// Open a run of the app's: its agents, each with the model the owner gave it, and what it may spend and until when.
+    /// Open a run of the app's: its agents, and what it may spend and until when.
     pub(super) async fn open_run(&self, ai: &AiState, session: &Session, body: OpenBody) -> Answer<Value> {
         if body.schema_version != SCHEMA_VERSION {
             return Err(Refusal::invalid(format!("schemaVersion must be {SCHEMA_VERSION}")));
@@ -111,8 +124,7 @@ impl Core {
             None => session.ceiling,
             Some(usd) => money::from_usd(usd, money::MAX_CEILING_USD).ok_or_else(|| Refusal::invalid("budgetUsd is no amount"))?.min(session.ceiling),
         };
-        // Every model is looked for before the run begins: an app is not left with half of its agents.
-        ready(ai, &bindings).await?;
+        self.ready(ai, session.cloud, &bindings).await.map_err(for_app)?;
         let now = now_ms();
         let deadline_ms = body.deadline_seconds.map_or(session.expires_ms, |s| (now + s as i64 * 1_000).min(session.expires_ms));
         let mut inner = self.lock();
@@ -152,7 +164,7 @@ impl Core {
             let binding = session.agent(&agent).ok_or_else(|| Refusal::conflict("agent_not_approved", format!("the owner did not approve an agent {agent:?}")))?;
             bindings.push(binding.clone());
         }
-        ready(ai, &bindings).await?;
+        self.ready(ai, session.cloud, &bindings).await.map_err(for_app)?;
         let mut inner = self.lock();
         self.live(&inner, &session.id)?;
         let run = inner.runs.get_mut(id).ok_or_else(|| Refusal::missing("run"))?;
@@ -214,10 +226,8 @@ impl Core {
             Standing::New(told) => told,
         };
         self.live(&inner, &session.id)?;
-        let (agent, binding) = run.agent(&q.agent_id).ok_or_else(|| Refusal::missing("agent"))?;
-        let messages = messages(&session.app.name, &binding.label, &agent.instructions, &run.turns(&q.agent_id, &q.request_id), &told,
-            &q.allowed_actions, agent.history_limit.unwrap_or(USUAL_HISTORY));
-        let output = q.output_limit.or(agent.output_limit).unwrap_or(USUAL_OUTPUT_TOKENS);
+        let (agent, binding) = run.agent(&q.agent_id).zip(session.agent(&q.agent_id)).ok_or_else(|| Refusal::missing("agent"))?;
+        let (messages, output) = framed(session, run, agent, binding, &q, &told);
         let asked = Asked {
             request: q.request_id.clone(),
             attempt,
@@ -230,11 +240,11 @@ impl Core {
             seconds: q.timeout_seconds.unwrap_or(USUAL_SECONDS),
             actions: Some(q.allowed_actions),
         };
-        let (agent, binding) = (agent.clone(), binding.clone());
-        self.send(ai, &mut inner, session, id, &agent, &binding, messages, output, asked)
+        let agent = agent.clone();
+        self.send(ai, &mut inner, session, id, &agent, binding, messages, output, asked)
     }
 
-    /// A plain chat with one of the session's agents: the app's own messages, answered by the model the owner gave it.
+    /// A plain chat with one of the session's agents: the app's own messages, answered by the model OAIY sends it to.
     /// Kept (and paid for) under a run of the session's own, and answered once for each `request`.
     pub(super) fn chat(self: &Arc<Self>, ai: &AiState, session: &Session, agent: &str, request: &str, body: &Value) -> Answer<String> {
         let binding = session.agent(agent).cloned().ok_or_else(|| Refusal::new(StatusCode::NOT_FOUND, "model_unavailable", format!("model names one of this session's agents, and {agent:?} is none")))?;
@@ -290,39 +300,33 @@ impl Core {
     /// Take what the call may cost, write that it is asked, and send it on its way.
     #[allow(clippy::too_many_arguments)]
     fn send(self: &Arc<Self>, ai: &AiState, inner: &mut Inner, session: &Session, id: &str, agent: &Agent, binding: &Binding, messages: Vec<Value>, output: u32, asked: Asked) -> Answer<()> {
-        // (the engine is the owner's own; anything else has a price they entered, if only "nothing")
-        let price = match binding.is_engine() {
-            true => None,
-            false => Some(inner.price(&binding.provider, &binding.model).cloned()
-                .ok_or_else(|| Refusal::conflict("price_missing", format!("what {} costs is not known any more: its owner enters it in OAIY", binding.model)))?),
-        };
-        let price = price.filter(|p| !p.is_free());
-        let held = price.as_ref().map_or(0, |p| p.cost(most_tokens(&messages), output as u64));
-        if inner.runs.values().map(|r| r.under_way(&session.id)).sum::<usize>() >= MAX_UNDER_WAY {
-            return Err(Refusal::new(StatusCode::TOO_MANY_REQUESTS, "too_many_at_once", format!("at most {MAX_UNDER_WAY} questions are under way at once: ask this one when others are done")));
-        }
-        let session_left = session.ceiling.saturating_sub(inner.spent_by(&session.id).total());
-        let run = inner.runs.get_mut(id).ok_or_else(|| Refusal::missing("run"))?;
+        let run = inner.runs.get(id).ok_or_else(|| Refusal::missing("run"))?;
         if run.decisions.len() >= MAX_DECISIONS {
             return Err(Refusal::conflict("run_full", format!("a run holds at most {MAX_DECISIONS} questions")));
         }
-        if held > 0 {
-            run.has_room(held, session_left)?;
+        if inner.runs.values().map(|r| r.under_way(&session.id)).sum::<usize>() >= MAX_UNDER_WAY {
+            return Err(Refusal::new(StatusCode::TOO_MANY_REQUESTS, "too_many_at_once", format!("at most {MAX_UNDER_WAY} questions are under way at once: ask this one when others are done")));
         }
         let call = Call {
+            session: session.clone(),
             run: id.to_string(),
             request: asked.request.clone(),
             attempt: asked.attempt,
-            body: body_for(binding, agent, messages, output),
-            binding: binding.clone(),
-            held,
+            ways: inner.ways(session.cloud, binding),
+            agent: agent.clone(),
+            messages,
+            output,
             actions: asked.actions,
             until: Instant::now() + Duration::from_secs(asked.seconds as u64).min(until(run.deadline_ms.min(session.expires_ms))),
-            price: price.clone(),
         };
+        // What the first model there is room for could cost is held from now on; where there is room for none, it is not asked.
+        let mut why = None;
+        let held = call.ways.iter().find_map(|way| inner.room_for(way, session, id, &call.request, call.tokens()).map_err(|e| why.get_or_insert(e).clone()).ok());
+        let (_, held) = held.ok_or_else(|| for_app(why.unwrap_or_else(|| Refusal::conflict("model_unavailable", ""))))?;
+        let run = inner.runs.get_mut(id).ok_or_else(|| Refusal::missing("run"))?;
         run.add(Record::Asked {
             request: asked.request.clone(), attempt: asked.attempt, step: asked.step, agent: agent.id.clone(), session: session.id.clone(), state_version: asked.state_version,
-            hash: asked.hash, held, price_version: price.map(|p| p.version), private: asked.private, events: asked.events, told: asked.told,
+            hash: asked.hash, held, private: asked.private, events: asked.events, told: asked.told,
         }).map_err(Refusal::not_kept)?;
         let (core, ai) = (self.clone(), ai.clone());
         let task = tokio::spawn(async move { core.work(&ai, call).await });
@@ -334,8 +338,7 @@ impl Core {
         let began = Instant::now();
         let came = tokio::time::timeout_at(call.until.into(), self.ask_model(ai, &call)).await;
         let mut came = came.unwrap_or_else(|_| {
-            let sent = self.lock().runs.get(&call.run).and_then(|r| r.decision(&call.request)).is_some_and(|d| d.status == Status::Running);
-            let held = if sent { call.held } else { 0 };
+            let held = self.lock().runs.get(&call.run).and_then(|r| r.decision(&call.request)).filter(|d| d.status == Status::Running).map_or(0, |d| d.held);
             Came { what: Err(("timeout", "it was not answered in time".into())), ended: Ended { held, ..Ended::default() } }
         });
         came.ended.latency_ms = began.elapsed().as_millis() as u64;
@@ -360,79 +363,104 @@ impl Core {
         self.changed.notify_waiters();
     }
 
+    /// Put the question to the models it may go to, one after another, until one takes it.
     async fn ask_model(&self, ai: &AiState, call: &Call) -> Came {
-        let free = |code, message: String| Came { what: Err((code, message)), ended: Ended::default() };
-        let (lane, at_once) = match call.binding.destination.is_cloud() {
-            true => (call.binding.provider.as_str(), CLOUD_AT_ONCE),
-            // (one computer's models share its memory, whichever program runs them)
-            false if call.binding.destination.is_here() => ("this computer", 1),
-            false => (call.binding.base_url.as_str(), 1),
-        };
-        let _turn = self.lanes.enter(lane, at_once, &call.run).await;
-        let told = loop {
-            let provider = match still_bound(ai, &call.binding).await {
-                Ok(provider) => provider,
-                Err(why) => return free("model_unavailable", why),
-            };
-            {
-                let mut inner = self.lock();
-                let Some(run) = inner.runs.get_mut(&call.run) else { return free("cancelled", "the run is gone".into()) };
-                if run.decision(&call.request).is_some_and(|d| d.status == Status::Queued) {
-                    if let Err(e) = run.add(Record::Sent { request: call.request.clone() }) {
-                        return free("not_kept", format!("OAIY could not write its record of this, so nothing was sent: {e}"));
+        let mut passed: Vec<String> = Vec::new();
+        for (i, way) in call.ways.iter().enumerate() {
+            let last = i + 1 == call.ways.len();
+            let mut came = self.ask_one(ai, call, way, last).await;
+            match &mut came.what {
+                Err((code, why)) if NOT_TAKEN.contains(code) && came.ended.held == 0 && came.ended.charged == 0 => {
+                    passed.push(why.clone());
+                    if last {
+                        *why = passed.join("; ");
+                        return came;
+                    }
+                    let record = Record::Passed { request: call.request.clone(), model: way.name().to_string(), why: why.clone() };
+                    match self.lock().runs.get_mut(&call.run).filter(|run| run.wants(&call.request, call.attempt)).map(|run| run.add(record)) {
+                        Some(Ok(())) => {}
+                        Some(Err(e)) => return not_written(e),
+                        None => return stopped(),
                     }
                 }
+                _ => return came,
             }
+        }
+        free("model_unavailable", "OAIY has no model for this".into())
+    }
+
+    /// Put it to one model. `last` is whether there is no other after it.
+    async fn ask_one(&self, ai: &AiState, call: &Call, way: &Way, last: bool) -> Came {
+        let (lane, at_once) = match &way.destination {
+            Destination::Cloud { .. } => (way.provider.as_str(), CLOUD_AT_ONCE),
+            // (one computer's models share its memory, whichever program runs them)
+            place if place.is_here() => ("this computer", 1),
+            _ => (way.base_url.as_str(), 1),
+        };
+        let _turn = self.lanes.enter(lane, at_once, &call.run).await;
+        let mut sent: Option<(Way, Option<Price>, u64)> = None;
+        let (told, (way, price, held)) = loop {
+            let (provider, model) = match look_up(ai, way).await {
+                Ok(found) => found,
+                Err(why) => return free("model_unavailable", why),
+            };
+            // (asked again after a call had the engine, it is the model the engine has by now)
+            let to = match &sent {
+                Some(to) if to.0.model == model => to.clone(),
+                _ => match self.leaves(call, Way { model, ..way.clone() }) {
+                    Ok(to) => sent.insert(to).clone(),
+                    Err(came) => return came,
+                },
+            };
+            let body = body_for(&to.0, &call.agent, &call.messages, call.output);
             // (a company is reached as OAIY reaches it for everything else, through the computer's proxy where it has one)
-            match chat_told(&provider, call.body.clone(), MAX_RESPONSE_BYTES, !call.binding.destination.is_cloud(), false).await {
-                // A live call has the engine: this waits for it, as long as it has.
-                Err(ChatFailure::Refused { status: 503, .. }) if call.binding.is_engine() => tokio::time::sleep(BUSY_PAUSE).await,
-                other => break other,
+            match chat_told(&provider, body, MAX_RESPONSE_BYTES, !way.destination.is_cloud(), false).await {
+                // A live call has the engine: the next model takes this, or it waits for the engine as long as it has.
+                Err(ChatFailure::Refused { status: 503, .. }) if way.is_engine() => match last {
+                    true => tokio::time::sleep(BUSY_PAUSE).await,
+                    false => return free("busy", "OAIY's engine is taken by something that comes first, such as a call".into()),
+                },
+                other => break (other, to),
             }
         };
-        let held = Ended { held: call.held, ..Ended::default() };
+        let kept = Ended { held, ..Ended::default() };
         match told {
             // What a provider says of a failure stays out of what is told and kept: it can hold its address, part of its key,
             // or the question itself, private events and all.
-            Err(ChatFailure::NotSent(_)) => free("provider_unreachable", format!("{} could not be reached", call.binding.provider_name)),
-            // (a request a provider turns down costs nothing; one it fell over may have)
-            Err(ChatFailure::Refused { status, .. }) if status < 500 => free("provider_refused", turned_down(&call.binding, status)),
-            Err(ChatFailure::Refused { status, .. }) => Came { what: Err(("provider_failed", format!("{} failed to answer (HTTP {status})", call.binding.provider_name))), ended: held },
-            Err(ChatFailure::Unknown(_)) => Came { what: Err(("answer_lost", format!("no whole answer came from {}", call.binding.provider_name))), ended: held },
+            Err(ChatFailure::NotSent(_)) => free("provider_unreachable", format!("{} could not be reached", way.provider_name)),
+            // (a request a provider turns down costs nothing; one it fell over, or gave up on half way, may have)
+            Err(ChatFailure::Refused { status, .. }) if status < 500 && status != 408 => free("provider_refused", turned_down(&way, status)),
+            Err(ChatFailure::Refused { status, .. }) => Came { what: Err(("provider_failed", format!("{} failed to answer (HTTP {status})", way.provider_name))), ended: kept },
+            Err(ChatFailure::Unknown(_)) => Came { what: Err(("answer_lost", format!("no whole answer came from {}", way.provider_name))), ended: kept },
             Ok(told) => {
                 let model = told.answer.get("model").and_then(Value::as_str).map(|m| m.chars().take(256).collect::<String>());
-                let charged = call.price.as_ref().zip(told.usage).map(|(p, (input, output))| p.cost(input, output));
+                let charged = price.as_ref().zip(told.usage).map(|(p, (input, output))| p.cost(input, output));
                 let ended = Ended {
                     model: model.clone(),
                     usage: told.usage.map(|(input_tokens, output_tokens)| Usage { input_tokens, output_tokens }),
                     charged: charged.unwrap_or(0),
-                    held: if charged.is_some() { 0 } else { call.held },
+                    held: if charged.is_some() { 0 } else { held },
                     latency_ms: 0,
                 };
-                Came { what: self.read(call, &told.answer, model.as_deref()), ended }
+                Came { what: read(call, &way, &told.answer, model.as_deref()), ended }
             }
         }
     }
 
-    /// The decision in an answer: from the model that was asked, whole, and one of the actions it could choose.
-    fn read(&self, call: &Call, answer: &Value, model: Option<&str>) -> Result<(String, Map<String, Value>), (&'static str, String)> {
-        match model {
-            None => return Err(("model_unreported", format!("{} does not say which model answered, so it cannot be told from another", call.binding.provider_name))),
-            Some(m) if !is_same_model(&call.binding.model, m) => return Err(("model_mismatch", format!("{} was asked and {m} answered", call.binding.model))),
-            _ => {}
+    /// The question leaves for `way`, if there is still room for what that may cost: written down before it goes.
+    fn leaves(&self, call: &Call, way: Way) -> Result<(Way, Option<Price>, u64), Came> {
+        let mut inner = self.lock();
+        // It may have waited its turn while it was stopped, its app was put out, or the owner took that company's model away.
+        let session = inner.sessions.iter().find(|s| s.id == call.session.id && s.live(now_ms()));
+        let Some(session) = session.filter(|_| inner.runs.get(&call.run).is_some_and(|r| r.wants(&call.request, call.attempt))) else { return Err(stopped()) };
+        let given = |a: &Binding| inner.ways(session.cloud, a).iter().any(|w| w.provider == way.provider && w.model == way.model);
+        if way.destination.is_cloud() && !session.agent(&call.agent.id).is_some_and(given) {
+            return Err(free("model_unavailable", format!("{} may not be asked for this app any more", way.name())));
         }
-        let choice = answer.pointer("/choices/0").unwrap_or(&Value::Null);
-        let text = choice.pointer("/message/content").and_then(Value::as_str).unwrap_or("");
-        match choice.get("finish_reason").and_then(Value::as_str) {
-            Some("length") => return Err(("output_too_large", "the answer was cut off at its outputLimit (a model's thinking counts towards it)".into())),
-            Some("content_filter") => return Err(("refused_by_model", "the model would not answer this".into())),
-            _ => {}
-        }
-        match &call.actions {
-            Some(actions) => read_reply(text, actions).map_err(|why| ("invalid_reply", why)),
-            None if text.is_empty() => Err(("invalid_reply", "the answer holds no text".into())),
-            None => Ok(("reply".into(), Map::from_iter([("text".to_string(), json!(text))]))),
-        }
+        let (price, held) = inner.room_for(&way, &call.session, &call.run, &call.request, call.tokens()).map_err(|e| free(e.code, e.message))?;
+        let run = inner.runs.get_mut(&call.run).ok_or_else(stopped)?;
+        run.add(Record::Sent { request: call.request.clone(), way: way.clone(), held, price_version: price.as_ref().map(|p| p.version) }).map_err(not_written)?;
+        Ok((way, price, held))
     }
 
     /// The decision as it stands once it is no longer under way, or after `wait`.
@@ -473,9 +501,11 @@ impl Core {
             let spent = inner.spent_by(&s.id);
             let mut runs: Vec<&Run> = inner.runs.values().filter(|r| r.session == s.id).collect();
             runs.sort_by_key(|r| std::cmp::Reverse(r.opened_ms));
-            let uncertain: Vec<Value> = runs.iter().flat_map(|r| r.decisions.iter().filter(|d| d.uncertain()).map(|d| json!({ "runId": r.id, "requestId": d.request, "agentId": d.agent, "heldUsd": usd(d.held) }))).collect();
+            let uncertain: Vec<Value> = inner.runs.values().flat_map(|r| r.uncertain(&s.id).map(move |d| json!({ "runId": r.id, "requestId": d.request, "agentId": d.agent, "heldUsd": usd(d.held) }))).collect();
+            let last = |agent: &str| runs.iter().flat_map(|r| r.decisions.iter().rev()).filter(|d| d.agent == agent).find_map(|d| d.answered_by());
+            let agents: Vec<Value> = s.agents.iter().map(|a| shown_to_owner(a, last(&a.agent))).collect();
             json!({
-                "id": s.id, "app": s.app, "from": s.from, "agents": s.agents, "live": s.live(now), "createdAtMs": s.created_ms, "expiresAtMs": s.expires_ms, "endedAtMs": s.ended_ms,
+                "id": s.id, "app": s.app, "from": s.from, "agents": agents, "cloud": s.cloud, "live": s.live(now), "createdAtMs": s.created_ms, "expiresAtMs": s.expires_ms, "endedAtMs": s.ended_ms,
                 "ceilingUsd": usd(s.ceiling), "spentUsd": usd(spent.charged), "heldUsd": usd(spent.held), "uncertain": uncertain,
                 "runs": runs.iter().map(|r| json!({ "id": r.id, "chat": r.open_id == CHAT_STEP, "open": r.open(now), "openedAtMs": r.opened_ms, "decisions": r.decisions.len() })).collect::<Vec<_>>(),
             })
@@ -483,11 +513,14 @@ impl Core {
         let prices: Vec<Value> = inner.prices.iter().map(|p| json!({
             "provider": p.provider, "model": p.model, "inputUsd": p.input as f64 / 1e6, "outputUsd": p.output as f64 / 1e6, "version": p.version, "setAtMs": p.set_ms,
         })).collect();
-        json!({ "requests": requests, "sessions": sessions, "prices": prices })
+        json!({ "requests": requests, "sessions": sessions, "prices": prices, "routes": inner.orders() })
     }
 
     pub(super) fn owner_run(&self, id: &str) -> Answer<Value> {
-        self.lock().runs.get(id).map(Run::for_owner).ok_or_else(|| Refusal::missing("run"))
+        let inner = self.lock();
+        let run = inner.runs.get(id).ok_or_else(|| Refusal::missing("run"))?;
+        let own = inner.sessions.iter().any(|s| s.id == run.session && s.from == super::asks::From::Own);
+        Ok(run.for_owner(own))
     }
 
     pub(super) fn delete_run(&self, id: &str) -> Answer<()> {
@@ -523,22 +556,20 @@ impl Core {
         run.add(Record::Settled { request: request.into(), charged: if charged { held } else { 0 } }).map_err(Refusal::not_kept)
     }
 
-    /// Which models may be given to an agent now, for the approval: the engine's, and each provider that can take part.
+    /// The models that can be put in an order or given to an agent: the engine's, and each provider that can take part.
     pub(super) async fn choices(&self, ai: &AiState) -> Vec<Value> {
-        use super::binding::Destination;
-        let mut choices = Vec::new();
-        match crate::ai::routes::engine_discovery(ai).await {
-            Ok((_, discovery)) => {
-                let model = crate::ai::routes::chosen_model(&discovery);
-                let why = look_up(ai, crate::ai::routes::ENGINE_PROVIDER_ID, &model).await.err();
-                choices.push(json!({ "provider": crate::ai::routes::ENGINE_PROVIDER_ID, "name": "OAIY engine", "model": model, "destination": Destination::Engine, "available": why.is_none(), "why": why }));
-            }
-            Err(why) => choices.push(json!({ "provider": crate::ai::routes::ENGINE_PROVIDER_ID, "name": "OAIY engine", "model": null, "destination": Destination::Engine, "available": false, "why": why })),
-        }
+        let engine = engine_way();
+        let (model, why) = match look_up(ai, &engine).await {
+            Ok((_, model)) => (Some(model), None),
+            Err(why) => (None, Some(why)),
+        };
+        let mut choices = vec![json!({ "provider": engine.provider, "name": engine.provider_name, "model": model, "destination": engine.destination, "available": why.is_none(), "why": why })];
         let stored = ai.providers.lock().unwrap_or_else(|e| e.into_inner()).list();
         for p in stored.into_iter().filter(|p| p.capabilities.is_empty() || p.capabilities.contains(&crate::ai::providers::Capability::Chat)) {
-            let why = look_up(ai, &p.id, p.model.as_deref().unwrap_or("")).await.err();
-            choices.push(json!({ "provider": p.id, "name": p.name, "model": p.model, "destination": Destination::of(&p.base_url), "available": why.is_none(), "why": why }));
+            let destination = Destination::of(&p.base_url);
+            let way = Way { provider: p.id, provider_name: p.name, model: p.model.unwrap_or_default(), base_url: p.base_url, destination };
+            let why = look_up(ai, &way).await.err();
+            choices.push(json!({ "provider": way.provider, "name": way.provider_name, "model": way.model, "destination": way.destination, "available": why.is_none(), "why": why }));
         }
         choices
     }
@@ -566,9 +597,48 @@ fn until(ms: i64) -> Duration {
     Duration::from_millis(u64::try_from(ms - now_ms()).unwrap_or(0))
 }
 
-/// What a provider said of a failure, short enough to pass on.
+fn free(code: &'static str, message: String) -> Came {
+    Came { what: Err((code, message)), ended: Ended::default() }
+}
+fn stopped() -> Came {
+    free("cancelled", "it was stopped before it was sent".into())
+}
+/// A refusal as an app is told of it: without the owner's models and providers.
+fn for_app(e: Refusal) -> Refusal {
+    Refusal { message: to_app(e.code, false).map_or(e.message, String::from), ..e }
+}
+/// What `q` puts to its agent, and the most that may answer.
+pub(super) fn framed(session: &Session, run: &Run, agent: &Agent, binding: &Binding, q: &Question, told: &super::decision::Told) -> (Vec<Value>, u32) {
+    let messages = messages(&session.app.name, &binding.label, &agent.instructions, &run.turns(&q.agent_id, &q.request_id), told, &q.allowed_actions, agent.history_limit.unwrap_or(USUAL_HISTORY));
+    (messages, q.output_limit.or(agent.output_limit).unwrap_or(USUAL_OUTPUT_TOKENS))
+}
+fn not_written(e: std::io::Error) -> Came {
+    free("not_kept", format!("OAIY could not write its record of this, so nothing was sent: {e}"))
+}
+
+/// The decision in an answer: from the model that was asked, whole, and one of the actions it could choose.
+fn read(call: &Call, way: &Way, answer: &Value, model: Option<&str>) -> Result<(String, Map<String, Value>), (&'static str, String)> {
+    match model {
+        None => return Err(("model_unreported", format!("{} does not say which model answered, so it cannot be told from another", way.provider_name))),
+        Some(m) if !is_same_model(&way.model, m) => return Err(("model_mismatch", format!("{} was asked and {m} answered", way.model))),
+        _ => {}
+    }
+    let choice = answer.pointer("/choices/0").unwrap_or(&Value::Null);
+    let text = choice.pointer("/message/content").and_then(Value::as_str).unwrap_or("");
+    match choice.get("finish_reason").and_then(Value::as_str) {
+        Some("length") => return Err(("output_too_large", "the answer was cut off at its outputLimit (a model's thinking counts towards it)".into())),
+        Some("content_filter") => return Err(("refused_by_model", "the model would not answer this".into())),
+        _ => {}
+    }
+    match &call.actions {
+        Some(actions) => read_reply(text, actions).map_err(|why| ("invalid_reply", why)),
+        None if text.is_empty() => Err(("invalid_reply", "the answer holds no text".into())),
+        None => Ok(("reply".into(), Map::from_iter([("text".to_string(), json!(text))]))),
+    }
+}
+
 /// Why a provider would not take a question, by its status alone.
-fn turned_down(binding: &Binding, status: u16) -> String {
+fn turned_down(way: &Way, status: u16) -> String {
     let why = match status {
         401 | 403 => "its key was not accepted, or may not use this model",
         402 => "its account has no credit",
@@ -577,18 +647,18 @@ fn turned_down(binding: &Binding, status: u16) -> String {
         429 => "too many requests, or its account is out of credit",
         _ => "it did not accept the question",
     };
-    format!("{} turned {} down (HTTP {status}): {why}", binding.provider_name, binding.model)
+    format!("{} turned {} down (HTTP {status}): {why}", way.provider_name, way.model)
 }
 
 /// What is sent: the model by its exact name, the messages, and the most it may answer. No tools, no search, nothing that is
 /// charged beside the tokens.
-fn body_for(binding: &Binding, agent: &Agent, messages: Vec<Value>, output: u32) -> Value {
+fn body_for(way: &Way, agent: &Agent, messages: &[Value], output: u32) -> Value {
     // (OpenAI's own service refuses the older name of the limit for the models that think)
-    let limit = match binding.base_url.contains("://api.openai.com") {
+    let limit = match way.base_url.contains("://api.openai.com") {
         true => "max_completion_tokens",
         false => "max_tokens",
     };
-    let mut body = json!({ "model": binding.model, "messages": messages, limit: output });
+    let mut body = json!({ "model": way.model, "messages": messages, limit: output });
     if let Some(t) = agent.temperature {
         body["temperature"] = json!(t);
     }
@@ -596,7 +666,7 @@ fn body_for(binding: &Binding, agent: &Agent, messages: Vec<Value>, output: u32)
         body["top_p"] = json!(p);
     }
     // (the engine's models think at length unless told not to, and a decision's limit is short)
-    if let Some(reasoning) = agent.reasoning.as_deref().or(binding.is_engine().then_some("none")) {
+    if let Some(reasoning) = agent.reasoning.as_deref().or(way.is_engine().then_some("none")) {
         body["reasoning_effort"] = json!(reasoning);
     }
     body

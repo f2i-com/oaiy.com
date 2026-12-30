@@ -24,6 +24,7 @@ bridge/ledger.jsonl	runs
 bridge/deadletters.jsonl	excluded
 orchestration/sessions.json	excluded
 orchestration/prices.json	excluded
+orchestration/routes.json	excluded
 orchestration/runs/run_0123456789abcdef0123456789abcdef.jsonl	excluded
 bridge/pairings.json	excluded
 ai/providers.json	runs

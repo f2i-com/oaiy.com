@@ -34,12 +34,12 @@ export async function standIn(seconds = 120) {
     asOwner,
     asked: async () => (await fetch(`${at.origin}/stand-in/asked`)).json(),
     stopModels: () => fetch(`${at.origin}/stand-in/stop-models`, { method: 'POST' }),
-    /** Let in whoever waits with `code`: `hosted` names the agents that get the company's model, the others get the engine's. */
+    /** Let in whoever waits with `code`: `hosted` names the agents fixed to the company's model; OAIY routes the others. */
     async letIn(code, hosted = [], ceilingUsd = 1) {
       if (hosted.length) await asOwner('POST', '/prices', { provider: at.company, model: at.hosted, inputUsd: 1, outputUsd: 2 });
       const ask = (await asOwner('GET', '')).requests.find((r) => r.code === code);
-      const agents = Object.fromEntries(ask.agents.map((a) => [a.id, hosted.includes(a.id) ? { provider: at.company, model: at.hosted } : { provider: 'oaiy-engine', model: at.local }]));
-      await asOwner('POST', `/requests/${ask.id}/approve`, { agents, ceilingUsd, hours: 1 });
+      const agents = Object.fromEntries(hosted.map((id) => [id, { provider: at.company, model: at.hosted }]));
+      await asOwner('POST', `/requests/${ask.id}/approve`, { routing: { agents, cloud: false }, ceilingUsd, hours: 1 });
       return ask;
     },
     stop: () => child.kill(),

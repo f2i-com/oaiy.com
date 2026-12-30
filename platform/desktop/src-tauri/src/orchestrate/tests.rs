@@ -204,7 +204,7 @@ impl World {
     }
 
     async fn let_in(&self, ask: &str, agents: Value, ceiling: f64) -> Client {
-        let (status, said) = self.owner("POST", &format!("/api/ai/orchestration/requests/{ask}/approve"), json!({ "agents": agents, "ceilingUsd": ceiling, "hours": 1 })).await;
+        let (status, said) = self.owner("POST", &format!("/api/ai/orchestration/requests/{ask}/approve"), approval(agents, false, ceiling)).await;
         assert_eq!(status, 204, "{said}");
         let (_, said) = send(&self.app, "GET", &format!("/api/orchestration/requests/{ask}"), None, Some(PAGE), Value::Null).await;
         assert_eq!(said["status"], "approved");
@@ -224,6 +224,11 @@ impl World {
         let core = Core::open(&self.dir.0);
         (crate::http::listener_for_tests(router_over(core.clone(), self.ai.clone(), true), OWNER, None), core)
     }
+}
+
+/// The owner's yes: `agents` fixed to a model each, the others OAIY's to route, to a company too where `cloud` says so.
+fn approval(agents: Value, cloud: bool, ceiling: f64) -> Value {
+    json!({ "routing": { "agents": agents, "cloud": cloud }, "ceilingUsd": ceiling, "hours": 1 })
 }
 
 fn engine_agent() -> Value {
@@ -281,15 +286,25 @@ fn play(state: &mut Vec<String>, agent: &str, action: &str, arguments: &Value) -
 async fn two_agents_decide_at_once_on_two_models_and_the_game_replays_with_both_switched_off() {
     let w = world().await;
     let slow = Duration::from_millis(300);
-    w.engine.answers(move |_| says(LOCAL, r#"{"action":"hit","arguments":{"target":"left","force":2}}"#).after(slow));
-    w.cloud.answers(move |_| says("big-hosted-2026-08-01", "```json\n{\"action\":\"hit\",\"arguments\":{\"target\":\"right\"}}\n```").after(slow));
+    let came: Arc<Mutex<Vec<Instant>>> = Arc::default();
+    let (to_engine, to_cloud) = (came.clone(), came.clone());
+    w.engine.answers(move |_| {
+        to_engine.lock().unwrap().push(Instant::now());
+        says(LOCAL, r#"{"action":"hit","arguments":{"target":"left","force":2}}"#).after(slow)
+    });
+    w.cloud.answers(move |_| {
+        to_cloud.lock().unwrap().push(Instant::now());
+        says("big-hosted-2026-08-01", "```json\n{\"action\":\"hit\",\"arguments\":{\"target\":\"right\"}}\n```").after(slow)
+    });
     let app = w.duel(1.0).await;
     let run = app.opens().await;
     let (mut state, mut version) = (Vec::new(), 0);
     for step in ["one", "two"] {
-        let began = Instant::now();
+        came.lock().unwrap().clear();
         let ((_, red), (_, blue)) = tokio::join!(app.decide(&run, question(step, "red", version)), app.decide(&run, question(step, "blue", version)));
-        assert!(began.elapsed() < slow * 2, "the two were not asked at once: {:?}", began.elapsed());
+        // (one after the other, the second comes no sooner than the first is answered)
+        let came = came.lock().unwrap().clone();
+        assert!(came.len() == 2 && came[1] - came[0] < slow, "the two were not asked at once: {came:?}");
         // Each was answered by the model it has, and says so.
         assert_eq!((red["status"].as_str(), red["model"]["answered"].as_str(), red["settlement"].as_str()), (Some("decided"), Some(LOCAL), Some("free")), "{red}");
         assert_eq!((blue["status"].as_str(), blue["model"]["answered"].as_str(), blue["settlement"].as_str()), (Some("decided"), Some("big-hosted-2026-08-01"), Some("settled")), "{blue}");
@@ -457,7 +472,7 @@ async fn the_agent_in_a_paired_page_asks_for_its_app_and_lets_nobody_in() {
     let id = said["requestId"].as_str().unwrap();
     assert_eq!(w.core.overview()["requests"][0]["from"], json!({ "kind": "preview", "origin": PAGE, "project": "My game" }));
     for token in [&agent, &other] {
-        let yes = json!({ "agents": { "red": engine_agent(), "blue": engine_agent() }, "ceilingUsd": 0, "hours": 1 });
+        let yes = approval(json!({ "red": engine_agent(), "blue": engine_agent() }), false, 0.0);
         assert_eq!(send(&app, "POST", &format!("/api/ai/orchestration/requests/{id}/approve"), Some(token), Some(PAGE), yes).await.0, 403);
         assert_eq!(send(&app, "POST", "/api/ai/orchestration/prices", Some(token), Some(PAGE), json!({ "provider": "company", "model": HOSTED, "inputUsd": 0, "outputUsd": 0 })).await.0, 403);
     }
@@ -672,7 +687,7 @@ async fn a_question_asked_again_under_a_newer_session_leaves_what_it_cost_where_
 async fn a_model_its_provider_does_not_have_is_given_to_no_agent() {
     let w = world().await;
     w.price(HOSTED, 1.0, 2.0).await;
-    let both = json!({ "agents": { "red": engine_agent(), "blue": company_agent() }, "ceilingUsd": 1.0, "hours": 1 });
+    let both = approval(json!({ "red": engine_agent(), "blue": company_agent() }), false, 1.0);
     let approve = |ask: String| w.owner("POST", Box::leak(format!("/api/ai/orchestration/requests/{ask}/approve").into_boxed_str()), both.clone());
     let ask = w.asks(two_agents()).await;
     *w.cloud.lists.lock().unwrap() = Some(vec!["big", "big-hosted-mini", "other/small"]);
@@ -701,8 +716,13 @@ async fn a_providers_own_words_for_a_failure_are_neither_told_nor_kept() {
     for (i, status) in [400, 401, 429, 500].into_iter().enumerate() {
         w.cloud.answers(move |body| Reply { status, body: json!({ "error": { "message": format!("sk-12...89 may not ask {body}") } }), after: Duration::ZERO });
         let (_, d) = app.decide(&run, with(question(&format!("s{i}"), "blue", 0), json!({ "visibleEvents": secret }))).await;
-        assert!(d["error"]["message"].as_str().unwrap().contains(&format!("A company")) && d.to_string().contains(&status.to_string()), "{d}");
-        assert!(!d.to_string().contains("private-phrase") && !d.to_string().contains("sk-12"), "{d}");
+        let (_, seen) = w.owner("GET", &format!("/api/ai/orchestration/runs/{run}"), Value::Null).await;
+        let why = seen["decisions"][i]["error"]["message"].as_str().unwrap();
+        assert!(why.contains("A company") && why.contains(&status.to_string()), "{seen}");
+        assert!(!d.to_string().contains("A company"), "whose model it was is its owner's to know: {d}");
+        for told in [&d, &seen] {
+            assert!(!told.to_string().contains("private-phrase") && !told.to_string().contains("sk-12"), "{told}");
+        }
     }
     w.cloud.server.abort();
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -834,7 +854,7 @@ async fn a_run_on_this_computers_models_never_calls_a_company() {
     let ask = w.asks(with(two_agents(), json!({ "agents": [{ "id": "red", "wants": { "where": "local" } }, { "id": "blue" }] }))).await;
     w.price(HOSTED, 1.0, 2.0).await;
     let approve = format!("/api/ai/orchestration/requests/{ask}/approve");
-    let (status, said) = w.owner("POST", &approve, json!({ "agents": { "red": company_agent(), "blue": engine_agent() }, "ceilingUsd": 1.0, "hours": 1 })).await;
+    let (status, said) = w.owner("POST", &approve, approval(json!({ "red": company_agent(), "blue": engine_agent() }), true, 1.0)).await;
     assert_eq!((status, code(&said)), (409, "not_local"), "{said}");
     let app = w.let_in(&ask, json!({ "red": engine_agent(), "blue": engine_agent() }), 1.0).await;
     let run = app.opens().await;
@@ -846,6 +866,309 @@ async fn a_run_on_this_computers_models_never_calls_a_company() {
     let (_, d) = app.decide(&run, question("one", "blue", 0)).await;
     assert_eq!(code(&d), "model_unavailable", "{d}");
     assert_eq!(w.cloud.count(), 0);
+}
+
+/// The owner's order for `work`.
+async fn order(w: &World, work: &str, models: Value) -> (u16, Value) {
+    w.owner("POST", "/api/ai/orchestration/routes", json!({ "work": work, "models": models })).await
+}
+
+/// The app says what the work is; which model does it is OAIY's to say, question by question.
+#[tokio::test]
+async fn a_question_goes_to_the_first_model_in_the_owners_order_that_takes_it() {
+    let w = world().await;
+    let (status, said) = order(&w, "everyday", json!([company_agent(), engine_agent()])).await;
+    assert_eq!((status, code(&said)), (409, "price_missing"), "{said}");
+    w.price(HOSTED, 1.0, 2.0).await;
+    assert_eq!(order(&w, "everyday", json!([company_agent(), engine_agent()])).await.0, 204);
+    let ask = w.asks(two_agents()).await;
+    assert_eq!(w.owner("POST", &format!("/api/ai/orchestration/requests/{ask}/approve"), approval(json!({}), true, 1.0)).await.0, 204);
+    let (_, said) = send(&w.app, "GET", &format!("/api/orchestration/requests/{ask}"), None, Some(PAGE), Value::Null).await;
+    let app = Client { app: w.app.clone(), token: said["token"].as_str().unwrap().into(), origin: Some(PAGE) };
+    let run = app.opens().await;
+    let answered = |d: &Value| (d["status"].as_str().unwrap().to_string(), d["model"]["answered"].as_str().unwrap_or("").to_string(), d["model"]["where"].as_str().unwrap_or("").to_string());
+    let by = |status: &str, model: &str, place: &str| (status.to_string(), model.to_string(), place.to_string());
+    let (_, d) = app.decide(&run, question("one", "blue", 0)).await;
+    assert_eq!(answered(&d), by("decided", HOSTED, "cloud"), "{d}");
+    // Turned down there, which costs nothing, it goes to the next; and the owner is told why.
+    w.cloud.answers(|_| Reply { status: 429, body: json!({ "error": "slow down" }), after: Duration::ZERO });
+    let (_, d) = app.decide(&run, question("two", "blue", 0)).await;
+    assert_eq!((answered(&d), d["settlement"].as_str(), d["heldUsd"].as_f64()), (by("decided", LOCAL, "local"), Some("free"), Some(0.0)), "{d}");
+    let (_, seen) = w.owner("GET", &format!("/api/ai/orchestration/runs/{run}"), Value::Null).await;
+    assert_eq!((seen["decisions"][1]["passed"][0]["model"].as_str(), seen["decisions"][1]["provider"].as_str()), (Some(HOSTED), Some("OAIY engine")), "{seen}");
+    // One it may have been charged for is not put to another model behind the owner's back.
+    w.cloud.answers(|_| Reply { status: 502, body: json!({}), after: Duration::ZERO });
+    let (_, d) = app.decide(&run, question("three", "blue", 0)).await;
+    assert_eq!((code(&d), d["settlement"].as_str(), w.engine.count()), ("provider_failed", Some("uncertain"), 1), "{d}");
+    // The order is changed: the next question goes by it, with nothing asked of the app or its owner again.
+    w.cloud.answers(|_| says(HOSTED, r#"{"action":"wait"}"#));
+    assert_eq!(order(&w, "everyday", json!([engine_agent(), company_agent()])).await.0, 204);
+    let (_, d) = app.decide(&run, question("four", "blue", 0)).await;
+    assert_eq!(answered(&d), by("decided", LOCAL, "local"), "{d}");
+    // A call has the engine: the company takes the question rather than leaving it to wait.
+    w.engine.answers(|_| Reply { status: 503, body: json!({ "error": { "code": "busy" } }), after: Duration::ZERO });
+    let (_, d) = app.decide(&run, question("five", "blue", 0)).await;
+    assert_eq!((answered(&d), d["costUsd"].as_f64()), (by("decided", HOSTED, "cloud"), Some(0.00012)), "{d}");
+    // Neither takes it: its owner sees what each of them said, and the app only that nothing could.
+    w.cloud.server.abort();
+    w.engine.server.abort();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (_, d) = app.decide(&run, question("six", "blue", 0)).await;
+    assert!(d["heldUsd"] == json!(0.0) && d["error"]["message"].as_str().unwrap().starts_with("OAIY has no model that can take this now"), "{d}");
+    let (_, seen) = w.owner("GET", &format!("/api/ai/orchestration/runs/{run}"), Value::Null).await;
+    let why = seen["decisions"][5]["error"]["message"].as_str().unwrap();
+    assert!(why.contains("A company could not be reached") && why.contains("; "), "{seen}");
+    // Neither the owner's providers, nor where anything is, nor a model that did not answer is in anything the app can see.
+    let all = app.is(&run).await.to_string();
+    assert!(!all.contains("A company") && !all.contains("127.0.0.1") && !all.contains("OAIY engine"), "{all}");
+    // Kept as it was: read again, the record says the same.
+    let (router, core) = w.restarted();
+    assert_eq!(core.overview()["routes"], w.core.overview()["routes"]);
+    let again = Client { app: router, ..app.clone() }.is(&run).await;
+    assert_eq!(again["decisions"], app.is(&run).await["decisions"]);
+}
+
+#[tokio::test]
+async fn an_order_never_reaches_past_what_the_app_was_approved_for() {
+    let w = world().await;
+    w.price(HOSTED, 1.0, 2.0).await;
+    // Careful work goes to a company first, everyday work stays here, and quick work goes the way everyday work does.
+    assert_eq!(order(&w, "careful", json!([company_agent(), engine_agent()])).await.0, 204);
+    let agents = json!([{ "id": "red", "wants": { "work": "careful", "where": "local" } }, { "id": "blue", "wants": { "work": "careful" } }, { "id": "green", "wants": { "work": "quick" } }]);
+    let asks = || w.asks(with(two_agents(), json!({ "agents": agents })));
+    let enter = |ask: String, cloud: bool, ceiling: f64| {
+        let w = &w;
+        async move {
+            let (status, said) = w.owner("POST", &format!("/api/ai/orchestration/requests/{ask}/approve"), approval(json!({}), cloud, ceiling)).await;
+            assert_eq!(status, 204, "{said}");
+            let (_, said) = send(&w.app, "GET", &format!("/api/orchestration/requests/{ask}"), None, Some(PAGE), Value::Null).await;
+            Client { app: w.app.clone(), token: said["token"].as_str().unwrap().into(), origin: Some(PAGE) }
+        }
+    };
+    let models = |app: Client| async move {
+        let run = app.open(json!({ "requestId": "g", "appId": "duel", "schemaVersion": 1, "agents": [{ "id": "red" }, { "id": "blue" }, { "id": "green" }] })).await;
+        let mut by = Vec::new();
+        for agent in ["red", "blue", "green"] {
+            let (_, d) = app.decide(&run, question("one", agent, 0)).await;
+            by.push(d["model"]["answered"].as_str().unwrap_or("none").to_string());
+        }
+        by
+    };
+    assert_eq!(models(enter(asks().await, true, 1.0).await).await, [LOCAL, HOSTED, LOCAL]);
+    assert_eq!(models(enter(asks().await, false, 1.0).await).await, [LOCAL, LOCAL, LOCAL], "not let out of this computer");
+    assert_eq!(models(enter(asks().await, true, 0.0001).await).await, [LOCAL, LOCAL, LOCAL], "what is left would not pay for it");
+    assert_eq!(w.cloud.count(), 1);
+    // A company alone in the order: an app that may not be sent there is not let in on a promise nobody can keep.
+    assert_eq!(order(&w, "careful", json!([company_agent()])).await.0, 204);
+    let ask = asks().await;
+    let (status, said) = w.owner("POST", &format!("/api/ai/orchestration/requests/{ask}/approve"), approval(json!({}), true, 1.0)).await;
+    assert_eq!((status, code(&said)), (409, "model_unavailable"), "red has to stay here: {said}");
+
+    // The app has no say in it: it cannot name a model, nor is it told which it would get.
+    for wish in [json!({ "model": HOSTED }), json!({ "provider": "company" }), json!({ "where": "cloud" })] {
+        let named = with(two_agents(), json!({ "agents": [{ "id": "red", "wants": wish }] }));
+        assert_eq!(send(&w.app, "POST", "/api/orchestration/requests", None, Some(PAGE), named).await.0, 400);
+    }
+    assert_eq!(order(&w, "careful", json!([])).await.0, 204);
+    let app = enter(asks().await, false, 1.0).await;
+    let (_, session) = app.call("GET", "/session", Value::Null).await;
+    assert_eq!(session["agents"][0], json!({ "id": "red", "label": "red", "work": "careful", "where": "local" }));
+    assert!(!session.to_string().contains(LOCAL) && !session.to_string().contains(HOSTED), "{session}");
+}
+
+#[tokio::test]
+async fn the_owner_routes_an_app_that_is_let_in_another_way_without_its_asking_again() {
+    let w = world().await;
+    let app = w.duel(1.0).await;
+    let run = app.opens().await;
+    let (_, all) = w.owner("GET", "/api/ai/orchestration?choices=true", Value::Null).await;
+    assert_eq!(all["choices"].as_array().map(Vec::len), Some(2), "{all}");
+    let id = all["sessions"][0]["id"].as_str().unwrap();
+    let path = format!("/api/ai/orchestration/sessions/{id}/routes");
+    let (_, d) = app.decide(&run, question("one", "blue", 0)).await;
+    assert_eq!(d["model"]["answered"], HOSTED);
+    assert_eq!(w.owner("POST", &path, json!({ "agents": { "red": company_agent() } })).await.0, 204);
+    for (agent, model) in [("red", HOSTED), ("blue", LOCAL)] {
+        let (_, d) = app.decide(&run, question("two", agent, 0)).await;
+        assert_eq!(d["model"]["answered"], model, "{d}");
+    }
+    let (_, all) = w.owner("GET", "/api/ai/orchestration", Value::Null).await;
+    let agents = &all["sessions"][0]["agents"];
+    assert_eq!((agents[0]["pinned"]["model"].as_str(), agents[1]["pinned"].is_null(), agents[1]["last"]["model"].as_str()), (Some(HOSTED), true, Some(LOCAL)), "{all}");
+    assert_eq!(code(&w.owner("POST", &path, json!({ "agents": { "green": engine_agent() } })).await.1), "invalid_request");
+
+    // Taken away from the company while five questions wait for it: the four that have left are answered, the fifth stays.
+    w.cloud.answers(|_| says(HOSTED, r#"{"action":"wait","arguments":{}}"#).after(Duration::from_millis(300)));
+    let before = w.cloud.count();
+    let asked = (0..5).map(|n| question(&format!("late-{n}"), "red", 0));
+    let asking = futures_util::future::join_all(asked.map(|q| app.decide(&run, q)));
+    let taken = async {
+        for _ in 0..200 {
+            if w.cloud.count() == before + 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!((w.owner("POST", &path, json!({})).await.0, w.cloud.count()), (204, before + 4));
+    };
+    let (said, _) = tokio::join!(asking, taken);
+    let why = said.iter().filter(|(_, d)| d["status"] == "failed").map(|(_, d)| code(d)).collect::<Vec<_>>();
+    assert_eq!((why, w.cloud.count()), (vec!["model_unavailable"], before + 4), "{said:?}");
+    app.call("POST", "/session/end", json!({})).await;
+    assert_eq!(w.owner("POST", &path, json!({})).await.0, 404, "an app that is out is not routed");
+}
+
+/// To stop using a model, none has to be there to take its place.
+#[tokio::test]
+async fn what_the_owner_takes_away_counts_whether_or_not_another_model_can_take_over() {
+    let w = world().await;
+    w.price(HOSTED, 1.0, 2.0).await;
+    assert_eq!(order(&w, "everyday", json!([company_agent()])).await.0, 204);
+    let ask = w.asks(two_agents()).await;
+    assert_eq!(w.owner("POST", &format!("/api/ai/orchestration/requests/{ask}/approve"), approval(json!({ "red": engine_agent() }), true, 1.0)).await.0, 204);
+    let (_, said) = send(&w.app, "GET", &format!("/api/orchestration/requests/{ask}"), None, Some(PAGE), Value::Null).await;
+    let app = Client { app: w.app.clone(), token: said["token"].as_str().unwrap().into(), origin: Some(PAGE) };
+    let run = app.opens().await;
+    assert_eq!(app.decide(&run, question("one", "blue", 0)).await.1["status"], "decided");
+    // Red's own model is off too, which is no reason to go on sending Blue's questions out.
+    w.engine.server.abort();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (_, all) = w.owner("GET", "/api/ai/orchestration", Value::Null).await;
+    let path = format!("/api/ai/orchestration/sessions/{}/routes", all["sessions"][0]["id"].as_str().unwrap());
+    let (status, said) = w.owner("POST", &path, json!({ "agents": { "red": engine_agent() }, "cloud": false })).await;
+    assert_eq!(status, 204, "{said}");
+    assert_eq!(code(&app.decide(&run, question("two", "blue", 0)).await.1), "model_unavailable");
+    assert_eq!(w.cloud.count(), 1);
+    // A model that is not there is not given to an agent anew; what was taken away in the same change is gone all the same.
+    assert_eq!(w.owner("POST", &path, json!({ "agents": { "blue": company_agent() }, "cloud": true })).await.0, 204);
+    let (status, said) = w.owner("POST", &path, json!({ "agents": { "red": engine_agent() } })).await;
+    assert_eq!((status, code(&said)), (409, "model_unavailable"));
+    let (_, all) = w.owner("GET", "/api/ai/orchestration", Value::Null).await;
+    assert_eq!((&all["sessions"][0]["cloud"], &all["sessions"][0]["agents"][1]["pinned"]), (&json!(false), &Value::Null), "{all}");
+}
+
+/// A call that is stopped can be about to leave at that very moment, waiting for the lock the stopping holds. Its question
+/// stays stopped, and nothing stays held for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_question_that_is_stopped_as_it_leaves_never_comes_back() {
+    let w = world().await;
+    let app = w.duel(1.0).await;
+    let session = w.core.lock().sessions[0].clone();
+    w.cloud.answers(|_| says(HOSTED, r#"{"action":"wait","arguments":{}}"#).after(Duration::from_secs(5)));
+    for round in 0..20 {
+        let run = app.open(json!({ "requestId": format!("game-{round}"), "appId": "duel", "schemaVersion": 1, "agents": [{ "id": "blue" }] })).await;
+        w.core.decide(&w.ai, &session, &run, serde_json::from_value(question("one", "blue", 0)).unwrap(), 1).unwrap();
+        {
+            let mut inner = w.core.lock();
+            std::thread::sleep(Duration::from_millis(20));
+            w.core.stop_run(&mut inner, &run, super::run::Why::Cancelled).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let after = app.is(&run).await;
+        assert_eq!(after["decisions"][0]["status"], "cancelled", "round {round}: {after}");
+    }
+}
+
+/// A run can be gone on with by a newer session while the older one is still let in, with questions waiting.
+#[tokio::test]
+async fn an_app_that_is_put_out_asks_nothing_more_in_a_run_another_session_goes_on_with() {
+    let w = world().await;
+    let old = w.duel(1.0).await;
+    let run = old.opens().await;
+    w.cloud.answers(|_| says(HOSTED, r#"{"action":"wait","arguments":{}}"#).after(Duration::from_millis(300)));
+    for i in 0..6 {
+        assert_eq!(old.call("POST", &format!("/runs/{run}/decisions"), question(&format!("s{i}"), "blue", 0)).await.0, 200);
+    }
+    let ask = w.asks(with(two_agents(), json!({ "resumeRun": run }))).await;
+    let new = w.let_in(&ask, json!({ "red": engine_agent(), "blue": company_agent() }), 1.0).await;
+    assert_eq!(new.call("POST", &format!("/runs/{run}/resume"), json!({})).await.0, 200);
+    let left = w.cloud.count();
+    assert_eq!(old.call("POST", "/session/end", json!({})).await.0, 204);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let after = new.is(&run).await;
+    assert_eq!((w.cloud.count(), after["status"].as_str()), (left, Some("open")), "{after}");
+    assert!(after["decisions"].as_array().unwrap().iter().all(|d| d["status"] == "cancelled"), "{after}");
+    // What had left may have been charged for: the owner's page has it, under the app that asked.
+    let (_, all) = w.owner("GET", "/api/ai/orchestration", Value::Null).await;
+    assert_eq!((all["sessions"][1]["uncertain"].as_array().map(Vec::len), all["sessions"][0]["uncertain"].as_array().map(Vec::len)), (Some(left), Some(0)), "{all}");
+}
+
+/// A model can say it used more than was asked of it. What waits then finds nothing left, whatever was held for it.
+#[tokio::test]
+async fn nothing_leaves_once_the_limit_was_passed() {
+    let w = world().await;
+    let app = w.duel(0.1).await;
+    let run = app.opens().await;
+    w.cloud.answers(|_| says(HOSTED, r#"{"action":"wait","arguments":{}}"#).with("/usage", json!({ "prompt_tokens": 100_000, "completion_tokens": 10 })).after(Duration::from_millis(200)));
+    let asked = futures_util::future::join_all((0..5).map(|i| app.decide(&run, question(&format!("s{i}"), "blue", 0)))).await;
+    let refused = asked.iter().filter(|(_, d)| d["status"] == "failed").map(|(_, d)| code(d)).collect::<Vec<_>>();
+    assert_eq!((refused, w.cloud.count()), (vec!["over_budget"], 4), "{asked:?}");
+}
+
+/// Only so many sessions are kept, but never at the price of a charge the owner has yet to settle.
+#[tokio::test]
+async fn a_session_with_an_unsettled_charge_is_kept_until_it_is_settled() {
+    let w = world().await;
+    let app = w.duel(1.0).await;
+    let run = app.opens().await;
+    w.cloud.answers(|_| Reply { status: 408, body: json!({}), after: Duration::ZERO });
+    let (_, d) = app.decide(&run, question("one", "blue", 0)).await;
+    assert_eq!((code(&d), d["settlement"].as_str()), ("provider_failed", Some("uncertain")), "one it gave up on half way may be charged for: {d}");
+    app.call("POST", "/session/end", json!({})).await;
+    let many = |round: u32| {
+        let mut inner = w.core.lock();
+        for i in 0..120 {
+            let more = Session { id: format!("more-{round}-{i}"), ..inner.sessions[0].clone() };
+            inner.sessions.push(more);
+        }
+        w.core.save_sessions(&mut inner).unwrap();
+        (inner.sessions.len(), inner.sessions[0].id.starts_with("more-"))
+    };
+    assert_eq!(many(1), (super::KEEP_SESSIONS, false));
+    assert_eq!(w.owner("POST", "/api/ai/orchestration/charges/settle", json!({ "runId": run, "requestId": "one-blue", "charged": false })).await.0, 204);
+    assert_eq!(many(2), (super::KEEP_SESSIONS, true));
+}
+
+#[test]
+fn an_agent_kept_by_an_older_oaiy_stays_on_this_computer() {
+    let kept: super::binding::Binding = serde_json::from_value(json!({ "agent": "red", "label": "Red", "provider": "company", "model": HOSTED })).unwrap();
+    assert!(kept.local && kept.pinned.is_none());
+}
+
+/// The owner's question goes the way an app's does, and what it was let in for ends with the last answer.
+#[tokio::test]
+async fn the_owner_puts_one_question_to_two_models_at_once() {
+    let w = world().await;
+    w.price(HOSTED, 1.0, 2.0).await;
+    w.engine.answers(|_| says(LOCAL, r#"{"action":"answer","arguments":{"choice":"tea"}}"#));
+    w.cloud.answers(|_| says(HOSTED, r#"{"action":"answer","arguments":{"choice":"coffee","reason":"It wakes you."}}"#).after(Duration::from_millis(100)));
+    let ask = |body: Value| w.owner("POST", "/api/ai/orchestration/trial", body);
+    let (status, said) = ask(json!({ "question": "Tea or coffee?", "answers": ["tea", " coffee", "tea"], "models": [null, company_agent()], "ceilingUsd": 0.5 })).await;
+    assert_eq!(status, 200, "{said}");
+    let run = said["runId"].as_str().unwrap();
+    let mut all = Value::Null;
+    for _ in 0..100 {
+        all = w.owner("GET", "/api/ai/orchestration", Value::Null).await.1;
+        if all["sessions"][0]["live"] == false {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!((all["sessions"][0]["live"].as_bool(), all["sessions"][0]["from"]["kind"].as_str()), (Some(false), Some("own")), "{all}");
+    let (_, seen) = w.owner("GET", &format!("/api/ai/orchestration/runs/{run}"), Value::Null).await;
+    let said = seen["decisions"].as_array().unwrap().iter().map(|d| (d["model"]["answered"].as_str().unwrap(), d["arguments"]["choice"].as_str().unwrap())).collect::<Vec<_>>();
+    assert_eq!(said, [(LOCAL, "tea"), (HOSTED, "coffee")], "{seen}");
+    // Where the limit has no room for all of them, none is asked.
+    let asked = w.engine.count() + w.cloud.count();
+    let (status, said) = ask(json!({ "question": "Tea or coffee?", "models": [company_agent(), company_agent()], "ceilingUsd": 0.005 })).await;
+    assert_eq!((status, code(&said), w.engine.count() + w.cloud.count()), (402, "over_budget", asked), "{said}");
+    assert_eq!(ask(json!({ "question": "Tea or coffee?", "models": [company_agent()], "ceilingUsd": 0.005 })).await.0, 200, "it has room for one");
+    // In their own words, where there is nothing to choose from.
+    w.engine.answers(|_| says(LOCAL, r#"{"action":"answer","arguments":{"text":"Tea."}}"#));
+    assert_eq!(ask(json!({ "question": "Tea or coffee?", "models": [engine_agent()] })).await.0, 200);
+    for wrong in [json!({ "question": " ", "models": [null] }), json!({ "question": "Hi", "models": [] }), json!({ "question": "Hi", "answers": ["one"], "models": [null] })] {
+        assert_eq!(ask(wrong).await.0, 400);
+    }
 }
 
 #[tokio::test]
@@ -874,7 +1197,7 @@ async fn an_app_is_let_in_from_the_dashboard_alone_with_a_price_for_what_costs_s
     let w = world().await;
     let ask = w.asks(two_agents()).await;
     let approve = format!("/api/ai/orchestration/requests/{ask}/approve");
-    let body = json!({ "agents": { "red": engine_agent(), "blue": company_agent() }, "ceilingUsd": 1.0, "hours": 1 });
+    let body = approval(json!({ "red": engine_agent(), "blue": company_agent() }), false, 1.0);
     // The app itself, a page of OAIY's other windows with the owner's token (the Agent's), a program with it, another site.
     let agent = if cfg!(windows) { "http://oaiy.localhost" } else { "oaiy://localhost" };
     for (token, origin) in [(None, Some(PAGE)), (Some(OWNER), Some(agent)), (Some(OWNER), None), (None, Some("https://oaiy.com")), (None, Some(WINDOW))] {
@@ -885,6 +1208,9 @@ async fn an_app_is_let_in_from_the_dashboard_alone_with_a_price_for_what_costs_s
         assert_eq!(status, 403, "{token:?} {origin:?}: {said}");
         let price = json!({ "provider": "company", "model": HOSTED, "inputUsd": 0.0, "outputUsd": 0.0 });
         assert_eq!(send(&w.app, "POST", "/api/ai/orchestration/prices", token, origin, price).await.0, 403, "{token:?} {origin:?}");
+        for (path, body) in [("routes", json!({ "work": "everyday", "models": [] })), ("sessions/any/routes", json!({})), ("trial", json!({ "question": "Hi", "models": [null] }))] {
+            assert_eq!(send(&w.app, "POST", &format!("/api/ai/orchestration/{path}"), token, origin, body).await.0, 403, "{path} {token:?} {origin:?}");
+        }
     }
     assert_eq!(send(&w.app, "GET", "/api/ai/orchestration", None, Some(PAGE), Value::Null).await.0, 403, "who asks is the owner's to see");
     let (_, said) = w.owner("POST", &approve, body.clone()).await;

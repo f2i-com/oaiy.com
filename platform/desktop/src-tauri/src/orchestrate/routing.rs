@@ -1,0 +1,269 @@
+//! Which model a question goes to. The app never says: it names its agents, what kind of work each does, and which of them
+//! must stay on this computer. OAIY has an order of models for each kind of work, kept by its owner, and sends a question
+//! to the first in it that can take it: one that is switched off, cannot be reached, is taken by a call, or costs more than
+//! is left is passed over. The owner may change the order at any time, and may fix one agent of an app to one model.
+//!
+//! An order never reaches past what an app was approved for: a company's model is passed over for an app that was not let
+//! out of this house, and anything that is not on this computer for an agent that must stay on it.
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use super::binding::{engine_way, look_up, set_up, Binding, Destination, Way};
+use super::money::Price;
+use super::{now_ms, Answer, Core, Inner, Refusal, Session};
+use crate::ai::routes::ENGINE_PROVIDER_ID;
+use crate::ai::AiState;
+
+/// The most models in one order.
+const MAX_WAYS: usize = 8;
+
+/// The kind of work an agent does, as its app says it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Work {
+    #[default]
+    Everyday,
+    /// Many small decisions, where a fast answer matters more than a clever one.
+    Quick,
+    /// Few decisions that are hard to get right.
+    Careful,
+}
+
+const ALL: [Work; 3] = [Work::Everyday, Work::Quick, Work::Careful];
+
+/// The models for one kind of work, the first choice first.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Order {
+    work: Work,
+    ways: Vec<Way>,
+}
+
+/// A model, as the owner's page names it. The engine's is whichever the engine has: its name is not looked at.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Given {
+    provider: String,
+    #[serde(default)]
+    model: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct OrderBody {
+    work: Work,
+    /// None: everyday work goes to the engine again, and the others go the way everyday work does.
+    models: Vec<Given>,
+}
+
+/// How an app's agents are routed: the ones fixed to a model of their own, and whether a company's may be asked at all.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Routing {
+    #[serde(default)]
+    pub agents: HashMap<String, Given>,
+    #[serde(default)]
+    pub cloud: bool,
+}
+
+fn missing_price(model: &str) -> Refusal {
+    Refusal::conflict("price_missing", format!("say what {model} costs first (or that it costs nothing)"))
+}
+
+impl Inner {
+    /// The order for `work`: its own, else everyday work's, else the engine alone.
+    fn order(&self, work: Work) -> Vec<Way> {
+        let own = |work| self.routes.iter().find(|o| o.work == work && !o.ways.is_empty()).map(|o| o.ways.clone());
+        own(work).or_else(|| own(Work::Everyday)).unwrap_or_else(|| vec![engine_way()])
+    }
+
+    /// The models a question to `agent` may go to, the first choice first. `cloud` is whether its app may be sent out to a
+    /// company. One the owner fixed the agent to is their word on that agent.
+    pub(super) fn ways(&self, cloud: bool, agent: &Binding) -> Vec<Way> {
+        match &agent.pinned {
+            Some(way) => vec![way.clone()],
+            None => self.order(agent.work).into_iter().filter(|w| match agent.local {
+                true => w.destination.is_here(),
+                false => cloud || !w.destination.is_cloud(),
+            }).collect(),
+        }
+    }
+
+    /// What `way` would hold of the money for a question of `tokens` (the most in, the most out) in `run`, or why it cannot
+    /// be asked: its price is not known, or there is not that much left. What the question holds already is counted as left.
+    pub(super) fn room_for(&self, way: &Way, session: &Session, run: &str, request: &str, tokens: (u64, u64)) -> Answer<(Option<Price>, u64)> {
+        // (the engine is the owner's own; anything else has a price they entered, if only "nothing")
+        if way.is_engine() {
+            return Ok((None, 0));
+        }
+        let price = self.price(&way.provider, &way.model).ok_or_else(|| missing_price(&way.model))?;
+        if price.is_free() {
+            return Ok((None, 0));
+        }
+        let most = price.cost(tokens.0, tokens.1);
+        self.runs.get(run).ok_or_else(|| Refusal::missing("run"))?.has_room(most, request, (session.ceiling, self.spent_by(&session.id).total()))?;
+        Ok((Some(price.clone()), most))
+    }
+
+    pub(super) fn orders(&self) -> Vec<Value> {
+        ALL.iter().map(|&work| json!({
+            "work": work, "own": self.routes.iter().any(|o| o.work == work && !o.ways.is_empty()), "models": self.order(work),
+        })).collect()
+    }
+}
+
+impl Core {
+    /// The owner's order of models for one kind of work. Every app that is let in goes by it from its next question on.
+    pub(super) fn set_order(&self, ai: &AiState, body: OrderBody) -> Answer<()> {
+        if body.models.len() > MAX_WAYS {
+            return Err(Refusal::invalid(format!("an order holds at most {MAX_WAYS} models")));
+        }
+        let mut ways: Vec<Way> = Vec::new();
+        for given in &body.models {
+            // (one that is switched off for now keeps its place)
+            let way = self.way(ai, given)?;
+            if ways.iter().any(|w| w.provider == way.provider && w.model == way.model) {
+                return Err(Refusal::invalid(format!("{} is there twice", way.name())));
+            }
+            ways.push(way);
+        }
+        let mut inner = self.lock();
+        let before = inner.routes.clone();
+        inner.routes.retain(|o| o.work != body.work);
+        inner.routes.push(Order { work: body.work, ways });
+        self.save(super::ROUTES_FILE, &inner.routes).map_err(|e| {
+            inner.routes = before;
+            Refusal::not_kept(e)
+        })
+    }
+
+    /// The model `given` names, where it is now. It has a price, unless it is the engine's.
+    fn way(&self, ai: &AiState, given: &Given) -> Answer<Way> {
+        if given.provider == ENGINE_PROVIDER_ID {
+            return Ok(engine_way());
+        }
+        let provider = set_up(ai, &given.provider).map_err(|why| Refusal::conflict("model_unavailable", why))?;
+        if given.model.trim().is_empty() || given.model.len() > 256 {
+            return Err(Refusal::invalid(format!("say which model of {}", provider.name)));
+        }
+        if self.lock().price(&given.provider, &given.model).is_none() {
+            return Err(missing_price(&given.model));
+        }
+        let destination = Destination::of(&provider.base_url);
+        Ok(Way { provider: provider.id, provider_name: provider.name, model: given.model.clone(), base_url: provider.base_url, destination })
+    }
+
+    /// `agents` as the owner routes them for an app that is to be let in: each has a model that can be asked now.
+    pub(super) async fn routed(&self, ai: &AiState, agents: Vec<Binding>, routing: &Routing) -> Answer<Vec<Binding>> {
+        known(&agents, routing)?;
+        let agents = self.fixed(ai, agents, routing).await?;
+        self.ready(ai, routing.cloud, &agents).await?;
+        Ok(agents)
+    }
+
+    /// `agents` with the models the owner fixed some of them to. One that an agent did not have has to be there now; one it
+    /// had is left to it, so that a model that is off for now does not stand in the way of another change.
+    async fn fixed(&self, ai: &AiState, mut agents: Vec<Binding>, routing: &Routing) -> Answer<Vec<Binding>> {
+        for agent in &mut agents {
+            let had = agent.pinned.take();
+            let Some(given) = routing.agents.get(&agent.agent) else { continue };
+            let had = had.filter(|w| w.provider == given.provider && (w.is_engine() || w.model == given.model));
+            let way = match (self.way(ai, given), had) {
+                (Ok(way), Some(had)) if way == had => had,
+                (Err(_), Some(had)) => had,
+                (way, _) => {
+                    let way = way?;
+                    if agent.local && !way.destination.is_here() {
+                        return Err(Refusal::conflict("not_local", format!("{} was asked for on this computer only, and {} is not on it", agent.label, way.provider_name)));
+                    }
+                    look_up(ai, &way).await.map_err(|why| Refusal::conflict("model_unavailable", format!("{} cannot have {}: {why}", agent.label, way.name())))?;
+                    way
+                }
+            };
+            agent.pinned = Some(way);
+        }
+        Ok(agents)
+    }
+
+    /// Whether each of these agents has a model that can be asked now, looked at before an app is let in and before a run
+    /// begins, so that an app is not left with half of its agents.
+    pub(super) async fn ready(&self, ai: &AiState, cloud: bool, agents: &[Binding]) -> Answer<()> {
+        let mut there: Vec<(Way, Result<(), String>)> = Vec::new();
+        for agent in agents {
+            let ways = self.lock().ways(cloud, agent);
+            if ways.is_empty() {
+                let bound = if agent.local { "on this computer" } else { "without going to a company" };
+                return Err(Refusal::conflict("model_unavailable", format!("OAIY has no model for {} {bound}: its owner sets the order on Connections, Orchestration", agent.label)));
+            }
+            let mut whys = Vec::new();
+            for way in &ways {
+                let known = there.iter().find(|(w, _)| w == way).map(|(_, said)| said.clone());
+                let said = match known {
+                    Some(said) => said,
+                    None => {
+                        let said = super::binding::offered(ai, way).await;
+                        there.push((way.clone(), said.clone()));
+                        said
+                    }
+                };
+                match said {
+                    Ok(()) => break,
+                    Err(why) => whys.push(why),
+                }
+            }
+            if whys.len() == ways.len() {
+                return Err(Refusal::conflict("model_unavailable", format!("{} cannot be asked: {}", agent.label, whys.join("; "))));
+            }
+        }
+        Ok(())
+    }
+
+    /// Route the agents of an app that is let in another way, from its next question on. What the owner takes away counts at
+    /// once, whatever comes of the rest: no model has to be looked for to stop using one.
+    pub(super) async fn reroute(&self, ai: &AiState, id: &str, routing: Routing) -> Answer<()> {
+        let agents = self.lock().sessions.iter().find(|s| s.id == id && s.live(now_ms())).map(|s| s.agents.clone()).ok_or_else(|| Refusal::missing("app that is let in"))?;
+        known(&agents, &routing)?;
+        let left = self.route_session(id, None, |session| {
+            session.cloud &= routing.cloud;
+            session.agents.iter_mut().filter(|a| !routing.agents.contains_key(&a.agent)).for_each(|a| a.pinned = None);
+        })?;
+        let agents = self.fixed(ai, left.1.clone(), &routing).await?;
+        // (looked for meanwhile, it may have been routed yet another way: that is the owner's later word)
+        self.route_session(id, Some(&left), |session| (session.cloud, session.agents) = (routing.cloud, agents.clone())).map(|_| ())
+    }
+
+    /// Change how a session that is let in is routed, where it still is as `was`, and say how it is now.
+    fn route_session(&self, id: &str, was: Option<&(bool, Vec<Binding>)>, change: impl FnOnce(&mut Session)) -> Answer<(bool, Vec<Binding>)> {
+        let mut inner = self.lock();
+        let at = inner.sessions.iter().position(|s| s.id == id && s.live(now_ms())).ok_or_else(|| Refusal::missing("app that is let in"))?;
+        let before = inner.sessions[at].clone();
+        if was.is_some_and(|(cloud, agents)| *cloud != before.cloud || *agents != before.agents) {
+            return Err(Refusal::conflict("routed_meanwhile", "this app was routed another way in the meantime: look at it again"));
+        }
+        change(&mut inner.sessions[at]);
+        let now = (inner.sessions[at].cloud, inner.sessions[at].agents.clone());
+        if now.0 == before.cloud && now.1 == before.agents {
+            return Ok(now);
+        }
+        self.save(super::SESSIONS_FILE, &inner.sessions).map_err(|e| {
+            inner.sessions[at] = before;
+            Refusal::not_kept(e)
+        })?;
+        Ok(now)
+    }
+}
+
+/// Every agent `routing` names is one of `agents`.
+fn known(agents: &[Binding], routing: &Routing) -> Answer<()> {
+    match routing.agents.keys().find(|id| !agents.iter().any(|a| a.agent == **id)) {
+        Some(unknown) => Err(Refusal::invalid(format!("the app has no agent {unknown:?}"))),
+        None => Ok(()),
+    }
+}
+
+/// An agent as the owner sees it: how it is routed, and the model that answered it last.
+pub(super) fn shown_to_owner(agent: &Binding, last: Option<Value>) -> Value {
+    json!({ "id": agent.agent, "label": agent.label, "work": agent.work, "local": agent.local, "pinned": agent.pinned, "last": last })
+}

@@ -375,8 +375,9 @@ Two transports, neither a WebSocket.
   `secret_file.rs`), injected by the server; SSE passes through for OpenAI-style providers.
   No realtime or WebSocket proxy.
 - Orchestration (`orchestrate/`, [ORCHESTRATION.md](../ORCHESTRATION.md)): apps let in one at a time from the dashboard,
-  with a model for each of their agents, a spending limit and a token of their own. It calls models through the gateway's
-  own code, and keeps `<data>/orchestration`.
+  with a spending limit and a token of their own. Each question goes to the first model in the owner's order for that kind
+  of work that takes it (Connections → Orchestration). It calls models through the gateway's own code, and keeps
+  `<data>/orchestration`.
 
 ## Other things users see
 

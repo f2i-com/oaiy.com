@@ -11,8 +11,11 @@ export interface PriceDraft {
 
 const EMPTY = { input: '', output: '', free: false };
 
-export function usePriceDraft(): PriceDraft {
-  const [text, setText] = useState<PriceDraft['text']>({});
+/** `known` are prices to begin with, by the same keys. */
+export function usePriceDraft(known: Record<string, { inputUsd: number; outputUsd: number }> = {}): PriceDraft {
+  const [text, setText] = useState<PriceDraft['text']>(() =>
+    Object.fromEntries(Object.entries(known).map(([id, p]) => [id, { input: String(p.inputUsd), output: String(p.outputUsd), free: !p.inputUsd && !p.outputUsd }])),
+  );
   return {
     text,
     set: (id, change) => setText((t) => ({ ...t, [id]: { ...(t[id] ?? EMPTY), ...change } })),
