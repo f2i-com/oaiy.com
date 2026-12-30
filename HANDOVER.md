@@ -151,6 +151,8 @@ On `main` after 0.1.37, not released.
 
 **Plain web pages have the person's clock and languages.** The preview of a page that is not a SoftN app ran in UTC and wrote dates and money as US English, and `navigator.language` was missing. It now uses SoftN's own code for this (`app/public/webpage/page-locale.js`, made by `npm run softn:page-locale`, to be run again after a SoftN update). `webpage.mjs` compares it with Chrome in four time zones. One difference is left: `String(date)` ends with the zone's name (`Australia/Sydney`), where Chrome writes `Australian Eastern Daylight Time`.
 
+**A desktop on another port has a working dashboard.** With `serverPort` set in `desktop-config.json`, OAIY listened there, but its dashboard went on asking 17972 and said "OAIY isn't answering". The window is now told the port before its page runs (`dashboard_launch_script` in `lib.rs`, read by `nativeLaunch.ts`). Checked by starting a build on 17974 and reading its window. The Agent, Flows and Engines pages always had the right port.
+
 **Still in UTC:** code in a flow's logic block, and the scripts and shell the Agent runs. There `new Date().getHours()` is the hour in UTC, and before 10 or 11 in the morning in Sydney "today" is yesterday. Changing it would change what saved flows answer, so it is left for the owner to decide.
 
 **Not tested:** what the update of 29 December names.

@@ -68,6 +68,22 @@ pub fn set_api_port(port: u16) {
     API_PORT.store(port, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// What the dashboard's window is told before its page runs, when the API is not on `DESKTOP_PORT`: the port, which
+/// the page has no other way to know (`src/nativeLaunch.ts`). None on the default port, which the page assumes.
+/// Without it a desktop with a `serverPort` of its own ran, and its dashboard said that OAIY was not answering.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+fn dashboard_launch_script(port: u16) -> Option<String> {
+    (port != DESKTOP_PORT).then(|| launch_context_script(false, port))
+}
+
+/// The launch context itself: a port and whether the launch is an isolated one, frozen, and no address or credential.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub(crate) fn launch_context_script(isolated: bool, port: u16) -> String {
+    format!(
+        "Object.defineProperty(window, '__OAIY_DESKTOP_LAUNCH__', {{value: Object.freeze({{version: 1, isolated: {isolated}, apiPort: {port}}}), writable: false, configurable: false, enumerable: false}});"
+    )
+}
+
 /// The bearer this process shares with the child processes it spawns.
 ///
 /// Privileged routes — `/api/ai/*` among them — fail closed on a missing
@@ -449,6 +465,11 @@ fn config_pointer_path(app: &tauri::AppHandle) -> Option<PathBuf> {
         .app_config_dir()
         .ok()
         .map(|d| d.join(CONFIG_POINTER_NAME))
+}
+
+/// The port the API of an ordinary launch listens on: the person's `serverPort`, or the default where it is not one.
+fn configured_port(app: &tauri::AppHandle) -> u16 {
+    read_config_str(app, "serverPort").and_then(|s| s.trim().parse::<u16>().ok()).filter(|p| *p != 0).unwrap_or(DESKTOP_PORT)
 }
 
 /// Bootstrap pointer filename.
@@ -1565,9 +1586,10 @@ pub fn run() {
         // A dev URL would load another process's frontend. The isolated executable
         // always uses its embedded, matching bundle; build with tauri/custom-protocol.
         context.config_mut().build.dev_url = None;
-        for window in &mut context.config_mut().app.windows { window.create = false; }
         crate::isolated_acl::restrict(&mut context);
     }
+    // The window is made in `setup` below, where the port its page is to call is known.
+    for window in &mut context.config_mut().app.windows { window.create = false; }
 
     // Before anything else: without this, every log:: call in the GUI went
     // nowhere. main.rs sets `windows_subsystem = "windows"` so there is no
@@ -1665,6 +1687,14 @@ pub fn run() {
                         matches!((url.scheme(), url.host_str()), ("http", Some("tauri.localhost")) | ("tauri", Some("localhost")))
                     })
                     .build()?;
+            } else {
+                for window in &app.config().app.windows {
+                    let mut dashboard = tauri::WebviewWindowBuilder::from_config(app, window)?;
+                    if let Some(script) = crate::dashboard_launch_script(configured_port(app.handle())) {
+                        dashboard = dashboard.initialization_script(script);
+                    }
+                    dashboard.build()?;
+                }
             }
             // Build the registry once, share it with both the HTTP server
             // and Tauri-managed state. Failures here are non-fatal — we
@@ -1946,10 +1976,7 @@ pub fn run() {
             // a port must not silently bind a port nobody chose, and a typo in the
             // LAN flag must not silently expose the machine.
             let reserved_listener = crate::isolated::current().map(|launch| launch.take_listener()).transpose()?;
-            let server_port: u16 = crate::isolated::current().map(|launch| launch.port).or_else(|| read_config_str(&app_for_dialog, "serverPort")
-                .and_then(|s| s.trim().parse::<u16>().ok())
-                .filter(|p| *p != 0))
-                .unwrap_or(DESKTOP_PORT);
+            let server_port: u16 = crate::isolated::current().map_or_else(|| configured_port(&app_for_dialog), |launch| launch.port);
             crate::set_api_port(server_port);
             // The desktop never binds beyond loopback (design 4.5.5 rule 8, 10.3): `lanAccess` is ignored, and one
             // line says so. Its Host allow-list is the loopback names on any port (`auth::host`), which is what a
@@ -2267,6 +2294,21 @@ fn plugin_development_mode(value: Option<&str>, debug_build: bool) -> bool {
         None => debug_build,
         // A typo must never unexpectedly enable real hardware.
         Some(_) => true,
+    }
+}
+
+#[cfg(test)]
+mod dashboard_port {
+    use super::{dashboard_launch_script, DESKTOP_PORT};
+
+    #[test]
+    fn a_dashboard_is_told_a_port_that_is_not_the_default() {
+        assert_eq!(dashboard_launch_script(DESKTOP_PORT), None);
+        let script = dashboard_launch_script(17974).unwrap();
+        // The contract `src/nativeLaunch.ts` reads: exactly these fields, and nothing the page could change.
+        assert!(script.contains("Object.defineProperty(window, '__OAIY_DESKTOP_LAUNCH__'"));
+        assert!(script.contains("Object.freeze({version: 1, isolated: false, apiPort: 17974})"));
+        assert!(script.contains("writable: false, configurable: false"));
     }
 }
 

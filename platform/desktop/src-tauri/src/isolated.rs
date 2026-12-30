@@ -243,10 +243,7 @@ impl Launch {
     /// Installed before the dashboard's modules. No URL or bearer credential is
     /// accepted from frontend storage: the only value is our reserved port.
     pub fn initialization_script(&self) -> String {
-        format!(
-            "Object.defineProperty(window, '__OAIY_DESKTOP_LAUNCH__', {{value: Object.freeze({{version: 1, isolated: true, apiPort: {}}}), writable: false, configurable: false, enumerable: false}});",
-            self.port,
-        )
+        crate::launch_context_script(true, self.port)
     }
 }
 

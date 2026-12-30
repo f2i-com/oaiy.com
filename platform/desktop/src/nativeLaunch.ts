@@ -8,10 +8,11 @@ export interface DesktopLaunch {
 
 const DEFAULT_LAUNCH: DesktopLaunch = Object.freeze({ apiBase: DEFAULT_API_BASE, isolated: false });
 const CONTEXT_KEY = '__OAIY_DESKTOP_LAUNCH__';
-const CONTEXT_ERROR = 'The isolated OAIY desktop launch context is invalid.';
+const CONTEXT_ERROR = 'The OAIY desktop launch context is invalid.';
 
 /**
- * Native startup installs this context before the dashboard's modules run. It
+ * Native startup installs this context before the dashboard's modules run, for an
+ * isolated launch and for a desktop whose `serverPort` is not the default. It
  * contains a port only, never a URL or credential, and cannot be changed by the
  * page. Reading it synchronously keeps every imported API_BASE consistent before
  * React effects, plugin asset requests, and health polling can start.
@@ -50,12 +51,14 @@ export function desktopLaunch(host?: object): DesktopLaunch {
   const { value: version } = fields.version;
   const { value: isolated } = fields.isolated;
   const { value: apiPort } = fields.apiPort;
-  if (version !== 1 || isolated !== true || typeof apiPort !== 'number'
-    || !Number.isInteger(apiPort) || apiPort < 1024 || apiPort > 65535
-    || apiPort === 17972 || apiPort === 17973) {
+  if (version !== 1 || typeof isolated !== 'boolean' || typeof apiPort !== 'number'
+    || !Number.isInteger(apiPort) || apiPort < 1 || apiPort > 65535) {
     throw new Error(CONTEXT_ERROR);
   }
-  return Object.freeze({ apiBase: `http://127.0.0.1:${apiPort}`, isolated: true });
+  // An isolated launch never has the ordinary installation's ports, nor a system one. The person's own `serverPort`
+  // is whatever they chose, and the desktop listens there.
+  if (isolated && (apiPort < 1024 || apiPort === 17972 || apiPort === 17973)) throw new Error(CONTEXT_ERROR);
+  return Object.freeze({ apiBase: `http://127.0.0.1:${apiPort}`, isolated });
 }
 
 /** Compatibility helper for callers that only need the endpoint. */

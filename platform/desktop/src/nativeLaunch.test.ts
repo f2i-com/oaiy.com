@@ -44,6 +44,12 @@ describe('the native desktop endpoint bootstrap', () => {
     expect(desktopApiBase(nativeHost(launch(65535)))).toBe('http://127.0.0.1:65535');
   });
 
+  it('calls the port the person chose for this desktop, which is still the ordinary one', () => {
+    for (const apiPort of [17974, 17972, 80, 65535]) {
+      expect(desktopLaunch(nativeHost(Object.freeze({ version: 1, isolated: false, apiPort })))).toEqual({ apiBase: `http://127.0.0.1:${apiPort}`, isolated: false });
+    }
+  });
+
   it('exposes an immutable launch snapshot with the trusted isolation state', () => {
     const normal = desktopLaunch(nativeHost());
     const isolated = desktopLaunch(nativeHost(launch()));
@@ -70,7 +76,9 @@ describe('the native desktop endpoint bootstrap', () => {
     'http://127.0.0.1:48123',
     Object.freeze([]),
     Object.freeze({ version: 2, isolated: true, apiPort: 48123 }),
-    Object.freeze({ version: 1, isolated: false, apiPort: 48123 }),
+    Object.freeze({ version: 1, isolated: 'false', apiPort: 48123 }),
+    Object.freeze({ version: 1, isolated: false, apiPort: 0 }),
+    Object.freeze({ version: 1, isolated: false, apiPort: 65536 }),
     Object.freeze({ version: 1, isolated: true, apiPort: '48123' }),
     Object.freeze({ version: 1, isolated: true }),
     Object.freeze({ version: 1, isolated: true, apiBase: 'http://example.test:48123' }),
