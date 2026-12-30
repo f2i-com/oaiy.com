@@ -153,6 +153,8 @@ On `main` after 0.1.37, not released.
 
 **A desktop on another port has a working dashboard.** With `serverPort` set in `desktop-config.json`, OAIY listened there, but its dashboard went on asking 17972 and said "OAIY isn't answering". The window is now told the port before its page runs (`dashboard_launch_script` in `lib.rs`, read by `nativeLaunch.ts`). Checked by starting a build on 17974 and reading its window. The Agent, Flows and Engines pages always had the right port.
 
+**Adding a model by a pasted path.** Engines → Models → Add a model refused a path in quotes, which is what Windows' "Copy as path" gives, as a name Windows does not allow. It now takes the path with or without them. A Neutrino-2 folder is also recognised by the folder above its `weights` folder.
+
 **Still in UTC:** code in a flow's logic block, and the scripts and shell the Agent runs. There `new Date().getHours()` is the hour in UTC, and before 10 or 11 in the morning in Sydney "today" is yesterday. Changing it would change what saved flows answer, so it is left for the owner to decide.
 
 **Not tested:** what the update of 29 December names.

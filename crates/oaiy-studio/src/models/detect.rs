@@ -137,6 +137,14 @@ pub(crate) fn path_json(p: &Path) -> Json {
     Json::str(s)
 }
 
+/// A path as a person typed or pasted it. Windows' "Copy as path" puts it in quotes, which no file's name holds there:
+/// with them a model that is there was refused as a name Windows does not allow.
+pub(crate) fn given_path(raw: &str) -> PathBuf {
+    let raw = raw.trim();
+    let bare = ['"', '\''].iter().find_map(|q| raw.strip_prefix(*q)?.strip_suffix(*q)).unwrap_or(raw);
+    PathBuf::from(bare.trim())
+}
+
 /// What `path` is. Errors name why a file is not recognised.
 pub fn detect(path: &Path) -> Result<Detected, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1471,6 +1479,22 @@ mod tests {
         let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
         bytes.extend_from_slice(header.as_bytes());
         std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn a_pasted_path_is_read_with_its_quotes_or_without() {
+        let bare = PathBuf::from("models/a model.gguf");
+        for raw in ["models/a model.gguf", "  models/a model.gguf\n", "\"models/a model.gguf\"", " \"models/a model.gguf\" ", "'models/a model.gguf'"] {
+            assert_eq!(given_path(raw), bare, "{raw:?}");
+        }
+        // One quote alone is part of a name where a system allows it.
+        assert_eq!(given_path("it's"), PathBuf::from("it's"));
+        assert_eq!(given_path("\""), PathBuf::from("\""));
+        // A file that is there is recognised, or refused for what it is and not for its quotes.
+        let dir = tmp("quoted");
+        let file = dir.0.join("weights.bin");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(detect(&given_path(&format!("\"{}\"", file.display()))).unwrap_err().contains("pickled"));
     }
 
     #[test]

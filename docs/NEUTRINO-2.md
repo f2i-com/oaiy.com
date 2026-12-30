@@ -52,6 +52,8 @@ desktop workflow.
 Engines checks local Fermion and Hugging Face caches for matching files
 before downloading. You can also add the original `neutrino-2-server.weights`
 (NVIDIA) or `neutrino-2-mac.weights` (Apple silicon) as a local model.
+In **Engines → Models → Add a model**, paste the file's path or its folder's,
+choose **Check**, then **Add model**. Its card then has **Use and start**.
 Leave the matching draft file beside it to enable speculative decoding.
 If you import the main file alone, it runs without the draft. Keep the
 original file names. A draft file by itself cannot serve chat.

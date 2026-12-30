@@ -513,11 +513,11 @@ pub fn handle(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream) -> io::Res
         }
         ("GET", "/api/browse") => crate::system::browse(req.query("path").as_deref()).map_err(|e| (400, e)),
         ("POST", "/api/detect") => body(req).map_err(|e| (400, e)).and_then(|b| {
-            let path = PathBuf::from(str_or(&b, "path", ""));
+            let path = crate::models::detect::given_path(str_or(&b, "path", ""));
             crate::models::detect::detect(&path).map(|d| d.to_json()).map_err(|e| (400, e))
         }),
         ("POST", "/api/models/add") => body(req).map_err(|e| (400, e)).and_then(|b| {
-            let path = PathBuf::from(str_or(&b, "path", "").trim());
+            let path = crate::models::detect::given_path(str_or(&b, "path", ""));
             let target = match (b.get("target_section").and_then(Json::as_str), b.get("target_model").and_then(Json::as_str)) {
                 (Some(s), Some(m)) => Some((s.to_string(), m.to_string())),
                 _ => None,

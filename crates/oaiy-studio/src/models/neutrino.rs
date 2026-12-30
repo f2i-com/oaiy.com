@@ -19,9 +19,11 @@ pub(crate) fn is_model(path: &Path) -> bool {
     matches!(path.file_name().and_then(|s| s.to_str()), Some(SERVER | MAC))
 }
 
+/// The base model in a folder, or in its `weights` folder: a Neutrino-2 set up outside Engines keeps the runtime in the
+/// first and the files in the second, and it is the first a person knows by name.
 pub(super) fn in_folder(dir: &Path) -> Option<PathBuf> {
     let names = if METAL { [MAC, SERVER] } else { [SERVER, MAC] };
-    names.iter().map(|name| dir.join(name)).find(|file| file.is_file())
+    [dir.to_path_buf(), dir.join("weights")].iter().flat_map(|dir| names.map(|name| dir.join(name))).find(|file| file.is_file())
 }
 
 /// A quick check for the picker and launch. The download and Fermion runtime
@@ -147,6 +149,12 @@ mod tests {
         std::fs::write(dir.join(native), b"truncated").unwrap();
         assert_eq!(in_folder(&dir), Some(dir.join(native)));
         assert!(detect(&dir).unwrap_err().contains("bytes"));
+        // The folder an install of its own keeps them in, by the name of the folder above it.
+        let install = dir.join("install");
+        std::fs::create_dir_all(install.join("weights")).unwrap();
+        assert!(in_folder(&install).is_none());
+        std::fs::write(install.join("weights").join(native), b"truncated").unwrap();
+        assert_eq!(in_folder(&install), Some(install.join("weights").join(native)));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
