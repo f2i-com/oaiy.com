@@ -1,0 +1,374 @@
+//! A call held by a model that hears and speaks itself: a stand-in for the engines' live conversations, and Aokie's.
+
+use super::*;
+use base64::Engine as _;
+
+/// A stand-in for the engines' live conversations. In each second it is given, it says the lines given with it, each
+/// whole, or does what a test has planned for it next, or listens.
+#[derive(Clone, Default)]
+struct LiveModel {
+    briefs: Arc<Mutex<Vec<Value>>>,
+    units: Arc<Mutex<Vec<(Instant, Value)>>>,
+    plan: Arc<Mutex<VecDeque<Vec<Value>>>>,
+    /// The conversation's stream, once it has begun; taken, it ends.
+    stream: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
+    /// It answers no `POST` for a conversation with one.
+    refuses: Arc<AtomicBool>,
+    /// The client has closed the stream.
+    let_go: Arc<AtomicBool>,
+}
+
+/// `ms` of sound, as the engines send it.
+fn sound(ms: usize) -> Value {
+    json!({"type": "audio", "audio": base64::engine::general_purpose::STANDARD.encode(audio::bytes(&tone(ms, 900.0)))})
+}
+
+fn says(text: &str, ms: usize, over: bool) -> Vec<Value> {
+    let mut events = vec![json!({"type": "speaking", "sure": 0.9}), json!({"type": "text", "text": text}), sound(ms)];
+    if over {
+        events.push(json!({"type": "turn_end", "hushed": false}));
+    }
+    events
+}
+
+impl LiveModel {
+    async fn serve(&self) -> converse::Speaker {
+        use axum::extract::Path;
+        use axum::response::IntoResponse;
+        let (begun, given) = (self.clone(), self.clone());
+        let app = axum::Router::new()
+            .route(
+                "/v1/omni/sessions",
+                axum::routing::post(move |axum::Json(brief): axum::Json<Value>| async move {
+                    if begun.refuses.load(Ordering::SeqCst) {
+                        return (axum::http::StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({"error": {"message": "busy with something else"}}))).into_response();
+                    }
+                    begun.briefs.lock().unwrap().push(brief);
+                    let (tx, rx) = mpsc::unbounded_channel::<String>();
+                    let _ = tx.send(json!({"type": "session", "id": "omni-1"}).to_string());
+                    *begun.stream.lock().unwrap() = Some(tx);
+                    struct LetGo(Arc<AtomicBool>);
+                    impl Drop for LetGo {
+                        fn drop(&mut self) {
+                            self.0.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    let held = LetGo(begun.let_go.clone());
+                    let events = futures_util::stream::unfold((rx, held), |(mut rx, held)| async move { rx.recv().await.map(|e| (Ok::<_, std::convert::Infallible>(format!("data: {e}\n\n")), (rx, held))) });
+                    ([("content-type", "text/event-stream")], axum::body::Body::from_stream(events)).into_response()
+                }),
+            )
+            .route(
+                "/v1/omni/sessions/:id/units",
+                axum::routing::post(move |Path(id): Path<String>, axum::Json(unit): axum::Json<Value>| async move {
+                    assert_eq!(id, "omni-1");
+                    let mut events = Vec::new();
+                    if unit["hush"] == true {
+                        events.extend([json!({"type": "speaking", "sure": 0.1}), json!({"type": "turn_end", "hushed": true})]);
+                    } else if let Some(planned) = given.plan.lock().unwrap().pop_front() {
+                        events.extend(planned);
+                    }
+                    for line in unit["say"].as_array().into_iter().flatten() {
+                        let mut said = says(line.as_str().unwrap(), 400, true);
+                        said.insert(1, json!({"type": "line"}));
+                        events.extend(said);
+                    }
+                    if events.is_empty() {
+                        events.push(json!({"type": "listening", "sure": 0.01}));
+                    }
+                    events.push(json!({"type": "done", "seconds": 0.05, "tokens": 900}));
+                    given.units.lock().unwrap().push((Instant::now(), unit));
+                    if let Some(stream) = given.stream.lock().unwrap().as_ref() {
+                        events.iter().for_each(|e| drop(stream.send(e.to_string())));
+                    }
+                    axum::http::StatusCode::ACCEPTED
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        converse::Speaker::at("minicpm-o", &format!("http://{addr}/v1/omni/sessions"), true).unwrap()
+    }
+
+    /// What it does in the seconds from now on, one each.
+    fn then(&self, seconds: impl IntoIterator<Item = Vec<Value>>) {
+        self.plan.lock().unwrap().extend(seconds);
+    }
+
+    fn units(&self) -> Vec<Value> {
+        self.units.lock().unwrap().iter().map(|(_, u)| u.clone()).collect()
+    }
+
+    /// Waits for a second it was given that `is` so.
+    async fn given(&self, what: &str, is: impl Fn(&Value) -> bool) -> Value {
+        let until = Instant::now() + secs(8);
+        loop {
+            if let Some(u) = self.units().into_iter().find(|u| is(u)) {
+                return u;
+            }
+            assert!(Instant::now() < until, "no second with {what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+struct Held {
+    aokie: Aokie,
+    model: LiveModel,
+}
+
+impl Held {
+    /// A call with the model chosen for it, up to its begin.
+    async fn offered(model: LiveModel, fields: Value, setup: impl FnOnce(&VoiceHub)) -> Self {
+        let speaker = model.serve().await;
+        let speech = SpeechServer::new();
+        let at = speech.serve().await;
+        let engines = Engines::at(&at, &at).conversing(speaker);
+        let hub = VoiceHub::new(engines.clone(), |_| None);
+        hub.set_page_answers(true);
+        setup(&hub);
+        let mut aokie = Aokie::open_on(hub, speech, at, format!("call_{}", next_item("test")), fields, engines).await;
+        aokie.begin(json!({"greetingDelayMs": 0}));
+        let started = aokie.event("call.started", secs(3)).await.expect("the call began");
+        assert_eq!(started["converse"]["model"], "minicpm-o", "{started}");
+        Self { aokie, model }
+    }
+
+    async fn converse(&self) -> Result<Value, String> {
+        let brief = converse::Brief { instructions: "You answer the bakery's phone.".into(), tools: json!([{"type": "function", "function": {"name": "finish_call"}}]), temperature: None };
+        self.ask(|reply| CallCommand::Converse { brief, reply }).await
+    }
+
+    async fn ask<T>(&self, command: impl FnOnce(oneshot::Sender<Result<T, String>>) -> CallCommand) -> Result<T, String> {
+        let (reply, answer) = oneshot::channel();
+        assert!(self.aokie.hub.command(&self.aokie.call).expect("the call is listed").send(command(reply)).is_ok());
+        answer.await.unwrap()
+    }
+
+    /// ...held by the model, its greeting said.
+    async fn held() -> Self {
+        Self::held_with(json!({}), |_| {}).await
+    }
+
+    async fn held_with(fields: Value, setup: impl FnOnce(&VoiceHub)) -> Self {
+        let mut h = Self::offered(LiveModel::default(), fields, setup).await;
+        assert_eq!(h.converse().await.unwrap()["model"], "minicpm-o");
+        h.aokie.caller_live(tone(60_000, 40.0));
+        let said = h.aokie.event("call.said", secs(5)).await.expect("the greeting was said");
+        assert_eq!(said["text"], GREETING);
+        h.aokie.text("formlogic.realtime.output_item_done", secs(3)).await.expect("and played out");
+        h
+    }
+}
+
+#[tokio::test]
+async fn the_model_greets_the_caller_and_hears_the_call_a_second_at_a_time() {
+    let mut h = Held::offered(LiveModel::default(), json!({}), |_| {}).await;
+    // The greeting waits for it.
+    assert!(h.aokie.first_audio(Duration::from_millis(400)).await.is_none());
+    h.converse().await.unwrap();
+    h.aokie.caller_live(tone(4_000, 40.0));
+    let sent = h.aokie.sent_within(secs(3)).await;
+    let kinds: Vec<&str> = sent.iter().map(|v| v["type"].as_str().unwrap_or("audio")).collect();
+    assert_eq!(kinds, ["formlogic.realtime.output_item_started", "audio", "formlogic.realtime.output_transcript", "formlogic.realtime.output_item_done"]);
+    assert_eq!((sent[2]["transcript"].as_str(), sent[1]["audio"].as_u64()), (Some(GREETING), Some(2 * 400 * 24)));
+    assert!(sent[3].get("cancelled").is_none());
+    assert!(h.aokie.speech.spoken().is_empty(), "OAIY Voice says nothing");
+    // What it was given: its brief as the app has it, whole seconds at 16 kHz, the greeting to say, once.
+    assert_eq!(h.model.briefs.lock().unwrap()[0]["instructions"], "You answer the bakery's phone.");
+    let units = h.model.units();
+    assert!((2..=4).contains(&units.len()), "{} seconds", units.len());
+    for u in &units {
+        assert_eq!(base64::engine::general_purpose::STANDARD.decode(u["audio"].as_str().unwrap()).unwrap().len(), 2 * 16_000);
+    }
+    assert_eq!(units.iter().filter(|u| u["say"] == json!([GREETING])).count(), 1);
+    // The call over, so is its part.
+    h.aokie.send(json!({"type": "formlogic.realtime.stop", "reason": "caller_hangup"}));
+    h.aokie.event("call.ended", secs(3)).await.expect("the call ended");
+    let until = Instant::now() + secs(3);
+    while !h.model.let_go.load(Ordering::SeqCst) {
+        assert!(Instant::now() < until, "the conversation was not let go");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn it_speaks_a_turn_as_one_item_and_the_caller_speaking_over_it_cuts_nothing() {
+    let mut h = Held::held().await;
+    h.aokie.speech.hears("No wait, the other one, please.");
+    h.model.then([says("We have two left,", 880, false), says(" and I can keep", 1_000, false), says(" one for you.", 1_100, true)]);
+    let (_, m) = tokio::time::timeout(secs(4), h.aokie.from_desktop.recv()).await.unwrap().unwrap();
+    assert!(matches!(&m, Message::Text(t) if t.contains("output_item_started")), "{m:?}");
+    // Two seconds of voice over it.
+    h.aokie.caller(&[tone(2_000, 6_000.0), tone(1_000, 40.0)].concat());
+    let sent = h.aokie.sent_within(secs(5)).await;
+    let texts: Vec<&Value> = sent.iter().filter(|v| v.get("audio").is_none()).collect();
+    assert!(texts.iter().all(|v| v["type"] != "formlogic.realtime.speech_started"), "{texts:?}");
+    let transcript = texts.iter().find(|v| v["type"] == "formlogic.realtime.output_transcript").expect("the turn's words");
+    assert_eq!(transcript["transcript"], "We have two left, and I can keep one for you.");
+    assert_eq!(texts.iter().filter(|v| v["type"] == "formlogic.realtime.output_item_done").count(), 1);
+    assert_eq!(sent.iter().filter_map(|v| v["audio"].as_u64()).sum::<u64>(), 2 * 24 * (880 + 1_000 + 1_100));
+    // Their words are written out all the same, for the phone and the app.
+    assert!(texts.iter().any(|v| v["type"] == "formlogic.realtime.input_transcript" && v["transcript"] == "No wait, the other one, please."));
+    let told = h.aokie.events_within(Duration::from_millis(100)).await;
+    assert!(told.iter().any(|e| e["type"] == "call.caller"), "{told:?}");
+    assert!(told.iter().all(|e| e["type"] != "call.interrupted" && e["type"] != "call.dropped"), "{told:?}");
+}
+
+#[tokio::test]
+async fn a_tool_it_calls_is_the_apps_to_run_after_the_callers_words_are_in() {
+    let mut h = Held::held().await;
+    h.aokie.speech.hears("Yes, Tuesday at three.");
+    h.aokie.speech.hearing_takes(600);
+    h.aokie.caller(&hello());
+    h.model.then([vec![json!({"type": "listening", "sure": 0.1}), json!({"type": "tool_call", "id": "fc_call_000001", "name": "request_appointment", "arguments": {"day": "Tuesday"}})]]);
+    let mut order = Vec::new();
+    while order.len() < 2 {
+        let e = tokio::time::timeout(secs(5), h.aokie.events.recv()).await.expect("both are told").unwrap();
+        if e["type"] == "call.caller" || e["type"] == "call.tool" {
+            order.push(e);
+        }
+    }
+    assert_eq!((order[0]["type"].as_str(), order[0]["text"].as_str()), (Some("call.caller"), Some("Yes, Tuesday at three.")));
+    assert_eq!((order[1]["name"].as_str(), order[1]["arguments"]["day"].as_str(), order[1]["id"].as_str()), (Some("request_appointment"), Some("Tuesday"), Some("fc_call_000001")));
+    h.ask(|reply| CallCommand::Told { results: vec![("fc_call_000001".into(), "booked".into())], notes: vec!["The shop closes at five.".into()], reply }).await.unwrap();
+    let u = h.model.given("the result", |u| u["results"].as_array().is_some_and(|r| !r.is_empty())).await;
+    assert_eq!((&u["results"], &u["notes"]), (&json!([{"id": "fc_call_000001", "content": "booked"}]), &json!(["The shop closes at five."])));
+    // Given once.
+    h.model.given("nothing more", |u| u["results"] == json!([]) && u["notes"] == json!([])).await;
+}
+
+#[tokio::test]
+async fn it_says_the_goodbye_and_then_the_phone_hangs_up() {
+    let mut h = Held::held().await;
+    let finished = {
+        let (reply, answer) = oneshot::channel();
+        h.aokie.hub.command(&h.aokie.call).unwrap().send(CallCommand::Finish { goodbye: "Thanks, bye!".into(), reply }).unwrap();
+        answer
+    };
+    let asked = h.aokie.text("formlogic.realtime.tool_call", secs(3)).await.unwrap();
+    assert_eq!(asked["name"], "finish_call");
+    h.aokie.send(json!({"type": "formlogic.realtime.tool_result", "toolCallId": asked["toolCallId"], "ok": true, "output": {"accepted": true}}));
+    assert_eq!(finished.await.unwrap().unwrap()["ok"], true);
+    let mut last = Vec::new();
+    for v in h.aokie.sent_within(secs(3)).await {
+        last.push((v["type"].as_str().unwrap_or("audio").to_string(), v));
+    }
+    let kinds: Vec<&str> = last.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(kinds, ["formlogic.realtime.output_item_started", "audio", "formlogic.realtime.output_transcript", "formlogic.realtime.output_item_done", "formlogic.realtime.hangup_requested"]);
+    assert_eq!((&last[2].1["transcript"], &last[4].1["toolCallId"]), (&json!("Thanks, bye!"), &asked["toolCallId"]));
+    assert!(h.aokie.speech.spoken().is_empty());
+}
+
+#[tokio::test]
+async fn oaiy_voice_answers_where_the_model_does_not_take_the_call() {
+    // It refuses: said at once, and the app is told why.
+    let refusing = LiveModel::default();
+    refusing.refuses.store(true, Ordering::SeqCst);
+    let mut h = Held::offered(refusing, json!({}), |_| {}).await;
+    assert_eq!(h.converse().await.unwrap_err(), "busy with something else");
+    let (after, _) = h.aokie.first_audio(secs(3)).await.expect("the greeting");
+    assert!(after < secs(3), "{after:?}");
+    assert_eq!(h.aokie.speech.spoken(), [GREETING]);
+    assert!(h.converse().await.unwrap_err().contains("no model"), "it is not offered again");
+    // The app never says what it is to be (one that does not know of it): not waited for longer than that.
+    let mut h = Held::offered(LiveModel::default(), json!({}), |_| {}).await;
+    let (after, _) = h.aokie.first_audio(secs(8)).await.expect("the greeting");
+    assert!(after >= converse::OPENS_WITHIN && after < converse::OPENS_WITHIN + secs(2), "{after:?}");
+    assert_eq!(h.aokie.speech.spoken(), [GREETING]);
+    assert_eq!(h.aokie.say("How can I help?").await.map(|_| ()), Ok(()));
+}
+
+#[tokio::test]
+async fn a_model_that_fails_leaves_the_call_to_oaiy_voice() {
+    let mut h = Held::held().await;
+    h.model.then([says("Let me look that", 900, false)]);
+    h.aokie.first_audio(secs(4)).await.expect("a turn begun, and heard");
+    h.model.stream.lock().unwrap().take();
+    let told = h.aokie.events_within(secs(3)).await;
+    let kinds: Vec<&str> = told.iter().filter_map(|e| e["type"].as_str()).filter(|k| matches!(*k, "call.said" | "call.model_left" | "call.error")).collect();
+    assert_eq!(kinds, ["call.said", "call.model_left"], "{told:?}");
+    assert_eq!(told.iter().find(|e| e["type"] == "call.said").unwrap()["text"], "Let me look that");
+    assert!(h.ask(|reply| CallCommand::Told { results: vec![], notes: vec!["x".into()], reply }).await.is_err());
+    // From now on the app's words are OAIY Voice's to say.
+    h.aokie.say("Sorry, where were we?").await.unwrap();
+    assert!(h.aokie.first_audio(secs(3)).await.is_some());
+    assert_eq!(h.aokie.speech.spoken(), ["Sorry, where were we?"]);
+    assert!(!h.aokie.fence_broken.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn a_hush_takes_back_what_the_phone_has_of_a_turn_and_stops_the_model() {
+    let mut h = Held::held().await;
+    h.model.then([says("One, two, three,", 1_000, false), says(" four, five, six,", 1_000, false), says(" seven.", 1_000, true)]);
+    h.aokie.first_audio(secs(4)).await.expect("it speaks");
+    h.aokie.hub.command(&h.aokie.call).unwrap().send(CallCommand::Hush).unwrap();
+    let done = h.aokie.text("formlogic.realtime.output_item_done", secs(1)).await.expect("the item ends now");
+    assert_eq!(done["cancelled"], true);
+    h.model.given("the cut", |u| u["hush"] == true).await;
+    h.model.plan.lock().unwrap().clear();
+    // Nothing more of that turn is heard; a line given after the cut is.
+    assert_eq!(h.aokie.say("One moment, please.").await.map(|_| ()), Ok(()));
+    let said = h.aokie.event("call.said", secs(4)).await.unwrap();
+    assert_eq!(said["text"], "One moment, please.");
+    let sent = h.aokie.sent_within(secs(1)).await;
+    assert_eq!(sent.iter().filter_map(|v| v["audio"].as_u64()).sum::<u64>(), 2 * 24 * 400, "{sent:?}");
+    assert!(!h.aokie.fence_broken.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn a_line_that_carries_nothing_is_silence_to_it() {
+    let h = Held::offered(LiveModel::default(), json!({}), |_| {}).await;
+    h.converse().await.unwrap();
+    // (no sound from the phone at all: the greeting is said, and the conversation is kept)
+    h.model.given("the greeting", |u| u["say"] == json!([GREETING])).await;
+    tokio::time::sleep(secs(3)).await;
+    let units = h.model.units();
+    assert!((3..=5).contains(&units.len()), "{} seconds", units.len());
+}
+
+/// A call on which the owner may be rung.
+async fn transferable_held(timing: transfer::Timing) -> Held {
+    let ring = crate::ring::Ring::in_memory(owner_settings(true));
+    ring.set_presence(Arc::new(Here));
+    ring.set_devices(crate::ring::testing::at_the_pc());
+    Held::held_with(json!({"from": "+61491570006", "allowTransfer": true}), move |hub| {
+        hub.set_ring(ring);
+        hub.set_transfer_timing(timing);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn it_does_not_tell_the_caller_they_are_put_through_before_anyone_has_answered() {
+    let mut h = transferable_held(quick()).await;
+    h.model.then([says("Sure, I'm putting you through now.", 900, false), says(" Please hold.", 900, true)]);
+    let replaced = h.aokie.event("call.line_replaced", secs(4)).await.expect("its promise is not said");
+    assert_eq!((replaced["wanted"].as_str(), replaced["said"].as_str()), (Some("Sure, I'm putting you through now."), Some(transfer::WAIT_LINE)));
+    let said = h.aokie.event("call.said", secs(4)).await.unwrap();
+    assert_eq!(said["text"], transfer::WAIT_LINE);
+    // None of the promise's sound went to the phone, and the model is told.
+    let sent = h.aokie.sent_within(Duration::from_millis(600)).await;
+    assert_eq!(sent.iter().filter_map(|v| v["audio"].as_u64()).sum::<u64>(), 2 * 24 * 400, "{sent:?}");
+    h.model.given("the note", |u| u["notes"][0].as_str().is_some_and(|n| n.contains(transfer::WAIT_LINE))).await;
+}
+
+#[tokio::test]
+async fn once_the_owner_takes_the_call_it_says_only_that_they_are_being_connected() {
+    // (a takeover that is being set up for as long as this looks)
+    let mut h = transferable_held(transfer::Timing { setup_limit: secs(30), ..quick() }).await;
+    h.model.then([says("While we wait, let me tell you", 1_000, false), says(" about our cakes,", 1_000, false), says(" which are", 1_000, false), says(" very good.", 1_000, true)]);
+    h.aokie.first_audio(secs(4)).await.expect("it speaks");
+    let accepted = outcome(&h.aokie, "assist_1", "accepted", None);
+    h.aokie.send(accepted);
+    let done = h.aokie.text("formlogic.realtime.output_item_done", secs(1)).await.unwrap();
+    assert_eq!(done["cancelled"], true);
+    let mut said = Vec::new();
+    let mut told = h.aokie.events_within(secs(4)).await;
+    told.retain(|e| e["type"] == "call.said");
+    for e in &told {
+        said.push(e["text"].as_str().unwrap().to_string());
+    }
+    assert_eq!(said.first().map(String::as_str), Some(transfer::CONNECTING_LINE), "{said:?}");
+    assert!(said.iter().all(|t| t.contains("connecting") || t == transfer::CONNECTING_LINE), "{said:?}");
+}

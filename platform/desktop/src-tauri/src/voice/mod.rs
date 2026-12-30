@@ -640,6 +640,10 @@ pub fn app_router(hub: VoiceHub) -> Router {
         .route("/api/voice/calls/:id/tool", post(tool))
         .route("/api/voice/calls/:id/finish", post(finish))
         .route("/api/voice/calls/:id/hush", post(hush))
+        // A model that hears and speaks itself, where one is chosen and holds the call (`call::converse`).
+        .route("/api/voice/calls/:id/converse", post(converse))
+        .route("/api/voice/calls/:id/told", post(told))
+        .route("/api/voice/speaker", get(speaker).put(speaker_choose))
         // A message the receptionist takes for the owner, on the call it is answering.
         .route("/api/voice/calls/:id/message", post(message))
         // A caller's name, for their number (an empty name forgets it).
@@ -989,6 +993,82 @@ async fn message(State(hub): State<VoiceHub>, Path(id): Path<String>, Json(body)
             (status, Json(json!({"error": {"code": e.code, "message": e.message}}))).into_response()
         }
     }
+}
+
+/// `POST /api/voice/calls/:id/converse {instructions, tools, temperature?}`: the model `call.started` offered
+/// (`converse`) is to hold the call as this has it. Answers once it does; refused, the app answers the call as ever.
+async fn converse(State(hub): State<VoiceHub>, Path(id): Path<String>, Json(brief): Json<call::converse::Brief>) -> axum::response::Response {
+    let Some(tx) = hub.command(&id) else { return no_call(&id) };
+    let (reply, rx) = oneshot::channel();
+    if tx.send(CallCommand::Converse { brief, reply }).is_err() {
+        return no_call(&id);
+    }
+    // (the call gives the model a few seconds, and answers)
+    answer(rx.await.unwrap_or_else(|_| Err("the call ended".into())))
+}
+
+#[derive(Deserialize)]
+struct ToldBody {
+    /// What the tools the model called gave (`call.tool`), by their ids.
+    #[serde(default)]
+    results: Vec<ToolGave>,
+    /// What it is to know.
+    #[serde(default)]
+    notes: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ToolGave {
+    id: String,
+    content: String,
+}
+
+/// `POST /api/voice/calls/:id/told {results: [{id, content}], notes: [..]}`, for the model that holds the call.
+async fn told(State(hub): State<VoiceHub>, Path(id): Path<String>, Json(body): Json<ToldBody>) -> axum::response::Response {
+    let Some(tx) = hub.command(&id) else { return no_call(&id) };
+    let (reply, rx) = oneshot::channel();
+    let results = body.results.into_iter().map(|r| (r.id, r.content)).collect();
+    if tx.send(CallCommand::Told { results, notes: body.notes, reply }).is_err() {
+        return no_call(&id);
+    }
+    answer(rx.await.unwrap_or_else(|_| Err("the call ended".into())))
+}
+
+/// `GET /api/voice/speaker`: `{chosen, models: [{name, loaded}]}`, the models here that hear and speak themselves and
+/// the one chosen to hold calls ("": OAIY Voice answers them).
+async fn speaker() -> axum::response::Response {
+    let models = crate::ai::routes::engines_now().await.map(|(_, d)| call::converse::able(&d)).unwrap_or_default();
+    Json(json!({"chosen": voices::speaker().unwrap_or_default(), "models": models})).into_response()
+}
+
+#[derive(Deserialize)]
+struct ChosenSpeaker {
+    model: String,
+}
+
+/// `PUT /api/voice/speaker {model}`: it holds calls from the next one on ("": OAIY Voice answers them). One that is not
+/// loaded is loaded now, unless a call is going on (`loading`).
+async fn speaker_choose(State(hub): State<VoiceHub>, Json(body): Json<ChosenSpeaker>) -> axum::response::Response {
+    let name = body.model.trim().to_string();
+    let found = if name.is_empty() { None } else {
+        match call::converse::Speaker::find(&name).await {
+            Ok(s) => Some(s),
+            Err(e) => return voice_error(StatusCode::NOT_FOUND, "no_model", e),
+        }
+    };
+    if let Err(e) = voices::set_speaker(&name) {
+        return voice_error(StatusCode::INTERNAL_SERVER_ERROR, "not_kept", e);
+    }
+    let to_load = found.filter(|s| !s.loaded && hub.live_calls().is_empty());
+    let loading = to_load.is_some();
+    if let Some(s) = to_load {
+        tokio::spawn(async move {
+            if let Err(e) = s.load().await {
+                log::warn!("voice: {} is chosen for calls, and did not load: {e}", s.model);
+            }
+        });
+    }
+    Json(json!({"chosen": name, "loading": loading})).into_response()
 }
 
 async fn hush(State(hub): State<VoiceHub>, Path(id): Path<String>) -> axum::response::Response {

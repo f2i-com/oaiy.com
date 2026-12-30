@@ -88,6 +88,8 @@ pub struct Engines {
     /// The voice a lightweight engine speaks in, where it is not the one chosen now: a call's own, as it was chosen when
     /// the call began, or one being tried.
     lightweight: Option<Spoken>,
+    /// A model that hears and speaks itself, whatever is chosen (tests).
+    speaker: Option<super::call::converse::Speaker>,
 }
 
 #[cfg(test)]
@@ -172,23 +174,48 @@ impl Engines {
     }
 
     pub fn new(registry: RegistryHandle) -> Self {
-        Self { registry: Some(registry), http: reqwest::Client::new(), fixed: None, copied: Default::default(), pinned: None, call: None, lightweight: None }
+        Self { registry: Some(registry), http: reqwest::Client::new(), fixed: None, copied: Default::default(), pinned: None, call: None, lightweight: None, speaker: None }
     }
 
     /// Speech on a paired worker, whatever the network's settings say (tests).
     pub fn via(remote: crate::network::ServiceTarget) -> Self {
-        Self { registry: None, http: reqwest::Client::new(), fixed: None, copied: Default::default(), pinned: Some(remote), call: None, lightweight: None }
+        Self { registry: None, http: reqwest::Client::new(), fixed: None, copied: Default::default(), pinned: Some(remote), call: None, lightweight: None, speaker: None }
     }
 
     /// Speech on a paired worker, this computer's own (`registry`'s) answering where the worker does not (tests).
     #[cfg(test)]
     pub(crate) fn via_or_here(remote: crate::network::ServiceTarget, registry: RegistryHandle) -> Self {
-        Self { registry: Some(registry), http: reqwest::Client::new(), fixed: None, copied: Default::default(), pinned: Some(remote), call: None, lightweight: None }
+        Self { registry: Some(registry), http: reqwest::Client::new(), fixed: None, copied: Default::default(), pinned: Some(remote), call: None, lightweight: None, speaker: None }
     }
 
     /// Speech at fixed addresses (tests, or a voice server run by hand).
     pub fn at(stt: &str, tts: &str) -> Self {
-        Self { registry: None, http: reqwest::Client::new(), fixed: Some((stt.to_string(), tts.to_string())), copied: Default::default(), pinned: None, call: None, lightweight: None }
+        Self { registry: None, http: reqwest::Client::new(), fixed: Some((stt.to_string(), tts.to_string())), copied: Default::default(), pinned: None, call: None, lightweight: None, speaker: None }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn conversing(self, speaker: super::call::converse::Speaker) -> Self {
+        Self { speaker: Some(speaker), ..self }
+    }
+
+    /// Whether a model that hears and speaks itself is chosen for calls (it may not be there).
+    pub fn may_converse(&self) -> bool {
+        self.speaker.is_some() || super::voices::speaker().is_some()
+    }
+
+    /// ...and that model, as the engines have it now.
+    pub async fn converses(&self) -> Option<super::call::converse::Speaker> {
+        if self.speaker.is_some() {
+            return self.speaker.clone();
+        }
+        let name = super::voices::speaker()?;
+        match super::call::converse::Speaker::find(&name).await {
+            Ok(speaker) => Some(speaker),
+            Err(e) => {
+                log::warn!("voice: {name} is chosen for calls, and OAIY Voice answers them: {e}");
+                None
+            }
+        }
     }
 
     /// The same speech for one call: where its speech is first heard (as the call begins) is kept for the rest of it,

@@ -245,6 +245,28 @@ fn settings_in(dir: &Path) -> Value {
     std::fs::read_to_string(dir.join(SETTINGS)).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}))
 }
 
+/// The model that hears and speaks itself chosen to hold calls (its name in the engines); none: OAIY Voice answers them.
+pub fn speaker() -> Option<String> {
+    speaker_in(dir()?)
+}
+
+fn speaker_in(dir: &Path) -> Option<String> {
+    settings_in(dir).get("speaker").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+/// Choose it ("" for OAIY Voice), from the next call on.
+pub fn set_speaker(name: &str) -> Result<(), String> {
+    set_in(dir().ok_or("the voices folder is not set up")?, "speaker", json!(name.trim()))
+}
+
+fn set_in(dir: &Path, key: &str, value: Value) -> Result<(), String> {
+    let mut settings = settings_in(dir);
+    settings[key] = value;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let text = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join(SETTINGS), text).map_err(|e| e.to_string())
+}
+
 fn greeting_delay_in(dir: &Path) -> u64 {
     settings_in(dir).get("greetingDelayMs").and_then(Value::as_f64).map_or(GREETING_DELAY_MS, clamp_greeting_delay)
 }
@@ -260,11 +282,7 @@ fn set_greeting_delay_in(dir: &Path, ms: f64) -> Result<u64, String> {
         return Err(format!("greetingDelayMs is a number of milliseconds, 0 to {MAX_GREETING_DELAY_MS}"));
     }
     let ms = clamp_greeting_delay(ms);
-    let mut settings = settings_in(dir);
-    settings["greetingDelayMs"] = json!(ms);
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let text = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join(SETTINGS), text).map_err(|e| e.to_string())?;
+    set_in(dir, "greetingDelayMs", json!(ms))?;
     Ok(ms)
 }
 

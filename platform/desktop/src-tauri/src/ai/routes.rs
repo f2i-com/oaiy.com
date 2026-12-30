@@ -98,6 +98,11 @@ pub(crate) async fn engine_discovery_at(ui: Option<String>) -> Result<(String, V
     Ok((gateway, discovery))
 }
 
+/// The engines' gateway and its discovery document, where OAIY itself asks (`crate::voice::call::converse`).
+pub(crate) async fn engines_now() -> Result<(String, Value), String> {
+    engine_discovery_snapshot_at(crate::http::engines_ui(), false).await.map(|(gateway, discovery, _)| (gateway, discovery))
+}
+
 /// The engines' gateway and its discovery document, asked of the engines now. Only
 /// asks: nothing is started (the gateway answers discovery from its configuration).
 pub(super) async fn engine_discovery(st: &AiState) -> Result<(String, Value), String> {

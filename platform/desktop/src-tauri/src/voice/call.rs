@@ -68,6 +68,8 @@ use super::engines::{Engines, WIRE_RATE};
 use super::transfer::{self, Due, Effect as TransferEffect, Outcome, Tools, Transfer, Waiting};
 use super::{voices, VoiceHub, DESTINATION};
 
+pub mod converse;
+
 /// What the app asks of a live call.
 pub enum CallCommand {
     /// Speak `text`, after what is queued. Answers with its item's id. A `hold`
@@ -81,6 +83,11 @@ pub enum CallCommand {
     /// goodbye is said as a line of its own and the call stays open for the caller to end: no `finish_call` goes to the phone (it would
     /// refuse it, and the goodbye was said only once it accepted), and the answer says so (`callStaysOpen`).
     Finish { goodbye: String, reply: oneshot::Sender<Result<Value, String>> },
+    /// Have the model that hears and speaks itself hold this call, as `call.started` offered (`converse`), with the app's
+    /// instructions and tools. Answers once it does, or with why it does not (the app answers the call then, as ever).
+    Converse { brief: converse::Brief, reply: oneshot::Sender<Result<Value, String>> },
+    /// For the model that holds the call: what the tools it called gave, by their ids, and what it is to know.
+    Told { results: Vec<(String, String)>, notes: Vec<String>, reply: oneshot::Sender<Result<Value, String>> },
     /// Stop speaking: what plays is cut, what is queued is dropped.
     Hush,
     /// The caller spoke and no page is answering calls. While a request to reach the owner rings, or the owner is taking the
@@ -280,6 +287,8 @@ const HOLD_MAX: Duration = Duration::from_millis(3_000);
 const STREAM_QUIET: Duration = Duration::from_secs(90);
 /// How long one frame may take to go to the phone before the stream is taken for one it no longer reads.
 const SEND_WAIT: Duration = Duration::from_secs(30);
+/// How much longer than the phone rang the engines have to say whether the model chosen for calls is loaded.
+const LOOKED_FOR: Duration = Duration::from_millis(700);
 
 /// How the caller stands, for the speaker: speaking, or their last words not
 /// yet in (they may drop what waits to be said). Each utterance that ends is
@@ -438,6 +447,23 @@ fn greeting_delay(begin: &Value, start: &Value, configured: u64) -> Duration {
     Duration::from_millis(ms)
 }
 
+/// A model that hears and speaks itself, offered to the app as the call began: the greeting waits for it.
+struct Offered {
+    model: converse::Speaker,
+    until: Instant,
+    /// The app has said what it is to be: it reads that.
+    asked: Option<(tokio::task::AbortHandle, oneshot::Sender<Result<Value, String>>)>,
+}
+
+impl Offered {
+    fn answer(self, answer: Result<Value, String>) {
+        if let Some((opening, reply)) = self.asked {
+            opening.abort();
+            let _ = reply.send(answer);
+        }
+    }
+}
+
 /// Milliseconds since the call began (`formlogic.realtime.begin`): when things were said, for the app.
 #[derive(Clone, Default)]
 struct Clock(Arc<OnceLock<Instant>>);
@@ -487,6 +513,77 @@ impl OpenItem {
         let length = Duration::from_millis(self.samples * 1000 / WIRE_RATE as u64);
         let by_length = self.first_pcm.map_or(now, |t| t + length);
         by_length.max(self.last_pcm.unwrap_or(now)) + PLAYOUT_MARGIN
+    }
+}
+
+/// What a speaker says a call's lines on: the stream to the phone, and how the call stands. OAIY Voice's and a model that
+/// speaks itself ([`converse`]) have the same one, a call's.
+#[derive(Clone)]
+struct Stage {
+    out_tx: mpsc::Sender<Message>,
+    ids: Ids,
+    hub: VoiceHub,
+    epoch: Arc<AtomicU64>,
+    speaking: Arc<Mutex<Speaking>>,
+    current_item: Arc<Mutex<Option<String>>>,
+    clock: Clock,
+    ledger: Arc<Mutex<Ledger>>,
+    caller: Arc<Caller>,
+}
+
+impl Stage {
+    /// An item opened, for what is said in `epoch`. (Aokie plays one at a time: the last has played.)
+    async fn open(&self, epoch: u64) -> OpenItem {
+        let id = next_item("out");
+        *self.current_item.lock().unwrap() = Some(id.clone());
+        self.speaking.lock().unwrap().open = true;
+        let _ = self.out_tx.send(self.ids.event("formlogic.realtime.output_item_started", json!({"itemId": id}))).await;
+        OpenItem::new(id, epoch)
+    }
+
+    /// Close the open item: what it said, then done (Aokie holds even a cancelled item open until its exact item_done).
+    /// A cut item's done says so (`cancelled`, and only then): Aokie lets go of what it still holds of it to play (it
+    /// buffers up to 30 s), where a plain done is played out to its end. A Hush, or the owner taking a ring, is a cut
+    /// Aokie did not ask for, and what it held would otherwise go on playing over what comes next. (An older Aokie
+    /// ignores the word, and plays it out as before.) Answers with when it has played: the next waits for it.
+    async fn close(&self, item: OpenItem, cut: bool) -> Option<Instant> {
+        if !cut && !item.said.is_empty() {
+            let _ = self.out_tx.send(self.ids.event("formlogic.realtime.output_transcript", json!({"itemId": item.id, "transcript": item.said.join(" "), "final": true}))).await;
+        }
+        let mut done = json!({"itemId": item.id});
+        if cut {
+            done["cancelled"] = json!(true);
+        }
+        let _ = self.out_tx.send(self.ids.event("formlogic.realtime.output_item_done", done)).await;
+        // Played out, its lines are done with (a cut item's went with the cut).
+        if !cut {
+            self.ledger.lock().unwrap().played(&item.id);
+        }
+        *self.current_item.lock().unwrap() = None;
+        let mut s = self.speaking.lock().unwrap();
+        s.open = false;
+        // A cut item was flushed: it is heard no more, and the next may start now.
+        s.audible_until = (!cut).then(|| item.played_by());
+        if cut {
+            s.quiet_until = None;
+        }
+        s.audible_until
+    }
+
+    /// `text` went into `item`, all of it, heard from `from`: the app is told.
+    fn said(&self, item: &mut OpenItem, text: String, from: Option<Instant>) {
+        let until = item.heard_until.unwrap_or_else(Instant::now);
+        let from = from.unwrap_or(until);
+        self.hub.emit(json!({"type": "call.said", "callId": self.ids.call, "itemId": item.id, "text": text, "startMs": self.clock.ms(from), "endMs": self.clock.ms(until)}));
+        item.said.push(text);
+    }
+
+    /// The goodbye is said: its item ends with it, then Aokie hangs up once it has played.
+    async fn hang_up(&self, item: OpenItem, tool_call_id: &str) -> Option<Instant> {
+        let id = item.id.clone();
+        let played_by = self.close(item, false).await;
+        let _ = self.out_tx.send(self.ids.event("formlogic.realtime.hangup_requested", json!({"toolCallId": tool_call_id, "responseId": format!("resp_{id}"), "itemId": id}))).await;
+        played_by
     }
 }
 
@@ -818,6 +915,11 @@ where
 {
     // (the call's speech where it is first heard, for all of its lines: `Engines::for_call`)
     let engines = engines.for_call();
+    // The model that hears and speaks itself, where one is chosen for calls: asked after while the phone still rings.
+    let mut converses = Some({
+        let engines = engines.clone();
+        tokio::spawn(async move { engines.converses().await })
+    });
     // The start, before anything else.
     let (ids, start) = loop {
         match stream.next().await {
@@ -906,7 +1008,8 @@ where
     // The greeting, made ahead from the start: the phone opens the session before it answers, and the greeting is
     // made while it answers and the line settles (made again at the begin only where its words changed).
     let ahead: Ahead = Arc::default();
-    if !speak_only && (outbound || !greeting_delay(&json!({}), &start, voices::greeting_delay_ms()).is_zero()) {
+    // (not where a model that speaks itself is to say it: made in OAIY Voice's voice if it is not there after all)
+    if !speak_only && !engines.may_converse() && (outbound || !greeting_delay(&json!({}), &start, voices::greeting_delay_ms()).is_zero()) {
         let (_, _, known) = who_rang(&hub, &ids.call, &start_from, &start_name);
         let resumed = start_resume.is_some() || hub.in_handoff(&ids.call);
         let text = if resumed { greeting.clone() } else { super::callers::personal_greeting(&greeting, &known) };
@@ -919,54 +1022,25 @@ where
     // Whether the caller speaks, or their words are being heard: a new item waits (see `Caller`).
     let caller = Arc::new(Caller::default());
     let (speak_tx, mut speak_rx) = mpsc::unbounded_channel::<Speak>();
+    let stage = Stage { out_tx: out_tx.clone(), ids: ids.clone(), hub: hub.clone(), epoch: epoch.clone(), speaking: speaking.clone(), current_item: current_item.clone(), clock: clock.clone(), ledger: ledger.clone(), caller: caller.clone() };
     let speaker = {
-        let (out_tx, ids, hub, engines, epoch, speaking, current_item, voice, clock, ledger, caller, ahead) = (out_tx.clone(), ids.clone(), hub.clone(), engines.clone(), epoch.clone(), speaking.clone(), current_item.clone(), voice.clone(), clock.clone(), ledger.clone(), caller.clone(), ahead.clone());
+        let (stage, engines, voice, ahead) = (stage.clone(), engines.clone(), voice.clone(), ahead.clone());
         tokio::spawn(async move {
-            // Close the open item: what it said, then done (Aokie holds even a cancelled item open until its exact item_done).
-            // A cut item's done says so (`cancelled`, and only then): Aokie lets go of what it still holds of it to play (it
-            // buffers up to 30 s), where a plain done is played out to its end. A Hush, or the owner taking a ring, is a cut
-            // Aokie did not ask for, and what it held would otherwise go on playing over what comes next. (An older Aokie
-            // ignores the word, and plays it out as before.)
-            let close = |item: OpenItem, cut: bool| {
-                let (out_tx, ids, speaking, current_item, ledger) = (out_tx.clone(), ids.clone(), speaking.clone(), current_item.clone(), ledger.clone());
-                async move {
-                    if !cut && !item.said.is_empty() {
-                        let _ = out_tx.send(ids.event("formlogic.realtime.output_transcript", json!({"itemId": item.id, "transcript": item.said.join(" "), "final": true}))).await;
-                    }
-                    let mut done = json!({"itemId": item.id});
-                    if cut {
-                        done["cancelled"] = json!(true);
-                    }
-                    let _ = out_tx.send(ids.event("formlogic.realtime.output_item_done", done)).await;
-                    // Played out, its lines are done with (a cut item's went with the cut).
-                    if !cut {
-                        ledger.lock().unwrap().played(&item.id);
-                    }
-                    *current_item.lock().unwrap() = None;
-                    let mut s = speaking.lock().unwrap();
-                    s.open = false;
-                    // A cut item was flushed: it is heard no more, and the next may start now.
-                    s.audible_until = (!cut).then(|| item.played_by());
-                    if cut {
-                        s.quiet_until = None;
-                    }
-                    s.audible_until
-                }
-            };
+            let Stage { out_tx, ids, hub, epoch, speaking, clock, ledger, caller, .. } = &stage;
             let mut open: Option<OpenItem> = None;
             // When the last closed item has played: the next waits for it.
             let mut played_by: Option<Instant> = None;
             loop {
                 // A cut reply: its item is done now.
                 if let Some(item) = open.take_if(|i| i.epoch != epoch.load(Ordering::SeqCst)) {
-                    played_by = close(item, true).await;
+                    played_by = stage.close(item, true).await;
                 }
                 // While an item is open, more of the reply goes into it for as long as it still plays.
                 let message = match &open {
                     Some(item) => match tokio::time::timeout(item.played_by().saturating_duration_since(Instant::now()), speak_rx.recv()).await {
                         Ok(m) => m,
                         Err(_) => {
-                            played_by = close(open.take().unwrap(), false).await;
+                            played_by = stage.close(open.take().unwrap(), false).await;
                             continue;
                         }
                     },
@@ -996,11 +1070,7 @@ where
                     if job.epoch != epoch.load(Ordering::SeqCst) {
                         continue;
                     }
-                    let id = next_item("out");
-                    *current_item.lock().unwrap() = Some(id.clone());
-                    speaking.lock().unwrap().open = true;
-                    let _ = out_tx.send(ids.event("formlogic.realtime.output_item_started", json!({"itemId": id}))).await;
-                    open = Some(OpenItem::new(id, job.epoch));
+                    open = Some(stage.open(job.epoch).await);
                 }
                 let item = open.as_mut().unwrap();
                 if job.greeting {
@@ -1084,27 +1154,20 @@ where
                     speaking.lock().unwrap().quiet_until = (!cut).then(|| item.played_by() - PLAYOUT_MARGIN);
                 }
                 if cut {
-                    played_by = close(open.take().unwrap(), true).await;
+                    played_by = stage.close(open.take().unwrap(), true).await;
                     continue;
                 }
                 if spoken.is_ok() {
-                    item.said.push(job.text.clone());
                     ledger.lock().unwrap().went(job.job, item.samples * 1000 / WIRE_RATE as u64);
-                    let until = item.heard_until.unwrap_or_else(Instant::now);
-                    let from = heard_from.unwrap_or(until);
-                    hub.emit(json!({"type": "call.said", "callId": ids.call, "itemId": item.id, "text": job.text, "startMs": clock.ms(from), "endMs": clock.ms(until)}));
+                    stage.said(item, job.text.clone(), heard_from);
                 }
-                // The goodbye: its item ends with it, then Aokie hangs up once it has played.
                 if let Some(tool_call_id) = job.then_hangup {
-                    let item = open.take().unwrap();
-                    let id = item.id.clone();
-                    played_by = close(item, false).await;
-                    let _ = out_tx.send(ids.event("formlogic.realtime.hangup_requested", json!({"toolCallId": tool_call_id, "responseId": format!("resp_{id}"), "itemId": id}))).await;
+                    played_by = stage.hang_up(open.take().unwrap(), &tool_call_id).await;
                 }
             }
             if let Some(item) = open.take() {
                 let cut = item.epoch != epoch.load(Ordering::SeqCst);
-                close(item, cut).await;
+                stage.close(item, cut).await;
             }
         })
     };
@@ -1112,7 +1175,11 @@ where
     // The listener: finished utterances, one at a time, to text. One said over
     // us, and too short to have stopped us, is decided here by its words.
     let (utter_tx, mut utter_rx) = mpsc::unbounded_channel::<Utterance>();
+    // Whether a model that hears the caller itself holds the call: their words are written out for the record, and decide
+    // nothing.
+    let hears_itself = Arc::new(AtomicBool::new(false));
     let transcriber = {
+        let hears_itself = hears_itself.clone();
         let (out_tx, ids, hub, engines, speaking, epoch, caller, ledger, current_item, clock) = (out_tx.clone(), ids.clone(), hub.clone(), engines.clone(), speaking.clone(), epoch.clone(), caller.clone(), ledger.clone(), current_item.clone(), clock.clone());
         tokio::spawn(async move {
             while let Some(utterance) = utter_rx.recv().await {
@@ -1138,6 +1205,11 @@ where
                     }
                     Err(e) => {
                         caller.heard(utterance.seq);
+                        if hears_itself.load(Ordering::SeqCst) {
+                            // (heard all the same, by the model: the record lacks it)
+                            log::warn!("voice: {}: what the caller said was not written out: {e}", ids.call);
+                            continue;
+                        }
                         hub.emit(json!({"type": "call.error", "callId": ids.call, "message": e}));
                         // (So brief a sound may have been no word at all: nobody is asked to say a cough again.)
                         if utterance.brief {
@@ -1174,7 +1246,7 @@ where
                 }
                 // Their words make what the app gave us and we had not begun stale: it is dropped, and the app
                 // (told first) answers their words instead. An acknowledgement drops nothing (a reply taken up again, too).
-                if !backchannel {
+                if !backchannel && !hears_itself.load(Ordering::SeqCst) {
                     if let Some(sentences) = drop_unstarted(&epoch, &ledger, &current_item) {
                         hub.emit(json!({"type": "call.dropped", "callId": ids.call, "sentences": sentences, "atMs": clock.ms(Instant::now())}));
                     }
@@ -1209,6 +1281,11 @@ where
         let (engines, hub, call) = (engines.clone(), hub.clone(), ids.call.clone());
         tokio::spawn(async move {
             if let Err(e) = engines.warm().await {
+                // (a call held by a model that hears and speaks itself goes on without)
+                if engines.may_converse() {
+                    log::warn!("voice: {call}: {e}");
+                    return;
+                }
                 hub.emit(json!({"type": "call.error", "callId": call, "message": e}));
             }
         });
@@ -1249,10 +1326,25 @@ where
     let mut partial: Option<tokio::task::JoinHandle<()>> = None;
     let (partial_tx, mut partial_rx) = mpsc::unbounded_channel::<(u64, String)>();
     // To the speaker, and kept in the ledger; a job from a reply that was cut since is dropped.
+    // The model that holds the call, where one does ([`converse`]): the call's lines are its to say then.
+    let live: Mutex<Option<mpsc::UnboundedSender<converse::To>>> = Mutex::new(None);
+    let tell_live = |t: converse::To| live.lock().unwrap().as_ref().is_some_and(|l| l.send(t).is_ok());
+    // ...offered to the app as the call begins, until it holds the call or does not.
+    let mut offered: Option<Offered> = None;
+    let mut holding: Option<tokio::task::JoinHandle<()>> = None;
+    let (opened_tx, mut opened_rx) = mpsc::unbounded_channel::<Result<converse::Conversation, String>>();
+    let (from_live, mut from_live_rx) = mpsc::unbounded_channel::<converse::From>();
+    // One chosen and not loaded, which this call did without: loaded once the call is over, never during it (the model that
+    // answers the call may be the one it would take the place of).
+    let mut to_load: Option<converse::Speaker> = None;
+    let mut may_speak = true;
     let say = |job: SpeakJob| {
         if job.epoch == epoch.load(Ordering::SeqCst) {
             ledger.lock().unwrap().add(&job);
-            let _ = speak_tx.send(Speak::Job(job));
+            match &*live.lock().unwrap() {
+                Some(l) => drop(l.send(converse::To::Line(job))),
+                None => drop(speak_tx.send(Speak::Job(job))),
+            }
         }
     };
     let speak = |text: String, greeting: bool, then_hangup: Option<String>| -> String {
@@ -1263,6 +1355,7 @@ where
     let cut = || -> Vec<Line> {
         let was = epoch.fetch_add(1, Ordering::SeqCst);
         let _ = speak_tx.send(Speak::Wake);
+        tell_live(converse::To::Cut);
         ledger.lock().unwrap().take(was)
     };
     // Frames taken from the stream to see whether a stop is already there (see `stop_already_here`), and not yet read.
@@ -1280,6 +1373,11 @@ where
         transfer.request_on_wire(tools.transfer_sent_at());
         // The next moment one of the transfer's clocks has something to do: a caller is not left in silence.
         let watch = [transfer.next_deadline(), tools.next_expiry(timing.tool_answer)].into_iter().flatten().min();
+        // An owner's device has the call: the model that holds it says nothing more of its own.
+        if transfer.may_speak() != may_speak {
+            may_speak = transfer.may_speak();
+            tell_live(converse::To::MaySpeak(may_speak));
+        }
         tokio::select! {
             // The phone no longer reads what is sent to it: nothing said reaches the caller, so the call is over here.
             ended = &mut writer => {
@@ -1344,6 +1442,22 @@ where
                                         started[key] = json!(value);
                                     }
                                 }
+                                // A model that hears and speaks itself may hold this call: the app is asked to say what it is to be.
+                                let found = match converses.take() {
+                                    Some(asked) if hub.page_answers() => tokio::time::timeout(LOOKED_FOR, asked).await.ok().and_then(Result::ok).flatten(),
+                                    _ => None,
+                                };
+                                match found {
+                                    Some(model) if model.loaded => {
+                                        started["converse"] = json!({"model": model.model});
+                                        offered = Some(Offered { model, until: Instant::now() + converse::OPENS_WITHIN, asked: None });
+                                    }
+                                    Some(model) => {
+                                        log::warn!("voice: {}: {} is chosen for calls and is not loaded: OAIY Voice answers this one, and it is loaded after it", ids.call, model.model);
+                                        to_load = Some(model);
+                                    }
+                                    None => {}
+                                }
                                 hub.emit(started);
                                 if !hub.page_answers() && !hub.in_handoff(&ids.call) {
                                     log::warn!(
@@ -1362,7 +1476,11 @@ where
                                     let delay = greeting_delay(&v, &start, voices::greeting_delay_ms());
                                     opening = Opening::after(Instant::now(), outbound, delay);
                                     log::info!("voice: {}: the call began; its greeting waits {} ms for the line", ids.call, if opening.is_some() { delay.as_millis() } else { 0 });
-                                    if opening.is_none() {
+                                    if offered.is_some() {
+                                        // (in the model's voice, once it has read its instructions)
+                                        let now = Instant::now();
+                                        opening.get_or_insert(Opening { settle: now, latest: now, heard: false });
+                                    } else if opening.is_none() {
                                         let_go(&ahead);
                                         speak(greeting.clone(), true, None);
                                     } else {
@@ -1466,7 +1584,10 @@ where
                         }
                         let (out, quiet) = heard_now(&speaking);
                         detector.speaking_out = out;
-                        for heard in detector.push(&audio::samples(&bytes)) {
+                        let samples = audio::samples(&bytes);
+                        let detected = detector.push(&samples);
+                        tell_live(converse::To::Heard(samples));
+                        for heard in detected {
                             match heard {
                                 Heard::Started { at_ms } => {
                                     // No new item starts over them.
@@ -1479,7 +1600,8 @@ where
                                     // Over the greeting the caller is heard, not obeyed: it plays on.
                                     // Over the rest of what we say, not yet: it may be an "mm-hmm".
                                     let (next, tell) = Hearing::began(out, quiet, ending);
-                                    hearing = next;
+                                    // (over a model that hears them itself, it decides: nothing of ours stops it, but at the goodbye)
+                                    hearing = Hearing { may_cut: next.may_cut && !hears_itself.load(Ordering::SeqCst), ..next };
                                     so_far = None;
                                     said_over += 1;
                                     early = opening.is_some();
@@ -1648,6 +1770,22 @@ where
                         resume = None;
                         cut();
                     }
+                    CallCommand::Converse { brief, reply } => match offered.as_mut().filter(|o| o.asked.is_none()) {
+                        Some(offer) => {
+                            let (model, opened) = (offer.model.clone(), opened_tx.clone());
+                            let opening = tokio::spawn(async move {
+                                let _ = opened.send(model.open(&brief).await);
+                            });
+                            offer.asked = Some((opening.abort_handle(), reply));
+                        }
+                        None => {
+                            let _ = reply.send(Err("no model that speaks itself waits to hold this call".into()));
+                        }
+                    },
+                    CallCommand::Told { results, notes, reply } => {
+                        let told = (results.is_empty() || tell_live(converse::To::Results(results))) && notes.into_iter().all(|n| tell_live(converse::To::Note(n)));
+                        let _ = reply.send(if told && live.lock().unwrap().is_some() { Ok(json!({})) } else { Err("no model that speaks itself holds this call".into()) });
+                    }
                     CallCommand::NoAnswerer => {
                         match transfer.answer_caller(Instant::now()) {
                             // (No page answers, or this would not have been asked: nobody can take a message, so it is not offered.)
@@ -1786,6 +1924,56 @@ where
                     }
                 }
             }
+            // The model that was offered the call has read its instructions, or does not take it.
+            Some(opened) = opened_rx.recv() => {
+                // (come too late, it is let go: the call is OAIY Voice's)
+                let Some(offer) = offered.take() else { continue };
+                let answer = match opened {
+                    Ok(talk) => {
+                        let (to, given) = mpsc::unbounded_channel();
+                        let model = talk.model.clone();
+                        holding = Some(tokio::spawn(converse::hold(stage.clone(), talk, given, from_live.clone(), allow_transfer)));
+                        *live.lock().unwrap() = Some(to);
+                        hears_itself.store(true, Ordering::SeqCst);
+                        may_speak = true;
+                        log::info!("voice: {}: held by {model}, which hears and speaks itself, {} ms into the call", ids.call, clock.ms(Instant::now()));
+                        Ok(json!({"model": model}))
+                    }
+                    Err(e) => {
+                        log::warn!("voice: {}: {} does not hold this call ({e}): OAIY Voice answers it", ids.call, offer.model.model);
+                        Err(e)
+                    }
+                };
+                offer.answer(answer);
+            }
+            _ = tokio::time::sleep_until(offered.as_ref().map_or_else(|| Instant::now() + Duration::from_secs(3600), |o| o.until).into()), if offered.is_some() => {
+                if let Some(offer) = offered.take() {
+                    log::warn!("voice: {}: {} was not ready in {} s: OAIY Voice answers this call", ids.call, offer.model.model, converse::OPENS_WITHIN.as_secs());
+                    offer.answer(Err("the model was not ready in time".into()));
+                }
+            }
+            Some(from) = from_live_rx.recv() => match from {
+                // As a line of the app's that promises the owner is not said: a line that is true is, and the model is told.
+                converse::From::Promised(said) => {
+                    if transfer.may_speak() {
+                        let line = if transfer.awaiting_owner() || tools.transfer_pending() { transfer.hold_instead(Instant::now()) } else { transfer.wait_instead(Instant::now()) };
+                        cut();
+                        speak(line.to_string(), false, None);
+                        tell_live(converse::To::Note(format!("The caller did not hear what you just said, because no one has answered yet: they heard \"{line}\" instead. Never say that you are putting them through: ask for the owner with your tool, and you will be told how it comes out.")));
+                        hub.emit(json!({"type": "call.line_replaced", "callId": ids.call, "wanted": said, "said": line}));
+                    }
+                }
+                // Gone in the middle of the call: OAIY Voice and the app go on with it.
+                converse::From::Left { why, unsaid } => {
+                    log::warn!("voice: {}: the model that held the call left it ({why}): OAIY Voice goes on with it", ids.call);
+                    *live.lock().unwrap() = None;
+                    hears_itself.store(false, Ordering::SeqCst);
+                    hub.emit(json!({"type": "call.model_left", "callId": ids.call, "message": why}));
+                    for job in unsaid {
+                        let _ = speak_tx.send(Speak::Job(job));
+                    }
+                }
+            },
             // The words of what they said over us, heard at a pause in it.
             // What they are saying over us, while they still say it.
             Some((of, words)) = partial_rx.recv() => {
@@ -1852,7 +2040,7 @@ where
                 }
             }
             // The greeting's settle, or its latest: look again (an hour on while nothing waits; it is not polled then).
-            _ = tokio::time::sleep_until(opening.map_or_else(|| Instant::now() + Duration::from_secs(3600), |o| o.next_look(Instant::now())).into()), if opening.is_some() => {}
+            _ = tokio::time::sleep_until(opening.map_or_else(|| Instant::now() + Duration::from_secs(3600), |o| o.next_look(Instant::now())).into()), if opening.is_some() && offered.is_none() => {}
             // A call whose stream has carried nothing at all, not even the silence a live line sends, for longer than any
             // pause on a call: the phone left it without closing it. It ends here, rather than being counted as live for
             // ever (which holds updates and the plugins' voice back).
@@ -1937,7 +2125,8 @@ where
             }
         }
         // The line is open: the greeting, then what waited for it. A call that ends first says nothing.
-        if opening.is_some_and(|o| o.due(Instant::now(), detector.in_speech())) {
+        // (nor before the model that is to say it has the call, or does not take it)
+        if offered.is_none() && opening.is_some_and(|o| o.due(Instant::now(), detector.in_speech())) {
             opening = None;
             // What the caller says from now on is said over the greeting (the speaker marks it too, once it starts).
             speaking.lock().unwrap().quiet_until = Some(Instant::now() + Duration::from_secs(60));
@@ -1953,6 +2142,22 @@ where
     epoch.fetch_add(1, Ordering::SeqCst);
     // Nor made: a greeting still being made ahead is let go.
     let_go(&ahead);
+    // The model's part is over with it.
+    if let Some(offer) = offered.take() {
+        offer.answer(Err("the call ended".into()));
+    }
+    *live.lock().unwrap() = None;
+    if let Some(held) = holding.take() {
+        let _ = held.await;
+    }
+    if let Some(model) = to_load.filter(|_| hub.live_calls().iter().all(|c| *c == ids.call)) {
+        tokio::spawn(async move {
+            match model.load().await {
+                Ok(()) => log::info!("voice: {} is loaded for the next call", model.model),
+                Err(e) => log::warn!("voice: {} was not loaded for the next call: {e}", model.model),
+            }
+        });
+    }
 
     // Whether this session still carried the call as it ended: one that another session has taken the call from (the phone opened a second stream for
     // a call that was still live) ends alone. It does not end the call, hand it to the owner, tell the app it ended or end what rings for it: the call
@@ -1997,6 +2202,8 @@ where
     let _ = transcriber.await;
     epoch.fetch_add(1, Ordering::SeqCst);
     let _ = speaker.await;
+    // (the writer ends with the last of these: the stream to the phone is closed then)
+    drop(stage);
     drop(out_tx);
     if !writer_ended {
         let _ = writer.await;
@@ -2515,6 +2722,11 @@ mod tests {
         }
 
         async fn open(hub: VoiceHub, speech: SpeechServer, at: String, call: String, fields: Value) -> Self {
+            let engines = Engines::at(&at, &at);
+            Self::open_on(hub, speech, at, call, fields, engines).await
+        }
+
+        async fn open_on(hub: VoiceHub, speech: SpeechServer, at: String, call: String, fields: Value, engines: Engines) -> Self {
             let events = hub.inner.events.subscribe();
             let (to_desktop, from_aokie) = mpsc::unbounded_channel::<Message>();
             let (to_aokie, from_desktop) = mpsc::unbounded_channel::<Message>();
@@ -2522,7 +2734,7 @@ mod tests {
             let peek_only = Arc::new(Mutex::new(None));
             let stream = PeekFirst { inner: Box::pin(stream), peek_only: peek_only.clone() };
             let sink = futures_util::sink::unfold(to_aokie, |tx, m: Message| async move { tx.send(m).map(|()| tx).map_err(|_| "Aokie hung up") });
-            tokio::spawn(run_on(Box::pin(sink), Box::pin(stream), hub.clone(), Engines::at(&at, &at)));
+            tokio::spawn(run_on(Box::pin(sink), Box::pin(stream), hub.clone(), engines));
             let fence_broken = Arc::new(AtomicBool::new(false));
             let from_desktop = plays(from_desktop, to_desktop.clone(), call.clone(), fence_broken.clone());
             let mut start = json!({"type": "formlogic.realtime.start", "callId": call, "generation": 1, "destinationOrigin": DESTINATION, "sampleRate": WIRE_RATE, "greeting": GREETING, "direction": "inbound"});
@@ -4526,6 +4738,8 @@ mod tests {
         assert_eq!(answer_of(first_transfer).await.unwrap()["output"]["status"], "ringing");
     }
 
+    // A call held by a model that hears and speaks itself.
+    mod conversing;
     // The whole of it in one process: the ring on the desktop, the phone plugin, the messages.
     mod owner_flow;
 }
