@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api, type Job } from './api';
 import { JobCard } from './JobCard';
 import { NewJob } from './NewJob';
@@ -9,6 +9,10 @@ export function App() {
   const [jobs, setJobs] = useState<Job[] | null>(null);
   const [words, setWords] = useState('');
   const [problem, setProblem] = useState('');
+  // What is in the search box now, and which reading of the list is the newest: an older answer that comes late is not shown.
+  const search = useRef('');
+  const newest = useRef(0);
+  search.current = words;
 
   useEffect(() => {
     void run(async () => {});
@@ -18,13 +22,21 @@ export function App() {
   async function run(work: () => Promise<unknown>): Promise<boolean> {
     try {
       await work();
-      setJobs(await api.jobs(words));
-      setProblem('');
-      return true;
     } catch (error) {
       setProblem((error as Error).message);
       return false;
     }
+    const mine = ++newest.current;
+    try {
+      const found = await api.jobs(search.current);
+      if (mine === newest.current) {
+        setJobs(found);
+        setProblem('');
+      }
+    } catch (error) {
+      if (mine === newest.current) setProblem((error as Error).message);
+    }
+    return true;
   }
 
   const open = (jobs ?? []).filter((job) => job.status !== 'done');

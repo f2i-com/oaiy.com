@@ -10,7 +10,8 @@
 //   8. fullstack-sqlite starter installation + .softn archive export integrity
 //   9. The React (TSX) + PHP starter: its screens, its API, what it refuses, and its database over a reload
 //  10. Each backend as src/softn/web-starters.md shows it: PHP, JavaScript, TypeScript, Python and Rust
-//  11. What a PHP backend could not do is in softn_check, with its line
+//  11. The limits the guide names of each backend are there, and the check says them first
+//  12. What a PHP backend could not do is in softn_check, with its line
 //
 // Run: node tests/e2e/fullstack-sqlite.mjs
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
@@ -349,6 +350,8 @@ document.getElementById('status').textContent = row.body;
     expect(!added.isError && added.content.includes('2 open, worth $140.50') && added.content.includes("Laptop'; DROP TABLE jobs") && added.content.includes('named "Reopen Road bike: new chain"'), added.content);
     const today = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
     expect(added.content.includes(`Zoë O'Neil 🚲 · added ${today}`), `the job's date is not today's (${today}):\n${added.content}`);
+    const none = await tool('softn_interact', { app: root, actions: [{ fill: 'Search jobs', value: '_' }] });
+    expect(none.content.includes('No job matches.'), none.content);
     const found = await tool('softn_interact', { app: root, actions: [{ fill: 'Search jobs', value: "o'neil" }] });
     expect(found.content.includes('Laptop') && !found.content.includes('Kettle'), found.content);
 
@@ -357,6 +360,26 @@ document.getElementById('status').textContent = row.body;
     expect(again.content.includes('2 open, worth $140.50') && again.content.includes("Laptop'; DROP TABLE jobs"), again.content);
     const names = await page.evaluate(async (app) => { const { buildSoftn } = await import('/src/softn/softn.ts'); return Array.from(buildSoftn(window.harness.preview.vfs, app)); }, root).then((bytes) => Object.keys(unzipSync(new Uint8Array(bytes))));
     for (const name of ['manifest.json', 'index.html', 'src/App.tsx', 'backend/index.php', 'db/schema.sql']) expect(names.includes(name), `the export has no ${name}: ${names.join(', ')}`);
+  });
+
+  await check("an app opens with what the agent's SQL left, a new column in its schema is there, and other edits keep what was entered", async () => {
+    const root = 'apps/Repair-Desk';
+    const write = (path, from, to) => page.evaluate((p, a, b) => { const { vfs } = window.harness.preview; const text = vfs.readText(`/${p}`); if (!text.includes(a)) throw new Error(`${p} has no ${a}`); window.harness.write(p, text.replace(a, () => b)); window.harness.preview.changed(p); }, `${root}/${path}`, from, to);
+    const opens = async () => { const { content } = await tool('softn_check', { app: root }); expect(content.includes('no problems found in the files') && content.includes('rendered without reported errors'), content); return (await tool('softn_inspect', { app: root })).content; };
+    await write('src/App.tsx', '<h1>Repair Desk</h1>', '<h1>Repair Bench</h1>');
+    const kept = await opens();
+    expect(kept.includes('# Repair Bench') && kept.includes('2 open, worth $140.50'), kept);
+
+    await write('db/schema.sql', '  item TEXT NOT NULL,', "  item TEXT NOT NULL,\n  note TEXT NOT NULL DEFAULT 'ring first',");
+    await write('backend/index.php', 'item, price, status, created_at', "item || ' (' || note || ')' AS item, price, status, created_at");
+    const column = await opens();
+    expect(column.includes('Kettle: leaks at the base (ring first)'), column);
+
+    const run = await tool('sqlite_execute', { app: root, sql: "UPDATE jobs SET note = 'no hurry' WHERE item LIKE 'Kettle%'" });
+    expect(!run.isError && run.content.includes('manifest.json no longer runs db/schema.sql'), run.content);
+    await page.evaluate((r) => { window.harness.preview.changed(`${r}/desk.db`); window.harness.preview.changed(`${r}/manifest.json`); }, root);
+    const changed = await opens();
+    expect(changed.includes('Kettle: leaks at the base (no hurry)') && changed.includes('2 open, worth $65.50'), changed);
   });
 
   const guide = readFileSync('src/softn/web-starters.md', 'utf8').replaceAll('\r\n', '\n');
@@ -396,6 +419,29 @@ document.querySelector('p').textContent = say.join(' | ');`,
       expect(/GET 200 .*First/.test(content) && content.includes('GET 404'), content);
     });
   }
+
+  await check("what the guide says of each backend's limits is so, and the check says it before the app runs", async () => {
+    const says = async (runtime, entry, code, more = {}) => {
+      const root = `apps/limits-${runtime}`;
+      await notesApp(root, runtime, entry, code);
+      await page.evaluate((r, files) => { for (const [path, text] of files) window.harness.write(`${r}/${path}`, text); }, root, Object.entries(more));
+      const checked = (await tool('softn_check', { app: root })).content;
+      // (what the runtime itself makes of it, as a person who opens the app sees it)
+      await page.evaluate(async (app) => { void window.harness.preview.render(true); await window.harness.preview.check({ kind: 'app', root: app }); }, root).catch(() => {});
+      return [checked, (await tool('softn_inspect', { app: root })).content];
+    };
+    const [imports, ran] = await says('javascript', 'backend/server.js', "import { a } from './a.js';\n" + js, { 'backend/a.js': 'export const a = 1;' });
+    expect(imports.includes('ERROR backend/server.js: line 1: the backend is one script here, and cannot import'), imports);
+    expect(ran.includes('Cannot use import statement'), `a JavaScript backend can import now: take it out of webHabits.ts and web-starters.md\n${ran}`);
+    const [missing, python] = await says('python', 'backend/server.py', 'import sqlite3\n' + backends[3][2]);
+    expect(missing.includes("line 1: the backend's Python has no sqlite3 module") && python.includes("No module named 'sqlite3'"), `${missing}\n${python}`);
+    const [, php] = await says('php', 'backend/index.php', "<?php require __DIR__ . '/src/Say.php'; session_start(); header('Content-Type: application/json'); echo json_encode(['files' => count($_FILES), 'raw' => strlen(file_get_contents('php://input')), 'said' => App\\Say::it(), 'ok' => password_verify('a', password_hash('a', PASSWORD_DEFAULT))]);", {
+      'backend/src/Say.php': "<?php namespace App; final class Say { public static function it(): string { return 'from another file'; } }",
+      'app.js': "const f = new FormData(); f.append('file', new File(['hello'], 'a.txt')); const say = [];\nfor (const [path, init] of [['/api/up', { method: 'POST', body: f }], ['/api/up?name=a.txt', { method: 'POST', body: new File(['hello'], 'a.txt') }], ['/api/export.csv'], ['/api/export?format=csv']]) { const r = await fetch(path, init); say.push(r.status + ' ' + await r.text()); }\ndocument.querySelector('p').textContent = say.join(' | ');",
+    });
+    expect(php.includes('"files":0') && php.includes('404 Not Found: /api/export.csv'), `PHP takes uploads or file-like paths now: say so in web-starters.md\n${php}`);
+    expect(php.includes('"files":0,"raw":5,"said":"from another file","ok":true') && !php.includes('404 Not Found: /api/export?'), php);
+  });
 
   await check('what a PHP backend could not do is in softn_check with its line, and a page that asks without end is still checked', async () => {
     const root = 'apps/notes-php';

@@ -163,22 +163,33 @@ On `main` after 0.1.37, not released.
 - The Low VRAM voices make tts.computer's voice effects: 53 sounds, 25 ways to speak, pauses and songs, written in the text as `[laugh]` or `[whisper] …`. The Agent is told of them on calls, and they work in greetings. The voice's card plays each one.
 - An engine that cannot make them (Standard, or an older paired computer) is given the text without them, so none is read aloud.
 - Whispers are harder to understand (11 to 22 of 66 words misheard by a recogniser, against 1 to 5), so the Agent is told not to whisper details. Songs play, but how good they sound was not judged.
+- A laugh does not confuse the rest of the call: a "yeah" said over `Would Tuesday suit you? [chuckle]` still counts as the answer, and a known caller greeted with `[excited] Hi!` hears one hello, not two.
+
+**A long reply is no longer cut off on a call.** Aokie holds 30 seconds of sound it has not played yet and stops a reply at more. OAIY sent each reply as fast as the engine made it, which for the Low VRAM voices is many times faster than speech, so a reply of over half a minute could be cut. OAIY now stays at most 25 seconds ahead (`MOST_AHEAD` in `voice/call.rs`).
 
 **Apps with a backend: React, PHP and SQLite in one container** ([guide](app/src/softn/web-starters.md))
 - New starter **React + PHP** (`app/starters/react-php`), in New SoftN app and for the Agent: React screens in TSX, a PHP API and an SQLite database, with no build step.
 - The Agent's guide has PHP, TypeScript and Rust beside JavaScript and Python, and how to give an app you have a backend. `fullstack-sqlite.mjs` runs each sample as the guide shows it.
 - `softn_check` waits for the backend's first answers and reports what failed there, with its line. A page's "Unexpected token in JSON" used to hide the cause. It also takes JSX, which it refused.
 - `softn_interact`: a form the browser would not send says which field and why. Keys reach the app when the person is typing elsewhere, and Enter sends a form once; it did nothing, or sent it twice.
+- The check names what a JavaScript, TypeScript or Python backend cannot do here (it is one file, with no imports of its own files, and some Python modules are missing), and the guide says how PHP and Rust split theirs into files.
+- The Agent's SQL tools now prepare an app's database as the app does when it opens: its schema, then its first rows, then its migrations. Before, `sqlite_execute` could leave an app that no longer opened, because its first rows were added a second time.
+- The Agent's key presses do what a keyboard's do: Enter and Space press the button in focus, and a game hears its keys after its Start button has gone.
 - The editor colours PHP, SQL and Rust.
 
-**For SoftN and XDB,** found while building these. OAIY works around each, and `webapps.mjs` fails when one is fixed so that the workaround can go:
+**For SoftN and XDB,** found while building these. OAIY's guide or check covers each, and `webapps.mjs` or `fullstack-sqlite.mjs` fails when one is fixed, so that its workaround can go:
 - A `<select>` in JSX shows its last option at first, whatever its `value` says. The built-in React (`guest-react-vendor.ts`) sets the value before the options are there, and puts them in last to first. The built-in Preact (`guest-vendors.ts`) ignores `value` too.
 - XDB's SQLite has no clock: `CURRENT_TIMESTAMP` and `datetime('now')` always give 2026-01-01 00:00:00.
 - A Rust backend's database error says `Database(<sqlx_db_error>)`, not what was wrong.
+- A form sent as `FormData` does not reach PHP's `$_POST` or `$_FILES`. JSON does, and so does a file sent as the request's body.
+- A PHP backend is not asked for a path that ends like a file (`/api/export.csv`): the app gets a 404. JavaScript and Rust backends are asked.
+- A JavaScript, TypeScript or Python backend is a single file: it cannot import another file of the app.
 
 **Adding a model by a pasted path.** Engines → Models → Add a model refused a path in quotes, which is what Windows' "Copy as path" gives, as a name Windows does not allow. It now takes the path with or without them. A Neutrino-2 folder is also recognised by the folder above its `weights` folder.
 
 **Still in UTC:** code in a flow's logic block, and the scripts and shell the Agent runs. There `new Date().getHours()` is the hour in UTC, and before 10 or 11 in the morning in Sydney "today" is yesterday. Changing it would change what saved flows answer, so it is left for the owner to decide.
+
+**Two of the desktop's tests** (`services/registry.rs`) failed now and then on a busy computer, because they allowed 2 seconds. They now allow 20.
 
 **Not tested:** what the update of 29 December names.
 

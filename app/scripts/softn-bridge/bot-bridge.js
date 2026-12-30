@@ -124,7 +124,7 @@
       // page's own, which could not read such an answer, is another matter.)
       setTimeout(() => {
         const words = squeezed(body).slice(0, 60);
-        if (!words || !saidLately.slice(request.said).some((text) => text.includes(words))) report('error', `The app's backend answered ${message.status} to ${request.method} ${request.path}${body ? `: ${body}` : ''}`);
+        if (words.length < 12 || !saidLately.slice(request.said).some((text) => text.includes(words))) report('error', `The app's backend answered ${message.status} to ${request.method} ${request.path}${body ? `: ${body}` : ''}`);
       }, 50);
     };
     window.Worker = class Worker extends NativeWorker {
@@ -133,14 +133,15 @@
         if (!/^softn-backend/.test((options && options.name) || '')) return;
         Object.assign(backend, { started: this, ready: false, asked: 0, answered: 0, changed: performance.now() });
         backend.waiting.clear();
-        this.addEventListener('message', (event) => heard(event.data));
-        this.addEventListener('error', () => backend.waiting.clear());
+        // (a backend that was replaced may still be answering, and the new one counts its requests from 1 too)
+        this.addEventListener('message', (event) => this === backend.started && heard(event.data));
+        this.addEventListener('error', () => this === backend.started && backend.waiting.clear());
       }
       postMessage(message, ...rest) {
         super.postMessage(message, ...rest);
         if (this !== backend.started || !message || message.type !== 'fetch') return;
         backend.asked++;
-        backend.waiting.set(message.reqId, { method: message.method, path: message.path, said: saidLately.length });
+        backend.waiting.set(message.reqId, { method: message.method, path: message.path, said: saidLately.length, at: performance.now() });
       }
       terminate() {
         super.terminate();
@@ -154,6 +155,8 @@
     const first = [...backend.waiting.keys()];
     const before = backend.answered;
     while (backend.started && performance.now() < until) {
+      // (the runtime gives a request up after 30 s, and says nothing of it here)
+      for (const [id, request] of backend.waiting) if (performance.now() - request.at > 30_000) backend.waiting.delete(id);
       // (a page that asks again and again, for news, is never quiet: a dozen answers are enough)
       if (backend.answered - before >= 12 && !first.some((id) => backend.waiting.has(id))) return;
       // (a page asks its first question a moment after the backend is ready)
@@ -222,7 +225,22 @@
    * result, like a button that does nothing.
    */
   let refused = [];
-  const refuses = (event) => refused.push(`"${labelOf(event.target)}": ${event.target.validationMessage}`);
+  let asking = 0;
+  const refuses = (event) => {
+    if (!asking) refused.push(`"${labelOf(event.target)}": ${event.target.validationMessage}`);
+  };
+  // (a page that only asks whether its fields are right, as it does to grey out its button, is told by the same event)
+  for (const kind of [HTMLFormElement, HTMLInputElement, HTMLSelectElement, HTMLTextAreaElement]) {
+    const { checkValidity } = kind.prototype;
+    kind.prototype.checkValidity = function () {
+      asking++;
+      try {
+        return checkValidity.call(this);
+      } finally {
+        asking--;
+      }
+    };
+  }
   document.addEventListener('invalid', refuses, true);
   const nativeAttachShadow = Element.prototype.attachShadow;
   if (typeof nativeAttachShadow === 'function') {
@@ -466,7 +484,11 @@
   };
   /** A click as a person's: the pointer's and the mouse's own events come before it. */
   const press = (el) => {
-    for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) el.dispatchEvent(new (type.startsWith('pointer') ? PointerEvent : MouseEvent)(type, { bubbles: true, cancelable: true, composed: true }));
+    for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
+      const taken = !el.dispatchEvent(new (type.startsWith('pointer') ? PointerEvent : MouseEvent)(type, { bubbles: true, cancelable: true, composed: true }));
+      // (the button pressed has the focus from here, unless the page keeps it where it is)
+      if (type === 'mousedown' && !taken) el.closest('input, textarea, select, button, a[href], [tabindex]')?.focus({ preventScroll: true });
+    }
     el.click();
   };
   /** Choose in a select the app's components draw: open it, and press the options asked for. */
@@ -524,17 +546,43 @@
     return wanted.length ? `chose ${texts.filter((t) => want.includes(t.toLowerCase())).map((t) => `"${t}"`).join(', ')} in "${name}"` : `chose nothing in "${name}"`;
   };
   /**
-   * What was last filled, chosen or clicked: where a person's next key goes. A browser gives a field in this frame the
-   * focus only once the person has been in the frame, and the agent works while they are elsewhere.
+   * What was last filled, chosen, clicked or given the focus by the page: where a person's next key goes. A browser
+   * gives a field in this frame the focus only once the person has been in the frame, and the agent works while they
+   * are elsewhere.
    */
   let lastUsed = null;
+  const { focus, blur } = HTMLElement.prototype;
+  HTMLElement.prototype.focus = function (options) {
+    lastUsed = this;
+    return focus.call(this, options);
+  };
+  HTMLElement.prototype.blur = function () {
+    if (lastUsed === this) lastUsed = null;
+    return blur.call(this);
+  };
   const keyTarget = () => {
     const sr = activeShadow();
     const focused = (sr && sr.activeElement) || (document.activeElement && document.activeElement !== document.body && !(sr && document.activeElement === lastBox) ? document.activeElement : null);
-    if (focused) return focused;
-    // (a key pressed with nothing in focus is the page's, and the runtime passes that on to the app)
-    return lastUsed && lastUsed.isConnected && lastUsed.matches('input, textarea, select, button, a[href], [tabindex], [contenteditable="true"]') ? lastUsed : document.body;
+    // (a key pressed with nothing in focus is the page's, and the runtime passes that on to the app. A start button that
+    // hides or greys itself out as it is clicked loses the focus: the game hears the next key, not the button.)
+    const there = (el) => el && el.isConnected && !el.matches(':disabled') && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
+    if (there(focused)) return focused;
+    // (a field to catch keys with is hidden from readers, "aria-hidden", and still takes them)
+    return there(lastUsed) && (lastUsed.isContentEditable || lastUsed.matches('input, textarea, select, button, summary, a[href], [tabindex]')) ? lastUsed : document.body;
   };
+  const BUTTON = 'button, summary, input[type="button"], input[type="submit"], input[type="reset"], input[type="image"]';
+  /** Enter in a field of a classic app or a plain page: what a browser does with it. (A web app's runtime does this itself.) */
+  const enterIn = (field) => {
+    const form = field.form;
+    if (!form || /^(?:file|color)$/.test(field.type)) return;
+    // (`form.elements` leaves out a button that is a picture)
+    const its = [...form.getRootNode().querySelectorAll('input, button')].filter((el) => el.form === form);
+    const send = its.find((el) => /^(?:submit|image)$/.test(el.type));
+    if (send) {
+      if (!send.matches(':disabled')) send.click();
+    } else if (its.filter((el) => /^(?:text|search|url|tel|email|password|date|month|week|time|datetime-local|number)$/.test(el.type)).length <= 1) form.requestSubmit?.();
+  };
+  const KEY_CODES = { Enter: 13, Escape: 27, Tab: 9, Backspace: 8, Delete: 46, Shift: 16, Control: 17, Alt: 18, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Home: 36, End: 35, PageUp: 33, PageDown: 34 };
   /** The key's place on the keyboard, which games read. */
   const codeOf = (key) => (key === ' ' ? 'Space' : /^[a-z]$/i.test(key) ? `Key${key.toUpperCase()}` : /^\d$/.test(key) ? `Digit${key}` : key);
   const act = async (action) => {
@@ -588,9 +636,10 @@
       return `chose "${clean(option.textContent)}" in "${labelOf(el)}"`;
     }
     if (typeof action.key === 'string') {
-      const target = keyTarget();
       const key = action.key === 'Space' ? ' ' : action.key;
-      const init = { key, code: codeOf(key), bubbles: true, cancelable: true, composed: true };
+      // (`keyCode` and `keypress` are old, and much code still asks them for Enter)
+      const keyCode = KEY_CODES[key] ?? (/^[a-z0-9 ]$/i.test(key) ? key.toUpperCase().charCodeAt(0) : 0);
+      const init = { key, code: codeOf(key), keyCode, bubbles: true, cancelable: true, composed: true };
       // `hold`: the key kept down that long (ms) before it is let go, as a game that moves while a key is down reads
       // it: down and up in one instant is no time held, and nothing moves. A call's holds are HOLD_MOST in all: a
       // model that saw a game not do what it wanted asked for 20 s, 60 s, 120 s, a call after another (each 44 s
@@ -600,11 +649,20 @@
       holdLeft -= hold * times;
       for (let i = 0; i < times; i++) {
         if (i) await moment();
-        const taken = !target.dispatchEvent(new KeyboardEvent('keydown', init));
-        // (Enter in a field sends its form, unless the page has taken the key. A web app's runtime sees to it itself.)
-        if (key === 'Enter' && !taken && !activeShadow() && target.tagName === 'INPUT') target.form?.requestSubmit?.();
+        // (looked for each time: a button that starts the game and goes is there for the first press alone)
+        const target = keyTarget();
+        const char = key === 'Enter' ? 13 : key.length === 1 ? key.charCodeAt(0) : 0;
+        const taken = !target.dispatchEvent(new KeyboardEvent('keydown', init))
+          || (char > 0 && !target.dispatchEvent(new KeyboardEvent('keypress', { ...init, keyCode: char, charCode: char })));
+        // What a browser does with a key nobody took: a key made here does none of it by itself.
+        if (key === 'Enter' && !taken) {
+          if (target.matches(`${BUTTON}, a[href]`)) target.click();
+          else if (target.tagName === 'INPUT' && !activeShadow()) enterIn(target);
+        }
         if (hold) await new Promise((resolve) => setTimeout(resolve, hold));
-        target.dispatchEvent(new KeyboardEvent('keyup', init));
+        const now = keyTarget();
+        const kept = !now.dispatchEvent(new KeyboardEvent('keyup', init));
+        if (key === ' ' && !taken && !kept && now === target && target.matches(`${BUTTON}, input[type="checkbox"], input[type="radio"]`)) target.click();
       }
       const cut = asked > hold + 1 ? ` (${Math.round(asked)} ms asked: a call holds keys ${HOLD_MOST / 1000} s at most in all; a few hundred ms moves a game a step or two)` : '';
       return `pressed ${action.key}${again}${hold ? `, held ${Math.round(hold)} ms${times > 1 ? ' each' : ''}` : ''}${cut}`;
@@ -867,7 +925,7 @@
           refused = [];
           done.push(await act(action));
           await settle();
-          if (refused.length) done[done.length - 1] += `, but the browser did not send the form. ${[...new Set(refused)].join(' ')}`;
+          if (refused.length && (action.click || action.key)) done[done.length - 1] += `, but the browser did not send the form. ${[...new Set(refused)].join(' ')}`;
           // (what the page shows of an action follows its backend's answer)
           if (backend.asked === asked && !backend.waiting.size) continue;
           const from = performance.now();

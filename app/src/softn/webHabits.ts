@@ -150,6 +150,9 @@ export function scriptHabits(source: string, runtimeVue = false, given: readonly
   /** Each thing to say is said once a file, at the first place it is written. */
   const find = (pattern: RegExp, message: (m: RegExpExecArray) => string | null) => {
     for (const m of code.matchAll(new RegExp(pattern, pattern.flags + 'g'))) {
+      // (words, as in <p>Press Enter to confirm(Esc cancels)</p>: in code no name stands straight before another)
+      const before = /([\w$]+)[ \t]+$/.exec(code.slice(Math.max(0, m.index - 60), m.index))?.[1];
+      if (before && !/^(?:return|await|yield|else|typeof|void|throw)$/.test(before)) continue;
       const said = message(m as RegExpExecArray);
       if (said && !out.some((h) => h.message === said)) out.push({ line: lineAt(m.index), message: said });
     }
@@ -157,7 +160,8 @@ export function scriptHabits(source: string, runtimeVue = false, given: readonly
   for (const name of ['confirm', 'prompt']) {
     if (given.includes(name) || givesAll(source).includes(name)) continue;
     const own = isOwn(code, name);
-    find(new RegExp(`(?<![.\\w$])(window\\.)?${name}\\s*\\(`), (m) =>
+    // (with a space before its bracket it is a word more often than a call: "Your prompt (max 500 characters)", "3 prompt(s)")
+    find(new RegExp(`(?<![.\\w$])(window\\.)?${name}\\((?!s\\))`), (m) =>
       own && !m[1] ? null : `${name}() throws here: an app cannot stop to wait for an answer. Show ${name === 'confirm' ? 'your own <dialog> with its buttons' : 'a field in your own <dialog>'}, and carry on from its answer.`);
   }
   if (runtimeVue && /\b(?:createApp|defineComponent|components|setup|data|props|methods)\b/.test(code))
@@ -188,10 +192,82 @@ export function jsxHabits(source: string): Habit[] {
   return [];
 }
 
-/** What SQL or a backend asks SQLite's clock for: its first use, as a habit. `sql`: the file is SQL alone. */
-export function sqlClock(source: string, sql = true): Habit | null {
-  const code = sql ? source.replace(/--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)/g, (comment) => comment.replace(/[^\n]/g, ' ')) : source;
-  // (in code, `current_time` in small letters is a name, and PHP's `new DateTime('now')` asks PHP, whose clock is right)
+/** Modules of Python's own that the backend's Python has not got, with what to use instead. */
+const NOT_IN_PYTHON: Record<string, string> = {
+  sqlite3: 'The database is the built-in sqlite.open("app.db"): .all(sql, params), .first(…), .run(…).',
+  csv: 'Write the lines with join().',
+  uuid: 'Make an id from random or hashlib.',
+  secrets: 'Make an id from random or hashlib.',
+  hmac: 'hashlib is there.',
+  decimal: 'Count money in cents, as whole numbers.',
+  calendar: 'datetime is there.',
+  zoneinfo: 'datetime is there.',
+};
+
+/**
+ * What stops an embedded backend before its first answer: a JavaScript, TypeScript or Python one is a single script,
+ * run as it is written. `beside`: the names a Python file of the app could be imported by.
+ */
+export function backendHabits(source: string, language: 'script' | 'python', beside: ReadonlySet<string> = new Set()): Habit[] {
+  const found: Habit[] = [];
+  const add = (at: number, message: string) => found.push({ line: source.slice(0, at).split('\n').length, message });
+  if (language === 'python') {
+    const code = only(source, 'py', (_, kind) => kind === 'code');
+    for (const m of code.matchAll(/^([ \t]*)(?:import|from)[ \t]+([\w.]+(?:[ \t]*,[ \t]*[\w.]+)*)/gm)) {
+      // (tried, with another way where it is not there)
+      const outer = code.slice(0, m.index).split('\n').findLast((line) => line.trim() && /^[ \t]*/.exec(line)![0].length < m[1].length);
+      if (outer && /^\s*(?:try|except\b.*)\s*:/.test(outer)) continue;
+      for (const name of m[2].split(',').map((part) => part.trim().split('.')[0])) {
+        const instead = Object.hasOwn(NOT_IN_PYTHON, name) ? NOT_IN_PYTHON[name] : null;
+        if (beside.has(name)) add(m.index, `the backend is one file here, and cannot import ${name} from the app: put its code in this file.`);
+        else if (instead) add(m.index, `the backend's Python has no ${name} module. ${instead}`);
+      }
+    }
+    return found;
+  }
+  const code = codeOnly(source);
+  const first = (pattern: RegExp, message: string) => {
+    const m = pattern.exec(code);
+    if (m) add(m.index + m[0].length - m[0].trimStart().length, message);
+  };
+  // (`export: exportCsv,` and `export(req) {…}` are names in an object)
+  first(/^[ \t]*import\b(?!\s*[.(:,=])(?!\s+type\b)/m, 'the backend is one script here, and cannot import: put the code in this file. sqlite is built in, with no import.');
+  first(/^[ \t]*export\b(?!\s*[.(:,=])(?!\s+(?:type|interface|declare)\b)/m, 'the backend is one script here, with no exports: write "function handleRequest(req)" without "export".');
+  // (a file for Node as well asks first whether they are there)
+  if (!/\btypeof\s+(?:module|exports|require)\b/.test(code)) first(/(?<![.\w$])(?:require\s*\(|module\s*\.\s*exports\b)/, 'the backend is one script here, with no require() or module.exports: put the code in this file. sqlite is built in.');
+  first(/(?<![.\w$])(?:async\s+function\s+handleRequest\b|handleRequest\s*=\s*async\b)/, 'handleRequest must answer at once here: without async, await or a promise. sqlite answers at once too.');
+  return found;
+}
+
+/** A program's comments, and its strings, by language. An unclosed one goes to the file's end. */
+const WORDS = {
+  js: [/\/\/[^\n]*/, /"[^"\\\n]*(?:\\[\s\S][^"\\\n]*)*"?|'[^'\\\n]*(?:\\[\s\S][^'\\\n]*)*'?|`[^`\\]*(?:\\[\s\S][^`\\]*)*`?/],
+  php: [/\/\/[^\n]*|#[^\n]*/, /"[^"\\]*(?:\\[\s\S][^"\\]*)*"?|'[^'\\]*(?:\\[\s\S][^'\\]*)*'?|<<<[ \t]*["']?(?<label>\w+)["']?\r?\n[\s\S]*?(?:\n[ \t]*\k<label>\b|$)/],
+  py: [/#[^\n]*/, /"""[\s\S]*?(?:"""|$)|'''[\s\S]*?(?:'''|$)|"[^"\\\n]*(?:\\[\s\S][^"\\\n]*)*"?|'[^'\\\n]*(?:\\[\s\S][^'\\\n]*)*'?/],
+  // (`'a` is a lifetime far more often than a character)
+  rs: [/\/\/[^\n]*/, /r#+"[\s\S]*?(?:"#|$)|"[^"\\]*(?:\\[\s\S][^"\\]*)*"?/],
+} as const;
+
+/** The parts of a program that `keeps` takes, each where it stands, with the rest of it blanked. */
+function only(source: string, language: keyof typeof WORDS, keeps: (part: string, kind: 'code' | 'string' | 'comment') => boolean): string {
+  const [comment, string] = WORDS[language];
+  const blockComment = language === 'py' ? '' : '\\/\\*[\\s\\S]*?(?:\\*\\/|$)|';
+  const kept = (part: string, kind: 'code' | 'string' | 'comment') => (keeps(part, kind) ? part : part.replace(/[^\n]/g, ' '));
+  let out = '';
+  let at = 0;
+  for (const m of source.matchAll(new RegExp(`${blockComment}${comment.source}|(?<said>${string.source})`, 'g'))) {
+    out += kept(source.slice(at, m.index), 'code') + kept(m[0], m.groups?.said === undefined ? 'comment' : 'string');
+    at = m.index + m[0].length;
+  }
+  return out + kept(source.slice(at), 'code');
+}
+
+/** What SQL or a backend asks SQLite's clock for: its first use, as a habit. `language`: what the file is written in. */
+export function sqlClock(source: string, language: 'sql' | keyof typeof WORDS = 'sql'): Habit | null {
+  const sql = language === 'sql';
+  const code = sql ? source.replace(/--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)/g, (comment) => comment.replace(/[^\n]/g, ' ')) 
+    : only(source, language, (part, kind) => kind === 'string' && /\b(?:select|insert|update|delete|create|alter|replace|values|where)\b/i.test(part));
+  // (in a program's strings `current_time` in small letters is a key more often than SQL)
   const word = new RegExp('(?<![\\w$])CURRENT_(?:TIMESTAMP|DATE|TIME)\\b', sql ? 'i' : '');
   const call = /(?<!new\s+|[.>$\\\w])(?:(?:datetime|date|time|julianday|unixepoch)\s*\(\s*|strftime\s*\(\s*(?:'[^']*'|"[^"]*")\s*,\s*)\\?["']now\\?["']/i;
   const found = [code.search(word), code.search(call)].filter((at) => at >= 0);

@@ -43,7 +43,7 @@ A lightweight voice can laugh, sigh, hum, whisper, sound excited, pause and sing
 
 - **On calls,** the Agent is told of them when the engine speaking can make them. It uses one where a person would, or when the caller asks, and is told not to whisper a time, price, name or number: in our tests a speech recogniser misheard 11 to 22 of 66 whispered words, against 1 to 5 spoken any other way.
 - **In a greeting** or a line you write yourself, put the tag in the text.
-- **Limits.** A sound is cut at 6 seconds, a song at 64 beats, and a line at 40 effects. A tag that is not known is left out, never read aloud.
+- **Limits.** A sound is cut at 6 seconds, and a song, or all the effects of one line together, at 30. A tag that is not known is left out, never read aloud. A song ends at `[/sing]` or at the first word that is not a note.
 - **Standard** cannot make them, and a paired computer only once its OAIY is updated. The tags are then taken out of what it is given.
 
 The names are in `voice-effects.json` beside the engines, which the speech service, the desktop (`src/voice/effects.rs`) and the dashboard read. Lines without a tag take the same path as before; a line with one is spoken by the engine’s own script player, on the CPU.

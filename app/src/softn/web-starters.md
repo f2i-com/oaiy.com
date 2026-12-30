@@ -118,7 +118,12 @@ To give any web app a backend, new or existing:
 
 ### PHP backend (`backend/index.php`)
 
-Set `"runtime": "php"` and `"entry": "backend/index.php"`. Every request under `routes` runs the file from the top, as on a web server: `$_SERVER['REQUEST_METHOD']`, `$_SERVER['REQUEST_URI']`, `$_GET`, `php://input`, `http_response_code()` and `header()`. PDO opens the database by the manifest's `file`. Composer is not there: write your own classes, or put a library's files in `backend/vendor/`.
+Set `"runtime": "php"` and `"entry": "backend/index.php"`. Every request under `routes` runs the file from the top, as on a web server: `$_SERVER['REQUEST_METHOD']`, `$_SERVER['REQUEST_URI']`, `$_GET`, `php://input`, `http_response_code()` and `header()`. PDO opens the database by the manifest's `file`. A larger API can be several files: `require __DIR__ . '/src/Jobs.php'`, with namespaces and classes. Sessions, `password_hash()` and `password_verify()` work, so an app can have sign-in. Composer is not there: write your own classes, or put a library's files in `backend/vendor/`.
+
+Two things differ from a web server:
+
+- **Uploads:** a `FormData` body does not reach `$_POST` or `$_FILES`. Send fields as JSON. Send a file as the body itself (`fetch('/api/files?name=' + encodeURIComponent(file.name), { method: 'POST', body: file })`) and read it from `php://input`.
+- **Paths that end like a file:** `/api/export.csv` is looked for as a file and answers 404. Use `/api/export?format=csv`.
 
 ```php
 <?php
@@ -154,7 +159,7 @@ answer(['error' => 'Not found'], 404);
 
 ### Embedded JavaScript / TypeScript backend (`backend/server.js`)
 
-For TypeScript set `"runtime": "typescript"` and `"entry": "backend/server.ts"`; the rest is the same. Define a synchronous `handleRequest(req)` (where `req` has `method`, `path`, `query`, `headers`, `body`) and return `{ status, headers?, json? | body? }`. Use the built-in `sqlite.open('app.db')` handle (`query`, `execute`, `all`, `first`, `get`, `run`, `seedJson`, `close`):
+For TypeScript set `"runtime": "typescript"` and `"entry": "backend/server.ts"`; the rest is the same. The backend is one script, run as it is written: no `import`, `export` or `require`. Define a synchronous `handleRequest(req)` (where `req` has `method`, `path`, `query`, `headers`, `body`) and return `{ status, headers?, json? | body? }`. Use the built-in `sqlite.open('app.db')` handle (`query`, `execute`, `all`, `first`, `get`, `run`, `seedJson`, `close`):
 
 ```js
 function handleRequest(req) {
@@ -174,7 +179,7 @@ function handleRequest(req) {
 
 ### Embedded Python backend (`backend/server.py`)
 
-Set `"runtime": "python"` and `"entry": "backend/server.py"`, define `handle_request(req)`, and call `sqlite.open("app.db")` (`all`, `first`, `get`, `run`, `query`, `execute`, `seed_json`, `close`):
+Set `"runtime": "python"` and `"entry": "backend/server.py"`, define `handle_request(req)`, and keep the backend in that one file: it cannot import others of the app. Most of Python's own modules are there (`json`, `re`, `datetime`, `hashlib`, `random`, `dataclasses`), but not `sqlite3`, `csv`, `uuid`, `secrets` or `decimal`. For the database call the built-in `sqlite.open("app.db")` (`all`, `first`, `get`, `run`, `query`, `execute`, `seed_json`, `close`):
 
 ```python
 def handle_request(req):
@@ -186,7 +191,7 @@ def handle_request(req):
 
 ### Rust backend (`backend/src/main.rs`)
 
-Set `"runtime": "rust"` and `"entry": "backend/src/main.rs"`. Write an `axum` router with `serde`, and `sqlx`'s `SqlitePool` for the database. These are built in: nothing is downloaded or compiled ahead.
+Set `"runtime": "rust"` and `"entry": "backend/src/main.rs"`. Write an `axum` router with `serde`, and `sqlx`'s `SqlitePool` for the database. These are built in: nothing is downloaded or compiled ahead. `mod jobs;` takes in `backend/src/jobs.rs`.
 
 ```rust
 use axum::{extract::State, http::StatusCode, routing::get, Json, Router};
@@ -237,6 +242,8 @@ Use OAIY's direct XDB SQLite tools to inspect and manage app databases without g
 - `sqlite_schema` — inspect tables, columns, constraints, indexes, and row counts via XDB SQLite WASM
 - `sqlite_query` — run read-only `SELECT` / `PRAGMA` / `EXPLAIN` queries against an app's database
 - `sqlite_execute` — run DDL/DML (`CREATE`, `ALTER`, `INSERT`, `UPDATE`, `DELETE`) and persist updated `.db` bytes in the app
+
+While you build, change the tables in `db/schema.sql`: the preview then starts again with a fresh database, and the person can read what the app keeps. After `sqlite_execute` the app begins with the saved `.db` file, and its `schema.sql` is no longer run. For an app people already have data in, add a migration instead: `"schemaVersion": 1, "migrations": [{ "version": 1, "file": "db/001-notes.sql" }]` in the database's entry in `manifest.json`.
 
 These tools read and change the database file (or its seeds) in the project. The running preview works on a copy of its own: what is entered there is seen with `softn_inspect`, not with `sqlite_query`. Changing the database file, a `.sql` file or the manifest starts the preview again from the project's.
 

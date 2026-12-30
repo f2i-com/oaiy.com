@@ -41,9 +41,10 @@ function list_jobs(PDO $db, string $words): never
     $jobs = $db->prepare("
         SELECT jobs.id, customers.name AS customer, item, price, status, created_at
         FROM jobs JOIN customers ON customers.id = jobs.customer_id
-        WHERE item LIKE :words OR customers.name LIKE :words
+        WHERE item LIKE :words ESCAPE '!' OR customers.name LIKE :words ESCAPE '!'
         ORDER BY status = 'done', jobs.id DESC");
-    $jobs->execute([':words' => "%$words%"]);
+    // (% and _ in the search are looked for as they are)
+    $jobs->execute([':words' => '%' . strtr($words, ['!' => '!!', '%' => '!%', '_' => '!_']) . '%']);
     answer(['jobs' => $jobs->fetchAll()]);
 }
 

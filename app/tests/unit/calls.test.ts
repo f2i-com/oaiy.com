@@ -49,6 +49,11 @@ describe('speaking what the agent writes', () => {
     expect(await reply('[laugh]')).toEqual(['[laugh]']);
     expect(await reply('[laugh]')).toEqual(['[laugh]']);
     expect(await reply('[whisper] It is a surprise. [excited] We are open until nine tonight!')).toEqual(['[whisper] It is a surprise.']);
+    // Asked to whisper it, it is said again (once).
+    expect(await reply('Sure! [whisper] We are open until nine tonight.')).toEqual(['Sure!', '[whisper] We are open until nine tonight.']);
+    expect(await reply('Sure! [whisper] We are open until nine tonight.')).toEqual(['Sure!']);
+    // (written like a link)
+    expect(await reply('Oh [chuckle](softly) dear, see [our hours](/hours) and [Apply](apply).')).toEqual(['Oh [chuckle] dear, see our hours and Apply.']);
     // A filler word opens a reply, laughed or not, and is dropped after that.
     expect(await reply('[chuckle] Sure! [laugh] Great! What day?')).toEqual(['[chuckle] Sure!', 'What day?']);
   });
@@ -62,6 +67,34 @@ describe('speaking what the agent writes', () => {
     speech.flush();
     await speech.done;
     expect(said).toEqual(['Okay, here goes', song, 'How was that?']);
+    const reply = async (text: string) => {
+      said.length = 0;
+      speech.begin();
+      for (const delta of text.match(/[\s\S]{1,7}/g)!) speech.push(delta);
+      speech.flush();
+      await speech.done;
+      return [...said];
+    };
+    // Sung again when asked again, and with a laugh in it.
+    expect(await reply(`Sure! ${song} And again?`)).toEqual(['Sure!', song, 'And again?']);
+    expect(await reply('[sing] C4:1=Hap- [laugh] C4:1=py [/sing] There.')).toEqual(['[sing] C4:1=Hap- [laugh] C4:1=py [/sing]', 'There.']);
+    // One never ended goes to its last note, and what is no song is said like any other sentence.
+    expect(await reply('[sing] C4:1=Hap- C4:1=py A lovely song. What name is it for?')).toEqual(['[sing] C4:1=Hap- C4:1=py', 'A lovely song.', 'What name is it for?']);
+    expect(await reply('[sing] la la la! Not my best one, is it?')).toEqual(['[sing] la la la!', 'Not my best one, is it?']);
+    // What stands between notes does not end them, nor does a tag that comes in pieces.
+    for (const between of [' | ', ' - ', ' \u{1F3B5} ', ' [belly laugh] ', ' [pause 300ms] ', ' "D4:1=birth;" ', ' D4:1=2 ']) {
+      const lines = await reply(`[sing bpm=100] C4:1=Hap- C4:1=py${between}C4:2=day [/sing] How was that?`);
+      expect([lines.length, lines[1]], between).toEqual([2, 'How was that?']);
+      expect(lines[0], between).toMatch(/^\[sing bpm=100\] C4:1=Hap- C4:1=py.* C4:2=day \[\/sing\]$/);
+    }
+    // Notes after words are no longer the song's, and are not read out.
+    expect(await reply('[sing] C4:1=Hap- oh dear C4:1=py [/sing] How was that?')).toEqual(['[sing] C4:1=Hap-', 'oh dear [/sing] How was that?']);  });
+
+  it('a song asked for twice stays in the conversation as it was sung', () => {
+    const song = '[sing] C4:1=Hap- C4:1=py D4:2=birth-! C4:2=day [/sing]';
+    const turns: Turn[] = ['Sing for me', `Sure! ${song} How was that?`, 'Again!', `${song} There you go.`].map((text, i) => ({ role: i % 2 ? 'assistant' : 'user', text, at: i }) as Turn);
+    tidyReplies(turns);
+    expect(turns.map((t) => 'text' in t && t.text)).toEqual(['Sing for me', `Sure! ${song} How was that?`, 'Again!', `${song} There you go.`]);
   });
 
   it('is told of its laughs and whispers only while its voice has them', () => {
@@ -980,6 +1013,7 @@ describe('a phone call answered by the agent', () => {
     await sessions.callEvent({ type: 'call.started', callId: 'call_p1', from: '+61400000031' });
     await sessions.callEvent(line('call_p1', 'We mow on Tuesdays.', 0, 60));
     await sessions.callEvent(line('call_p1', 'Would Tuesday suit you?', 60, 160));
+    await sessions.callEvent(line('call_p1', '[chuckle]', 160, 170));
     await sessions.callEvent(over('call_p1', 'Yeah.', 130));
     // Not while the question is still being heard.
     await pause(40);

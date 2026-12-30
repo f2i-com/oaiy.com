@@ -28,6 +28,51 @@ const callTool = (ctx: ReturnType<typeof makeCtx>, name: string, input: Record<s
   runTool({ id: `t-${name}`, name, input }, ctx);
 
 describe('SoftN Container v2 full-stack & XDB SQLite harness', () => {
+  it('leaves an app that opens after sqlite_execute, whose seeds the saved file holds, and shows and checks its migrations', async () => {
+    const ctx = makeCtx();
+    await callTool(ctx, 'softn_examples', { name: 'react-php', install_to: 'apps' });
+    const [app] = findApps(ctx.vfs);
+    const manifest = () => JSON.parse(ctx.vfs.readText(`${app}/manifest.json`)) as { databases: Array<Record<string, unknown>> };
+    const query = async (sql: string) => (JSON.parse((await callTool(ctx, 'sqlite_query', { app, sql })).content) as { rows: unknown[] }).rows;
+
+    // A migration is in what the tools show, and its mistakes in the check.
+    const declare = (extra: Record<string, unknown>) => ctx.vfs.writeFile(`/${app}/manifest.json`, JSON.stringify({ ...manifest(), databases: [{ ...manifest().databases[0], ...extra }] }));
+    declare({ schemaVersion: 1, migrations: [{ version: 1, file: 'db/001-note.sql' }] });
+    ctx.vfs.writeFile(`/${app}/db/001-note.sql`, "ALTER TABLE jbos ADD COLUMN note TEXT NOT NULL DEFAULT '-';");
+    expect(await validateAppDatabases(ctx.vfs, app)).toEqual([expect.objectContaining({ level: 'error', file: 'db/001-note.sql', message: expect.stringContaining('no such table: jbos') })]);
+    ctx.vfs.writeFile(`/${app}/db/001-note.sql`, "ALTER TABLE jobs ADD COLUMN note TEXT NOT NULL DEFAULT '-';");
+    expect(await validateAppDatabases(ctx.vfs, app)).toEqual([]);
+    expect(await query('SELECT id, note FROM jobs')).toEqual([{ id: 1, note: '-' }, { id: 2, note: '-' }]);
+
+    const run = await callTool(ctx, 'sqlite_execute', { app, sql: "UPDATE jobs SET note = 'ring first' WHERE id = 1" });
+    expect(run.isError, run.content).toBe(false);
+    expect(JSON.parse(run.content).note).toContain('manifest.json no longer runs db/schema.sql');
+    expect(manifest().databases[0]).not.toHaveProperty('seedSql');
+    expect(await validateAppDatabases(ctx.vfs, app)).toEqual([]);
+    expect(await query('SELECT id, note FROM jobs')).toEqual([{ id: 1, note: 'ring first' }, { id: 2, note: '-' }]);
+    // (in the runtime's own ledger, so that it does not run the migration again)
+    expect(await query('SELECT version, length(checksum) AS n, file FROM _softn_migrations')).toEqual([{ version: 1, n: 64, file: 'db/001-note.sql' }]);
+
+    // One changed after the file had it, or with a transaction of its own, keeps the app from opening.
+    const first = ctx.vfs.readText(`${app}/db/001-note.sql`);
+    ctx.vfs.writeFile(`/${app}/db/001-note.sql`, `${first}\nALTER TABLE jobs ADD COLUMN colour TEXT;`);
+    expect(await validateAppDatabases(ctx.vfs, app)).toEqual([expect.objectContaining({ level: 'error', file: 'db/001-note.sql', message: expect.stringContaining('migration 1 was changed after') })]);
+    ctx.vfs.writeFile(`/${app}/db/001-note.sql`, first);
+    const both = (sql: string) => declare({ schemaVersion: 2, migrations: [{ version: 1, file: 'db/001-note.sql' }, { version: 2, sql }] });
+    both('BEGIN; ALTER TABLE jobs ADD COLUMN colour TEXT; COMMIT;');
+    expect(await validateAppDatabases(ctx.vfs, app)).toEqual([expect.objectContaining({ level: 'error', message: expect.stringContaining('transaction') })]);
+    both('ALTER TABLE jobs ADD COLUMN colour TEXT;');
+    expect(await validateAppDatabases(ctx.vfs, app)).toEqual([]);
+
+    // Seeds put back beside the file are run on it: an error, or rows twice.
+    declare({ seedSql: 'db/schema.sql' });
+    expect(await validateAppDatabases(ctx.vfs, app)).toEqual([expect.objectContaining({ level: 'error', file: 'db/schema.sql', message: expect.stringMatching(/begins with desk\.db and runs this on it as well: .*already exists.*Keep one of them/) })]);
+    declare({ seedSql: "INSERT INTO customers (name) VALUES ('New ' || (SELECT count(*) FROM customers));" });
+    expect((await validateAppDatabases(ctx.vfs, app)).map((f) => f.level)).toEqual(['warning']);
+    declare({ seedSql: "CREATE TABLE IF NOT EXISTS tags (t TEXT); INSERT INTO tags VALUES ('a');" });
+    expect(await validateAppDatabases(ctx.vfs, app)).toEqual([expect.objectContaining({ level: 'warning', message: expect.stringContaining('adds 1 more row.') })]);
+  });
+
   it("installs the React + PHP starter as it is on disk, with nothing for the check to say, and lists it among the starters", async () => {
     const ctx = makeCtx();
     const installed = await callTool(ctx, 'softn_examples', { name: 'react-php', install_to: 'apps' });

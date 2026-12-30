@@ -4234,14 +4234,14 @@ http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
                     "/C".to_string(),
                     "ping".to_string(),
                     "-n".to_string(),
-                    "10".to_string(),
+                    "60".to_string(),
                     "127.0.0.1".to_string(),
                 ],
             )
         } else {
             (
                 "sh".to_string(),
-                vec!["-c".to_string(), "sleep 10".to_string()],
+                vec!["-c".to_string(), "sleep 60".to_string()],
             )
         };
         let env = std::collections::HashMap::new();
@@ -4259,8 +4259,9 @@ http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
         let started = Instant::now();
         let still = super::kill_tree_and_reap(&runner, super::REAP_GRACE, "a sleeper");
         let elapsed = started.elapsed();
+        // (far under the sleeper's minute; the kill is a program of its own, slow to start on a busy computer)
         assert!(
-            elapsed < Duration::from_secs(2),
+            elapsed < Duration::from_secs(20),
             "kill+reap must not block its caller (and the registry lock), took {elapsed:?}"
         );
         assert!(
@@ -4398,7 +4399,8 @@ http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
         assert!(runner.is_running());
         let started = Instant::now();
         reg.stop_all();
-        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        // (far under the sleeper's minute; the kill is a program of its own, slow to start on a busy computer)
+        assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
         assert!(!runner.is_alive());
         // Gone at the kill (the usual case), or still being reaped: either way it is gone soon after.
         let until = Instant::now() + Duration::from_secs(10);

@@ -18,7 +18,8 @@ const lengths = /^(?:short|brief|quick|long|verylong|x?\d*\.?\d+x?)$/;
 const adverbs = { softly: 'soft', quietly: 'quiet', lightly: 'light', gently: 'gentle', loudly: 'loud', briefly: 'brief' };
 const dials = /^(speed|rate|tempo|pitch|expr|expressiveness|laughter|vibrato|creak|breathiness|roughness|warmth|pauses)=([+-]?\d*\.?\d+(?:st|hz|%)?)$/;
 
-const longestSound = 6000, longestPause = 2000, longestSong = 64, mostEffects = 40;
+// In milliseconds; `longest` is all the effects of one text together.
+const longestSound = 6000, longestPause = 2000, longest = 30000;
 
 function milliseconds(value, most) {
   const [, number, unit] = /^(\d*\.?\d+)(ms|s|sec)$/.exec(value) ?? [];
@@ -38,12 +39,22 @@ function manner(part) {
   if (kind !== 'intensity' && kind !== 'duration' && lengths.test(value)) return 'length=' + value;
 }
 
-// One tag's words as the engine takes them, and the deliveries it leaves on:
-// undefined where any of them is not known.
+// About how long a sound lasts, asked for in that manner.
+function lasts(how) {
+  const asked = Object.fromEntries(how.map(part => part.split('=')));
+  if (asked.duration) return parseInt(asked.duration);
+  const times = { short: 0.6, brief: 0.6, quick: 0.6, long: 1.6, verylong: 2.4 }[asked.length] ?? Number(asked.length?.replace(/x/g, '') ?? 1);
+  return 1500 * Math.min(4, Math.max(0.25, times));
+}
+
+// One tag's words as the engine takes them, the deliveries it leaves on and how
+// long it lasts: undefined where any of them is not known.
 function tag(words, on) {
   const inner = words.trim().toLowerCase();
   const whole = sounds.get(bare(inner));
-  if (whole && !inner.startsWith('/')) return { text: '[' + whole + ']', on };
+  if (whole && !inner.startsWith('/')) return { text: '[' + whole + ']', on, ms: lasts([]) };
+  if (bare(inner) === 'sing') return;
+  let length = 0;
   const parts = inner.replace(/\s*([=:])\s*/g, '$1').split(/[\s,;]+/).filter(Boolean);
   const out = [];
   for (let at = 0; at < parts.length; at++) {
@@ -63,11 +74,13 @@ function tag(words, on) {
       const given = value ?? (/^\d/.test(parts[at + 1] ?? '') ? parts[++at] : '300ms');
       const ms = milliseconds(/^[\d.]+$/.test(given) ? given + (Number(given) <= 15 ? 's' : 'ms') : given, longestPause);
       if (!ms) return;
+      length += ms;
       out.push('pause=' + ms + 'ms');
     } else if (sounds.has(bare(name))) {
       const how = value === undefined ? [] : [manner(value)];
       while (at + 1 < parts.length && manner(adverbs[parts[at + 1]] ?? parts[at + 1])) how.push(manner(parts[++at]));
       if (how.includes(undefined)) return;
+      length += lasts(how);
       const sound = sounds.get(bare(name));
       // ("inhale" alone is the engine's small breath between phrases, which takes no manner)
       out.push(sound === 'inhale' && how.length ? 'breathin' : sound, ...how);
@@ -82,23 +95,53 @@ function tag(words, on) {
     } else return;
   }
   // (joined without spaces, so that no phrase is cut inside a tag)
-  return out.length ? { text: '[' + out.join(',') + ']', on } : undefined;
+  const text = '[' + out.join(',') + ']';
+  return out.length && text.length <= 200 ? { text, on, ms: length } : undefined;
 }
 
-// A song's notes ("C4:1=Hap- C4:0.5=py"), no more and no longer than a verse.
-// Where one is not a note the engine drops the whole song.
-function song(how, notes) {
-  const bpm = Math.min(240, Math.max(60, Number(/(?:bpm|tempo)\s*=\s*(\d+)/i.exec(how)?.[1] ?? 100)));
+const singing = /\[\s*sing(?:[\s,;]+[a-z]+\s*[=:]\s*[^\s,;\]]+)*\s*\]/i, sung = /\[\s*\/\s*sing\s*\]/i;
+const aNote = /^([A-Ga-gR][#b]?-?\d?):?(\d*\.?\d+)?(?:=(\S*))?$/;
+// A note's syllable as the engine takes it: letters, and what ends a phrase.
+const syllable = word => word.replace(/[^\p{L}'’~+.,!?-]/gu, '').replace(/[.,!?]+(?=.*\p{L})/gu, '');
+
+// A song's notes ("C4:1=Hap- C4:0.5=py") at the start of `words`, no more than
+// fit, and what comes after them. Where one is not a note the engine drops the
+// whole song, so it ends there, and words that are no song are said.
+function song(how, words) {
+  const bpm = Math.min(240, Math.max(60, Number(/(?:bpm|tempo)\s*[=:]\s*(\d+)/i.exec(how)?.[1] ?? 100)));
   const kept = [];
-  let beats = 0;
-  for (const note of notes.trim().split(/\s+/)) {
-    const [, pitch, length = '1', word] = /^([A-Ga-gR][#b]?-?\d?):?(\d*\.?\d+)?(=[\p{L}'’~+-]*[.,!?]*)?$/u.exec(note) ?? [];
-    if (!pitch) return '';
-    const held = Math.min(8, Number(length));
-    if ((beats += held) > longestSong) break;
-    kept.push(pitch + ':' + held + (word ?? ''));
+  let ms = 0, end = 0, full = false, letters = [];
+  for (const { 0: part, index } of words.matchAll(/\[[^\]]*\]|[^\s[]+/g)) {
+    const said = part.replace(/["“”*_`|]+/g, '');
+    // (a tag, a bar "|" or a dash between the notes does not end them)
+    if (part.startsWith('[')) continue;
+    if (!/[\p{L}\p{N}]/u.test(said)) {
+      if (kept.length) end = index + part.length;
+      continue;
+    }
+    const [, pitch, length = '1', word = ''] = aNote.exec(said) ?? [];
+    if (!pitch) break;
+    // ("A" is a note between notes, and a word before words)
+    if (!/[\d=]/.test(said)) {
+      letters.push(pitch + ':1');
+      continue;
+    }
+    for (const note of [...letters, pitch + ':' + Math.min(8, Number(length)) + (syllable(word) && '=' + syllable(word))]) {
+      const beats = Number(/:([\d.]+)/.exec(note)[1]);
+      full ||= ms + beats * 60000 / bpm > longest;
+      if (full) break;
+      ms += beats * 60000 / bpm;
+      kept.push(note);
+    }
+    letters = [];
+    end = index + part.length;
   }
-  return kept.length ? '[sing,bpm=' + bpm + '] ' + kept.join(' ') + ' [/sing]' : '';
+  return {
+    text: kept.length ? '[sing,bpm=' + bpm + '] ' + kept.join(' ') + ' [/sing]' : '',
+    ms,
+    // (a note further on is not read out either)
+    rest: words.slice(end).replace(/\[[^\]]*\]|[^\s[]+/g, part => (/=|:.*\d/.test(part) && aNote.test(part) ? '' : part)),
+  };
 }
 
 /**
@@ -110,8 +153,8 @@ function song(how, notes) {
  */
 export function phrases(text) {
   const said = [];
-  let on = [], count = 0;
-  const within = () => ++count <= mostEffects;
+  let on = [], lasted = 0;
+  const within = ms => lasted + ms <= longest && ((lasted += ms), true);
   const say = phrase => {
     const line = phrase.trim();
     const before = on;
@@ -125,17 +168,11 @@ export function phrases(text) {
       said.push({ text: (before.length ? '[' + before.join(',') + '] ' : '') + line, script });
     }
   };
-  for (const part of text.split(/(\[sing\b[^\]]*\][^[]*(?:\[\/sing\]|$))/i)) {
-    const [, how, notes] = /^\[(sing\b[^\]]*)\]([^[]*)/i.exec(part) ?? [];
-    if (how) {
-      const sung = within() && song(how, notes);
-      if (sung) said.push({ text: sung, script: true });
-      continue;
-    }
+  const speak = part => {
     let state = on;
     let line = part.replace(/\[([^\]]*)\]/g, (_, words) => {
       const known = tag(words, state);
-      if (!known || !within()) return ' ';
+      if (!known || !within(known.ms)) return ' ';
       state = known.on;
       return ' ' + known.text + ' ';
     }).replace(/\s+/g, ' ').trim();
@@ -152,8 +189,18 @@ export function phrases(text) {
       line = line.slice(cut).trimStart();
     }
     if (line) say(line);
+  };
+  for (let left = text; ;) {
+    const begun = singing.exec(left);
+    speak(begun ? left.slice(0, begun.index) : left);
+    if (!begun) return said;
+    const after = left.slice(begun.index + begun[0].length);
+    const next = singing.exec(after)?.index ?? after.length;
+    const ended = sung.exec(after.slice(0, next));
+    const { text: notes, ms, rest } = song(begun[0], after.slice(0, ended?.index ?? next));
+    if (notes && within(ms)) said.push({ text: notes, script: true });
+    left = rest + ' ' + after.slice(ended ? ended.index + ended[0].length : next);
   }
-  return said;
 }
 
 // The engine levels a script by its loudest moment, up to this gain, and plain

@@ -38,6 +38,16 @@ export interface DatabaseDecl {
   seedSql?: string;
   seedJson?: string | Record<string, unknown>;
   persist?: boolean;
+  schemaVersion?: number;
+  migrations?: Array<{ version: number; file?: string; sql?: string }>;
+}
+
+/** What makes a database ready, beside its file: its seeds, then its migrations. */
+interface Preparation {
+  seedSqls: string[];
+  seedJsons: Array<string | Record<string, unknown>>;
+  migrations?: DatabaseDecl['migrations'];
+  schemaVersion?: number;
 }
 
 export interface DiscoveredDatabase {
@@ -376,9 +386,116 @@ function readDeclaredDatabases(manifest: SoftnManifest | null): DatabaseDecl[] {
           ? (rec.seedJson as string | Record<string, unknown>)
           : undefined,
       persist: rec.persist !== false,
+      schemaVersion: Number.isInteger(rec.schemaVersion) ? (rec.schemaVersion as number) : undefined,
+      migrations: Array.isArray(rec.migrations)
+        ? rec.migrations
+            .filter((m): m is Record<string, unknown> => Boolean(m) && typeof m === 'object' && Number.isInteger((m as Record<string, unknown>).version))
+            .map((m) => ({ version: m.version as number, file: typeof m.file === 'string' ? m.file : undefined, sql: typeof m.sql === 'string' ? m.sql : undefined }))
+        : undefined,
     });
   }
   return out;
+}
+
+const declaredPreparation = (d: DatabaseDecl): Preparation => ({
+  seedSqls: d.seedSql ? [d.seedSql] : [],
+  seedJsons: d.seedJson !== undefined ? [d.seedJson] : [],
+  migrations: d.migrations,
+  schemaVersion: d.schemaVersion,
+});
+
+/** Run a database's seeds on it. `onSource` is told each file as it begins, to name the one an error came from. */
+function applySeeds(conn: XdbWasmConnection, vfs: Vfs, root: string, prepare: Preparation, signal?: AbortSignal, onSource: (source: string) => void = () => {}): void {
+  const applied = new Set<string>();
+  for (const seedSql of prepare.seedSqls) {
+    checkAborted(signal);
+    const clean = normalizePath(seedSql);
+    if (!looksLikeSqlStatement(seedSql) && clean && vfs.exists(inApp(root, clean))) {
+      if (applied.has(clean)) continue;
+      applied.add(clean);
+      onSource(clean);
+      const sqlText = vfs.readText(inApp(root, clean));
+      if (sqlText.trim()) conn.execute_json(sqlText, null);
+    } else if (!looksLikeSqlStatement(seedSql) && looksLikeFilePath(seedSql, /\.sql$/i)) {
+      onSource(clean || seedSql);
+      throw new Error(`seedSql file "${seedSql}" not found in app`);
+    } else if (seedSql.trim()) {
+      conn.execute_json(seedSql, null);
+    }
+  }
+  for (const seedJson of prepare.seedJsons) {
+    checkAborted(signal);
+    if (typeof seedJson !== 'string') {
+      conn.seed_json(JSON.stringify(seedJson));
+      continue;
+    }
+    const clean = normalizePath(seedJson);
+    let payload = seedJson;
+    if (clean && vfs.exists(inApp(root, clean))) {
+      onSource(clean);
+      payload = vfs.readText(inApp(root, clean));
+    } else if (!/^\s*[\[{]/.test(seedJson) && looksLikeFilePath(seedJson, /\.json$/i)) {
+      onSource(clean || seedJson);
+      throw new Error(`seedJson file "${seedJson}" not found in app`);
+    }
+    if (payload.trim()) conn.seed_json(payload);
+  }
+}
+
+const rowsOf = (conn: XdbWasmConnection, sql: string): unknown[][] => (JSON.parse(conn.execute_json(sql, null)) as { rows?: unknown[][] }).rows ?? [];
+
+/**
+ * Bring a database up to the manifest's last migration, as the runtime does when it opens one, and in the runtime's own
+ * ledger (`_softn_migrations` and `user_version`): an image saved from here is one it takes as up to date.
+ */
+async function applyMigrations(conn: XdbWasmConnection, vfs: Vfs, root: string, prepare: Preparation, signal?: AbortSignal, onSource: (source: string) => void = () => {}): Promise<void> {
+  const migrations = [...(prepare.migrations ?? [])].sort((a, b) => a.version - b.version);
+  if (!migrations.length) return;
+  const known = rowsOf(conn, "SELECT name FROM sqlite_master WHERE type='table' AND name='_softn_migrations'").length > 0;
+  const done = new Map(known ? rowsOf(conn, 'SELECT version, checksum FROM _softn_migrations').map((row) => [Number(row[0]), String(row[1] ?? '')]) : []);
+  let current = Math.max(0, Number(rowsOf(conn, 'PRAGMA user_version')[0]?.[0] ?? 0), ...done.keys());
+  const textOf = (migration: (typeof migrations)[number]) => {
+    const file = migration.file ? normalizePath(migration.file) : '';
+    return file ? (vfs.exists(inApp(root, file)) ? vfs.readText(inApp(root, file)) : '') : (migration.sql ?? '');
+  };
+  const checksumOf = async (text: string) => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))), (b) => b.toString(16).padStart(2, '0')).join('');
+  for (const migration of migrations) {
+    const [before, text] = [done.get(migration.version), textOf(migration)];
+    if (!before || !text || before === (await checksumOf(text))) continue;
+    if (migration.file) onSource(normalizePath(migration.file));
+    throw new Error(`migration ${migration.version} was changed after the bundled database had run it, and the app does not open so. Put it back as it was and write the change as a new migration, or delete the database file to begin again`);
+  }
+  const pending = migrations.filter((m) => m.version > current && !done.has(m.version));
+  if (!pending.length) return;
+  conn.execute_json('CREATE TABLE IF NOT EXISTS _softn_migrations (version INTEGER PRIMARY KEY, checksum TEXT NOT NULL, file TEXT, applied_at TEXT NOT NULL)', null);
+  for (const migration of pending) {
+    checkAborted(signal);
+    const file = migration.file ? normalizePath(migration.file) : '';
+    if (file) onSource(file);
+    const text = textOf(migration);
+    if (!text.trim()) throw new Error(`migration ${migration.version} has no SQL${file ? ` (${file})` : ''}`);
+    const checksum = await checksumOf(text);
+    // (each in a transaction, as there: one with a BEGIN of its own fails)
+    conn.execute_json('BEGIN', null);
+    conn.execute_json(text, null);
+    conn.execute_json('INSERT INTO _softn_migrations (version, checksum, file, applied_at) VALUES (?, ?, ?, ?)', JSON.stringify([migration.version, checksum, migration.file ?? null, new Date().toISOString()]));
+    conn.execute_json('COMMIT', null);
+    current = migration.version;
+  }
+  conn.execute_json(`PRAGMA user_version = ${Math.max(current, prepare.schemaVersion ?? 0)}`, null);
+}
+
+/** Every row of every table, counted. (One that cannot be read here, as a virtual table whose module is not there, has none.) */
+function rowsHeld(conn: XdbWasmConnection): number {
+  const tables = rowsOf(conn, "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").map((row) => String(row[0]));
+  const count = (name: string) => {
+    try {
+      return Number(rowsOf(conn, `SELECT count(*) FROM "${name.replaceAll('"', '""')}"`)[0]?.[0] ?? 0);
+    } catch {
+      return 0;
+    }
+  };
+  return tables.reduce((sum, name) => sum + count(name), 0);
 }
 
 function dbFileMatches(a: string, b: string): boolean {
@@ -487,7 +604,6 @@ async function openHydratedConnection(
   conn: XdbWasmConnection;
   dbName: string;
   dbFile: string;
-  existed: boolean;
 }> {
   checkAborted(signal);
   const { WasmConnection } = await raceAbort(loadXdbWasm(), signal);
@@ -534,65 +650,17 @@ async function openHydratedConnection(
   checkAborted(signal);
   const conn = new WasmConnection(initialBytes, null, null, 4096, MAX_STEPS, MAX_MEMORY_BYTES, MAX_PAGE_READS);
 
-  // Hydrate from seedSql / seedJson when starting from a fresh (unpersisted) DB
-  if (!existed) {
-    try {
-      const appliedSql = new Set<string>();
-      const runSeedSql = (spec: string) => {
-        checkAborted(signal);
-        const cleanPath = normalizePath(spec);
-        if (!looksLikeSqlStatement(spec)) {
-          if (cleanPath && vfs.exists(inApp(root, cleanPath))) {
-            if (appliedSql.has(cleanPath)) return;
-            appliedSql.add(cleanPath);
-            const sqlText = vfs.readText(inApp(root, cleanPath));
-            if (sqlText.trim()) conn.execute_json(sqlText, null);
-            return;
-          }
-          if (looksLikeFilePath(spec, /\.sql$/i)) {
-            throw new Error(`seedSql file "${spec}" not found in app`);
-          }
-        }
-        if (spec.trim()) conn.execute_json(spec, null);
-      };
-
-      if (decl?.seedSql) {
-        runSeedSql(decl.seedSql);
-      } else if (!decl && sqlFiles.length) {
-        for (const f of sqlFiles) runSeedSql(f);
-      }
-
-      if (decl?.seedJson !== undefined) {
-        checkAborted(signal);
-        if (typeof decl.seedJson === 'string') {
-          const cleanPath = normalizePath(decl.seedJson);
-          let payload: string;
-          if (cleanPath && vfs.exists(inApp(root, cleanPath))) {
-            payload = vfs.readText(inApp(root, cleanPath));
-          } else if (!/^\s*[\[{]/.test(decl.seedJson) && looksLikeFilePath(decl.seedJson, /\.json$/i)) {
-            throw new Error(`seedJson file "${decl.seedJson}" not found in app`);
-          } else {
-            payload = decl.seedJson;
-          }
-          if (payload.trim()) conn.seed_json(payload);
-        } else {
-          conn.seed_json(JSON.stringify(decl.seedJson));
-        }
-      } else if (!decl && seedJsonFiles.length) {
-        for (const f of seedJsonFiles) {
-          checkAborted(signal);
-          const payload = vfs.readText(inApp(root, f));
-          if (payload.trim()) conn.seed_json(payload);
-        }
-      }
-    } catch (err) {
-      try { conn.close(); } catch { /* ignore */ }
-      try { conn.free(); } catch { /* ignore */ }
-      throw err;
-    }
+  // As the runtime opens it: the app's seeds (on the bundled file too, when there is one), then its migrations.
+  const prepare: Preparation = decl ? declaredPreparation(decl) : { seedSqls: existed ? [] : sqlFiles, seedJsons: existed ? [] : seedJsonFiles };
+  try {
+    applySeeds(conn, vfs, root, prepare, signal);
+    await applyMigrations(conn, vfs, root, prepare, signal);
+  } catch (err) {
+    closeConn(conn);
+    throw err;
   }
 
-  return { conn, dbName: target.name, dbFile: target.file, existed };
+  return { conn, dbName: target.name, dbFile: target.file };
 }
 
 function closeConn(conn: XdbWasmConnection): void {
@@ -737,6 +805,7 @@ export async function executeSqlite(
   rowsAffected: number;
   lastInsertRowid: number;
   bytes: number;
+  note?: string;
   columns?: string[];
   rows?: Record<string, unknown>[];
 }> {
@@ -756,6 +825,7 @@ export async function executeSqlite(
     const exported = conn.export_bytes();
     checkAborted(options.signal);
     vfs.writeFile(inApp(root, dbFile), exported, { parents: true });
+    let note: string | undefined;
 
     // Optionally register a newly created database in manifest.json (for Container v2 apps)
     if (options.registerInManifest !== false && vfs.exists(inApp(root, 'manifest.json'))) {
@@ -770,6 +840,22 @@ export async function executeSqlite(
         if (!already) {
           list.push({ name: dbName, engine: 'sqlite', file: dbFile, persist: true });
           vfs.writeFile(inApp(root, 'manifest.json'), `${JSON.stringify({ ...manifest, databases: list }, null, 2)}\n`, { parents: true });
+        }
+        // The runtime runs an app's seeds on the file too, which already holds them: "table … already exists", or every row twice.
+        const seeds = list.flatMap((d, at) => {
+          const r = d as Record<string, unknown> | null;
+          const its = r && typeof r === 'object' && (r.name === dbName || (typeof r.file === 'string' && normalizePath(r.file) === normalizePath(dbFile)));
+          return its && (r.seedSql !== undefined || r.seedJson !== undefined) ? [{ at, r }] : [];
+        });
+        if (seeds.length) {
+          const from: string[] = [];
+          for (const { at, r } of seeds) {
+            const { seedSql, seedJson, ...rest } = r;
+            for (const seed of [seedSql, seedJson]) if (typeof seed === 'string' && vfs.exists(inApp(root, normalizePath(seed)))) from.push(seed);
+            list[at] = { ...rest, file: dbFile };
+          }
+          vfs.writeFile(inApp(root, 'manifest.json'), `${JSON.stringify({ ...manifest, databases: list }, null, 2)}\n`, { parents: true });
+          note = `The app now begins with ${dbFile} as it is. manifest.json no longer runs ${from.join(' and ') || 'its seeds'}: ${dbFile} holds that already, and a later change to it does nothing. Make later changes with sqlite_execute.`;
         }
       }
     }
@@ -790,6 +876,7 @@ export async function executeSqlite(
       rowsAffected: Number(parsed.changes ?? conn.changes() ?? 0),
       lastInsertRowid: Number(parsed.lastInsertRowid ?? conn.last_insert_rowid() ?? 0),
       bytes: exported.byteLength,
+      ...(note ? { note } : {}),
       ...(columns ? { columns, rows } : {}),
     };
   } finally {
@@ -818,123 +905,58 @@ export async function validateAppDatabases(vfs: Vfs, root = '', signal?: AbortSi
     return findings;
   }
 
-  const targets: Array<{
-    name: string;
-    file?: string;
-    seedSqls: string[];
-    seedJsons: Array<string | Record<string, unknown>>;
-    persist?: boolean;
-  }> = declared.length
-    ? declared.map((d) => ({
-        name: d.name,
-        file: d.file,
-        seedSqls: d.seedSql ? [d.seedSql] : [],
-        seedJsons: d.seedJson !== undefined ? [d.seedJson] : [],
-        persist: d.persist,
-      }))
-    : databases.map((d, index) => ({
-        name: d.name,
-        file: d.file,
-        seedSqls: index === 0 ? [...sqlFiles] : [],
-        seedJsons: index === 0 ? [...seedJsonFiles] : [],
-        persist: d.persist,
-      }));
+  const targets: Array<{ name: string; file?: string; prepare: Preparation }> = declared.length
+    ? declared.map((d) => ({ name: d.name, file: d.file, prepare: declaredPreparation(d) }))
+    : databases.map((d, index) => ({ name: d.name, file: d.file, prepare: { seedSqls: index === 0 ? [...sqlFiles] : [], seedJsons: index === 0 ? [...seedJsonFiles] : [] } }));
 
-  const applySeeds = (
-    targetConn: XdbWasmConnection,
-    cfg: { seedSqls: string[]; seedJsons: Array<string | Record<string, unknown>> },
-    onSource: (source: string) => void,
-  ) => {
-    for (const seedSql of cfg.seedSqls) {
-      checkAborted(signal);
-      const clean = normalizePath(seedSql);
-      if (!looksLikeSqlStatement(seedSql)) {
-        if (clean && vfs.exists(inApp(root, clean))) {
-          onSource(clean);
-          const sqlText = vfs.readText(inApp(root, clean));
-          if (sqlText.trim()) targetConn.execute_json(sqlText, null);
-        } else if (looksLikeFilePath(seedSql, /\.sql$/i)) {
-          onSource(clean || seedSql);
-          throw new Error(`seedSql file "${seedSql}" not found in app`);
-        } else if (seedSql.trim()) {
-          targetConn.execute_json(seedSql, null);
-        }
-      } else if (seedSql.trim()) {
-        targetConn.execute_json(seedSql, null);
-      }
-    }
-    for (const seedJson of cfg.seedJsons) {
-      checkAborted(signal);
-      if (typeof seedJson === 'string') {
-        const clean = normalizePath(seedJson);
-        let payload: string;
-        if (clean && vfs.exists(inApp(root, clean))) {
-          onSource(clean);
-          payload = vfs.readText(inApp(root, clean));
-        } else if (!/^\s*[\[{]/.test(seedJson) && looksLikeFilePath(seedJson, /\.json$/i)) {
-          onSource(clean || seedJson);
-          throw new Error(`seedJson file "${seedJson}" not found in app`);
-        } else {
-          payload = seedJson;
-        }
-        if (payload.trim()) targetConn.seed_json(payload);
-      } else {
-        targetConn.seed_json(JSON.stringify(seedJson));
-      }
-    }
-  };
-
-  for (const cfg of targets) {
+  for (const { name, file: at, prepare } of targets) {
     checkAborted(signal);
-    const file = cfg.file || `${cfg.name}.db`;
+    const file = at || `${name}.db`;
     const full = inApp(root, file);
-    let initialBytes: Uint8Array | null = null;
+    let bundled: Uint8Array | null = null;
     if (vfs.exists(full)) {
       const raw = vfs.readBytes(full);
       if (raw.byteLength > 0 && !isSqliteHeader(raw)) {
         findings.push({ level: 'error', file, message: 'Not a valid SQLite 3 database file (missing SQLite format 3 header).' });
         continue;
       }
-      if (raw.byteLength > 0) initialBytes = raw;
+      if (raw.byteLength > 0) bundled = raw;
     }
+    const seeds = prepare.seedSqls.length + prepare.seedJsons.length > 0;
 
-    let conn: XdbWasmConnection | null = null;
-    let activeSource = file;
-    try {
-      conn = new bindings.WasmConnection(initialBytes, null, null, 4096, MAX_STEPS, MAX_MEMORY_BYTES, MAX_PAGE_READS);
-      if (!initialBytes) {
-        applySeeds(conn, cfg, (src) => (activeSource = src));
-      }
-      activeSource = file;
-      // Verify schema is readable
-      conn.execute_json('SELECT name FROM sqlite_master LIMIT 1', null);
-    } catch (error) {
-      findings.push({
-        level: 'error',
-        file: activeSource,
-        message: `XDB SQLite check failed for database "${cfg.name}": ${error instanceof Error ? error.message : String(error)}`,
-      });
-    } finally {
-      if (conn) closeConn(conn);
-    }
-
-    // Even when a persisted `.db` file already exists, dry-run declared/discovered seeds on a fresh
-    // in-memory DB so broken edits to `seedSql` / `seedJson` are never silently ignored.
-    if (initialBytes && (cfg.seedSqls.length > 0 || cfg.seedJsons.length > 0)) {
-      let seedConn: XdbWasmConnection | null = null;
-      let seedSource = 'manifest.json';
+    /** The database made ready from `image`, or where and why it could not be. */
+    const attempt = async (image: Uint8Array | null): Promise<{ added: number; fault?: { source: string; seeding: boolean; why: string } }> => {
+      let conn: XdbWasmConnection | null = null;
+      let source = file;
+      let seeding = false;
       try {
-        seedConn = new bindings.WasmConnection(null, null, null, 4096, MAX_STEPS, MAX_MEMORY_BYTES, MAX_PAGE_READS);
-        applySeeds(seedConn, cfg, (src) => (seedSource = src));
+        conn = new bindings.WasmConnection(image, null, null, 4096, MAX_STEPS, MAX_MEMORY_BYTES, MAX_PAGE_READS);
+        conn.execute_json('SELECT name FROM sqlite_master LIMIT 1', null);
+        const before = image && seeds ? rowsHeld(conn) : 0;
+        seeding = true;
+        applySeeds(conn, vfs, root, prepare, signal, (src) => (source = src));
+        const added = image && seeds ? rowsHeld(conn) - before : 0;
+        seeding = false;
+        await applyMigrations(conn, vfs, root, prepare, signal, (src) => (source = src));
+        return { added };
       } catch (error) {
-        findings.push({
-          level: 'error',
-          file: seedSource,
-          message: `XDB SQLite seed check failed for database "${cfg.name}": ${error instanceof Error ? error.message : String(error)}`,
-        });
+        if (signal?.aborted) throw error;
+        return { added: 0, fault: { source, seeding, why: error instanceof Error ? error.message : String(error) } };
       } finally {
-        if (seedConn) closeConn(seedConn);
+        if (conn) closeConn(conn);
       }
+    };
+
+    const { added, fault: found } = await attempt(bundled);
+    // (a seed that fails on the file and by itself is wrong in itself: that mistake is the one to name)
+    const alone = bundled && found?.seeding ? (await attempt(null)).fault : undefined;
+    const fault = alone?.seeding ? alone : found;
+    if (fault && fault.seeding && bundled && !alone?.seeding) {
+      findings.push({ level: 'error', file: fault.source, message: `The app begins with ${file} and runs this on it as well: ${fault.why}. Keep one of them: take the seed out of manifest.json, or delete ${file}.` });
+    } else if (fault) {
+      findings.push({ level: 'error', file: fault.source, message: `XDB SQLite ${alone?.seeding ? 'seed ' : ''}check failed for database "${name}": ${fault.why}` });
+    } else if (added > 0) {
+      findings.push({ level: 'warning', file: 'manifest.json', message: `The app begins with ${file} and runs the seeds of "${name}" on it as well, which adds ${added} more row${added === 1 ? '' : 's'}. Keep one of them: take the seed out of manifest.json, or delete ${file}.` });
     }
   }
 

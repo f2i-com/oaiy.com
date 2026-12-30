@@ -35,6 +35,8 @@ function reactPhpStarter(): Promise<SoftnExample> {
   const sources = import.meta.glob('../../starters/react-php/**/*', { query: '?raw', import: 'default' }) as Record<string, () => Promise<string>>;
   reactPhpCache ??= Promise.all(Object.entries(sources).map(async ([path, load]) => [path.replace(/^.*\/react-php\//, ''), await load()] as [string, string])).then((files) =>
     starter('react-php', 'Repair Desk', 'React screens (TSX), a PHP API and a persistent XDB SQLite database, in one app.', 'React + PHP', files));
+  // (a file that did not arrive is asked for again the next time, and does not take every other example with it for good)
+  reactPhpCache.catch(() => (reactPhpCache = null));
   return reactPhpCache;
 }
 

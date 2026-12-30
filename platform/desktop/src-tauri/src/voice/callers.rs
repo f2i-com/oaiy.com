@@ -54,15 +54,18 @@ pub fn personal_greeting(greeting: &str, name: &str) -> String {
     if first.is_empty() || greeting.trim().is_empty() || has_word(greeting, first) {
         return greeting.to_string();
     }
-    let text = greeting.trim_start();
+    // (a laugh or a way of speaking it begins with, "[excited] Hi!", stays in front)
+    let (tags, text) = greeting.split_at(super::effects::tags_before(greeting));
+    let tags = if tags.is_empty() { String::new() } else { format!("{} ", tags.trim()) };
+    let text = text.trim_start();
     for hello in ["hi", "hello", "hey", "g'day", "g\u{2019}day"] {
         if let Some((head, rest)) = strip_word(text, hello) {
             // "Hi there!" is "Hi Lance!", not "Hi Lance there!".
             let rest = rest.strip_prefix(' ').and_then(|r| strip_word(r, "there")).map_or(rest, |(_, after)| after);
-            return format!("{head} {first}{rest}");
+            return format!("{tags}{head} {first}{rest}");
         }
     }
-    format!("Hi {first}! {text}")
+    format!("{tags}Hi {first}! {text}")
 }
 
 #[cfg(test)]
@@ -76,6 +79,10 @@ mod tests {
         assert_eq!(personal_greeting("hey there, how can I help?", "Liam"), "hey Liam, how can I help?");
         assert_eq!(personal_greeting("G'day! OAIY here.", "Liam"), "G'day Liam! OAIY here.");
         assert_eq!(personal_greeting("Hi", "Liam"), "Hi Liam");
+        assert_eq!(personal_greeting("[excited] Hi there! OAIY here.", "Liam"), "[excited] Hi Liam! OAIY here.");
+        assert_eq!(personal_greeting(" [laugh][warmth=1.2]Thanks for calling.", "Liam"), "[laugh][warmth=1.2] Hi Liam! Thanks for calling.");
+        assert_eq!(personal_greeting("[Happy Paws] here.", "Liam"), "Hi Liam! [Happy Paws] here.");
+        assert_eq!(personal_greeting("[happy] [sing bpm=100] C4:1=Hel- C4:1=lo [/sing] Thanks!", "Liam"), "[happy] Hi Liam! [sing bpm=100] C4:1=Hel- C4:1=lo [/sing] Thanks!");
         assert_eq!(personal_greeting("Thanks for calling OAIY.", "Liam"), "Hi Liam! Thanks for calling OAIY.");
         // "Hiya" and "Hello" in the middle are not a "Hi" it starts with.
         assert_eq!(personal_greeting("Hiya, OAIY here.", "Liam"), "Hi Liam! Hiya, OAIY here.");

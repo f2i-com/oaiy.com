@@ -261,6 +261,10 @@ const PLAYOUT_MARGIN: Duration = Duration::from_millis(250);
 /// an item follow while its sound still plays, so they hold nothing.
 const PREROLL_SAMPLES: usize = WIRE_RATE as usize * 240 / 1000;
 
+/// How much sound Aokie is given before the caller has heard it. It holds 30 s of an item and stops the item at more:
+/// a long reply, from an engine many times faster than speech, was cut off there.
+const MOST_AHEAD: Duration = Duration::from_secs(25);
+
 /// A speech engine that refused an utterance (busy, or just restarting) is asked once more after this long, so that
 /// what the caller said is not lost to a moment's trouble; one that took longer than `HEAR_AGAIN_WITHIN` to fail is not.
 const HEAR_AGAIN: Duration = Duration::from_millis(300);
@@ -1044,6 +1048,13 @@ where
                     };
                     // At most a second per frame (Aokie takes up to two).
                     for chunk in samples.chunks(WIRE_RATE as usize) {
+                        while !cut && item.heard_until.is_some_and(|t| t > Instant::now() + MOST_AHEAD) {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            cut = job.epoch != epoch.load(Ordering::SeqCst);
+                        }
+                        if cut {
+                            break;
+                        }
                         let _ = out_tx.send(Message::Binary(audio::bytes(chunk))).await;
                         first_sent.get_or_insert_with(Instant::now);
                         let first = item.first_pcm.is_none();
@@ -1052,6 +1063,9 @@ where
                         if first {
                             ledger.lock().unwrap().item_began = Some((item.id.clone(), from));
                         }
+                    }
+                    if cut {
+                        break;
                     }
                 }
                 drop(pcm_rx);
@@ -2695,6 +2709,30 @@ mod tests {
         assert!(said["startMs"].as_u64().unwrap() >= 1_500, "{said}");
         let item = aokie.text("formlogic.realtime.output_transcript", secs(5)).await.expect("what the item said");
         assert_eq!(item["transcript"], format!("{GREETING} How can I help?"));
+    }
+
+    #[tokio::test]
+    async fn a_long_reply_is_not_sent_faster_than_aokie_can_hold_it() {
+        let mut aokie = Aokie::start(json!({})).await;
+        aokie.begin(json!({}));
+        aokie.first_audio(secs(6)).await.expect("the greeting");
+        aokie.speech.lines_last(14_000);
+        for line in ["We mow on Tuesdays.", "We trim on Fridays.", "Which day suits you?"] {
+            aokie.say(line).await.unwrap();
+        }
+        let (begun, mut bytes) = (Instant::now(), 0);
+        while begun.elapsed() < secs(2) {
+            if let Some(Message::Binary(pcm)) = aokie.next(Duration::from_millis(200)).await {
+                bytes += pcm.len();
+            }
+        }
+        let sent = bytes as u64 / 2 / WIRE_RATE as u64;
+        assert!((20..=29).contains(&sent), "{sent} s of the 42 were sent within 2 s");
+        // And the caller can still cut in on it.
+        let asked = Instant::now();
+        aokie.caller(&hello());
+        while aokie.next(secs(3)).await.is_some_and(|m| !matches!(&m, Message::Text(t) if t.contains("output_item_done"))) {}
+        assert!(asked.elapsed() < secs(3), "the item was not cut");
     }
 
     #[tokio::test]

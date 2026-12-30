@@ -23,7 +23,7 @@ import webGuide from './web-starters.md?raw';
 import { NetGate } from '../gate/netgate';
 import { SandboxHost } from '../sandbox/host';
 import { runInSandbox } from '../sandbox/runner';
-import { givesAll, jsxHabits, pageGivesAll, pageHabits, scriptHabits, sqlClock } from './webHabits';
+import { backendHabits, givesAll, jsxHabits, pageGivesAll, pageHabits, scriptHabits, sqlClock } from './webHabits';
 
 export interface SoftnManifest {
   name?: unknown;
@@ -871,13 +871,21 @@ export function checkProject(vfs: Vfs, root = ''): Finding[] {
     const ownCode = (path: string, bytes: Uint8Array): boolean =>
       /\.(?:m?[jt]s|[jt]sx|html?)$/i.test(path) && !/^(?:server|backend|private|__softn_generated__)\/|(?:^|\/)(?:vendors?|node_modules)\/|\.min\.m?js$/i.test(path) && bytes.byteLength <= 300_000;
     const given = [...files].filter(([path, bytes]) => ownCode(path, bytes)).flatMap(([path]) => (/\.html?$/i.test(path) ? pageGivesAll : givesAll)(vfs.readText(inApp(root, path))));
+    const backendEntry = isRecord(manifest.backend) && typeof manifest.backend.entry === 'string' ? normalizePath(manifest.backend.entry) : null;
     for (const [path, bytes] of files) {
       if (/\.(?:db|sqlite|sqlite3)$/i.test(path) && bytes.byteLength > 0 && !isSqliteHeader(bytes)) {
         err(path, 'Not a valid SQLite 3 database file (missing SQLite format 3 header).');
       }
       if (/\.(?:sql|php|rs|py|m?[jt]sx?)$/i.test(path) && !/(?:^|\/)(?:vendors?|node_modules)\//i.test(path) && bytes.byteLength <= 300_000) {
-        const clock = sqlClock(vfs.readText(inApp(root, path)), /\.sql$/i.test(path));
+        const kind = /\.(sql|php|rs|py)$/i.exec(path)?.[1].toLowerCase() as 'sql' | 'php' | 'rs' | 'py' | undefined;
+        const clock = sqlClock(vfs.readText(inApp(root, path)), kind ?? 'js');
         if (clock) warn(path, `line ${clock.line}: ${clock.message}`);
+      }
+      if (path === backendEntry && /\.(?:py|m?[jt]s)$/i.test(path) && bytes.byteLength <= 300_000) {
+        const python = /\.py$/i.test(path);
+        const folder = path.slice(0, path.lastIndexOf('/') + 1);
+        const beside = new Set([...present].filter((p) => p !== path && p.startsWith(folder) && /\.py$/i.test(p)).map((p) => p.slice(folder.length).split('/')[0].replace(/\.py$/i, '')));
+        for (const { line, message } of backendHabits(vfs.readText(inApp(root, path)), python ? 'python' : 'script', beside)) err(path, `line ${line}: ${message}`);
       }
       if (/^(?:server|backend|private|__softn_generated__)\//i.test(path)) continue;
       if (/\.vue$/i.test(path) && !present.has(`__softn_generated__/${path}.js`)) {
@@ -1043,7 +1051,8 @@ export async function checkLogicSyntax(vfs: Vfs, root: string, run: (source: str
           const code = vfs.readText(inApp(root, entry));
           const program = `var src = ${JSON.stringify(code)}; try { Function(src); ""; } catch (e) { String(e && e.message ? e.message : e); }`;
           const errMsg = await run(program);
-          if (errMsg && errMsg.trim()) {
+          // (checkProject says what an import or an export is to be instead, with its line)
+          if (errMsg && errMsg.trim() && !backendHabits(code, 'script').length) {
             findings.push({ level: 'error', file: entry, message: `syntax error: ${errMsg.trim()}` });
           }
         } catch {

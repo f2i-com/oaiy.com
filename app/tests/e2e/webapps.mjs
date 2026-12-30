@@ -121,10 +121,53 @@ createRoot(document.getElementById('root')).render(<App />);`,
     });
     const held = await tool('softn_interact', { app: 'keys', actions: [{ key: 'ArrowRight', hold: 200 }, { key: 'Space' }, { key: '7' }, { key: 'w' }] });
     for (const code of ['ArrowRight', 'Space', 'Digit7', 'KeyW']) expect(held.content.includes(`down ${code}`) && held.content.includes(`up ${code}`), `${code}:\n${held.content}`);
-    const refused = await tool('softn_interact', { app: 'keys', actions: [{ fill: 'Price', value: '1.5' }, { click: 'Save' }, { key: 'Enter' }] });
+    const refused = await tool('softn_interact', { app: 'keys', actions: [{ fill: 'Price', value: '1.5' }, { click: 'Save' }] });
     expect(/clicked \[button "Save"\], but the browser did not send the form\. "Name": .+ "Price": /.test(refused.content) && !refused.content.includes('sent\n'), refused.content);
     const sent = await tool('softn_interact', { app: 'keys', actions: [{ fill: 'Price', value: '1' }, { fill: 'Note', value: 'a' }, { key: 'Enter' }, { fill: 'Name', value: 'Ana' }, { key: 'Enter' }] });
     expect(!sent.content.includes('did not send') && (sent.content.match(/^\s*sent$/gm) ?? []).length === 1, sent.content);
+  });
+
+  await check('a key goes to what has the focus: Enter presses a button, a start button that hid itself is out of the way, and a page asking whether its fields are right is no refusal', async () => {
+    const say = "const said = []; const say = (t) => { said.push(t); document.querySelector('p').textContent = said.join(', '); };";
+    const body = '<form><input aria-label="Name" required><input aria-label="Email" required><button id="save">Save</button></form><button id="start">Start</button><button id="more">More</button><input type="checkbox" aria-label="Sound"><p></p>';
+    const code = `${say}
+const form = document.querySelector('form'), save = document.getElementById('save');
+form.addEventListener('input', () => { save.disabled = !form.checkValidity(); });
+form.addEventListener('submit', (e) => { e.preventDefault(); say('sent'); });
+document.getElementById('start').onclick = (e) => { e.target.hidden = true; say('begun'); };
+document.getElementById('more').onclick = () => say('more');
+document.querySelector('[type=checkbox]').onchange = (e) => say('sound ' + e.target.checked);
+document.querySelector('[aria-label=Name]').addEventListener('keypress', (e) => { if (e.keyCode === 13) say('keypress'); });
+window.addEventListener('keydown', (e) => { if (!e.target.closest || !e.target.closest('button, input')) say('game ' + e.code); });`;
+    await app('focus', { 'index.html': html(`${body}<script type="module" src="./app.js"></script>`), 'app.js': code });
+    // (the same as a plain web page, whose fields and forms the bridge sees to by itself)
+    await page.evaluate((text) => window.harness.write('plain/index.html', text), html(`${body}<script>${code}</script>`));
+    const steps = [{ click: 'Start' }, { key: 'ArrowRight' }, { click: 'More' }, { key: 'Enter' }, { key: 'Space' }, { click: 'Sound' }, { key: 'Space' }, { fill: 'Name', value: 'Ann' }, { key: 'Enter' }, { fill: 'Email', value: 'a@b' }, { key: 'Enter' }];
+    for (const [name, input] of [['softn_interact', { app: 'focus', actions: steps }], ['page_interact', { path: 'plain/index.html', actions: steps }]]) {
+      if (name === 'page_interact') await tool('page_check', { path: 'plain/index.html' });
+      const { content } = await tool(name, input);
+      // (in a web app the runtime takes Enter in a form's field for itself, so no keypress follows)
+      expect(content.includes(`begun, game ArrowRight, more, more, more, sound true, sound false,${name === 'page_interact' ? ' keypress,' : ''} sent`) && !content.includes('did not send'), `${name}:\n${content}`);
+    }
+  });
+
+  await check('keys reach what a page made to catch them, a button that goes is pressed once, and Enter sends a form with one field to type in', async () => {
+    const page1 = `<button id="go">Go</button><form id="one"><input aria-label="Find"><input type="button" value="Clear"><input type="range"></form>
+<div contenteditable aria-label="Note" id="note">x</div><textarea aria-hidden="true" id="catch" style="position:absolute;opacity:0;width:1px;height:1px"></textarea><p></p>`;
+    const code = `const said = []; const say = (t) => { said.push(t); document.querySelector('p').textContent = said.join(', '); };
+document.getElementById('go').onclick = (e) => { e.target.hidden = true; say('go'); };
+document.getElementById('one').addEventListener('submit', (e) => { e.preventDefault(); say('sent'); document.getElementById('note').focus(); });
+document.getElementById('note').addEventListener('keydown', (e) => { say('note ' + e.key); document.getElementById('catch').focus(); });
+document.getElementById('catch').addEventListener('keydown', (e) => say('catch ' + e.key));
+document.body.addEventListener('keydown', (e) => { if (e.target === document.body) say('page ' + e.key); });`;
+    await page.evaluate((text) => window.harness.write('catch/index.html', text), html(`${page1}<script>${code}</script>`));
+    await tool('page_check', { path: 'catch/index.html' });
+    const { content } = await tool('page_interact', { path: 'catch/index.html', actions: [{ click: 'Go' }, { key: 'x' }, { fill: 'Find', value: 'a' }, { key: 'Enter' }, { key: 'a' }, { key: 'b' }] });
+    expect(content.includes('go, page x, sent, note a, catch b'), content);
+    await page.evaluate((text) => window.harness.write('catch/index.html', text), html(`${page1}<script>${code}\ndocument.getElementById('go').focus();</script>`));
+    await tool('page_check', { path: 'catch/index.html' });
+    const times = await tool('page_interact', { path: 'catch/index.html', actions: [{ key: 'Enter', times: 3 }] });
+    expect(times.content.includes('go, page Enter, page Enter'), times.content);
   });
 
   await check('what pages commonly do works, and the check says nothing of it: copying, popovers, crypto.subtle, dates and money', async () => {

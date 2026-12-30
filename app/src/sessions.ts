@@ -459,11 +459,14 @@ export class Speech {
         at = comma > 40 ? comma + 1 : this.buffer.lastIndexOf(' ', 220);
       }
       // A song is sung whole: what comes before it goes first, then all of it once its end has come.
-      const song = /\[sing\b[^\]]*\][^[]*(\[\/sing\])?/i.exec(this.buffer);
+      const song = SINGING.exec(this.buffer);
       if (song && (at < 0 || at > song.index)) {
+        const notes = song.index + song[0].length;
+        const over = songEnd(this.buffer, notes);
         if (this.buffer.slice(0, song.index).trim()) at = song.index;
-        else if (song[1]) at = song.index + song[0].length;
-        else return;
+        else if (over < 0) return;
+        // (words and no notes are a sentence like any other)
+        else if (over > notes) at = over;
       }
       if (at <= 0) return;
       // Said once the next words have begun: the reply's last sentence waits for its end, so a
@@ -535,7 +538,7 @@ export class Speech {
     // a short "Sure!" or "Okay." may come again).
     const key = sayKey(clean);
     if (oncePerTurn(key) && this.turnSaid.has(key)) return;
-    if (key.split(' ').length >= 4) {
+    if (key.split(' ').length >= 4 && !SINGING.test(clean)) {
       if (this.said.has(key)) {
         this.repeated.push(clean);
         return;
@@ -561,14 +564,43 @@ function untagged(line: string): string {
   return line.replace(/\[[^\]]*\]/g, ' ').trim();
 }
 
-/** A sentence as it is compared with what was said before: its words, in lower case (a laugh alone by its name). */
+/** Whether a line has words, and is not a laugh alone. */
+const hasWords = (line: string) => /[\p{L}\p{N}]/u.test(untagged(line));
+
+/** What begins a song ("[sing bpm=100]"), and a note of one ("C#4:1=Hap-"). */
+const SINGING = /\[\s*sing(?:[\s,;]+[a-z]+\s*[=:]\s*[^\s,;\]]+)*\s*\]/i;
+const NOTE = /^[A-GR][#b]?-?\d?:?(?:\d*\.?\d+)?(?:=\S*)?$/i;
+
+/** Where the song whose notes begin at `from` ends: after "[/sing]", or after its last note where words follow. -1: neither has come yet. */
+function songEnd(text: string, from: number): number {
+  let end = from;
+  for (const { 0: part, index } of text.slice(from).matchAll(/\[[^\]]*\]?|[^\s[]+/g)) {
+    const at = from + index + part.length;
+    if (/^\[\s*\/\s*sing\s*\]$/i.test(part)) return at;
+    if (part.endsWith(']') && part.startsWith('[')) continue;
+    // (the last word, or a tag, may still be growing)
+    if (at === text.length || part.startsWith('[')) return -1;
+    // (a bar "|", a dash or an emoji between the notes does not end them)
+    const word = part.replace(/["\u201c\u201d*_`|]+/g, '');
+    if (!/[\p{L}\p{N}]/u.test(word)) continue;
+    if (!NOTE.test(word)) return end;
+    if (/[\d=]/.test(word)) end = at;
+  }
+  return -1;
+}
+
+/**
+ * A sentence as it is compared with what was said before: its words, in lower case (a laugh alone by its name). A laugh
+ * or a mood does not make an old line new; one whispered, or said slower or louder, is what the caller asked for.
+ */
 function sayKey(sentence: string): string {
-  return (untagged(sentence) || sentence).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const asked = /\[\s*(whisper|soft|quiet|loud|slow|fast|quick)/i.exec(sentence)?.[1].toLowerCase();
+  return (asked ? `${asked}:` : '') + (untagged(sentence) || sentence).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 }
 
 /** A tool may prompt the model to repeat its entire answer, including a short thank-you. */
 function oncePerTurn(key: string): boolean {
-  return key.split(' ').length >= 4 || /^(thanks|thank you)( |$)/.test(key);
+  return key.split(' ').length >= 4 || /^(\w+:)?(thanks|thank you)( |$)/.test(key);
 }
 
 /** A sentence that is only a filler word or two: "Sure!", "Great!", "Happy to!", "Of course!". */
@@ -576,9 +608,21 @@ export function isFiller(sentence: string): boolean {
   return /^(sure( thing)?|great|good|okay|ok|of course|happy to( help)?|you bet|absolutely|certainly|perfect|no problem|alright|all right|awesome|wonderful|excellent|got it|right|lovely|no worries)[!.,]*$/i.test(untagged(sentence));
 }
 
-/** A reply's sentences, split where Speech splits them. */
+/** A reply's sentences, split where Speech splits them, a song in one piece. */
 function sentences(text: string): string[] {
-  return text.split(/(?<=[.!?\u2026]["')\]]?)\s+|\n+/).map((x) => x.trim()).filter(Boolean);
+  const lines: string[] = [];
+  const split = (part: string) => lines.push(...part.split(/(?<=[.!?\u2026]["')\]]?)\s+|\n+/).map((x) => x.trim()).filter(Boolean));
+  for (let rest = text; ;) {
+    const song = SINGING.exec(rest);
+    const notes = song ? song.index + song[0].length : 0;
+    // (a song that ends the reply without "[/sing]" goes to its end)
+    const over = song ? songEnd(rest, notes) : 0;
+    if (!song || over === notes) return split(rest), lines;
+    split(rest.slice(0, song.index));
+    lines.push(rest.slice(song.index, over < 0 ? undefined : over).trim());
+    if (over < 0) return lines;
+    rest = rest.slice(over);
+  }
 }
 
 /**
@@ -605,7 +649,7 @@ export function tidyReplies(turns: Turn[], requestOnly = false, booking?: LiveBo
       const key = sayKey(clean);
       if (isFiller(clean) && !(opens && n === 0)) continue;
       if (oncePerTurn(key) && turnSaid.has(key)) continue;
-      if (key.split(' ').length >= 4) {
+      if (key.split(' ').length >= 4 && !SINGING.test(clean)) {
         if (said.has(key)) {
           repeated.push(clean);
           continue;
@@ -627,8 +671,11 @@ export function tidyReplies(turns: Turn[], requestOnly = false, booking?: LiveBo
 
 /** Text as it can be said: no markdown, links as their words, no emoji, no quotation marks (a model may quote its own reply). */
 export function spoken(text: string): string {
-  return text
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+  // (notes left over from a song that ended before them are not read out)
+  const plain = SINGING.test(text) ? text : text.replace(/(?<!\S)(?:[A-G][#b]?-?\d|R):\d*\.?\d+(?:=\S*)?(?!\S)/g, '');
+  return plain
+    // (a laugh the model wrote like a link, "[chuckle](softly)", stays a laugh)
+    .replace(/\[([^\]]+)\]\(([^)]*)\)/g, (_, words: string, to: string) => (/^(?:soft|quiet|light|gent|loud|brief|nervous)ly$/.test(to) ? `[${words}]` : words))
     // (the sharp of a note in a song, "C#4:1=la", is no heading)
     .replace(/(?<![A-G](?=#-?\d))[*_`#>|~"\u201c\u201d]+/g, '')
     .replace(/\p{Extended_Pictographic}/gu, '')
@@ -2655,9 +2702,10 @@ export class Sessions {
     session.padTimer = undefined;
     const overheard = session.overheard ?? [];
     if (!session.callId || !overheard.length) return;
-    const last = session.played?.at(-1);
+    // (a chuckle after the question is no other line)
+    const last = session.played?.findLast((p) => hasWords(p.text));
     // Said as the question it ended with was being asked: an answer to it.
-    const answers = !!last && /\?["'\u201d\u2019)\]]*$/.test(last.text.trim()) ? overheard.filter((o) => o.startMs !== undefined && o.startMs >= last.startMs) : [];
+    const answers = !!last && /\?["'\u201d\u2019)\]]*$/.test(untagged(last.text)) ? overheard.filter((o) => o.startMs !== undefined && o.startMs >= last.startMs) : [];
     if (!answers.length && !overheard.some((o) => o.asks)) return;
     const quiet = answers.length ? this.padAfterMs.answer : this.padAfterMs.asks;
     session.padTimer = setTimeout(() => {
@@ -3316,7 +3364,7 @@ export class Sessions {
         }
         // A booking promised but not requested: the agent is told once, and requests it.
         if (onCall && session.callId === onCall && !session.booking && !controller.signal.aborted && !session.bookingNudged && !forbidsAppointments(session.brief) &&
-            promisesBooking(said, session.agent.turns) && namesATime(session.agent.view()) && !requested(session)) {
+            promisesBooking(untagged(said), session.agent.turns) && namesATime(session.agent.view()) && !requested(session)) {
           session.bookingNudged = true;
           unread.push(BOOKING_NUDGE);
         }

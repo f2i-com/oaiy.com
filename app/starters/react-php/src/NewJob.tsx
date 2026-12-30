@@ -4,10 +4,14 @@ const EMPTY = { customer: '', item: '', price: '' };
 
 export function NewJob({ onAdd }: { onAdd: (job: typeof EMPTY) => Promise<boolean> }) {
   const [job, setJob] = useState(EMPTY);
+  const [saving, setSaving] = useState(false);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
+    if (saving) return;
+    setSaving(true);
     if (await onAdd(job)) setJob(EMPTY);
+    setSaving(false);
   }
 
   return (
@@ -24,7 +28,7 @@ export function NewJob({ onAdd }: { onAdd: (job: typeof EMPTY) => Promise<boolea
         Price
         <input type="number" min="0" step="0.01" value={job.price} onChange={(e) => setJob({ ...job, price: e.target.value })} />
       </label>
-      <button type="submit">Add job</button>
+      <button type="submit" disabled={saving}>Add job</button>
     </form>
   );
 }

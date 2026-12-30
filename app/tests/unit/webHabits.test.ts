@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { checkProject } from '../../src/softn/softn';
 import { WEB_STARTER_EXAMPLES } from '../../src/softn/knowledge/web-starters.generated';
-import { codeOnly, pageGivesAll, pageHabits, scriptHabits, jsxHabits, sqlClock } from '../../src/softn/webHabits';
+import { backendHabits, codeOnly, pageGivesAll, pageHabits, scriptHabits, jsxHabits, sqlClock } from '../../src/softn/webHabits';
 import { Vfs } from '../../src/vfs/vfs';
 
 const said = (source: string, vue = false) => scriptHabits(source, vue).map((h) => `${h.line}: ${h.message.split(' ')[0]}`);
@@ -78,10 +78,10 @@ describe("habits SoftN's web runtime does not have", () => {
       expect(performance.now() - from, long.slice(0, 20)).toBeLessThan(3000);
     }
     const from = performance.now();
-    for (const long of ['<select {', '<select {...a} ', '/* ', '-- ', "new  datetime('", "strftime('a' ", ' '.repeat(10)]) {
+    for (const long of ['<<<A\n', '\n\n', '"\\', "'", 'r#"', '<select {', '<select {...a} ', '/* ', '-- ', "new  datetime('", "strftime('a' ", ' '.repeat(10)]) {
       jsxHabits(long.repeat(30_000));
       sqlClock(long.repeat(30_000));
-      sqlClock(long.repeat(30_000), false);
+      for (const language of ['js', 'php', 'py', 'rs'] as const) sqlClock(long.repeat(30_000), language);
     }
     pageHabits('<script'.repeat(40_000), true);
     pageHabits('<body '.repeat(40_000), true);
@@ -95,17 +95,53 @@ describe("habits SoftN's web runtime does not have", () => {
     expect(lines('<select>{options}</select>')).toEqual([1]);
     for (const fine of ['<select value={v} ref={(el) => { if (el) el.value = v; }}>', '<select multiple value={many}>', '<select {...field}>', '<Select value={v}>', "const s = '<select>';", '// <select>', '<selected />'])
       expect(lines(fine), fine).toEqual([]);
+    // (words between tags are not calls)
+    for (const words of ['<p>Press Enter to confirm (Esc cancels)</p>', '<label>Your prompt (max 500 characters)</label>', '<label>Write a new prompt (max 500)</label>', '<p>The default prompt(s)</p>', '<p>{n} prompt(s)</p>']) expect(scriptHabits(`const A = () => ${words};`), words).toEqual([]);
+    expect(scriptHabits("async function a() { if (b) return confirm('x'); else confirm('y'); }").length).toBe(1);
     expect(scriptHabits("const A = () => <p>Don't</p>;\nconst B = () => <button onClick={() => confirm('Sure?')}>x</button>;").map((h) => h.line)).toEqual([2]);
   });
 
+  it('names what stops a backend of one script before its first answer', () => {
+    const script = (text: string) => backendHabits(text, 'script').map((h) => `${h.line} ${h.message.split(':')[0]}`);
+    expect(script("// import a\nimport { a } from './a.js';\nexport async function handleRequest(req) {}\nconst b = require('./b');")).toEqual([
+      '2 the backend is one script here, and cannot import',
+      '3 the backend is one script here, with no exports',
+      '4 the backend is one script here, with no require() or module.exports',
+      '3 handleRequest must answer at once here',
+    ]);
+    for (const fine of ["import type { Row } from './types';\nexport interface A { a: 1 }\nfunction handleRequest(req: A) {}", "const s = `\nimport x\nexport y\n`;", 'const later = async () => 1;', 'loader.require(1); this.module.exports;', 'function handleRequest(req) { return { status: 200 }; }',
+      'const routes = {\n  export: exportCsv,\n  import: importCsv,\n};', 'class A {\n  export(req) { return 1; }\n}', "if (typeof module !== 'undefined') module.exports = { handleRequest };"])
+      expect(script(fine), fine).toEqual([]);
+    const python = (text: string) => backendHabits(text, 'python', new Set(['store', 'lib'])).map((h) => `${h.line} ${h.message}`);
+    expect(python('import json, sqlite3\nfrom lib.store import name\nimport store as s\nfrom datetime import datetime\n')).toEqual([
+      expect.stringMatching(/^1 the backend's Python has no sqlite3 module\. The database is the built-in/),
+      expect.stringMatching(/^2 .* cannot import lib from the app/),
+      expect.stringMatching(/^3 .* cannot import store from the app/),
+    ]);
+    expect(python('import json, re\nfrom datetime import datetime\nimported = "import csv"\n# import csv\nimport os.path')).toEqual([]);
+    for (const fine of ['q = """\nselect id\n from calendar\n  from store\n"""', 'try:\n    import json\n    import uuid\nexcept ImportError:\n    import secrets\n'])
+      expect(python(fine), fine).toEqual([]);
+    expect(python('def make():\n    import uuid\n')).toHaveLength(1);
+  });
+
   it("names what asks SQLite's clock, in SQL and in a backend's code", () => {
-    const line = (text: string, sql?: boolean) => sqlClock(text, sql)?.line ?? null;
+    const line = (text: string, language?: Parameters<typeof sqlClock>[1]) => sqlClock(text, language)?.line ?? null;
     expect(line('CREATE TABLE a (\n  at TEXT DEFAULT CURRENT_TIMESTAMP\n);')).toBe(2);
     expect(line("create table a (at text default current_timestamp)")).toBe(1);
     expect(line("-- CURRENT_TIMESTAMP\n/* datetime('now') */\nINSERT INTO a VALUES (strftime('%s', 'now'));")).toBe(3);
-    expect(line("$db->exec(\"DELETE FROM a WHERE at < datetime('now', '-1 day')\");", false)).toBe(1);
-    expect(line("db.run('UPDATE a SET at = datetime(\\'now\\')');", false)).toBe(1);
-    for (const fine of ["$at = new DateTime('now');", "$at = new \\DateTime('now');", '$current_time = time();', "$clock->date('now');", 'const current_date = new Date();', "say('now');"]) expect(line(fine, false), fine).toBeNull();
+    expect(line("$db->exec(\"DELETE FROM a WHERE at < datetime('now', '-1 day')\");", 'php')).toBe(1);
+    expect(line('$db->exec(<<<SQL\n  UPDATE a SET at = CURRENT_TIMESTAMP\n  SQL);', 'php')).toBe(2);
+    expect(line('db.run("""\nINSERT INTO a VALUES (CURRENT_TIMESTAMP)\n""")', 'py')).toBe(2);
+    expect(line("fn a<'a>(b: &'a str) {\n  sqlx::query(r#\"SELECT datetime('now')\"#);\n}", 'rs')).toBe(2);
+    expect(line("db.run('UPDATE a SET at = datetime(\\'now\\')');", 'js')).toBe(1);
+    for (const [fine, language] of [
+      ["$at = new DateTime('now');", 'php'], ["$at = new \\DateTime('now');", 'php'], ['$current_time = time();', 'php'], ["$clock->date('now');", 'php'],
+      ['const current_date = new Date();', 'js'], ["say('now');", 'js'], ['const CURRENT_TIME = performance.now();', 'js'], ['CURRENT_DATE = date.today()', 'py'],
+      // (what is written after following the advice)
+      ["define('CURRENT_DATE', gmdate('Y-m-d'));", 'php'], ["const token = { type: 'CURRENT_TIME' };", 'js'],
+      ["// SQLite's CURRENT_TIMESTAMP stands still here, so PHP gives the time.\n$a = 1;", 'php'], ["# datetime('now') is frozen in this runtime", 'py'], ["/* datetime('now') */ const u = 'http://a/b';", 'js'],
+    ] as const)
+      expect(line(fine, language), fine).toBeNull();
     for (const fine of ["INSERT INTO a (at) VALUES ('2026-12-30');", 'SELECT date(at) FROM a;', '-- the time now']) expect(line(fine), fine).toBeNull();
   });
 

@@ -48,25 +48,78 @@ static KNOWN: LazyLock<HashSet<String>> = LazyLock::new(|| {
     sounds.chain(deliveries).map(|n| bare(n)).chain(others.map(str::to_string)).collect()
 });
 
+/// Whether `inner`, what stands between square brackets, is a tag: every word of it is one a tag has ("laughs softly",
+/// "sigh 2s", "voice=x"), or it is a sound made somehow ("sighs deeply"). "Happy Paws" and "voice message" are words like
+/// any other.
+fn is_tag(inner: &str) -> bool {
+    static MANNER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:[+-]?x?\d*\.?\d+(?:%|x|ms|s|sec|st|hz)?|seconds?|for|a|moment|very|verylong|short|brief|briefly|quick|long|faint|tiny|small|medium|strong|big|hard|max|full|huge|light|soft|(?:soft|quiet|light|gent|loud|nervous)ly)$").expect("a manner")
+    });
+    let inner = inner.trim().trim_start_matches('/').trim_start();
+    if KNOWN.contains(&bare(inner)) {
+        return true;
+    }
+    let mut words = inner.split(|c: char| c.is_whitespace() || ",;:=".contains(c)).filter(|w| !w.is_empty());
+    let first = bare(words.next().unwrap_or(""));
+    let sound = EFFECTS.sounds.iter().any(|s| std::iter::once(&s.name).chain(&s.also).any(|n| bare(n) == first));
+    KNOWN.contains(&first) && (inner.contains('=') || words.all(|w| KNOWN.contains(&bare(w)) || MANNER.is_match(w) || (sound && w.ends_with("ly"))))
+}
+
+/// How much of `text` is the tags it begins with ("[excited] Hi!"). A song is not one of them: its notes are to follow it.
+pub fn tags_before(text: &str) -> usize {
+    let mut end = 0;
+    loop {
+        let rest = text[end..].trim_start();
+        match rest.strip_prefix('[').and_then(|r| r.split_once(']')) {
+            Some((inner, after)) if is_tag(inner) && !bare(inner).starts_with("sing") => end = text.len() - after.len(),
+            _ => return end,
+        }
+    }
+}
+
 /// All of them, to show and to tell the Agent: `{sounds: [{name, label, group}], deliveries: [name]}`.
 pub fn shown() -> Value {
     json!({ "sounds": EFFECTS.sounds, "deliveries": EFFECTS.deliveries.iter().map(|d| &d.name).collect::<Vec<_>>() })
 }
 
-/// `text` for an engine that performs none of them: without their tags, and without its songs. Other words in brackets
-/// stay as they were.
+/// `text` for an engine that performs none of them: without their tags, and without the notes of its songs. Other words
+/// in brackets, and words where a song was to be, stay as they were.
 pub fn without(text: &str) -> Cow<'_, str> {
-    static SONG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s*\[sing\b[^\]]*\][^\[]*(?:\[/sing\]|$)").expect("a song"));
-    static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*\[\s*/?([A-Za-z][A-Za-z_-]*)([^\]]*)\]").expect("a tag"));
+    static SINGING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s*\[\s*sing(?:[\s,;]+[a-z]+\s*[=:]\s*[^\s,;\]]+)*\s*\]").expect("a song's start"));
+    // (as the service that sings reads them; "A" alone is a word)
+    static NOTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Ga-gR][#b]?-?\d?:?(?:\d*\.?\d+)?(?:=\S*)?$").expect("a note"));
+    static PIECE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[[^\]]*\]|[^\s\[]+|\s+|\[").expect("a piece"));
+    static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*\[([^\[\]]*)\]").expect("a tag"));
     if !text.contains('[') {
         return Cow::Borrowed(text);
     }
-    let text = SONG.replace_all(text, "").into_owned();
-    let text = TAG.replace_all(&text, |tag: &regex::Captures<'_>| {
-        let (first, whole) = (bare(&tag[1]), bare(&format!("{}{}", &tag[1], &tag[2])));
-        if KNOWN.contains(&first) || KNOWN.contains(&whole) { String::new() } else { tag[0].to_string() }
-    });
-    Cow::Owned(text.trim_start().to_string())
+    let mut songs = SINGING.split(text);
+    let mut words = songs.next().unwrap_or("").to_string();
+    for song in songs {
+        let mut singing = true;
+        let mut at = 0;
+        for piece in PIECE.find_iter(song) {
+            let word = piece.as_str().replace(['"', '“', '”', '*', '_', '`', '|'], "");
+            if word.starts_with('[') && bare(&word) == "sing" {
+                break;
+            }
+            let digit = word.contains(|c: char| c.is_ascii_digit());
+            let note = NOTE.is_match(&word) && (word.contains('=') || (digit && (singing || word.contains(':'))) || (singing && word == "R"));
+            // (a tag, a bar "|" or a dash among the notes does not end them)
+            let between = !word.contains(char::is_alphanumeric) || word.starts_with('[');
+            if singing && !note && !between {
+                singing = false;
+                words.push(' ');
+            }
+            if !note && !singing {
+                words.push_str(piece.as_str());
+            }
+            at = piece.end();
+        }
+        words.push_str(&song[at..]);
+    }
+    let words = TAG.replace_all(&words, |tag: &regex::Captures<'_>| if is_tag(&tag[1]) { String::new() } else { tag[0].to_string() });
+    Cow::Owned(words.trim_start().to_string())
 }
 
 /// Whether there is a word in `text`: a line that was only a laugh has none for an engine that does not laugh.
@@ -87,6 +140,18 @@ mod tests {
             ("One [pause=300ms] two [speed=1.2] three.", "One two three."),
             ("Ready? [sing bpm=100] C4:1=Hap- C4:1=py [/sing] There.", "Ready? There."),
             ("Room [12] is [the big one].", "Room [12] is [the big one]."),
+            ("[Laughs softly] Oh [sigh 2 seconds] well [pause=300ms] now [voice=x].", "Oh well now."),
+            // Words in brackets that only begin like a tag.
+            ("Welcome to [Happy Paws], leave a [voice message]. [Sing along]!", "Welcome to [Happy Paws], leave a [voice message]. [Sing along]!"),
+            // A song with a tag in it, one that never ends, and one that is only words.
+            ("[sing] C4:1=Hap- [laugh] C4:1=py [/sing] What day?", "What day?"),
+            ("[sing] C4:1=Hap- R C4=py That was fun. I take B12.", "That was fun. I take B12."),
+            ("Oh [sing] C4:1=Hap- | \"C4:1=py;\" - C4:1=day[/sing] There.", "Oh There."),
+            ("[sing] C4:1=la [/sing] So plan A: mowing, or plan B: trimming.", "So plan A: mowing, or plan B: trimming."),
+            ("[sing] C4:1=la oh dear D4:2=la [/sing] There.", "oh dear There."),
+            // Directions as a model writes them.
+            ("[sighs deeply] Well. [laughs warmly] Now [pause for a moment] then, [Happy Family].", "Well. Now then, [Happy Family]."),
+            ("Well. [sing] A happy day to you! [/sing] Bye.", "Well. A happy day to you! Bye."),
             ("No tags at all.", "No tags at all."),
         ] {
             assert_eq!(without(line), words, "{line}");
