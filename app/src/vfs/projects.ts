@@ -151,6 +151,8 @@ export interface CallerNote {
   nameBy?: 'owner' | 'agent';
   notes?: string;
   ownerFacts?: string[];
+  /** When each fact was saved (an ISO time), by its words: a day it names was meant then. */
+  savedAt?: Record<string, string>;
   /** Facts remembered while OAIY Desktop could not be reached: sent to it when it can be. */
   unsent?: string[];
 }

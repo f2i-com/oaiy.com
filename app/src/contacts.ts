@@ -116,7 +116,10 @@ export function mirrorContact(note: CallerNote | undefined, contact: Contact | n
   const owned = contact ? ownerFacts : moved ? [] : note?.ownerFacts ?? [];
   if (owned.length) next.ownerFacts = owned;
   if (unsent.length) next.unsent = [...unsent];
-  const changed = !note || note.name !== next.name || note.nameBy !== next.nameBy || (note.notes ?? '') !== (next.notes ?? '') || !equal(note.facts, next.facts) || !equal(note.ownerFacts, next.ownerFacts);
+  const at: Record<string, string> = { ...note?.savedAt, ...Object.fromEntries((contact?.facts ?? []).filter((f) => f.at).map((f) => [f.text, f.at])) };
+  const dated = [...next.facts, ...(next.ownerFacts ?? [])].filter((f) => at[f]);
+  if (dated.length) next.savedAt = Object.fromEntries(dated.map((f) => [f, at[f]]));
+  const changed = !note || note.name !== next.name || note.nameBy !== next.nameBy || (note.notes ?? '') !== (next.notes ?? '') || !equal(note.facts, next.facts) || !equal(note.ownerFacts, next.ownerFacts) || !equal(Object.values(note.savedAt ?? {}), Object.values(next.savedAt ?? {}));
   if (changed) next.updatedAt = now;
   return { note: changed ? next : note, changed };
 }

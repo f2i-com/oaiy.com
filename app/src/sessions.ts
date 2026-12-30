@@ -334,6 +334,27 @@ export function today(now = new Date()): string {
   return now.toLocaleDateString('en-AU', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }).replace(',', '');
 }
 
+/**
+ * The coming days by the names people call them, each with its date as it is said and as the tools take it, so a day is
+ * looked up and not worked out: a small model gets that wrong, and the year with it.
+ */
+export function daysAhead(now = new Date()): string {
+  const day = (n: number) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + n);
+  const iso = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const nth = (n: number) => `${n}${(n > 10 && n < 14 ? '' : ['', 'st', 'nd', 'rd'][n % 10]) || 'th'}`;
+  const said = (d: Date) => `the ${nth(d.getDate())} of ${d.toLocaleDateString('en-AU', { month: 'long' })} (${iso(d)})`;
+  const name = (n: number) => day(n).toLocaleDateString('en-AU', { weekday: 'long' });
+  return [
+    'The dates of the coming days. When they name a day, say and use its date from here:',
+    `- today, ${name(0)}: ${said(day(0))}`,
+    `- tomorrow, ${name(1)}: ${said(day(1))}`,
+    ...[2, 3, 4, 5, 6, 7].map((n) => `- ${name(n)} or next ${name(n)}: ${said(day(n))}; the one after, ${said(day(n + 7))}`),
+  ].join('\n');
+}
+
+/** Whether a saved fact names a day, which was one of the days around when it was saved. */
+const NAMES_A_DAY = /\b(?:mon|tue|wed|thu|fri|sat|sun|jan|feb|mar|apr|may|june?|july?|aug|sept?|oct|nov|dec)(?:[a-z]*day|uary|ch|il|ust|ember|ober|s|rs)?\b|\b(?:today|tonight|tomorrow|week|month|\d{1,2}[/-]\d{1,2})\b/i;
+
 /** When something happened, short ("Mon 28 Sep, 11:05 pm"). */
 export function whenSaid(ms: number): string {
   return new Date(ms).toLocaleString('en-AU', { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
@@ -352,12 +373,22 @@ export function knownText(note: CallerNote | undefined): string {
   const owned = note?.ownerFacts ?? [];
   if (!note || (!note.name && !note.facts.length && !notes && !owned.length)) return `Nothing is saved about them yet. ${tools}`;
   const business = !!notes || owned.length > 0;
+  let dated = false;
+  const line = (fact: string) => {
+    const at = new Date(NAMES_A_DAY.test(fact) ? note.savedAt?.[fact] ?? '' : '');
+    if (Number.isNaN(at.getTime())) return `- ${fact}`;
+    dated = true;
+    return `- ${fact} (saved ${at.toLocaleDateString('en-AU', { day: 'numeric', month: 'long', year: 'numeric' })})`;
+  };
+  const owners = owned.map(line);
+  const facts = note.facts.map(line);
   return [
     'What you know about them, saved across their calls and texts:',
     `Name: ${note.name || 'not known yet'}${note.name && note.nameBy === 'owner' ? ' (the name the business has them by: use it)' : ''}`,
     ...(notes ? [`Notes from the business: ${notes}`] : business ? ['Notes from the business:'] : []),
-    ...owned.map((f) => `- ${f}`),
-    ...(note.facts.length ? ['What was remembered about them (by you, or by the main agent your person talks to):', ...note.facts.map((f) => `- ${f}`)] : []),
+    ...owners,
+    ...(facts.length ? ['What was remembered about them (by you, or by the main agent your person talks to):', ...facts] : []),
+    dated ? 'A day in these was meant when it was saved, and has mostly passed: do not take it for a day they ask for now.' : '',
     business ? 'The notes from the business come from your person: where anything remembered says otherwise, the notes win.' : '',
     tools,
   ].filter(Boolean).join('\n');
@@ -367,7 +398,7 @@ export function knownText(note: CallerNote | undefined): string {
 export function smsInstructions(title: string, number: string, instructions: string, test: boolean, known = '', now = new Date(), identity: Identity = NO_IDENTITY): string {
   const who = title && title !== number ? `${title} (${number})` : number;
   return [
-    `This conversation is a text-message thread with ${who}, on the phone of the person you work for.${test ? ' It is a test: your replies are shown, not sent.' : ''} Today is ${today(now)}.`,
+    `This conversation is a text-message thread with ${who}, on the phone of the person you work for.${test ? ' It is a test: your replies are shown, not sent.' : ''}`,
     identityInstructions(identity),
     'Their messages arrive as "Text message from …". Answer them with send_text_message: short plain text (no markdown), in the language they write in. Only what you send with it reaches them; anything else you write is seen only by the person you work for.',
     'A message without that label comes from the person you work for, who may be watching: do what they say (they may tell you what to reply, or ask you to do something first).',
@@ -376,6 +407,7 @@ export function smsInstructions(title: string, number: string, instructions: str
     "To cancel one of theirs: cancel_appointment. Tell them its result plainly (a confirmed booking is passed to staff, who confirm the cancellation), and don't check the calendar again.",
     'A message "[OAIY] A note from the runner" is your person\'s direction, passed on by the main agent they talk to: go by it, without quoting it.',
     known,
+    daysAhead(now),
     `The instructions of the person you work for, for text messages:\n${instructions.trim() || '(none)'}`,
   ].filter(Boolean).join('\n');
 }
@@ -721,10 +753,13 @@ export function callInstructions(instructions: string, calendar = false, identit
 /**
  * What a model that holds a call itself is told of it, `about` the call with its note, and the owner's `instructions`
  * last: read before the note, a model of this size went by the note's price list ("never quote a price for hedges").
+ * The date is first of all, and the days ahead are the last of the note (callStartNote): said once, before a regular's
+ * notes about October, it was missed, and "next Tuesday" was the sixth of October on 30 December.
  */
-export function speakerInstructions(about: string, instructions: string): string {
+export function speakerInstructions(about: string, instructions: string, now = new Date()): string {
   const owner = instructions.trim();
-  return about + (owner ? `\n\nThe instructions of the person you work for, for calls. They come before everything above, the services and prices too:\n${owner}` : '');
+  const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+  return `Today is ${today(now)}, and tomorrow is ${today(tomorrow)}. Go by this whenever a day or a date comes up: you need no tool to know it.\n\n${about}` + (owner ? `\n\nThe instructions of the person you work for, for calls. They come before everything above, the services and prices too:\n${owner}` : '');
 }
 
 /**
@@ -1024,7 +1059,7 @@ export function callStartNote(who: string, greeting: string, known: string, now 
     : outbound
       ? `You rang ${who}; they answered ${whenSaid(now.getTime())}.${why}`
       : `A call from ${who} began, ${whenSaid(now.getTime())}.`;
-  return `[OAIY] 📞 ${began}${opened}\nToday is ${today(now)}.\n${known}${recent ? `\n${recent}` : ''}${own.trim() ? `\n${own.trim()}` : ''}`;
+  return `[OAIY] 📞 ${began}${opened}\nToday is ${today(now)}.\n${known}${recent ? `\n${recent}` : ''}${own.trim() ? `\n${own.trim()}` : ''}\n${daysAhead(now)}`;
 }
 
 /** Words for a short summary: on one line, and not too long. */
@@ -2716,7 +2751,7 @@ export class Sessions {
     this.addNote(session, TRANSFER_NOTES.back(callClock(seconds * 1000)));
     await this.save(session);
     this.hooks.changed();
-    if (speakerOffered(event)) await this.handTo(session, event, `The call so far:\n${soFar}\n\n${TRANSFER_NOTES.back(callClock(seconds * 1000))}`, '');
+    if (speakerOffered(event)) await this.handTo(session, event, `The call so far:\n${soFar}\n\n${TRANSFER_NOTES.back(callClock(seconds * 1000))}\n${daysAhead()}`, '');
     return session;
   }
 

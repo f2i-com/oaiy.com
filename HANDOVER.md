@@ -207,7 +207,7 @@ On `main` after 0.1.37, not released.
 - What those calls changed for every model: in December, January's free days are said with their year, and a tool given a date that has passed answers with the coming one (it had asked about 5 January of the year that was ending).
 - **Eight voices, each at five pitches**, chosen and heard under Who talks to callers. The model's own is one; the other seven were designed from written descriptions, so no real person's voice is in them. The desktop has them (`voice/speaker_voices.rs`, 5 MB of files) and sends the chosen one with each conversation. Changing voice takes the model about 3 seconds, done when it is chosen; a call that comes in the middle waits for it.
 - **The first real phone call (30 December) held to its end, but its booking was refused five times.** The caller asked for "next week, Wednesday the sixth of January", on a Wednesday. Three causes, each fixed:
-  - Aokie read any plain "Wednesday" as the coming one, so today, whatever else was said. Fixed in Aokie (`realtime_appointment.rs` and `calendar.rs` in the aokie.com repo), with this call as its test. It also reads times written in words ("one PM") now, which it had checked against nothing. **It needs an Aokie newer than 0.0.10.**
+  - Aokie read any plain "Wednesday" as the coming one, so today, whatever else was said. Fixed in Aokie (`realtime_appointment.rs` and `calendar.rs` in the aokie.com repo), with this call as its test. It also reads times written in words ("one PM") now, which it had checked against nothing. **It is in Aokie 0.0.11**, released on 30 December.
   - The record it checks was written by the small speech recogniser ("weds th generate the sixth"). The model that hears the caller now writes it down itself, in about 0.3 s beside the call. On 38 test clips the two made about as many mistakes in all, but the model had every day and time right. A call was the same, sound for sound, with the writing and without.
   - The receptionist asked again after every refusal. It now asks once, then tells the caller it could not put the request through, and shows you what they wanted.
 - **Not tested:** a real phone call with these fixes, and any other card.
@@ -226,6 +226,20 @@ On `main` after 0.1.37, not released.
 - For a release of STT or TTS to be offered, it needs the same file names as now (`stt-small-webgpu.wasm`, `tts.wasm`, `neural-speech.ttsn`) and a `vX.Y.Z` tag. If its `webgpu.mjs` differs from OAIY's, the GPU keeps to the version OAIY ships.
 - In the code: `voice-engines.mjs` and `voice-updates.mjs` in the desktop's `resources/scripts`, `voice/speech_engines.rs`, and `SpeechEngines.tsx`.
 - **Not tested:** a real phone call with TinyASR.
+
+**Apps that have AI agents of their own** ([how it works](docs/ORCHESTRATION.md))
+- An app asks OAIY for decisions from several agents, each with its own model: one on this computer, another from a company. It can be a SoftN app, a web page such as FormLogic's, or a program. The app never sees a key.
+- The owner lets each app in once, in OAIY's window, choosing the models, a spending limit and a time. **Connections → Apps using your AI models** shows what each has spent, and stops it.
+- OAIY keeps each agent's history apart, gives back only an action the app allowed, answers a repeated question from its record, and holds the most a call could cost before sending it. It checks that each provider still has the model before the app is let in. A finished run can be played again with every model off.
+- To try it: New SoftN app → **Rock Paper Scissors**. The Agent can build such apps, and its guide says how.
+- The client is one file, `platform/protocol/clients/javascript/oaiy-agents.js`. The core is `platform/desktop/src-tauri/src/orchestrate/`.
+- **Tested with made-up models only**, over HTTP and in the Agent's preview, including a business enquiry that goes from reception to sales. Not yet with a real model on this computer and a real company's together.
+- **Not built:** what the brief has for FormLogic's servers (managed workers, credits, separate customers, a paired device from another computer). It needs work on FormLogic's side, and can use the same operations.
+
+**MiniCPM-o no longer takes "next Tuesday" for a day in October.** On a real call it did, on 30 December: the date was in its note, but the caller's saved notes after it were full of bookings from October.
+- A call's note now ends with the coming days by name, each with its date. Text messages have the same list. MiniCPM-o also gets the date as the first thing it reads.
+- A saved note that names a day says when it was saved.
+- The same call was played to the real model: with the old prompt it asked for 6 October 2026, as it did for the caller. Putting the date first did not change that. With the list, it asked for 5 January 2027.
 
 **An engine started for a request no longer holds that request's connection** (Windows). A copy of the connection went to every program started while it was open, so the client's never ended until the engine did.
 

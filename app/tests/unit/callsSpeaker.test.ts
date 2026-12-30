@@ -7,7 +7,7 @@ import type { Turn } from '../../src/agent/protocol';
 import { NetGate } from '../../src/gate/netgate';
 import { Vfs } from '../../src/vfs/vfs';
 import type { CallerNote, SessionInfo } from '../../src/vfs/projects';
-import { BOOKING_NUDGE, Sessions, TRANSFER_NOTES, type Session } from '../../src/sessions';
+import { BOOKING_NUDGE, Sessions, TRANSFER_NOTES, daysAhead, speakerInstructions, today, type Session } from '../../src/sessions';
 import type { Desktop } from '../../src/desktop/bridge';
 import { DEFAULT_MESSAGE_SETTINGS, type MessageSettings } from '../../src/settings';
 import { OPENAI, fakeProvider } from './fakeProvider';
@@ -75,6 +75,17 @@ const until = async (ok: () => boolean) => {
 const texts = (s: Session) => s.agent.turns.slice(1).map((t) => (t.role === 'tool' ? `= ${t.results[0].content}` : t.role === 'assistant' && t.calls.length ? `> ${t.calls[0].name}` : `${t.role === 'user' ? '' : 'Us: '}${t.text}`));
 
 describe('a call held by a model that hears and speaks itself', () => {
+  it('is told the day after the last of a year or a month rightly', () => {
+    expect(speakerInstructions('The call.', '', new Date(2026, 11, 31, 23, 59))).toMatch(/^Today is Thursday 31 December 2026, and tomorrow is Friday 1 January 2027\. /);
+    expect(speakerInstructions('The call.', '', new Date(2027, 1, 28))).toContain('tomorrow is Monday 1 March 2027.');
+    const days = daysAhead(new Date(2026, 11, 30, 23, 59)).split('\n');
+    expect(days).toHaveLength(9);
+    expect(days[1]).toBe('- today, Wednesday: the 30th of December (2026-12-30)');
+    expect(days[2]).toBe('- tomorrow, Thursday: the 31st of December (2026-12-31)');
+    expect(days[7]).toBe('- Tuesday or next Tuesday: the 5th of January (2027-01-05); the one after, the 12th of January (2027-01-12)');
+    expect(daysAhead(new Date(2027, 2, 31)).match(/the \d+\w+ of \w+/g)!.slice(0, 4)).toEqual(['the 31st of March', 'the 1st of April', 'the 2nd of April', 'the 9th of April']);
+  });
+
   it('is told what the agent is told, for one that hears, and has its tools', async () => {
     const { bodies } = fakeProvider('openai', []);
     const w = setup();
@@ -85,6 +96,10 @@ describe('a call held by a model that hears and speaks itself', () => {
     const { instructions, tools } = w.briefs[0];
     for (const part of ['You hear the caller and talk to them yourself', 'Never quote a price for hedges.', 'We mow lawns.', 'Jane Smith', 'Prefers mornings', 'Be brief.', GREETING]) expect(instructions).toContain(part);
     expect(instructions).not.toMatch(/transcribed from speech|Everything you write is spoken/);
+    // The date comes first: further down, the model missed it.
+    expect(instructions.startsWith(`Today is ${today()}, and tomorrow is `)).toBe(true);
+    // The coming days are the last of the note, after what is saved about the caller.
+    expect(instructions.indexOf(daysAhead())).toBeGreaterThan(instructions.indexOf('Prefers mornings'));
     // What the owner says comes last, after the prices and times of the note, and once.
     expect(instructions).toMatch(/They come before everything above, the services and prices too:\nNever quote a price for hedges\.$/);
     expect(instructions.match(/The instructions of the person you work for/g)).toHaveLength(1);
@@ -270,6 +285,7 @@ describe('a call held by a model that hears and speaks itself', () => {
     expect(w.briefs).toHaveLength(2);
     expect(w.briefs[1].instructions).toContain('It is about the hedge.');
     expect(w.briefs[1].instructions).toContain(TRANSFER_NOTES.back('1:05'));
+    expect(w.briefs[1].instructions).toContain(daysAhead());
   });
 
   it('is not given to the model where bookings are made on the call: each line is checked there', async () => {

@@ -151,6 +151,18 @@ describe('what a call and a text know about the person', () => {
     expect(knownText({ number: '+61400000001', name: 'Sam', facts: ['Mows fortnightly'], updatedAt: 0 })).not.toContain('the notes win');
   });
 
+  it('a saved fact that names a day says when it was saved, so it is not taken for a day to come', () => {
+    const { note } = mirrorContact(undefined, { ...LIAM, facts: [fact('Asked for Tue 6 Oct 2 pm (next week)'), fact('Has a dog called Max'), fact('Gate code changes each month', 'owner')] }, '+61491570006', true);
+    const text = knownText(note);
+    expect(text).toContain('- Asked for Tue 6 Oct 2 pm (next week) (saved 29 September 2026)');
+    expect(text).toContain('- Gate code changes each month (saved 29 September 2026)');
+    expect(text).toContain('- Has a dog called Max\n');
+    expect(text).toContain('do not take it for a day they ask for now');
+    // One the desktop has not been given yet has no day, and none is made up; the days stay when it cannot be reached.
+    expect(mirrorContact(note, null, '+61491570006', false).note).toEqual(note);
+    expect(knownText({ number: '+61400000001', name: 'Sam', facts: ['Wants Friday'], updatedAt: 0 })).not.toMatch(/saved \d|do not take it/);
+  });
+
   it('a name the business gave them wins over one the agents learned, here and on the call', async () => {
     const { sessions, named } = setup(fakeDesk([LIAM]), [{ number: '+61491570006', name: 'Lanky', nameBy: 'agent', facts: [], updatedAt: 1 }]);
     await sessions.load();
