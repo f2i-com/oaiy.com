@@ -19,6 +19,7 @@ pub mod effects;
 pub mod engines;
 pub mod lightweight;
 pub mod plugin_session;
+pub mod speaker_voices;
 pub mod transfer;
 pub mod voices;
 
@@ -644,6 +645,7 @@ pub fn app_router(hub: VoiceHub) -> Router {
         .route("/api/voice/calls/:id/converse", post(converse))
         .route("/api/voice/calls/:id/told", post(told))
         .route("/api/voice/speaker", get(speaker).put(speaker_choose))
+        .route("/api/voice/speaker/voice", get(speaker_voice_heard).put(speaker_voice_choose))
         // A message the receptionist takes for the owner, on the call it is answering.
         .route("/api/voice/calls/:id/message", post(message))
         // A caller's name, for their number (an empty name forgets it).
@@ -1035,12 +1037,20 @@ async fn told(State(hub): State<VoiceHub>, Path(id): Path<String>, Json(body): J
     answer(rx.await.unwrap_or_else(|_| Err("the call ended".into())))
 }
 
-/// `GET /api/voice/speaker`: `{chosen, models: [{name, loaded}], loading}`, the models here that hear and speak themselves,
-/// the one chosen to hold calls ("": OAIY Voice answers them), and one being loaded for them, or why it was not
-/// (`{model, failed}`).
+/// `GET /api/voice/speaker`: `{chosen, models: [{name, loaded}], loading, voice: {name, pitch}, voices: [{name, about,
+/// gender}], pitches}`, the models here that hear and speak themselves, the one chosen to hold calls ("": OAIY Voice answers
+/// them), and one being loaded for them, or why it was not (`{model, failed}`); the voice it speaks in, and those there are.
 async fn speaker() -> axum::response::Response {
     let models = crate::ai::routes::engines_now().await.map(|(_, d)| call::converse::able(&d)).unwrap_or_default();
-    Json(json!({"chosen": voices::speaker().unwrap_or_default(), "models": models, "loading": call::converse::loading()})).into_response()
+    Json(json!({
+        "chosen": voices::speaker().unwrap_or_default(),
+        "models": models,
+        "loading": call::converse::loading(),
+        "voice": speaker_voices::chosen(),
+        "voices": speaker_voices::list(),
+        "pitches": speaker_voices::PITCHES,
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -1048,9 +1058,9 @@ struct ChosenSpeaker {
     model: String,
 }
 
-/// `PUT /api/voice/speaker {model}`: it holds calls from the next one on ("": OAIY Voice answers them). One that is not
-/// loaded is loaded now, unless a call is going on: it is then loaded once a call that had to do without it is over.
-/// Answers as `GET` does.
+/// `PUT /api/voice/speaker {model}`: it holds calls from the next one on ("": OAIY Voice answers them). It is loaded now,
+/// and given its voice, unless a call is going on: one that is not loaded is then loaded once a call that had to do without
+/// it is over. Answers as `GET` does.
 async fn speaker_choose(State(hub): State<VoiceHub>, Json(body): Json<ChosenSpeaker>) -> axum::response::Response {
     let name = body.model.trim().to_string();
     let found = if name.is_empty() { None } else {
@@ -1062,10 +1072,42 @@ async fn speaker_choose(State(hub): State<VoiceHub>, Json(body): Json<ChosenSpea
     if let Err(e) = voices::set_speaker(&name) {
         return voice_error(StatusCode::INTERNAL_SERVER_ERROR, "not_kept", e);
     }
-    if let Some(s) = found.filter(|s| !s.loaded && hub.live_calls().is_empty()) {
+    if let Some(s) = found.filter(|_| hub.live_calls().is_empty()) {
         s.load();
     }
     speaker().await
+}
+
+/// `PUT /api/voice/speaker/voice {name, pitch}`: the model that holds calls speaks so from the next one on. One that is
+/// loaded is given the voice now, unless a call is going on: the next call then waits the seconds that takes. Answers as
+/// `GET /api/voice/speaker` does.
+async fn speaker_voice_choose(State(hub): State<VoiceHub>, Json(voice): Json<speaker_voices::Chosen>) -> axum::response::Response {
+    let voice = match voice.listed() {
+        Ok(voice) => voice,
+        Err(e) => return voice_error(StatusCode::NOT_FOUND, "no_voice", e),
+    };
+    let was = speaker_voices::chosen();
+    let kept = match speaker_voices::choose(voice) {
+        Ok(kept) => kept,
+        Err(e) => return voice_error(StatusCode::INTERNAL_SERVER_ERROR, "not_kept", e),
+    };
+    if let Some(model) = voices::speaker().filter(|_| kept != was && hub.live_calls().is_empty()) {
+        if let Ok(s) = call::converse::Speaker::find(&model).await {
+            if s.loaded {
+                s.load();
+            }
+        }
+    }
+    speaker().await
+}
+
+/// `GET /api/voice/speaker/voice?name=&pitch=`: the model saying a line in that voice (MP3).
+async fn speaker_voice_heard(axum::extract::Query(voice): axum::extract::Query<speaker_voices::Chosen>) -> axum::response::Response {
+    match voice.listed().map(|v| v.heard()) {
+        Ok(Some(heard)) => ([(axum::http::header::CONTENT_TYPE, "audio/mpeg")], heard).into_response(),
+        Ok(None) => voice_error(StatusCode::NOT_FOUND, "no_voice", "there is nothing to hear of that voice"),
+        Err(e) => voice_error(StatusCode::NOT_FOUND, "no_voice", e),
+    }
 }
 
 async fn hush(State(hub): State<VoiceHub>, Path(id): Path<String>) -> axum::response::Response {

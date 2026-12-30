@@ -251,7 +251,7 @@ pub fn speaker() -> Option<String> {
 }
 
 fn speaker_in(dir: &Path) -> Option<String> {
-    settings_in(dir).get("speaker").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+    setting_in(dir, "speaker")?.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
 /// Choose it ("" for OAIY Voice), from the next call on.
@@ -259,7 +259,12 @@ pub fn set_speaker(name: &str) -> Result<(), String> {
     set_in(dir().ok_or("the voices folder is not set up")?, "speaker", json!(name.trim()))
 }
 
-fn set_in(dir: &Path, key: &str, value: Value) -> Result<(), String> {
+/// One of the settings, as it is kept.
+pub(super) fn setting_in(dir: &Path, key: &str) -> Option<Value> {
+    settings_in(dir).get(key).cloned()
+}
+
+pub(super) fn set_in(dir: &Path, key: &str, value: Value) -> Result<(), String> {
     let mut settings = settings_in(dir);
     settings[key] = value;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;

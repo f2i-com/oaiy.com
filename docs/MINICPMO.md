@@ -12,7 +12,7 @@ OAIY Voice. It is optional: calls work as before until you choose it.
 | Speech decoder | `tts/MiniCPM-o-5_5-tts-F16.gguf` | The language model's words and thoughts to 25 audio codes a second |
 | Voice | `token2wav-gguf/` | The codes to 24 kHz sound |
 
-It has one voice, speaks English and Chinese, and needs a **32 GB graphics card** for calls (about 24 GB with everything
+It has eight voices in OAIY ([below](#its-voice)), speaks English and Chinese, and needs a **32 GB graphics card** for calls (about 24 GB with everything
 loaded). It stays loaded while it is chosen, so other models that need the same card wait or do not fit.
 
 **It streams both ways.** The caller's sound goes in a second at a time for as long as the call lasts, also while the model
@@ -34,6 +34,19 @@ so again, which takes a few seconds, and goes on.
 2. **Hours & Services → How the phone sounds → Who talks to callers**: choose it. It loads at once and answers from the next call.
 3. To go back, choose **OAIY Voice** there.
 
+## Its voice
+
+With the model chosen, **Who talks to callers** shows its voices: its own (Original) and seven made for OAIY: Clara, Ivy,
+Ruth, Daniel, Marcus, Leo and Arthur. Each can be made lower or higher, in two steps each way. The speaker button plays the
+model itself saying a line so. That is a recording: it needs no model loaded and disturbs no call. A choice is saved at
+once and used from the next call. The model takes about three seconds to change voice (longer on a busy computer), which
+it does right away unless a call is going on.
+
+- **How fast it speaks, and with how much feeling, is the model's own.** It has no setting for either.
+- **The voices are nobody's.** They were designed from written descriptions with Qwen3-TTS VoiceDesign, not copied from a
+  person. The model speaks in each as it does in its own: from a few seconds of that voice.
+- Your own clips, the Low VRAM voices and voice effects such as `[laugh]` are OAIY Voice's, and do not apply to it.
+
 ## On a call
 
 - The model hears the call itself. It gets what your Agent would: your instructions for calls, the front desk's brief, what
@@ -48,7 +61,6 @@ so again, which takes a few seconds, and goes on.
   before it is heard, and a true line said instead). And a desk that books on the call (FormLogic Dog Walking and
   Appointments) is always answered by your Agent, because each line there is checked before it is said.
 - A goodbye it has said itself is not said again as it ends the call: the phone hangs up once that has played.
-- Voice effects such as `[laugh]`, your voice clips and the Low VRAM voices do not apply to it.
 
 How the desktop and the page share such a call is in [Phone calls](CALLS.md#a-model-that-talks-to-the-caller-itself).
 
@@ -57,9 +69,14 @@ How the desktop and the page share such a call is in [Phone calls](CALLS.md#a-mo
 A live conversation on the engines' gateway. One at a time: while it goes on, other requests to that model are answered
 503.
 
-`POST /v1/omni/sessions` with `{model, instructions, tools, temperature, seed, speak_over}` (`tools` in OpenAI's
+`POST /v1/omni/sessions` with `{model, instructions, tools, temperature, seed, speak_over, voice}` (`tools` in OpenAI's
 form) answers with one stream of server-sent events, each a JSON object with a `type`. Closing the stream ends the
 conversation.
+
+`voice` is `{made, sample}`, both base64, for another voice than the model's own: `made` is what the voice is made from (the
+form is in `omni/voice/made.rs`; OAIY's are the `.voice` files in `platform/desktop/src-tauri/resources/voices/minicpm-o/`) and
+`sample` a recording of it, 1 to 10 seconds of mono PCM16 WAV at 16 kHz, which the model hears in its instructions. The first
+conversation in a voice begins about three seconds later than the next.
 
 | Event | |
 | --- | --- |
@@ -87,6 +104,8 @@ ends it at once.
   speaks, with tool calls and their results between units.
 - `talker/`: the speech decoder, a 20-layer Llama that reads the words with the language model's hidden states.
 - `voice/`: the codes to sound: a conformer encoder, a flow-matching transformer and a HiFT vocoder.
+  Another voice is made from a recording's speech codes, its mel spectrogram and its speaker vector, some 50 KB
+  (`voice/made.rs`): the same networks hear them once, and what that leaves in their caches is the voice.
 - `speech.rs`: the three as one voice and one pair of ears. The language model's part is `engines/qwen/live.rs`.
 
 All of it reads the published files in place. On a GPU each part runs as chained compute passes; without one, on the

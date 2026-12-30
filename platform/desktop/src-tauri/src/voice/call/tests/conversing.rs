@@ -15,6 +15,8 @@ struct LiveModel {
     stream: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
     /// It answers no `POST` for a conversation with one.
     refuses: Arc<AtomicBool>,
+    /// A conversation begins only after this long (its voice is made ready), in milliseconds.
+    begins_after: Arc<AtomicU64>,
     /// The client has closed the stream.
     let_go: Arc<AtomicBool>,
 }
@@ -44,10 +46,15 @@ impl LiveModel {
                     if begun.refuses.load(Ordering::SeqCst) {
                         return (axum::http::StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({"error": {"message": "busy with something else"}}))).into_response();
                     }
+                    // One conversation at a time, as the engines'.
+                    if begun.stream.lock().unwrap().is_some() {
+                        return (axum::http::StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({"error": {"message": "the model is on a call"}}))).into_response();
+                    }
                     begun.briefs.lock().unwrap().push(brief);
                     let (tx, rx) = mpsc::unbounded_channel::<String>();
                     let _ = tx.send(json!({"type": "session", "id": "omni-1"}).to_string());
                     *begun.stream.lock().unwrap() = Some(tx);
+                    tokio::time::sleep(Duration::from_millis(begun.begins_after.load(Ordering::SeqCst))).await;
                     struct LetGo(Arc<AtomicBool>);
                     impl Drop for LetGo {
                         fn drop(&mut self) {
@@ -57,6 +64,13 @@ impl LiveModel {
                     let held = LetGo(begun.let_go.clone());
                     let events = futures_util::stream::unfold((rx, held), |(mut rx, held)| async move { rx.recv().await.map(|e| (Ok::<_, std::convert::Infallible>(format!("data: {e}\n\n")), (rx, held))) });
                     ([("content-type", "text/event-stream")], axum::body::Body::from_stream(events)).into_response()
+                }),
+            )
+            .route(
+                "/v1/omni/sessions/:id",
+                axum::routing::delete({
+                    let ended = self.stream.clone();
+                    move || async move { drop(ended.lock().unwrap().take()) }
                 }),
             )
             .route(
@@ -426,8 +440,46 @@ async fn once_the_owner_takes_the_call_it_says_only_that_they_are_being_connecte
     assert!(said.iter().all(|t| t.contains("connecting") || t == transfer::CONNECTING_LINE), "{said:?}");
 }
 
+#[tokio::test]
+async fn a_conversation_is_in_the_voice_chosen_and_a_call_waits_while_the_model_is_given_one() {
+    let model = LiveModel::default();
+    let speaker = model.serve().await;
+    let brief = converse::Brief { instructions: "You answer the bakery's phone.".into(), ..Default::default() };
+    let voices = |model: &LiveModel| model.briefs.lock().unwrap().iter().map(|b| b.get("voice").cloned()).collect::<Vec<_>>();
+    // Its own is not asked for.
+    drop(speaker.open(&brief).await.unwrap());
+    assert_eq!(voices(&model), [None]);
+    let until = Instant::now() + secs(3);
+    while model.stream.lock().unwrap().is_some() {
+        assert!(Instant::now() < until, "one let go of is ended");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Another is chosen, which takes the model a while; a call comes in the middle of it.
+    let voice = crate::voice::speaker_voices::Chosen { name: "Clara".into(), pitch: 2 }.asked();
+    assert!(voice.is_some());
+    let speaker = speaker.speaking(voice.clone());
+    model.begins_after.store(300, Ordering::SeqCst);
+    let ready = tokio::spawn({
+        let speaker = speaker.clone();
+        async move { speaker.make_ready(|| true).await }
+    });
+    while model.briefs.lock().unwrap().len() < 2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    model.begins_after.store(0, Ordering::SeqCst);
+    // (one chosen before that, and not any more, is not made ready first)
+    let (call, passed_over) = tokio::join!(speaker.open(&brief), speaker.make_ready(|| false));
+    let call = call.expect("the call has the model, once it is ready");
+    assert_eq!((ready.await.unwrap(), passed_over), (Some(Ok(())), None));
+    assert_eq!(voices(&model), [None, voice.clone(), voice]);
+    let instructions = |i: usize| model.briefs.lock().unwrap()[i]["instructions"].clone();
+    assert_eq!((instructions(1), instructions(2)), (json!(""), json!("You answer the bakery's phone.")));
+    drop(call);
+}
+
 /// A whole call with the real model, in real time: `OAIY_OMNI_CALL` names a JSON file of `{at, instructions, tools,
-/// greeting, answers: {tool: text}, sound}`, `at` the engines' `/v1/omni/sessions` and `sound` the caller, 16 kHz WAV.
+/// greeting, answers: {tool: text}, sound, voice: {name, pitch}}`, `at` the engines' `/v1/omni/sessions`, `sound` the
+/// caller, 16 kHz WAV, and `voice` the one it speaks in (its own without it).
 /// What each side does is printed, and what the caller hears is written beside the file. Nothing here is checked but
 /// that the model takes the call and the phone is hung up.
 #[tokio::test]
@@ -437,7 +489,8 @@ async fn the_real_model_holds_a_call() {
     let text = |key: &str| plan[key].as_str().unwrap().to_string();
     let speech = SpeechServer::new();
     let at = speech.serve().await;
-    let engines = Engines::at(&at, &at).conversing(converse::Speaker::at("minicpm-o", &text("at"), true).unwrap());
+    let voice = serde_json::from_value::<crate::voice::speaker_voices::Chosen>(plan["voice"].clone()).ok().and_then(|v| v.asked());
+    let engines = Engines::at(&at, &at).conversing(converse::Speaker::at("minicpm-o", &text("at"), true).unwrap().speaking(voice));
     let hub = VoiceHub::new(engines.clone(), |_| None);
     hub.set_page_answers(true);
     let mut h = Aokie::open_on(hub, speech, at, format!("call_{}", next_item("real")), json!({"greeting": plan["greeting"]}), engines).await;

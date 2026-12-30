@@ -1950,6 +1950,16 @@ export interface CallSpeakers {
   models: { name: string; loaded: boolean }[];
   /** One being loaded for calls, or why it was not. */
   loading?: { model: string; failed: string | null } | null;
+  /** The voice such a model speaks in, those there are, and the pitches each has (not on a desktop without them). */
+  voice?: SpeakerVoice;
+  voices?: { name: string; about: string; gender: 'female' | 'male' }[];
+  pitches?: number[];
+}
+
+/** A voice of a model that speaks itself, and how far its recording is moved from how it comes, in semitones. */
+export interface SpeakerVoice {
+  name: string;
+  pitch: number;
 }
 
 /** What a lightweight voice is changed by, from how it comes: `{pitch: -2, speed: 10}`. What is left out, or 0, is as it comes. */
@@ -1998,6 +2008,9 @@ export const voices = {
   /** A 404 on an older desktop (see `optional`). Choosing one that is not loaded loads it. */
   speakers: () => request<CallSpeakers>('/api/voice/speaker'),
   chooseSpeaker: (model: string) => request<CallSpeakers>('/api/voice/speaker', { method: 'PUT', body: JSON.stringify({ model }) }),
+  chooseSpeakerVoice: (voice: SpeakerVoice) => request<CallSpeakers>('/api/voice/speaker/voice', { method: 'PUT', body: JSON.stringify(voice) }),
+  /** The model saying a line in that voice, as audio: a recording, there at once. */
+  hearSpeaker: (voice: SpeakerVoice) => sound(`/api/voice/speaker/voice?name=${encodeURIComponent(voice.name)}&pitch=${voice.pitch}`, 15_000),
   /** The lightweight engines' voices: each of these answers with all of them, as they are then. */
   lightweight: () => request<LightweightVoices>('/api/voice/lightweight'),
   chooseLightweight: (voice: string) => request<LightweightVoices>('/api/voice/lightweight', { method: 'PUT', body: JSON.stringify({ voice }) }),
@@ -2009,26 +2022,29 @@ export const voices = {
    * A line spoken in a voice, as audio. The speech server starts if it has to (up to a minute the first time).
    * `changes`: a lightweight voice changed so, in place of how it is kept.
    */
-  hear: async (name: string, text?: string, changes?: VoiceChanges): Promise<Blob> => {
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), 90_000);
-    try {
-      const resp = await windowFetch(`${API_BASE}/api/voice/voices/${encodeURIComponent(name)}/try`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: text || undefined, changes }),
-        signal: ac.signal,
-      });
-      if (!resp.ok) {
-        const body = await resp.json().catch(() => null);
-        throw new ApiError(resp.status, body?.error?.message ?? statusWords(resp));
-      }
-      return await resp.blob();
-    } finally {
-      clearTimeout(timer);
-    }
-  },
+  hear: (name: string, text?: string, changes?: VoiceChanges): Promise<Blob> =>
+    sound(`/api/voice/voices/${encodeURIComponent(name)}/try`, 90_000, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: text || undefined, changes }),
+    }),
 };
+
+/** What answers with audio, within `ms`. */
+async function sound(path: string, ms: number, init?: RequestInit): Promise<Blob> {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), ms);
+  try {
+    const resp = await windowFetch(`${API_BASE}${path}`, { ...init, signal: ac.signal });
+    if (!resp.ok) {
+      const body = await resp.json().catch(() => null);
+      throw new ApiError(resp.status, body?.error?.message ?? statusWords(resp));
+    }
+    return await resp.blob();
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 // ----- contacts: the people who ring and text -----
 

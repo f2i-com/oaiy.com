@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { optional, voices, type CallSpeakers } from './api';
+import SpeakerVoice from './SpeakerVoice';
 import { useToast } from './Toasts';
 import { useVisiblePoll } from './useVisiblePoll';
 
@@ -7,8 +8,8 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /**
  * What answers calls: OAIY Voice, which writes down what the caller says for the Agent's model and speaks its reply, or
- * a model that hears the caller and speaks itself. It applies from the next call. Not shown on a desktop without it,
- * nor where there is no such model to choose.
+ * a model that hears the caller and speaks itself, and the voice that one speaks in. It applies from the next call. Not
+ * shown on a desktop without it, nor where there is no such model to choose.
  */
 export default function CallSpeaker() {
   const toast = useToast();
@@ -30,21 +31,25 @@ export default function CallSpeaker() {
 
   if (!shown || (!shown.models.length && !shown.chosen)) return null;
   const { chosen, models, loading } = shown;
-  const choose = async (model: string) => {
+  const { voice, voices: every, pitches } = shown;
+  const fail = (title: string, e: unknown) => void toast.push({ kind: 'error', title, body: errText(e) });
+  const keep = async (what: () => Promise<CallSpeakers>) => {
     setSaving(true);
     try {
-      await take(() => voices.chooseSpeaker(model));
+      await take(what);
     } catch (e) {
-      toast.push({ kind: 'error', title: 'Not chosen', body: errText(e) });
+      fail('Not chosen', e);
     } finally {
       setSaving(false);
     }
   };
+  const choose = (model: string) => keep(() => voices.chooseSpeaker(model));
   const here = models.find((m) => m.name === chosen);
   const busy = loading?.model === chosen && !loading.failed;
   const failed = loading?.model === chosen ? loading.failed : null;
 
   return (
+    <>
     <fieldset className="voice-backend call-speaker" disabled={saving} aria-describedby={`${id}-help`}>
       <legend>Who talks to callers</legend>
       <div>
@@ -55,12 +60,12 @@ export default function CallSpeaker() {
         {(here || !chosen ? models : [...models, { name: chosen, loaded: false }]).map((m) => (
           <label key={m.name}>
             <input type="radio" name={id} checked={m.name === chosen} onChange={() => void choose(m.name)} />
-            <span>{m.name}<small>Listens and speaks itself, in its own voice</small></span>
+            <span>{m.name}<small>Listens and speaks itself</small></span>
           </label>
         ))}
       </div>
       <p id={`${id}-help`} role="status">
-        {!chosen ? 'A model that listens and speaks itself also hears how things are said. It has one voice of its own, and stays in your graphics card’s memory.'
+        {!chosen ? 'A model that listens and speaks itself also hears how things are said. It stays in your graphics card’s memory.'
           : !here ? `${chosen} is not in Engines any more, or the engines are not running: OAIY Voice answers calls.`
           : here.loaded ? 'Ready: it answers from the next call. OAIY Voice still writes down what callers say, and takes over if the model stops.'
           : busy ? 'Loading, which can take a minute or two. Until then OAIY Voice answers calls.'
@@ -76,5 +81,10 @@ export default function CallSpeaker() {
         )}
       </p>
     </fieldset>
+    {here && voice && every?.length && pitches && pitches.length > 1 && (
+      <SpeakerVoice shown={{ ...shown, voice, voices: every, pitches }} onChoose={(v) => keep(() => voices.chooseSpeakerVoice(v))} onFail={fail} />
+    )}
+    {chosen && <h4 className="speaker-otherwise">OAIY Voice, for when the model can’t answer</h4>}
+    </>
   );
 }

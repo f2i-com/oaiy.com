@@ -347,8 +347,8 @@
       "paths": ["voices/chosen", "voices/*.wav", "voices/*.mp3", "voices/*.ogg", "voices/*.flac", "voices/*.m4a", "voices/*.opus", "voices/*.webm", "voices/*.aac", "voices/*.txt", "voices/*.json"],
       "what": "Voices",
       "reason": "A voice is what your callers hear: a sample or a setting from a file that was not made by you would speak to them in your name.",
-      "reads": "The phone uses the selected engine in voices/backend.json. Standard voice reads the chosen clip from the voice library, the lightweight engines the voice chosen and adjusted in voices/lightweight.json.",
-      "readers": ["platform/desktop/src-tauri/src/voice/voices.rs#CLIP_EXTENSIONS", "platform/desktop/src-tauri/src/voice/lightweight.rs#Store", "platform/desktop/src-tauri/src/services/registry/voice_backend.rs#restore_voice_backend"]
+      "reads": "The phone uses the selected engine in voices/backend.json. Standard voice reads the chosen clip from the voice library, the lightweight engines the voice chosen and adjusted in voices/lightweight.json, and a model that speaks itself the one in voices/settings.json.",
+      "readers": ["platform/desktop/src-tauri/src/voice/voices.rs#CLIP_EXTENSIONS", "platform/desktop/src-tauri/src/voice/lightweight.rs#Store", "platform/desktop/src-tauri/src/voice/speaker_voices.rs#KEPT", "platform/desktop/src-tauri/src/services/registry/voice_backend.rs#restore_voice_backend"]
     },
     {
       "id": "templates",

@@ -894,6 +894,9 @@
    each, by group, then the chosen one's sliders. It fits itself to the room it is given. */
 .lw-voice { container-type: inline-size; display: grid; gap: 14px; min-width: 0; max-width: 820px; font-size: 12.5px; }
 .service-info > .lw-voice { margin: 4px 0 14px; }
+.speaker-voice { margin: 4px 0 0; }
+.speaker-voice .lw-slider > output { font-family: inherit; }
+.speaker-otherwise { margin: 20px 0 8px; color: var(--text); font-size: 12.5px; font-weight: 620; }
 .lw-voice h4 { margin: 0; color: var(--text); font-size: 12.5px; font-weight: 620; }
 .lw-voices { display: grid; gap: 12px; }
 .lw-group { display: grid; gap: 6px; }

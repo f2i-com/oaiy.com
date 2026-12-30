@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useId, useRef, useState, type CSSProperties } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { Copy, RotateCcw, Square, Trash2, Volume2 } from 'lucide-react';
 import { isNotFound, voices, type CallVoiceInfo, type LightweightVoice as Voice, type LightweightVoices, type VoiceChanges } from './api';
 import LoadError from './LoadError';
 import { useToast } from './Toasts';
 import { usePreview } from './usePreview';
+import { VoiceList, VoiceSlider } from './VoiceList';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -179,36 +180,15 @@ export default function LightweightVoice({ stamp, line, onChosen }: {
   ];
   return (
     <div className="lw-voice">
-      <div className="lw-voices" role="radiogroup" aria-label="Voice">
-        {groups.filter(([, list]) => list.length > 0).map(([title, list]) => (
-          <div key={title} className="lw-group" role="group" aria-labelledby={`${id}-${title}`}>
-            <h4 id={`${id}-${title}`}>{title}</h4>
-            <ul>
-              {list.map((v) => (
-                <li key={v.name} className={v.name === voice.name ? 'is-chosen' : undefined}>
-                  <label>
-                    <input type="radio" name={`${id}-voice`} checked={v.name === voice.name} onChange={() => void choose(v.name)} />
-                    <span>
-                      <strong title={v.name}>{v.name}</strong>
-                      <small>{v.base ? `From ${v.base}` : changed(v.name === voice.name ? voice : v) ? 'Adjusted' : v.about}</small>
-                    </span>
-                  </label>
-                  <button
-                    type="button"
-                    className="icon-button"
-                    disabled={!!why}
-                    title={speaking === v.name ? 'Stop' : `Hear ${v.name}`}
-                    aria-label={speaking === v.name ? `Stop ${v.name}` : `Hear ${v.name}`}
-                    onClick={() => (speaking === v.name ? stop() : say(v.name === voice.name ? voice : v))}
-                  >
-                    {speaking === v.name ? <Square size={12} aria-hidden /> : <Volume2 size={14} aria-hidden />}
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </div>
-        ))}
-      </div>
+      <VoiceList
+        groups={groups.map(([title, list]) => [title, list.map((v) => ({ name: v.name, about: v.base ? `From ${v.base}` : changed(v.name === voice.name ? voice : v) ? 'Adjusted' : v.about }))])}
+        chosen={voice.name}
+        speaking={speaking}
+        mute={!!why}
+        onChoose={(name) => void choose(name)}
+        onHear={(name) => say(name === voice.name ? voice : all.find((v) => v.name === name)!)}
+        onStop={stop}
+      />
 
       <div className="lw-adjust" role="group" aria-labelledby={`${id}-adjust`}>
         <div className="lw-adjust-head">
@@ -224,27 +204,7 @@ export default function LightweightVoice({ stamp, line, onChosen }: {
             const value = voice.changes[c.key] ?? 0;
             // (a deep voice reaches the lowest pitch there is before the slider's own end)
             const min = c.key === 'pitch' ? voice.lowestPitch : c.min;
-            const at = (v: number) => `${((v - min) / (c.max - min)) * 100}%`;
-            const words = sayChange(c.key, value);
-            return (
-              <div key={c.key} className="lw-slider">
-                <label htmlFor={`${id}-${c.key}`}>{label}</label>
-                <output htmlFor={`${id}-${c.key}`} aria-hidden="true">{words}</output>
-                <input
-                  id={`${id}-${c.key}`}
-                  type="range"
-                  min={min}
-                  max={c.max}
-                  step={c.step}
-                  value={value}
-                  aria-valuetext={words.replace('−', 'minus ')}
-                  style={{ '--from': at(Math.min(0, value)), '--to': at(Math.max(0, value)) } as CSSProperties}
-                  onChange={(e) => change({ ...voice.changes, [c.key]: Number(e.target.value) })}
-                />
-                <span aria-hidden="true">{ends[0]}</span>
-                <span aria-hidden="true">{ends[1]}</span>
-              </div>
-            );
+            return <VoiceSlider key={c.key} label={label} ends={ends} says={sayChange(c.key, value)} min={min} max={c.max} step={c.step} value={value} onChange={(v) => change({ ...voice.changes, [c.key]: v })} />;
           })}
         </div>
         <div className="lw-actions">

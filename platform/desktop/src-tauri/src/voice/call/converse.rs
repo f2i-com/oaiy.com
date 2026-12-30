@@ -52,6 +52,8 @@ pub struct Speaker {
     sessions: String,
     /// Loaded now: one that is not would take a caller's minute to load.
     pub loaded: bool,
+    /// The voice it speaks in ([`speaker_voices`](crate::voice::speaker_voices)); none is its own.
+    voice: Option<Value>,
     http: reqwest::Client,
 }
 
@@ -74,7 +76,7 @@ impl Speaker {
             .connect_timeout(Duration::from_secs(5))
             .build()
             .map_err(|e| e.to_string())?;
-        Ok(Self { model: model.into(), sessions: sessions.trim_end_matches('/').into(), loaded, http })
+        Ok(Self { model: model.into(), sessions: sessions.trim_end_matches('/').into(), loaded, voice: None, http })
     }
 
     /// The model called `name` in this computer's engines, asked now. Nothing is started.
@@ -82,14 +84,23 @@ impl Speaker {
         let (gateway, discovery) = crate::ai::routes::engines_now().await?;
         let path = crate::ai::engine_services::endpoint_path(&discovery, "omni").ok_or("the engines have no route for live conversations")?;
         let model = able(&discovery).into_iter().find(|m| m.name == name).ok_or_else(|| format!("{name} is not a model here that hears and speaks itself"))?;
-        Self::at(name, &format!("{gateway}{path}"), model.loaded)
+        Ok(Self::at(name, &format!("{gateway}{path}"), model.loaded)?.speaking(crate::voice::speaker_voices::chosen().asked()))
     }
 
-    /// Have it loaded, so that the next call finds it so: a conversation begun, and let go of.
+    /// The same model, speaking in `voice` (as a conversation is asked for it).
+    pub fn speaking(self, voice: Option<Value>) -> Self {
+        Self { voice, ..self }
+    }
+
+    /// Have it loaded, and with the voice it is to speak in, so that the next call finds it so: a conversation begun, and
+    /// let go of.
     pub fn load(self) {
+        static ASKED: AtomicU64 = AtomicU64::new(0);
+        let mine = ASKED.fetch_add(1, Ordering::SeqCst) + 1;
         *LOADING.lock().unwrap() = Some(Loading { model: self.model.clone(), failed: None });
         tokio::spawn(async move {
-            let loaded = self.open(&Brief::default()).await.map(|_| ());
+            // (of several voices tried one after another, it is made ready for the last)
+            let Some(loaded) = self.make_ready(|| ASKED.load(Ordering::SeqCst) == mine).await else { return };
             match &loaded {
                 Ok(()) => log::info!("voice: {} is loaded for calls", self.model),
                 Err(e) => log::warn!("voice: {} is chosen for calls, and did not load: {e}", self.model),
@@ -102,11 +113,33 @@ impl Speaker {
         });
     }
 
-    /// A conversation begun: its instructions read, and it listens.
+    /// A conversation begun and ended, if it is still `wanted` once those before it are.
+    pub(super) async fn make_ready(&self, wanted: impl Fn() -> bool) -> Option<Result<(), String>> {
+        let _alone = READYING.lock().await;
+        if !wanted() {
+            return None;
+        }
+        Some(match self.begin(&Brief::default()).await {
+            // (the model holds one conversation at a time: a call that waits for this one is not told that it is busy)
+            Ok(begun) => Ok(begun.over().await),
+            Err(e) => Err(e),
+        })
+    }
+
+    /// A conversation begun: its instructions read, and it listens. One it is being made ready by is waited for: the call
+    /// is the model's a moment later, and not refused.
     pub(super) async fn open(&self, brief: &Brief) -> Result<Conversation, String> {
+        let _alone = READYING.lock().await;
+        self.begin(brief).await
+    }
+
+    async fn begin(&self, brief: &Brief) -> Result<Conversation, String> {
         let mut body = json!({"model": self.model, "instructions": brief.instructions, "tools": if brief.tools.is_array() { brief.tools.clone() } else { json!([]) }});
         if let Some(t) = brief.temperature {
             body["temperature"] = json!(t);
+        }
+        if let Some(voice) = &self.voice {
+            body["voice"] = voice.clone();
         }
         let answer = self.http.post(&self.sessions).json(&body).send().await.map_err(|e| format!("the engines did not answer: {e}"))?;
         if !answer.status().is_success() {
@@ -148,6 +181,9 @@ impl Speaker {
         Ok(Conversation { model: self.model.clone(), told, units, tasks: [reading.abort_handle(), giving.abort_handle()], ends: self.http.delete(at).timeout(Duration::from_secs(5)) })
     }
 }
+
+/// Held while a conversation is begun, and while one that only makes the model ready lasts.
+static READYING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The model being loaded for calls, or why the last one was not.
 #[derive(Clone, Debug, serde::Serialize)]
@@ -221,6 +257,15 @@ impl Drop for Conversation {
         // (its stream closed ends it too, once that is noticed: the model is for the next caller now)
         if let (Ok(here), Some(ends)) = (tokio::runtime::Handle::try_current(), self.ends.try_clone()) {
             here.spawn(async move { drop(ends.send().await) });
+        }
+    }
+}
+
+impl Conversation {
+    /// Ends it, and waits until it has.
+    async fn over(self) {
+        if let Some(ends) = self.ends.try_clone() {
+            let _ = ends.send().await;
         }
     }
 }

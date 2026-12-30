@@ -438,7 +438,7 @@ so a speak-only session no longer unregisters a call or says it ended.
 ## A model that talks to the caller itself
 
 **Hours & Services → How the phone sounds → Who talks to callers** can give calls to
-[MiniCPM-o 5.5](MINICPMO.md), which hears the caller and speaks itself (`GET` and `PUT /api/voice/speaker`). Only the one who
+[MiniCPM-o 5.5](MINICPMO.md), which hears the caller and speaks itself (`GET` and `PUT /api/voice/speaker`; its voice: `/api/voice/speaker/voice`). Only the one who
 speaks changes: the desktop still hears for the record, times and cuts what is said, asks the phone for transfers and ends the
 call; the Agent page still says what the call is about and runs its tools. In `voice/call/converse.rs`:
 
