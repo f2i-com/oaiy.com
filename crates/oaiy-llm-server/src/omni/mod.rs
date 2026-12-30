@@ -9,6 +9,7 @@ pub mod live;
 pub(crate) mod protocol;
 pub(crate) mod sampling;
 pub(crate) mod session;
+pub mod speech;
 pub mod talker;
 pub(crate) mod tokens;
 pub mod voice;

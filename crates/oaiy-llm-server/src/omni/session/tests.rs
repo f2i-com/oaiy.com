@@ -270,11 +270,29 @@ fn hushing_ends_the_turn_and_drops_the_lines() {
     run(&mut s, &mut m, &mut e, Unit { say: vec!["A rather long line that takes more than one second to say.".into(), "Another.".into()], ..second() });
     let did = run(&mut s, &mut m, &mut e, Unit { hush: true, ..second() });
     assert_eq!(did.last(), Some(&Did::TurnOver { hushed: true }));
+    assert!(!did.contains(&Did::Line), "{did:?}");
     assert_eq!((e.hushed, e.spoken.len()), (1, 1));
     assert!(matches!(run(&mut s, &mut m, &mut e, second())[..], [Did::Listened(_)]));
     // with nothing being said it only listens
     let did = run(&mut s, &mut m, &mut e, Unit { hush: true, ..second() });
     assert!(matches!(did[..], [Did::Listened(_)]));
+}
+
+#[test]
+fn a_line_given_with_a_hush_is_said_after_it() {
+    let (tok, t) = tiny();
+    let mut m = Plan::new(&t, &[]);
+    let mut e = Sense::default();
+    let mut s = Session::open(&tok, brief("[]"), &mut m, &mut e).unwrap();
+    let did = run(&mut s, &mut m, &mut e, Unit { say: vec!["A rather long line that takes more than one second to say.".into(), "Another.".into()], ..second() });
+    assert_eq!(did.iter().filter(|d| **d == Did::Line).count(), 1);
+    let did = run(&mut s, &mut m, &mut e, Unit { hush: true, say: vec!["One moment.".into()], ..second() });
+    assert_eq!(did.last(), Some(&Did::TurnOver { hushed: true }));
+    let did = run(&mut s, &mut m, &mut e, second());
+    assert_eq!((&did[1], words(&did).as_str()), (&Did::Line, "One moment."));
+    // (with nothing being said there is nothing to stop, and it is said at once)
+    let did = run(&mut s, &mut m, &mut e, Unit { hush: true, say: vec!["Hello.".into()], ..second() });
+    assert_eq!((&did[1], words(&did).as_str(), did.last()), (&Did::Line, "Hello.", Some(&Did::TurnOver { hushed: false })));
 }
 
 #[test]

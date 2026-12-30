@@ -84,7 +84,7 @@ pub struct Unit {
     pub notes: Vec<String>,
     /// Lines to be said in these words, one after another, each a turn of its own once the one going on is over.
     pub say: Vec<String>,
-    /// Stop speaking now, and leave out the lines not said yet.
+    /// Stop speaking now, and leave out the lines given before that are not said yet.
     pub hush: bool,
 }
 
@@ -94,6 +94,8 @@ pub enum Did {
     /// It listened, or spoke; how likely it held it to be that it should speak.
     Listened(f32),
     Spoke(f32),
+    /// The next of the lines it was given ([`Unit::say`]) begins: what it says up to the end of this turn is that line.
+    Line,
     /// More of what it is saying.
     Words(String),
     /// Their sound, 24 kHz.
@@ -179,11 +181,11 @@ impl<'a> Session<'a> {
     /// One second: `out` is told what the model does as it does it.
     pub fn unit(&mut self, words: &mut dyn Words, senses: &mut dyn Senses, unit: Unit, out: &mut dyn FnMut(Did)) -> Result<(), String> {
         let t = self.t.clone();
-        for line in unit.say.iter().map(|l| l.trim()).filter(|l| !l.is_empty()) {
-            self.lines.push_back(text(self.tok, line)?.into());
-        }
         if unit.hush {
             self.lines.clear();
+        }
+        for line in unit.say.iter().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+            self.lines.push_back(text(self.tok, line)?.into());
         }
         for (id, content) in unit.results {
             // (a result of no call of its own, or a second one of a call, would be read as one it never made)
@@ -230,7 +232,10 @@ impl<'a> Session<'a> {
         self.slots.spoke(Sym::Speak);
         self.put(words, &[t.speak])?;
         out(Did::Spoke(sure));
-        if hush {
+        if !going_on && self.line.is_some() {
+            out(Did::Line);
+        }
+        if hush && going_on {
             // (the turn is over for the model too: it reads that it stopped, not that it said the rest)
             self.slots.spoke(Sym::TurnEnd);
             self.put(words, &[t.turn_eos, t.slot_eos])?;

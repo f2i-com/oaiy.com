@@ -2,7 +2,7 @@
 //!
 //! - `POST /v1/omni/sessions` begins one: `{model, instructions, tools, temperature, seed, speak_over}`. Its answer is a
 //!   stream of server-sent events as long as the conversation: `session` (its id) once the model has read them, then
-//!   what the model does as it does it: `listening` or `speaking`, `text`, `audio` (24 kHz mono PCM16 in base64),
+//!   what the model does as it does it: `listening` or `speaking`, `line` (a line of `say` begins), `text`, `audio` (24 kHz mono PCM16 in base64),
 //!   `turn_end`, `tool_call`, `tool_call_unread`, and `done` as each second is dealt with; `error` where it fails.
 //!   A client that closes the stream has ended the conversation.
 //! - `POST /v1/omni/sessions/{id}/units` gives it a second: `{audio, results: [{id, content}], notes, say, hush}`, `audio`
@@ -123,6 +123,7 @@ fn event(told: Told) -> Json {
         Told::Opened => Json::obj([kind("opened")]),
         Told::Did(Did::Listened(p)) => Json::obj([kind("listening"), ("sure", Json::Num(f64::from(p)))]),
         Told::Did(Did::Spoke(p)) => Json::obj([kind("speaking"), ("sure", Json::Num(f64::from(p)))]),
+        Told::Did(Did::Line) => Json::obj([kind("line")]),
         Told::Did(Did::Words(w)) => Json::obj([kind("text"), ("text", Json::Str(w))]),
         Told::Did(Did::Sound(s)) => Json::obj([kind("audio"), ("audio", Json::Str(pcm16(&s)))]),
         Told::Did(Did::TurnOver { hushed }) => Json::obj([kind("turn_end"), ("hushed", Json::Bool(hushed))]),
