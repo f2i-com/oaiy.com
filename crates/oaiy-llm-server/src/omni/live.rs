@@ -3,7 +3,7 @@
 //! time and has a second for each second of this one.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use tokenizer::Tokenizer;
@@ -17,22 +17,19 @@ pub const ABANDONED: Duration = Duration::from_secs(20);
 /// A conversation asked of the engine.
 pub struct Live {
     pub brief: Brief,
-    pub seconds: Receiver<Second>,
-    /// Told once, when it has read its instructions or cannot.
-    pub opened: Sender<Result<(), String>>,
+    /// Its seconds, one after another. Closed, it is over.
+    pub seconds: Receiver<Unit>,
+    /// What comes of it. Nobody there to be told, it is over.
+    pub told: Sender<Told>,
     /// Let go of when the conversation is over: what keeps the model from being asked anything else meanwhile.
     pub holds: Box<dyn Send>,
 }
 
-/// A second of it, and where what the model does in it goes.
-pub struct Second {
-    pub unit: Unit,
-    pub told: Sender<Told>,
-}
-
 pub enum Told {
+    /// It has read its instructions, and takes its first second.
+    Opened,
     Did(Did),
-    /// The second is dealt with: how long that took, and the positions the conversation holds of the model's context.
+    /// A second is dealt with: how long that took, and the positions the conversation holds of the model's context.
     Done { took: Duration, held: usize },
     /// The conversation is over, for this.
     Failed(String),
@@ -45,31 +42,32 @@ pub trait Speech: Send {
 
 /// `live` held to its end: until its client lets go of it, or leaves it for [`ABANDONED`].
 pub fn hold(live: Live, tok: &Tokenizer, words: &mut dyn Words, senses: &mut dyn Senses) {
-    let Live { brief, seconds, opened, holds: _holds } = live;
+    let Live { brief, seconds, told, holds: _holds } = live;
+    let failed = |e: String| {
+        let _ = told.send(Told::Failed(e));
+    };
     let mut session = match Session::open(tok, brief, words, senses) {
         Ok(session) => session,
-        Err(e) => {
-            let _ = opened.send(Err(e));
-            return;
-        }
+        Err(e) => return failed(e),
     };
-    if opened.send(Ok(())).is_err() {
+    if told.send(Told::Opened).is_err() {
         return;
     }
-    while let Ok(Second { unit, told }) = seconds.recv_timeout(ABANDONED) {
+    loop {
+        let unit = match seconds.recv_timeout(ABANDONED) {
+            Ok(unit) => unit,
+            Err(RecvTimeoutError::Timeout) => return failed(format!("nothing came for {} seconds", ABANDONED.as_secs())),
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
         let began = Instant::now();
-        // (a client gone in the middle of a second is found by the next one that does not come)
         let done = session.unit(words, senses, unit, &mut |did| {
             let _ = told.send(Told::Did(did));
         });
-        match done {
-            Ok(()) => {
-                let _ = told.send(Told::Done { took: began.elapsed(), held: words.held() });
-            }
-            Err(e) => {
-                let _ = told.send(Told::Failed(e));
-                return;
-            }
+        if let Err(e) = done {
+            return failed(e);
+        }
+        if told.send(Told::Done { took: began.elapsed(), held: words.held() }).is_err() {
+            return;
         }
     }
 }

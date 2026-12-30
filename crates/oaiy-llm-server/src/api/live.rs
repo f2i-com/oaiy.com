@@ -1,17 +1,18 @@
 //! Live conversations with a model that hears and speaks itself ([`crate::omni`]):
 //!
-//! - `POST /v1/omni/sessions` begins one: `{model, instructions, tools, temperature, seed, speak_over}`, answered with
-//!   its id once the model has read them.
+//! - `POST /v1/omni/sessions` begins one: `{model, instructions, tools, temperature, seed, speak_over}`. Its answer is a
+//!   stream of server-sent events as long as the conversation: `session` (its id) once the model has read them, then
+//!   what the model does as it does it: `listening` or `speaking`, `text`, `audio` (24 kHz mono PCM16 in base64),
+//!   `turn_end`, `tool_call`, `tool_call_unread`, and `done` as each second is dealt with; `error` where it fails.
+//!   A client that closes the stream has ended the conversation.
 //! - `POST /v1/omni/sessions/{id}/units` gives it a second: `{audio, results: [{id, content}], notes, say, hush}`, `audio`
-//!   16 kHz mono PCM16 in base64, a second at most (what is short of one is silence). What the model does comes as
-//!   server-sent events while it does it: `listening` or `speaking`, `text`, `audio` (24 kHz PCM16), `turn_end`,
-//!   `tool_call`, `tool_call_unread`, and `done`, or `error` where the conversation is over.
+//!   16 kHz mono PCM16 in base64, a second at most (what is short of one is silence).
 //! - `DELETE /v1/omni/sessions/{id}` ends it. One that is given nothing for [`ABANDONED`] ends by itself.
 //!
 //! There is one at a time, and the model answers nothing else while there is.
 
 use super::*;
-use crate::omni::live::{Live, Second, Told, ABANDONED};
+use crate::omni::live::{Live, Told, ABANDONED};
 use crate::omni::session::{Brief, Did, Unit, UNIT_SAMPLES};
 
 /// The longest a conversation waits to begin: a reply being written, then its instructions read. A caller is waiting.
@@ -19,14 +20,14 @@ const OPENS_WITHIN: Duration = Duration::from_secs(30);
 
 /// The conversation there is, if one is.
 #[derive(Default)]
-pub struct Talks(std::sync::Mutex<Option<(String, mpsc::Sender<Second>)>>);
+pub struct Talks(std::sync::Mutex<Option<(String, mpsc::Sender<Unit>)>>);
 
 impl Talks {
-    fn begin(&self, id: String, seconds: mpsc::Sender<Second>) {
+    fn begin(&self, id: String, seconds: mpsc::Sender<Unit>) {
         *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some((id, seconds));
     }
 
-    fn find(&self, id: &str) -> Option<mpsc::Sender<Second>> {
+    fn find(&self, id: &str) -> Option<mpsc::Sender<Unit>> {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).as_ref().filter(|(i, _)| i == id).map(|(_, s)| s.clone())
     }
 
@@ -115,19 +116,20 @@ fn unit(body: &Json) -> Result<Unit, ApiError> {
     Ok(Unit { pcm, results, notes: strings(body, "notes")?, say: strings(body, "say")?, hush: body.get("hush").and_then(Json::as_bool) == Some(true) })
 }
 
-/// What the model did, as the client is told; and whether it is the last of its second.
-fn event(told: Told) -> (Json, bool) {
+/// What came of the conversation, as the client is told.
+fn event(told: Told) -> Json {
     let kind = |t: &str| ("type", Json::str(t));
     match told {
-        Told::Did(Did::Listened(p)) => (Json::obj([kind("listening"), ("sure", Json::Num(f64::from(p)))]), false),
-        Told::Did(Did::Spoke(p)) => (Json::obj([kind("speaking"), ("sure", Json::Num(f64::from(p)))]), false),
-        Told::Did(Did::Words(w)) => (Json::obj([kind("text"), ("text", Json::Str(w))]), false),
-        Told::Did(Did::Sound(s)) => (Json::obj([kind("audio"), ("audio", Json::Str(pcm16(&s)))]), false),
-        Told::Did(Did::TurnOver { hushed }) => (Json::obj([kind("turn_end"), ("hushed", Json::Bool(hushed))]), false),
-        Told::Did(Did::Call { id, name, arguments }) => (Json::obj([kind("tool_call"), ("id", Json::Str(id)), ("name", Json::Str(name)), ("arguments", arguments)]), false),
-        Told::Did(Did::Unread { id, error }) => (Json::obj([kind("tool_call_unread"), ("id", Json::Str(id)), ("message", Json::Str(error))]), false),
-        Told::Done { took, held } => (Json::obj([kind("done"), ("seconds", Json::Num(took.as_secs_f64())), ("tokens", Json::Int(held as i64))]), true),
-        Told::Failed(e) => (Json::obj([kind("error"), ("message", Json::Str(e))]), true),
+        Told::Opened => Json::obj([kind("opened")]),
+        Told::Did(Did::Listened(p)) => Json::obj([kind("listening"), ("sure", Json::Num(f64::from(p)))]),
+        Told::Did(Did::Spoke(p)) => Json::obj([kind("speaking"), ("sure", Json::Num(f64::from(p)))]),
+        Told::Did(Did::Words(w)) => Json::obj([kind("text"), ("text", Json::Str(w))]),
+        Told::Did(Did::Sound(s)) => Json::obj([kind("audio"), ("audio", Json::Str(pcm16(&s)))]),
+        Told::Did(Did::TurnOver { hushed }) => Json::obj([kind("turn_end"), ("hushed", Json::Bool(hushed))]),
+        Told::Did(Did::Call { id, name, arguments }) => Json::obj([kind("tool_call"), ("id", Json::Str(id)), ("name", Json::Str(name)), ("arguments", arguments)]),
+        Told::Did(Did::Unread { id, error }) => Json::obj([kind("tool_call_unread"), ("id", Json::Str(id)), ("message", Json::Str(error))]),
+        Told::Done { took, held } => Json::obj([kind("done"), ("seconds", Json::Num(took.as_secs_f64())), ("tokens", Json::Int(held as i64))]),
+        Told::Failed(e) => Json::obj([kind("error"), ("message", Json::Str(e))]),
     }
 }
 
@@ -161,62 +163,55 @@ impl Server {
             return Err(ApiError { status: 400, message: format!("{} neither hears nor speaks: choose a model that does (MiniCPM-o)", a.cfg.model_name), code: "no_speech" });
         }
         let (seconds, rx) = mpsc::channel();
-        let (opened, open) = mpsc::channel();
+        let (told, tells) = mpsc::channel();
         let (events, _) = mpsc::channel();
-        let job = Job { live: Some(Box::new(Live { brief, seconds: rx, opened, holds: Box::new(holds) }.into())), ..Job::none(events) };
+        let job = Job { live: Some(Box::new(Live { brief, seconds: rx, told, holds: Box::new(holds) }.into())), ..Job::none(events) };
         a.jobs.send(job).map_err(|_| ApiError { status: 503, message: "the model worker has stopped".into(), code: "unavailable" })?;
-        match open.recv_timeout(OPENS_WITHIN) {
-            Ok(Ok(())) => {}
-            Ok(Err(message)) => return Err(bad(message)),
+        match tells.recv_timeout(OPENS_WITHIN) {
+            Ok(Told::Failed(message)) => return Err(bad(message)),
+            Ok(_) => {}
             Err(RecvTimeoutError::Timeout) => return Err(ApiError { status: 503, message: format!("{} is busy with something else", a.cfg.model_name), code: "busy" }),
             Err(RecvTimeoutError::Disconnected) => return Err(ApiError { status: 500, message: "the model failed as it read the instructions".into(), code: "server_error" }),
         }
         let id = random_id("omni-");
         self.talks.begin(id.clone(), seconds);
         let sound = |rate: i64| Json::obj([("format", Json::str("pcm16")), ("rate", Json::Int(rate))]);
-        let reply = Json::obj([
-            ("id", Json::Str(id)),
-            ("object", Json::str("oaiy.omni.session")),
+        let session = Json::obj([
+            ("type", Json::str("session")),
+            ("id", Json::str(&id)),
             ("model", Json::str(&a.cfg.model_name)),
             ("context_length", Json::Int(a.cfg.max_seq as i64)),
             ("input", sound(UNIT_SAMPLES as i64)),
             ("output", sound(24_000)),
             ("ends_after_seconds", Json::Int(ABANDONED.as_secs() as i64)),
         ]);
-        json_response(w, 200, &reply).map_err(closed)
+        let told = Self::live_told(w, session, &tells);
+        // (its stream over, whichever side ended it, so is the conversation: the engine finds its seconds closed)
+        self.talks.end(&id);
+        told.map(|()| true).map_err(closed)
+    }
+
+    /// The conversation's stream, to its end.
+    fn live_told(w: &mut TcpStream, session: Json, tells: &mpsc::Receiver<Told>) -> io::Result<()> {
+        let mut out = Stream::start(w, "text/event-stream")?;
+        let mut said = session;
+        loop {
+            out.send(format!("data: {}\n\n", said.to_json()).as_bytes())?;
+            said = loop {
+                match tells.recv_timeout(KEEPALIVE) {
+                    Ok(told) => break event(told),
+                    Err(RecvTimeoutError::Timeout) => out.send(b": keepalive\n\n")?,
+                    Err(RecvTimeoutError::Disconnected) => return out.finish(),
+                }
+            };
+        }
     }
 
     fn live_goes_on(&self, req: &Request, w: &mut TcpStream, id: &str) -> Result<bool, ApiError> {
         let unit = unit(&Self::parse_body(req)?)?;
         let seconds = self.talks.find(id).ok_or_else(|| gone(id))?;
-        let (told, rx) = mpsc::channel();
-        if seconds.send(Second { unit, told }).is_err() {
-            self.talks.end(id);
-            return Err(gone(id));
-        }
-        drop(seconds);
-        let mut out = Stream::start(w, "text/event-stream").map_err(closed)?;
-        loop {
-            let (said, last) = match rx.recv() {
-                Ok(told) => {
-                    let over = matches!(told, Told::Failed(_));
-                    if over {
-                        self.talks.end(id);
-                    }
-                    event(told)
-                }
-                Err(_) => {
-                    self.talks.end(id);
-                    event(Told::Failed("the model failed, and the conversation is over".into()))
-                }
-            };
-            out.send(format!("data: {}\n\n", said.to_json()).as_bytes()).map_err(closed)?;
-            if last {
-                break;
-            }
-        }
-        out.finish().map_err(closed)?;
-        Ok(true)
+        seconds.send(unit).map_err(|_| gone(id))?;
+        json_response(w, 202, &Json::obj([("id", Json::str(id)), ("taken", Json::Bool(true))])).map_err(closed)
     }
 }
 

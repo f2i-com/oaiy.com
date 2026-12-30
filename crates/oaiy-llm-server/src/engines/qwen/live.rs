@@ -5,7 +5,7 @@ use ggml_rs::Tensor;
 
 use super::{Hybrid, QwenEngine, PREFILL_CHUNK};
 use crate::llm::{KvCache, Model};
-use crate::omni::live::{hold, Live, Speech};
+use crate::omni::live::{hold, Live, Speech, Told};
 use crate::omni::session::Words;
 
 /// The engine's model and cache as a conversation reads them.
@@ -75,13 +75,13 @@ impl QwenEngine {
         let QwenEngine { model, kv, speech, .. } = self;
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let Some(speech) = speech else {
-                let _ = live.opened.send(Err("this model neither hears nor speaks".into()));
+                let _ = live.told.send(Told::Failed("this model neither hears nor speaks".into()));
                 return;
             };
             let tok = match model.tokenizer() {
                 Ok(tok) => tok,
                 Err(e) => {
-                    let _ = live.opened.send(Err(e));
+                    let _ = live.told.send(Told::Failed(e));
                     return;
                 }
             };
@@ -108,7 +108,6 @@ mod tests {
     use super::super::real::FakeModel;
     use super::*;
     use crate::engines::job::{Event, Job};
-    use crate::omni::live::{Second, Told};
     use crate::omni::sampling::Drawn;
     use crate::omni::session::{Brief, Did, Senses, Unit};
     use crate::omni::tokens::tiny;
@@ -150,19 +149,25 @@ mod tests {
         (tx, std::thread::spawn(move || engine.run(rx)))
     }
 
-    #[allow(clippy::type_complexity)]
-    fn call(jobs: &Sender<Job>) -> (Sender<Second>, Receiver<Result<(), String>>, Arc<AtomicBool>) {
-        let ((seconds, rx), (opened, open), free) = (channel(), channel(), Arc::new(AtomicBool::new(false)));
+    fn call(jobs: &Sender<Job>) -> (Sender<Unit>, Receiver<Told>, Arc<AtomicBool>) {
+        let ((seconds, rx), (told, tells), free) = (channel(), channel(), Arc::new(AtomicBool::new(false)));
         let brief = Brief { task: "Be kind.".into(), tools: Vec::new(), drawn: Drawn::default(), speak_over: 0.3, seed: 1 };
-        let live = Live { brief, seconds: rx, opened, holds: Box::new(Free(free.clone())) };
+        let live = Live { brief, seconds: rx, told, holds: Box::new(Free(free.clone())) };
         jobs.send(Job { live: Some(Box::new(live.into())), ..Job::none(channel().0) }).unwrap();
-        (seconds, open, free)
+        (seconds, tells, free)
     }
 
-    fn second(seconds: &Sender<Second>, loud: f32) -> Vec<Told> {
-        let (told, rx) = channel();
-        seconds.send(Second { unit: Unit { pcm: vec![loud; 16_000], ..Unit::default() }, told }).unwrap();
-        rx.iter().collect()
+    fn second(seconds: &Sender<Unit>, tells: &Receiver<Told>, loud: f32) -> Vec<Told> {
+        seconds.send(Unit { pcm: vec![loud; 16_000], ..Unit::default() }).unwrap();
+        let mut told = Vec::new();
+        for t in tells.iter() {
+            let last = matches!(t, Told::Done { .. } | Told::Failed(_));
+            told.push(t);
+            if last {
+                break;
+            }
+        }
+        told
     }
 
     fn chat(jobs: &Sender<Job>) -> Vec<Event> {
@@ -179,11 +184,11 @@ mod tests {
     fn a_call_holds_the_engine_until_it_is_let_go_and_leaves_nothing() {
         let (jobs, engine) = engine(true);
         assert!(answered(&chat(&jobs)));
-        let (seconds, open, free) = call(&jobs);
-        open.recv().unwrap().unwrap();
+        let (seconds, tells, free) = call(&jobs);
+        assert!(matches!(tells.recv(), Ok(Told::Opened)));
         let mut held = Vec::new();
         for _ in 0..3 {
-            let told = second(&seconds, 0.0);
+            let told = second(&seconds, &tells, 0.0);
             assert!(matches!(told[0], Told::Did(Did::Listened(_))));
             let Some(Told::Done { held: h, .. }) = told.last() else { panic!("a second with no end") };
             held.push(*h);
@@ -200,13 +205,25 @@ mod tests {
     }
 
     #[test]
+    fn a_call_nobody_listens_to_any_more_is_over() {
+        let (jobs, engine) = engine(true);
+        let (seconds, tells, free) = call(&jobs);
+        assert!(matches!(tells.recv(), Ok(Told::Opened)));
+        drop(tells);
+        seconds.send(Unit { pcm: vec![0.0; 16_000], ..Unit::default() }).unwrap();
+        assert!(answered(&chat(&jobs)) && free.load(Ordering::SeqCst));
+        drop(jobs);
+        engine.join().unwrap();
+    }
+
+    #[test]
     fn a_call_that_fails_is_over_and_the_engine_goes_on() {
         let (jobs, engine) = engine(true);
-        let (seconds, open, free) = call(&jobs);
-        open.recv().unwrap().unwrap();
-        assert!(second(&seconds, 1.0).iter().all(|t| !matches!(t, Told::Done { .. })), "the model failed in it");
+        let (seconds, tells, free) = call(&jobs);
+        assert!(matches!(tells.recv(), Ok(Told::Opened)));
+        assert!(second(&seconds, &tells, 1.0).iter().all(|t| !matches!(t, Told::Done { .. })), "the model failed in it");
         assert!(answered(&chat(&jobs)) && free.load(Ordering::SeqCst));
-        assert!(seconds.send(Second { unit: Unit::default(), told: channel().0 }).is_err());
+        assert!(seconds.send(Unit::default()).is_err() && tells.recv().is_err());
         drop(jobs);
         engine.join().unwrap();
     }
@@ -214,8 +231,8 @@ mod tests {
     #[test]
     fn a_model_without_ears_says_so() {
         let (jobs, engine) = engine(false);
-        let (_seconds, open, _) = call(&jobs);
-        assert!(open.recv().unwrap().unwrap_err().contains("neither hears nor speaks"));
+        let (_seconds, tells, _) = call(&jobs);
+        assert!(matches!(tells.recv(), Ok(Told::Failed(why)) if why.contains("neither hears nor speaks")));
         assert!(answered(&chat(&jobs)));
         drop(jobs);
         engine.join().unwrap();
