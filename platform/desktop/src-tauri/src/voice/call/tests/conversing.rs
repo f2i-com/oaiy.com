@@ -507,6 +507,54 @@ async fn a_conversation_is_in_the_voice_chosen_and_a_call_waits_while_the_model_
     drop(call);
 }
 
+/// As OAIY starts: the engines are not there yet, then load the chat model chosen in them, and only then can be asked.
+#[tokio::test]
+async fn the_model_chosen_for_calls_is_loaded_as_oaiy_starts() {
+    let model = LiveModel::default();
+    let gateway = model.serve().await.at_url().strip_suffix("/v1/omni/sessions").unwrap().to_string();
+    let engines = |state: &str, loaded: bool| {
+        let discovery = json!({"endpoints": [{"name": "omni", "path": "/v1/omni/sessions"}], "models": {"llm": [{"id": "minicpm-o", "speech": true, "loaded": loaded}]}});
+        Ok((gateway.clone(), discovery, json!({"llm": {"state": state}})))
+    };
+    let begun = || model.briefs.lock().unwrap().len();
+    let every = Duration::from_millis(2);
+    let chosen = || Some("minicpm-o".to_string());
+    // (how often they were looked at, and what they said)
+    let looks = AtomicU64::new(0);
+    let starting = || {
+        let look = looks.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(begun(), 0, "not asked before look {look}");
+        std::future::ready(match look {
+            0 | 1 => Err("OAIY's engines are not running".to_string()),
+            2..=4 => engines("starting", false),
+            _ => engines("ready", false),
+        })
+    };
+    assert!(converse::loaded_from_start(chosen, || true, starting, every).await);
+    assert_eq!((looks.load(Ordering::SeqCst), begun()), (6, 1));
+
+    // Loaded already, or none chosen: nothing is asked of it.
+    assert!(converse::loaded_from_start(chosen, || true, || std::future::ready(engines("ready", true)), every).await);
+    assert!(!converse::loaded_from_start(|| None, || true, || std::future::ready(engines("ready", false)), every).await);
+    assert_eq!(begun(), 1);
+
+    // A call is on: it waits for the end of it.
+    let waits = AtomicU64::new(0);
+    let free = || waits.fetch_add(1, Ordering::SeqCst) >= 4;
+    assert!(converse::loaded_from_start(chosen, free, || std::future::ready(engines("ready", false)), every).await);
+    assert_eq!((waits.load(Ordering::SeqCst), begun()), (6, 2));
+
+    // One that does not load is tried a few times, and not for ever.
+    model.refuses.store(true, Ordering::SeqCst);
+    let asked = AtomicU64::new(0);
+    let refused = || {
+        asked.fetch_add(1, Ordering::SeqCst);
+        std::future::ready(engines("ready", false))
+    };
+    assert!(!converse::loaded_from_start(chosen, || true, refused, every).await);
+    assert_eq!(asked.load(Ordering::SeqCst), 3);
+}
+
 /// A whole call with the real model, in real time: `OAIY_OMNI_CALL` names a JSON file of `{at, instructions, tools,
 /// greeting, answers: {tool: text}, sound, voice: {name, pitch}}`, `at` the engines' `/v1/omni/sessions`, `sound` the
 /// caller, 16 kHz WAV, and `voice` the one it speaks in (its own without it).

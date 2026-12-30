@@ -103,6 +103,11 @@ pub(crate) async fn engines_now() -> Result<(String, Value), String> {
     engine_discovery_snapshot_at(crate::http::engines_ui(), false).await.map(|(gateway, discovery, _)| (gateway, discovery))
 }
 
+/// The same, with what the engines are doing now (their `/api/state`).
+pub(crate) async fn engines_and_state_now() -> Result<(String, Value, Value), String> {
+    engine_discovery_snapshot_at(crate::http::engines_ui(), false).await
+}
+
 /// The engines' gateway and its discovery document, asked of the engines now. Only
 /// asks: nothing is started (the gateway answers discovery from its configuration).
 pub(super) async fn engine_discovery(st: &AiState) -> Result<(String, Value), String> {

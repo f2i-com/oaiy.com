@@ -2273,6 +2273,7 @@ pub async fn serve(
             crate::voice::caller_from_events(&events, call)
         })
     };
+    if !isolated { crate::voice::call::converse::load_at_start(voice.clone()); }
     let voice_routes = crate::voice::app_router(voice.clone());
     let plugin_voice_routes = crate::voice::plugin_session::router(registry_for_plugin_voice, bridge.host.clone(), isolated);
     // Putting a caller through to the owner: which Companions could take the call, and whether the owner is at the computer

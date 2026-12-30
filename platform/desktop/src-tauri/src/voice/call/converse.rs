@@ -10,6 +10,8 @@
 //!
 //! A model that is not there, or fails in the middle of a call, leaves the call to OAIY Voice.
 
+use std::future::Future;
+
 use base64::Engine as _;
 
 use super::*;
@@ -139,9 +141,20 @@ impl Speaker {
     /// The model called `name` in this computer's engines, asked now. Nothing is started.
     pub async fn find(name: &str) -> Result<Self, String> {
         let (gateway, discovery) = crate::ai::routes::engines_now().await?;
-        let path = crate::ai::engine_services::endpoint_path(&discovery, "omni").ok_or("the engines have no route for live conversations")?;
-        let model = able(&discovery).into_iter().find(|m| m.name == name).ok_or_else(|| format!("{name} is not a model here that hears and speaks itself"))?;
+        Self::among(&gateway, &discovery, name)
+    }
+
+    /// The model called `name` in what the engines at `gateway` say they have.
+    fn among(gateway: &str, discovery: &Value, name: &str) -> Result<Self, String> {
+        let path = crate::ai::engine_services::endpoint_path(discovery, "omni").ok_or("the engines have no route for live conversations")?;
+        let model = able(discovery).into_iter().find(|m| m.name == name).ok_or_else(|| format!("{name} is not a model here that hears and speaks itself"))?;
         Ok(Self::at(name, &format!("{gateway}{path}"), model.loaded)?.speaking(crate::voice::speaker_voices::chosen().asked()))
+    }
+
+    /// Where its live conversations are.
+    #[cfg(test)]
+    pub(super) fn at_url(&self) -> &str {
+        &self.sessions
     }
 
     /// The same model, speaking in `voice` (as a conversation is asked for it).
@@ -152,12 +165,18 @@ impl Speaker {
     /// Have it loaded, and with the voice it is to speak in, so that the next call finds it so: a conversation begun, and
     /// let go of.
     pub fn load(self) {
+        tokio::spawn(self.loading());
+    }
+
+    /// [`Speaker::load`], and whether it came to be loaded (or another was asked for meanwhile, which is loaded instead).
+    fn loading(self) -> impl Future<Output = bool> + Send + 'static {
         static ASKED: AtomicU64 = AtomicU64::new(0);
         let mine = ASKED.fetch_add(1, Ordering::SeqCst) + 1;
         *LOADING.lock().unwrap() = Some(Loading { model: self.model.clone(), failed: None });
-        tokio::spawn(async move {
+        async move {
             // (of several voices tried one after another, it is made ready for the last)
-            let Some(loaded) = self.make_ready(|| ASKED.load(Ordering::SeqCst) == mine).await else { return };
+            let Some(loaded) = self.make_ready(|| ASKED.load(Ordering::SeqCst) == mine).await else { return true };
+            let is = loaded.is_ok();
             match &loaded {
                 Ok(()) => log::info!("voice: {} is loaded for calls", self.model),
                 Err(e) => log::warn!("voice: {} is chosen for calls, and did not load: {e}", self.model),
@@ -167,7 +186,8 @@ impl Speaker {
             if loading.as_ref().is_some_and(|l| l.model == self.model) {
                 *loading = loaded.err().map(|e| Loading { model: self.model.clone(), failed: Some(e) });
             }
-        });
+            is
+        }
     }
 
     /// A conversation begun and ended, if it is still `wanted` once those before it are.
@@ -253,6 +273,52 @@ static LOADING: Mutex<Option<Loading>> = Mutex::new(None);
 
 pub fn loading() -> Option<Loading> {
     LOADING.lock().unwrap().clone()
+}
+
+/// How often the engines are looked at for the model that is to be loaded as OAIY starts, for how long, and how often it is
+/// tried (it can be refused while the engines answer somebody, and a model that does not fit is not tried for ever).
+const START_LOOKS: Duration = Duration::from_secs(3);
+const START_WITHIN: Duration = Duration::from_secs(15 * 60);
+const START_TRIES: usize = 3;
+
+/// Load the model chosen for calls as OAIY starts, so that a restart does not change who answers the phone. Not while a call
+/// is on: a call that has to do without it loads it afterwards.
+pub fn load_at_start(hub: super::VoiceHub) {
+    let free = move || crate::modules::is_enabled(crate::modules::PHONE) && hub.live_calls().is_empty() && loading().is_none_or(|l| l.failed.is_some());
+    tokio::spawn(loaded_from_start(crate::voice::voices::speaker, free, crate::ai::routes::engines_and_state_now, START_LOOKS));
+}
+
+/// Loads the `chosen` model once the `engines` answer and what they start by themselves has loaded (the chat model chosen in
+/// Engines, whose place it takes: asked before that, they refuse it). Whether it is loaded.
+pub(super) async fn loaded_from_start<E>(chosen: impl Fn() -> Option<String>, free: impl Fn() -> bool, engines: impl Fn() -> E, every: Duration) -> bool
+where
+    E: Future<Output = Result<(String, Value, Value), String>>,
+{
+    let (began, mut tries) = (Instant::now(), 0);
+    while tries < START_TRIES && began.elapsed() < START_WITHIN {
+        // (longer after each try that failed)
+        tokio::time::sleep(every * (1 + 5 * tries as u32)).await;
+        let Some(name) = chosen() else { return false };
+        if !free() {
+            continue;
+        }
+        let Ok((gateway, discovery, state)) = engines().await else { continue };
+        if state.pointer("/llm/state").and_then(Value::as_str) == Some("starting") {
+            continue;
+        }
+        let Ok(speaker) = Speaker::among(&gateway, &discovery, &name) else { continue };
+        if speaker.loaded {
+            return true;
+        }
+        // (asked again: a call may have begun, or another been chosen, while the engines answered)
+        if free() && chosen().as_deref() == Some(name.as_str()) {
+            tries += 1;
+            if speaker.loading().await {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// A language model of the engines that can hold a call.

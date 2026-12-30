@@ -199,7 +199,7 @@ On `main` after 0.1.37, not released.
 
 **MiniCPM-o 5.5: a model that hears callers and speaks itself** ([how it works](docs/MINICPMO.md))
 - An optional model for calls. The caller's sound goes to it and its own voice comes back, both streamed a second at a time, with no speech recognition or text-to-speech in between. Chosen in Hours & Services → How the phone sounds → **Who talks to callers**.
-- The Agent page gives it the same instructions and tools as the Agent has on a call, and runs the tools it calls. OAIY Voice takes the call over if the model is not loaded, is slow or stops.
+- The Agent page gives it the same instructions and tools as the Agent has on a call, and runs the tools it calls. OAIY Voice takes the call over if the model is not loaded, is slow or stops. OAIY loads the model at every start.
 - A desk that books on the call stays with the Agent, because its lines are checked before they are said.
 - Engines → Get models has it (23.6 GB). It needs a 32 GB card for calls. Programs can use it at `/v1/omni/sessions`.
 - **Tested with the real model on an RTX 5090**, through the desktop's own call code: whole made-up calls to a front desk, in real time. It greeted the caller, checked the calendar, asked, requested the appointment for the right day, said goodbye once and hung up. It waited for a caller who stopped in the middle of a sentence, stopped for one who interrupted, and kept to "never quote a price for hedges". Another speech recogniser heard its words in its voice.

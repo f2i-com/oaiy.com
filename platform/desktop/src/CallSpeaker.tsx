@@ -67,7 +67,7 @@ export default function CallSpeaker() {
       <p id={`${id}-help`} role="status">
         {!chosen ? 'A model that listens and speaks itself also hears how things are said. It stays in your graphics card’s memory.'
           : !here ? `${chosen} is not in Engines any more, or the engines are not running: OAIY Voice answers calls.`
-          : here.loaded ? 'Ready: it answers from the next call. OAIY Voice still writes down what callers say, and takes over if the model stops.'
+          : here.loaded ? 'Ready: it answers from the next call, and writes down what callers say. OAIY Voice takes over if it stops.'
           : busy ? 'Loading, which can take a minute or two. Until then OAIY Voice answers calls.'
           : failed ? `It did not load: ${failed.replace(/[.\s]+$/, '')}. OAIY Voice answers calls.`
           : 'It is not loaded, so OAIY Voice answers calls.'}

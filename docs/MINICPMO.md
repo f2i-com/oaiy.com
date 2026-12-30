@@ -13,7 +13,7 @@ OAIY Voice. It is optional: calls work as before until you choose it.
 | Voice | `token2wav-gguf/` | The codes to 24 kHz sound |
 
 It has eight voices in OAIY ([below](#its-voice)), speaks English and Chinese, and needs a **32 GB graphics card** for calls (about 24 GB with everything
-loaded). It stays loaded while it is chosen, so other models that need the same card wait or do not fit.
+loaded). OAIY loads it at every start while it is chosen, in place of the chat model chosen in Engines, so other models that need the same card wait or do not fit.
 
 **It streams both ways.** The caller's sound goes in a second at a time for as long as the call lasts, also while the model
 speaks, and its own sound comes out as it is made, before the sentence is finished. It can call a tool while it speaks. It
@@ -58,7 +58,8 @@ it does right away unless a call is going on.
   3.5 seconds or fails, so keep it installed; a Low VRAM engine is enough.
 - **OAIY Voice and your Agent take over** when the model is not loaded, does not take the call within five seconds, falls more than six
   seconds behind, or stops. The call goes on, in the other voice.
-- A model that is not loaded is never loaded during a call: it is loaded once the call is over, for the next one.
+- A model that is not loaded is never loaded during a call: it is loaded once the call is over, for the next one. After a restart of
+  OAIY, calls are its own again a minute or so later, once Engines has loaded what it starts with.
 - Two things stay as strict as before. It cannot tell a caller they are being put through before the owner has accepted (that is cut
   before it is heard, and a true line said instead). And a desk that books on the call (FormLogic Dog Walking and
   Appointments) is always answered by your Agent, because each line there is checked before it is said.

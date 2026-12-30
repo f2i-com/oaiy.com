@@ -442,6 +442,8 @@ so a speak-only session no longer unregisters a call or says it ended.
 speaks changes: the desktop still keeps the record, times and cuts what is said, asks the phone for transfers and ends the
 call; the Agent page still says what the call is about and runs its tools. In `voice/call/converse.rs`:
 
+0. The model is loaded as OAIY starts, once the engines have loaded what they start with (`load_at_start`), and after a call
+   that found it not loaded.
 1. `call.started` carries `converse: {model}` when that model is chosen and loaded. The greeting waits for it.
 2. The page answers with `POST /api/voice/calls/{id}/converse {instructions, tools}`: the agent's instructions for a call, the
    call's note, and its tools. With empty instructions it keeps the call for its agent. A page that says nothing for 1.5
