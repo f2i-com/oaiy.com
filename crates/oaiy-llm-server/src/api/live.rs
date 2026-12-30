@@ -18,6 +18,10 @@ use crate::omni::session::{Brief, Did, Unit, UNIT_SAMPLES};
 /// The longest a conversation waits to begin: a reply being written, then its instructions read. A caller is waiting.
 const OPENS_WITHIN: Duration = Duration::from_secs(30);
 
+/// How often the client is looked for while the model has nothing to tell it. One that has hung up leaves the model busy
+/// until it is found gone, and the next caller may be ringing.
+const LOOKS: Duration = Duration::from_millis(250);
+
 /// The conversation there is, if one is.
 #[derive(Default)]
 pub struct Talks(std::sync::Mutex<Option<(String, mpsc::Sender<Unit>)>>);
@@ -198,10 +202,16 @@ impl Server {
         let mut said = session;
         loop {
             out.send(format!("data: {}\n\n", said.to_json()).as_bytes())?;
+            let mut quiet = Instant::now();
             said = loop {
-                match tells.recv_timeout(KEEPALIVE) {
+                match tells.recv_timeout(LOOKS) {
                     Ok(told) => break event(told),
-                    Err(RecvTimeoutError::Timeout) => out.send(b": keepalive\n\n")?,
+                    Err(RecvTimeoutError::Timeout) if !client_alive(out.client()) => return Err(io::ErrorKind::ConnectionAborted.into()),
+                    Err(RecvTimeoutError::Timeout) if quiet.elapsed() < KEEPALIVE => {}
+                    Err(RecvTimeoutError::Timeout) => {
+                        out.send(b": keepalive\n\n")?;
+                        quiet = Instant::now();
+                    }
                     Err(RecvTimeoutError::Disconnected) => return out.finish(),
                 }
             };

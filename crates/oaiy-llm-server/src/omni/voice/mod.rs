@@ -146,6 +146,11 @@ impl Voice {
 }
 
 impl Speaking {
+    /// Whether nothing of the turn has been spoken yet.
+    pub fn silent(&self) -> bool {
+        !self.spoke
+    }
+
     /// More audio tokens; the sound that is settled now. `flush`: what can be spoken is spoken now, though a chunk is
     /// not full (the first words of a turn, or the last tokens of a unit), all but the last three tokens, which wait for
     /// what follows them. After an error the turn is over: drop it.

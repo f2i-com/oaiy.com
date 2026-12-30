@@ -86,7 +86,9 @@ impl Senses for Body<'_> {
     fn speak(&mut self, words: &[(u32, Vec<f32>)], end: bool, most: usize) -> Result<Vec<f32>, String> {
         let codes = self.of.talker.say(&mut self.talking, words, end, most)?;
         let turn = self.speaking.get_or_insert_with(|| self.of.voice.turn());
-        let mut sound = turn.push(&self.of.voice, &codes, false)?;
+        // (a turn's first words often make less than a chunk: waited for, the caller hears nothing for a second more)
+        let first = turn.silent() && !end;
+        let mut sound = turn.push(&self.of.voice, &codes, first)?;
         if end {
             sound.extend(turn.end(&self.of.voice)?);
             self.speaking = None;

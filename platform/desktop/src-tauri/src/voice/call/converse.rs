@@ -20,9 +20,10 @@ use crate::voice::engines::STT_RATE;
 const SECOND: usize = STT_RATE as usize;
 /// A line that carries nothing is silence: a second is given after this long without one.
 const SILENT_FOR: Duration = Duration::from_millis(1_250);
-/// How long a turn's first sound is kept back. The model speaks a second at a time, each made in some part of the second
-/// before it, and that part varies: played at once, the first ran out before a second that took longer was there.
-const CUSHION: Duration = Duration::from_millis(300);
+/// How much longer than its own length a turn's first sound has to last. The model speaks a second at a time, and the
+/// next is there a second after the one before, or this much later: a first sound of less than a second is kept back for
+/// what it lacks of that, or a gap would follow it.
+const CUSHION: Duration = Duration::from_millis(140);
 /// How long the greeting waits for the app to say what the model is to be (an app that does not know of it never does).
 pub(super) const ASKED_WITHIN: Duration = Duration::from_millis(1_500);
 /// How long it then waits for the model to read its instructions. After that the call is OAIY Voice's.
@@ -117,7 +118,8 @@ impl Speaker {
         let first = stream.next().await.ok_or("the conversation ended before it began")?;
         let id = first.get("id").and_then(Value::as_str).filter(|_| first["type"] == "session");
         let id = id.ok_or_else(|| first.get("message").and_then(Value::as_str).unwrap_or("the engines began no conversation").to_string())?;
-        let seconds = format!("{}/{id}/units", self.sessions);
+        let at = format!("{}/{id}", self.sessions);
+        let seconds = format!("{at}/units");
 
         let (tell, told) = mpsc::channel::<Value>(256);
         let (units, mut to_give) = mpsc::unbounded_channel::<Value>();
@@ -143,7 +145,7 @@ impl Speaker {
                 }
             }
         });
-        Ok(Conversation { model: self.model.clone(), told, units, tasks: [reading.abort_handle(), giving.abort_handle()] })
+        Ok(Conversation { model: self.model.clone(), told, units, tasks: [reading.abort_handle(), giving.abort_handle()], ends: self.http.delete(at).timeout(Duration::from_secs(5)) })
     }
 }
 
@@ -207,13 +209,18 @@ pub(super) struct Conversation {
     told: mpsc::Receiver<Value>,
     units: mpsc::UnboundedSender<Value>,
     tasks: [tokio::task::AbortHandle; 2],
+    /// Said as it is over.
+    ends: reqwest::RequestBuilder,
 }
 
 impl Drop for Conversation {
     fn drop(&mut self) {
-        // (its stream closed is what ends it)
         for task in &self.tasks {
             task.abort();
+        }
+        // (its stream closed ends it too, once that is noticed: the model is for the next caller now)
+        if let (Ok(here), Some(ends)) = (tokio::runtime::Handle::try_current(), self.ends.try_clone()) {
+            here.spawn(async move { drop(ends.send().await) });
         }
     }
 }
@@ -314,7 +321,7 @@ pub(super) async fn hold(stage: Stage, mut talk: Conversation, mut to: mpsc::Unb
     };
     let why = loop {
         h.cut_if_stale().await;
-        h.hang_up_if_parted().await;
+        h.part().await;
         let wake = h.next_look();
         let left = tokio::select! {
             t = to.recv() => match t {
@@ -357,7 +364,12 @@ impl Holding {
             }
             To::Line(job) => {
                 if job.epoch == self.stage.epoch.load(Ordering::SeqCst) && !job.text.trim().is_empty() {
+                    let first = job.greeting && self.sent == 0;
                     self.waiting.push_back((job, Instant::now()));
+                    // (the caller waits for it: a second of silence is given for it at once, theirs as it has passed)
+                    if first {
+                        self.give(vec![0; SECOND]);
+                    }
                 }
             }
             To::Cut => {}
@@ -409,13 +421,17 @@ impl Holding {
         }
     }
 
-    /// The goodbye it asked for was said already, in its own turn: the call ends as that has played.
-    async fn hang_up_if_parted(&mut self) {
+    /// The call's end: after what it said last, where that was the goodbye it asked for, or else after the goodbye, which
+    /// it is given to say at once, in a second of silence (nobody waits on the line for the second they are in to pass).
+    async fn part(&mut self) {
         if self.turn || self.line.is_some() || !self.given.is_empty() {
             return;
         }
-        let Some((said, _)) = self.said_last.as_ref().filter(|(_, at)| at.elapsed() < PARTED_WITHIN) else { return };
-        if !self.waiting.front().is_some_and(|(job, _)| job.then_hangup.is_some() && parted(said, &job.text)) {
+        let Some(goodbye) = self.waiting.front().filter(|(job, _)| job.then_hangup.is_some()).map(|(job, _)| &job.text) else { return };
+        if !self.said_last.as_ref().is_some_and(|(said, at)| at.elapsed() < PARTED_WITHIN && parted(said, goodbye)) {
+            if !self.stage.caller.busy() {
+                self.give(vec![0; SECOND]);
+            }
             return;
         }
         let Some((job, _)) = self.waiting.pop_front() else { return };
@@ -570,8 +586,9 @@ impl Holding {
                 if self.open.is_some() && self.starts.is_none() {
                     self.play(&samples).await;
                 } else if !samples.is_empty() {
+                    let lasts = Duration::from_millis(samples.len() as u64 * 1000 / WIRE_RATE as u64);
                     self.held.extend(samples);
-                    self.starts.get_or_insert_with(|| Instant::now() + CUSHION);
+                    self.starts.get_or_insert_with(|| Instant::now() + Duration::from_secs(1).saturating_sub(lasts) + CUSHION);
                 }
             }
             "turn_end" => self.said_it().await,

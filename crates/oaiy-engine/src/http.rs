@@ -495,6 +495,11 @@ impl<'a> Stream<'a> {
         self.w.flush()
     }
 
+    /// The client's connection, to look at whether it is still there.
+    pub fn client(&self) -> &TcpStream {
+        self.w
+    }
+
     pub fn finish(self) -> io::Result<()> {
         self.w.write_all(b"0\r\n\r\n")?;
         self.w.flush()

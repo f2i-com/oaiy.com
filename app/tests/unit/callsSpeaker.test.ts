@@ -84,6 +84,9 @@ describe('a call held by a model that hears and speaks itself', () => {
     const { instructions, tools } = w.briefs[0];
     for (const part of ['You hear the caller and talk to them yourself', 'Never quote a price for hedges.', 'We mow lawns.', 'Jane Smith', 'Prefers mornings', 'Be brief.', GREETING]) expect(instructions).toContain(part);
     expect(instructions).not.toMatch(/transcribed from speech|Everything you write is spoken/);
+    // What the owner says comes last, after the prices and times of the note, and once.
+    expect(instructions).toMatch(/They come before everything above, the services and prices too:\nNever quote a price for hedges\.$/);
+    expect(instructions.match(/The instructions of the person you work for/g)).toHaveLength(1);
     const names = tools.map((t) => t.function.name);
     expect(names).toEqual(expect.arrayContaining(['end_call', 'request_appointment', 'lookup_business_data', 'read_file']));
     expect(tools.every((t) => t.type === 'function')).toBe(true);

@@ -712,8 +712,17 @@ export function callInstructions(instructions: string, calendar = false, identit
     'Never repeat something you have already said on this call. When the caller says goodbye or is done, call end_call with a short goodbye, and write nothing else: its goodbye is the one thing said (words written in that reply are said as the goodbye instead), and nothing written after end_call is ever said.',
     'When you know their name, use it now and then, as a receptionist who remembers them would.',
     bookingInstructions ? '' : ownerInstructions(features),
-    `The instructions of the person you work for, for calls:\n${instructions.trim() || '(none)'}`,
+    speaks ? '' : `The instructions of the person you work for, for calls:\n${instructions.trim() || '(none)'}`,
   ].filter(Boolean).join('\n');
+}
+
+/**
+ * What a model that holds a call itself is told of it, `about` the call with its note, and the owner's `instructions`
+ * last: read before the note, a model of this size went by the note's price list ("never quote a price for hedges").
+ */
+export function speakerInstructions(about: string, instructions: string): string {
+  const owner = instructions.trim();
+  return about + (owner ? `\n\nThe instructions of the person you work for, for calls. They come before everything above, the services and prices too:\n${owner}` : '');
 }
 
 /**
@@ -2500,7 +2509,8 @@ export class Sessions {
     if (!model || !desktop || !callId) return false;
     const taken = !session.booking;
     const calendar = this.calendarOn() && !requestOnlyBookings(session.brief);
-    const instructions = `${this.directed(callInstructions(this.settings().callInstructions, calendar, this.identity(), this.features, '', null, true))}\n\n${note}`;
+    const about = `${this.directed(callInstructions('', calendar, this.identity(), this.features, '', null, true))}\n\n${note}`;
+    const instructions = speakerInstructions(about, this.settings().callInstructions);
     try {
       // (nothing to go by: it is not to hold this one, and the call goes on at once)
       await desktop.converse(callId, taken ? { instructions, tools: session.agent.toolSpecs.map((t) => ({ type: 'function', function: t })) } : { instructions: '', tools: [] });

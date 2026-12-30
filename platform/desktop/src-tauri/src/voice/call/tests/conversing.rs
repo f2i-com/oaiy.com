@@ -425,3 +425,96 @@ async fn once_the_owner_takes_the_call_it_says_only_that_they_are_being_connecte
     assert_eq!(said.first().map(String::as_str), Some(transfer::CONNECTING_LINE), "{said:?}");
     assert!(said.iter().all(|t| t.contains("connecting") || t == transfer::CONNECTING_LINE), "{said:?}");
 }
+
+/// A whole call with the real model, in real time: `OAIY_OMNI_CALL` names a JSON file of `{at, instructions, tools,
+/// greeting, answers: {tool: text}, sound}`, `at` the engines' `/v1/omni/sessions` and `sound` the caller, 16 kHz WAV.
+/// What each side does is printed, and what the caller hears is written beside the file. Nothing here is checked but
+/// that the model takes the call and the phone is hung up.
+#[tokio::test]
+async fn the_real_model_holds_a_call() {
+    let Ok(path) = std::env::var("OAIY_OMNI_CALL") else { return };
+    let plan: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let text = |key: &str| plan[key].as_str().unwrap().to_string();
+    let speech = SpeechServer::new();
+    let at = speech.serve().await;
+    let engines = Engines::at(&at, &at).conversing(converse::Speaker::at("minicpm-o", &text("at"), true).unwrap());
+    let hub = VoiceHub::new(engines.clone(), |_| None);
+    hub.set_page_answers(true);
+    let mut h = Aokie::open_on(hub, speech, at, format!("call_{}", next_item("real")), json!({"greeting": plan["greeting"]}), engines).await;
+    h.begin(json!({"greetingDelayMs": 0}));
+    h.event("call.started", secs(3)).await.expect("the call began");
+    let asked = Instant::now();
+    let (reply, taken) = oneshot::channel();
+    let brief = converse::Brief { instructions: text("instructions"), tools: plan["tools"].clone(), temperature: None };
+    assert!(h.hub.command(&h.call).unwrap().send(CallCommand::Converse { brief, reply }).is_ok());
+    // (the caller is on the line meanwhile)
+    let wav = std::fs::read(text("sound")).unwrap();
+    let caller = crate::voice::audio::Resampler::new(16_000, WIRE_RATE).process(&audio::samples(&wav[44..]));
+    let began = h.caller_live(caller);
+    taken.await.unwrap().expect("it takes the call");
+    eprintln!("it took the call in {:.2} s", asked.elapsed().as_secs_f64());
+    let at = |t: Instant| t.saturating_duration_since(began).as_secs_f64();
+    let mut heard: Vec<i16> = Vec::new();
+    let ended = loop {
+        if began.elapsed() > secs(90) {
+            break false;
+        }
+        tokio::select! {
+            e = h.events.recv() => {
+                let Ok(e) = e else { continue };
+                eprintln!("{:6.2}  {}", at(Instant::now()), e);
+                if e["type"] != "call.tool" {
+                    continue;
+                }
+                let (hub, call, id, name) = (h.hub.clone(), h.call.clone(), e["id"].as_str().unwrap().to_string(), e["name"].as_str().unwrap().to_string());
+                let content = plan["answers"][&name].as_str().unwrap_or("There is nothing about that.").to_string();
+                let goodbye = e["arguments"]["goodbye"].as_str().unwrap_or("").to_string();
+                tokio::spawn(async move {
+                    if name == "end_call" {
+                        let (reply, done) = oneshot::channel();
+                        let _ = hub.command(&call).unwrap().send(CallCommand::Finish { goodbye, reply });
+                        let _ = done.await;
+                    }
+                    let (reply, done) = oneshot::channel();
+                    if let Some(to) = hub.command(&call) {
+                        let _ = to.send(CallCommand::Told { results: vec![(id, content)], notes: vec![], reply });
+                        let _ = done.await;
+                    }
+                });
+            }
+            Some((when, m)) = h.from_desktop.recv() => match m {
+                Message::Binary(b) => {
+                    // (an item plays as it comes, or after what is still playing)
+                    let from = (at(when) * f64::from(WIRE_RATE)) as usize;
+                    if heard.len() < from {
+                        heard.resize(from, 0);
+                    }
+                    heard.extend(audio::samples(&b));
+                }
+                Message::Text(t) => {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    eprintln!("{:6.2}  phone: {}", at(when), v);
+                    if v["type"] == "formlogic.realtime.tool_call" {
+                        h.send(json!({"type": "formlogic.realtime.tool_result", "toolCallId": v["toolCallId"], "ok": true, "output": {"accepted": true}}));
+                    }
+                    if v["type"] == "formlogic.realtime.hangup_requested" {
+                        break true;
+                    }
+                }
+                _ => {}
+            },
+        }
+    };
+    let (rate, bytes) = (WIRE_RATE as u32, audio::bytes(&heard));
+    let mut out = Vec::new();
+    out.extend(b"RIFF");
+    out.extend((36 + bytes.len() as u32).to_le_bytes());
+    out.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    out.extend(rate.to_le_bytes());
+    out.extend((2 * rate).to_le_bytes());
+    out.extend(b"\x02\0\x10\0data");
+    out.extend((bytes.len() as u32).to_le_bytes());
+    out.extend(bytes);
+    std::fs::write(format!("{path}.wav"), out).unwrap();
+    assert!(ended, "the call went on for a minute and a half");
+}
