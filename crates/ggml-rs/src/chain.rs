@@ -839,6 +839,17 @@ pub trait ChainRecorder {
         let _ = (qkv, rel_h, rel_w, out, batch, h, w, heads, head_dim, scale);
         unimplemented!("SAM relative-position attention on this device")
     }
+    /// Attention that knows how far apart two rows are (Transformer-XL's, a speech conformer's): each of `rows` queries
+    /// (`q`, `[rows, heads, head_dim]`) over all `kv_len` positions of `kv` (rows of every head's key, then every head's
+    /// value; 1,024 at most), the queries the last of those positions. The softmax is over
+    /// `scale ((q + a) . k + (q + b) . place)`: `biases` holds each head's `a`, then each head's `b` (`[2, heads,
+    /// head_dim]`), and `places` a row for each distance, a head's together (`[heads, distances, head_dim]`), from
+    /// `farthest` rows back down to the last key the first query sees ahead of itself. `out` `[rows, heads, head_dim]`.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_relative_rows(&mut self, q: &DeviceVec, kv: &DeviceVec, places: &DeviceVec, biases: &DeviceVec, out: &DeviceVec, rows: usize, heads: usize, head_dim: usize, kv_len: usize, farthest: usize, scale: f32) {
+        let _ = (q, kv, places, biases, out, rows, heads, head_dim, kv_len, farthest, scale);
+        unimplemented!("attention by distance on this device")
+    }
     /// [`Self::attention_rows`] with no causal mask: each of `rows` queries over all `kv_len` positions of `kv` (a
     /// diffusion transformer's image tokens over a text prefix's and their own, or a video's over a text's: fewer
     /// positions than queries); `out` [`DeviceChain::attention_rows_full_out_len`] long.
@@ -1134,6 +1145,11 @@ pub trait ChainRecorder {
     fn snake_rows(&mut self, x: &DeviceVec, alpha: &DeviceVec, rows: usize, c: usize) {
         let _ = (x, alpha, rows, c);
         unimplemented!("Snake on this device")
+    }
+    /// Mish of `len` values, in place: `x tanh(ln(1 + e^x))`.
+    fn mish_in_place(&mut self, x: &DeviceVec, len: usize) {
+        let _ = (x, len);
+        unimplemented!("Mish on this device")
     }
     /// `tanh` of `len` values, in place.
     fn tanh_in_place(&mut self, x: &DeviceVec, len: usize) {

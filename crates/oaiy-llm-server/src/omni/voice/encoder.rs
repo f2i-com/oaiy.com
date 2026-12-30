@@ -91,7 +91,7 @@ impl Memory {
     }
 }
 
-const LEAK: f32 = 0.01;
+pub(super) const LEAK: f32 = 0.01;
 
 impl Encoder {
     /// The network, and a turn's memory as the default voice's prompt left it.

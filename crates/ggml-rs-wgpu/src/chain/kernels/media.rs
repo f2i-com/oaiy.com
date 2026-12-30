@@ -762,6 +762,82 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
+/// Mish in place ([`ChainRecorder::mish_in_place`]): a thread a value, its `tanh(ln(1 + e^x))` as the quotient it is.
+/// `p[0]`: the values.
+pub(in crate::chain) const MISH_IN_PLACE: &str = r#"
+@group(0) @binding(6) var<storage, read_write> x: array<f32>;
+@group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x + id.y * 16776960u;
+    if (i >= p[0].x) { return; }
+    let v = x[i];
+    let e = exp(min(v, 20.0));
+    let g = e * (e + 2.0);
+    x[i] = v * (g / (g + 2.0));
+}
+"#;
+
+/// Attention by distance ([`ChainRecorder::attention_relative_rows`]): a workgroup a query's head. Its 64 threads share
+/// the positions out, find the largest score and the weights' sum in two steps each, and then each sums the values of its
+/// own share of the head. `p[0]`: the queries, the heads, a head's width, the positions; `p[1]`: the distances, the
+/// farthest, the scale's bits.
+pub(in crate::chain) const ATTENTION_RELATIVE_ROWS: &str = r#"
+@group(0) @binding(0) var<storage, read> q: array<f32>;
+@group(0) @binding(1) var<storage, read> kv: array<f32>;
+@group(0) @binding(2) var<storage, read> places: array<f32>;
+@group(0) @binding(3) var<storage, read> biases: array<f32>;
+@group(0) @binding(6) var<storage, read_write> out: array<f32>;
+@group(0) @binding(8) var<uniform> p: array<vec4<u32>, 2>;
+
+var<workgroup> weights: array<f32, 1024>;
+var<workgroup> shares: array<f32, 64>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) me: u32) {
+    let h = group.x;
+    let row = group.y;
+    let dim = p[0].z;
+    let width = p[0].y * dim;
+    let n = p[0].w;
+    let query = row * width + h * dim;
+    // key `j` lies `n - rows + row - j` rows back
+    let place = (h * p[1].x + p[1].y - (n - p[0].x + row)) * dim;
+    var most = -3.4e38;
+    for (var j = me; j < n; j += 64u) {
+        let key = j * 2u * width + h * dim;
+        var s = 0.0;
+        for (var i = 0u; i < dim; i++) {
+            let v = q[query + i];
+            s += (v + biases[h * dim + i]) * kv[key + i] + (v + biases[width + h * dim + i]) * places[place + j * dim + i];
+        }
+        s *= bitcast<f32>(p[1].z);
+        weights[j] = s;
+        most = max(most, s);
+    }
+    shares[me] = most;
+    workgroupBarrier();
+    for (var i = 0u; i < 64u; i++) { most = max(most, shares[i]); }
+    workgroupBarrier();
+    var sum = 0.0;
+    for (var j = me; j < n; j += 64u) {
+        let e = exp(weights[j] - most);
+        weights[j] = e;
+        sum += e;
+    }
+    shares[me] = sum;
+    workgroupBarrier();
+    sum = 0.0;
+    for (var i = 0u; i < 64u; i++) { sum += shares[i]; }
+    for (var i = me; i < dim; i += 64u) {
+        var y = 0.0;
+        for (var j = 0u; j < n; j++) { y += weights[j] * kv[(j * 2u + 1u) * width + h * dim + i]; }
+        out[query + i] = y / sum;
+    }
+}
+"#;
+
 /// `tanh` in place ([`ChainRecorder::tanh_in_place`]): a thread a value. `p[0]`: the values.
 pub(in crate::chain) const TANH_IN_PLACE: &str = r#"
 @group(0) @binding(6) var<storage, read_write> x: array<f32>;

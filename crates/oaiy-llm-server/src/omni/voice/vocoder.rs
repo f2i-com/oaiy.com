@@ -24,7 +24,7 @@ const STRIDES: [usize; 3] = [15, 3, 1];
 const PITCH_AHEAD: usize = 3;
 const PITCH_BEHIND: usize = 8;
 const AHEAD: usize = 5;
-const LAST_LEAK: f32 = 0.01;
+pub(super) const LAST_LEAK: f32 = 0.01;
 
 /// `x + conv2(snake(conv1(snake(x))))`, three times over, the first convolution ever more spread.
 pub(super) struct Residual {
@@ -95,7 +95,7 @@ pub(super) struct Window {
     pub last: bool,
     /// The spectrum rows the sound is made of, and the samples of it (from the window's first).
     pub wanted: std::ops::Range<usize>,
-    samples: std::ops::Range<usize>,
+    pub samples: std::ops::Range<usize>,
 }
 
 /// Where each scale has to begin for its last rows to be right (rows of its own rate, from the window's first).
@@ -220,6 +220,23 @@ impl Vocoder {
         // (the first two rows of a window's spectrum are made with samples before the window)
         this.behind = far - starts.mel.min((spectrum - 2) / FINE);
         Ok(this)
+    }
+
+    /// The most rows a window has: those it looks back over, a chunk's, and those that waited for them.
+    pub fn most_rows(&self) -> usize {
+        self.behind + super::ROWS * (super::CHUNK + super::LOOKAHEAD) + AHEAD + PITCH_AHEAD
+    }
+
+    /// Without the network's weights: for the host's share where a device has the network.
+    pub fn without_network(mut self) -> Self {
+        let parts = |r: &mut Residual| r.parts.iter_mut().for_each(|p| (p.conv1.w, p.conv2.w) = (Vec::new(), Vec::new()));
+        for scale in &mut self.scales {
+            (scale.up.w, scale.down.w) = (Vec::new(), Vec::new());
+            parts(&mut scale.source);
+            scale.branches.iter_mut().for_each(parts);
+        }
+        (self.enter.w, self.leave.w) = (Vec::new(), Vec::new());
+        self
     }
 
     /// Where the scales begin for the spectrum rows from `wanted` on.

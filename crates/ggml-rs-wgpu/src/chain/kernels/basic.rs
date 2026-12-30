@@ -1033,6 +1033,19 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
+/// [`GELU`] without a tanh: `x (1 + tanh(u)) / 2` is `x / (1 + e^(-2u))`.
+pub(in crate::chain) const GELU_LOGISTIC: &str = r#"
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x + id.y * 16776960u;
+    if (i < p[0].x) {
+        let g = x[i];
+        let inner = 0.7978845608028654 * (g + 0.044715 * g * g * g);
+        y[i] = g / (1.0 + exp(clamp(-2.0 * inner, -80.0, 80.0)));
+    }
+}
+"#;
+
 /// `y[i] = w[i] * sigmoid(x[i])` for `i < p[0].x` (`w` the values, `x` the gate), as the CPU's mul_sigmoid.
 pub(in crate::chain) const MUL_SIGMOID: &str = r#"
 @compute @workgroup_size(256)

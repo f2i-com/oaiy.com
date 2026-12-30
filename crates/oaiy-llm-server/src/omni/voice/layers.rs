@@ -13,13 +13,15 @@ use rayon::prelude::*;
 pub(super) struct File {
     file: GgufFile,
     name: String,
+    pub bytes: u64,
 }
 
 impl File {
     pub fn open(folder: &Path, name: &str) -> Result<Self, String> {
         let path = folder.join(name);
         let file = GgufFile::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(Self { file, name: name.to_string() })
+        let bytes = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?.len();
+        Ok(Self { file, name: name.to_string(), bytes })
     }
 
     /// A tensor's shape, slowest dimension first.
@@ -151,7 +153,6 @@ pub(super) struct Conv {
 
 impl Conv {
     /// The weights as `[cout, cin, k]`, the file's order and the one a device's convolutions take.
-    #[cfg(test)]
     pub fn file_order(&self) -> Vec<f32> {
         let mut out = vec![0.0f32; self.w.len()];
         out.par_chunks_mut(self.k * self.cin).zip(self.w.par_chunks(self.k * self.cin)).for_each(|(to, from)| {

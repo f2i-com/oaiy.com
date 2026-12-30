@@ -3,12 +3,15 @@
 //! Three networks, one after another, all of them streaming: an upsampling conformer ([`encoder`]), a flow-matching
 //! diffusion transformer that makes a mel spectrogram in five steps ([`flow`]), and a causal HiFT vocoder ([`vocoder`]).
 //! They are read in place from the publisher's `token2wav-gguf` folder, whose `prompt_cache.gguf` is the default voice:
-//! the caches the networks have after hearing it, which every turn starts from.
+//! the caches the networks have after hearing it, which every turn starts from. They run on the CPU, or on the backend's
+//! device ([`chain`]).
 //!
 //! Ported from the publisher's MIT-licensed C++ (`tools/omni/token2wav` of the MiniCPM-o llama.cpp fork, its O5 path) and
 //! Python (`utils.py` of the model's repository, for when a turn's tokens are spoken); the design is CosyVoice's and
-//! Step-Audio's (Apache-2.0).
+//! Step-Audio's (Apache-2.0). One thing of theirs is left to the caller: they put silence before a turn's first sound
+//! (0.16 s in the C++; as much as fills a second in the Python).
 
+mod chain;
 mod encoder;
 mod flow;
 mod layers;
@@ -51,9 +54,11 @@ const SEED: u64 = 21;
 pub struct Voice {
     networks: Networks,
     vocoder: vocoder::Vocoder,
+    vocabulary: usize,
 }
 
 enum Networks {
+    Device(Box<chain::Device>),
     Cpu { encoder: encoder::Encoder, flow: flow::Flow, start: (encoder::Memory, flow::Memory) },
 }
 
@@ -72,22 +77,32 @@ pub struct Speaking {
 }
 
 enum Turn {
+    Device(chain::Memory),
     Cpu { encoder: encoder::Memory, flow: flow::Memory },
 }
 
 impl Voice {
     /// The voice of `folder` (the publisher's `token2wav-gguf`: `encoder`, `flow_extra`, `flow_matching`, `causal_hift`
-    /// and `prompt_cache`, each a `.gguf`).
-    pub fn load(folder: &Path, _backend: Arc<dyn Backend>) -> Result<Self, String> {
+    /// and `prompt_cache`, each a `.gguf`), on `backend`'s device where it runs chains and has the room, else on the CPU
+    /// (always with `OAIY_NO_CHAIN` set).
+    pub fn load(folder: &Path, backend: Arc<dyn Backend>) -> Result<Self, String> {
         let open = |name: &str| File::open(folder, name);
         let (extra, prompt) = (open("flow_extra.gguf")?, open("prompt_cache.gguf")?);
-        let vocoder = vocoder::Vocoder::load(&open("causal_hift.gguf")?)?;
-        let (flow, flow_start) = flow::Flow::load(&open("flow_matching.gguf")?, &extra, &prompt)?;
+        let (hift, matching, conformer) = (open("causal_hift.gguf")?, open("flow_matching.gguf")?, open("encoder.gguf")?);
+        let vocoder = vocoder::Vocoder::load(&hift)?;
+        let (flow, flow_start) = flow::Flow::load(&matching, &extra, &prompt)?;
         if flow.mels != vocoder.mels {
             return Err(format!("the flow makes {} mels a row and the vocoder hears {}", flow.mels, vocoder.mels));
         }
-        let (encoder, encoder_start) = encoder::Encoder::load(&open("encoder.gguf")?, &extra, &prompt, flow.mels)?;
-        Ok(Self { networks: Networks::Cpu { encoder, flow, start: (encoder_start, flow_start) }, vocoder })
+        let (encoder, encoder_start) = encoder::Encoder::load(&conformer, &extra, &prompt, flow.mels)?;
+        let (vocabulary, start) = (encoder.vocabulary, (encoder_start, flow_start));
+        if std::env::var_os("OAIY_NO_CHAIN").is_none() {
+            let weights = hift.bytes + matching.bytes + conformer.bytes;
+            if let Some(device) = chain::Device::of(backend, &encoder, &flow, &start, &vocoder, weights) {
+                return Ok(Self { networks: Networks::Device(Box::new(device)), vocoder: vocoder.without_network(), vocabulary });
+            }
+        }
+        Ok(Self { networks: Networks::Cpu { encoder, flow, start }, vocoder, vocabulary })
     }
 
     /// Samples of sound a second.
@@ -97,12 +112,16 @@ impl Voice {
 
     /// Tokens the talker can say: `0..vocabulary()`.
     pub fn vocabulary(&self) -> usize {
-        match &self.networks {
-            Networks::Cpu { encoder, .. } => encoder.vocabulary,
-        }
+        self.vocabulary
     }
 
-    /// A new spoken turn, in the default voice.
+    /// Whether the networks run on a device, or on the CPU.
+    pub fn on_device(&self) -> bool {
+        matches!(self.networks, Networks::Device(_))
+    }
+
+    /// A new spoken turn, in the default voice. On a device turns share one memory of some 300 MB, one after another: two
+    /// spoken at once have two while both last.
     pub fn turn(&self) -> Speaking {
         self.turn_with(SEED)
     }
@@ -110,6 +129,7 @@ impl Voice {
     /// [`Self::turn`] with other noise: the same words, said a little differently.
     pub fn turn_with(&self, seed: u64) -> Speaking {
         let networks = match &self.networks {
+            Networks::Device(device) => Turn::Device(device.turn()),
             Networks::Cpu { start: (encoder, flow), .. } => Turn::Cpu { encoder: encoder.clone(), flow: flow.clone() },
         };
         Speaking {
@@ -168,9 +188,11 @@ impl Speaking {
         if rows > 0 {
             let noise = noise::normal(self.seed, Stream::Flow, self.rows * mels as u64, rows * mels);
             mel = match (&voice.networks, &mut self.networks) {
+                (Networks::Device(device), Turn::Device(memory)) => device.mel(tokens, last, &noise, memory)?,
                 (Networks::Cpu { encoder, flow, .. }, Turn::Cpu { encoder: heard, flow: kept }) => {
                     flow.run(&encoder.run(tokens, last, heard), noise, kept)
                 }
+                _ => return Err("the turn is another voice's".into()),
             };
             if self.rows == 0 {
                 flatten(&mut mel, mels);
@@ -181,6 +203,7 @@ impl Speaking {
         let breath = move |from: u64, len: usize| noise::even(seed, Stream::Breath, from, len);
         let Some(window) = voice.vocoder.listen(&mel, last, &breath, &mut self.vocoder) else { return Ok(Vec::new()) };
         let spectrum = match &voice.networks {
+            Networks::Device(device) => device.network(&voice.vocoder, &window)?,
             Networks::Cpu { .. } => voice.vocoder.network(&window),
         };
         let mut sound = voice.vocoder.sound(&window, &spectrum);
