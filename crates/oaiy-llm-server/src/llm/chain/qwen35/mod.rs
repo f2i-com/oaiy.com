@@ -1439,18 +1439,26 @@ pub(crate) struct Qwen35Run<'a> {
     taps: Vec<Tapped>,
     /// Its rows read back as halves (the cache held as halves alone).
     halves: bool,
+    /// Whether its last row's hidden state is read too, after the logits ([`Qwen35Chain::forward_hidden`]).
+    hidden: bool,
 }
 
 impl Qwen35Run<'_> {
     /// Waited for: each row's logits (a check's every row's, else the last's), its K and V rows into the host's
     /// cache, which the device's copy already holds.
     fn finish(self, backend: &dyn Backend, kv: &mut KvCache) -> Vec<Tensor> {
+        self.finish_hidden(backend, kv).0
+    }
+
+    /// [`Self::finish`], and the last row's hidden state where the run reads it (empty where not).
+    fn finish_hidden(self, backend: &dyn Backend, kv: &mut KvCache) -> (Vec<Tensor>, Vec<f32>) {
         let mut got = self.rec.finish().into_iter();
         if let Some((pool, set)) = self.set {
             pool.lock().unwrap_or_else(|p| p.into_inner()).push(set);
         }
         let logits = got.next().expect("the logits");
         let logits: Vec<Tensor> = logits.chunks_exact(self.vocab).map(|l| Tensor::from_vec(l.to_vec(), vec![1, self.vocab])).collect();
+        let hidden = if self.hidden { got.next().expect("the hidden state") } else { Vec::new() };
         let len = kv.len;
         kv.len = self.past;
         for (&l, rows) in self.layers.iter().zip(got) {
@@ -1459,7 +1467,7 @@ impl Qwen35Run<'_> {
         }
         kv.len = len;
         kv.dirty_from = usize::MAX;
-        logits
+        (logits, hidden)
     }
 }
 
@@ -1813,6 +1821,24 @@ impl Qwen35Chain {
         out
     }
 
+    /// [`Self::forward`], and the last row's hidden state after the output norm (`d` values): what a model that speaks
+    /// its own words gives its speech decoder with each of them ([`crate::omni`]). Text at the positions that follow.
+    pub(crate) fn forward_hidden(&self, m: &Qwen35Model, embeds: &Tensor, rows: usize, kv: &mut KvCache) -> Option<(Tensor, Vec<f32>)> {
+        if std::env::var_os("OAIY_NO_CHAIN").is_some() || rows == 0 || embeds.is_device() || embeds.numel() != rows * m.config.embedding_dim {
+            return None;
+        }
+        let st = self.state(m)?;
+        let chain = m.backend.chain()?;
+        let d = st.dims.d;
+        // (the rows before the last chunk's as any run's are: only the last row's state is wanted)
+        let (at, t) = *self.chunks(chain, &st.dims, kv.len, rows).last()?;
+        if at > 0 {
+            self.forward_with(m, &Tensor::from_vec(embeds.data()[..at * d].to_vec(), vec![at, d]), at, kv, &[])?;
+        }
+        let (mut logits, hidden) = self.run_begin(m, st, chain, &embeds.data()[at * d..], t, kv, false, &[], true).finish_hidden(&*m.backend, kv);
+        Some((logits.pop()?, hidden))
+    }
+
     /// The RoPE table of `rows` rows after `past`: at the positions a run was given ([`Self::forward_positions`]),
     /// else at `past..past + rows`.
     fn table(&self, theta: f32, rot: usize, past: usize, rows: usize) -> Vec<f32> {
@@ -1932,7 +1958,7 @@ impl Qwen35Chain {
             said(format!("rows {at}..{} at {}: recording", at + t, kv.len), &mut log);
             // (the states this chunk keeps: by its own rows)
             let local: Vec<usize> = taps.iter().filter(|&&p| p > at && p <= at + t).map(|&p| p - at).collect();
-            let mut run = self.run_begin(m, st, chain, &emb[at * s.d..(at + t) * s.d], t, kv, false, &local);
+            let mut run = self.run_begin(m, st, chain, &emb[at * s.d..(at + t) * s.d], t, kv, false, &local, false);
             tapped.append(&mut run.taps);
             said("recorded".to_string(), &mut log);
             if let Some(p) = pending.replace(run) {
@@ -1951,13 +1977,13 @@ impl Qwen35Chain {
     /// One submit of `t` rows: the last row's logits, or (a check) every row's.
     #[allow(clippy::too_many_arguments)]
     fn run(&self, m: &Qwen35Model, st: &State, chain: &dyn DeviceChain, emb: &[f32], t: usize, kv: &mut KvCache, checking: bool) -> Vec<Tensor> {
-        self.run_begin(m, st, chain, emb, t, kv, checking, &[]).finish(&*m.backend, kv)
+        self.run_begin(m, st, chain, emb, t, kv, checking, &[], false).finish(&*m.backend, kv)
     }
 
     /// [`Self::run`] up to its wait: its work gone to the GPU, `kv` committed (its rows the device's copy's; into
     /// the host's cache at the finish).
     #[allow(clippy::too_many_arguments)]
-    fn run_begin<'a>(&self, m: &Qwen35Model, st: &'a State, chain: &'a dyn DeviceChain, emb: &[f32], t: usize, kv: &mut KvCache, checking: bool, taps: &[usize]) -> Qwen35Run<'a> {
+    fn run_begin<'a>(&self, m: &Qwen35Model, st: &'a State, chain: &'a dyn DeviceChain, emb: &[f32], t: usize, kv: &mut KvCache, checking: bool, taps: &[usize], hidden: bool) -> Qwen35Run<'a> {
         let s = st.dims;
         let cfg = &m.config;
         let row = 2 * s.n_kv * s.hd;
@@ -2107,6 +2133,9 @@ impl Qwen35Chain {
             };
             W::of(&m.output).one(&mut *rec, last, &st.logits);
             rec.read(&st.logits);
+            if hidden {
+                rec.read_range(last, 0, s.d);
+            }
         }
         if !alone {
             for slot in 0..st.attention_layers.len() {
@@ -2134,7 +2163,7 @@ impl Qwen35Chain {
                 Tapped { at: past + tap.row, states, convs }
             })
             .collect();
-        Qwen35Run { rec, layers: if alone { Vec::new() } else { st.attention_layers.clone() }, past, t, vocab: s.vocab, set: set.map(|v| (&st.prompt_sets, v)), taps, halves: st.halves_only }
+        Qwen35Run { rec, layers: if alone { Vec::new() } else { st.attention_layers.clone() }, past, t, vocab: s.vocab, set: set.map(|v| (&st.prompt_sets, v)), taps, halves: st.halves_only, hidden: hidden && !checking }
     }
 }
 

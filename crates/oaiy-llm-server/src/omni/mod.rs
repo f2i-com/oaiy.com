@@ -5,4 +5,10 @@
 //! sound. Each is one of the publisher's GGUF files (a folder's `audio/` and `token2wav-gguf/`), read in place.
 
 pub mod hearing;
+pub(crate) mod protocol;
+pub(crate) mod sampling;
+pub(crate) mod session;
+pub mod talker;
+pub(crate) mod tokens;
 pub mod voice;
+pub(crate) mod wire;

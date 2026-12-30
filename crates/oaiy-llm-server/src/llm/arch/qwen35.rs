@@ -801,6 +801,20 @@ impl Qwen35Model {
         self.forward_embeds_host(embeds, seq, kv, multimodal)
     }
 
+    /// [`Self::forward_embeds`], and the last row's hidden state after the output norm (`embedding_dim` values, on the
+    /// host): what a speech decoder that speaks the model's words is given with each of them ([`crate::omni`]).
+    pub fn forward_embeds_hidden(&self, embeds: &Tensor, seq: usize, kv: &mut KvCache) -> Result<(Tensor, Vec<f32>)> {
+        if let Some(out) = self.chain.forward_hidden(self, embeds, seq, kv) {
+            return Ok(out);
+        }
+        let x = self.trunk_host(embeds, seq, kv, None)?;
+        let backend = &*self.backend;
+        let x = ops::rmsnorm(backend, &x, &self.output_norm, self.config.rms_eps);
+        let last = if seq > 1 { backend.slice_axis0_range(&x, seq - 1, 1) } else { x };
+        let logits = self.output.linear(backend, &last);
+        Ok((logits.to_host(), last.to_host().data().to_vec()))
+    }
+
     /// whether [`Self::forward_embeds_tapped`] can keep the states `taps` name from inside a run of
     /// `seq` rows after what `kv` holds ([`crate::llm::Qwen35Chain::can_tap`]).
     pub fn can_tap(&self, seq: usize, kv: &KvCache, taps: &[usize]) -> bool {

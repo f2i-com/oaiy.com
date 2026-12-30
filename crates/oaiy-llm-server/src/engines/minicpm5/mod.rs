@@ -363,6 +363,56 @@ fn parse_one_function<'a>(s: &'a str) -> Result<((String, Vec<(String, String)>)
     Ok(((name.to_owned(), params), rest))
 }
 
+/// The function `name` as `tools` declares it.
+fn declared<'t>(name: &str, tools: &'t [Json]) -> Result<&'t Json, String> {
+    tools
+        .iter()
+        .filter_map(|t| t.get("function"))
+        .find(|f| f.get("name").and_then(Json::as_str) == Some(name))
+        .ok_or_else(|| format!("unknown tool {name}: MiniCPM5 called an undeclared function"))
+}
+
+/// A parameter's written `value` as its declaration `prop` types it: whether it is a string, and its text (JSON where it
+/// is not).
+fn by_schema(prop: Option<&Json>, key: &str, value: String) -> Result<(bool, String), String> {
+    let (accepts_string, accepts_null, accepts_bool) = schema_value_kinds(prop);
+    let trimmed = value.trim();
+    Ok(if accepts_null && trimmed == "null" {
+        (false, "null".to_owned())
+    } else if accepts_string {
+        (true, value)
+    } else if accepts_bool && (trimmed == "True" || trimmed == "False") {
+        (false, if trimmed == "True" { "true" } else { "false" }.to_owned())
+    } else if prop.is_none() || schema_untyped(prop) {
+        match Json::parse(trimmed.as_bytes()) {
+            Ok(parsed) => (false, parsed.to_json()),
+            Err(_) => (true, value),
+        }
+    } else {
+        (false, Json::parse(trimmed.as_bytes()).map_err(|e| format!("invalid JSON parameter {key}: {e}"))?.to_json())
+    })
+}
+
+/// One call as the model writes it, `<function name="..."><param name="...">...</param></function>` and nothing else: its
+/// function and its arguments, typed as `tools` declares them. For a model whose calls come in a slot of their own
+/// ([`crate::omni`]) rather than in a reply's text.
+pub(crate) fn one_call(wire: &str, tools: &[Json]) -> Result<(String, Json), String> {
+    let ((name, params), rest) = parse_one_function(wire.trim())?;
+    if !rest.trim().is_empty() {
+        return Err("text after the tool call's </function>".into());
+    }
+    let props = declared(&name, tools)?.get("parameters").and_then(|p| p.get("properties"));
+    let mut args: Vec<(String, Json)> = Vec::with_capacity(params.len());
+    for (key, value) in params {
+        if args.iter().any(|(k, _)| *k == key) {
+            return Err(format!("duplicate parameter `{key}` in `{name}`"));
+        }
+        let (is_string, raw) = by_schema(props.and_then(|p| p.get(&key)), &key, value)?;
+        args.push((key, if is_string { Json::Str(raw) } else { Json::parse(raw.as_bytes()).map_err(|e| e.to_string())? }));
+    }
+    Ok((name, Json::Obj(args)))
+}
+
 /// Find the next `<function` call opener in `tail` (followed by whitespace or end-of-string so truncated
 /// `<function` is caught, while literal prose `<function>` without attributes is left alone).
 fn find_function_open(tail: &str) -> Option<usize> {
@@ -474,11 +524,7 @@ pub(crate) fn normalize_in(text: &str, tools: &[Json], started_in_thought: bool)
         if name.contains(DSML) {
             return Err("unexpected DSML in MiniCPM5 output".into());
         }
-        let schema = tools
-            .iter()
-            .filter_map(|t| t.get("function"))
-            .find(|f| f.get("name").and_then(Json::as_str) == Some(name.as_str()))
-            .ok_or_else(|| format!("unknown tool {name}: MiniCPM5 called an undeclared function"))?;
+        let schema = declared(&name, tools)?;
         out.push_str(&format!("<{DSML} invoke name=\"{name}\">"));
         let mut seen = BTreeSet::new();
         for (key, value) in args {
@@ -490,27 +536,7 @@ pub(crate) fn normalize_in(text: &str, tools: &[Json], started_in_thought: bool)
                 .get("parameters")
                 .and_then(|p| p.get("properties"))
                 .and_then(|p| p.get(&key));
-            let (accepts_string, accepts_null, accepts_bool) = schema_value_kinds(prop);
-            let trimmed = value.trim();
-            let (is_string, raw) = if accepts_null && trimmed == "null" {
-                (false, "null".to_owned())
-            } else if accepts_string {
-                (true, value)
-            } else if accepts_bool && (trimmed == "True" || trimmed == "False") {
-                (false, if trimmed == "True" { "true" } else { "false" }.to_owned())
-            } else if prop.is_none() || schema_untyped(prop) {
-                match Json::parse(trimmed.as_bytes()) {
-                    Ok(parsed) => (false, parsed.to_json()),
-                    Err(_) => (true, value),
-                }
-            } else {
-                (
-                    false,
-                    Json::parse(trimmed.as_bytes())
-                        .map_err(|e| format!("invalid JSON parameter {key}: {e}"))?
-                        .to_json(),
-                )
-            };
+            let (is_string, raw) = by_schema(prop, &key, value)?;
             if key.contains(DSML) || raw.contains(DSML) {
                 return Err("unexpected DSML in MiniCPM5 output".into());
             }
