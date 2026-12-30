@@ -86,7 +86,7 @@ fn a_diffusion_transformers_ops_are_the_hosts() {
             }
         }
     }
-    let x: Vec<f32> = (0..1000).map(|_| r() * 6.0).collect();
+    let x: Vec<f32> = (0..1000).map(|_| r() * 20.0).collect();
     let (xd, yd) = (b.vec(1000), b.vec(1000));
     DeviceChain::upload(&b, &xd, &x);
     let mut rec = b.begin();
@@ -1454,5 +1454,65 @@ fn vidu_fused_dit_and_causal_conv3d_match_reference() {
                 assert!((g - want).abs() <= 1.5e-2 * (1.0 + want.abs()), "q4_0_sg ({t},{row}): {g} vs {want}");
             }
         }
+    }
+}
+
+/// Mish and an attention by distance as the host computes them, for heads narrower and wider than the kernel's 64
+/// threads, more places made than a run needs, and queries that are all of the positions or the last few.
+#[test]
+fn mish_and_attention_by_distance_are_the_hosts() {
+    let Ok(b) = WgpuBackend::new(Some(1 << 30)) else { return };
+    let mut r = rng(505);
+    let x: Vec<f32> = (0..600).map(|_| r() * 30.0).collect();
+    let xd = b.vec(x.len());
+    DeviceChain::upload(&b, &xd, &x);
+    let mut rec = b.begin();
+    rec.mish_in_place(&xd, x.len());
+    rec.read(&xd);
+    for (got, &v) in rec.finish().pop().unwrap().iter().zip(&x) {
+        let want = v as f64 * (v as f64).exp().ln_1p().tanh();
+        assert!((*got as f64 - want).abs() <= 1e-5 * (1.0 + want.abs()), "mish({v}): {got} against {want}");
+    }
+    for (rows, kv_len, heads, dim) in [(5usize, 5usize, 2usize, 16usize), (3, 150, 3, 64), (7, 70, 1, 96)] {
+        let width = heads * dim;
+        // (two rows more behind, and one ahead, than the run needs)
+        let (farthest, distances) = (kv_len + 1, kv_len + 2 + rows);
+        let mut made = |n: usize| -> (Vec<f32>, DeviceVec) {
+            let v: Vec<f32> = (0..n).map(|_| r()).collect();
+            let d = b.vec(n);
+            DeviceChain::upload(&b, &d, &v);
+            (v, d)
+        };
+        let ((q, qd), (kv, kvd)) = (made(rows * width), made(kv_len * 2 * width));
+        let ((places, pd), (biases, bd)) = (made(distances * width), made(2 * width));
+        let out = b.vec(rows * width);
+        let scale = 1.0 / (dim as f32).sqrt();
+        let mut rec = b.begin();
+        rec.attention_relative_rows(&qd, &kvd, &pd, &bd, &out, rows, heads, dim, kv_len, farthest, scale);
+        rec.read(&out);
+        let got = rec.finish().pop().unwrap();
+        let mut want = vec![0.0f32; rows * width];
+        for row in 0..rows {
+            for h in 0..heads {
+                let score = |j: usize| -> f64 {
+                    let back = (kv_len - rows + row) as isize - j as isize;
+                    let place = (h * distances + (farthest as isize - back) as usize) * dim;
+                    let sum: f64 = (0..dim)
+                        .map(|i| {
+                            let v = q[row * width + h * dim + i] as f64;
+                            let to_key = (v + biases[h * dim + i] as f64) * kv[j * 2 * width + h * dim + i] as f64;
+                            to_key + (v + biases[width + h * dim + i] as f64) * places[place + i] as f64
+                        })
+                        .sum();
+                    (sum * scale as f64).exp()
+                };
+                let weights: Vec<f64> = (0..kv_len).map(score).collect();
+                let sum: f64 = weights.iter().sum();
+                for i in 0..dim {
+                    want[row * width + h * dim + i] = (0..kv_len).map(|j| weights[j] / sum * kv[(j * 2 + 1) * width + h * dim + i] as f64).sum::<f64>() as f32;
+                }
+            }
+        }
+        close(&got, &want, &format!("{rows} queries of {heads} heads of {dim} over {kv_len} by distance"));
     }
 }

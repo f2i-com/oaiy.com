@@ -902,6 +902,13 @@ impl ChainRecorder for Recorder<'_> {
         self.dispatch_wide("chain-snake-rows", SNAKE_ROWS, [buffer(alpha), &d, &d, &d, &d, &d, buffer(x), &drw], &[rows as u32, c as u32], grid(n.div_ceil(256)));
     }
 
+    fn mish_in_place(&mut self, x: &DeviceVec, len: usize) {
+        assert!(x.len >= len, "chain: Mish of {len}");
+        let (d, drw) = (self.gpu().dummy().clone(), self.gpu().dummy_rw().clone());
+        let n = len as u32;
+        self.dispatch_wide("chain-mish-in-place", MISH_IN_PLACE, [&d, &d, &d, &d, &d, &d, buffer(x), &drw], &[n], grid(n.div_ceil(256)));
+    }
+
     fn tanh_in_place(&mut self, x: &DeviceVec, len: usize) {
         assert!(x.len >= len, "chain: tanh of {len}");
         let (d, drw) = (self.gpu().dummy().clone(), self.gpu().dummy_rw().clone());
@@ -1044,7 +1051,9 @@ impl ChainRecorder for Recorder<'_> {
 
     fn gelu(&mut self, x: &DeviceVec, out: &DeviceVec, len: usize) {
         assert!(x.len >= len && out.len >= len, "chain: a GELU of {len}");
-        let pipeline = self.named("chain-gelu", GELU);
+        // (Windows' software adapter has a tanh for small values: -1.02 at -6.5, -1.5 at -15)
+        let software = self.backend.adapter().device_type == "Cpu";
+        let pipeline = if software { self.named("chain-gelu-logistic", GELU_LOGISTIC) } else { self.named("chain-gelu", GELU) };
         self.dispatch_kept(&pipeline, buffer(x), buffer(x), buffer(out), &[len as u32], grid((len as u32).div_ceil(256)));
     }
 
@@ -1106,6 +1115,18 @@ impl ChainRecorder for Recorder<'_> {
             );
             bh_start += chunk_bh;
         }
+    }
+
+    fn attention_relative_rows(&mut self, q: &DeviceVec, kv: &DeviceVec, places: &DeviceVec, biases: &DeviceVec, out: &DeviceVec, rows: usize, heads: usize, head_dim: usize, kv_len: usize, farthest: usize, scale: f32) {
+        let width = heads * head_dim;
+        assert!(width > 0 && rows > 0 && rows <= kv_len && kv_len <= 1024 && heads.max(rows) <= 65535, "chain: {rows} queries of {heads} heads over {kv_len} positions by distance");
+        let distances = places.len / width;
+        assert!(farthest + 1 >= kv_len && farthest + rows <= distances, "chain: {rows} queries over {kv_len} positions with places for {distances} distances from {farthest}");
+        assert!(q.len >= rows * width && kv.len >= kv_len * 2 * width && biases.len >= 2 * width && out.len >= rows * width, "chain: the buffers of an attention by distance");
+        let (d, drw) = (self.gpu().dummy().clone(), self.gpu().dummy_rw().clone());
+        let words = [rows as u32, heads as u32, head_dim as u32, kv_len as u32, distances as u32, farthest as u32, scale.to_bits()];
+        self.dispatch_wide("chain-attention-relative-rows", ATTENTION_RELATIVE_ROWS, [buffer(q), buffer(kv), buffer(places), buffer(biases), &d, &d, buffer(out), &drw], &words, (heads as u32, rows as u32, 1));
+        self.weigh(6.0 * (rows * kv_len) as f64 * width as f64);
     }
 
     fn attention_rows_full(&mut self, q: &DeviceVec, kv: &DeviceVec, out: &DeviceVec, rows: usize, n_h: usize, n_kv: usize, head_dim: usize, kv_len: usize, scale: f32) {

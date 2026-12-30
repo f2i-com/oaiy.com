@@ -66,6 +66,14 @@ fn the_first_words_are_the_publishers() {
     first_words_are_the_publishers(&voice, 2.4e-4);
 }
 
+/// (A server hands both from thread to thread.)
+#[test]
+fn a_voice_and_its_turns_go_between_threads() {
+    fn goes<T: Send + Sync>() {}
+    goes::<Voice>();
+    goes::<Speaking>();
+}
+
 #[test]
 fn what_cannot_be_spoken_is_an_error() {
     let empty = std::env::temp_dir().join(format!("oaiy-no-voice-{}", std::process::id()));
@@ -96,7 +104,7 @@ fn a_long_turn_does_not_grow() {
     let mut sizes = Vec::new();
     for _ in 0..7 {
         speaking.push(&voice, &[&WORDS[..], &WORDS[..], &[4218]].concat(), false).unwrap();
-        let Turn::Cpu { encoder, flow } = &speaking.networks;
+        let Turn::Cpu { encoder, flow } = &speaking.networks else { panic!("on a device") };
         sizes.push([encoder.size(), flow.iter().map(flow::Past::size).sum(), speaking.vocoder.size(), speaking.waiting.len()]);
     }
     assert_eq!(sizes[4], sizes[6], "{sizes:?}");
@@ -105,7 +113,7 @@ fn a_long_turn_does_not_grow() {
 #[test]
 fn each_stage_is_the_publishers() {
     let (Some(voice), Some(reference)) = (on_the_cpu(), reference()) else { return };
-    let Networks::Cpu { encoder, flow, start } = &voice.networks;
+    let Networks::Cpu { encoder, flow, start } = &voice.networks else { panic!("on a device") };
     let plan = std::fs::read_to_string(reference.join("turn/plan.txt")).unwrap();
     let out = reference.join("out-turn-exact");
     let speaker = apart(&flow.speaker, &values(out.join("spk80.f32")));
@@ -139,6 +147,23 @@ fn each_stage_is_the_publishers() {
     let far = [apart(&pitch, &want_pitch), apart(&source, &want_source), apart(&wave, &values(out.join("whole_wave.f32")))];
     println!("the pitch {:.1e}, the source {:.1e}, the wave of the same mel {:.1e}", far[0], far[1], far[2]);
     assert!(far.iter().all(|&f| f < 1e-3), "{far:?}");
+    // the whole turn's spectrograms of its program as published, chunk by chunk, to its sound
+    let out = reference.join("out-turn");
+    let (mut said, mut sound, mut want) = (vocoder::Memory::default(), Vec::new(), Vec::new());
+    let chunks = plan.lines().count() - 1;
+    for i in 0..chunks {
+        let mut mel = turned(&values(out.join(format!("mel_{i}.f32"))), mels);
+        if i == 0 {
+            flatten(&mut mel, mels);
+        }
+        let window = voice.vocoder.listen(&mel, i + 1 == chunks, &breath, &mut said).unwrap();
+        sound.extend(voice.vocoder.sound(&window, &voice.vocoder.network(&window)));
+        want.extend(values(out.join(format!("wave_{i}.f32"))));
+    }
+    dip(&mut sound, 0);
+    let far = apart(&sound, &want);
+    println!("the sound of its spectrograms, chunk by chunk: {far:.1e}");
+    assert!(far < 1e-2);
 }
 
 /// A turn pushed unit by unit: its sound, and how far it is from the publisher's.
@@ -168,4 +193,76 @@ fn whole_turns_are_the_publishers() {
         std::fs::write(reference.join(format!("{name}-cpu.f32")), sound.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
         assert!(far < 1e-2, "{name}: {far}");
     }
+}
+
+/// The voice on the GPU `OAIY_WEBGPU_ADAPTER` names (Windows' software adapter: "basic"); none, no such test.
+#[cfg(feature = "webgpu")]
+fn on_a_device() -> Option<Voice> {
+    std::env::var("OAIY_WEBGPU_ADAPTER").ok().filter(|name| !name.trim().is_empty())?;
+    let folder = folder()?;
+    let voice = Voice::load(&folder, Arc::new(ggml_rs_wgpu::WgpuBackend::new(Some(4 << 30)).unwrap())).unwrap();
+    assert!(voice.on_device());
+    Some(voice)
+}
+
+/// A turn on a device beside the same on the CPU, a chunk of so many tokens after another, the last one its end: each
+/// chunk's spectrogram, and the sound the device's vocoder and the CPU's make of one spectrogram.
+#[cfg(feature = "webgpu")]
+fn a_devices_chunks_are_the_cpus(there: &Voice, here: &Voice, counts: &[usize]) {
+    let (Networks::Device(device), Networks::Cpu { encoder, flow, start }) = (&there.networks, &here.networks) else { panic!("a voice where it should not be") };
+    let (mut memory, (mut heard, mut kept), mut said) = (device.turn(), start.clone(), vocoder::Memory::default());
+    let mut at = 0;
+    for (i, &count) in counts.iter().enumerate() {
+        let last = i + 1 == counts.len();
+        let tokens: Vec<u32> = WORDS.iter().cycle().skip(at % 7).take(count).copied().collect();
+        let rows = ROWS * (count - if last { 0 } else { LOOKAHEAD });
+        let noise = noise::normal(SEED, Stream::Flow, (at * flow.mels) as u64, rows * flow.mels);
+        at += rows;
+        let from = Instant::now();
+        let mel = device.mel(&tokens, last, &noise, &mut memory).unwrap();
+        let spent = from.elapsed().as_secs_f64();
+        let want = flow.run(&encoder.run(&tokens, last, &mut heard), noise, &mut kept);
+        let far = apart(&mel, &want);
+        let breath = |from: u64, len: usize| noise::even(SEED, Stream::Breath, from, len);
+        let Some(window) = here.vocoder.listen(&want, last, &breath, &mut said) else { continue };
+        let from = Instant::now();
+        let spectrum = device.network(&there.vocoder, &window).unwrap();
+        let spent = [spent, from.elapsed().as_secs_f64()];
+        let sound = [spectrum, here.vocoder.network(&window)].map(|rows| here.vocoder.sound(&window, &rows));
+        let wave = apart(&sound[0], &sound[1]);
+        println!("{rows} rows: the mel {far:.1e} in {:.1} s, the wave of the same mel {wave:.1e} in {:.1} s", spent[0], spent[1]);
+        assert!(far < 1e-3 && wave < 1e-2, "{rows} rows: {far} {wave}");
+    }
+}
+
+/// (Two minutes on the software adapter, most of it making the kernels.)
+#[cfg(feature = "webgpu")]
+#[test]
+fn a_device_speaks_as_the_cpu() {
+    let (Some(there), Some(here)) = (on_a_device(), on_the_cpu()) else { return };
+    let (Networks::Device(device), Networks::Cpu { encoder, flow, start }) = (&there.networks, &here.networks) else { panic!("a voice where it should not be") };
+    let noise = noise::normal(SEED, Stream::Flow, 0, ROWS * (WORDS.len() - LOOKAHEAD) * flow.mels);
+    let (lead, step) = device.first_step(&WORDS, &noise);
+    let (mut heard, mut kept) = start.clone();
+    let want = encoder.run(&WORDS, false, &mut heard);
+    let far = [apart(&lead, &want), apart(&step, &flow.step(0, &noise, &want, &mut kept))];
+    println!("the encoder's rows {:.1e}, one step {:.1e}", far[0], far[1]);
+    assert!(far.iter().all(|&f| f < 1e-3), "{far:?}");
+    first_words_are_the_publishers(&there, 1e-3);
+    // two turns at once, the second in a memory made for it: the same rows; and one memory kept of the two
+    let (mut one, mut other) = (device.turn(), device.turn());
+    let [one_mel, other_mel] = [&mut one, &mut other].map(|memory| device.mel(&WORDS, false, &noise, memory).unwrap());
+    assert!(apart(&other_mel, &one_mel) < 1e-6);
+    drop((one, other, device.turn()));
+    assert_eq!(device.spare(), 1);
+    a_devices_chunks_are_the_cpus(&there, &here, &[10, 8, 12]);
+}
+
+/// A turn long enough to let go of its oldest rows, in chunks as a talker's come. (Five minutes on the software adapter.)
+#[cfg(feature = "webgpu")]
+#[test]
+#[ignore = "minutes long where there is no GPU"]
+fn a_device_speaks_a_long_turn_as_the_cpu() {
+    let (Some(there), Some(here)) = (on_a_device(), on_the_cpu()) else { return };
+    a_devices_chunks_are_the_cpus(&there, &here, &[12, 28, 28, 28, 9, 28, 24]);
 }
