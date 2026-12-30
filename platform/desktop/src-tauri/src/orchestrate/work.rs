@@ -11,13 +11,13 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use super::binding::{engine_way, is_same_model, look_up, Binding, Destination, Way};
+use super::binding::{engine_way, is_same_model, lent, lent_way, look_up, set_up, Binding, Destination, Way};
 use super::decision::{messages, read_reply, Action, Question, MAX_OUTPUT_TOKENS};
 use super::money::{most_tokens, Price};
 use super::routing::shown_to_owner;
 use super::run::{shown_binding, to_app, Agent, Ended, Record, Run, Standing, Status, Usage, CHAT_STEP, SCHEMA_VERSION};
 use super::{is_name, money, new_id, now_ms, sha256, usd, Answer, Core, Inner, Refusal, Session, MAX_RUNS_EACH};
-use crate::ai::gateway::{chat_told, ChatFailure};
+use crate::ai::gateway::ChatFailure;
 use crate::ai::AiState;
 
 /// How long an answer may take, waiting its turn included: as long as OAIY waits for a provider.
@@ -36,7 +36,7 @@ const MAX_UNDER_WAY: usize = 64;
 const MAX_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
 /// A provider's calls at once, over all runs. This computer's own models, and anyone's on the owner's network, take one.
 const CLOUD_AT_ONCE: usize = 4;
-/// How long the engine is left alone when it says it is busy (a call it is holding comes first).
+/// How long an engine is left alone when it says it is busy (a call it is holding comes first).
 const BUSY_PAUSE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Deserialize)]
@@ -395,6 +395,7 @@ impl Core {
             Destination::Cloud { .. } => (way.provider.as_str(), CLOUD_AT_ONCE),
             // (one computer's models share its memory, whichever program runs them)
             place if place.is_here() => ("this computer", 1),
+            _ if way.is_oaiy() => (way.provider.as_str(), 1),
             _ => (way.base_url.as_str(), 1),
         };
         let _turn = self.lanes.enter(lane, at_once, &call.run).await;
@@ -404,7 +405,7 @@ impl Core {
                 Ok(found) => found,
                 Err(why) => return free("model_unavailable", why),
             };
-            // (asked again after a call had the engine, it is the model the engine has by now)
+            // (asked again after a call had an engine, it is the model that engine has by now)
             let to = match &sent {
                 Some(to) if to.0.model == model => to.clone(),
                 _ => match self.leaves(call, Way { model, ..way.clone() }) {
@@ -414,11 +415,12 @@ impl Core {
             };
             let body = body_for(&to.0, &call.agent, &call.messages, call.output);
             // (a company is reached as OAIY reaches it for everything else, through the computer's proxy where it has one)
-            match chat_told(&provider, body, MAX_RESPONSE_BYTES, !way.destination.is_cloud(), false).await {
-                // A live call has the engine: the next model takes this, or it waits for the engine as long as it has.
-                Err(ChatFailure::Refused { status: 503, .. }) if way.is_engine() => match last {
+            match provider.chat(body, MAX_RESPONSE_BYTES, !way.destination.is_cloud()).await {
+                // A live call has the engine, or a paired computer was given another model this moment: the next model takes
+                // this, or it waits for the engine as long as it has.
+                Err(ChatFailure::Refused { status: 503 | 409, .. }) if way.is_oaiy() => match last {
                     true => tokio::time::sleep(BUSY_PAUSE).await,
-                    false => return free("busy", "OAIY's engine is taken by something that comes first, such as a call".into()),
+                    false => return free("busy", format!("{} is taken by something that comes first, such as a call", engine_of(way))),
                 },
                 other => break (other, to),
             }
@@ -493,7 +495,7 @@ impl Core {
     }
 
     /// The owner's page: who waits, who is let in, what each spent, and the calls whose cost nobody has confirmed.
-    pub(super) fn overview(&self) -> Value {
+    pub(super) fn overview(&self, ai: &AiState) -> Value {
         let requests = self.waiting();
         let inner = self.lock();
         let now = now_ms();
@@ -510,7 +512,8 @@ impl Core {
                 "runs": runs.iter().map(|r| json!({ "id": r.id, "chat": r.open_id == CHAT_STEP, "open": r.open(now), "openedAtMs": r.opened_ms, "decisions": r.decisions.len() })).collect::<Vec<_>>(),
             })
         }).collect();
-        let prices: Vec<Value> = inner.prices.iter().map(|p| json!({
+        // (a price that was entered for the provider at another address is no price now)
+        let prices: Vec<Value> = inner.prices.iter().filter(|p| set_up(ai, &p.provider).is_ok_and(|now| now.base_url == p.base_url)).map(|p| json!({
             "provider": p.provider, "model": p.model, "inputUsd": p.input as f64 / 1e6, "outputUsd": p.output as f64 / 1e6, "version": p.version, "setAtMs": p.set_ms,
         })).collect();
         json!({ "requests": requests, "sessions": sessions, "prices": prices, "routes": inner.orders() })
@@ -533,14 +536,19 @@ impl Core {
         Ok(())
     }
 
-    /// What a model costs, from here on; `None` forgets it, and what is not known is not asked.
-    pub(super) fn set_price(&self, provider: &str, model: &str, price: Option<(u64, u64)>) -> Answer<()> {
+    /// What a model costs, from here on, where its provider is now; `None` forgets it, and what is not known is not asked.
+    pub(super) fn set_price(&self, ai: &AiState, provider: &str, model: &str, price: Option<(u64, u64)>) -> Answer<()> {
+        let base_url = match (set_up(ai, provider), price) {
+            (Ok(now), _) => now.base_url,
+            (Err(_), None) => String::new(),
+            (Err(why), Some(_)) => return Err(Refusal::conflict("model_unavailable", why)),
+        };
         let mut inner = self.lock();
         let before = inner.prices.clone();
-        let version = inner.price(provider, model).map_or(0, |p| p.version);
+        let version = inner.prices.iter().find(|p| p.provider == provider && p.model == model).map_or(0, |p| p.version);
         inner.prices.retain(|p| p.provider != provider || p.model != model);
         if let Some((input, output)) = price {
-            inner.prices.push(Price { provider: provider.into(), model: model.into(), input, output, version: version + 1, set_ms: now_ms() });
+            inner.prices.push(Price { provider: provider.into(), base_url, model: model.into(), input, output, version: version + 1, set_ms: now_ms() });
         }
         self.save(super::PRICES_FILE, &inner.prices).map_err(|e| {
             inner.prices = before;
@@ -556,7 +564,8 @@ impl Core {
         run.add(Record::Settled { request: request.into(), charged: if charged { held } else { 0 } }).map_err(Refusal::not_kept)
     }
 
-    /// The models that can be put in an order or given to an agent: the engine's, and each provider that can take part.
+    /// The models that can be put in an order or given to an agent: the engine's, each provider's that can take part, and those
+    /// of the computers paired with this one.
     pub(super) async fn choices(&self, ai: &AiState) -> Vec<Value> {
         let engine = engine_way();
         let (model, why) = match look_up(ai, &engine).await {
@@ -570,6 +579,11 @@ impl Core {
             let way = Way { provider: p.id, provider_name: p.name, model: p.model.unwrap_or_default(), base_url: p.base_url, destination };
             let why = look_up(ai, &way).await.err();
             choices.push(json!({ "provider": way.provider, "name": way.provider_name, "model": way.model, "destination": way.destination, "available": why.is_none(), "why": why }));
+        }
+        for l in lent() {
+            let way = lent_way(&l);
+            let model = Some(l.model).filter(|m: &String| !m.is_empty());
+            choices.push(json!({ "provider": way.provider, "name": way.provider_name, "model": model, "destination": way.destination, "available": l.why.is_none(), "why": l.why }));
         }
         choices
     }
@@ -591,6 +605,11 @@ struct Asked {
 
 fn opened(run: &Run) -> Value {
     json!({ "runId": run.id, "agents": run.bindings.iter().map(shown_binding).collect::<Vec<_>>(), "deadlineMs": run.deadline_ms, "budget": run.budget(), "stateVersion": run.version })
+}
+
+/// An engine by whose it is.
+fn engine_of(way: &Way) -> String {
+    if way.is_engine() { "OAIY's engine".into() } else { format!("{}'s engine", way.provider_name) }
 }
 
 fn until(ms: i64) -> Duration {
@@ -665,8 +684,8 @@ fn body_for(way: &Way, agent: &Agent, messages: &[Value], output: u32) -> Value 
     if let Some(p) = agent.top_p {
         body["top_p"] = json!(p);
     }
-    // (the engine's models think at length unless told not to, and a decision's limit is short)
-    if let Some(reasoning) = agent.reasoning.as_deref().or(way.is_engine().then_some("none")) {
+    // (an engine's models think at length unless told not to, and a decision's limit is short)
+    if let Some(reasoning) = agent.reasoning.as_deref().or(way.is_oaiy().then_some("none")) {
         body["reasoning_effort"] = json!(reasoning);
     }
     body

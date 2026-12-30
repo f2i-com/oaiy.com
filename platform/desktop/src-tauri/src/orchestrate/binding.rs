@@ -1,14 +1,18 @@
 //! A model a question can go to: the provider, the model's exact name, and where that provider really is. The owner chose
-//! those three together, so a provider that was pointed somewhere else since is no longer the one chosen.
+//! those three together, so a provider that was pointed somewhere else since is no longer the one chosen. An OAIY's own
+//! engine, this computer's or that of one paired with it (docs/NETWORK.md), is chosen as such, with whichever model it has.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ai::gateway::{models_told, ChatFailure};
+use crate::ai::gateway::{chat_told, models_told, ChatFailure, Told};
 use crate::ai::providers::{AiProvider, Capability, Protocol};
 use crate::ai::routes::ENGINE_PROVIDER_ID;
 use crate::ai::AiState;
+use crate::network::{chat_told_by, lent_models, Lent, Network};
 
+/// How a paired computer's engine is named among the providers, before its node id. (No stored provider's id has a colon.)
+pub(super) const LENT: &str = "oaiy-network:";
 /// How long a provider's list of models is waited for.
 const LIST_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -71,7 +75,7 @@ impl Destination {
 pub(crate) struct Way {
     pub provider: String,
     pub provider_name: String,
-    /// Empty for OAIY's engine until a question goes there: it is whichever model the engine has then.
+    /// Empty for an OAIY's engine until a question goes there: it is whichever model the engine has then.
     pub model: String,
     pub base_url: String,
     pub destination: Destination,
@@ -80,6 +84,15 @@ pub(crate) struct Way {
 impl Way {
     pub fn is_engine(&self) -> bool {
         self.destination == Destination::Engine
+    }
+    /// The paired computer whose engine this is, by its node id.
+    pub fn lender(&self) -> Option<&str> {
+        self.provider.strip_prefix(LENT)
+    }
+    /// An OAIY's engine, here or on a paired computer: the owner's own, so it costs nothing, and it answers with whichever
+    /// model it has.
+    pub fn is_oaiy(&self) -> bool {
+        self.is_engine() || self.lender().is_some()
     }
     /// What to call it: the model, or the engine whose model is not known yet.
     pub fn name(&self) -> &str {
@@ -90,6 +103,54 @@ impl Way {
 /// OAIY's own engine, whatever model it has. One language model is in memory at a time, and which is chosen in Engines.
 pub(super) fn engine_way() -> Way {
     Way { provider: ENGINE_PROVIDER_ID.into(), provider_name: "OAIY engine".into(), model: String::new(), base_url: String::new(), destination: Destination::Engine }
+}
+
+/// The engine of a paired computer.
+pub(super) fn lent_way(lent: &Lent) -> Way {
+    Way {
+        provider: format!("{LENT}{}", lent.node_id), provider_name: lent.name.clone(), model: String::new(), base_url: String::new(),
+        destination: Destination::Network { host: lent.name.clone() },
+    }
+}
+
+/// OAIY Network, where it has been opened.
+fn network() -> Option<Network> {
+    #[cfg(test)]
+    if let Some(net) = super::tests::network() {
+        return Some(net);
+    }
+    crate::network::shared().cloned()
+}
+
+/// The engines of the computers paired with this one, as they were last heard of.
+pub(super) fn lent() -> Vec<Lent> {
+    network().map(|net| lent_models(&net)).unwrap_or_default()
+}
+
+/// The paired computer `node_id`, or why there is none.
+pub(super) fn lent_by(node_id: &str, name: &str) -> Result<Lent, String> {
+    lent().into_iter().find(|l| l.node_id == node_id).ok_or_else(|| format!("{name} is not a computer this one uses any more (Setup, Networking)"))
+}
+
+/// Who a question is put to.
+pub(super) enum Provider {
+    /// OAIY's engine, or one of the owner's AI providers.
+    Known(AiProvider),
+    /// A paired computer, by its node id.
+    Lent(String),
+}
+
+impl Provider {
+    /// Put a chat to it and wait for the whole answer. `direct`: not through the computer's proxy.
+    pub async fn chat(&self, body: Value, most: u64, direct: bool) -> Result<Told, ChatFailure> {
+        match self {
+            Provider::Known(provider) => chat_told(provider, body, most, direct, false).await,
+            Provider::Lent(node) => match network() {
+                Some(net) => chat_told_by(&net, node, &body, most).await,
+                None => Err(ChatFailure::NotSent(crate::ai::gateway::GatewayError::Upstream("OAIY Network is not on".into()))),
+            },
+        }
+    }
 }
 
 fn yes() -> bool {
@@ -123,7 +184,14 @@ pub(super) fn set_up(ai: &AiState, id: &str) -> Result<AiProvider, String> {
 }
 
 /// The provider of `way` and the model to ask it for now, or why it cannot be asked.
-pub(super) async fn look_up(ai: &AiState, way: &Way) -> Result<(AiProvider, String), String> {
+pub(super) async fn look_up(ai: &AiState, way: &Way) -> Result<(Provider, String), String> {
+    if let Some(node) = way.lender() {
+        let lent = lent_by(node, &way.provider_name)?;
+        return match lent.why {
+            Some(why) => Err(why),
+            None => Ok((Provider::Lent(lent.node_id), lent.model)),
+        };
+    }
     if way.is_engine() {
         let (gateway, discovery) = crate::ai::routes::engine_discovery(ai).await?;
         let chosen = crate::ai::routes::chosen_model(&discovery);
@@ -135,7 +203,7 @@ pub(super) async fn look_up(ai: &AiState, way: &Way) -> Result<(AiProvider, Stri
         if missing {
             return Err(format!("the files of {chosen} are missing"));
         }
-        return Ok((crate::ai::routes::engine_provider(gateway, chosen.clone()), chosen));
+        return Ok((Provider::Known(crate::ai::routes::engine_provider(gateway, chosen.clone())), chosen));
     }
     let provider = set_up(ai, &way.provider)?;
     if !provider.enabled {
@@ -148,29 +216,28 @@ pub(super) async fn look_up(ai: &AiState, way: &Way) -> Result<(AiProvider, Stri
     if provider.base_url != way.base_url {
         return Err(format!("{} was pointed at another address since it was put here: its owner chooses it again", provider.name));
     }
-    Ok((provider, way.model.clone()))
+    Ok((Provider::Known(provider), way.model.clone()))
 }
 
 /// Whether `way` can be asked now, as far as can be told without asking it anything.
 pub(super) async fn offered(ai: &AiState, way: &Way) -> Result<(), String> {
-    let (provider, model) = look_up(ai, way).await?;
-    if way.is_engine() { Ok(()) } else { offers(&provider, &model).await }
+    match look_up(ai, way).await? {
+        (Provider::Known(provider), model) if !way.is_engine() => offers(&provider, &model).await,
+        _ => Ok(()),
+    }
 }
 
 /// Whether `provider` answers, and has `model` as far as it says. One that gives no list of its models, or gives it late,
 /// is believed to: the first question will show it.
 async fn offers(provider: &AiProvider, model: &str) -> Result<(), String> {
-    // (no list is asked of these: `models` gives back the one name they were set up with)
-    if provider.protocol == Protocol::Anthropic {
-        return Ok(());
-    }
     let list = match tokio::time::timeout(LIST_WAIT, models_told(provider)).await {
         Ok(Ok(list)) => list,
         Ok(Err(ChatFailure::NotSent(_))) => return Err(format!("{} could not be reached", provider.name)),
         _ => return Ok(()),
     };
     let names: Vec<&str> = list.get("data").and_then(Value::as_array).into_iter().flatten().filter_map(|m| m.get("id")?.as_str()).collect();
-    match names.is_empty() || names.iter().any(|name| names_it(name, model)) {
+    // (a server that only speaks Anthropic's protocol may have no list: `models_told` then has the one name it was set up with)
+    match names.is_empty() || provider.protocol == Protocol::Anthropic || names.iter().any(|name| names_it(name, model)) {
         true => Ok(()),
         false => Err(format!("{} has no model {model} in its list", provider.name)),
     }

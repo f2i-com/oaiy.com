@@ -3,7 +3,7 @@ import { Bot } from 'lucide-react';
 import { orchestration, type AgentRouting, type OrchestrationDecision, type OrchestrationRun, type OrchestrationSession } from './api';
 import { ask } from './ask';
 import type { Orchestrating } from './OrchestrationPanel';
-import { WORK, askingWho, dollars, isHere, keyOf, modelOptions, placeWords, priceOf, quoted, routeOf, wayName } from './orchestrationWords';
+import { WORK, askingWho, dollars, isHere, isOaiy, keyOf, modelOptions, placeWords, priceOf, quoted, routeOf, wayName } from './orchestrationWords';
 import { shownName } from './pairingWords';
 
 /**
@@ -113,7 +113,7 @@ export default function OrchestrationApps({ all, busy, act }: Orchestrating) {
 /** Who answers each agent: OAIY's order, unless the person fixes one to a model. */
 function Agents({ session, all, busy, act }: Orchestrating & { session: OrchestrationSession }) {
   const choices = all.choices ?? [];
-  const options = modelOptions(choices);
+  const options = modelOptions(choices, all.routes);
   const route = (change: Partial<AgentRouting>, done: string) => {
     const agents = Object.fromEntries(session.agents.flatMap((a) => (a.pinned ? [[a.id, { provider: a.pinned.provider, model: a.pinned.model }]] : [])));
     return act(() => orchestration.reroute(session.id, { agents, cloud: session.cloud, ...change }), done);
@@ -133,7 +133,7 @@ function Agents({ session, all, busy, act }: Orchestrating & { session: Orchestr
         {session.agents.map((a) => {
           const pinned = a.pinned && keyOf(a.pinned);
           // (a model with no price is asked nothing: it is given one under "Which model does what", or on the approval)
-          const fits = options.filter((o) => (!a.local || isHere(o.destination)) && (o.destination.kind === 'engine' || priceOf(all.prices, o.provider, o.model)) && o.key !== pinned);
+          const fits = options.filter((o) => (!a.local || isHere(o.destination)) && (isOaiy(o.provider) || priceOf(all.prices, o.provider, o.model)) && o.key !== pinned);
           return (
             <li key={a.id}>
               <label className="form-row">
@@ -162,7 +162,7 @@ function Agents({ session, all, busy, act }: Orchestrating & { session: Orchestr
           <span>OAIY may send its questions to a company</span>
         </label>
       )}
-      {session.ceilingUsd === 0 && (session.cloud || session.agents.some((a) => a.pinned && a.pinned.destination.kind !== 'engine')) && (
+      {session.ceilingUsd === 0 && (session.cloud || session.agents.some((a) => a.pinned && !isOaiy(a.pinned.provider))) && (
         <p className="form-hint">It was let in to spend nothing, so a model that costs something is not asked for it. Stop it and let it ask again to give it a limit.</p>
       )}
     </>

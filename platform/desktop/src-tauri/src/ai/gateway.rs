@@ -166,7 +166,7 @@ impl ChatFailure {
 }
 
 /// A request that failed on its way.
-fn unsent(e: reqwest::Error) -> ChatFailure {
+pub(crate) fn unsent(e: reqwest::Error) -> ChatFailure {
     let said = format!("request failed: {e}");
     // (no connection was made, so no request was)
     if e.is_connect() || e.is_builder() { ChatFailure::NotSent(GatewayError::Upstream(said)) } else { ChatFailure::Unknown(said) }
@@ -213,7 +213,11 @@ pub(crate) async fn chat_told(
 
     let client = client_for(provider, false, direct, &target).map_err(ChatFailure::NotSent)?;
     let rb = apply_auth(with_json_body(client.post(target.url.clone()), &out_body).map_err(ChatFailure::NotSent)?, provider, key.as_deref());
-    let resp = rb.send().await.map_err(unsent)?;
+    read_told(rb.send().await.map_err(unsent)?, provider.protocol, max_response_bytes, text_only).await
+}
+
+/// The whole of a buffered chat's answer, as [`chat_told`] gives it back.
+pub(crate) async fn read_told(resp: reqwest::Response, protocol: Protocol, max_response_bytes: u64, text_only: bool) -> Result<Told, ChatFailure> {
     let status = resp.status();
     // (an error's own body is only its words: one that cannot be read is still that error)
     let unread = |said: String| match status.is_success() {
@@ -230,8 +234,8 @@ pub(crate) async fn chat_told(
             .unwrap_or_else(|| status.to_string());
         return Err(ChatFailure::Refused { status: status.as_u16(), detail: format!("upstream {status}: {detail}") });
     }
-    let usage = told_usage(provider.protocol, &value);
-    let answer = match provider.protocol {
+    let usage = told_usage(protocol, &value);
+    let answer = match protocol {
         Protocol::OpenAi => value,
         Protocol::Anthropic => {
             // Ordinary chat preserves the existing normalization contract.
@@ -285,42 +289,52 @@ pub async fn chat_stream(provider: &AiProvider, mut body: Value) -> Result<reqwe
     Ok(resp)
 }
 
-/// Models list. OpenAI proxies `GET base/v1/models`; Anthropic synthesizes a
-/// one-entry list from the configured model (avoids an extra round trip).
+/// Models list: the provider's own, `GET base/v1/models`. Of a server that speaks Anthropic's protocol and has no such
+/// list, the one model it was set up with.
 pub async fn models(provider: &AiProvider) -> Result<Value, GatewayError> {
     models_told(provider).await.map_err(ChatFailure::into_gateway)
 }
 
 /// [`models`], saying how a failure stands.
 pub(crate) async fn models_told(provider: &AiProvider) -> Result<Value, ChatFailure> {
-    if provider.protocol == Protocol::Anthropic {
-        let data: Vec<Value> = provider
-            .model
-            .iter()
-            .map(|m| json!({ "id": m, "object": "model" }))
-            .collect();
-        return Ok(json!({ "object": "list", "data": data }));
-    }
+    let anthropic = provider.protocol == Protocol::Anthropic;
+    let listed = |models: &[Value]| json!({ "object": "list", "data": models });
+    let own = || listed(&provider.model.iter().map(|m| json!({ "id": m, "object": "model" })).collect::<Vec<_>>());
     let key = provider.api_key.clone();
-    let target = egress::target(&provider.base_url, "/v1/models", provider.allow_local)
+    if anthropic && key.is_none() {
+        return Ok(own());
+    }
+    let mut target = egress::target(&provider.base_url, "/v1/models", provider.allow_local)
         .await
         .map_err(|e| ChatFailure::NotSent(GatewayError::BadRequest(e)))?;
+    if anthropic {
+        // (it gives twenty at a time unless asked for more)
+        target.url.set_query(Some("limit=1000"));
+    }
     let client = client_for(provider, false, provider.allow_local, &target).map_err(ChatFailure::NotSent)?;
     let rb = apply_auth(client.get(target.url.clone()), provider, key.as_deref());
     let resp = rb.send().await.map_err(unsent)?;
     let status = resp.status();
+    if anthropic && matches!(status.as_u16(), 404 | 405) {
+        return Ok(own());
+    }
     let bytes = read_capped(resp).await.map_err(|e| ChatFailure::Unknown(e.message().to_string()))?;
     let value: Value = serde_json::from_slice(&bytes)
         .map_err(|e| ChatFailure::Unknown(format!("non-JSON upstream ({status}): {e}")))?;
     if !status.is_success() {
         return Err(ChatFailure::Refused { status: status.as_u16(), detail: format!("upstream {status}") });
     }
+    if anthropic {
+        // (as every other provider's list is written, without what each of its models can do)
+        let models = value.get("data").and_then(Value::as_array).into_iter().flatten();
+        return Ok(listed(&models.filter_map(|m| m.get("id")?.as_str()).map(|id| json!({ "id": id, "object": "model" })).collect::<Vec<_>>()));
+    }
     Ok(value)
 }
 
 /// Test = a real, cheap AUTHENTICATED round trip. `Ok` ⇒ reachable and, if a key
-/// is set, authorized. OpenAI uses `GET /v1/models`; Anthropic can't (its models
-/// list is synthesized), so it does a minimal `POST /v1/messages` — a bad key or
+/// is set, authorized. OpenAI uses `GET /v1/models`; Anthropic's protocol is also spoken
+/// by servers with no such list, so it does a minimal `POST /v1/messages` — a bad key or
 /// unreachable host is caught at Test time, not on the first real chat.
 pub async fn test(provider: &AiProvider) -> Result<(), GatewayError> {
     match provider.protocol {
@@ -772,10 +786,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn anthropic_models_are_synthesized_from_the_profile() {
-        // No network: the Anthropic models() path short-circuits to the profile.
-        let out = models(&anthropic_provider()).await.unwrap();
-        assert_eq!(out["data"][0]["id"], "example-model");
+    async fn anthropic_models_are_its_own_list_or_the_one_it_was_set_up_with() {
+        use axum::http::{HeaderMap, StatusCode, Uri};
+        let ids = |list: &Value| list["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        // Without a key it is not asked: the list is the model it was set up with.
+        let mut provider = AiProvider { api_key: None, allow_local: true, ..anthropic_provider() };
+        assert_eq!(ids(&models(&provider).await.unwrap()), ["example-model"]);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        provider.base_url = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().route("/v1/models", axum::routing::get(|headers: HeaderMap, uri: Uri| async move {
+            let key = headers.get("x-api-key").and_then(|k| k.to_str().ok()).unwrap_or("").to_string();
+            let known = headers.contains_key("anthropic-version") && uri.query() == Some("limit=1000");
+            match key.as_str() {
+                "sk-ant" if known => (StatusCode::OK, axum::Json(json!({ "data": [{ "type": "model", "id": "one", "capabilities": { "batch": {} } }, { "type": "model", "id": "two" }], "has_more": false }))),
+                "none" => (StatusCode::NOT_FOUND, axum::Json(json!({}))),
+                _ => (StatusCode::UNAUTHORIZED, axum::Json(json!({ "type": "error" }))),
+            }
+        }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        provider.api_key = Some("sk-ant".into());
+        let list = models(&provider).await.unwrap();
+        assert_eq!(ids(&list), ["one", "two"]);
+        assert!(!list.to_string().contains("capabilities"));
+        // A server that speaks the protocol and has no list, and a key that is not taken.
+        provider.api_key = Some("none".into());
+        assert_eq!(ids(&models(&provider).await.unwrap()), ["example-model"]);
+        provider.api_key = Some("wrong".into());
+        assert!(matches!(models_told(&provider).await, Err(ChatFailure::Refused { status: 401, .. })));
     }
 
     #[test]

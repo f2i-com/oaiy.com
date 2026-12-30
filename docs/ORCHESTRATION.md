@@ -12,6 +12,7 @@ app: rules, state, screen            OAIY: models, keys, spending
 ```
 
 - [Try it](#try-it)
+- [Connect an app](#connect-an-app)
 - [Which model answers](#which-model-answers)
 - [Being let in](#being-let-in)
 - [A run](#a-run)
@@ -31,20 +32,51 @@ Approve it in OAIY. The screen shows which model played each round. Then switch 
 from the record**.
 
 **Connections → Orchestration** has the rest: which model does which work, the apps that are let in and who answered each of
-their questions, one question to try on two models at once, and an example to copy for a SoftN app, a page or a program.
+their questions, and one question to try on two models at once.
 
-The client is one plain file, [`oaiy-agents.js`](../platform/protocol/clients/javascript/oaiy-agents.js), with nothing to
-install:
+## Connect an app
 
-| Where the app runs | Its connection |
+Copy one plain file into the app, [`oaiy-agents.js`](../platform/protocol/clients/javascript/oaiy-agents.js). There is
+nothing to install. Then:
+
+```js
+const oaiy = OaiyAgents.softn(softn);
+await oaiy.connect({ app: { id: 'my-app', name: 'My app' }, agents: [{ id: 'guide' }], onCode: (code) => show(`Approve this in OAIY: ${code}`) });
+
+const run = await oaiy.openRun({ requestId: 'run-1', appId: 'my-app', schemaVersion: 1, agents: [{ id: 'guide', instructions: 'You guide the player.' }] });
+const d = await run.decide({ requestId: 'q-1', stepId: 's-1', agentId: 'guide', stateVersion: 0, observation: { room: 'cellar' }, allowedActions: [{ name: 'hint' }, { name: 'wait' }] });
+show(d.action);
+```
+
+Only the first line depends on what the app is:
+
+| The app | Its connection |
 |---|---|
-| A classic SoftN app in the Agent's preview | `OaiyAgents.softn(softn)` |
-| A Container v2 web app in the preview | `OaiyAgents.http({ origin: '', fetch: (url, init) => api.fetch(url, init) })` with `api` from `softn:api` |
+| A classic SoftN app | `OaiyAgents.softn(softn)` |
+| A Container v2 SoftN app | `OaiyAgents.web(api)`, with `import { api } from 'softn:api'` |
 | A web page (FormLogic included), or a program | `OaiyAgents.http()`, which asks `http://127.0.0.1:17972` |
 
 All three have the same operations: `connect`, `openRun`, and a run's `decide`, `commit`, `reject`, `cancel` and
 `replay`. The rest of this page is the HTTP API under them. Every body is JSON, in camelCase, and a field the API does
 not know is refused rather than ignored.
+
+### A SoftN app on softn.com
+
+The same app works in the Agent's preview and opened on softn.com, with OAIY running on the same computer. For softn.com it
+needs this `permission.json`:
+
+```json
+{ "permissions": { "net": { "enabled": true, "allowed_hosts": ["127.0.0.1"], "allow_http": true } } }
+```
+
+The person says yes to three things: to SoftN, for the app's network access; to the browser, which asks whether softn.com
+may reach this computer; and to OAIY, for the app itself.
+
+- Every app on softn.com asks from the same address, so OAIY shows `https://softn.com` beside the name the app gives itself.
+  Compare the code before approving.
+- The app holds its own token there. In the Agent's preview the Agent holds it.
+- Tested on softn.com with Chrome. Not tested: Safari, Firefox and SoftN's desktop app. An app embedded in FormLogic's own
+  page cannot reach OAIY this way, because that page's rules block it.
 
 ## Which model answers
 
@@ -55,12 +87,19 @@ The app says two things of each agent, in `wants`:
 | `work` | `everyday` (unless it says otherwise), `quick` for many small decisions, `careful` for few that are hard |
 | `where` | `any`, or `local` for what must stay on this computer |
 
-The owner keeps an order of models for each kind of work, under **Connections → Orchestration**. Each question goes to the
-first model in the order, and to the next when that one:
+The owner keeps an order of models for each kind of work, under **Connections → Orchestration**. **Add a model** takes one
+from:
+
+- **OAIY's engine** on this computer, or on **another computer with OAIY** that is [paired with this one](NETWORK.md). Either
+  answers with whichever model it has at the time, and costs nothing;
+- **an external API**: OpenAI, Anthropic, OpenRouter, Google AI Studio, or any OpenAI-compatible server. Its key is entered
+  right there, and is kept with the other AI providers. No app sees it.
+
+Each question goes to the first model in the order, and to the next when that one:
 
 - is switched off, has no key, or cannot be reached,
-- is OAIY's engine while something that comes first has it, such as a phone call,
-- turns the question down, or
+- is an OAIY's engine while something that comes first has it, such as a phone call,
+- turns the question down, or breaks off before its whole answer is there, where that cost nothing, or
 - could cost more than the app has left, or has no price.
 
 Until the owner sets an order, everyday work goes to the model OAIY's engine has. Quick and careful work go where everyday
@@ -72,7 +111,8 @@ What bounds it:
   others it is passed over.
 - Taking a company's model away counts at once, whether or not another can take its place, and also for questions that
   still wait for their turn. They fail.
-- **An agent with `"where": "local"` never leaves this computer**, whatever the order says or the owner chooses for it.
+- **An agent with `"where": "local"` never leaves this computer**, whatever the order says or the owner chooses for it. A
+  paired computer is not this one.
 - **A question that may have been charged for goes to no other model.** It fails, and the app decides whether to ask anew.
 - A model that answered badly (`invalid_reply`) is not passed over either. The question fails.
 - The owner can fix one agent of one app to one model. Then nothing takes that model's place.
@@ -203,8 +243,9 @@ other's models out of memory. A company's are asked at the same time. A session 
 
 ## What it costs
 
-A model on this computer costs nothing. For any other, the owner enters its price (dollars for a million tokens in and
-out) when approving, or says that it is free. Without a price it cannot be asked (`price_missing`).
+An OAIY's engine costs nothing, here or on a paired computer. For any other model, the owner enters its price (dollars for a
+million tokens in and out) when adding it or approving an app, or says that it is free. Without a price it cannot be asked
+(`price_missing`). A price belongs to the provider's address: a provider that is moved to another one needs its prices again.
 
 1. Before a call, the most it could cost is worked out from its size and `outputLimit`, and held.
 2. What is held and spent counts against both the run's budget and the session's limit, in one step. A call that does not
@@ -256,7 +297,7 @@ tools, and no streaming. `GET /api/orchestration/v1/models` lists the agents.
 Everything is in `orchestration/` in OAIY's data folder: `sessions.json` (tokens as hashes only), `prices.json`,
 `routes.json` (the orders of models), and one file for each run with the app's instructions, events and answers. The newest
 200 finished runs are kept. It is not part of a backup. What a company's model is asked goes to that company, and OAIY's
-window says so before the owner approves. The owner's page shows which model answered each question, and not what was said.
+window says so before the owner approves. A paired computer keeps what it is asked by its own settings. The owner's page shows which model answered each question, and not what was said.
 
 The owner's side is under `/api/ai/orchestration`. Approving, routing, prices and settling answer to OAIY's own window alone, not to
 a paired app or the Agent.
@@ -295,7 +336,8 @@ side as well:
 - workers that ask on a FormLogic server's behalf, with a job identity, and fair queues between customers;
 - credits, funding sources and settlement between a workspace and FormLogic;
 - workspaces and tenants, with their own histories, logs and exports;
-- asking a paired device from another computer, pausing while it is away, and mixing local and paid steps in one workflow.
+- a person's own computer answering for a FormLogic server, pausing while it is away, and mixing local and paid steps in one
+  workflow.
 
 They can use the same operations: an app written against `openRun`, `decide`, `commit` and `cancel` would not change.
 

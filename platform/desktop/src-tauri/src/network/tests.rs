@@ -185,7 +185,7 @@ fn ai(engines: Option<String>) -> crate::ai::AiState {
     crate::ai::AiState::new(crate::ai::providers::new_handle(), registry, crate::ai::codex::absent_for_tests()).with_engines_at(engines)
 }
 
-async fn node(tag: &str, role: Role, engines: Option<String>) -> Network {
+pub(crate) async fn node(tag: &str, role: Role, engines: Option<String>) -> Network {
     let net = Network::open_with(&temp(tag), ai(engines), false);
     net.set(Settings { enabled: true, uses: None, lends: None, agent: false, share_models: None, role, name: format!("the {tag}"), port: 0, bind: "127.0.0.1".into() }).await.unwrap();
     net
@@ -210,8 +210,15 @@ async fn call(app: &Router, method: &str, path: &str, body: Option<Value>) -> (S
 }
 
 /// Pair `primary` with `worker`, the worker's person approving.
-async fn pair(primary: &Network, worker: &Network) -> String {
+pub(crate) async fn pair(primary: &Network, worker: &Network) -> String {
     pair_with(primary, worker, false).await
+}
+
+/// Switch `worker` off, and let `primary`'s heartbeat find it so.
+pub(crate) async fn gone(primary: &Network, worker: &Network, id: &str) {
+    worker.stop();
+    let peer = primary.inner().peers().get(id, Role::Worker).cloned().unwrap();
+    primary::check(primary, &peer).await;
 }
 
 /// As [`pair`]; `both_ways`: the primary's person lets the worker use it too.

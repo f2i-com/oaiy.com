@@ -59,16 +59,25 @@ export interface ModelOption extends ModelChoice {
 
 /** OAIY's own engine, as the desktop names it among the providers. */
 export const ENGINE = 'oaiy-engine';
-export const keyOf = (way: { provider: string; model: string }) => (way.provider === ENGINE ? ENGINE : `${way.provider}\n${way.model}`);
+/** An OAIY's engine: this computer's, or that of one paired with it. It costs nothing, and has whichever model it has. */
+export const isOaiy = (provider: string) => provider === ENGINE || provider.startsWith('oaiy-network:');
+export const keyOf = (way: { provider: string; model: string }) => (isOaiy(way.provider) ? way.provider : `${way.provider}\n${way.model}`);
 
-/** The models to choose from, each under a key of its own. The engine is one of them whatever model it has. */
-export const modelOptions = (choices: ModelChoice[]): ModelOption[] =>
-  choices.filter((c) => c.model || c.provider === ENGINE).map((c) => ({ ...c, model: c.model ?? '', key: keyOf({ provider: c.provider, model: c.model ?? '' }) }));
+/**
+ * The models to choose from, each under a key of its own: every engine, whatever model it has, the model each provider was
+ * set up with, and those of `routes`, the owner's orders.
+ */
+export function modelOptions(choices: ModelChoice[], routes: WorkRoute[] = []): ModelOption[] {
+  const ordered = routes.flatMap((r) => r.models).filter((w) => !isOaiy(w.provider));
+  const theirs = ordered.flatMap((w) => choices.filter((c) => c.provider === w.provider).map((c) => ({ ...c, model: w.model })));
+  const all = [...choices, ...theirs].filter((c) => c.model || isOaiy(c.provider)).map((c) => ({ ...c, model: c.model ?? '', key: keyOf({ provider: c.provider, model: c.model ?? '' }) }));
+  return all.filter((o, i) => all.findIndex((other) => other.key === o.key) === i);
+}
 
-/** What a model is called where it is shown: the engine's by the model it has now. */
+/** What a model is called where it is shown: an engine's by the model it has now. */
 export function wayName(way: { provider: string; model: string }, choices: ModelChoice[]): string {
-  if (way.provider !== ENGINE) return way.model;
-  return choices.find((c) => c.provider === ENGINE)?.model || 'the engine’s model';
+  if (!isOaiy(way.provider)) return way.model;
+  return choices.find((c) => c.provider === way.provider)?.model || 'the engine’s model';
 }
 
 /**

@@ -148,8 +148,9 @@ impl Inner {
         let now = now_ms();
         self.sessions.iter().any(|s| s.live(now) && (run.session == s.id || run.has_cost(&s.id)))
     }
-    fn price(&self, provider: &str, model: &str) -> Option<&money::Price> {
-        self.prices.iter().find(|p| p.provider == provider && p.model == model)
+    /// What `model` costs from `provider` at `base_url`.
+    fn price(&self, provider: &str, base_url: &str, model: &str) -> Option<&money::Price> {
+        self.prices.iter().find(|p| p.provider == provider && p.base_url == base_url && p.model == model)
     }
 }
 

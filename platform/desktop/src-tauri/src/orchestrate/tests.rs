@@ -24,6 +24,14 @@ pub(super) fn stands_for_the_cloud(port: Option<u16>) -> bool {
     port.is_some_and(|p| CLOUD.lock().unwrap().contains(&p))
 }
 
+thread_local! {
+    /// The Network of the test on this thread, in place of the desktop's.
+    static NETWORK: std::cell::RefCell<Option<crate::network::Network>> = const { std::cell::RefCell::new(None) };
+}
+pub(super) fn network() -> Option<crate::network::Network> {
+    NETWORK.with(|n| n.borrow().clone())
+}
+
 const OWNER: &str = "the-owners-token";
 const WINDOW: &str = if cfg!(windows) { "http://tauri.localhost" } else { "tauri://localhost" };
 const PAGE: &str = "https://game.example";
@@ -470,7 +478,7 @@ async fn the_agent_in_a_paired_page_asks_for_its_app_and_lets_nobody_in() {
     let (status, said) = send(&app, "POST", "/api/ai/orchestration/requests", Some(&agent), Some(PAGE), asked.clone()).await;
     assert_eq!(status, 200, "{said}");
     let id = said["requestId"].as_str().unwrap();
-    assert_eq!(w.core.overview()["requests"][0]["from"], json!({ "kind": "preview", "origin": PAGE, "project": "My game" }));
+    assert_eq!(w.core.overview(&w.ai)["requests"][0]["from"], json!({ "kind": "preview", "origin": PAGE, "project": "My game" }));
     for token in [&agent, &other] {
         let yes = approval(json!({ "red": engine_agent(), "blue": engine_agent() }), false, 0.0);
         assert_eq!(send(&app, "POST", &format!("/api/ai/orchestration/requests/{id}/approve"), Some(token), Some(PAGE), yes).await.0, 403);
@@ -923,9 +931,68 @@ async fn a_question_goes_to_the_first_model_in_the_owners_order_that_takes_it() 
     assert!(!all.contains("A company") && !all.contains("127.0.0.1") && !all.contains("OAIY engine"), "{all}");
     // Kept as it was: read again, the record says the same.
     let (router, core) = w.restarted();
-    assert_eq!(core.overview()["routes"], w.core.overview()["routes"]);
+    assert_eq!(core.overview(&w.ai)["routes"], w.core.overview(&w.ai)["routes"]);
     let again = Client { app: router, ..app.clone() }.is(&run).await;
     assert_eq!(again["decisions"], app.is(&run).await["decisions"]);
+}
+
+/// The owner's other computer with OAIY, paired with this one: its engine is one of the models to choose, answers with the
+/// model it has whichever that is, costs nothing, and is passed over while it is busy or away.
+#[tokio::test]
+async fn a_paired_computers_engine_takes_questions_like_this_ones() {
+    use crate::network::store::Role;
+    use crate::network::tests::{gone, node, pair};
+    const NEAR: &str = "the-other-ones-model";
+    let w = world().await;
+    let near = Model::new(NEAR, |_| says(NEAR, r#"{"action":"wait"}"#)).await;
+    let (here, other) = (node("primary", Role::Primary, None).await, node("worker", Role::Worker, Some(near.base.clone())).await);
+    let id = pair(&here, &other).await;
+    let provider = format!("oaiy-network:{id}");
+    let way = json!({ "provider": provider });
+    // Not switched on here, there is no such computer to choose.
+    assert_eq!(code(&order(&w, "everyday", json!([way])).await.1), "model_unavailable");
+    NETWORK.with(|n| *n.borrow_mut() = Some(here.clone()));
+
+    let choice = |all: Value| all["choices"].as_array().unwrap().iter().find(|c| c["provider"] == json!(provider)).cloned().unwrap();
+    let shown = choice(w.owner("GET", "/api/ai/orchestration?choices=true", Value::Null).await.1);
+    assert_eq!((&shown["name"], &shown["model"], &shown["available"]), (&json!("the worker"), &json!(NEAR), &json!(true)), "{shown}");
+    assert_eq!(shown["destination"], json!({ "kind": "network", "host": "the worker" }));
+
+    // It needs no price, and stands before this computer's engine.
+    let (status, said) = order(&w, "everyday", json!([way, { "provider": "oaiy-engine" }])).await;
+    assert_eq!(status, 204, "{said}");
+    let ask = w.asks(json!({
+        "schemaVersion": 1, "app": { "id": "duel", "name": "Duel" }, "purpose": "Two models play each other.",
+        "agents": [{ "id": "red", "wants": { "where": "local" } }, { "id": "blue" }],
+    })).await;
+    let app = w.let_in(&ask, json!({}), 0.0).await;
+    let run = app.opens().await;
+    let (_, said) = app.decide(&run, question("one", "blue", 0)).await;
+    assert_eq!((&said["status"], &said["model"]), (&json!("decided"), &json!({ "asked": NEAR, "answered": NEAR, "where": "network" })), "{said}");
+    assert_eq!(said["costUsd"], json!(0.0));
+    assert!(near.heard().contains(r#""reasoning_effort":"none""#), "{}", near.heard());
+    // What was asked to stay on this computer does, whatever the order says.
+    let (_, said) = app.decide(&run, question("one", "red", 0)).await;
+    assert_eq!(said["model"]["answered"], LOCAL, "{said}");
+    assert_eq!((near.count(), w.engine.count()), (1, 1));
+    let (status, said) = w.owner("POST", &format!("/api/ai/orchestration/sessions/{}/routes", w.core.lock().sessions[0].id), json!({ "agents": { "red": way } })).await;
+    assert_eq!((status, code(&said)), (409, "not_local"));
+
+    // A call has its engine: the next model takes the question.
+    near.answers(|_| Reply { status: 503, body: json!({ "error": "busy" }), after: Duration::ZERO });
+    let (_, said) = app.decide(&run, question("two", "blue", 0)).await;
+    assert_eq!(said["model"]["answered"], LOCAL, "{said}");
+    let (_, seen) = w.owner("GET", &format!("/api/ai/orchestration/runs/{run}"), Value::Null).await;
+    assert!(seen.to_string().contains("the worker's engine is taken by something that comes first"), "{seen}");
+
+    // Switched off, it is passed over too, and the page says why.
+    near.answers(|_| says(NEAR, r#"{"action":"wait"}"#));
+    gone(&here, &other, &id).await;
+    let (_, said) = app.decide(&run, question("three", "blue", 0)).await;
+    assert_eq!(said["model"]["answered"], LOCAL, "{said}");
+    let shown = choice(w.owner("GET", "/api/ai/orchestration?choices=true", Value::Null).await.1);
+    assert_eq!((&shown["available"], &shown["why"], near.count()), (&json!(false), &json!("the worker does not answer"), 2), "{shown}");
+    NETWORK.with(|n| *n.borrow_mut() = None);
 }
 
 #[tokio::test]
@@ -1233,6 +1300,14 @@ async fn an_app_is_let_in_from_the_dashboard_alone_with_a_price_for_what_costs_s
     let (_, d) = app.decide(&run, question("two", "blue", 0)).await;
     assert_eq!((code(&d), d["heldUsd"].as_f64()), ("model_unavailable", Some(0.0)), "{d}");
     assert_eq!((w.cloud.count(), w.engine.count()), (0, 0));
+    // The price was for the address it had: at the other one the model has none, for the page or for an order.
+    let (_, all) = w.owner("GET", "/api/ai/orchestration", Value::Null).await;
+    assert_eq!(all["prices"], json!([]));
+    let order = json!({ "work": "careful", "models": [{ "provider": "company", "model": HOSTED }] });
+    let (status, said) = w.owner("POST", "/api/ai/orchestration/routes", order.clone()).await;
+    assert_eq!((status, code(&said)), (409, "price_missing"), "{said}");
+    w.price(HOSTED, 0.0, 0.0).await;
+    assert_eq!(w.owner("POST", "/api/ai/orchestration/routes", order).await.0, 204);
 
     // Turned away, it has nothing; and nothing asks under the name of OAIY's own windows.
     let ask = w.asks(two_agents()).await;
@@ -1272,7 +1347,7 @@ async fn a_program_that_speaks_openais_chat_is_answered_by_the_agents_model_with
 
 #[test]
 fn money_is_exact_and_rounds_against_the_app() {
-    let price = |input, output| money::Price { provider: String::new(), model: String::new(), input: money::Price::per_million(input).unwrap(), output: money::Price::per_million(output).unwrap(), version: 1, set_ms: 0 };
+    let price = |input, output| money::Price { provider: String::new(), base_url: String::new(), model: String::new(), input: money::Price::per_million(input).unwrap(), output: money::Price::per_million(output).unwrap(), version: 1, set_ms: 0 };
     assert_eq!(price(3.0, 15.0).cost(1_000_000, 1_000_000), 18 * money::DOLLAR);
     assert_eq!(price(0.0375, 0.15).cost(1, 0), 38, "37.5 billionths, rounded up");
     assert_eq!(price(10_000.0, 10_000.0).cost(u64::MAX, u64::MAX), u64::MAX);

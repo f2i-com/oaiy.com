@@ -23,6 +23,9 @@ pub(super) fn to_usd(nano: u64) -> f64 {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Price {
     pub provider: String,
+    /// Where that provider was when the price was entered: another one that took its name since has prices of its own.
+    #[serde(default)]
+    pub base_url: String,
     pub model: String,
     /// Millionths of a dollar for a million tokens, in and out.
     pub input: u64,

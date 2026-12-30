@@ -24,7 +24,7 @@ export interface Orchestrating {
   act: (what: () => Promise<unknown>, done: string) => Promise<boolean>;
 }
 
-export default function OrchestrationPanel({ onOpenProviders }: { onOpenProviders: () => void }) {
+export default function OrchestrationPanel({ onOpenNetwork }: { onOpenNetwork: () => void }) {
   const toast = useToast();
   const [all, setAll] = useState<OrchestrationOverview | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -59,7 +59,7 @@ export default function OrchestrationPanel({ onOpenProviders }: { onOpenProvider
   const shared = { all, busy, act };
   return (
     <div className="panel">
-      <OrchestrationRoutes {...shared} onOpenProviders={onOpenProviders} />
+      <OrchestrationRoutes {...shared} refresh={refresh} onOpenNetwork={onOpenNetwork} />
       <OrchestrationApps {...shared} />
       <OrchestrationTry {...shared} />
       <OrchestrationConnect />

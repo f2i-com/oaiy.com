@@ -2,22 +2,24 @@ import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { api, push, askPerson } = vi.hoisted(() => ({
+const { api, ai, openExternal, push, askPerson } = vi.hoisted(() => ({
   api: { overview: vi.fn(), setPrice: vi.fn(), setRoute: vi.fn(), reroute: vi.fn(), end: vi.fn(), settle: vi.fn(), run: vi.fn(), trial: vi.fn() },
-  push: vi.fn(), askPerson: vi.fn(),
+  ai: { list: vi.fn(), upsert: vi.fn(), setKey: vi.fn(), delete: vi.fn(), models: vi.fn() },
+  openExternal: vi.fn(), push: vi.fn(), askPerson: vi.fn(),
 }));
-vi.mock('./api', () => ({ orchestration: api, API_BASE: 'http://127.0.0.1:17972' }));
+vi.mock('./api', () => ({ orchestration: api, aiProviders: ai, openExternal, API_BASE: 'http://127.0.0.1:17972' }));
 vi.mock('./Toasts', () => ({ useToast: () => ({ push }) }));
 vi.mock('./ask', () => ({ ask: askPerson }));
 import OrchestrationPanel from './OrchestrationPanel';
 
 let container: HTMLDivElement;
 let root: Root;
-const providers = vi.fn();
+const network = vi.fn();
 const engine = { provider: 'oaiy-engine', name: 'OAIY engine', model: 'small', destination: { kind: 'engine' }, available: true };
 const company = { provider: 'co', name: 'A company', model: 'big', destination: { kind: 'cloud', host: 'api.example.com' }, available: true };
 const off = { provider: 'near', name: 'Ollama', model: 'llama', destination: { kind: 'thisComputer', host: '127.0.0.1:11434' }, available: false, why: 'Ollama is switched off' };
-const way = (c: { provider: string; name: string; model: string; destination: object }) => ({ provider: c.provider, providerName: c.name, model: c.provider === 'oaiy-engine' ? '' : c.model, destination: c.destination });
+const office = { provider: 'oaiy-network:node1', name: 'Office PC', model: 'large', destination: { kind: 'network', host: 'Office PC' }, available: true };
+const way = (c: { provider: string; name: string; model: string; destination: object }) => ({ provider: c.provider, providerName: c.name, model: c.provider.startsWith('oaiy-') ? '' : c.model, destination: c.destination });
 const price = { provider: 'co', model: 'big', inputUsd: 3, outputUsd: 15, version: 1, setAtMs: 1 };
 const routes = (...everyday: (typeof engine)[]) => [
   { work: 'everyday', own: true, models: everyday.map(way) },
@@ -39,7 +41,9 @@ const decision = (more: object) => ({
 beforeEach(() => {
   vi.clearAllMocks();
   vi.useFakeTimers();
-  for (const done of [api.setPrice, api.setRoute, api.reroute, api.end, api.settle]) done.mockResolvedValue(undefined);
+  for (const done of [api.setPrice, api.setRoute, api.reroute, api.end, api.settle, ai.upsert, ai.setKey, ai.delete]) done.mockResolvedValue(undefined);
+  ai.list.mockResolvedValue({ providers: [] });
+  ai.models.mockResolvedValue([]);
   askPerson.mockResolvedValue(true);
   container = document.createElement('div');
   document.body.appendChild(container);
@@ -52,7 +56,7 @@ afterEach(async () => {
 });
 const wait = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 async function mount() {
-  await act(async () => root.render(<OrchestrationPanel onOpenProviders={providers} />));
+  await act(async () => root.render(<OrchestrationPanel onOpenNetwork={network} />));
   await wait(10);
 }
 const buttons = (within: ParentNode = container) => Array.from(within.querySelectorAll('button'));
@@ -104,8 +108,88 @@ describe('OrchestrationPanel', () => {
     await put(field('From', work('Everyday work')), 'oaiy-engine');
     expect(button('Add', work('Everyday work')).disabled).toBe(true);
     expect(container.textContent).toContain('It is in this order already.');
-    await press('Set up another provider');
-    expect(providers).toHaveBeenCalledOnce();
+  });
+
+  it('takes another computer with OAIY into an order, with whichever model it has and no price', async () => {
+    shows({ routes: routes(engine), choices: [engine, office, company] });
+    await mount();
+    const everyday = work('Everyday work');
+    await press('Add a model', everyday);
+    await put(field('From', everyday), 'oaiy-network:node1');
+    expect(everyday.textContent).toContain('Whichever model Office PC has when a question comes, now large.');
+    await press('Add', everyday);
+    expect(api.setPrice).not.toHaveBeenCalled();
+    expect(api.setRoute).toHaveBeenCalledExactlyOnceWith('everyday', [{ provider: 'oaiy-engine', model: '' }, { provider: 'oaiy-network:node1', model: '' }]);
+    shows({ routes: routes(engine, { ...office, available: true }), choices: [engine, { ...office, available: false, why: 'Office PC does not answer' }] });
+    await wait(3000);
+    expect(everyday.textContent).toContain('large Office PCYour network. Costs nothing. Whichever model its engine has is used.');
+    expect(everyday.textContent).toContain('Passed over now: Office PC does not answer.');
+    expect(button('Change what large costs')).toBeUndefined();
+  });
+
+  it('says how to pair another computer while there is none', async () => {
+    shows({});
+    await mount();
+    const everyday = work('Everyday work');
+    await press('Add a model', everyday);
+    await put(field('From', everyday), 'pair');
+    expect(everyday.textContent).toContain('switch on Lend this computer');
+    await press('Open Networking', everyday);
+    expect(network).toHaveBeenCalledOnce();
+  });
+
+  it('sets a company up where a model is added, with its key, and offers the models it lists', async () => {
+    shows({ routes: routes(engine), choices: [engine], prices: [] });
+    await mount();
+    const everyday = work('Everyday work');
+    await press('Add a model', everyday);
+    await put(field('From', everyday), 'new:anthropic');
+    await press('Connect', everyday);
+    expect(everyday.textContent).toContain('Enter your Anthropic API key.');
+    expect(ai.upsert).not.toHaveBeenCalled();
+    // A key that is not taken leaves no provider behind.
+    ai.models.mockRejectedValueOnce(new Error('upstream 401 Unauthorized'));
+    await put(field('API key', everyday), 'a-wrong-key');
+    await press('Connect', everyday);
+    expect(everyday.querySelector('[role="alert"]')!.textContent).toContain('Anthropic did not accept the key. It said: upstream 401');
+    expect(ai.delete).toHaveBeenCalledExactlyOnceWith('anthropic');
+
+    ai.models.mockResolvedValue(['one', 'two']);
+    const anthropic = { provider: 'anthropic', name: 'Anthropic', model: null, destination: { kind: 'cloud', host: 'api.anthropic.com' }, available: true };
+    shows({ routes: routes(engine), choices: [engine, anthropic], prices: [] });
+    await put(field('API key', everyday), 'a-key');
+    await press('Connect', everyday);
+    await wait(10);
+    expect(ai.upsert).toHaveBeenLastCalledWith({ id: 'anthropic', name: 'Anthropic', protocol: 'anthropic', baseUrl: 'https://api.anthropic.com', model: undefined, capabilities: ['chat'], enabled: true, allowLocal: false });
+    expect(ai.setKey).toHaveBeenLastCalledWith('anthropic', 'a-key');
+    expect((field('From', everyday) as HTMLSelectElement).value).toBe('anthropic');
+    expect(Array.from(everyday.querySelectorAll('datalist option')).map((o) => o.getAttribute('value'))).toEqual(['one', 'two']);
+    expect(container.innerHTML).not.toContain('a-key');
+    await put(field('Model', everyday), 'two');
+    await put(field('In', everyday), '3');
+    await put(field('Out', everyday), '15');
+    await press('Add', everyday);
+    expect(api.setPrice).toHaveBeenCalledExactlyOnceWith('anthropic', 'two', { inputUsd: 3, outputUsd: 15 });
+    expect(api.setRoute).toHaveBeenCalledExactlyOnceWith('everyday', [{ provider: 'oaiy-engine', model: '' }, { provider: 'anthropic', model: 'two' }]);
+  });
+
+  it('takes a typed name where a provider gives no list, and says when it is not in the one it gives', async () => {
+    shows({ routes: routes(engine), prices: [] });
+    ai.models.mockRejectedValueOnce(new Error('no')).mockResolvedValueOnce(['big']).mockResolvedValue([]);
+    await mount();
+    const everyday = work('Everyday work');
+    await press('Add a model', everyday);
+    await put(field('From', everyday), 'near');
+    await wait(10);
+    expect(everyday.textContent).toContain('Ollama gives no list of its models now, so type the exact name.');
+    await put(field('From', everyday), 'co');
+    await wait(10);
+    expect(everyday.textContent).not.toContain('does not list this one');
+    await put(field('Model', everyday), 'bigger');
+    expect(everyday.textContent).toContain('A company does not list this one.');
+    await put(field('From', everyday), 'near');
+    await wait(10);
+    expect(everyday.textContent).toContain('Ollama gives no list of its models now');
   });
 
   it('keeps what was typed when it was not taken', async () => {
@@ -223,15 +307,12 @@ describe('OrchestrationPanel', () => {
     expect(button('Ask').disabled).toBe(false);
   });
 
-  it('gives an example for each kind of app, none of which names a model', async () => {
+  it('says where an app connects and where the docs are, with no code on the page', async () => {
     shows({});
     await mount();
-    for (const kind of ['SoftN app', 'FormLogic or web page', 'Program']) {
-      await press(kind);
-      const code = container.querySelector('.connect-code')!.textContent!;
-      expect(code).toMatch(kind === 'SoftN app' ? /OaiyAgents\.softn\(softn\)/ : /http:\/\/127\.0\.0\.1:17972/);
-      expect(code).toMatch(/wants/);
-      expect(code).not.toMatch(/undefined|small|big/);
-    }
+    expect(container.textContent).toContain('http://127.0.0.1:17972/api/orchestration');
+    expect(container.querySelector('pre')).toBeNull();
+    await press('How to connect an app');
+    expect(openExternal).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/docs\/ORCHESTRATION\.md#connect-an-app$/));
   });
 });

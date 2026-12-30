@@ -14,8 +14,6 @@ import { configDefaults, defineConfig } from 'vitest/config';
  * non-DOM tests to keep fast.
  */
 export default defineConfig({
-  // (as in vite.config.ts: the apps' client file, which the Orchestration page hands out)
-  server: { fs: { allow: ['.', '../protocol'] } },
   test: {
     environment: 'jsdom',
     // A window that names no system, on every computer: jsdom's own puts the test computer's (`win32`, `linux`) in its

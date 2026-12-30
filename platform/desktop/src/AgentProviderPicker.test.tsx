@@ -14,7 +14,8 @@ vi.mock('./api', async (importOriginal) => {
   return { ...real, aiProviders: { ...real.aiProviders, list: m.list, upsert: m.upsert, setKey: m.setKey, models: m.models, delete: m.remove } };
 });
 
-import { AgentProviderPicker, agentCapable, didNotAnswer, freeId, looksLocal, startingModel, type ProviderPick } from './AgentProviderPicker';
+import { AgentProviderPicker, agentCapable, startingModel, type ProviderPick } from './AgentProviderPicker';
+import { didNotAnswer, freeId, looksLocal } from './providerSetup';
 import type { AiProviderPublic } from './api';
 
 const provider = (over: Partial<AiProviderPublic>): AiProviderPublic => ({
@@ -90,47 +91,22 @@ afterEach(() => {
 });
 
 describe('choosing an AI provider for the Agent', () => {
-  it('connects Neutrino-2 locally without a key and picks the advertised model, even when listed second', async () => {
-    m.models.mockResolvedValue(['another-model', 'neutrino-2']);
+  it('saves an optional key through the gateway without putting it in the provider record', async () => {
+    m.models.mockResolvedValue(['small']);
     await render();
-    await change(select('Provider'), 'preset:fermion-neutrino-2');
-    expect(input('Address').value).toBe('http://127.0.0.1:18112/v1');
-    expect(input('API key').value).toBe('');
-    expect(host.textContent).toContain('--api-key');
-    expect(host.textContent).toContain('fermion serve neutrino-2 --port 18112');
-    await click(button(/Connect/));
-    expect(m.upsert).toHaveBeenCalledWith({
-      id: 'fermion-neutrino-2',
-      name: 'Neutrino-2 (Fermion)',
-      protocol: 'openai',
-      baseUrl: 'http://127.0.0.1:18112/v1',
-      model: 'neutrino-2',
-      capabilities: ['chat'],
-      enabled: true,
-      allowLocal: true,
-    });
-    expect(m.setKey).not.toHaveBeenCalled();
-    expect(m.models).toHaveBeenCalledWith('fermion-neutrino-2');
-    expect(onPick).toHaveBeenCalledWith({ provider: 'fermion-neutrino-2', model: 'neutrino-2', name: 'Neutrino-2 (Fermion)' });
-  });
-
-  it('saves an optional Fermion key through the gateway without putting it in the provider record', async () => {
-    m.models.mockResolvedValue(['neutrino-2']);
-    await render();
-    await change(select('Provider'), 'preset:fermion-neutrino-2');
+    await change(select('Provider'), 'preset:openai-compatible');
+    await change(input('Address'), 'http://127.0.0.1:18112/v1');
     await change(input('API key'), 'local-test-key');
     await click(button(/Connect/));
-    expect(m.setKey).toHaveBeenCalledWith('fermion-neutrino-2', 'local-test-key');
+    expect(m.setKey).toHaveBeenCalledWith('openai-compatible', 'local-test-key');
     expect(m.upsert.mock.calls[0][0]).not.toHaveProperty('apiKey');
     expect(input('API key')).toBeNull();
     expect(host.textContent).not.toContain('local-test-key');
   });
 
-  it('keeps the saved Fermion key when the user leaves the key field blank on reconnect', async () => {
-    saved = [provider({
-      id: 'fermion-neutrino-2', name: 'Neutrino-2 (Fermion)', model: 'neutrino-2', baseUrl: 'http://127.0.0.1:18112/v1', hasKey: true,
-    })];
-    m.models.mockRejectedValueOnce(new Error('connection refused')).mockResolvedValue(['neutrino-2']);
+  it('keeps a local server’s saved key when the key field is left blank on reconnect', async () => {
+    saved = [provider({ id: 'near', name: 'Near', model: 'small', baseUrl: 'http://127.0.0.1:18112/v1', hasKey: true })];
+    m.models.mockRejectedValueOnce(new Error('connection refused')).mockResolvedValue(['small']);
     await render();
     expect(input('API key')).toBeNull();
     await click(button(/Change its address/));
@@ -138,34 +114,40 @@ describe('choosing an AI provider for the Agent', () => {
     expect(host.textContent).toContain('leave blank to keep the saved key');
     await click(button(/Connect/));
     expect(m.setKey).not.toHaveBeenCalled();
-    expect(onPick).toHaveBeenCalledWith({ provider: 'fermion-neutrino-2', model: 'neutrino-2', name: 'Neutrino-2 (Fermion)' });
+    expect(onPick).toHaveBeenCalledWith({ provider: 'near', model: 'small', name: 'Near' });
   });
 
-  it('never selects an unrelated model or borrows a saved key when another server answers on the Fermion port', async () => {
-    const disabled = provider({ id: 'fermion-neutrino-2', hasKey: true, enabled: false });
-    saved = [disabled];
-    m.models.mockResolvedValue(['another-model']);
+  it('sends a saved key to no other server than its own', async () => {
+    const near = provider({ id: 'near', name: 'Near', model: 'small', baseUrl: 'http://127.0.0.1:18112/v1', hasKey: true });
+    saved = [near];
+    m.models.mockRejectedValueOnce(new Error('connection refused')).mockRejectedValueOnce(new Error('502: upstream 401 Unauthorized')).mockResolvedValue(['small']);
     await render();
-    await change(select('Provider'), 'preset:fermion-neutrino-2');
+    await click(button(/Change its address/));
+    await change(input('Address'), 'http://192.168.1.9:8000/v1');
+    expect(host.textContent).toContain('the saved one is for the old address');
+    // It is tried there without the key, under a name of its own, and the provider stays as it was.
     await click(button(/Connect/));
-    expect(m.models).toHaveBeenCalledWith('fermion-neutrino-2-2');
-    expect(saved).toEqual([disabled]);
-    expect(host.querySelector('[role="alert"]')!.textContent).toContain('did not list “neutrino-2”');
-    expect(host.querySelector('[role="alert"]')!.textContent).not.toContain('did not answer');
-    expect(onPick).not.toHaveBeenCalled();
+    expect(host.textContent).toContain('Near asks for an API key it accepts. It said: upstream 401 Unauthorized. The saved key is for http://127.0.0.1:18112/v1: enter the one for this address.');
+    expect(m.upsert.mock.calls.map(([p]) => p.id)).toEqual(['near-probe']);
+    expect(m.models).toHaveBeenLastCalledWith('near-probe');
+    expect(m.remove).toHaveBeenCalledExactlyOnceWith('near-probe');
+    expect(m.setKey).not.toHaveBeenCalled();
+    // Where it answers with no key, the old one is forgotten before the provider is used at the new address.
+    m.upsert.mockClear();
+    await click(button(/Connect/));
+    expect(m.setKey).toHaveBeenCalledExactlyOnceWith('near', null);
+    expect(m.upsert.mock.calls.map(([p]) => [p.id, p.baseUrl, p.enabled])).toEqual([
+      ['near-probe', 'http://192.168.1.9:8000/v1', true], ['near', 'http://192.168.1.9:8000/v1', false], ['near', 'http://192.168.1.9:8000/v1', true],
+    ]);
+    expect(m.upsert.mock.invocationCallOrder[1]).toBeLessThan(m.setKey.mock.invocationCallOrder[0]);
+    expect(m.setKey.mock.invocationCallOrder[0]).toBeLessThan(m.upsert.mock.invocationCallOrder[2]);
   });
 
-  it('shows the launch command and retries an offline saved Fermion server without rewriting it', async () => {
-    saved = [provider({
-      id: 'fermion-neutrino-2', name: 'Neutrino-2 (Fermion)', model: 'neutrino-2', baseUrl: 'http://127.0.0.1:18112/v1',
-    })];
-    m.models.mockRejectedValueOnce(new Error('connection refused')).mockResolvedValue(['neutrino-2']);
+  it('offers no provider the Agent cannot work with, and none for a model the engine runs itself', async () => {
     await render();
-    expect(host.querySelector('[role="alert"]')!.textContent).toContain('fermion serve neutrino-2 --port 18112');
-    await click(button(/Try again/));
-    expect(host.querySelector('[role="alert"]')).toBeNull();
-    expect(m.upsert).not.toHaveBeenCalled();
-    expect(onPick).toHaveBeenCalledWith({ provider: 'fermion-neutrino-2', model: 'neutrino-2', name: 'Neutrino-2 (Fermion)' });
+    const offered = Array.from(select('Provider').options).map((o) => o.value);
+    expect(offered).toContain('preset:openai');
+    expect(offered.join()).not.toMatch(/anthropic|neutrino/);
   });
 
   it('adds LM Studio from its preset, on this computer, and starts on the first model it lists', async () => {
@@ -323,8 +305,10 @@ describe('a provider that does not answer', () => {
 
   it('says what it said in words, where it said something (a key refused), and never a socket’s error', () => {
     expect(didNotAnswer('OpenAI', 'https://api.openai.com/v1', false, new Error('502: the provider answered 401: Incorrect API key provided'))).toBe(
-      'OpenAI did not answer at https://api.openai.com/v1: check the address and the key. It said: the provider answered 401: Incorrect API key provided',
+      'OpenAI did not accept the key. It said: the provider answered 401: Incorrect API key provided',
     );
+    expect(didNotAnswer('Near', 'http://localhost:8000/v1', true, new Error('502: upstream 401 Unauthorized'))).toMatch(/^Near asks for an API key it accepts\./);
+    expect(didNotAnswer('OpenAI', 'https://api.openai.com/v1', false, new Error('502: upstream 500'))).toMatch(/^OpenAI did not answer at https:\/\/api\.openai\.com\/v1: check the address and the key\./);
     expect(didNotAnswer('Ollama', 'http://localhost:11434/v1', true, new Error('502: error sending request for url (http://localhost:11434/v1/models)'))).toBe(
       'Ollama did not answer at http://localhost:11434/v1: is its server running, with a model loaded?',
     );

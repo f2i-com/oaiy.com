@@ -23,7 +23,7 @@ mod primary;
 mod worker;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -34,6 +34,7 @@ use serde_json::{json, Value};
 use self::identity::Identity;
 use self::store::{Peers, Role, Settings};
 
+pub(crate) use primary::{chat_told_by, lent_models, Lent};
 pub use primary::{apply_defaults, chat_on_worker, choose_default, default_chat_entry, remote_services, router, service_target, ServiceTarget};
 
 /// The protocol a worker and a primary speak (`/worker/v1`).

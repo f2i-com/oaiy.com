@@ -4,7 +4,8 @@
  * The contract is docs/ORCHESTRATION.md. One plain file with nothing to install: a classic script (it makes the global
  * `OaiyAgents`), or `import './oaiy-agents.js'` for the same.
  *
- *   const oaiy = OaiyAgents.softn(softn);             // in a SoftN app, which its host answers for
+ *   const oaiy = OaiyAgents.softn(softn);             // in a classic SoftN app: in the Agent's preview or on softn.com
+ *   const oaiy = OaiyAgents.web(api);                 // in a Container v2 app, with `api` from 'softn:api': the same
  *   const oaiy = OaiyAgents.http();                   // on a page or in a program: this computer's OAIY
  *
  *   await oaiy.connect({
@@ -42,7 +43,7 @@ var OaiyAgents = (function () {
     return problem;
   }
 
-  /** `send(method, path, body)` gives `{status, body}`, or throws where nothing answered. */
+  /** `send(method, path, body, token)` gives `{status, body}`, or throws where nothing answered. */
   function connection(send) {
     async function call(method, path, body) {
       // (a question to the person is not known by a name: put again, it would ask them twice)
@@ -50,7 +51,7 @@ var OaiyAgents = (function () {
       for (var tried = 1; ; tried++) {
         var reply;
         try {
-          reply = await send(method, path, body);
+          reply = await send(method, path, body, self.token);
         } catch (lost) {
           // Every other call may be repeated: OAIY knows it by its requestId and answers it again, without paying again.
           if (tried === tries) throw refusal(0, { code: 'not_reached', message: 'OAIY could not be reached: ' + (lost && lost.message || lost) });
@@ -99,14 +100,17 @@ var OaiyAgents = (function () {
 
     var self = {
       /**
-       * Ask the person to let the app in, and wait for their answer. A session that is still there and has the same agents
-       * is used again. `onCode` is given the code to show beside it.
+       * Ask the person to let the app in, and wait for their answer. A session that is still there is used again, if its
+       * agents are the same and what they want is. `onCode` is given the code to show beside it.
        */
       connect: async function (asked) {
-        var names = asked.agents.map(function (a) { return a.id; }).sort().join();
+        // (an agent that must stay on this computer from now on is not let in as one that need not)
+        function of(agents) {
+          return agents.map(function (a) { var w = a.wants || a; return [a.id, w.work || 'everyday', w.where || 'any'].join(' '); }).sort().join();
+        }
         try {
           var had = await call('GET', '/session');
-          if (!asked.resumeRun && had.agents.map(function (a) { return a.id; }).sort().join() === names) return had;
+          if (!asked.resumeRun && of(had.agents) === of(asked.agents)) return had;
         } catch (none) {
           if (none.status !== 401 && none.status !== 403) throw none;
         }
@@ -129,7 +133,7 @@ var OaiyAgents = (function () {
           }
         }
       },
-      /** The session's token, where the app holds it itself (`http`): to give to `http({token})` later in the session. */
+      /** The session's token, where the app holds it itself: to give as `token` to connect with later in the session. */
       token: undefined,
       /** What the app may use and has spent. */
       session: function () { return call('GET', '/session'); },
@@ -142,32 +146,86 @@ var OaiyAgents = (function () {
     return self;
   }
 
-  /** OAIY over HTTP: this computer's, or `origin`. A page is let in for its own address alone. */
-  function http(options) {
-    var given = options || {};
-    var origin = given.origin === undefined ? 'http://127.0.0.1:17972' : given.origin;
-    var ask = given.fetch || function (url, init) { return fetch(url, init); };
-    var self = connection(async function (method, path, body) {
+  /** Asks the OAIY at `options.origin`, or this computer's, with `options.fetch` or the page's own. */
+  function over(options) {
+    var origin = options.origin === undefined ? 'http://127.0.0.1:17972' : options.origin;
+    var ask = options.fetch || function (url, init) { return fetch(url, init); };
+    return async function (method, path, body, token) {
       var headers = { 'content-type': 'application/json' };
-      if (self.token) headers.authorization = 'Bearer ' + self.token;
+      if (token) headers.authorization = 'Bearer ' + token;
       var reply = await ask(origin + API + path, { method: method, headers: headers, body: body === undefined ? undefined : JSON.stringify(body) });
       var text = await reply.text();
       return { status: reply.status, body: text ? JSON.parse(text) : null };
+    };
+  }
+
+  /** OAIY over HTTP: this computer's, or `origin`. A page is let in for its own address alone. */
+  function http(options) {
+    var self = connection(over(options || {}));
+    self.token = options && options.token;
+    return self;
+  }
+
+  /**
+   * OAIY for a SoftN app. In the Agent's preview the app's host asks OAIY and holds the token (`through`). Opened anywhere
+   * else, such as on softn.com, nobody there answers for OAIY (`through` gives null), and the app asks this computer's OAIY
+   * itself, with `fetchThere`. Its permission.json names that:
+   * `{"permissions": {"net": {"enabled": true, "allowed_hosts": ["127.0.0.1"], "allow_http": true}}}`.
+   */
+  function either(through, fetchThere, options) {
+    var given = options || {};
+    var direct = over({ origin: given.origin, fetch: function (url, init) {
+      return fetchThere(url, init).catch(function (lost) {
+        var why = String(lost && lost.message || lost);
+        throw /failed to fetch|networkerror|load failed/i.test(why) ? new Error('OAIY is not running on this computer, or the browser does not let this site reach it') : lost;
+      });
+    } });
+    var way = null;
+    var self = connection(async function (method, path, body, token) {
+      if (way === direct) return direct(method, path, body, token);
+      var reply = await through(method, path, body).catch(function (why) {
+        // (what SoftN says of an app that nothing stands behind)
+        if (/no connected backend/i.test(why.message)) return null;
+        throw why;
+      });
+      // (a server of the app's own may answer there instead: OAIY tells of the agents, or says why not with a code)
+      var said = reply && reply.body;
+      if (!way && reply && (reply.status === 404 || !(said && (Array.isArray(said.agents) || said.error && said.error.code)))) reply = null;
+      if (!reply && way) throw new Error('the app\'s host gave no answer');
+      way = reply ? through : direct;
+      return reply || direct(method, path, body, token);
     });
     self.token = given.token;
     return self;
   }
 
-  /** OAIY through the SoftN app's host, which holds the token: `softn` is the app's global. */
-  function softn(host) {
-    return connection(function (method, path, body) {
+  /** For a classic SoftN app: `host` is its global `softn`. */
+  function softn(host, options) {
+    function call(ask) {
       return new Promise(function (done, lost) {
-        host.backend.call('oaiyAgents', { method: method, path: path, body: body === undefined ? null : body }, function (reply) {
-          if (!reply || reply.error || !reply.result) lost(new Error(reply && reply.error ? String(reply.error) : 'the host gave no answer'));
-          else done(reply.result);
+        ask(function (reply) {
+          if (reply && !reply.error) done(reply);
+          else lost(new Error(reply && reply.error ? String(reply.error) : 'the host gave no answer'));
         });
       });
-    });
+    }
+    return either(function (method, path, body) {
+      return call(function (answer) { host.backend.call('oaiyAgents', { method: method, path: path, body: body === undefined ? null : body }, answer); })
+        .then(function (reply) { return reply.result || null; });
+    }, function (url, init) {
+      return call(function (answer) { host.net.fetch(url, init, answer); })
+        .then(function (reply) { return { status: reply.status, text: function () { return Promise.resolve(reply.body); } }; });
+    }, options);
+  }
+
+  /** For a Container v2 app: `api` is what it imports from 'softn:api'. */
+  function web(api, options) {
+    return either(async function (method, path, body) {
+      var reply = await api.fetch(API + path, { method: method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+      var said;
+      try { said = JSON.parse(await reply.text() || 'null'); } catch (page) { return null; }
+      return { status: reply.status, body: said };
+    }, function (url, init) { return fetch(url, init); }, options);
   }
 
   /**
@@ -230,6 +288,6 @@ var OaiyAgents = (function () {
   function fraction(root) { return ((root - Math.floor(root)) * 4294967296) | 0; }
   function turn(word, by) { return (word >>> by) | (word << (32 - by)); }
 
-  return { http: http, softn: softn, play: play, hash: hash, canonical: canonical };
+  return { http: http, softn: softn, web: web, play: play, hash: hash, canonical: canonical };
 })();
 if (typeof globalThis !== 'undefined') globalThis.OaiyAgents = OaiyAgents;

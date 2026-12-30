@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::binding::{engine_way, look_up, set_up, Binding, Destination, Way};
+use super::binding::{engine_way, lent_by, lent_way, look_up, set_up, Binding, Destination, Way};
 use super::money::Price;
 use super::{now_ms, Answer, Core, Inner, Refusal, Session};
 use crate::ai::routes::ENGINE_PROVIDER_ID;
@@ -41,7 +41,7 @@ pub(super) struct Order {
     ways: Vec<Way>,
 }
 
-/// A model, as the owner's page names it. The engine's is whichever the engine has: its name is not looked at.
+/// A model, as the owner's page names it. An OAIY's engine answers with whichever it has: its name is not looked at.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Given {
@@ -94,11 +94,11 @@ impl Inner {
     /// What `way` would hold of the money for a question of `tokens` (the most in, the most out) in `run`, or why it cannot
     /// be asked: its price is not known, or there is not that much left. What the question holds already is counted as left.
     pub(super) fn room_for(&self, way: &Way, session: &Session, run: &str, request: &str, tokens: (u64, u64)) -> Answer<(Option<Price>, u64)> {
-        // (the engine is the owner's own; anything else has a price they entered, if only "nothing")
-        if way.is_engine() {
+        // (an OAIY's engine is the owner's own; anything else has a price they entered, if only "nothing")
+        if way.is_oaiy() {
             return Ok((None, 0));
         }
-        let price = self.price(&way.provider, &way.model).ok_or_else(|| missing_price(&way.model))?;
+        let price = self.price(&way.provider, &way.base_url, &way.model).ok_or_else(|| missing_price(&way.model))?;
         if price.is_free() {
             return Ok((None, 0));
         }
@@ -139,16 +139,19 @@ impl Core {
         })
     }
 
-    /// The model `given` names, where it is now. It has a price, unless it is the engine's.
+    /// The model `given` names, where it is now. It has a price, unless it is an OAIY's own.
     fn way(&self, ai: &AiState, given: &Given) -> Answer<Way> {
         if given.provider == ENGINE_PROVIDER_ID {
             return Ok(engine_way());
+        }
+        if let Some(node) = given.provider.strip_prefix(super::binding::LENT) {
+            return lent_by(node, "that computer").map(|l| lent_way(&l)).map_err(|why| Refusal::conflict("model_unavailable", why));
         }
         let provider = set_up(ai, &given.provider).map_err(|why| Refusal::conflict("model_unavailable", why))?;
         if given.model.trim().is_empty() || given.model.len() > 256 {
             return Err(Refusal::invalid(format!("say which model of {}", provider.name)));
         }
-        if self.lock().price(&given.provider, &given.model).is_none() {
+        if self.lock().price(&given.provider, &provider.base_url, &given.model).is_none() {
             return Err(missing_price(&given.model));
         }
         let destination = Destination::of(&provider.base_url);
@@ -169,7 +172,7 @@ impl Core {
         for agent in &mut agents {
             let had = agent.pinned.take();
             let Some(given) = routing.agents.get(&agent.agent) else { continue };
-            let had = had.filter(|w| w.provider == given.provider && (w.is_engine() || w.model == given.model));
+            let had = had.filter(|w| w.provider == given.provider && (w.is_oaiy() || w.model == given.model));
             let way = match (self.way(ai, given), had) {
                 (Ok(way), Some(had)) if way == had => had,
                 (Err(_), Some(had)) => had,

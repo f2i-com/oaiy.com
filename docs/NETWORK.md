@@ -161,6 +161,9 @@ there (its engines' discovery, `llm.context_tokens`; null before they say), whic
   queue), their models' ids, and the computers found on the network with what each says it has;
   `agent_model_set` can choose a worker's language model when the person asks. Setting the network up and pairing
   are the Agent's only where the person ticks *Let the Agent pair and set up this computer* (below).
+- **Apps with AI agents**: a worker's language model can be one of the models in **Connections → Orchestration**, where
+  questions go to it in the order the person sets, and on to the next model while it is off or taken by a call
+  ([how](ORCHESTRATION.md#which-model-answers)).
 - **Engines → Other computers** lists each paired worker's GPUs and models by kind, and makes one of them this
   computer's **default** of its kind (*Make default*; *Use this computer's* gives it back). A worker's model as the
   default is marked `default` in the catalogue in place of this computer's own, so Flows' *Default … model* settings

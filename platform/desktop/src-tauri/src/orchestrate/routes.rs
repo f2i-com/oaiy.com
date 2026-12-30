@@ -112,7 +112,7 @@ struct Looks {
 }
 
 async fn overview(State(api): State<Api>, Query(looks): Query<Looks>) -> Response {
-    let mut all = api.core.overview();
+    let mut all = api.core.overview(&api.ai);
     // (without being asked for, they come only while a question waits: every page looks here every few seconds)
     if looks.choices || all["requests"].as_array().is_some_and(|r| !r.is_empty()) {
         all["choices"] = json!(api.core.choices(&api.ai).await);
@@ -188,7 +188,7 @@ async fn set_price(
                 .ok_or_else(|| Refusal::invalid(format!("a price is from 0 to {} dollars for a million tokens", money::MAX_PRICE_USD)))?),
             _ => return Err(Refusal::invalid("a price is for the tokens in and the tokens out")),
         };
-        api.core.set_price(&p.provider, &p.model, price)
+        api.core.set_price(&api.ai, &p.provider, &p.model, price)
     }))
 }
 

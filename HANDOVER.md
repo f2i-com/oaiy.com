@@ -231,12 +231,14 @@ On `main` after 0.1.37, not released.
 - An app asks OAIY for decisions from several agents. It can be a SoftN app, a web page such as FormLogic's, or a program. It says what each agent's work is (everyday, quick or careful) and what must stay on this computer. It never names a model or sees a key.
 - **OAIY chooses the model for every question.** The owner keeps an order of models for each kind of work, and a question goes to the first that can take it. One that is off, taken by a call, or too dear for what the app has left is passed over. The order can change while apps run.
 - The owner lets each app in once, in OAIY's window, with a spending limit, a time, and whether a company's models may be asked at all. One agent can be fixed to one model.
-- **Connections → Orchestration** is the page for it: the orders and prices, the apps with who answered each question, one question tried on two models at once, and examples to copy into an app.
+- **Connections → Orchestration** is the page for it: the orders and prices, the apps with who answered each question, and one question tried on two models at once.
+- **An order can hold** OAIY's engine, the engine of a paired computer with OAIY, and external APIs such as OpenAI and Anthropic. An API's key is entered where the model is added. An example for connecting an app is in the docs, not on the page.
+- **SoftN apps hosted on softn.com can use it too**, on a computer where OAIY runs. Tried on the live site in Chrome with a classic app and a Container v2 app. They need a `permission.json` ([which](docs/ORCHESTRATION.md#a-softn-app-on-softncom)); the starter has it.
 - OAIY keeps each agent's history apart, gives back only an action the app allowed, answers a repeated question from its record, and holds the most a call could cost before sending it. A question that may have been charged for is never sent to a second model. A finished run can be played again with every model off.
 - To try it: New SoftN app → **Rock Paper Scissors**. The Agent can build such apps, and its guide says how.
 - The client is one file, `platform/protocol/clients/javascript/oaiy-agents.js`. The core is `platform/desktop/src-tauri/src/orchestrate/`.
 - **Tested with made-up models only**, over HTTP and in the Agent's preview, including a business enquiry that goes from reception to sales. Not yet with a real model on this computer and a real company's together.
-- **Not built:** what the brief has for FormLogic's servers (managed workers, credits, separate customers, a paired device from another computer). It needs work on FormLogic's side, and can use the same operations.
+- **Not built:** what the brief has for FormLogic's servers (managed workers, credits, separate customers, a person's own computer answering for a server). It needs work on FormLogic's side, and can use the same operations.
 
 **MiniCPM-o no longer takes "next Tuesday" for a day in October.** On a real call it did, on 30 December: the date was in its note, but the caller's saved notes after it were full of bookings from October.
 - A call's note now ends with the coming days by name, each with its date. Text messages have the same list. MiniCPM-o also gets the date as the first thing it reads.

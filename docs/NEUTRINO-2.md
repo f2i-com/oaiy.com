@@ -81,8 +81,11 @@ and enter the same key in OAIY. Keep it out of projects and shared flows.
 
 ### Connect to the separate server
 
-1. Open **Settings → Agent → An AI provider**. Select **Neutrino-2 (Fermion)**.
-   If your version lacks the preset, choose **Another OpenAI-compatible server**.
+OAIY's own engine runs Neutrino-2, so it is no longer among the providers to
+choose from. Connect Fermion's server only if you want that one instead.
+
+1. Open **Settings → Agent → An AI provider**. Select **Another
+   OpenAI-compatible server**.
 2. Use `http://127.0.0.1:18112/v1` and the key you configured, if any.
    Click **Connect** and select `neutrino-2`. Save the model choice.
 3. Start a new conversation. Ask for a short answer, then ask the Agent to

@@ -239,7 +239,7 @@ const PAGE: Record<BuiltinView, { tab: string; icon: LucideIcon; copy: string }>
   python: { tab: 'Python', icon: HardDrive, copy: 'Install the bundled Python runtime and manage virtual environments.' },
   network: { tab: 'Networking', icon: Network, copy: 'Pair computers on your network to share models, GPUs and flows.' },
   connections: { tab: 'Connections', icon: ShieldCheck, copy: 'Manage which apps and accounts can run flows and use plugins.' },
-  orchestration: { tab: 'Orchestration', icon: Waypoints, copy: 'Choose which model answers your apps, see what they ask and connect new ones.' },
+  orchestration: { tab: 'Orchestration', icon: Waypoints, copy: 'Choose which model answers your apps, see which one did and connect new apps.' },
   providers: { tab: 'AI providers', icon: Sparkles, copy: 'Connect your flows to local models and cloud providers.' },
   plugins: { tab: 'Plugins', icon: Puzzle, copy: 'Install and manage plugins that add connectors and events to your flows.' },
   settings: { tab: 'General', icon: Settings2, copy: 'Run setup, check for updates and find your local API address.' },
@@ -1216,7 +1216,7 @@ export default function App() {
             {view === 'models' && <ModelsPanel onOpenEngines={() => setView('engines')} />}
             {view === 'providers' && <AiProvidersPanel />}
             {view === 'connections' && <ConnectionsPanel />}
-            {view === 'orchestration' && <OrchestrationPanel onOpenProviders={() => setView('providers')} />}
+            {view === 'orchestration' && <OrchestrationPanel onOpenNetwork={() => setView('network')} />}
             {view === 'python' && <PythonPanel />}
             {view === 'settings' && <SettingsPanel />}
             {view === 'backup' && <BackupSettings />}

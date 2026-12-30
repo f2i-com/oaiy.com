@@ -2354,6 +2354,7 @@ input.is-mono { font-family: var(--font-mono); font-size: 12px; }
 .route-model .banner-actions { margin-top: 8px; }
 .link-line.is-off { color: var(--amber); }
 .route-add { display: flex; align-self: stretch; flex-direction: column; gap: 10px; border-top: 1px solid var(--border); padding-top: 10px; }
+.route-add-model { display: flex; flex-direction: column; gap: 10px; }
 .route-add .ask-price { margin: 0; }
 .route-add > .banner-actions { flex-wrap: wrap; }
 .pairing-list li.routed-app { flex-direction: column; align-items: stretch; gap: 0; }
@@ -2367,9 +2368,6 @@ input.is-mono { font-family: var(--font-mono); font-size: 12px; }
 .try-answers { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); margin: 0; padding: 0; gap: 10px; list-style: none; }
 .try-answers li { display: flex; min-width: 0; flex-direction: column; gap: 4px; border: 1px solid var(--border); border-radius: var(--r-ctl); background: var(--surface-soft); padding: 12px 14px; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 .try-answers strong { font-size: 15px; white-space: pre-wrap; }
-.connect-kinds { display: flex; flex-wrap: wrap; gap: 6px; }
-.connect-kinds [aria-pressed='true'] { border-color: var(--primary); color: var(--text); }
-.connect-code { max-height: 380px; margin: 0; overflow: auto; border: 1px solid var(--border); border-radius: var(--r-ctl); background: var(--surface-soft); padding: 12px 14px; font-family: var(--font-mono); font-size: 12px; line-height: 1.55; }
 .ask-card .pairing-actions { flex-wrap: wrap; align-items: center; }
 .pairing-list { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .pairing-list li { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 13px; }

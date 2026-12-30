@@ -1,15 +1,20 @@
 import { useState } from 'react';
 import { ArrowUp, Plus, Waypoints, X } from 'lucide-react';
 import { orchestration, type AgentWork, type ModelPrice, type ModelWay } from './api';
+import OrchestrationAdd from './OrchestrationAdd';
 import type { Orchestrating } from './OrchestrationPanel';
 import { PriceFields, usePriceDraft } from './PriceFields';
-import { ENGINE, WORK, keyOf, modelOptions, placeName, priceOf, priceWords, wayName } from './orchestrationWords';
+import { ENGINE, WORK, isOaiy, keyOf, placeName, priceOf, priceWords, wayName } from './orchestrationWords';
 
 /** Which model does which work: the order OAIY goes by, and what each model costs. */
 
-type Props = Orchestrating & { onOpenProviders: () => void };
+type Props = Orchestrating & {
+  /** Read everything again: a provider was set up here. */
+  refresh: () => Promise<void>;
+  onOpenNetwork: () => void;
+};
 
-export default function OrchestrationRoutes({ all, busy, act, onOpenProviders }: Props) {
+export default function OrchestrationRoutes({ all, busy, act, refresh, onOpenNetwork }: Props) {
   const [adding, setAdding] = useState<AgentWork | null>(null);
   const save = (work: AgentWork, ways: { provider: string; model: string }[], done: string) =>
     act(() => orchestration.setRoute(work, ways.map(({ provider, model }) => ({ provider, model }))), done);
@@ -56,12 +61,13 @@ export default function OrchestrationRoutes({ all, busy, act, onOpenProviders }:
                 </ol>
               )}
               {adding === id ? (
-                <AddModel
+                <OrchestrationAdd
                   taken={follows ? [] : ways}
                   all={all}
                   busy={busy}
+                  refresh={refresh}
                   onCancel={() => setAdding(null)}
-                  onOpenProviders={onOpenProviders}
+                  onOpenNetwork={onOpenNetwork}
                   onAdd={async (way, price) => {
                     const added = await act(async () => {
                       if (price) await orchestration.setPrice(way.provider, way.model, price);
@@ -99,13 +105,13 @@ function Way({ way, all, busy, act, place, onUp, onRemove }: Orchestrating & { w
       <span className="route-model">
         <strong>{name}</strong> <span className="pairing-product">{way.providerName}</span>
         <small className="link-line">
-          {placeName(way.destination)}. {way.provider === ENGINE ? 'Costs nothing. Whichever model your engine has is used.' : price ? priceWords(price) : 'Its price is not known, so it is passed over.'}
+          {placeName(way.destination)}. {isOaiy(way.provider) ? `Costs nothing. Whichever model ${way.provider === ENGINE ? 'your' : 'its'} engine has is used.` : price ? priceWords(price) : 'Its price is not known, so it is passed over.'}
         </small>
         {off && <small className="link-line is-off">Passed over now: {choice?.why || `${way.providerName} is not set up any more`}.</small>}
         {pricing && <ChangePrice way={way} price={price} busy={busy} act={act} onDone={() => setPricing(false)} />}
       </span>
       <span className="banner-actions">
-        {way.provider !== ENGINE && !pricing && (
+        {!isOaiy(way.provider) && !pricing && (
           <button className="btn-tiny" disabled={busy} aria-label={`Change what ${name} costs`} onClick={() => setPricing(true)}>
             Price
           </button>
@@ -140,75 +146,5 @@ function ChangePrice({ way, price, busy, act, onDone }: { way: ModelWay; price?:
         </button>
       </span>
     </>
-  );
-}
-
-function AddModel({ taken, all, busy, onAdd, onCancel, onOpenProviders }: {
-  taken: ModelWay[];
-  all: Orchestrating['all'];
-  busy: boolean;
-  onAdd: (way: ModelWay, price: { inputUsd: number; outputUsd: number } | null) => Promise<void>;
-  onCancel: () => void;
-  onOpenProviders: () => void;
-}) {
-  const options = modelOptions(all.choices ?? []);
-  const [provider, setProvider] = useState('');
-  const [model, setModel] = useState('');
-  const draft = usePriceDraft();
-  const from = options.find((o) => o.provider === provider);
-  const way: ModelWay | null = from ? { provider, providerName: from.name, model: provider === ENGINE ? '' : model.trim(), destination: from.destination } : null;
-  const key = way ? keyOf(way) : '';
-  const priced = !way || provider === ENGINE || Boolean(priceOf(all.prices, provider, way.model));
-  const typed = priced ? null : draft.read(key);
-  const twice = taken.some((w) => keyOf(w) === key);
-  const ready = way && (provider === ENGINE || way.model) && !twice && (priced || typed);
-  return (
-    <form
-      className="route-add"
-      onSubmit={(e) => {
-        e.preventDefault();
-        if (ready) void onAdd(way, typed);
-      }}
-    >
-      <label className="form-row">
-        <span>From</span>
-        <select
-          value={provider}
-          disabled={busy}
-          onChange={(e) => {
-            setProvider(e.target.value);
-            setModel(options.find((o) => o.provider === e.target.value)?.model ?? '');
-          }}
-        >
-          <option value="">Choose</option>
-          {options.map((o) => (
-            <option key={o.provider} value={o.provider}>
-              {o.name} · {placeName(o.destination)}
-              {o.available ? '' : ' (not ready now)'}
-            </option>
-          ))}
-        </select>
-      </label>
-      {way && provider !== ENGINE && (
-        <label className="form-row">
-          <span>Model</span>
-          <input value={model} disabled={busy} spellCheck={false} onChange={(e) => setModel(e.target.value)} />
-        </label>
-      )}
-      {way && provider === ENGINE && <p className="form-hint">Whichever model your engine has when a question comes. You choose it under Engines.</p>}
-      {way?.model && !priced && <PriceFields title={`What ${way.model} costs (${way.providerName})`} draft={draft} id={key} disabled={busy} />}
-      <span className="banner-actions">
-        <button type="submit" className="btn-tiny btn-primary" disabled={busy || !ready}>
-          Add
-        </button>
-        <button type="button" className="btn-tiny" disabled={busy} onClick={onCancel}>
-          Cancel
-        </button>
-        <button type="button" className="btn-tiny" onClick={onOpenProviders}>
-          Set up another provider
-        </button>
-        {twice && <span className="form-hint">It is in this order already.</span>}
-      </span>
-    </form>
   );
 }

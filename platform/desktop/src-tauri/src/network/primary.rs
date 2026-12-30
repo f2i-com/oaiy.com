@@ -24,6 +24,8 @@ use super::identity::{commitment, is_nonce, nonce, pairing_code, short, Identity
 use super::store::{now_ms, Peer, Role, Settings, WorkerDefault};
 use super::tls::{self, Pin};
 use super::{lock, worker, Network, PROTOCOL};
+use crate::ai::gateway::{read_told, unsent, ChatFailure, GatewayError, Told};
+use crate::ai::providers::Protocol;
 
 /// How often a paired worker is asked how it is, and how long it has to answer (it answers within five seconds
 /// whatever its engines do, `worker::ENGINES_WAIT`: the rest is the LAN's, a slow Wi-Fi's included).
@@ -1022,6 +1024,62 @@ pub async fn chat_on_worker(node_id: &str, mut body: Value) -> Response {
         o.remove("provider");
     }
     chat_on(net, node_id, axum::body::Bytes::from(body.to_string())).await
+}
+
+/// A paired worker's language model, as an app's questions can go to it (`orchestrate`): whichever its engine has.
+#[derive(Clone, Debug)]
+pub(crate) struct Lent {
+    pub node_id: String,
+    /// The worker's name.
+    pub name: String,
+    /// The model it has, as last heard; empty where it has none, or was not heard from yet.
+    pub model: String,
+    /// Why it cannot be asked now.
+    pub why: Option<String>,
+}
+
+/// The language model of each paired worker, while this computer uses others.
+pub(crate) fn lent_models(net: &Network) -> Vec<Lent> {
+    if !net.settings().uses() {
+        return Vec::new();
+    }
+    let workers: Vec<Peer> = net.inner().peers().list().iter().filter(|p| p.role == Role::Worker).cloned().collect();
+    let nodes = lock(&net.inner().nodes);
+    let lent = |p: Peer| {
+        let state = nodes.get(&p.node_id);
+        let heard = state.and_then(|s| s.capabilities.as_ref());
+        let model = heard.and_then(|c| c.pointer("/discovery/defaults/llm")).and_then(Value::as_str).unwrap_or("").to_string();
+        let why = if !state.is_some_and(|s| s.online) {
+            Some(format!("{} does not answer", p.name))
+        } else if heard.is_some_and(|c| c.get("enginesDown") == Some(&json!(true)) || c.get("discovery").is_none_or(Value::is_null)) {
+            Some(format!("{}'s engine is not running", p.name))
+        } else {
+            model.is_empty().then(|| format!("no language model is chosen in {}'s Engines", p.name))
+        };
+        Lent { node_id: p.node_id, name: p.name, model, why }
+    };
+    workers.into_iter().map(lent).collect()
+}
+
+/// Put a chat to a paired worker's language model and wait for the whole answer, saying how a failure stands
+/// (`ai::gateway::chat_told`, for a worker). Dropping the future drops the request.
+pub(crate) async fn chat_told_by(net: &Network, node_id: &str, body: &Value, most: u64) -> Result<Told, ChatFailure> {
+    let (peer, client) = worker_of(net, node_id).map_err(|_| ChatFailure::NotSent(GatewayError::BadRequest(format!("{node_id} is not a computer this one uses"))))?;
+    let sent = client.post(url(&peer.address, "/worker/v1/chat")).header("content-type", "application/json").body(body.to_string()).send().await;
+    let answer = match sent {
+        Ok(resp) => read_told(resp, Protocol::OpenAi, most, false).await,
+        Err(e) => {
+            if e.is_connect() {
+                went_offline(net, &peer, &e);
+            }
+            Err(unsent(e))
+        }
+    };
+    if matches!(answer, Err(ChatFailure::Refused { status: 409, .. })) {
+        // (it has another model than the one last heard of: heard of now, rather than at the next heartbeat)
+        check(net, &peer).await;
+    }
+    answer
 }
 
 // ---------------------------------------------------------------------------------------------------------------

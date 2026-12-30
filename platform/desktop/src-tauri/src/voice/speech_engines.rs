@@ -6,6 +6,7 @@
 //! call is on, and has OAIY Voice start again with what changed.
 
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::extract::{Path, State};
@@ -22,12 +23,38 @@ use crate::services::registry::RegistryHandle;
 /// The longest an update takes: some 36 MB on a slow line, and its trial.
 const LONGEST: Duration = Duration::from_secs(20 * 60);
 
-/// Held while an engine is changed.
-pub(crate) static CHANGING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// An engine is being changed, for as long as this is held. One at a time.
+pub(crate) struct Changing(());
+
+impl Changing {
+    pub fn begin() -> Option<Self> {
+        flag(|on| !on.swap(true, Ordering::AcqRel)).then_some(Self(()))
+    }
+}
+
+impl Drop for Changing {
+    fn drop(&mut self) {
+        flag(|on| on.store(false, Ordering::Release));
+    }
+}
 
 /// An engine is being updated: its files are not to be installed over, or taken away, meanwhile.
 pub fn changing() -> bool {
-    CHANGING.try_lock().is_err()
+    flag(|on| on.load(Ordering::Acquire))
+}
+
+/// Whether one is being changed. (Each test has its own: they run at once, in one program.)
+fn flag<T>(with: impl FnOnce(&AtomicBool) -> T) -> T {
+    #[cfg(not(test))]
+    {
+        static ON: AtomicBool = AtomicBool::new(false);
+        with(&ON)
+    }
+    #[cfg(test)]
+    {
+        thread_local!(static ON: AtomicBool = const { AtomicBool::new(false) });
+        ON.with(with)
+    }
 }
 
 /// Run the speech service's program for `ask`, and what it says of the engines (the last line it writes).
@@ -53,7 +80,7 @@ async fn run(registry: &RegistryHandle, ask: &[&str]) -> Result<Value, String> {
 /// Something to do to the engines, by itself and with no call on; then OAIY Voice, where it runs, starts again with it.
 /// `applied` says whether it did: a call that began meanwhile is not cut off, and what changed is used from the next start.
 async fn change(hub: VoiceHub, ask: Vec<String>, hears: Option<Hears>) -> Result<Value, String> {
-    let Ok(_one) = CHANGING.try_lock() else {
+    let Some(_one) = Changing::begin() else {
         return Err("A speech engine is being changed already: wait for that to finish.".into());
     };
     if live_call_count() > 0 {

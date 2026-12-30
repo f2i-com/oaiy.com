@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { FlaskConical } from 'lucide-react';
 import { orchestration, type OrchestrationDecision, type OrchestrationRun } from './api';
 import type { Orchestrating } from './OrchestrationPanel';
-import { dollars, modelOptions, priceOf, routeOf, typedAmount, waysFor } from './orchestrationWords';
+import { dollars, isOaiy, modelOptions, priceOf, routeOf, typedAmount, waysFor } from './orchestrationWords';
 
 /** One question, put to two models at once, the way an app's are: to see OAIY route, and to compare. */
 
@@ -11,7 +11,7 @@ const ENDED = ['decided', 'failed', 'cancelled'];
 
 export default function OrchestrationTry({ all }: Orchestrating) {
   const choices = all.choices ?? [];
-  const options = modelOptions(choices.filter((c) => c.available)).filter((o) => o.destination.kind === 'engine' || priceOf(all.prices, o.provider, o.model));
+  const options = modelOptions(choices.filter((c) => c.available), all.routes).filter((o) => isOaiy(o.provider) || priceOf(all.prices, o.provider, o.model));
   const [question, setQuestion] = useState('A customer writes: “My heating stopped and I have a newborn at home.” Is this urgent?');
   const [answers, setAnswers] = useState('urgent, can wait');
   const [picked, setPicked] = useState<[string, string]>(['', '']);

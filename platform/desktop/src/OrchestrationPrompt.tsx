@@ -4,7 +4,7 @@ import { orchestration, type ModelChoice, type ModelPrice, type OrchestrationAsk
 import { useToast } from './Toasts';
 import { useVisiblePoll } from './useVisiblePoll';
 import { PriceFields, usePriceDraft } from './PriceFields';
-import { WORK, askingWho, dollars, isHere, modelOptions, placeWords, priceOf, priceWords, quoted, routeOf, wayName, waysFor, type ModelOption } from './orchestrationWords';
+import { WORK, askingWho, dollars, isHere, isOaiy, modelOptions, placeWords, priceOf, priceWords, quoted, routeOf, wayName, waysFor, type ModelOption } from './orchestrationWords';
 
 /**
  * An app wants to put questions to AI models through OAIY. Nothing reaches a model before the person answers here: whether
@@ -66,7 +66,7 @@ function Asking({ ask, choices, prices, routes, moving, onAnswered }: { ask: Orc
   const [busy, setBusy] = useState(false);
   const draft = usePriceDraft();
 
-  const options = modelOptions(choices.filter((c) => c.available));
+  const options = modelOptions(choices.filter((c) => c.available), routes);
   const given = ask.agents.map((agent) => {
     const local = agent.wants.where === 'local';
     const order = routeOf(routes, agent.wants.work);
@@ -77,12 +77,12 @@ function Asking({ ask, choices, prices, routes, moving, onAnswered }: { ask: Orc
   const companies = [...new Set(routed.flatMap(({ order, local }) => (local ? [] : order.filter((w) => w.destination.kind === 'cloud').map((w) => `${w.model} (${w.providerName})`))))];
   // A model an agent is fixed to needs a price before it may be asked, each once however many agents have it; one in
   // OAIY's order has had its price since it was put there.
-  const paid = given.reduce<ModelOption[]>((all, { option }) => (option && option.destination.kind !== 'engine' && !all.some((o) => o.key === option.key) ? [...all, option] : all), []);
+  const paid = given.reduce<ModelOption[]>((all, { option }) => (option && !isOaiy(option.provider) && !all.some((o) => o.key === option.key) ? [...all, option] : all), []);
   const unpriced = paid.filter((o) => !priceOf(prices, o.provider, o.model));
   const isPaid = (price: { inputUsd: number; outputUsd: number } | null | undefined) => !price || price.inputUsd > 0 || price.outputUsd > 0;
   const costs =
     paid.some((o) => isPaid(priceOf(prices, o.provider, o.model) ?? draft.read(o.key))) ||
-    routed.some(({ ways }) => ways.some((w) => w.destination.kind !== 'engine' && isPaid(priceOf(prices, w.provider, w.model))));
+    routed.some(({ ways }) => ways.some((w) => !isOaiy(w.provider) && isPaid(priceOf(prices, w.provider, w.model))));
   const most = Number(ceiling);
   const missing = given.some(({ agent, option }) => picked[agent.id] && !option)
     ? 'A model you chose is not there any more: choose again.'

@@ -467,7 +467,7 @@ mod tests {
         assert_eq!((reg.hears(), reg.hears_args()), (Hears::Stt, &["--hears", "stt"][..]));
         // While an engine is updated nothing else has its files, and the voice cannot be switched under it.
         {
-            let _one = crate::voice::speech_engines::CHANGING.try_lock().unwrap();
+            let _one = crate::voice::speech_engines::Changing::begin().unwrap();
             assert_eq!(reg.install_streaming(ID).unwrap_err(), UPDATING);
             assert_eq!(reg.begin_uninstall(ID).unwrap_err(), UPDATING);
             assert_eq!(reg.set_voice_backend(VoiceBackend::Standard).unwrap_err(), UPDATING);

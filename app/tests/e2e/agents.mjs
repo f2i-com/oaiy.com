@@ -92,7 +92,7 @@ try {
         const out = document.getElementById('out');
         document.getElementById('go').addEventListener('click', async () => {
           try {
-            const oaiy = globalThis.OaiyAgents.http({ origin: '', fetch: (url, init) => api.fetch(url, init) });
+            const oaiy = globalThis.OaiyAgents.web(api);
             await oaiy.connect({ app: { id: 'other', name: 'Says it is another' }, agents: [{ id: 'one' }], onCode: (code) => { out.textContent = 'code ' + code + '.'; } });
             const run = await oaiy.openRun({ requestId: 'r', appId: 'ask-one', schemaVersion: 1, agents: [{ id: 'one' }] });
             const d = await run.decide({ requestId: 'q', stepId: 's', agentId: 'one', stateVersion: 0, allowedActions: [{ name: 'nod' }] });

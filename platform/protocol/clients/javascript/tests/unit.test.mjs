@@ -83,6 +83,56 @@ test('in a SoftN app the host is asked, and no token is seen', async () => {
   await assert.rejects(soon(() => client.session()), { code: 'not_reached' });
 });
 
+test('a SoftN app with no host that answers for OAIY asks this computer\'s itself, and holds its own token', async () => {
+  const asked = [];
+  const answers = [[401, { error: { code: 'no_session' } }], [201, { requestId: 'q', code: 'AB12CD' }], [200, { status: 'approved', token: 'tok' }], [200, { agents: [{ id: 'a' }] }]];
+  const softn = {
+    backend: { call: (action, input, done) => { asked.push(action); done({ error: 'This app has no connected backend.' }); } },
+    net: { fetch: (url, init, done) => {
+      asked.push(`${init.method} ${url} ${init.headers.authorization ?? '-'}`);
+      const [status, body] = answers.shift() ?? [];
+      done(status ? { ok: status < 300, status, body: JSON.stringify(body) } : { error: 'TypeError: Failed to fetch' });
+    } },
+  };
+  const client = OaiyAgents.softn(softn);
+  let code;
+  await soon(() => client.connect({ app: { id: 'x' }, agents: [{ id: 'a' }], onCode: (c) => { code = c; } }));
+  const at = 'http://127.0.0.1:17972/api/orchestration';
+  assert.deepEqual([code, client.token], ['AB12CD', 'tok']);
+  assert.deepEqual(asked, ['oaiyAgents', `GET ${at}/session -`, `POST ${at}/requests -`, `GET ${at}/requests/q -`, `GET ${at}/session Bearer tok`]);
+  await assert.rejects(soon(() => client.session()), { code: 'not_reached', message: /OAIY is not running on this computer, or the browser does not let this site reach it/ });
+});
+
+test('a web app asks its own routes where OAIY answers there, and this computer\'s OAIY where something else does, or nothing', async (t) => {
+  const direct = [];
+  t.mock.method(globalThis, 'fetch', async (url) => { direct.push(url); return new Response(JSON.stringify({ app: 'x', agents: [] })); });
+  const answering = (...replies) => ({ asked: 0, async fetch() { this.asked++; const next = replies.shift(); if (next instanceof Error) throw next; return next; } });
+  const oaiys = answering(new Response('{"agents":[]}'), new Response('{"error":{"code":"over_budget"}}', { status: 402 }));
+  const inside = OaiyAgents.web(oaiys);
+  await inside.session();
+  await assert.rejects(inside.session(), { code: 'over_budget' });
+  assert.deepEqual([oaiys.asked, direct], [2, []]);
+  for (const other of [new TypeError('This app has no connected backend.'), new Response('<h1>Not found</h1>', { status: 404 }), new Response('{"error":"no such address"}', { status: 404 }), new Response('{"error":{"code":"not_found"}}', { status: 404 }), new Response('{"ok":true}')]) {
+    const theirs = answering(other);
+    const outside = OaiyAgents.web(theirs);
+    await outside.session();
+    await outside.session();
+    assert.equal(theirs.asked, 1, 'once it is known who answers, nobody else is asked');
+  }
+  assert.deepEqual(new Set(direct), new Set(['http://127.0.0.1:17972/api/orchestration/session']));
+  assert.equal(direct.length, 10);
+});
+
+test('an agent that must stay on this computer from now on is asked about again, not let in as it was', async () => {
+  const had = [200, { agents: [{ id: 'a', label: 'A', work: 'everyday', where: 'any' }] }];
+  const asking = async (wants) => {
+    const oaiy = scripted([had, [201, { requestId: 'q', code: 'AB12CD' }], [200, { status: 'denied' }]]);
+    await soon(() => OaiyAgents.http({ origin: '', fetch: oaiy.fetch }).connect({ app: { id: 'x' }, agents: [{ id: 'a', wants }] })).catch((e) => assert.equal(e.code, 'denied'));
+    return oaiy.asked.length > 1;
+  };
+  assert.deepEqual([await asking(undefined), await asking({ where: 'any' }), await asking({ where: 'local' }), await asking({ work: 'quick' })], [false, false, true, true]);
+});
+
 test('a replay is played with the app\'s own rules, and says where it goes another way', async () => {
   const add = (state, step) => ({ sum: state.sum + step.arguments.n });
   const steps = [2, 3].map((n, i) => ({ requestId: `r${i}`, arguments: { n }, after: { stateHash: OaiyAgents.hash({ sum: i ? 5 : 2 }) } }));

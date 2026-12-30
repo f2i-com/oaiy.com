@@ -7,7 +7,8 @@ One plain file with no dependencies. It is a classic script that makes the globa
 
 ```js
 const oaiy = OaiyAgents.http();          // a page or a program: the OAIY on this computer
-const oaiy = OaiyAgents.softn(softn);    // a classic SoftN app, whose host keeps the token
+const oaiy = OaiyAgents.softn(softn);    // a classic SoftN app, in the Agent's preview or on softn.com
+const oaiy = OaiyAgents.web(api);        // a Container v2 SoftN app, with `api` from 'softn:api'
 
 await oaiy.connect({ app: { id: 'duel', name: 'Duel' }, agents: [{ id: 'red', wants: { work: 'quick' } }], budgetUsd: 0.5, onCode: show });
 const run = await oaiy.openRun({ requestId: 'game-1', appId: 'duel', schemaVersion: 1, agents: [{ id: 'red' }] });
@@ -16,6 +17,10 @@ const d = await run.decide({ requestId: 't1', stepId: 't1', agentId: 'red', stat
 
 OAIY chooses the model for each question. The app says what the work is (`work`: `everyday`, `quick` or `careful`) and what
 must stay on this computer (`where: 'local'`), and is told with each answer which model gave it.
+
+In the Agent's preview the Agent asks OAIY for a SoftN app and holds its token. Anywhere else the app asks the OAIY on this
+computer itself, which needs a
+[`permission.json`](../../../../docs/ORCHESTRATION.md#a-softn-app-on-softncom).
 
 A lost connection is tried three times. That is safe: OAIY knows a question by its `requestId`, and answers it again
 without paying again. Asking to be let in is the one thing not tried again by itself, as it would ask the person twice.

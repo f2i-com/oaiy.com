@@ -256,8 +256,10 @@ Start from `two-agents` (`softn_examples`), or copy its `oaiy-agents.js` into th
 ```js
 import { api } from 'softn:api';
 import './oaiy-agents.js';
-const oaiy = globalThis.OaiyAgents.http({ origin: '', fetch: (url, init) => api.fetch(url, init) });
+const oaiy = globalThis.OaiyAgents.web(api);
 ```
+
+Give the app a `permission.json` with `{"permissions": {"net": {"enabled": true, "allowed_hosts": ["127.0.0.1"], "allow_http": true}}}`. The preview does not need it. Opened on softn.com, the app reaches the OAIY on the person's computer through it.
 
 Then the same in both:
 
