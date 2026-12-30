@@ -1,1 +1,214 @@
 //! MiniCPM-o's voice: the talker's audio tokens (25 a second) to 24 kHz sound.
+//!
+//! Three networks, one after another, all of them streaming: an upsampling conformer ([`encoder`]), a flow-matching
+//! diffusion transformer that makes a mel spectrogram in five steps ([`flow`]), and a causal HiFT vocoder ([`vocoder`]).
+//! They are read in place from the publisher's `token2wav-gguf` folder, whose `prompt_cache.gguf` is the default voice:
+//! the caches the networks have after hearing it, which every turn starts from.
+//!
+//! Ported from the publisher's MIT-licensed C++ (`tools/omni/token2wav` of the MiniCPM-o llama.cpp fork, its O5 path) and
+//! Python (`utils.py` of the model's repository, for when a turn's tokens are spoken); the design is CosyVoice's and
+//! Step-Audio's (Apache-2.0).
+
+mod encoder;
+mod flow;
+mod layers;
+mod noise;
+#[cfg(test)]
+mod tests;
+mod vocoder;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use ggml_rs::Backend;
+
+use layers::File;
+use noise::Stream;
+
+/// Samples of sound a second.
+const RATE: u32 = 24_000;
+/// Tokens a full chunk speaks, and the tokens after them it has to have heard.
+const CHUNK: usize = 25;
+const LOOKAHEAD: usize = 3;
+/// Spectrogram rows a token lasts.
+const ROWS: usize = 2;
+/// The newest spectrogram rows the networks look back over, behind the default voice's own.
+const HISTORY: usize = 100;
+/// The token of silence, and how many of them a turn starts with: its first sound would else begin in mid-air.
+const SILENCE: u32 = 4218;
+const SILENT_START: usize = 3;
+/// Spectrogram rows of that start held flat at the chunk's quietest.
+const FLAT_ROWS: usize = 2;
+/// Tokens there must be for a flush to speak them, and tokens a turn has at least.
+const FLUSH_FROM: usize = 10;
+const SHORTEST: usize = 8;
+/// Half the width (samples: 30 ms) of the dip in the sound where the silent start ends and the words begin.
+const DIP: f64 = 720.0;
+/// Every turn's noise, so that the same tokens are the same sound.
+const SEED: u64 = 21;
+
+/// The voice: its networks' weights, and the default voice every turn starts with.
+pub struct Voice {
+    networks: Networks,
+    vocoder: vocoder::Vocoder,
+}
+
+enum Networks {
+    Cpu { encoder: encoder::Encoder, flow: flow::Flow, start: (encoder::Memory, flow::Memory) },
+}
+
+/// One spoken turn. To interrupt it, drop it.
+pub struct Speaking {
+    /// Tokens not yet spoken, or kept for the next chunk to lean on.
+    waiting: Vec<u32>,
+    spoke: bool,
+    ended: bool,
+    /// Rows of the spectrogram, and samples, so far.
+    rows: u64,
+    samples: u64,
+    seed: u64,
+    networks: Turn,
+    vocoder: vocoder::Memory,
+}
+
+enum Turn {
+    Cpu { encoder: encoder::Memory, flow: flow::Memory },
+}
+
+impl Voice {
+    /// The voice of `folder` (the publisher's `token2wav-gguf`: `encoder`, `flow_extra`, `flow_matching`, `causal_hift`
+    /// and `prompt_cache`, each a `.gguf`).
+    pub fn load(folder: &Path, _backend: Arc<dyn Backend>) -> Result<Self, String> {
+        let open = |name: &str| File::open(folder, name);
+        let (extra, prompt) = (open("flow_extra.gguf")?, open("prompt_cache.gguf")?);
+        let vocoder = vocoder::Vocoder::load(&open("causal_hift.gguf")?)?;
+        let (flow, flow_start) = flow::Flow::load(&open("flow_matching.gguf")?, &extra, &prompt)?;
+        if flow.mels != vocoder.mels {
+            return Err(format!("the flow makes {} mels a row and the vocoder hears {}", flow.mels, vocoder.mels));
+        }
+        let (encoder, encoder_start) = encoder::Encoder::load(&open("encoder.gguf")?, &extra, &prompt, flow.mels)?;
+        Ok(Self { networks: Networks::Cpu { encoder, flow, start: (encoder_start, flow_start) }, vocoder })
+    }
+
+    /// Samples of sound a second.
+    pub fn rate(&self) -> u32 {
+        RATE
+    }
+
+    /// Tokens the talker can say: `0..vocabulary()`.
+    pub fn vocabulary(&self) -> usize {
+        match &self.networks {
+            Networks::Cpu { encoder, .. } => encoder.vocabulary,
+        }
+    }
+
+    /// A new spoken turn, in the default voice.
+    pub fn turn(&self) -> Speaking {
+        self.turn_with(SEED)
+    }
+
+    /// [`Self::turn`] with other noise: the same words, said a little differently.
+    pub fn turn_with(&self, seed: u64) -> Speaking {
+        let networks = match &self.networks {
+            Networks::Cpu { start: (encoder, flow), .. } => Turn::Cpu { encoder: encoder.clone(), flow: flow.clone() },
+        };
+        Speaking {
+            waiting: vec![SILENCE; SILENT_START],
+            spoke: false,
+            ended: false,
+            rows: 0,
+            samples: 0,
+            seed,
+            networks,
+            vocoder: vocoder::Memory::default(),
+        }
+    }
+}
+
+impl Speaking {
+    /// More audio tokens; the sound that is settled now. `flush`: what can be spoken is spoken now, though a chunk is
+    /// not full (the first words of a turn, or the last tokens of a unit), all but the last three tokens, which wait for
+    /// what follows them. After an error the turn is over: drop it.
+    pub fn push(&mut self, voice: &Voice, tokens: &[u32], flush: bool) -> Result<Vec<f32>, String> {
+        if self.ended {
+            return Err("the turn has ended".into());
+        }
+        if let Some(token) = tokens.iter().find(|&&t| t as usize >= voice.vocabulary()) {
+            return Err(format!("{token} is not an audio token: there are {}", voice.vocabulary()));
+        }
+        self.waiting.extend_from_slice(tokens);
+        let mut sound = Vec::new();
+        while self.waiting.len() >= if flush { FLUSH_FROM } else { CHUNK + LOOKAHEAD } {
+            let heard = self.waiting.len().min(CHUNK + LOOKAHEAD);
+            let chunk = self.waiting[..heard].to_vec();
+            sound.extend(self.speak(voice, &chunk, false)?);
+            self.waiting.drain(..heard - LOOKAHEAD);
+            self.spoke = true;
+        }
+        Ok(sound)
+    }
+
+    /// The turn's end: the rest of its sound.
+    pub fn end(&mut self, voice: &Voice) -> Result<Vec<f32>, String> {
+        let mut sound = self.push(voice, &[], false)?;
+        let mut chunk = std::mem::take(&mut self.waiting);
+        if !self.spoke {
+            // a word or two alone would be cut off by the networks' edges
+            chunk.resize(chunk.len().max(SHORTEST), SILENCE);
+        }
+        self.ended = true;
+        sound.extend(self.speak(voice, &chunk, true)?);
+        Ok(sound)
+    }
+
+    fn speak(&mut self, voice: &Voice, tokens: &[u32], last: bool) -> Result<Vec<f32>, String> {
+        let mels = voice.vocoder.mels;
+        let rows = ROWS * (tokens.len() - if last { 0 } else { LOOKAHEAD });
+        let mut mel = Vec::new();
+        if rows > 0 {
+            let noise = noise::normal(self.seed, Stream::Flow, self.rows * mels as u64, rows * mels);
+            mel = match (&voice.networks, &mut self.networks) {
+                (Networks::Cpu { encoder, flow, .. }, Turn::Cpu { encoder: heard, flow: kept }) => {
+                    flow.run(&encoder.run(tokens, last, heard), noise, kept)
+                }
+            };
+            if self.rows == 0 {
+                flatten(&mut mel, mels);
+            }
+            self.rows += rows as u64;
+        }
+        let seed = self.seed;
+        let breath = move |from: u64, len: usize| noise::even(seed, Stream::Breath, from, len);
+        let Some(window) = voice.vocoder.listen(&mel, last, &breath, &mut self.vocoder) else { return Ok(Vec::new()) };
+        let spectrum = match &voice.networks {
+            Networks::Cpu { .. } => voice.vocoder.network(&window),
+        };
+        let mut sound = voice.vocoder.sound(&window, &spectrum);
+        dip(&mut sound, self.samples);
+        self.samples += sound.len() as u64;
+        if sound.iter().any(|v| !v.is_finite()) {
+            return Err("the voice's networks gave no sound".into());
+        }
+        Ok(sound)
+    }
+}
+
+/// The first rows of a turn's spectrogram at each channel's least of the chunk: silence, whatever the network made of
+/// starting there.
+fn flatten(mel: &mut [f32], mels: usize) {
+    for c in 0..mels {
+        let least = mel.iter().skip(c).step_by(mels).copied().fold(f32::INFINITY, f32::min);
+        mel.iter_mut().skip(c).step_by(mels).take(FLAT_ROWS).for_each(|v| *v = least);
+    }
+}
+
+/// The dip where the silent start ends, for sound that begins at the turn's sample `from`.
+fn dip(sound: &mut [f32], from: u64) {
+    let centre = (SILENT_START * ROWS * vocoder::ROW) as f64;
+    for (i, v) in sound.iter_mut().enumerate() {
+        let away = ((from + i as u64) as f64 - centre).abs() / DIP;
+        if away < 1.0 {
+            *v = (*v as f64 * (0.5 - 0.5 * (std::f64::consts::PI * away).cos())) as f32;
+        }
+    }
+}
