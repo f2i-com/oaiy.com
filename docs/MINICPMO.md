@@ -12,7 +12,7 @@ OAIY Voice. It is optional: calls work as before until you choose it.
 | Speech decoder | `tts/MiniCPM-o-5_5-tts-F16.gguf` | The language model's words and thoughts to 25 audio codes a second |
 | Voice | `token2wav-gguf/` | The codes to 24 kHz sound |
 
-It has one voice, speaks English and Chinese, and needs a **32 GB graphics card** for calls (about 26 GB with everything
+It has one voice, speaks English and Chinese, and needs a **32 GB graphics card** for calls (about 24 GB with everything
 loaded). It stays loaded while it is chosen, so other models that need the same card wait or do not fit.
 
 **It streams both ways.** The caller's sound goes in a second at a time for as long as the call lasts, also while the model
@@ -20,6 +20,12 @@ speaks, and its own sound comes out as it is made, before the sentence is finish
 decides once a second, so an answer begins about a second after the caller stops. It hears the caller while it speaks, and
 decides itself whether to stop: OAIY does not cut it. Tested in the middle of a story, it went on through a "yeah", went
 quiet in the second it was told to stop or the one after, and answered what it was asked instead.
+
+**On an RTX 5090** it deals with a second of the call in 0.08 s while it listens and in about 0.2 s while it speaks (0.5 s
+at most, with a tool call), so it keeps up with room to spare. It loads in half a minute, reads a front desk's
+instructions in under a second and begins the greeting a second after that. Ten minutes of talk took no more memory than
+one. A call of some 45 minutes fills what it can hold in mind: it then reads its instructions and the last 12 minutes or
+so again, which takes a few seconds, and goes on.
 
 ## Set it up
 
@@ -41,6 +47,7 @@ quiet in the second it was told to stop or the one after, and answered what it w
 - Two things stay as strict as before. It cannot tell a caller they are being put through before the owner has accepted (that is cut
   before it is heard, and a true line said instead). And a desk that books on the call (FormLogic Dog Walking and
   Appointments) is always answered by your Agent, because each line there is checked before it is said.
+- A goodbye it has said itself is not said again as it ends the call: the phone hangs up once that has played.
 - Voice effects such as `[laugh]`, your voice clips and the Low VRAM voices do not apply to it.
 
 How the desktop and the page share such a call is in [Phone calls](CALLS.md#a-model-that-talks-to-the-caller-itself).
@@ -56,8 +63,7 @@ conversation.
 
 | Event | |
 | --- | --- |
-| `session` | `{id, model, context_length, input, output, ends_after_seconds}`: the formats of the sound both ways |
-| `opened` | The instructions are read; it listens |
+| `session` | The instructions are read and it listens: `{id, model, context_length, input, output, ends_after_seconds}`, the formats of the sound both ways among them |
 | `listening`, `speaking` | What it chose for the second just heard (`sure`: how sure it was) |
 | `text`, `audio` | What it says: its words, and base64 PCM16 at 24 kHz |
 | `line` | A line of yours (`say`) begins |

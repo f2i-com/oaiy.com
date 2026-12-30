@@ -197,13 +197,17 @@ On `main` after 0.1.37, not released.
 - **Python is still in UTC**, in the Agent's scripts: ZIPP's own `datetime.now()` reads no other clock, so this needs a change in ZIPP. The Agent is told.
 - How: SoftN's clock for apps (`guest-clock.ts`), put at the front of the program by `platform/ui/vendor/oaiy-core/src/flow-clock.ts`. It adds about 4 ms to a run. `npm run test:flow-clock` holds it against Node's in ten zones, around the days clocks change too.
 
-**MiniCPM-o 5.5: a model that hears callers and speaks itself** (branch `minicpm-o`; [how it works](docs/MINICPMO.md))
+**MiniCPM-o 5.5: a model that hears callers and speaks itself** ([how it works](docs/MINICPMO.md))
 - An optional model for calls. The caller's sound goes to it and its own voice comes back, both streamed a second at a time, with no speech recognition or text-to-speech in between. Chosen in Hours & Services → How the phone sounds → **Who talks to callers**.
 - The Agent page gives it the same instructions and tools as the Agent has on a call, and runs the tools it calls. OAIY Voice still writes down what the caller says, and takes the call over if the model is not loaded, is slow or stops.
 - A desk that books on the call stays with the Agent, because its lines are checked before they are said.
 - Engines → Get models has it (23.6 GB). It needs a 32 GB card for calls. Programs can use it at `/v1/omni/sessions`.
-- **Tested on the processor only**, with the real model: asked aloud "what is the capital of France?", it answered "The capital of France is Paris." in the second the question ended, and another speech recogniser heard those words in its voice. Asked "Are you open on Saturday?", it said it would check, called its tool in the same second and answered from the result. Spoken over in the middle of a story, it went on through a "yeah", and stopped within one or two seconds of being told to, then answered. The processor takes 6 to 18 seconds for each second, so this says nothing about speed.
-- **Not tested:** its speed and memory on a graphics card, and a real phone call.
+- **Tested with the real model on an RTX 5090**, through the desktop's own call code: whole made-up calls to a front desk, in real time. It greeted the caller, checked the calendar, asked, requested the appointment for the right day, said goodbye once and hung up. It waited for a caller who stopped in the middle of a sentence, stopped for one who interrupted, and kept to "never quote a price for hedges". Another speech recogniser heard its words in its voice.
+- A second of a call takes it 0.08 s to hear and about 0.2 s to speak. The greeting begins a second after it takes the call. It holds about 24 GB of the card.
+- What those calls changed for every model: in December, January's free days are said with their year, and a tool given a date that has passed answers with the coming one (it had asked about 5 January of the year that was ending).
+- **Not tested:** a real phone call, and any other card.
+
+**An engine started for a request no longer holds that request's connection** (Windows). A copy of the connection went to every program started while it was open, so the client's never ended until the engine did.
 
 **Two of the desktop's tests** (`services/registry.rs`) failed now and then on a busy computer, because they allowed 2 seconds. They now allow 20.
 

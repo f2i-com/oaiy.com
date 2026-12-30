@@ -387,6 +387,8 @@ fn the_published_model_on_the_cpu_against_its_python() {
 
 /// The device's rows against the publisher's Python: as many of the conversation's units as `OAIY_MINICPMO_UNITS` says
 /// (all of them), and the clips.
+/// (Its cache is in halves: on an RTX 5090 the median row is at 0.9999999 and one of the 650 at 0.99966, where the
+/// publisher's C++ and Python are 0.9963 from each other at their worst.)
 #[cfg(feature = "webgpu")]
 #[test]
 fn the_published_model_on_the_device_against_its_python() {
@@ -406,11 +408,11 @@ fn the_published_model_on_the_device_against_its_python() {
     }
     let (cosine, off) = against(&rows, &want[..rows.len()], n);
     println!("a unit's ms: {}\na conversation's rows: {units} units, least cosine {cosine:.9}, largest difference {off:.6}", took.join(" "));
-    assert!(cosine > 0.9999);
+    assert!(cosine > 0.9995);
     for clip in ["voice", "short", "long"] {
         let rows = h.clip(&dumped(&format!("{clip}.pcm")).unwrap()).unwrap();
         let (cosine, off) = against(&rows, &dumped(&format!("{clip}.rows")).unwrap(), n);
         println!("clip {clip}: least cosine {cosine:.9}, largest difference {off:.6}");
-        assert!(cosine > 0.9999);
+        assert!(cosine > 0.9995);
     }
 }
