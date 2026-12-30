@@ -97,6 +97,14 @@ pub fn models(llm: &Json) -> Vec<String> {
     all.iter().filter(|m| bool_or(m, "enabled", true) && bool_or(m, "egpu", false) && !super::is_neutrino(m)).map(|m| str_or(m, "name", "").to_string()).collect()
 }
 
+/// The model the eGPU starts with where none is named: the first whose weights are there (another's may be on a drive that
+/// is not connected), else the first, whose start says what is missing.
+pub fn first(llm: &Json, root: &Path) -> Option<String> {
+    let all = models(llm);
+    let there = |name: &&String| config::resolve(root, str_or(model(llm, name).unwrap_or(&Json::Null), "path", "")).exists();
+    all.iter().find(there).or(all.first()).cloned()
+}
+
 /// The model that answers on this computer when the eGPU does not: `llm.egpu.fallback_model` where it names another
 /// enabled model that is not itself on the eGPU, else `name` (the same model, on this computer's engine).
 pub fn fallback(llm: &Json, name: &str) -> String {
@@ -1834,6 +1842,21 @@ mod tests {
             let text = TWO.replace(r#""fallback_model": "small""#, &format!(r#""fallback_model": "{other}""#));
             assert_eq!(fallback(&llm(&text), "big"), "big", "{other:?}");
         }
+    }
+
+    #[test]
+    fn with_no_model_named_the_egpu_starts_with_the_first_whose_weights_are_there() {
+        let root = std::env::temp_dir().join(format!("oaiy-egpu-first-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("here.gguf"), "x").unwrap();
+        let of = |second: &str| {
+            let text = format!(r#"{{"egpu": {{"enabled": true}}, "models": [{{"name": "away", "path": "unplugged/away.gguf", "egpu": true}}, {{"name": "second", "path": "{second}", "egpu": true}}]}}"#);
+            first(&llm(&text), &root)
+        };
+        assert_eq!(of("here.gguf").as_deref(), Some("second"));
+        // None is there: the first, whose start says so.
+        assert_eq!(of("gone.gguf").as_deref(), Some("away"));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

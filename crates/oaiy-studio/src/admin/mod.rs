@@ -701,7 +701,7 @@ fn remove_model(cfg: &mut Json, section: &str, name: &str) -> Result<(), String>
 fn egpu_start(studio: &Arc<Studio>, cfg: &Json, asked: Option<String>) -> Result<(), String> {
     let llm = cfg.get("llm").cloned().unwrap_or(Json::Null);
     let again = studio.egpu.held().filter(|m| crate::llm::egpu::assigned(&llm, m));
-    match asked.or(again).or_else(|| crate::llm::egpu::models(&llm).into_iter().next()) {
+    match asked.or(again).or_else(|| crate::llm::egpu::first(&llm, &studio.root)) {
         Some(name) => studio.egpu.start(cfg, &studio.root, &name),
         None => Err("no model is set to run on the eGPU (Models), or it is switched off (Settings)".into()),
     }
