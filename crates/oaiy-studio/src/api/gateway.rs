@@ -94,7 +94,7 @@ pub fn route(routes: &[Json], method: &str, path: &str) -> Option<Matched> {
     for r in routes.iter().filter(|r| bool_or(r, "enabled", true)) {
         let base = str_or(r, "path", "").trim_end_matches('/');
         let target = str_or(r, "target", "");
-        let prefix_owner = matches!(target, "images" | "videos" | "files" | "voices" | "music" | "sound" | "model3d");
+        let prefix_owner = matches!(target, "images" | "videos" | "files" | "voices" | "music" | "sound" | "model3d" | "omni");
         let rest = if path == base {
             ""
         } else if prefix_owner && path.starts_with(base) && path[base.len()..].starts_with('/') {
@@ -124,6 +124,9 @@ pub fn handle(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream, m: Matched
     match (m.target.as_str(), m.spec.as_str()) {
         ("chat", _) => proxy(studio, req, w, "/v1/chat/completions"),
         ("completions", _) => proxy(studio, req, w, "/v1/completions"),
+        // (a conversation's stream is a chat that goes on as long as it does: the GPU is its model's meanwhile)
+        ("omni", _) if m.rest.is_empty() => proxy(studio, req, w, LIVE),
+        ("omni", _) => live(studio, req, w, &m.rest),
         ("models", _) => models(studio, req, w),
         ("health", _) => json_reply(w, 200, &health(studio)),
         ("discovery", _) => json_reply(w, 200, &crate::api::discovery::document(studio, &public_base(studio, req), true)),
@@ -722,6 +725,25 @@ fn proxy(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream, upstream: &str)
     drop(held);
     drop(lease);
     result
+}
+
+/// The language model server's live conversations.
+const LIVE: &str = "/v1/omni/sessions";
+
+/// A second of a live conversation, or its end (`rest`: `/{id}/units`, `/{id}`), given to the language model as it is.
+/// Its stream holds the model and the GPU already ([`proxy`]): this waits for neither (a media job waiting for the
+/// conversation's end would hold it back until then), and starts nothing.
+fn live(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream, rest: &str) -> io::Result<bool> {
+    let id = rest.trim_start_matches('/').split('/').next().unwrap_or("");
+    let plain = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let Some(endpoint) = studio.llm.endpoint().filter(|_| plain) else {
+        return send(w, Err(fail(404, "no such live conversation: it has ended, or never began")));
+    };
+    let auth = format!("Bearer {}", endpoint.key);
+    match fetch(&endpoint.addr, &req.method, &format!("{LIVE}{rest}"), &[("Authorization", auth.as_str()), ("Content-Type", "application/json")], &req.body, Duration::from_secs(15)) {
+        Ok(reply) => relay(w, reply),
+        Err(e) => send(w, Err(fail(502, format!("the language model did not answer: {e}")))),
+    }
 }
 
 /// Ask the running `oaiy-llm-server` which model is actually loaded after a failed or aborted switch,
@@ -2233,6 +2255,53 @@ mod tests {
             let _ = let_go.send(std::time::Instant::now());
         });
         (addr, asked_rx, let_go_rx)
+    }
+
+    /// A conversation's seconds go to the model that holds it, as they are and with its key; one with no engine running
+    /// has ended, and starts none.
+    #[test]
+    fn a_live_conversations_seconds_go_to_the_model_that_holds_it() {
+        let root = std::env::temp_dir();
+        let cfg = br#"{"llm": {"enabled": true, "server": "no-such/oaiy-llm-server", "server_webgpu": "no-such/oaiy-llm-server-webgpu", "models": [{"name": "small", "path": "small.gguf"}]}}"#;
+        let studio = Arc::new(Studio::for_test(&root, Json::parse(cfg).unwrap()));
+        // (one gateway for them all, that serves whoever calls: another test's late call to a port that was its own takes
+        // no request's place)
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let gateway = listener.local_addr().unwrap().to_string();
+        let served = Arc::clone(&studio);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let served = Arc::clone(&served);
+                std::thread::spawn(move || {
+                    oaiy_engine::http::serve(stream, |req, w| {
+                        let rest = req.path.strip_prefix(LIVE).unwrap_or("").to_string();
+                        handle(&served, req, w, Matched { target: "omni".into(), spec: "openai".into(), rest }, true)
+                    });
+                });
+            }
+        });
+        let ask = |method: &str, rest: &str, body: &str| -> String {
+            use std::io::{Read, Write};
+            let mut client = std::net::TcpStream::connect(&gateway).unwrap();
+            let request = format!("{method} {LIVE}{rest} HTTP/1.1\r\nHost: {gateway}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            client.write_all(request.as_bytes()).unwrap();
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).unwrap();
+            answer
+        };
+        assert!(ask("POST", "/omni-1/units", "{}").contains(" 404 "));
+
+        let engine = StandIn::new("HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"taken\":true}");
+        studio.llm.adopt(&engine.addr, "sk-studio-test");
+        assert!(ask("POST", "/omni-1/units", r#"{"hush":true}"#).ends_with(r#"{"taken":true}"#));
+        assert!(ask("DELETE", "/omni-1", "").contains(" 202 "));
+        // (an id is not a way to another of the engine's paths)
+        assert!(ask("POST", "/../../v1/models", "{}").contains(" 404 "));
+        let asked = engine.requests();
+        assert_eq!(asked.len(), 2);
+        assert!(asked[0].0.starts_with("POST /v1/omni/sessions/omni-1/units ") && asked[0].0.contains("sk-studio-test"), "{}", asked[0].0);
+        assert_eq!(asked[0].1.get("hush").and_then(Json::as_bool), Some(true));
+        assert!(asked[1].0.starts_with("DELETE /v1/omni/sessions/omni-1 "), "{}", asked[1].0);
     }
 
     /// A chat asked for whole (no `stream`) is answered when the model is done; its caller hung up before that, so the

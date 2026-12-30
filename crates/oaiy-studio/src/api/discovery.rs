@@ -37,6 +37,11 @@ fn operations(target: &str, spec: &str, path: &str) -> Vec<Json> {
             path.into(),
             "JSON: input, voice (a saved voice's name, or an OpenAI voice name), instructions (describe any voice), response_format mp3|opus|aac|flac|wav|pcm, speed 0.25-4, language, seed; returns the audio. With a music model: input is the lyrics and instructions the style (a whole song comes back)",
         )],
+        ("omni", _) => vec![
+            sub("POST", path.into(), "begin a conversation (JSON: model, instructions, tools): an event stream of what the model does (session, listening | speaking, text, audio, turn_end, tool_call, done); closing it ends the conversation"),
+            sub("POST", format!("{path}/{{id}}/units"), "a second of it (JSON: audio: 16 kHz mono PCM16 in base64, results: [{id, content}] of tool calls, notes, say: lines to be said word for word, hush)"),
+            sub("DELETE", format!("{path}/{{id}}"), "end it"),
+        ],
         ("music", _) => vec![
             sub("POST", path.into(), "create a song job (JSON: prompt (the style), lyrics or instrumental: true, duration 1-360 s, seed, steps)"),
             sub("GET", path.into(), "list song jobs"),
@@ -87,6 +92,7 @@ fn describe(target: &str) -> &'static str {
     match target {
         "chat" => "chat completions, streamed as server-sent events with stream: true",
         "completions" => "raw text completions",
+        "omni" => "a live conversation, in sound both ways, with a model that hears and speaks itself (MiniCPM-o): an event stream as long as the conversation",
         "models" => "model list; each entry has type llm | image | video | speech | music | sound | model3d (plus any active inference plugin kinds)",
         "background" => "a picture's background removed (BiRefNet): the object on a transparent background, synchronous",
         "upscale" => "a picture made two or four times larger with its detail restored (Real-ESRGAN), synchronous",
@@ -213,6 +219,8 @@ pub fn document(studio: &Studio, base: &str, authorized: bool) -> Json {
                     ("loaded", Json::Bool(loaded.iter().any(|l| l == name))),
                     ("vision", Json::Bool(has_vision)),
                     ("runtime", Json::str(if fermion { "fermion" } else { "oaiy" })),
+                    // hears and speaks itself: it can hold a live conversation (the `omni` endpoint)
+                    ("speech", Json::Bool(!fermion && crate::models::detect::speaks(&crate::config::resolve(&studio.root, str_or(m, "path", ""))))),
                     // set to run on the eGPU (a Mac's card in a Thunderbolt enclosure, `crate::llm::egpu`), where it is on
                     ("egpu", Json::Bool(crate::llm::egpu::assigned(&llm, name))),
                 ]),
@@ -402,6 +410,7 @@ pub fn document(studio: &Studio, base: &str, authorized: bool) -> Json {
         let ids = |list: &[Json]| list.iter().filter_map(|m| m.get("id").cloned()).collect::<Vec<_>>();
         match target {
             "chat" | "completions" => ids(&llm_models),
+            "omni" => ids(&llm_models.iter().filter(|m| bool_or(m, "speech", false)).cloned().collect::<Vec<_>>()),
             "images" => ids(&image_models),
             "edits" => image_models.iter().filter(|m| m.get("edits") == Some(&Json::Bool(true))).filter_map(|m| m.get("id").cloned()).collect(),
             "videos" => ids(&video_models),

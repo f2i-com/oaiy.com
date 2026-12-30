@@ -158,7 +158,7 @@ pub fn handle(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream) -> io::Res
             return gateway::proxy_plugin_route(studio, &forwarded, w, pm, true);
         }
         let target = match target {
-            "chat" | "completions" | "models" | "images" | "edits" | "videos" | "speech" | "voices" | "music" | "sound" | "model3d" | "health" => target,
+            "chat" | "completions" | "omni" | "models" | "images" | "edits" | "videos" | "speech" | "voices" | "music" | "sound" | "model3d" | "health" => target,
             _ => return err(w, 404, "unknown playground target"),
         };
         if matches!(target, "chat" | "completions") {

@@ -1981,14 +1981,19 @@ mod tests {
     fn a_start_at_launch_waits_for_the_provider_and_gives_way_to_a_start_or_stop_meanwhile() {
         let asked = |egpu: &Arc<Egpu>, wait: Duration| {
             let (egpu, started) = (Arc::clone(egpu), Instant::now());
-            std::thread::spawn(move || {
+            let (running, is_running) = std::sync::mpsc::channel();
+            let waiting = std::thread::spawn(move || {
                 let mut when = None;
+                let _ = running.send(());
                 let r = egpu.start_when_provided(wait, || {
                     when = Some(started.elapsed());
                     None
                 });
                 (r, when)
-            })
+            });
+            // (on a busy computer the thread itself may begin later than what the test does "meanwhile")
+            is_running.recv().unwrap();
+            waiting
         };
         // The provider says within the wait: asked as it says, not at the end of the wait.
         let egpu = Arc::new(Egpu::new());

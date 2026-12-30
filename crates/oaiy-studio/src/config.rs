@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const FILE_NAME: &str = "oaiy-studio.json";
 
 /// What a gateway route serves.
-pub const TARGETS: [&str; 16] = ["chat", "completions", "models", "images", "edits", "videos", "health", "files", "discovery", "speech", "voices", "music", "sound", "model3d", "background", "upscale"];
+pub const TARGETS: [&str; 17] = ["chat", "completions", "omni", "models", "images", "edits", "videos", "health", "files", "discovery", "speech", "voices", "music", "sound", "model3d", "background", "upscale"];
 /// The request/response dialect a route speaks. `openai` is the OpenAI API;
 /// `OAIY` is oaiy-llm-server's own asynchronous media job API (what coder-cli uses).
 pub const SPECS: [&str; 2] = ["openai", "oaiy"];
@@ -35,10 +35,11 @@ pub const DEFAULT: &str = r#"{
     "public_url": "",
     "cors_origins": ["https://oaiy.com", "http://localhost:5317", "http://127.0.0.1:5317", "http://oaiyagent.localhost", "oaiyagent://localhost", "http://oaiy.localhost", "oaiy://localhost"],
     "origins_version": 2,
-    "routes_version": 8,
+    "routes_version": 9,
     "routes": [
       { "path": "/v1/chat/completions", "method": "POST", "target": "chat", "spec": "openai", "enabled": true },
       { "path": "/v1/completions", "method": "POST", "target": "completions", "spec": "openai", "enabled": true },
+      { "path": "/v1/omni/sessions", "method": "POST", "target": "omni", "spec": "openai", "enabled": true },
       { "path": "/v1/models", "method": "GET", "target": "models", "spec": "openai", "enabled": true },
       { "path": "/v1/images/generations", "method": "POST", "target": "images", "spec": "openai", "enabled": true },
       { "path": "/v1/images/edits", "method": "POST", "target": "edits", "spec": "openai", "enabled": true },
@@ -177,8 +178,8 @@ fn routes_left_out(v: &Json) -> Vec<String> {
 /// which it has seen). Returns whether anything changed.
 pub fn upgrade_routes(v: &mut Json) -> bool {
     /// The target each routes_version introduced.
-    const ADDED: [(i64, &str); 9] = [(2, "edits"), (3, "discovery"), (4, "speech"), (4, "voices"), (5, "music"), (6, "sound"), (7, "model3d"), (8, "background"), (8, "upscale")];
-    const VERSION: i64 = 8;
+    const ADDED: [(i64, &str); 10] = [(2, "edits"), (3, "discovery"), (4, "speech"), (4, "voices"), (5, "music"), (6, "sound"), (7, "model3d"), (8, "background"), (8, "upscale"), (9, "omni")];
+    const VERSION: i64 = 9;
     let Json::Obj(top) = v else { return false };
     let Some((_, gateway)) = top.iter_mut().find(|(k, _)| k == "gateway") else { return false };
     let mut changed = false;
@@ -1259,11 +1260,11 @@ mod tests {
         merge_defaults(&mut v, &default_json());
         let routes = v.get("gateway").unwrap().get("routes").unwrap().as_array().unwrap();
         let paths: Vec<&str> = routes.iter().map(|r| str_or(r, "path", "")).collect();
-        assert_eq!(paths, ["/v1/chat/completions", "/v1/images/edits", "/v1/audio/speech", "/v1/audio/voices", "/v1/audio/music", "/v1/audio/sound_effects", "/v1/3d/models", "/v1/images/background_removal", "/v1/images/upscale", "/v1/discovery"]);
-        // A file already at version 3 gains only the speech, music, sound, 3D and picture tool routes.
+        assert_eq!(paths, ["/v1/chat/completions", "/v1/omni/sessions", "/v1/images/edits", "/v1/audio/speech", "/v1/audio/voices", "/v1/audio/music", "/v1/audio/sound_effects", "/v1/3d/models", "/v1/images/background_removal", "/v1/images/upscale", "/v1/discovery"]);
+        // A file already at version 3 gains only the speech, music, sound, 3D, picture tool and live conversation routes.
         let mut v3 = Json::parse(br#"{"gateway":{"routes_version":3,"routes":[]}}"#).unwrap();
         assert!(upgrade_routes(&mut v3));
-        assert_eq!(v3.get("gateway").unwrap().get("routes").unwrap().len(), 7);
+        assert_eq!(v3.get("gateway").unwrap().get("routes").unwrap().len(), 8);
         assert!(!upgrade_routes(&mut v), "a second load changes nothing");
         validate(&v).unwrap();
     }
@@ -1374,13 +1375,13 @@ mod tests {
     #[test]
     fn a_file_from_a_later_version_loses_the_routes_unknown_here_and_its_version() {
         let mut v = default_json();
-        *field(&mut v, &["gateway", "routes_version"]) = Json::Int(9);
+        *field(&mut v, &["gateway", "routes_version"]) = Json::Int(10);
         let Json::Arr(routes) = field(&mut v, &["gateway", "routes"]) else { unreachable!() };
         let known = routes.len();
         routes.push(Json::parse(br#"{"path":"/v1/later","method":"POST","target":"later","spec":"openai","enabled":true}"#).unwrap());
         assert!(upgrade_routes(&mut v));
         assert_eq!(field(&mut v, &["gateway", "routes"]).as_array().unwrap().len(), known);
-        assert_eq!(field(&mut v, &["gateway", "routes_version"]), &Json::Int(8));
+        assert_eq!(field(&mut v, &["gateway", "routes_version"]), &Json::Int(9));
         validate(&v).unwrap();
         assert!(!upgrade_routes(&mut v), "once only");
     }

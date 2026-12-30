@@ -414,6 +414,17 @@ fn gguf_file(path: &Path) -> Result<Detected, String> {
         return Ok(detected(Role::Component { kind: "vision_projector" }, "gguf",
             format!("Vision projector for an LLM ({label})"), vec![("vision_projector", path_json(path))]));
     }
+    // One of the files MiniCPM-o hears and speaks with (its folder's audio, tts and token2wav-gguf): the language model
+    // they lie beside is what is added, and the engine reads them with it. (Its speech decoder is a llama, which any
+    // other llama's GGUF was taken for.)
+    let speech_part = matches!(arch.as_str(), "minicpmo-projector" | "upsample_encoder_v2" | "flow_extra" | "flow_matching" | "causal_hift" | "t2w_prompt_cache")
+        || (arch == "whisper" || arch == "llama") && g.tensors.iter().any(|t| t == "emb_code.0.weight" || t.starts_with("audio_projector."));
+    if speech_part {
+        return match path.parent().and_then(Path::parent).and_then(|folder| first_with_ext(folder, "gguf")).filter(|model| speaks(model)) {
+            Some(model) => gguf_file(&model),
+            None => Err(format!("{}: a part of a MiniCPM-o model's hearing or speech: add the model's own GGUF, with its audio, tts and token2wav-gguf folders beside it", path.display())),
+        };
+    }
     let image_tensors = g.tensors.iter().any(|t| t.contains("img_in.") || t.contains("transformer_blocks.0.img_mlp"));
     // A file's own name is all that tells Qwen Image's checkpoints apart: Turbo (2.1's, distilled to 8 steps at CFG 1,
     // taking no adapter) and the text encoder made for it, which is a Qwen3-VL as a chat model's GGUF is.
@@ -509,7 +520,8 @@ fn gguf_file(path: &Path) -> Result<Detected, String> {
         return Ok(detected(Role::Component { kind: "music_lm" }, "gguf",
             format!("MiniMax Music 3 language model, {} ({label})", get("music3.quant")), vec![("language_model", path_json(path))]));
     }
-    let mut d = detected(Role::Llm, "gguf", format!("{label} — GGUF LLM ({arch})"), vec![("path", path_json(path))]);
+    let itself = if speaks(path) { "; it hears and speaks itself, in live conversations" } else { "" };
+    let mut d = detected(Role::Llm, "gguf", format!("{label} — GGUF LLM ({arch}){itself}"), vec![("path", path_json(path))]);
     d.experts = g.kv.iter().find(|(k, _)| *k == format!("{arch}.expert_count")).and_then(|(_, v)| v.as_i64()).filter(|n| *n > 0);
     d.tensor_types = g.types.iter().map(|t| ggml_type(*t)).collect();
     d.architecture = Some(arch);
@@ -1422,6 +1434,19 @@ fn directory(dir: &Path) -> Result<Detected, String> {
     Err(format!("{label}: no model files OAIY recognises in this folder"))
 }
 
+/// Whether the language model at `model` (its GGUF, or the folder of it) hears and speaks itself: the files it does so
+/// with are beside it, as the engine looks for them (`oaiy-llm-server`'s `omni::live::Parts`).
+pub fn speaks(model: &Path) -> bool {
+    let folder = if model.is_dir() { model } else { model.parent().unwrap_or(Path::new(".")) };
+    let has = |sub: &str, part: &str| {
+        std::fs::read_dir(folder.join(sub)).ok().into_iter().flatten().flatten().any(|e| {
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            name.ends_with(".gguf") && name.contains(part)
+        })
+    };
+    has("audio", "audio") && has("tts", "-tts-") && folder.join("token2wav-gguf").is_dir()
+}
+
 fn has_ext(dir: &Path, ext: &str) -> bool {
     first_with_ext(dir, ext).is_some()
 }
@@ -1809,6 +1834,39 @@ mod tests {
         }
         std::fs::write(d.0.join("other.onnx"), b"\x08\x06").unwrap();
         assert!(detect(&d.0.join("other.onnx")).is_err());
+    }
+
+    #[test]
+    fn minicpm_o_is_one_model_whichever_of_its_files_is_picked() {
+        let d = tmp("minicpmo");
+        let dir = d.0.join("MiniCPM-o-5_5-gguf");
+        for sub in ["audio", "tts", "token2wav-gguf"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let model = dir.join("MiniCPM-o-5_5-Q4_K_M.gguf");
+        gguf(&model, &[("general.architecture", "qwen35moe"), ("general.name", "Model")], &["token_embd.weight"]);
+        let hearing = dir.join("audio/MiniCPM-o-5_5-audio-F16.gguf");
+        gguf(&hearing, &[("general.architecture", "whisper")], &["encoder.conv1.weight", "audio_projector.linear1.weight"]);
+        // Without all it speaks with, it is a language model like any other, and a part of it is not a model.
+        assert!(!speaks(&model));
+        assert!(detect(&hearing).unwrap_err().contains("a part of a MiniCPM-o model"));
+
+        let talker = dir.join("tts/MiniCPM-o-5_5-tts-F16.gguf");
+        gguf(&talker, &[("general.architecture", "llama")], &["emb_code.0.weight", "blk.0.attn_q.weight"]);
+        let vocoder = dir.join("token2wav-gguf/causal_hift.gguf");
+        gguf(&vocoder, &[("general.architecture", "causal_hift")], &[]);
+        assert!(speaks(&model) && speaks(&dir));
+        for picked in [&model, &dir, &hearing, &talker, &vocoder] {
+            let r = detect(picked).unwrap();
+            assert_eq!(r.role, Role::Llm, "{}", picked.display());
+            assert_eq!(r.architecture.as_deref(), Some("qwen35moe"), "{}", picked.display());
+            assert!(r.summary.contains("hears and speaks"), "{}", r.summary);
+        }
+        // Any other llama is still itself.
+        let llama = d.0.join("llama.gguf");
+        gguf(&llama, &[("general.architecture", "llama")], &["token_embd.weight"]);
+        assert_eq!(detect(&llama).unwrap().architecture.as_deref(), Some("llama"));
+        assert!(!speaks(&llama));
     }
 
     #[test]

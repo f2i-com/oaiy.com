@@ -290,6 +290,17 @@
       "add": ["MiniCPM-V-4.7-35B-A3B-gguf/MiniCPM-V-4_7-35B-A3B-Q4_K_M.gguf", "MiniCPM-V-4.7-35B-A3B-gguf/mmproj-model-f16.gguf"]
     },
     {
+      "id": "minicpm-o-5.5",
+      "group": "llm",
+      "name": "MiniCPM-o 5.5",
+      "about": "OpenBMB's model that hears and speaks itself: it listens as you talk, decides when to answer, and answers in its own voice, with no speech-to-text or text-to-speech in between. It can answer Aokie's phone calls (choose it under Calls), calls tools, and chats in text like any other model. One voice, in English and Chinese. A mixture of experts (3B of its 35B weights a token): needs a 32 GB GPU for calls.",
+      "license": "Apache-2.0",
+      "size_gb": 23.6,
+      "vram_gb": 26,
+      "parts": [{ "repo": "openbmb/MiniCPM-o-5_5-gguf", "include": ["MiniCPM-o-5_5-Q4_K_M.gguf", "audio/MiniCPM-o-5_5-audio-F16.gguf", "tts/MiniCPM-o-5_5-tts-F16.gguf", "token2wav-gguf/**"], "into": "MiniCPM-o-5_5-gguf" }],
+      "add": ["MiniCPM-o-5_5-gguf/MiniCPM-o-5_5-Q4_K_M.gguf"]
+    },
+    {
       "id": "minicpm5-15b-a2.5b",
       "group": "llm",
       "name": "MiniCPM5 15B-A2.5B",
