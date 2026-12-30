@@ -118,7 +118,7 @@ export interface ServiceSnapshot {
   /** Present on desktops supporting a choice of local OAIY Voice engines. */
   voiceBackend?: VoiceBackend;
   /** Actual device per model from the last successful local health check. */
-  voiceDevices?: { stt: VoiceDevice; tts: VoiceDevice };
+  voiceDevices?: { stt: VoiceDevice; tts: VoiceDevice; hears?: 'tinyasr' | 'stt' };
   name: string;
   description: string;
   category: string;
@@ -1988,6 +1988,35 @@ export interface LightweightVoices {
   effects?: { sounds: { name: string; label: string; group: string }[]; deliveries: string[] } | null;
 }
 
+/** One of the engines lightweight speech is made of, and its version. */
+export interface SpeechEngine {
+  kind: 'stt' | 'tts' | 'tinyasr';
+  name: string;
+  version: string;
+  /** The version OAIY came with, and whether a newer one has taken its place. */
+  shipped: string;
+  updated: boolean;
+  /** Not downloaded (an OAIY from before it installed the others alone). */
+  missing?: boolean;
+  /** The files here are from an earlier OAIY: `version`, which this one ships, can be downloaded. */
+  older?: boolean;
+  /** After a check: a newer version its repository has, or why it could not be asked. */
+  latest?: string;
+  error?: string;
+  /** What `latest`, or the one OAIY ships where it is not here, takes to download. */
+  bytes?: number;
+}
+
+export interface SpeechEngines {
+  hears: 'tinyasr' | 'stt';
+  engines: SpeechEngine[];
+  /** After a change: OAIY Voice uses it now, or (false) from its next start. */
+  applied?: boolean | null;
+}
+
+/** An update downloads up to some 36 MB, and is tested before it is used. */
+const ENGINE_UPDATE_MS = 20 * 60_000;
+
 const lightweightVoice = (name: string) => `/api/voice/lightweight/${encodeURIComponent(name)}`;
 
 export const voices = {
@@ -2018,6 +2047,13 @@ export const voices = {
   keepLightweight: (name: string, changes: VoiceChanges, base?: string) =>
     request<LightweightVoices>(lightweightVoice(name), { method: 'PUT', body: JSON.stringify({ changes, base }) }),
   removeLightweight: (name: string) => request<LightweightVoices>(lightweightVoice(name), { method: 'DELETE' }),
+  /** What lightweight speech is made of (a 404 on an older desktop). */
+  engines: () => request<SpeechEngines>('/api/voice/engines'),
+  /** The same, with what their repositories have that is newer. */
+  checkEngines: () => request<SpeechEngines>('/api/voice/engines/check', { method: 'POST' }, 60_000),
+  chooseHearing: (hears: SpeechEngines['hears']) => request<SpeechEngines>('/api/voice/engines', { method: 'PUT', body: JSON.stringify({ hears }) }, 60_000),
+  updateEngine: (kind: SpeechEngine['kind']) => request<SpeechEngines>(`/api/voice/engines/${kind}/update`, { method: 'POST' }, ENGINE_UPDATE_MS),
+  restoreEngine: (kind: SpeechEngine['kind']) => request<SpeechEngines>(`/api/voice/engines/${kind}/update`, { method: 'DELETE' }, 60_000),
   /**
    * A line spoken in a voice, as audio. The speech server starts if it has to (up to a minute the first time).
    * `changes`: a lightweight voice changed so, in place of how it is kept.

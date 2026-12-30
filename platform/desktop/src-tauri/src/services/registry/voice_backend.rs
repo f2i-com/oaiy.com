@@ -2,12 +2,21 @@
 //! Change only which template supplies its installer, models and process.
 //! A custom service with a different program is left alone.
 use super::{process_alive, Registry, ServiceRuntime, ServiceStatus, ServiceTemplate};
+use crate::voice::lightweight::{hears_in, Hears};
 use serde::{Deserialize, Serialize};
 
 const ID: &str = crate::voice::engines::STT_SERVICE;
 const PREFERENCE: &str = "voices/backend.json";
 const LIGHTWEIGHT: &str = include_str!("../../../resources/templates/oaiy-voice-cpu.json");
 const WEBGPU_FLAG: &str = "--webgpu";
+/// The files TinyASR is made of (`voice-assets.mjs`).
+const TINYASR: [&str; 3] = ["tinyasr-relaxed.wasm", "en-ru-uk.tzf.gz", "silero_vad.onnx.gz"];
+const UPDATING: &str = "Wait for the speech engine's update to finish.";
+
+/// An update of the lightweight engines is under way, and `id` is their service.
+pub(super) fn updating(id: &str) -> Result<(), String> {
+    if id == ID && crate::voice::speech_engines::changing() { Err(UPDATING.into()) } else { Ok(()) }
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -53,6 +62,9 @@ pub(super) struct VoiceOverride {
 pub(super) struct VoiceDevices {
     stt: &'static str,
     tts: &'static str,
+    /// Who hears ("tinyasr", which has no WebGPU build, or "stt"), where the service says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hears: Option<&'static str>,
 }
 
 impl VoiceDevices {
@@ -65,6 +77,11 @@ impl VoiceDevices {
         Some(Self {
             stt: device("x-oaiy-voice-stt")?,
             tts: device("x-oaiy-voice-tts")?,
+            hears: match headers.get("x-oaiy-voice-hears").map(|v| v.as_bytes()) {
+                Some(b"tinyasr") => Some("tinyasr"),
+                Some(b"stt") => Some("stt"),
+                _ => None,
+            },
         })
     }
 }
@@ -109,7 +126,7 @@ impl ServiceRuntime {
                         .installed_marker
                         .replace("${modelsDir}/oaiy-voice-cpu/.installed-webgpu-v1".into());
                     template.run.args.push(WEBGPU_FLAG.into());
-                    template.description = "English speech for calls with little graphics memory (Low VRAM): the small Conformer model hears callers, and one of 13 voices you can adjust speaks. Speech recognition and synthesis each switch to the CPU if WebGPU is unavailable.".into();
+                    template.description = "English speech for calls with little graphics memory (Low VRAM): TinyASR or STT.computer hears callers, and one of 13 voices you can adjust speaks. What runs on WebGPU switches to the CPU if that is unavailable.".into();
                 }
                 let mut service = Self::new(template);
                 service.voice_override = Some(Box::new(VoiceOverride {
@@ -178,6 +195,7 @@ impl Registry {
         if current == choice {
             return Ok(());
         }
+        updating(ID)?;
         if self.uninstalling.contains(ID) || svc.status == ServiceStatus::Installing {
             return Err("Wait for the voice install or removal to finish.".into());
         }
@@ -192,6 +210,46 @@ impl Registry {
             .map_err(|e| format!("Could not save the voice engine: {e}"))?;
         *svc = next;
         Ok(())
+    }
+
+    /// Who hears callers in lightweight speech: the one chosen, where its files are here.
+    pub fn hears(&self) -> Hears {
+        let here = |file: &&str| self.models_dir.join("oaiy-voice-cpu").join(file).is_file();
+        if TINYASR.iter().all(here) { hears_in(&self.data_dir.join("voices")) } else { Hears::Stt }
+    }
+
+    /// What `start` adds to the lightweight service's own arguments.
+    pub(super) fn hears_args(&self) -> &'static [&'static str] {
+        // (TinyASR needs no asking for, and the service says in its log where it is not there)
+        if hears_in(&self.data_dir.join("voices")) == Hears::Stt { &["--hears", "stt"] } else { &[] }
+    }
+
+    /// The lightweight service's program, to be asked of its engines rather than started: Node, its arguments, and the
+    /// folder to run in. Not while its files are being installed or taken away.
+    pub fn speech_program(&self) -> Result<(String, Vec<String>, std::path::PathBuf), String> {
+        let svc = self.services.get(ID).ok_or("OAIY Voice is missing")?;
+        if svc.lightweight_backend().is_none() {
+            return Err("Choose a lightweight engine for OAIY Voice first.".into());
+        }
+        if self.uninstalling.contains(ID) || svc.status == ServiceStatus::Installing {
+            return Err("Wait for the voice install or removal to finish.".into());
+        }
+        if !self.run_installed(&svc.template, svc.port) {
+            return Err("Install OAIY Voice in Services first.".into());
+        }
+        let script = self.data_dir.join("scripts/voice-cpu.mjs").display().to_string();
+        let models = self.models_dir.join("oaiy-voice-cpu").display().to_string();
+        Ok((self.voice_node()?, vec![script, "--models".into(), models], self.data_dir.clone()))
+    }
+
+    /// Have the lightweight service start again with engines that changed, where it runs.
+    pub fn restart_speech(&mut self) -> Result<(), String> {
+        let runs = |s: &ServiceRuntime| s.lightweight_backend().is_some() && matches!(s.status, ServiceStatus::Starting | ServiceStatus::Running);
+        if !self.services.get(ID).is_some_and(runs) {
+            return Ok(());
+        }
+        self.stop(ID)?;
+        self.start(ID)
     }
 
     pub(super) fn voice_node(&self) -> Result<String, String> {
@@ -233,7 +291,14 @@ mod tests {
         for file in ["stt-small.wasm", "tts.wasm", "neural-speech.ttsn"] {
             fs::copy(std::path::Path::new(&source).join(file), dest.join(file)).unwrap();
         }
+        // (TinyASR's too, where they are there: an older folder has them fetched)
+        for file in TINYASR.map(|f| std::path::Path::new(&source).join(f)).iter().filter(|f| f.is_file()) {
+            fs::copy(file, dest.join(file.file_name().unwrap())).unwrap();
+        }
         if backend == VoiceBackend::Webgpu {
+            // (it hears on the CPU: stt.computer is asked for, to have both engines on the GPU)
+            fs::create_dir_all(data.join("voices")).unwrap();
+            fs::write(data.join("voices/lightweight.json"), r#"{"hears":"stt"}"#).unwrap();
             for entry in fs::read_dir(&source).unwrap().flatten() {
                 if !entry.file_name().to_string_lossy().starts_with("webgpu-")
                     || !entry.file_type().unwrap().is_dir()
@@ -347,7 +412,7 @@ mod tests {
             "/v1/models",
             axum::routing::get(|| async {
                 (
-                    [("x-oaiy-voice-stt", "webgpu"), ("x-oaiy-voice-tts", "cpu")],
+                    [("x-oaiy-voice-stt", "webgpu"), ("x-oaiy-voice-tts", "cpu"), ("x-oaiy-voice-hears", "stt")],
                     "{}",
                 )
             }),
@@ -368,7 +433,7 @@ mod tests {
         assert!(info.get("pid").is_none() && info.get("port").is_none());
         assert_eq!(
             snapshot["services"][0]["voiceDevices"],
-            serde_json::json!({"stt":"webgpu","tts":"cpu"})
+            serde_json::json!({"stt":"webgpu","tts":"cpu","hears":"stt"})
         );
         assert!(registry.public_snapshot().services[0]
             .voice_devices
@@ -376,6 +441,42 @@ mod tests {
         registry.stop(ID).unwrap();
         registry.apply_health_results(&[result]);
         assert!(registry.snapshot().services[0].voice_devices.is_none());
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn who_hears_is_the_one_chosen_where_it_is_there_and_an_update_keeps_the_files_to_itself() {
+        let data = std::env::temp_dir().join(format!("oaiy-voice-hears-{}", uuid::Uuid::new_v4()));
+        let folder = data.join("models/oaiy-voice-cpu");
+        let mut reg = Registry::init(data.clone(), data.join("models"), Vec::new()).unwrap();
+        assert!(reg.speech_program().unwrap_err().contains("Choose a lightweight engine"));
+        reg.set_voice_backend(VoiceBackend::Cpu).unwrap();
+        assert!(reg.speech_program().unwrap_err().contains("Install OAIY Voice"));
+        assert!(reg.restart_speech().is_ok(), "nothing runs, so nothing is started");
+        assert_eq!(reg.services[ID].status, ServiceStatus::Stopped);
+        // An install from before TinyASR has none of it: stt.computer hears.
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(".installed-v1"), b"ok").unwrap();
+        assert_eq!((reg.hears(), reg.hears_args().len()), (Hears::Stt, 0));
+        for file in TINYASR {
+            fs::write(folder.join(file), b"x").unwrap();
+        }
+        assert_eq!((reg.hears(), reg.hears_args().len()), (Hears::TinyAsr, 0));
+        fs::create_dir_all(data.join("voices")).unwrap();
+        fs::write(data.join("voices/lightweight.json"), r#"{"chosen":"Kit","hears":"stt"}"#).unwrap();
+        assert_eq!((reg.hears(), reg.hears_args()), (Hears::Stt, &["--hears", "stt"][..]));
+        // While an engine is updated nothing else has its files, and the voice cannot be switched under it.
+        {
+            let _one = crate::voice::speech_engines::CHANGING.try_lock().unwrap();
+            assert_eq!(reg.install_streaming(ID).unwrap_err(), UPDATING);
+            assert_eq!(reg.begin_uninstall(ID).unwrap_err(), UPDATING);
+            assert_eq!(reg.set_voice_backend(VoiceBackend::Standard).unwrap_err(), UPDATING);
+            assert!(updating("another-service").is_ok());
+        }
+        // ...and not while they are being taken away.
+        reg.begin_uninstall(ID).unwrap();
+        assert!(reg.speech_program().unwrap_err().contains("install or removal"));
+        reg.finish_uninstall(ID, 0);
         fs::remove_dir_all(data).unwrap();
     }
 

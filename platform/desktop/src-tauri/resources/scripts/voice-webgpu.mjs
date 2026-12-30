@@ -2,8 +2,9 @@
 // request until it succeeds and can retry on the original CPU-only build.
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
-import { asset, assets, runtime } from './voice-assets.mjs';
+import { made, runtime } from './voice-assets.mjs';
 import { performer } from './voice-effects.mjs';
+import { spelled } from './voice-engines.mjs';
 
 async function webgpu(dir) {
   if (globalThis.navigator?.gpu) return globalThis.navigator.gpu;
@@ -66,12 +67,11 @@ async function serve(dir, kind) {
   process.on('disconnect', () => process.exit(0));
   if (kind !== 'stt' && kind !== 'tts') throw new Error('Invalid speech engine');
   const gpu = await webgpu(dir);
-  const wasm = await asset(dir, assets[kind === 'stt' ? 0 : 1]);
   const options = { gpu, onFallback: fallback };
   const stt = kind === 'stt';
-  const model = stt
-    ? await (await import('./voice-stt.mjs')).createRecognizer(wasm, options)
-    : await synthesizer(wasm, await asset(dir, assets[2]), options);
+  const model = await made(dir, kind, async ([wasm, overlay]) => stt
+    ? (await import('./voice-stt.mjs')).createRecognizer(wasm, options)
+    : synthesizer(wasm, overlay, options), { gpu: true });
   if (model.backend !== 'webgpu') return fallback(model.fallbackReason);
   process.on('message', async input => {
     try {
@@ -79,7 +79,7 @@ async function serve(dir, kind) {
       if (stt) {
         const { text } = await model.transcribeWav(input);
         if (typeof text !== 'string') throw new Error('Invalid transcript');
-        result = text;
+        result = spelled(text);
       } else {
         result = await model.speak(input);
       }

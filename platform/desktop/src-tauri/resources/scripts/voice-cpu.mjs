@@ -8,8 +8,9 @@ import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { isMainThread, parentPort, workerData, Worker } from 'node:worker_threads';
 import util from 'node:util';
-import { asset, assets, runtime } from './voice-assets.mjs';
-import { performer, phrases } from './voice-effects.mjs';
+import { asset, runtime, shipped, versions } from './voice-assets.mjs';
+import { phrases } from './voice-effects.mjs';
+import { engine, rate } from './voice-engines.mjs';
 
 // The voices of tts.computer, the first of them spoken in unless another is
 // asked for. The desktop reads the same file to list them.
@@ -17,20 +18,9 @@ const voices = JSON.parse(readFileSync(new URL('./voice-presets.json', import.me
 // What a request may change of a voice (`voice_settings`): the settings its
 // neural voice follows. The engine keeps each to what it can speak.
 const adjustable = ['pitchHz', 'tractLengthCm', 'speed', 'expressiveness', 'pauses', 'brightness', 'neuralWeight'];
-const sttModel = 'conformer-small-en';
+// Who hears: TinyASR, or stt.computer's small Conformer alone.
+const sttModels = { tinyasr: 'tinyasr-en', stt: 'conformer-small-en' };
 const ttsModel = 'tts.computer-neural';
-const rate = 24000;
-
-// The short words of a conversation, said alone, are the hardest to hear: with
-// nothing around them the recogniser tries eight more ways, up to a second or
-// two, and a caller's "yeah" over a reply waits for it. Told to expect them it
-// settles at once (typically 0.1 s). Words that sound like others a caller may
-// say ("right" and "wait", "great" and "three") are left out on purpose.
-const expected = ['okay', 'yeah', 'yep', 'yup', 'oh', 'mhm', 'mm', 'hmm', 'uhhuh', 'um', 'uh', 'wait', 'stop',
-  'no', 'hello', 'hang', 'hold', 'sorry', 'actually', 'what', 'excuse'];
-// An expected word heard less surely than this may be another one ("stop" on a
-// noisy line): the recording is heard again without the list.
-const unsure = 0.1;
 
 // The voice a request asks for. A name that is not one of them (a clip's, from
 // Standard) is never used to read a file: the first voice speaks. Its settings
@@ -48,63 +38,6 @@ function spokenIn(name, changes) {
   };
 }
 
-async function engine(dir, kind) {
-  const stt = kind === 'stt';
-  const bytes = await asset(dir, assets[stt ? 0 : 1], false, true);
-  const { instance: { exports: w } } = await WebAssembly.instantiate(bytes, {});
-  const put = data => {
-    const ptr = w[kind + '_alloc'](data.length);
-    new Uint8Array(w.memory.buffer, ptr, data.length).set(data);
-    return [ptr, data.length];
-  };
-  const take = field => Buffer.from(new Uint8Array(w.memory.buffer, w[field + '_ptr'](), w[field + '_len']()));
-  const check = result => {
-    if (result < 0) throw new Error(kind + ' could not process the input');
-    return result;
-  };
-  if (stt) {
-    const plain = check(w.stt_new(0, 0, 0, 0));
-    const told = check(w.stt_new(0, 0, 0, 0));
-    check(w.stt_set_word_hints(told, ...put(Buffer.from(JSON.stringify(expected)))));
-    const hear = (handle, wav) => {
-      check(w.stt_transcribe_wav(handle, ...put(wav)));
-      const heard = JSON.parse(take('stt_json').toString('utf8'));
-      if (typeof heard.text !== 'string') throw new Error('Invalid transcript');
-      return heard;
-    };
-    return wav => {
-      const heard = hear(told, wav);
-      const doubtful = heard.words?.some(({ word, confidence }) => confidence < unsure && expected.includes(word));
-      return (doubtful ? hear(plain, wav) : heard).text;
-    };
-  }
-  const handle = check(w.tts_new(...put(Buffer.from(JSON.stringify('female')))));
-  check(w.tts_load_overlay(handle, ...put(await asset(dir, assets[2]))));
-  const perform = performer(w, handle, put, check);
-  let voice;
-  return ({ text, script, settings }) => {
-    if (settings !== voice) {
-      check(w.tts_configure(handle, ...put(Buffer.from(settings))));
-      voice = settings;
-    }
-    if (script) return perform(text);
-    check(w.tts_speak_wav(handle, ...put(Buffer.from(text))));
-    const wav = take('tts_bytes');
-    if (wav.length <= 44 || wav.readUInt32LE(24) !== rate || wav.toString('ascii', 36, 40) !== 'data') {
-      throw new Error('Invalid speech audio');
-    }
-    return wav.subarray(44);
-  };
-}
-
-// The recogniser spells by sound: "o okay great", "o k", "m mm", "uhhuh". Write
-// these as people do. A call goes on over an "okay" or "mm-hmm", and OAIY, the
-// phone plugin and the transcript all know them by their usual spelling.
-function spelled(text) {
-  if (/^m+(?: m+)+$/.test(text)) return 'mm-hmm';
-  return text.replace(/\bo o?k(?:ay)?\b/g, 'okay').replace(/\b(?:uhhuh|uh huh)(?: huh)?\b/g, 'uh-huh');
-}
-
 // Serialize each model's requests. A GPU device loss, hung shader or even a
 // native driver crash must leave the HTTP service and the other model alive.
 // Keep the first input queued until we have a complete result so CPU can
@@ -112,6 +45,7 @@ function spelled(text) {
 // What waits behind it is let go when its asker is (a caller who spoke on, a
 // reply they cut off): on a slow computer it would hold up what is wanted now.
 async function lane(dir, kind, webgpu) {
+  const label = kind === 'tts' ? 'TTS' : 'STT';
   const pending = [];
   let current, timer, ready = false, started;
   const initialized = new Promise(resolve => { started = resolve; });
@@ -152,13 +86,13 @@ async function lane(dir, kind, webgpu) {
   function unavailable(worker, reason) {
     if (worker !== current) return;
     if (state.device === 'cpu') {
-      console.error(kind.toUpperCase() + ' CPU worker stopped:', reason);
+      console.error(label + ' CPU worker stopped:', reason);
       process.exit(1);
     }
     clearTimeout(timer);
     current = null;
     worker?.kill();
-    console.warn(kind.toUpperCase() + ' switched to CPU:', reason);
+    console.warn(label + ' switched to CPU:', reason);
     ready = false;
     state.device = 'cpu';
     start();
@@ -258,8 +192,21 @@ function wavHeader(length) {
   return header;
 }
 
-async function serve(dir, port, webgpu) {
-  const [stt, tts] = await Promise.all([lane(dir, 'stt', webgpu), lane(dir, 'tts', webgpu)]);
+// TinyASR hears where its files are, unless stt.computer was asked for. (An OAIY from before it has none of them.)
+async function hearer(dir, asked) {
+  if (asked === 'stt') return 'stt';
+  for (const { files } of await versions(dir, 'tinyasr')) {
+    if (await files().then(() => true, () => false)) return 'tinyasr';
+  }
+  if (asked === 'tinyasr') console.warn('TinyASR is not installed, or is damaged: STT.computer hears. Reinstall lightweight voice in Services.');
+  return 'stt';
+}
+
+async function serve(dir, port, webgpu, asked) {
+  const hears = await hearer(dir, asked);
+  const sttModel = sttModels[hears];
+  // (TinyASR has no WebGPU build: it hears on the CPU in either mode, and as soon)
+  const [stt, tts] = await Promise.all([lane(dir, hears, webgpu && hears === 'stt'), lane(dir, 'tts', webgpu)]);
   let greeting;
   const server = createServer({ requestTimeout: 30000 }, async (req, res) => {
     // The asker went away: what it still waits for is not made.
@@ -281,6 +228,7 @@ async function serve(dir, port, webgpu) {
           res.setHeader('x-oaiy-voice-backend', 'cpu');
           res.setHeader('x-oaiy-voice-stt', stt.device);
           res.setHeader('x-oaiy-voice-tts', tts.device);
+          res.setHeader('x-oaiy-voice-hears', hears);
           return json({ object: 'list', data: [sttModel, ttsModel].map(id => ({ id, object: 'model', owned_by: 'f2i-com' })) });
         case 'GET /health':
           return json({
@@ -297,7 +245,7 @@ async function serve(dir, port, webgpu) {
           if (!isRecording(wav)) {
             throw failure(400, 'Send a 16 kHz mono 16-bit WAV');
           }
-          const text = spelled(await stt.run(wav, gone.signal));
+          const text = await stt.run(wav, gone.signal);
           if (format === 'text') return res.end(text);
           return json({ text });
         }
@@ -356,13 +304,24 @@ async function main() {
   }
   const { values: args } = util.parseArgs({ options: {
     install: { type: 'boolean' }, port: { type: 'string' }, models: { type: 'string' }, 'watch-stdin': { type: 'boolean' },
-    webgpu: { type: 'boolean', default: false },
+    webgpu: { type: 'boolean', default: false }, hears: { type: 'string' },
+    versions: { type: 'boolean' }, check: { type: 'boolean' }, update: { type: 'string' }, restore: { type: 'string' },
   } });
   const dir = args.models ?? join(process.env.OAIY_MODELS_DIR, 'oaiy-voice-cpu');
+  // The engines' versions, for the desktop: one line of JSON, the last. `--check` asks their repositories for later ones.
+  if (args.versions || args.check || args.update || args.restore) {
+    const { check, restore, update } = await import('./voice-updates.mjs');
+    const kind = args.update ?? args.restore;
+    if (kind !== undefined && !Object.hasOwn(shipped, kind)) throw new Error('No speech engine called ' + kind);
+    if (args.update) await update(dir, kind);
+    if (args.restore) await restore(dir, kind);
+    console.log(JSON.stringify(await check(dir, !!args.check)));
+    return;
+  }
   if (args.install) {
     await mkdir(dir, { recursive: true });
-    for (const spec of assets) await asset(dir, spec, true);
-    await Promise.all([engine(dir, 'stt'), engine(dir, 'tts')]);
+    for (const { files } of Object.values(shipped)) for (const spec of files) await asset(dir, spec, true);
+    await Promise.all([engine(dir, 'tinyasr'), engine(dir, 'tts')]);
     console.log('STT and TTS verified and loaded on CPU.');
     if (args.webgpu && !globalThis.navigator?.gpu) {
       try {
@@ -375,7 +334,7 @@ async function main() {
     return;
   }
   if (args['watch-stdin']) process.stdin.resume().on('end', () => process.exit(0));
-  await serve(dir, Number(args.port ?? 8783), args.webgpu);
+  await serve(dir, Number(args.port ?? 8783), args.webgpu, args.hears);
 }
 
 if (isMainThread) {
@@ -386,6 +345,7 @@ if (isMainThread) {
     try { parentPort.postMessage(run(input)); }
     catch (err) {
       if (err instanceof WebAssembly.RuntimeError) throw err;
+      console.error((workerData.kind === 'tts' ? 'TTS' : 'STT') + ' could not process a request:', err.message);
       parentPort.postMessage(null);
     }
   });

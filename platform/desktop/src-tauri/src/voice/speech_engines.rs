@@ -1,0 +1,140 @@
+//! What the lightweight speech engines are made of: which recogniser hears callers, and newer versions of it and of the
+//! voice, taken from their own repositories without a new OAIY.
+//!
+//! The work itself (asking the repositories, checking what comes against the digests they publish, trying it before it is
+//! used, going back) is the speech service's own, in `voice-updates.mjs`. This runs it: one thing at a time, never while a
+//! call is on, and has OAIY Voice start again with what changed.
+
+use std::process::Stdio;
+use std::time::Duration;
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::lightweight::{self, Hears};
+use super::{live_call_count, voice_error, VoiceHub};
+use crate::services::registry::RegistryHandle;
+
+/// The longest an update takes: some 36 MB on a slow line, and its trial.
+const LONGEST: Duration = Duration::from_secs(20 * 60);
+
+/// Held while an engine is changed.
+pub(crate) static CHANGING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// An engine is being updated: its files are not to be installed over, or taken away, meanwhile.
+pub fn changing() -> bool {
+    CHANGING.try_lock().is_err()
+}
+
+/// Run the speech service's program for `ask`, and what it says of the engines (the last line it writes).
+async fn run(registry: &RegistryHandle, ask: &[&str]) -> Result<Value, String> {
+    let (node, args, folder) = registry.lock().map_err(|_| "registry mutex poisoned")?.speech_program()?;
+    let mut command = tokio::process::Command::new(node);
+    command.args(args).args(ask).current_dir(folder);
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let out = match tokio::time::timeout(LONGEST, command.output()).await {
+        Ok(out) => out.map_err(|e| format!("the speech engines could not be looked at: {e}"))?,
+        Err(_) => return Err("It took too long, and was stopped. What was used before still is.".into()),
+    };
+    let last = |bytes: &[u8]| String::from_utf8_lossy(bytes).lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default().to_string();
+    if !out.status.success() {
+        let why = last(&out.stderr);
+        return Err(if why.is_empty() { "the speech engines could not be looked at".into() } else { why });
+    }
+    serde_json::from_str(&last(&out.stdout)).map_err(|_| "the speech engines gave no answer that can be read".into())
+}
+
+/// Something to do to the engines, by itself and with no call on; then OAIY Voice, where it runs, starts again with it.
+/// `applied` says whether it did: a call that began meanwhile is not cut off, and what changed is used from the next start.
+async fn change(hub: VoiceHub, ask: Vec<String>, hears: Option<Hears>) -> Result<Value, String> {
+    let Ok(_one) = CHANGING.try_lock() else {
+        return Err("A speech engine is being changed already: wait for that to finish.".into());
+    };
+    if live_call_count() > 0 {
+        return Err("Wait for the call to finish before changing the speech engines.".into());
+    }
+    let registry = hub.inner.engines.registry().ok_or("OAIY Voice is not on this computer")?;
+    if let Some(hears) = hears {
+        lightweight::set_hears(hears)?;
+    }
+    let ask: Vec<&str> = ask.iter().map(String::as_str).collect();
+    let engines = run(&registry, &ask).await?;
+    let applied = live_call_count() == 0;
+    if applied {
+        // (what changed is in place by now, whether or not the service comes back with it)
+        let again = registry.lock().map_err(|_| "registry mutex poisoned")?.restart_speech();
+        again.map_err(|e| format!("The change is made, but OAIY Voice did not start again: {e}"))?;
+    }
+    Ok(shown(engines, Some(applied)))
+}
+
+fn shown(engines: Value, applied: Option<bool>) -> Value {
+    json!({ "hears": lightweight::hears(), "engines": engines, "applied": applied })
+}
+
+fn answer(done: Result<Value, String>) -> Response {
+    match done {
+        Ok(shown) => Json(shown).into_response(),
+        Err(e) => voice_error(StatusCode::BAD_REQUEST, "speech_engines", e),
+    }
+}
+
+/// [`change`], gone through with even where the page that asked has been closed.
+async fn changed(hub: VoiceHub, ask: Vec<String>, hears: Option<Hears>) -> Response {
+    answer(tokio::spawn(change(hub, ask, hears)).await.unwrap_or_else(|e| Err(e.to_string())))
+}
+
+async fn look(hub: &VoiceHub, ask: &str) -> Response {
+    let Some(registry) = hub.inner.engines.registry() else {
+        return answer(Err("OAIY Voice is not on this computer".into()));
+    };
+    answer(run(&registry, &[ask]).await.map(|engines| shown(engines, None)))
+}
+
+/// `GET /api/voice/engines`: `{hears, engines: [{kind, name, version, shipped, updated, missing?, bytes?}]}`.
+pub async fn list(State(hub): State<VoiceHub>) -> Response {
+    look(&hub, "--versions").await
+}
+
+/// `POST /api/voice/engines/check`: the same, with `latest` (and its `bytes`) of each that its repository has a newer
+/// version of, or `error` where that could not be asked.
+pub async fn check(State(hub): State<VoiceHub>) -> Response {
+    look(&hub, "--check").await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Heard {
+    hears: Hears,
+}
+
+/// `PUT /api/voice/engines {hears}`: who hears callers, from now on.
+pub async fn choose(State(hub): State<VoiceHub>, Json(body): Json<Heard>) -> Response {
+    changed(hub, vec!["--versions".into()], Some(body.hears)).await
+}
+
+fn known(kind: &str) -> bool {
+    matches!(kind, "stt" | "tts" | "tinyasr")
+}
+
+/// `POST /api/voice/engines/:kind/update`: its newest version, or the one OAIY ships where none is here.
+pub async fn update(State(hub): State<VoiceHub>, Path(kind): Path<String>) -> Response {
+    if !known(&kind) {
+        return voice_error(StatusCode::NOT_FOUND, "speech_engines", format!("no speech engine called {kind:?}"));
+    }
+    changed(hub, vec!["--update".into(), kind], None).await
+}
+
+/// `DELETE /api/voice/engines/:kind/update`: back to the version OAIY came with.
+pub async fn restore(State(hub): State<VoiceHub>, Path(kind): Path<String>) -> Response {
+    if !known(&kind) {
+        return voice_error(StatusCode::NOT_FOUND, "speech_engines", format!("no speech engine called {kind:?}"));
+    }
+    changed(hub, vec!["--restore".into(), kind], None).await
+}

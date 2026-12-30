@@ -40,7 +40,7 @@ vi.mock('./api', () => ({
     listGpus: gpusMock,
     setServiceGpu: vi.fn(),
   },
-  voices: { lightweight: voicesMock },
+  voices: { lightweight: voicesMock, engines: () => Promise.reject(new Error('no such route')) },
   isNotFound: () => true,
   openExternal: vi.fn(),
   NOT_ANSWERING: 'OAIY isn’t answering. It may still be starting, or it has stopped.',
@@ -116,7 +116,7 @@ describe('Voice engine selection', () => {
     await act(async () => options()[1].click());
     expect(backendMock).toHaveBeenCalledWith('cpu');
     expect(options()[1].checked).toBe(true);
-    expect(text()).toContain('17 MB');
+    expect(text()).toContain('54 MB');
     expect(text()).toContain('stt.computer');
     expect(text()).toContain('tts.computer');
     expect(text()).toContain('Install');

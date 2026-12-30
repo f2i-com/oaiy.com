@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import RemoteServices from './RemoteServices';
 import LightweightVoice from './LightweightVoice';
+import SpeechEngines from './SpeechEngines';
 import VoiceDevices from './VoiceDevices';
 import { useVisiblePoll } from './useVisiblePoll';
 import {
@@ -706,7 +707,7 @@ function isLightweight(backend?: VoiceBackend) {
 
 function voiceHelp({ status, voiceBackend, voiceDevices, installed }: ServiceSnapshot) {
   if (status === 'installing') return 'Finish or cancel the install to change engines.';
-  if (status === 'running' && voiceBackend === 'webgpu' && (voiceDevices?.stt === 'cpu' || voiceDevices?.tts === 'cpu')) {
+  if (status === 'running' && voiceBackend === 'webgpu' && ((voiceDevices?.stt === 'cpu' && voiceDevices.hears !== 'tinyasr') || voiceDevices?.tts === 'cpu')) {
     return 'Calls can continue. Check Logs for the reason, or restart OAIY Voice to retry WebGPU.';
   }
   if (status === 'starting' || status === 'running') return 'Stop OAIY Voice before changing engines.';
@@ -718,7 +719,7 @@ function voiceHelp({ status, voiceBackend, voiceDevices, installed }: ServiceSna
   if (voiceBackend === 'cpu') {
     return installed
       ? 'This engine uses no graphics memory. Choose Standard to use saved clips again.'
-      : 'Install downloads verified models from stt.computer and tts.computer on GitHub. Requires Node 22 or later, available from Overview.';
+      : 'Install downloads verified models of TinyASR, stt.computer and tts.computer from GitHub and Hugging Face. Requires Node 22 or later, available from Overview.';
   }
   if (status === 'errored') {
     return 'Standard needs a graphics card with a few GB of free memory. On a smaller card, or none, choose a Low VRAM engine: calls work the same way.';
@@ -829,7 +830,7 @@ function ServiceCard({
                 </label>
                 <label>
                   <input type="radio" name="voice-backend" checked={service.voiceBackend === 'cpu'} onChange={() => onVoiceBackend('cpu')} />
-                  <span>Lightweight CPU<small>Low VRAM: uses none · 17 MB</small></span>
+                  <span>Lightweight CPU<small>Low VRAM: uses none · 54 MB</small></span>
                 </label>
                 <label>
                   <input type="radio" name="voice-backend" checked={service.voiceBackend === 'webgpu'} onChange={() => onVoiceBackend('webgpu')} />
@@ -840,6 +841,7 @@ function ServiceCard({
               <p id="voice-backend-help">{voiceHelp(service)}</p>
             </fieldset>
           )}
+          {lightweight && service.installed && service.status !== 'installing' && <SpeechEngines stamp={`${service.voiceBackend} ${service.status}`} />}
           {lightweight && <LightweightVoice stamp={`${service.voiceBackend} ${service.installed} ${service.status}`} />}
           {!lightweight && <GpuSelector serviceId={service.id} currentGpu={service.gpu} />}
           <AutostartToggle serviceId={service.id} autostart={service.autostart === true} />

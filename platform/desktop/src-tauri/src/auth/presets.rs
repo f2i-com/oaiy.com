@@ -476,9 +476,9 @@ mod tests {
         // Ring settings and the speech backend are unreachable to other bundles.
         let rows: Vec<_> = ROUTES
             .iter()
-            .filter(|r| matches!(r.pattern, "/api/ring/settings" | "/api/voice/backend") || r.key().starts_with("PUT /api/voice/speaker"))
+            .filter(|r| matches!(r.pattern, "/api/ring/settings" | "/api/voice/backend") || r.key().starts_with("PUT /api/voice/speaker") || (r.pattern.starts_with("/api/voice/engines") && r.key() != "GET /api/voice/engines"))
             .collect();
-        assert_eq!(rows.len(), 5, "GET and PUT ring settings, PUT voice backend, PUT the model that holds calls and its voice");
+        assert_eq!(rows.len(), 9, "GET and PUT ring settings, PUT voice backend, PUT the model that holds calls and its voice, and what changes the speech engines");
         for r in rows {
             assert_eq!(r.class, Class::Scope("calls.settings"), "{}", r.key());
         }
@@ -631,6 +631,8 @@ mod tests {
     /// The lightweight engines' own voices add four, `calls.read` (one) and `calls.write` (three), as the clips' routes are.
     /// A model that holds calls itself adds six: `calls.read` (two: it and its voices, heard), `calls.write` (two) and the
     /// owner's choice of it and of its voice (`calls.settings`: two).
+    /// The lightweight speech engines' versions add five: read with `calls.read` (one), and changed or asked after by the
+    /// owner alone (`calls.settings`: four).
     #[test]
     fn what_each_preset_reaches_of_the_routes_that_existed() {
         let reaches: Vec<(&str, usize)> = ALL_PRESETS
@@ -640,8 +642,8 @@ mod tests {
         assert_eq!(
             reaches,
             [
-                ("owner", 165 + 11 + 8 + 3 + 6 + 1 + 19 + 1 + 4 + 6), // local voice backend
-                ("agent", 78 + 5 + 7 + 3 + 5 + 2 + 4 + 4 + 4),
+                ("owner", 165 + 11 + 8 + 3 + 6 + 1 + 19 + 1 + 4 + 6 + 5), // local voice backend
+                ("agent", 78 + 5 + 7 + 3 + 5 + 2 + 4 + 4 + 4 + 1),
                 ("flows", 64 + 3 + 6 + 2 + 4),
                 ("flows-host", 54 + 3 + 6 + 2 + 4),
                 ("flows-web", 38 + 3 + 6 + 2),
@@ -650,7 +652,7 @@ mod tests {
                 ("cli-admin", 86 + 1 + 3 + 1 + 1 + 2 + 4),
                 ("mcp", 7),
                 ("readonly", 28 + 1 + 1 + 2),
-                ("companion", 17 + 4 + 1 + 2),
+                ("companion", 17 + 4 + 1 + 2 + 1),
                 ("run", 29 + 3 + 6 + 2),
                 ("ceremony", 4),
             ]

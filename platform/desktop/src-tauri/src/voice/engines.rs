@@ -1,7 +1,7 @@
 //! Speech for calls: speech-to-text and text-to-speech from OAIY's own voice
 //! service (`oaiy-voice`), started when a call needs it. Standard uses Parakeet
-//! and Qwen3-TTS with a reference clip. Lightweight speech uses the small English
-//! Conformer and a preset neural voice via stt.computer and tts.computer.
+//! and Qwen3-TTS with a reference clip. Lightweight speech uses TinyASR or
+//! the small English Conformer of stt.computer, and a preset neural voice of tts.computer.
 
 use std::time::{Duration, Instant};
 
@@ -230,6 +230,11 @@ impl Engines {
     /// The same speech in `voice` where a lightweight engine speaks, whichever is chosen: one to try.
     pub fn in_voice(&self, voice: Spoken) -> Self {
         Self { lightweight: Some(voice), ..self.clone() }
+    }
+
+    /// This computer's services, OAIY Voice among them.
+    pub fn registry(&self) -> Option<RegistryHandle> {
+        self.registry.clone()
     }
 
     fn lightweight_voice(&self) -> Spoken {

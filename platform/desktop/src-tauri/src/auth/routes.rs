@@ -451,6 +451,7 @@ pub static ROUTES: &[Route] = &[
     scope(Verb::Get, "/api/voice/voices", "calls.read"),
     scope(Verb::Get, "/api/voice/settings", "calls.read"),
     scope(Verb::Get, "/api/voice/lightweight", "calls.read"),
+    scope(Verb::Get, "/api/voice/engines", "calls.read"),
     scope(Verb::Get, "/api/voice/speaker", "calls.read"),
     scope(Verb::Get, "/api/voice/speaker/voice", "calls.read"),
     // The receptionist's transfers and messages (`ring/routes.rs`, `messages/routes.rs`) were built after the
@@ -511,6 +512,11 @@ pub static ROUTES: &[Route] = &[
     // Which local voice process handles calls belongs to the owner. The
     // Agent's calls.write permission alone cannot switch engines.
     scope(Verb::Put, "/api/voice/backend", "calls.settings"),
+    // (and so do the engines it is made of: who hears, and code taken from their repositories)
+    scope(Verb::Put, "/api/voice/engines", "calls.settings"),
+    scope(Verb::Post, "/api/voice/engines/check", "calls.settings"),
+    scope(Verb::Post, "/api/voice/engines/:kind/update", "calls.settings"),
+    scope(Verb::Delete, "/api/voice/engines/:kind/update", "calls.settings"),
     scope(Verb::Put, "/api/voice/speaker", "calls.settings"),
     scope(Verb::Put, "/api/voice/speaker/voice", "calls.settings"),
     scope(Verb::Get, "/api/ring/settings", "calls.settings"),
@@ -1172,12 +1178,12 @@ mod tests {
         // seven of the receptionist's transfers and messages).
         assert_eq!(
             want.len(),
-            161 + 41 + 60 - 1 + 4 + 7 + 8 + 3 + 6 + 1 + 19 + 1 + 4 + 6,
+            161 + 41 + 60 - 1 + 4 + 7 + 8 + 3 + 6 + 1 + 19 + 1 + 4 + 6 + 5,
             "the rows of the design and its documented differences"
         );
         assert_eq!(
-            added, 59,
-            "the routes added since the appendix include the local voice backend choice, the lightweight voices and the model that holds calls itself"
+            added, 64,
+            "the routes added since the appendix include the local voice backend choice, the lightweight voices, the model that holds calls itself and the speech engines"
         );
         // Four rows the appendix reserves were built (the messages and the ring's settings): the scope is the
         // design's and the `since` is 1, since the routes exist.

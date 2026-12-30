@@ -72,11 +72,22 @@ struct Kept {
     changes: Changes,
 }
 
+/// Who hears callers in lightweight speech: TinyASR (with stt.computer for the short words it misses), or stt.computer
+/// alone, whose recogniser runs on WebGPU too. Where TinyASR is not installed, stt.computer hears whatever is chosen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Hears {
+    #[default]
+    TinyAsr,
+    Stt,
+}
+
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Store {
     chosen: String,
     kept: Vec<Kept>,
+    hears: Hears,
 }
 
 /// A voice as a line is spoken in it.
@@ -249,6 +260,24 @@ pub fn named(name: &str, changes: Option<&Changes>) -> Option<Spoken> {
     super::voices::dir().map(Store::read).unwrap_or_default().voice(name, changes)
 }
 
+/// Who was chosen to hear callers.
+pub fn hears() -> Hears {
+    super::voices::dir().map(hears_in).unwrap_or_default()
+}
+
+/// ...as the voices folder `dir` has it.
+pub fn hears_in(dir: &Path) -> Hears {
+    Store::read(dir).hears
+}
+
+pub fn set_hears(hears: Hears) -> Result<(), String> {
+    change(|s| {
+        s.hears = hears;
+        Ok(())
+    })
+    .map(|_| ())
+}
+
 /// The voices there are, the one chosen, and what can be changed of one.
 pub fn shown() -> Value {
     super::voices::dir().map(Store::read).unwrap_or_default().shown()
@@ -384,8 +413,12 @@ mod tests {
         let mut store = Store::default();
         store.keep("Night line", Some("Basil"), &by(&[("speed", -10.0), ("brightness", 3.0)])).unwrap();
         store.choose("Night line").unwrap();
+        store.hears = Hears::Stt;
         store.write(&dir).unwrap();
-        assert_eq!(Store::read(&dir), store);
+        assert_eq!((Store::read(&dir), hears_in(&dir)), (store, Hears::Stt));
+        // (one written before there was a choice of who hears)
+        std::fs::write(dir.join(FILE), r#"{"chosen":"Mara","kept":[]}"#).unwrap();
+        assert_eq!((Store::read(&dir).chosen().name.as_str(), hears_in(&dir)), ("Mara", Hears::TinyAsr));
         // (one made from a voice a later OAIY has, say: not shown, and the first speaks)
         std::fs::write(dir.join(FILE), r#"{"chosen":"X","kept":[{"name":"X","base":"Zed"}]}"#).unwrap();
         assert_eq!((Store::read(&dir).chosen().name.as_str(), &Store::read(&dir).shown()["own"]), ("Serena", &json!([])));

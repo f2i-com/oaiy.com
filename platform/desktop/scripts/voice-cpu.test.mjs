@@ -35,12 +35,12 @@ test('CPU service refuses missing or damaged models without making a network req
   assert.doesNotMatch(log, /Downloading|ready/);
 });
 
-for (const [device, dir, flags] of [['cpu', models, []], ['webgpu', gpuModels, ['--webgpu']]]) {
-  test(device + ' voice runs the desktop endpoints with the real STT and neural TTS releases', {
+for (const [device, dir, flags, hears = 'stt'] of [['cpu', models, [], 'tinyasr'], ['cpu', models, ['--hears', 'stt']], ['webgpu', gpuModels, ['--webgpu', '--hears', 'stt']]]) {
+  test(device + ' voice runs the desktop endpoints with the real STT and neural TTS releases, ' + hears + ' hearing', {
     skip: !dir && 'Set OAIY_' + device.toUpperCase() + '_TEST_MODELS to a directory for the verified release files',
     timeout: 180000,
   }, async t => {
-    const install = await run(dir, '--install', ...flags).done;
+    const install = await run(dir, '--install', ...flags.filter(flag => flag === '--webgpu')).done;
     assert.equal(install.code, 0, install.log);
     const { child, done } = run(dir, '--port', '0', '--watch-stdin', ...flags);
     t.after(() => child.kill());
@@ -59,6 +59,7 @@ for (const [device, dir, flags] of [['cpu', models, []], ['webgpu', gpuModels, [
     assert.equal(discovery.headers.get('x-oaiy-voice-backend'), 'cpu');
     assert.equal(discovery.headers.get('x-oaiy-voice-stt'), device, line);
     assert.equal(discovery.headers.get('x-oaiy-voice-tts'), device, line);
+    assert.equal(discovery.headers.get('x-oaiy-voice-hears'), hears);
     assert.equal((await discovery.json()).data.length, 2);
     const health = await fetch(base + '/health').then(r => r.json());
     assert.deepEqual([health.status, health.device, health.stt, health.tts], ['ok', device, true, true]);
@@ -111,7 +112,7 @@ for (const [device, dir, flags] of [['cpu', models, []], ['webgpu', gpuModels, [
       const spoken = Buffer.from(await (await post('speech', { input: said, response_format: 'pcm' })).arrayBuffer());
       const { text } = await post('transcriptions', { audio: heardAs(spoken).toString('base64') }).then(r => r.json());
       t.diagnostic('“' + said + '” heard as “' + text + '”');
-      if (device === 'cpu') assert.match(text, words);
+      if (device === 'cpu') assert.match(text.toLowerCase().replace(/[,.!]/g, ''), words);
     }
     assert.equal((await fetch(base + '/health').then(r => r.json())).device, device);
 
@@ -194,6 +195,7 @@ for (const [device, dir, flags] of [['cpu', models, []], ['webgpu', gpuModels, [
 async function temporaryModels(t) {
   const dir = await mkdtemp(join(tmpdir(), 'voice-fallback-'));
   t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 3 }));
+  // (not TinyASR's: stt.computer hears, as for an OAIY that was installed before it)
   for (const name of ['stt-small.wasm', 'tts.wasm', 'neural-speech.ttsn']) {
     await copyFile(join(models, name), join(dir, name));
   }
@@ -227,7 +229,7 @@ test('WebGPU mode starts offline on CPU without the optional runtime', fallback,
 
 test('a lost GPU worker replays pending requests on CPU without restarting the other engine', fallback, async t => {
   const dir = await temporaryModels(t);
-  for (const name of ['voice-cpu.mjs', 'voice-assets.mjs', 'voice-presets.json', 'voice-effects.mjs', 'voice-effects.json']) {
+  for (const name of ['voice-cpu.mjs', 'voice-assets.mjs', 'voice-engines.mjs', 'voice-presets.json', 'voice-effects.mjs', 'voice-effects.json']) {
     await copyFile(join(dirname(script), name), join(dir, name));
   }
   // Simulate a native crash on the first synthesis, leaving STT healthy.

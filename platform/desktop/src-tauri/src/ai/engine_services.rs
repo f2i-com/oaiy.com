@@ -229,9 +229,12 @@ async fn list(State(st): State<AiState>) -> Response {
                 e["name"] = json!("OAIY Voice · Transcription · Paired computer");
                 e["model"] = json!("oaiy-voice");
             } else if let Some(backend) = local_voice.as_ref().and_then(|v| v.voice_backend).filter(|b| b.is_lightweight()) {
-                e["model"] = json!("conformer-small-en");
+                let tinyasr = st.registry.lock().is_ok_and(|r| r.hears() == crate::voice::lightweight::Hears::TinyAsr);
+                e["model"] = json!(if tinyasr { "tinyasr-en" } else { "conformer-small-en" });
                 e["name"] = json!(format!("OAIY Voice · Transcription · {}", backend.label()));
-                e["description"] = if backend == crate::services::registry::VoiceBackend::Webgpu {
+                e["description"] = if tinyasr {
+                    json!("Transcribes English audio locally with TinyASR on the CPU")
+                } else if backend == crate::services::registry::VoiceBackend::Webgpu {
                     json!("Transcribes English audio locally with stt.computer using WebGPU when available and the CPU otherwise")
                 } else {
                     json!("Transcribes English audio locally with stt.computer on the CPU")

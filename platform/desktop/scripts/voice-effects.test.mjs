@@ -112,7 +112,7 @@ for (const [device, dir, flags] of [['cpu', process.env.OAIY_CPU_TEST_MODELS, []
       for (let i = 0; i < pcm.length; i += 2) power += (pcm.readInt16LE(i) / 32768) ** 2;
       return { seconds: pcm.length / 48000, loudness: Math.sqrt(power / (pcm.length / 2)), pcm };
     };
-    const hear = async pcm => (await (await post('/v1/audio/transcriptions', { audio: wav(pcm).toString('base64') })).json()).text;
+    const hear = async pcm => (await (await post('/v1/audio/transcriptions', { audio: wav(pcm).toString('base64') })).json()).text.toLowerCase();
     const line = 'What day would suit you best this week?';
     const plain = await say(line);
 

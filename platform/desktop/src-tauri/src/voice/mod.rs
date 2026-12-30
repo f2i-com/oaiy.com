@@ -20,6 +20,7 @@ pub mod engines;
 pub mod lightweight;
 pub mod plugin_session;
 pub mod speaker_voices;
+pub mod speech_engines;
 pub mod transfer;
 pub mod voices;
 
@@ -664,6 +665,10 @@ pub fn app_router(hub: VoiceHub) -> Router {
         // The lightweight engines' own voices: the one chosen, a voice changed or kept as one's own, and either undone.
         .route("/api/voice/lightweight", get(lightweight_voices).put(lightweight_choose))
         .route("/api/voice/lightweight/:name", put(lightweight_keep).delete(lightweight_forget))
+        // Who hears callers in lightweight speech, and newer versions of its engines ([`speech_engines`]).
+        .route("/api/voice/engines", get(speech_engines::list).put(speech_engines::choose))
+        .route("/api/voice/engines/check", post(speech_engines::check))
+        .route("/api/voice/engines/:kind/update", post(speech_engines::update).delete(speech_engines::restore))
         // How long a call's greeting waits after the call connects (`greetingDelayMs`, 0 to 5000).
         .route("/api/voice/settings", get(call_settings).put(call_settings_set))
         .merge(phone)

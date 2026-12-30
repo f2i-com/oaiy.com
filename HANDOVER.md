@@ -6,7 +6,7 @@
 
 **29 December 2026:** SoftN v0.0.67, a Low VRAM voice for calls, calls closer to full duplex, and checks for the web apps the Agent builds. See [the update](#update-of-29-december-2026). Not released yet.
 
-**30 December 2026:** SoftN v0.0.70 with ZIPP v0.0.58, XDB v0.1.9 and new runtime packs, voices to choose and adjust that can laugh and whisper, and apps with a PHP backend. See [the update](#update-of-30-december-2026). Not released yet.
+**30 December 2026:** SoftN v0.0.70 with ZIPP v0.0.58, XDB v0.1.9 and new runtime packs, voices to choose and adjust that can laugh and whisper, TinyASR for lightweight speech, speech engines that update without a new OAIY, and apps with a PHP backend. See [the update](#update-of-30-december-2026). Not released yet.
 
 **Before running saved flows**, review [the changes in saved flows](#saved-flows-that-answer-differently-now). In particular, steps after a loop that used to be skipped can now send messages or write files. Check those steps before running a flow with real data.
 
@@ -211,6 +211,21 @@ On `main` after 0.1.37, not released.
   - The record it checks was written by the small speech recogniser ("weds th generate the sixth"). The model that hears the caller now writes it down itself, in about 0.3 s beside the call. On 38 test clips the two made about as many mistakes in all, but the model had every day and time right. A call was the same, sound for sound, with the writing and without.
   - The receptionist asked again after every refusal. It now asks once, then tells the caller it could not put the request through, and shows you what they wanted.
 - **Not tested:** a real phone call with these fixes, and any other card.
+
+**TinyASR hears callers in lightweight speech, or STT.computer: your choice** ([how it works](platform/desktop/docs/lightweight-voice.md#choose-who-hears-callers))
+- Services → OAIY Voice → **Speech recognition**. TinyASR is the default. STT.computer is asked where TinyASR hears nothing, for the short words it misses.
+- Measured on the same clips: 7.6% of words wrong with a little noise and 13.0% with a lot, against 7.3% and 13.0% for STT.computer 1.4.0. One-word answers: 120 of 130 right, against 114. So it is no more accurate on sentences. What it gains is the text: capitals, punctuation, `1 PM`, `the 6th of January`, and phone numbers in digits.
+- STT.computer's new Large model (1.4.0) was tried too and did worse on these clips (8.5% and 16.3%). They are American readers and synthetic callers. Its own release measures it best on Australian calls, which these clips say nothing about.
+- An installation from before has none of TinyASR. The card offers the download (36 MB), and STT.computer hears until then.
+- MiniCPM-o does not use either: it hears callers and writes down what they say itself.
+
+**Speech engines update without a new OAIY** ([how it works](platform/desktop/docs/lightweight-voice.md#update-the-speech-engines-without-a-new-oaiy))
+- **Versions**, on the same card, asks the repositories of STT.computer, TTS.computer and TinyASR when you press **Check for updates**, and takes a newer version with one press. **Go back to …** undoes it.
+- Only WebAssembly modules and their data are taken, never scripts. Each is checked against the digest its repository publishes and tried in a spoken exchange before it is used. Nothing changes during a call.
+- STT.computer 1.4.0 was taken this way for real, from 1.3.0, before it became the version OAIY ships.
+- For a release of STT or TTS to be offered, it needs the same file names as now (`stt-small-webgpu.wasm`, `tts.wasm`, `neural-speech.ttsn`) and a `vX.Y.Z` tag. If its `webgpu.mjs` differs from OAIY's, the GPU keeps to the version OAIY ships.
+- In the code: `voice-engines.mjs` and `voice-updates.mjs` in the desktop's `resources/scripts`, `voice/speech_engines.rs`, and `SpeechEngines.tsx`.
+- **Not tested:** a real phone call with TinyASR.
 
 **An engine started for a request no longer holds that request's connection** (Windows). A copy of the connection went to every program started while it was open, so the client's never ended until the engine did.
 

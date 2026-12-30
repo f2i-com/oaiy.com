@@ -94,6 +94,8 @@ const BUILTIN_SCRIPTS: &[(&str, &str)] = &[
     // Reserve these names to prevent imported services from supplying code.
     ("voice-cpu.mjs", include_str!("../../resources/scripts/voice-cpu.mjs")),
     ("voice-assets.mjs", include_str!("../../resources/scripts/voice-assets.mjs")),
+    ("voice-engines.mjs", include_str!("../../resources/scripts/voice-engines.mjs")),
+    ("voice-updates.mjs", include_str!("../../resources/scripts/voice-updates.mjs")),
     ("voice-webgpu.mjs", include_str!("../../resources/scripts/voice-webgpu.mjs")),
     ("voice-stt.mjs", include_str!("../../resources/scripts/voice-stt.mjs")),
     ("voice-tts.mjs", include_str!("../../resources/scripts/voice-tts.mjs")),
@@ -1521,6 +1523,7 @@ impl Registry {
         if self.uninstalling.contains(id) {
             return Err("it is being uninstalled already".into());
         }
+        voice_backend::updating(id)?;
         let (status, spec, port, alive) = {
             let svc = self.services.get(id).ok_or("unknown service")?;
             (svc.status, svc.template.uninstall.clone(), svc.port, process_alive(svc))
@@ -2228,11 +2231,14 @@ impl Registry {
                 .unwrap_or(raw_cmd)
         };
 
-        let args: Vec<String> = run_spec
+        let mut args: Vec<String> = run_spec
             .args
             .iter()
             .map(|a| os_fix_path(substitute(a, &ctx)))
             .collect();
+        if self.services[id].lightweight_backend().is_some() {
+            args.extend(self.hears_args().iter().map(|a| a.to_string()));
+        }
         let env = self.spawn_env(id, &run_spec, &ctx);
         let cwd = run_spec.cwd.as_deref().map(|c| os_fix_path(substitute(c, &ctx)));
 
@@ -2693,6 +2699,7 @@ impl Registry {
         if self.uninstalling.contains(id) {
             return Err("it is being uninstalled: wait for that to finish".into());
         }
+        voice_backend::updating(id)?;
         let script = self.install_script(id)?;
 
         // Block double-installs, and refuse to install over a LIVE service —

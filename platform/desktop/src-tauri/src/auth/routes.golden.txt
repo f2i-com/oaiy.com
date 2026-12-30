@@ -18,6 +18,9 @@
 #       since the appendix".
 #   + the four routes of the lightweight engines' own voices (GET and PUT /api/voice/lightweight, PUT and DELETE
 #       /api/voice/lightweight/:name; marked "added since the appendix"): calls.read and calls.write, as the clips'.
+#   + the five routes of the lightweight speech engines themselves (/api/voice/engines; marked "added since the
+#       appendix"): reading their versions is calls.read; choosing one, asking the repositories for a newer version,
+#       taking it and going back are the owner's, as the backend is (calls.settings).
 #   + the eleven routes the code gained since the design counted them, besides the eight below (marked "added since the appendix"):
 #       GET /api/update/status (system.read), POST /api/update/check (services.control: it makes OAIY ask
 #       GitHub for a release, so a monitor's token must not do it), POST /api/update/agent-flushed
@@ -201,6 +204,7 @@ GET /api/voice/calls scope:calls.read 1 all
 GET /api/voice/voices scope:calls.read 1 all
 GET /api/voice/settings scope:calls.read 1 all
 GET /api/voice/lightweight scope:calls.read 1 all  # added since the appendix
+GET /api/voice/engines scope:calls.read 1 all  # added since the appendix
 GET /api/voice/speaker scope:calls.read 1 all  # added since the appendix
 GET /api/voice/speaker/voice scope:calls.read 1 all  # added since the appendix
 GET /api/messages scope:calls.read 1 all  # built since the appendix
@@ -212,6 +216,10 @@ POST /api/voice/calls/:id/hush scope:calls.write 1 all
 PUT /api/voice/callers scope:calls.write 1 all
 PUT /api/voice/settings scope:calls.write 1 all
 PUT /api/voice/backend scope:calls.settings 1 all  # added since the appendix
+PUT /api/voice/engines scope:calls.settings 1 all  # added since the appendix
+POST /api/voice/engines/check scope:calls.settings 1 all  # added since the appendix
+POST /api/voice/engines/:kind/update scope:calls.settings 1 all  # added since the appendix
+DELETE /api/voice/engines/:kind/update scope:calls.settings 1 all  # added since the appendix
 PUT /api/voice/speaker scope:calls.settings 1 all  # added since the appendix
 PUT /api/voice/speaker/voice scope:calls.settings 1 all  # added since the appendix
 POST /api/voice/voices scope:calls.write 1 all

@@ -7,7 +7,7 @@ export default function VoiceDevices({ devices }: Pick<CallVoiceInfo, 'devices'>
     <p className="voice-devices" role="status">
       {devices ? (
         <>
-          <span>Speech to text <strong data-device={devices.stt}>{devices.stt === 'webgpu' ? 'WebGPU' : 'CPU fallback'}</strong></span>
+          <span>Speech to text <strong data-device={devices.stt}>{devices.stt === 'webgpu' ? 'WebGPU' : devices.hears === 'tinyasr' ? 'CPU · TinyASR' : 'CPU fallback'}</strong></span>
           <span>Text to speech <strong data-device={devices.tts}>{devices.tts === 'webgpu' ? 'WebGPU' : 'CPU fallback'}</strong></span>
         </>
       ) : 'Checking speech devices…'}
