@@ -1142,6 +1142,30 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
+/// [`STORE_ROWS_HALVED`] with each value rounded to the nearest half first, ties to even. WGSL leaves
+/// `pack2x16float`'s rounding to the adapter, and Windows' software one cuts towards zero; a value that is a half
+/// already packs as itself on any. (Under 2^-14 the halves are 2^-24 apart; above, the 13 bits an f32 has more are
+/// rounded off, a carry going on into the exponent as it should.)
+pub(in crate::chain) fn store_rows_halved_nearest() -> String {
+    let swap = |s: &str, old: &str, new: &str| {
+        assert_eq!(s.matches(old).count(), 1, "the halves' store: {old}");
+        s.replace(old, new)
+    };
+    let s = swap(STORE_ROWS_HALVED, "pack2x16float(x2[i])", "pack2x16float(nearest(x2[i]))");
+    swap(
+        &s,
+        "@compute",
+        r#"fn nearest(v: vec2<f32>) -> vec2<f32> {
+    let u = bitcast<vec2<u32>>(v);
+    let normal = bitcast<vec2<f32>>((u + 0xfffu + ((u >> vec2<u32>(13u)) & vec2<u32>(1u))) & vec2<u32>(0xffffe000u));
+    let small = round(v * 16777216.0) / 16777216.0;
+    return select(normal, small, abs(v) < vec2<f32>(0.00006103515625));
+}
+
+@compute"#,
+    )
+}
+
 /// [`attention_part_group`] for QSA's entries ([`QSA_ATTENTION_PART`]'s: a query's kept blocks' positions from `list`,
 /// then its tail block's), the grid's third axis the queries, the parts laid out as [`ATTENTION_ROWS_PART`]'s for
 /// [`ATTENTION_ROWS_JOIN`]: the same sums as the step's kernel over the same entries, so a query that keeps every

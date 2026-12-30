@@ -257,6 +257,10 @@ impl ChainRecorder for Recorder<'_> {
         self.keep = keep;
     }
 
+    fn sizes_recur(&mut self, on: bool) {
+        self.recur = on;
+    }
+
     fn rows_alike(&mut self, on: bool) {
         self.alike = on;
     }
@@ -1567,6 +1571,21 @@ impl ChainRecorder for Recorder<'_> {
         self.dispatch(&pipeline, &d, buffer(src), buffer(dst), &params, (groups.min(65535), groups.div_ceil(65535), 1));
     }
 
+    fn store_rows_halved_nearest(&mut self, src: &DeviceVec, dst: &DeviceVec, rows: usize, len: usize, start: usize, stride: usize, at: usize) {
+        assert!(
+            len % 2 == 0 && stride % 2 == 0 && at % 2 == 0 && src.len >= rows * len && at + len <= stride && dst.len * 2 >= (start + rows) * stride,
+            "chain: storing {rows} rows as the nearest halves"
+        );
+        if rows == 0 {
+            return;
+        }
+        let pipeline = self.gpu().named_pipeline("chain-store-rows-halved-nearest", store_rows_halved_nearest);
+        let words = [(len / 2) as u32, start as u32, (stride / 2) as u32, (at / 2) as u32, rows as u32];
+        let d = self.gpu().dummy().clone();
+        let groups = ((rows * len / 2) as u32).div_ceil(256);
+        self.dispatch_kept(&pipeline, &d, buffer(src), buffer(dst), &words, (groups.min(65535), groups.div_ceil(65535), 1));
+    }
+
     fn attention_rows_halved(&mut self, q: &DeviceVec, kv: &DeviceVec, out: &DeviceVec, rows: usize, n_h: usize, n_kv: usize, head_dim: usize, past: usize, scale: f32) -> bool {
         self.attention_rows_coop_of(q, kv, true, out, rows, n_h, n_kv, head_dim, past, None, scale, false)
     }
@@ -1633,10 +1652,16 @@ impl ChainRecorder for Recorder<'_> {
             return;
         }
         let pipeline = self.gpu().named_pipeline("chain-unhalve", || UNHALVE.to_string());
-        let params = self.uniform(&[(src_at / 2) as u32, (dst_at / 2) as u32, (len / 2) as u32]);
+        let words = [(src_at / 2) as u32, (dst_at / 2) as u32, (len / 2) as u32];
         let d = self.gpu().dummy().clone();
         let groups = ((len / 2) as u32).div_ceil(256);
-        self.dispatch(&pipeline, &d, buffer(src), buffer(dst), &params, (groups.min(65535), groups.div_ceil(65535), 1));
+        let grid = (groups.min(65535), groups.div_ceil(65535), 1);
+        if self.recur {
+            self.dispatch_kept(&pipeline, &d, buffer(src), buffer(dst), &words, grid);
+            return;
+        }
+        let params = self.uniform(&words);
+        self.dispatch(&pipeline, &d, buffer(src), buffer(dst), &params, grid);
     }
 
     fn attention_halved(&mut self, q: &DeviceVec, kv: &DeviceVec, out: &DeviceVec, n_h: usize, n_kv: usize, head_dim: usize, lo: usize, kv_len: usize, cap: usize, scale: f32) {

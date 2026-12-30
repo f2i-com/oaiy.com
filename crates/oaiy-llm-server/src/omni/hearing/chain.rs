@@ -2,7 +2,7 @@
 //! [`super::encoder`] computes it. The matrices are f16 there (as the file has them), and so are the keys and values
 //! kept of what was heard (a call's are 150 MB at their most, the 29 seconds between two starts of the positions).
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ggml_rs::{ChainRecorder, DeviceChain, DeviceVec, RowNorm};
 
@@ -59,13 +59,24 @@ pub(super) struct Tower {
     heads: usize,
     positions: usize,
     bench: Mutex<Bench>,
+    idle: Idle,
 }
+
+/// The memories of conversations that are over, for the next: the device's kept bind groups name their buffers, so one
+/// let go of would not be freed, and a new one's would be more beside it.
+type Idle = Arc<Mutex<Vec<Vec<DeviceVec>>>>;
 
 /// The keys and values of the rows heard so far, a block's a vector: a row its keys then its values, f16 two a word.
 pub(super) struct Memory {
     pub(super) rows: usize,
-    room: usize,
     blocks: Vec<DeviceVec>,
+    idle: Idle,
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner).push(std::mem::take(&mut self.blocks));
+    }
 }
 
 /// The frames of a stretch of [`ROWS`], [`EXTRA`] either side.
@@ -160,14 +171,25 @@ impl Tower {
             heads: e.heads,
             positions: e.positions,
             bench: Mutex::new(bench),
+            idle: Idle::default(),
         })
     }
 
-    /// Nothing heard yet, with room for `room` rows.
-    pub(super) fn memory(&self, chain: &dyn DeviceChain, room: usize) -> Memory {
-        // (rows to 128 past the last: the tensor cores' attention then reads them where they lie)
-        let words = room.div_ceil(128) * 128 * self.conv2.n;
-        Memory { rows: 0, room, blocks: self.blocks.iter().map(|_| chain.vec(words)).collect() }
+    /// Nothing heard yet, with room for every position.
+    pub(super) fn memory(&self, chain: &dyn DeviceChain) -> Memory {
+        let idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner).pop();
+        let blocks = idle.unwrap_or_else(|| {
+            // (rows to 128 past the last: the tensor cores' attention then reads them where they lie)
+            let words = self.positions.div_ceil(128) * 128 * self.conv2.n;
+            self.blocks.iter().map(|_| chain.vec(words)).collect()
+        });
+        Memory { rows: 0, blocks, idle: Arc::clone(&self.idle) }
+    }
+
+    /// Memories kept for the conversations to come.
+    #[cfg(test)]
+    pub(super) fn idle(&self) -> usize {
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner).len()
     }
 
     /// A stretch of at most [`ROWS`] after what `memory` holds, which then holds it too: its rows in the language
@@ -178,15 +200,17 @@ impl Tower {
         let t = &*bench;
         let (d, rows, past) = (self.conv2.n, s.rows, memory.rows);
         let (frames, total) = (s.mel.len() / self.conv1.k, past + rows);
-        if rows == 0 || rows > ROWS || frames > FRAMES || convolved(frames) < s.lead + rows || total > memory.room.min(self.positions) {
-            return Err(format!("{rows} rows of {frames} frames of sound after {past}, of {} at most", memory.room.min(self.positions)));
+        if rows == 0 || rows > ROWS || frames > FRAMES || convolved(frames) < s.lead + rows || total > self.positions {
+            return Err(format!("{rows} rows of {frames} frames of sound after {past}, of {} at most", self.positions));
         }
         let hd = d / self.heads;
         let scale = 1.0 / (hd as f32).sqrt();
         chain.upload(&t.mel, s.mel);
         let mut rec = chain.begin();
-        // (a conversation's memory is let go with it: bind groups kept would hold it)
-        rec.keep_groups(false);
+        // (every bind group kept, those over the memory too: its lengths are the same 29 again after each start of the
+        // positions, and groups made anew each second grew the process by 4 MB a unit on Windows' software adapter, for
+        // as long as it ran)
+        rec.sizes_recur(true);
         let r = rec.as_mut();
         let layer = |r: &mut dyn ChainRecorder, x: &DeviceVec, n: &DeviceVec| r.norm_mod_rows(x, &t.normed, rows, d, n, 0, Some(d), RowNorm::Layer, EPS);
         let ([c1, g1], [c2, g2]) = (&t.conv1, &t.conv2);
@@ -203,8 +227,11 @@ impl Tower {
             block.q.run(r, &t.normed, &t.q, rows);
             block.k.run(r, &t.normed, &t.k, rows);
             block.v.run(r, &t.normed, &t.v, rows);
-            r.store_rows_halved(&t.k, kept, rows, d, past, 2 * d, 0);
-            r.store_rows_halved(&t.v, kept, rows, d, past, 2 * d, d);
+            // (to the nearest half whatever the adapter: cut short of it, as Windows' software one does, every key and
+            // value is a little small, which adds up over a query's where roundings cancel, and the encoder's most
+            // easily moved rows went to a cosine of 0.987)
+            r.store_rows_halved_nearest(&t.k, kept, rows, d, past, 2 * d, 0);
+            r.store_rows_halved_nearest(&t.v, kept, rows, d, past, 2 * d, d);
             if !r.attention_rows_full_halved(&t.q, kept, &t.att, rows, self.heads, self.heads, hd, total, scale) {
                 r.unhalve(kept, 0, &t.kv, 0, total * 2 * d);
                 r.attention_rows_full(&t.q, &t.kv, &t.att, rows, self.heads, self.heads, hd, total, scale);

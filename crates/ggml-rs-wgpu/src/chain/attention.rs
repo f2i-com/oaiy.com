@@ -305,7 +305,7 @@ impl Recorder<'_> {
             kv.len >= kv_len * 2 * n_kv * head_dim && q.len >= rows * n_h * head_dim && out.len >= rows * n_h * head_dim + rows * n_h * runs * (head_dim + 2),
             "chain: a prompt's attention's buffers"
         );
-        let params = self.uniform(&[n_h as u32, n_kv as u32, head_dim as u32, past as u32, window.unwrap_or(0) as u32, runs as u32, scale.to_bits(), rows as u32]);
+        let words = [n_h as u32, n_kv as u32, head_dim as u32, past as u32, window.unwrap_or(0) as u32, runs as u32, scale.to_bits(), rows as u32];
         // (a full attention: every query's positions all `past` of them)
         let every = |body: &str| {
             let full = body.replace("    let hi = past + s + 1u;\n", "    let hi = past;\n");
@@ -318,9 +318,16 @@ impl Recorder<'_> {
             (false, true) => self.gpu().named_pipeline("chain-attention-rows-part-full", || format!("{HEAD}{}", every(ATTENTION_ROWS_PART))),
             (false, false) => self.named("chain-attention-rows-part", ATTENTION_ROWS_PART),
         };
-        self.dispatch(&part, buffer(kv), buffer(q), buffer(out), &params, (n_h as u32, runs as u32, rows as u32));
         let join = self.named("chain-attention-rows-join", &ATTENTION_ROWS_JOIN);
-        self.dispatch(&join, buffer(kv), buffer(q), buffer(out), &params, (n_h as u32, rows as u32, 1));
+        let (parts, joins) = ((n_h as u32, runs as u32, rows as u32), (n_h as u32, rows as u32, 1));
+        if self.recur {
+            self.dispatch_kept(&part, buffer(kv), buffer(q), buffer(out), &words, parts);
+            self.dispatch_kept(&join, buffer(kv), buffer(q), buffer(out), &words, joins);
+        } else {
+            let params = self.uniform(&words);
+            self.dispatch(&part, buffer(kv), buffer(q), buffer(out), &params, parts);
+            self.dispatch(&join, buffer(kv), buffer(q), buffer(out), &params, joins);
+        }
         self.weigh(4.0 * rows as f64 * kv_len as f64 * (n_h * head_dim) as f64);
     }
 

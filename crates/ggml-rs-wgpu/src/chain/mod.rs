@@ -124,7 +124,7 @@ impl<'a> Recorder<'a> {
     /// A recording on `backend`, its bind groups kept (the crate's own measurements record kernels directly: its
     /// tests, and the timing of a step's row each way, `matmul::decode_in_int8`).
     pub(crate) fn new(backend: &'a WgpuBackend) -> Self {
-        Recorder { backend, dispatches: Vec::new(), reads: Vec::new(), keep: true, pooled: Vec::new(), spare: Vec::new(), low_rank: [None, None, None], q8: Vec::new(), x16: Vec::new(), att16: None, parts: None, exl3_tmp: None, moe_tmp: None, hold: false, held: Vec::new(), lists: Vec::new(), copied: 0, joined: Vec::new(), places: Vec::new(), flushed: None, stamps: None, stamped: None, timed: Vec::new(), weight: 0.0, alike: false, settles: Vec::new(), moe_stage: None, capture: None }
+        Recorder { backend, dispatches: Vec::new(), reads: Vec::new(), keep: true, recur: false, pooled: Vec::new(), spare: Vec::new(), low_rank: [None, None, None], q8: Vec::new(), x16: Vec::new(), att16: None, parts: None, exl3_tmp: None, moe_tmp: None, hold: false, held: Vec::new(), lists: Vec::new(), copied: 0, joined: Vec::new(), places: Vec::new(), flushed: None, stamps: None, stamped: None, timed: Vec::new(), weight: 0.0, alike: false, settles: Vec::new(), moe_stage: None, capture: None }
     }
 }
 
@@ -175,6 +175,8 @@ pub(crate) struct Recorder<'a> {
     reads: Vec<(wgpu::Buffer, usize, Option<wgpu::Buffer>, usize)>,
     /// Whether bind groups are kept for the steps after ([`ChainRecorder::keep_groups`]).
     keep: bool,
+    /// Whether those of sizes that come round again are too ([`ChainRecorder::sizes_recur`]).
+    recur: bool,
     /// The scratch it took from the GPU's pool ([`Recorder::scratch`]), given back when it has run.
     pooled: Vec<(u64, wgpu::Buffer)>,
     /// Of that, what nothing recorded after reads (an input's f16 or int8 rows once the input is written): taken
