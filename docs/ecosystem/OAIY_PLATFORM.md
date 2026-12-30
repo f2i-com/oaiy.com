@@ -374,6 +374,9 @@ Two transports, neither a WebSocket.
   can read on unix, and on Windows one that keeps the access rights of the data folder:
   `secret_file.rs`), injected by the server; SSE passes through for OpenAI-style providers.
   No realtime or WebSocket proxy.
+- Orchestration (`orchestrate/`, [ORCHESTRATION.md](../ORCHESTRATION.md)): apps let in one at a time from the dashboard,
+  with a model for each of their agents, a spending limit and a token of their own. It calls models through the gateway's
+  own code, and keeps `<data>/orchestration`.
 
 ## Other things users see
 

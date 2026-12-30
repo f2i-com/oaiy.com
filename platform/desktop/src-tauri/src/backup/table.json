@@ -312,6 +312,15 @@
       "readers": ["platform/desktop/src-tauri/src/control/audit.rs#Log", "platform/desktop/src/api.ts#/api/control/log"]
     },
     {
+      "id": "orchestration",
+      "class": "excluded",
+      "paths": ["orchestration/**"],
+      "what": "The apps let in to your AI models: what each may use and spend, their runs, and what your providers' models cost",
+      "reason": "A session is the owner's leave, given in this computer's own window, for one app to use named models up to an amount for a few hours; a file that this computer did not write must not be able to give it, raise what it may spend, or say that a call was not paid for. A run holds what an app told its agents in private. The prices decide how much a call may cost at most, so they are entered again on the new computer.",
+      "reads": "The desktop lets an app in by the sessions' token hashes, counts what was spent from the runs, and answers a question asked twice from them; the dashboard's Connections page shows them.",
+      "readers": ["platform/desktop/src-tauri/src/orchestrate/mod.rs#pub fn open", "platform/desktop/src-tauri/src/orchestrate/run.rs#pub fn read"]
+    },
+    {
       "id": "deadletters",
       "class": "excluded",
       "paths": ["bridge/deadletters.jsonl"],
@@ -889,6 +898,8 @@
       "data": "plugins",
       "data-node-signing.key": "data-node-key",
       "deadletters.jsonl": "deadletters",
+      "sessions.json": "orchestration",
+      "prices.json": "orchestration",
       "desktop-config.json": "machine-config",
       "desktop-e2e-identity.key": "tunnel-identity",
       "desktop-e2e-published.json": "tunnel-identity",

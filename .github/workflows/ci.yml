@@ -414,6 +414,10 @@ jobs:
       - name: Native tests (shipping GUI features)
         working-directory: platform/desktop/src-tauri
         run: cargo test --locked --features gui
+      # The client apps ask AI models with, against the desktop's own code and made-up models (docs/ORCHESTRATION.md).
+      - name: Orchestration client against the desktop
+        shell: bash
+        run: node --test platform/protocol/clients/javascript/tests/live.test.mjs
 
   # The two crates that hold the vault's keys (design 4.1 and 4.5.1, review L-10): oaiy-crypto and oaiy-keystore. Nothing else links them yet, so the desktop lane
   # above never builds them; these two lanes are where their tests run, on the two platforms the keystore has providers for. Both are in the release gate like every

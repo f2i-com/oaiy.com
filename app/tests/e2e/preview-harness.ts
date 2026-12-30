@@ -8,7 +8,9 @@ import { runTool } from '../../src/agent/tools';
 import { SOFTN_STARTER } from '../../src/softn/softn';
 
 const vfs = new Vfs();
-const preview = new Preview(vfs, () => 'harness');
+/** OAIY on this computer, where a test gives the preview one (`harness.desktop`). */
+let desktop: { origin: string; token: string } | null = null;
+const preview = new Preview(vfs, () => 'harness', { create() {}, import() {}, export() {}, desktop: () => desktop, projectName: () => 'Harness' });
 document.getElementById('host')!.append(preview.element);
 preview.setVisible(true);
 
@@ -20,6 +22,7 @@ async function tool(name: string, input: Record<string, unknown>) {
 
 Object.assign(window, {
   harness: {
+    set desktop(at: { origin: string; token: string }) { desktop = at; },
     write: (path: string, text: string) => vfs.writeFile(`/${path}`, text, { parents: true }),
     writeBytes: (path: string, bytes: number[]) => vfs.writeFile(`/${path}`, new Uint8Array(bytes), { parents: true }),
     read: (path: string) => vfs.readBytes(`/${path}`),

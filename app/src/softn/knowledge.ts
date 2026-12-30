@@ -18,33 +18,45 @@ import type { SoftnExample } from './knowledge/examples.generated';
 const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
 
 /** One of OAIY's own starters, from its files. */
-function starter(slug: string, name: string, description: string, tag: string, files: Array<[string, string]>): SoftnExample {
+function starter(slug: string, name: string, description: string, tags: string[], files: Array<[string, string]>): SoftnExample {
   const bytes = zipSync(Object.fromEntries(files.map(([path, text]) => [path, strToU8(text.replaceAll('\r\n', '\n'))])), { level: 6 });
   let binary = '';
   for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
-  return { slug, name, description, tags: [tag, 'web app', 'starter'], files: files.map(([path]) => path).sort(), softn: btoa(binary) };
+  return { slug, name, description, tags: [...tags, 'starter'], files: files.map(([path]) => path).sort(), softn: btoa(binary) };
 }
 
 let fullstackStarterCache: SoftnExample | null = null;
 const fullstackSqliteStarter = (): SoftnExample =>
-  (fullstackStarterCache ??= starter('fullstack-sqlite', 'SQLite Tracker', 'Full-stack Container v2 app with an embedded JS backend and persistent XDB SQLite database.', 'Full-Stack SQLite', SOFTN_FULLSTACK_SQLITE));
+  (fullstackStarterCache ??= starter('fullstack-sqlite', 'SQLite Tracker', 'Full-stack Container v2 app with an embedded JS backend and persistent XDB SQLite database.', ['Full-Stack SQLite', 'web app'], SOFTN_FULLSTACK_SQLITE));
 
 /** The React + PHP + SQLite starter: starters/react-php, as it is on disk. */
 let reactPhpCache: Promise<SoftnExample> | null = null;
 function reactPhpStarter(): Promise<SoftnExample> {
   const sources = import.meta.glob('../../starters/react-php/**/*', { query: '?raw', import: 'default' }) as Record<string, () => Promise<string>>;
   reactPhpCache ??= Promise.all(Object.entries(sources).map(async ([path, load]) => [path.replace(/^.*\/react-php\//, ''), await load()] as [string, string])).then((files) =>
-    starter('react-php', 'Repair Desk', 'React screens (TSX), a PHP API and a persistent XDB SQLite database, in one app.', 'React + PHP', files));
+    starter('react-php', 'Repair Desk', 'React screens (TSX), a PHP API and a persistent XDB SQLite database, in one app.', ['React + PHP', 'web app'], files));
   // (a file that did not arrive is asked for again the next time, and does not take every other example with it for good)
   reactPhpCache.catch(() => (reactPhpCache = null));
   return reactPhpCache;
 }
 
+/** The app whose agents ask AI models through OAIY: starters/two-agents, with the client every such app has (platform/protocol). */
+let twoAgentsCache: Promise<SoftnExample> | null = null;
+function twoAgentsStarter(): Promise<SoftnExample> {
+  const sources = import.meta.glob('../../starters/two-agents/*', { query: '?raw', import: 'default' }) as Record<string, () => Promise<string>>;
+  twoAgentsCache ??= Promise.all([
+    import('../../../platform/protocol/clients/javascript/oaiy-agents.js?raw').then((m): [string, string] => ['oaiy-agents.js', m.default]),
+    ...Object.entries(sources).map(async ([path, load]): Promise<[string, string]> => [path.replace(/^.*\/two-agents\//, ''), await load()]),
+  ]).then((files) => starter('two-agents', 'Rock Paper Scissors', 'Two AI models play each other through OAIY, each local or from a provider, with a spending limit and a replay.', ['AI agents'], files));
+  twoAgentsCache.catch(() => (twoAgentsCache = null));
+  return twoAgentsCache;
+}
+
 const components = () => import('./knowledge/components.generated').then((m) => m.COMPONENT_REFERENCE);
 const docs = () => import('./knowledge/docs.generated').then((m) => m.DOC_PAGES);
 const examples = async () => {
-  const [web, classic, reactPhp] = await Promise.all([import('./knowledge/web-starters.generated'), import('./knowledge/examples.generated'), reactPhpStarter()]);
-  return [...web.WEB_STARTER_EXAMPLES, reactPhp, fullstackSqliteStarter(), ...classic.SOFTN_EXAMPLES];
+  const [web, classic, reactPhp, twoAgents] = await Promise.all([import('./knowledge/web-starters.generated'), import('./knowledge/examples.generated'), reactPhpStarter(), twoAgentsStarter()]);
+  return [...web.WEB_STARTER_EXAMPLES, reactPhp, fullstackSqliteStarter(), twoAgents, ...classic.SOFTN_EXAMPLES];
 };
 
 /** Each component's events as its reference lists them ("Events …", then "- @name" lines), in lower case. */

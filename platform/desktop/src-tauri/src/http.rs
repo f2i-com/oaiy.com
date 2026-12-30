@@ -2318,6 +2318,8 @@ pub async fn serve(
     let plugin_ai_routes = crate::ai::plugin_completion::router(ai_state.clone(), plugin_ai_host, isolated);
     // Aokie's gateway (17872): calls, and a provider's chat for Aokie's own speech lanes.
     if !isolated { tokio::spawn(crate::voice::serve_gateway(voice, crate::ai::provider_chat_router(ai_state.clone()))); }
+    // Apps that ask several models for decisions: the owner lets each in, with its models and what it may spend.
+    let orchestration_routes = crate::orchestrate::router(&data_dir_for_auth, ai_state.clone(), gui_mode);
     let ai_routes = crate::ai::ai_router(ai_state).merge(plugin_ai_routes);
 
     let app = Router::new()
@@ -2383,6 +2385,7 @@ pub async fn serve(
         .merge(companion_routes)
         .merge(link_routes)
         .merge(ai_routes)
+        .merge(orchestration_routes)
         .merge(network_routes)
         // The MCP server and the Agent's switch: inside the guard, like everything else.
         .merge(crate::control::router(control.clone()))
@@ -2522,6 +2525,17 @@ pub(crate) fn guarded_for_tests(router: Router, token: Option<String>, gui_mode:
 pub(crate) fn tightened_for_tests(router: Router, token: Option<String>, gui_mode: bool) -> Router {
     let auth = AuthConfig { token, gui_mode, pairing: None, loopback: LoopbackPages::as_built() };
     router.layer(middleware::from_fn_with_state(auth.clone(), origin_guard)).layer(middleware::from_fn_with_state(auth, tightened))
+}
+
+/// `router` behind the listener's whole guard on a desktop in `legacy` mode: the old guard for the routes it knew, the new
+/// one for those added since (which [`guarded_for_tests`] has not).
+#[cfg(test)]
+pub(crate) fn listener_for_tests(router: Router, token: &str, pairing: Option<crate::bridge::PairingHandle>) -> Router {
+    let nowhere = std::env::temp_dir().join("oaiy-listener-for-tests-nothing-is-made-here");
+    let access = crate::auth::AccessSettings::legacy();
+    let guard = crate::auth::build_guard(&access, &nowhere, 17972, false, true, Some(token.to_owned()), &|_| None).expect("a legacy guard");
+    let legacy = AuthConfig { token: Some(token.to_owned()), gui_mode: true, pairing, loopback: LoopbackPages::release(&[], || None) };
+    router.layer(middleware::from_fn_with_state(AccessState { legacy, guard }, access_guard))
 }
 
 /// For tests: the `Authorization` each of OAIY's own windows sends, the token the desktop handed it (`window_token`

@@ -4,7 +4,7 @@ Choose the stack the user asks for. Vanilla JavaScript is the smallest starting 
 
 ## Start a project
 
-Call `softn_examples` with `name` set to `vanilla-js`, `react`, `vue`, `react-php` or `fullstack-sqlite` and `install_to` set to a project folder. The tool returns the new app's path and files. Read its scripts, `index.html`, `manifest.json` (and `backend/` and `db/schema.sql` for full-stack apps) before editing. For example, to build a React app with a PHP API or a React tracker in the workspace:
+Call `softn_examples` with `name` set to `vanilla-js`, `react`, `vue`, `react-php`, `fullstack-sqlite` or `two-agents` (an app whose agents are AI models: see "AI agents in an app") and `install_to` set to a project folder. The tool returns the new app's path and files. Read its scripts, `index.html`, `manifest.json` (and `backend/` and `db/schema.sql` for full-stack apps) before editing. For example, to build a React app with a PHP API or a React tracker in the workspace:
 
 ```json
 {"name":"react-php","install_to":"apps"}
@@ -246,6 +246,52 @@ Use OAIY's direct XDB SQLite tools to inspect and manage app databases without g
 While you build, change the tables in `db/schema.sql`: the preview then starts again with a fresh database, and the person can read what the app keeps. After `sqlite_execute` the app begins with the saved `.db` file, and its `schema.sql` is no longer run. For an app people already have data in, add a migration instead: `"schemaVersion": 1, "migrations": [{ "version": 1, "file": "db/001-notes.sql" }]` in the database's entry in `manifest.json`.
 
 These tools read and change the database file (or its seeds) in the project. The running preview works on a copy of its own: what is entered there is seen with `softn_inspect`, not with `sqlite_query`. Changing the database file, a `.sql` file or the manifest starts the preview again from the project's.
+
+## AI agents in an app
+
+An app can put questions to AI models: players in a game, characters, the staff of a business, a chat. It asks through OAIY, which holds the models and the keys. Never write a provider's address or API key into an app, and never ask the person for one. The person approves the app once in OAIY's own window, where they choose the model of each agent (on this computer, or a company's) and how much it may spend.
+
+Start from `two-agents` (`softn_examples`), or copy its `oaiy-agents.js` into the app: it is the whole client. In a classic app, load it with `<script src="oaiy-agents.js"></script>` before the logic and use `OaiyAgents.softn(softn)`. In a Container v2 app:
+
+```js
+import { api } from 'softn:api';
+import './oaiy-agents.js';
+const oaiy = globalThis.OaiyAgents.http({ origin: '', fetch: (url, init) => api.fetch(url, init) });
+```
+
+Then the same in both:
+
+```js
+await oaiy.connect({
+  app: { id: 'my-app', name: 'My app' }, purpose: 'Two characters talk.',
+  agents: [{ id: 'red', label: 'Red', wants: { where: 'local' } }, { id: 'blue', label: 'Blue' }],
+  budgetUsd: 0.05, hours: 1,
+  onCode: (code) => { status = `Approve this app in OAIY. The code there must be ${code}.`; },
+});
+const run = await oaiy.openRun({
+  requestId: 'game-1', appId: 'my-app', schemaVersion: 1,       // appId: the manifest's id (its name if it has none)
+  agents: [{ id: 'red', instructions: 'You play red.' }, { id: 'blue', instructions: 'You play blue.' }],
+});
+const d = await run.decide({
+  requestId: 'turn-1-red', stepId: 'turn-1', agentId: 'red', stateVersion: 0,
+  visibleEvents: [{ id: 'tip', to: ['red'], data: { tip: 'Only red is told this.' } }],
+  observation: { board: 'what red sees now' },
+  allowedActions: [{ name: 'move', description: 'Take a cell.', arguments: { cell: { type: 'integer', minimum: 0, maximum: 8 } } }],
+});
+if (d.status === 'decided') {
+  const next = apply(state, d);                                   // the app's own rules; null where they do not allow it
+  if (next) { state = next; await run.commit(d, 1, OaiyAgents.hash(state)); } else await run.reject(d);
+}
+```
+
+- The app keeps the rules. `d.action` and `d.arguments` are a proposal: check them against the state, then `commit` with the new version (each commit raises it) and the state's hash, or `reject`.
+- Give every question a `requestId` that is its own (`turn-3-red`). Asked again with the same one, it is answered from what OAIY kept, at no cost. Use a new one to ask anew.
+- An argument has a `type` (`string`, `integer`, `number`, `boolean`) with `enum`, `minimum`, `maximum`, `maxLength` and `optional`. Offer only what is legal now.
+- Agents that choose at the same moment are asked together, on the same `stateVersion`: `Promise.all([run.decide(a), run.decide(b)])`. Commit them after.
+- `to` on an event names who may see it. No other agent does, and it stays out of the public replay.
+- `d.status` is `failed` or `cancelled` where no decision came, with `d.error.code` and `d.error.message`. A refusal throws, with a `code` such as `over_budget`. Show the message, and let the person go on or stop. `run.cancel()` stops the run.
+- `run.replay()` with `OaiyAgents.play(replay, start, apply)` plays a finished run again without asking a model.
+- It works in the preview when the Agent runs in OAIY or is connected to it. Elsewhere `connect` throws, and the app should say so.
 
 ## What differs from a browser
 

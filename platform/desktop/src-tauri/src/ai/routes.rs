@@ -110,7 +110,7 @@ pub(crate) async fn engines_and_state_now() -> Result<(String, Value, Value), St
 
 /// The engines' gateway and its discovery document, asked of the engines now. Only
 /// asks: nothing is started (the gateway answers discovery from its configuration).
-pub(super) async fn engine_discovery(st: &AiState) -> Result<(String, Value), String> {
+pub(crate) async fn engine_discovery(st: &AiState) -> Result<(String, Value), String> {
     engine_discovery_impl(st, false).await
 }
 
@@ -247,7 +247,7 @@ async fn engine_json(client: &reqwest::Client, url: String, bounded: bool) -> Re
 
 /// The model chosen in Engines, from the gateway's discovery: `defaults.llm`, else
 /// the language model marked default ("" when there is none).
-pub(super) fn chosen_model(discovery: &Value) -> String {
+pub(crate) fn chosen_model(discovery: &Value) -> String {
     discovery
         .pointer("/defaults/llm")
         .and_then(Value::as_str)

@@ -137,6 +137,9 @@ may contain PII. Treat it as untrusted text: it reaches log lines and UI.
 | `POST /api/bridge/connectors/{connectorId}/request` | call a connector command (a plugin's; or `oaiy-flows`, the desktop's own: `flows.list` and `flow.run` of the flows shared with apps, see `platform/docs/REMOTE_FORMLOGIC.md`) |
 | `GET /api/bridge/events?since=N&limit=M` | poll runtime/plugin events: one JSON answer, `{events, next}`, not a stream |
 
+An app that asks AI models for decisions, rather than running flows, uses `/api/orchestration/*`, with a session of its own
+that reaches none of the routes above: [docs/ORCHESTRATION.md](../../docs/ORCHESTRATION.md).
+
 Reserved, not served: `GET /api/bridge/runs/{runId}/events`, `POST /api/bridge/devices`
 and `/api/bridge/artifacts/*` answer `404` today. Their schemas ([`run-event`](v1/run-event.schema.json),
 [`device-registration`](v1/device-registration.schema.json), [`artifact-ref`](v1/artifact-ref.schema.json))
@@ -441,7 +444,8 @@ protocol/
 ├── README.md            # you are here
 ├── v1/                  # JSON Schemas (2020-12), the normative artifacts
 ├── tests/               # conformance suite
-└── clients/typescript/  # the reference consumer client (@oaiy/bridge-client)
+├── clients/typescript/  # the reference consumer client (@oaiy/bridge-client)
+└── clients/javascript/  # oaiy-agents.js, for apps that ask AI models for decisions
 ```
 
 ## Reference client

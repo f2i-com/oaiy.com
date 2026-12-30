@@ -54,6 +54,8 @@ vi.mock('./api', () => ({
   },
 }));
 vi.mock('./Toasts', () => ({ useToast: () => ({ push: pushMock }) }));
+// (its own test: OrchestrationApps.test.tsx)
+vi.mock('./OrchestrationApps', () => ({ default: () => null }));
 vi.mock('./useCached', () => ({ peek: () => null, put: vi.fn() }));
 
 import ConnectionsPanel, { listWords, scopeWords } from './ConnectionsPanel';

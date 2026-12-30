@@ -946,6 +946,8 @@ async function main(): Promise<void> {
   const terminal = new TerminalPane(null as unknown as Vfs, gate);
   const startSoftn = () => newSoftnApp().catch((error: unknown) => notice(`Could not start the app: ${(error as Error).message}`));
   const preview = new Preview(null as unknown as Vfs, () => project?.meta.id ?? 'none', {
+    desktop: () => (desktop ? { origin: desktop.origin, token: desktop.token } : null),
+    projectName: () => project?.meta.name ?? '',
     create: startSoftn,
     import: importSoftnFile,
     export: (root) => void exportSoftn(root || '/', shownFiles ?? project).catch((error: unknown) => notice(`Could not export the app: ${(error as Error).message}`)),
@@ -2596,7 +2598,7 @@ async function main(): Promise<void> {
 
   const EXAMPLE_ICONS: Record<string, string> = {
     notes: 'file-text', twenty48: 'hash', showcase: 'layers', 'three-demo': 'cube', 'gpu-demo': 'cpu', 'device-kit': 'camera',
-    'vanilla-js': 'braces', react: 'react', vue: 'vue', 'react-php': 'server', 'fullstack-sqlite': 'database',
+    'vanilla-js': 'braces', react: 'react', vue: 'vue', 'react-php': 'server', 'fullstack-sqlite': 'database', 'two-agents': 'users',
   };
 
   /**

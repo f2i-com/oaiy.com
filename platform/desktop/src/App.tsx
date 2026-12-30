@@ -61,6 +61,7 @@ import ConnectionsPanel from './ConnectionsPanel';
 import WindowKeyBanner from './WindowKeyBanner';
 import { windowFetch } from './windowKey';
 import PairingPrompt from './PairingPrompt';
+import OrchestrationPrompt from './OrchestrationPrompt';
 import SettingsPanel, { BackupSettings, StorageSettings } from './SettingsPanel';
 import EmbeddedPage from './EmbeddedPage';
 import SetupPage from './SetupPage';
@@ -1138,6 +1139,8 @@ export default function App() {
               {/* (not on the page that lists the same requests under "Waiting for you", as Networking's are not on
                   Networking: each request asked once) */}
               {view !== 'connections' && <PairingPrompt />}
+              {/* (on Connections too, whose list has only the apps already let in) */}
+              <OrchestrationPrompt />
               {view !== 'network' && <NetworkPairingPrompt waiting={netWaiting} onOpen={() => setView('network')} />}
             </div>
           )}

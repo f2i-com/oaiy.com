@@ -7,7 +7,7 @@
 //!
 //! | Case | Response headers |
 //! |---|---|
-//! | Route class `Public` | `Access-Control-Allow-Origin: *`, methods `GET, HEAD, POST, OPTIONS`, headers `content-type`, `Max-Age: 600`. Never `Allow-Credentials`. Except the six routes that are same-origin by construction, which never get CORS headers |
+//! | Route class `Public` | `Access-Control-Allow-Origin: *`, methods `GET, HEAD, POST, OPTIONS`, headers `content-type`, `Max-Age: 600`. Never `Allow-Credentials`. Except the six routes that are same-origin by construction, which never get CORS headers. The apps' side of the orchestration (`/api/orchestration/`) may send `authorization` and `idempotency-key` too: open to call, it is answered to the app's own token |
 //! | `Origin` is the origin of a live credential | that origin, `Vary: Origin`, every method, the headers `Authorization` and the OAIY ones (listed by name: a wildcard does not cover `Authorization`), `Expose-Headers`, `Max-Age: 600` |
 //! | Anything else, `Origin: null` included | none: a preflight is answered `204` without them, so the browser blocks the request |
 //! | PNA | only when the request asks (`Access-Control-Request-Private-Network: true`) and one of the rows above applied |
@@ -35,6 +35,8 @@ const ALLOWED_HEADERS: &str = "authorization, content-type, x-oaiy-session, x-oa
 const ALLOWED_METHODS: &str = "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS";
 const EXPOSED_HEADERS: &str = "etag, retry-after, www-authenticate";
 const PUBLIC_METHODS: &str = "GET, HEAD, POST, OPTIONS";
+/// What an app that was let in sends (`orchestrate/routes.rs`): its session's token, and the name of what it asks.
+const APP_HEADERS: &str = "authorization, content-type, idempotency-key";
 const MAX_AGE: &str = "600";
 
 /// What the CORS layer adds to a response.
@@ -106,7 +108,8 @@ pub fn decide(
         Class::Public => {
             headers.push(("access-control-allow-origin", "*".into()));
             headers.push(("access-control-allow-methods", PUBLIC_METHODS.into()));
-            headers.push(("access-control-allow-headers", "content-type".into()));
+            let sent = if matched.starts_with("/api/orchestration/") { APP_HEADERS } else { "content-type" };
+            headers.push(("access-control-allow-headers", sent.into()));
             headers.push(("access-control-max-age", MAX_AGE.into()));
         }
         _ if origin != "null" && allowed.contains(origin) => {
@@ -184,6 +187,9 @@ mod tests {
             assert_eq!(c.get("access-control-allow-credentials"), None);
             assert_eq!(c.get("vary"), None);
         }
+        // An app that was let in sends its own token, from whatever page it is.
+        let c = d(Method::POST, "/api/orchestration/runs", Some("https://app.example"), &[], false);
+        assert_eq!((c.get("access-control-allow-origin"), c.get("access-control-allow-headers")), (Some("*"), Some("authorization, content-type, idempotency-key")));
         // The pairing bootstrap and its poll are public.
         assert_eq!(
             d(

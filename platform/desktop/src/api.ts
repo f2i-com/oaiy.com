@@ -780,6 +780,84 @@ export const pairing = {
     request<void>(`/api/bridge/pairings/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 };
 
+// ----- orchestration (apps that put questions to the AI models: the desktop's `orchestrate/`) -----
+
+/** Where an app asks from: the part of its request it did not write. */
+export type AskingFrom = { kind: 'page'; origin: string } | { kind: 'program' } | { kind: 'preview'; origin: string; project: string };
+/** Where what a model is told goes. */
+export type ModelPlace = { kind: 'engine' } | { kind: 'thisComputer' | 'network' | 'cloud'; host: string };
+
+export interface OrchestrationAsk {
+  id: string;
+  code: string;
+  app: { id: string; name: string };
+  from: AskingFrom;
+  purpose?: string | null;
+  agents: { id: string; label: string; wants: { where: 'any' | 'local' | 'cloud'; provider?: string; model?: string } }[];
+  budgetUsd: number;
+  hours: number;
+  /** The earlier run it asks to go on with. */
+  resumes?: { runId: string; openedAtMs: number; spentUsd: number } | null;
+  createdAtMs: number;
+}
+
+export interface ModelChoice {
+  provider: string;
+  name: string;
+  model: string | null;
+  destination: ModelPlace;
+  available: boolean;
+  why?: string | null;
+}
+
+/** What a provider's model costs, in dollars for a million tokens. */
+export interface ModelPrice {
+  provider: string;
+  model: string;
+  inputUsd: number;
+  outputUsd: number;
+  version: number;
+  setAtMs: number;
+}
+
+export interface OrchestrationSession {
+  id: string;
+  app: { id: string; name: string };
+  from: AskingFrom;
+  agents: { agent: string; label: string; provider: string; providerName: string; model: string; destination: ModelPlace; substituted: boolean }[];
+  live: boolean;
+  createdAtMs: number;
+  expiresAtMs: number;
+  ceilingUsd: number;
+  spentUsd: number;
+  heldUsd: number;
+  /** Calls that were sent and whose cost is not known. */
+  uncertain: { runId: string; requestId: string; agentId: string; heldUsd: number }[];
+  runs: { id: string; chat: boolean; open: boolean; openedAtMs: number; decisions: number }[];
+}
+
+export interface OrchestrationOverview {
+  requests: OrchestrationAsk[];
+  sessions: OrchestrationSession[];
+  prices: ModelPrice[];
+  /** The models to choose from; there only while a request waits. */
+  choices?: ModelChoice[];
+}
+
+export const orchestration = {
+  overview: () => request<OrchestrationOverview>('/api/ai/orchestration'),
+  /** Let an app in, with a model for each of its agents, the most it may spend, and for how long. */
+  approve: (id: string, answer: { agents: Record<string, { provider: string; model: string }>; ceilingUsd: number; hours: number }) =>
+    request<void>(`/api/ai/orchestration/requests/${encodeURIComponent(id)}/approve`, { method: 'POST', body: JSON.stringify(answer) }),
+  deny: (id: string) => request<void>(`/api/ai/orchestration/requests/${encodeURIComponent(id)}/deny`, { method: 'POST' }),
+  end: (id: string) => request<void>(`/api/ai/orchestration/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  setPrice: (provider: string, model: string, price: { inputUsd: number; outputUsd: number } | null) =>
+    request<void>('/api/ai/orchestration/prices', { method: 'POST', body: JSON.stringify({ provider, model, ...price }) }),
+  /** The person looked at the provider's usage page: that call was charged, or was not. */
+  settle: (runId: string, requestId: string, charged: boolean) =>
+    request<void>('/api/ai/orchestration/charges/settle', { method: 'POST', body: JSON.stringify({ runId, requestId, charged }) }),
+};
+
 /**
  * Companion device trust, scoped to the broker plugin that asked.
  *

@@ -613,7 +613,7 @@ fn token_hex(bytes: usize) -> String {
 /// A short human-readable pairing code: 6 chars from an unambiguous alphabet (no
 /// 0/O, 1/I/L), so a user reading it aloud or matching it by eye cannot confuse
 /// characters.
-fn human_code() -> String {
+pub(crate) fn human_code() -> String {
     const ALPHABET: &[u8] = b"23456789ABCDEFGHJKMNPQRSTUVWXYZ";
     let raw = uuid::Uuid::new_v4();
     raw.as_bytes()[..6]

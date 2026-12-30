@@ -17,6 +17,7 @@ import { accessName, pairingCalled, pairingCalls, pairingGrants, pairingWho } fr
 import { agoWords } from './BackupPanel';
 import { useVisiblePoll } from './useVisiblePoll';
 import LoadError from './LoadError';
+import OrchestrationApps from './OrchestrationApps';
 import './connectionSettings.css';
 
 /**
@@ -607,6 +608,8 @@ export default function ConnectionsPanel() {
           </p>
         </details>
       </section>
+
+      <OrchestrationApps />
 
       <section className="service-section connection-account">
         <div className="section-title-row">

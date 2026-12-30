@@ -84,7 +84,8 @@ oaiy-studio = { path = "../../../crates/oaiy-studio", optional = true }
 # A program the desktop starts gets the computer's environment, where OAIY runs from an AppImage (std-only).
 oaiy-host-env = { path = "../../../crates/oaiy-host-env" }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+# (float_roundtrip: a number written to a file is the same number when it is read again, to its last digit)
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 
 # Async runtime + HTTP server. axum is the small, focused choice — we
 # don't need the heavier alternatives. tower-http gives us the CORS

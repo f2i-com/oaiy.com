@@ -14,6 +14,7 @@ import { exampleCatalogue } from '../../src/softn/knowledge';
 import INDEX_PHP from '../../starters/react-php/backend/index.php?raw';
 import SCHEMA_SQL from '../../starters/react-php/db/schema.sql?raw';
 import APP_TSX from '../../starters/react-php/src/App.tsx?raw';
+import AGENTS_CLIENT from '../../../platform/protocol/clients/javascript/oaiy-agents.js?raw';
 import { validateAppDatabases } from '../../src/softn/sqlite';
 import { Vfs } from '../../src/vfs/vfs';
 
@@ -87,6 +88,20 @@ describe('SoftN Container v2 full-stack & XDB SQLite harness', () => {
     expect(listed).toMatchObject({ name: 'Repair Desk', tags: ['React + PHP', 'web app', 'starter'] });
     const jobs = await callTool(ctx, 'sqlite_query', { app: root, sql: 'SELECT item, name FROM jobs JOIN customers ON customers.id = customer_id ORDER BY jobs.id' });
     expect(JSON.parse(jobs.content).rows).toEqual([{ item: 'Road bike: new chain', name: 'Ana Lopez' }, { item: 'Kettle: leaks at the base', name: 'Sam Reed' }]);
+  });
+
+  it('installs the starter whose agents are AI models, with the client as it is kept, and nothing for the check to say', async () => {
+    const ctx = makeCtx();
+    const installed = await callTool(ctx, 'softn_examples', { name: 'two-agents', install_to: 'apps' });
+    expect(installed.isError).toBe(false);
+    const [root] = findApps(ctx.vfs);
+    expect(root).toBe('apps/Rock-Paper-Scissors');
+    expect(checkProject(ctx.vfs, root)).toEqual([]);
+    expect(ctx.vfs.readText(`${root}/oaiy-agents.js`).replaceAll('\r\n', '\n')).toBe(AGENTS_CLIENT.replaceAll('\r\n', '\n'));
+    expect((await exampleCatalogue()).find((e) => e.slug === 'two-agents')).toMatchObject({ tags: ['AI agents', 'starter'] });
+    const guide = await callTool(ctx, 'softn_docs', { topic: 'web-starters#AI agents' });
+    expect(guide.isError).toBe(false);
+    expect(guide.content).toContain('OaiyAgents.softn(softn)');
   });
 
   it('installs the fullstack-sqlite starter, validates it with XDB SQLite WASM, and round-trips .softn export', async () => {

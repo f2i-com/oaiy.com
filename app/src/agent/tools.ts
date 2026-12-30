@@ -1164,7 +1164,7 @@ export const TOOLS: ToolSpec[] = [
   {
     name: 'softn_examples',
     description:
-      'Editable Container v2 starters (vanilla-js, react, vue, react-php with a PHP backend + XDB SQLite, fullstack-sqlite with a JS one) and complete classic SoftN apps. ' +
+      'Editable Container v2 starters (vanilla-js, react, vue, react-php with a PHP backend + XDB SQLite, fullstack-sqlite with a JS one), two-agents (an app whose agents are AI models, asked through OAIY) and complete classic SoftN apps. ' +
       'No arguments: the list. `name`: an app\'s files and manifest. `name` + `file`: read one of its files. `name` + `install_to`: copy the whole app into the project, in a new folder (named after the app) inside install_to (it then shows in the preview; start from it or take parts of it).',
     parameters: { type: 'object', properties: { name: str, file: str, install_to: str } },
   },

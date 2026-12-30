@@ -1,0 +1,7 @@
+{
+  "name": "Rock Paper Scissors",
+  "id": "rock-paper-scissors",
+  "version": "1.0.0",
+  "main": "index.html",
+  "files": { "ui": ["index.html"], "logic": ["oaiy-agents.js", "main.js"] }
+}

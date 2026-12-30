@@ -1,0 +1,26 @@
+# oaiy-agents.js
+
+The client for apps that ask OAIY's AI models for decisions: [docs/ORCHESTRATION.md](../../../../docs/ORCHESTRATION.md).
+
+One plain file with no dependencies. It is a classic script that makes the global `OaiyAgents`, and
+`import './oaiy-agents.js'` does the same. It runs in a browser, in Node, and in a SoftN app.
+
+```js
+const oaiy = OaiyAgents.http();          // a page or a program: the OAIY on this computer
+const oaiy = OaiyAgents.softn(softn);    // a classic SoftN app, whose host keeps the token
+
+await oaiy.connect({ app: { id: 'duel', name: 'Duel' }, agents: [{ id: 'red' }], budgetUsd: 0.5, onCode: show });
+const run = await oaiy.openRun({ requestId: 'game-1', appId: 'duel', schemaVersion: 1, agents: [{ id: 'red' }] });
+const d = await run.decide({ requestId: 't1', stepId: 't1', agentId: 'red', stateVersion: 0, allowedActions: [{ name: 'wait' }] });
+```
+
+A lost connection is tried three times. That is safe: OAIY knows a question by its `requestId`, and answers it again
+without paying again. Asking to be let in is the one thing not tried again by itself, as it would ask the person twice.
+
+An app carries a copy of the file. The Agent's **Rock Paper Scissors** starter (`app/starters/two-agents`) is a whole app
+that does.
+
+```bash
+node --test platform/protocol/clients/javascript/tests/unit.test.mjs
+node --test platform/protocol/clients/javascript/tests/live.test.mjs   # builds the desktop's tests, or OAIY_TEST_BINARY
+```

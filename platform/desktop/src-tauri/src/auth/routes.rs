@@ -186,6 +186,22 @@ pub static ROUTES: &[Route] = &[
     public(Verb::Get, "/api/bridge/capabilities"),
     public(Verb::Post, "/api/bridge/pairing"),
     public(Verb::Get, "/api/bridge/pairing/:id"),
+    // An app's side of the orchestration (`orchestrate/routes.rs`): asking to be let in is as open as asking to pair, and
+    // everything after it is answered only to the token the owner's approval made, from the place it was given to.
+    public_new(Verb::Post, "/api/orchestration/requests"),
+    public_new(Verb::Get, "/api/orchestration/requests/:id"),
+    public_new(Verb::Get, "/api/orchestration/session"),
+    public_new(Verb::Post, "/api/orchestration/session/end"),
+    public_new(Verb::Post, "/api/orchestration/runs"),
+    public_new(Verb::Get, "/api/orchestration/runs/:id"),
+    public_new(Verb::Post, "/api/orchestration/runs/:id/resume"),
+    public_new(Verb::Post, "/api/orchestration/runs/:id/cancel"),
+    public_new(Verb::Post, "/api/orchestration/runs/:id/decisions"),
+    public_new(Verb::Get, "/api/orchestration/runs/:id/decisions/:request"),
+    public_new(Verb::Post, "/api/orchestration/runs/:id/commits"),
+    public_new(Verb::Get, "/api/orchestration/runs/:id/replay"),
+    public_new(Verb::Get, "/api/orchestration/v1/models"),
+    public_new(Verb::Post, "/api/orchestration/v1/chat/completions"),
     public_new(Verb::Get, "/api/auth/info"),
     public_new(Verb::Get, "/api/auth/session"),
     public_new(Verb::Post, "/api/auth/login"),
@@ -419,6 +435,19 @@ pub static ROUTES: &[Route] = &[
     scope(Verb::Get, "/api/ai/providers/:id/v1/models", "ai.read"),
     scope(Verb::Get, "/api/ai/codex/status", "ai.read"),
     scope(Verb::Get, "/api/ai/engine/services", "ai.read"),
+    // The owner's side of the orchestration: who asks and who was let in is read as the pairings are, letting an app in is
+    // the same trust decision as pairing it, and what a model costs is part of setting a provider up. (Asking for an app in
+    // the Agent's preview is the Agent page's own, since the owner is told it is the Agent that asks, and gives nothing
+    // until they approve it.)
+    scope(Verb::Get, "/api/ai/orchestration", "auth.read"),
+    scope(Verb::Get, "/api/ai/orchestration/runs/:id", "auth.read"),
+    scope(Verb::Post, "/api/ai/orchestration/requests", "agent.serve"),
+    scope(Verb::Post, "/api/ai/orchestration/requests/:id/approve", "auth.manage"),
+    scope(Verb::Post, "/api/ai/orchestration/requests/:id/deny", "auth.revoke"),
+    scope(Verb::Delete, "/api/ai/orchestration/sessions/:id", "auth.revoke"),
+    scope(Verb::Post, "/api/ai/orchestration/prices", "ai.admin"),
+    scope(Verb::Post, "/api/ai/orchestration/charges/settle", "ai.admin"),
+    scope(Verb::Delete, "/api/ai/orchestration/runs/:id", "auth.revoke"),
     // ai.use
     scope(Verb::Post, "/api/ai/v1/chat/completions", "ai.use"),
     scope(Verb::Post, "/api/plugins/:id/ai/complete", "ai.use"),
@@ -1076,6 +1105,21 @@ mod tests {
                 "GET /api/bridge/capabilities",
                 "POST /api/bridge/pairing",
                 "GET /api/bridge/pairing/:id",
+                // An app's side of the orchestration: each handler asks for the session's own token (`orchestrate/routes.rs`).
+                "POST /api/orchestration/requests",
+                "GET /api/orchestration/requests/:id",
+                "GET /api/orchestration/session",
+                "POST /api/orchestration/session/end",
+                "POST /api/orchestration/runs",
+                "GET /api/orchestration/runs/:id",
+                "POST /api/orchestration/runs/:id/resume",
+                "POST /api/orchestration/runs/:id/cancel",
+                "POST /api/orchestration/runs/:id/decisions",
+                "GET /api/orchestration/runs/:id/decisions/:request",
+                "POST /api/orchestration/runs/:id/commits",
+                "GET /api/orchestration/runs/:id/replay",
+                "GET /api/orchestration/v1/models",
+                "POST /api/orchestration/v1/chat/completions",
                 "GET /api/auth/info",
                 "GET /api/auth/session",
                 "POST /api/auth/login",
@@ -1178,12 +1222,12 @@ mod tests {
         // seven of the receptionist's transfers and messages).
         assert_eq!(
             want.len(),
-            161 + 41 + 60 - 1 + 4 + 7 + 8 + 3 + 6 + 1 + 19 + 1 + 4 + 6 + 5,
+            161 + 41 + 60 - 1 + 4 + 7 + 8 + 3 + 6 + 1 + 19 + 1 + 4 + 6 + 5 + 9 + 14,
             "the rows of the design and its documented differences"
         );
         assert_eq!(
-            added, 64,
-            "the routes added since the appendix include the local voice backend choice, the lightweight voices, the model that holds calls itself and the speech engines"
+            added, 64 + 9 + 14,
+            "the routes added since the appendix include the local voice backend choice, the lightweight voices, the model that holds calls itself, the speech engines and the orchestration (its owner's side and its apps')"
         );
         // Four rows the appendix reserves were built (the messages and the ring's settings): the scope is the
         // design's and the `since` is 1, since the routes exist.

@@ -1,0 +1,35 @@
+<script src="oaiy-agents.js"></script>
+<script src="main.js"></script>
+
+<App>
+  <Container size="md">
+    <Stack direction="vertical" gap="lg" padding="xl">
+      <Heading level={1}>Rock paper scissors</Heading>
+      <Text>Two AI models play each other through OAIY. Neither sees the other's hand, or the tip the other was given, before both have chosen.</Text>
+
+      <Stack direction="horizontal" gap="sm">
+        <Button variant="primary" disabled={busy} @click={() => play()}>Play five rounds</Button>
+        <Button variant="secondary" disabled={busy || !finished} @click={() => watchAgain()}>Play it again from the record</Button>
+        <Button variant="ghost" disabled={!busy} @click={() => stop()}>Stop</Button>
+      </Stack>
+      <Text id="status">{status}</Text>
+
+      <Stack direction="horizontal" gap="lg">
+        #each (p in players)
+          <Card>
+            <Stack direction="vertical" gap="sm">
+              <Heading level={3}>{p.label}</Heading>
+              <Text variant="muted" size="sm">{p.model}</Text>
+              <Heading level={2}>{String(game.wins[p.id])}</Heading>
+            </Stack>
+          </Card>
+        #end
+      </Stack>
+
+      #each (r in game.rounds)
+        <Text>{r.text}</Text>
+      #end
+      <Text size="sm" variant="muted">{cost}</Text>
+    </Stack>
+  </Container>
+</App>

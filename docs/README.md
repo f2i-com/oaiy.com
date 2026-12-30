@@ -23,6 +23,7 @@ for what OAIY is and how to get it.
 | [OAIY_PLAN.md](OAIY_PLAN.md) | The plan: how the three projects became one app, ports, events and sessions, voice, flows and the agent, and where each step stands. |
 | [AGENT_CONTROL.md](AGENT_CONTROL.md) | The control MCP server the Agent configures OAIY with: sessions, the switch, the audit log, and its fifty tools. |
 | [OAIY Desktop](../platform/desktop/README.md) | The desktop host (Tauri 2 and axum on `127.0.0.1:17972`): its HTTP API, service templates, the headless `oaiy-server`, the data folder. |
+| [ORCHESTRATION.md](ORCHESTRATION.md) | How an app (SoftN, FormLogic, a page or a program) asks the owner's AI models for decisions: being let in, runs, spending limits, private events, replay, the client and the codes. |
 | [UPDATES.md](UPDATES.md) | How OAIY finds, downloads, verifies and installs a newer release, when it will not, the headless server's manual upgrade, and the signing key. |
 | [The bridge protocol](../platform/protocol/README.md) | OAIY Bridge Protocol v1: how apps discover, run and follow flows on a desktop, with its JSON schemas and conformance suite. |
 | [relay-hosting-matrix.md](relay-hosting-matrix.md) | What a PHP host must do before the OAIY Relay can run on it, the one-file host probe that finds out in ten minutes, and what has been measured so far. |

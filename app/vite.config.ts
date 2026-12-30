@@ -9,6 +9,8 @@ import { buildThreeHost, buildViewer } from './scripts/modelview/build.mjs';
 
 /** Code the Agent shares with the flow editor and the providers origin: `@oaiy/shared/...` (plain TypeScript). */
 const sharedDir = fileURLToPath(new URL('../shared', import.meta.url));
+/** The client an app asks OAIY's AI models with, which the Agent's starter for it carries. */
+const clientDir = fileURLToPath(new URL('../platform/protocol/clients/javascript', import.meta.url));
 
 // The sandbox blocks a Worker on SharedArrayBuffer + Atomics.wait while the
 // page answers its host calls, which needs a cross-origin isolated page.
@@ -93,7 +95,7 @@ export default defineConfig({
   server: {
     port: 5317, strictPort: true, headers: isolation,
     watch: { ignored: ['**/src-tauri/**', '**/.softn-install-*', '**/.softn-fetch-*-*'] },
-    fs: { allow: [searchForWorkspaceRoot(process.cwd()), sharedDir] },
+    fs: { allow: [searchForWorkspaceRoot(process.cwd()), sharedDir, clientDir] },
   },
   preview: { port: 5317, strictPort: true, headers: isolation },
   // Older worker URLs can still have a Chromium-only isolation header at the CDN.

@@ -33,6 +33,7 @@ import { onTheme, theme } from '../ui/theme';
 import { appFiles, appLabel, findApps, isSoftnApp, isWebApp, logicSyntax, softnOwnerApp, readManifest } from '../softn/softn';
 import { findPages, pageFiles, pageLabel } from './page';
 import { findModels, modelFiles, modelLabel } from './model';
+import { AGENTS_ACTION, AgentsHost, type DesktopAt } from './agentsHost';
 import { KEPT_STATUS, KEPT_TITLE, LiveFrame, engineMismatch, fitNote, frameSays, isLoadSyntaxError, plainProblem, updateSaid } from './liveFrame';
 import { LinkBar } from './linkBar';
 import { outsideLinkOf } from './outsideLink';
@@ -351,12 +352,17 @@ function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
 }
 
 interface SoftnActions {
+  /** OAIY on this computer, as this page reaches it, for the app's own AI agents; null while it is not connected. */
+  desktop?(): DesktopAt | null;
+  /** The project's name, for OAIY to say whose app asks. */
+  projectName?(): string;
   create(): void;
   import(): void;
   export(root: string): void;
 }
 
 export class Preview {
+  private readonly agents = new AgentsHost(() => this.actions?.desktop?.() ?? null);
   readonly element = h('section.preview');
   private readonly status = h('span.preview-status', { 'aria-live': 'polite' });
   private readonly exportButton = h('button.preview-export', {
@@ -628,6 +634,14 @@ export class Preview {
   setVisible(visible: boolean): void {
     this.visible = visible;
     if (visible && this.stale) this.render();
+  }
+
+  /** The app of `root` as OAIY is told of it when it asks for AI models: by its manifest, and which project it is in. */
+  private askingApp(root: string) {
+    const manifest = readManifest(this.vfs, root) as { id?: unknown; name?: unknown } | null;
+    const name = typeof manifest?.name === 'string' && manifest.name.trim() ? manifest.name.trim() : appLabel(root);
+    const id = String(manifest?.id ?? name).replace(/[^A-Za-z0-9._:-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 96) || 'app';
+    return { key: this.webAppId(root), id, name, project: this.actions?.projectName?.() ?? '' };
   }
 
   private webAppId(root: string): string {
@@ -1531,7 +1545,11 @@ export class Preview {
             this.storage.set(webStorageKey, applied.store);
             respond({ result: { saved: true } });
           } else {
-            respond({ error: 'This preview has no backend: server/ actions run only when the app is deployed.' });
+            const none = 'This preview has no backend: server/ actions run only when the app is deployed.';
+            const app = this.askingApp(root);
+            // (its AI agents: OAIY's orchestration, which is here as it is where the app is opened with OAIY)
+            const agents = data.action === AGENTS_ACTION ? this.agents.answer(app, data.input) : web && data.action === 'nativeRequest' ? this.agents.request(app, data.input) : Promise.resolve(null);
+            void agents.then((answer) => respond(answer ? { result: answer } : { error: none }));
           }
         } else if (data?.type === 'link') {
           // A link the person clicked in the app to another site, a mail address or a number (SoftN's `links/1`): shown

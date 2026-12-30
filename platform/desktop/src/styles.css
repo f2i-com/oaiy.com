@@ -2326,6 +2326,18 @@ input.is-mono { font-family: var(--font-mono); font-size: 12px; }
   background: var(--surface-soft);
 }
 .pairing-actions { display: flex; gap: 8px; margin-top: 12px; }
+/* An app that asks for the AI models (OrchestrationPrompt): a model for each of its agents, prices, and the limits. */
+.ask-agents { list-style: none; margin: 12px 0 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 12px; }
+.ask-agents select { width: 100%; min-width: 0; }
+.ask-agents .form-hint { margin-top: 4px; }
+.ask-card > .form-hint { margin-top: 10px; }
+.ask-limits { display: flex; flex-wrap: wrap; gap: 8px 20px; margin-top: 12px; }
+.ask-price .form-row-inline > span, .ask-limits .form-row-inline > span { white-space: nowrap; }
+.ask-price .form-row-inline input:not([type='checkbox']), .ask-limits .form-row-inline input { width: 90px; }
+.ask-price { display: flex; flex-wrap: wrap; gap: 8px 16px; min-width: 0; margin: 12px 0 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r-sm); }
+.ask-price > legend { padding: 0 4px; font-size: 12.5px; font-weight: 600; overflow-wrap: anywhere; }
+.ask-price > .form-hint { flex-basis: 100%; }
+.ask-card .pairing-actions { flex-wrap: wrap; align-items: center; }
 .pairing-list { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .pairing-list li { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 13px; }
 /* A long address or origin wraps in its row: the row's button stays in view. */
@@ -2946,6 +2958,9 @@ input.is-mono { font-family: var(--font-mono); font-size: 12px; }
 .view-prompts { flex: none; max-height: 45vh; overflow-y: auto; padding: 12px var(--page-pad-x) 0; }
 .view-prompts:empty, .view-prompts:not(:has(*)) { display: none; }
 .view-prompts .pairing-wrap { margin-bottom: 12px; }
+.ask-words { display: block; padding: 6px 10px; border-left: 3px solid var(--border); color: var(--muted); overflow-wrap: anywhere; }
+/* (a card with choices to make: its buttons in view with them where the window has the room) */
+.view-prompts:has(.ask-card) { max-height: 70vh; }
 /* (the page's gap spaces it from the cards below, as every banner; a margin of its own doubled it) */
 .models-what { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .models-what .btn-tiny { flex: none; }

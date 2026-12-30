@@ -100,6 +100,10 @@ the browser you can also connect Ollama, LM Studio or any other OpenAI-compatibl
 Other programs on your computer can use OAIY's models too, through an OpenAI-style API.
 [More about the engines](docs/STUDIO.md)
 
+**In your own apps.** An app can have several AI agents, each with a different model: one on your computer, another from a
+provider. You choose the models and a spending limit when the app asks, and the app never sees a key.
+[How apps use OAIY's models](docs/ORCHESTRATION.md)
+
 > [!NOTE]
 > Projects, contacts, messages and the calendar are kept on your computer. When you choose an online
 > provider, what you ask it is sent to that provider. A linked FormLogic account syncs the

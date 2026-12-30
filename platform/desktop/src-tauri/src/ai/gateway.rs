@@ -129,8 +129,75 @@ pub(super) async fn chat_bounded(provider: &AiProvider, body: Value, max_respons
     chat_buffered(provider, body, max_response_bytes, direct, true).await
 }
 
-async fn chat_buffered(provider: &AiProvider, mut body: Value, max_response_bytes: u64, direct: bool, text_only: bool) -> Result<Value, GatewayError> {
-    ensure_model(provider, &mut body)?;
+async fn chat_buffered(provider: &AiProvider, body: Value, max_response_bytes: u64, direct: bool, text_only: bool) -> Result<Value, GatewayError> {
+    chat_told(provider, body, max_response_bytes, direct, text_only).await.map(|told| told.answer).map_err(ChatFailure::into_gateway)
+}
+
+/// What a buffered chat came to, with what its provider itself said of it: the translation of an Anthropic answer
+/// writes a count that was not given as 0, which a caller that pays by the token must not read as "nothing".
+#[derive(Debug)]
+pub(crate) struct Told {
+    /// The answer as an OpenAI `chat.completion`.
+    pub answer: Value,
+    /// The tokens the provider counted (in, out), when it gave both.
+    pub usage: Option<(u64, u64)>,
+}
+
+/// How a buffered chat came to nothing, for a caller that pays for it: whether the provider can have done the work.
+#[derive(Debug)]
+pub(crate) enum ChatFailure {
+    /// It never left this computer: nothing was asked, so nothing is owed.
+    NotSent(GatewayError),
+    /// The provider answered with an error (`status`, and what it said).
+    Refused { status: u16, detail: String },
+    /// It was sent, and what came of it is not known (the connection broke, or the answer made no sense).
+    Unknown(String),
+}
+
+impl ChatFailure {
+    /// The same failure as every other caller of the gateway has always been told it.
+    fn into_gateway(self) -> GatewayError {
+        match self {
+            ChatFailure::NotSent(e) => e,
+            ChatFailure::Refused { detail, .. } => GatewayError::Upstream(detail),
+            ChatFailure::Unknown(m) => GatewayError::Upstream(m),
+        }
+    }
+}
+
+/// A request that failed on its way.
+fn unsent(e: reqwest::Error) -> ChatFailure {
+    let said = format!("request failed: {e}");
+    // (no connection was made, so no request was)
+    if e.is_connect() || e.is_builder() { ChatFailure::NotSent(GatewayError::Upstream(said)) } else { ChatFailure::Unknown(said) }
+}
+
+/// The tokens an answer says it used (in, out), before any translation; `None` unless it gives both.
+fn told_usage(protocol: Protocol, value: &Value) -> Option<(u64, u64)> {
+    let count = |name: &str| value.pointer(&format!("/usage/{name}")).and_then(Value::as_u64);
+    match protocol {
+        // (a total larger than its two parts holds what one provider leaves out of the second: the thinking)
+        Protocol::OpenAi => {
+            let (input, output) = (count("prompt_tokens")?, count("completion_tokens")?);
+            Some((input, output.max(count("total_tokens").unwrap_or(0).saturating_sub(input))))
+        }
+        // (what was read from or written to its cache is input too, counted apart)
+        Protocol::Anthropic => {
+            let cached = count("cache_read_input_tokens").unwrap_or(0).saturating_add(count("cache_creation_input_tokens").unwrap_or(0));
+            Some((count("input_tokens")?.saturating_add(cached), count("output_tokens")?))
+        }
+    }
+}
+
+/// [`chat_buffered`], saying what the provider counted and how a failure stands. Dropping the future drops the request.
+pub(crate) async fn chat_told(
+    provider: &AiProvider,
+    mut body: Value,
+    max_response_bytes: u64,
+    direct: bool,
+    text_only: bool,
+) -> Result<Told, ChatFailure> {
+    ensure_model(provider, &mut body).map_err(ChatFailure::NotSent)?;
     if let Some(obj) = body.as_object_mut() {
         obj.remove("provider"); // non-OpenAI routing hint — never forward it
         obj.remove("stream"); // this path is buffered
@@ -138,39 +205,43 @@ async fn chat_buffered(provider: &AiProvider, mut body: Value, max_response_byte
 
     let key = provider.api_key.clone();
     let target = egress::target(&provider.base_url, chat_path(provider.protocol), provider.allow_local).await
-        .map_err(GatewayError::BadRequest)?;
+        .map_err(|e| ChatFailure::NotSent(GatewayError::BadRequest(e)))?;
     let out_body = match provider.protocol {
         Protocol::OpenAi => body,
         Protocol::Anthropic => openai_chat_to_anthropic(&body),
     };
 
-    let client = client_for(provider, false, direct, &target)?;
-    let rb = apply_auth(with_json_body(client.post(target.url.clone()), &out_body)?, provider, key.as_deref());
-    let resp = rb
-        .send()
-        .await
-        .map_err(|e| GatewayError::Upstream(format!("request failed: {e}")))?;
+    let client = client_for(provider, false, direct, &target).map_err(ChatFailure::NotSent)?;
+    let rb = apply_auth(with_json_body(client.post(target.url.clone()), &out_body).map_err(ChatFailure::NotSent)?, provider, key.as_deref());
+    let resp = rb.send().await.map_err(unsent)?;
     let status = resp.status();
-    let bytes = read_capped_with_limit(resp, max_response_bytes).await?;
+    // (an error's own body is only its words: one that cannot be read is still that error)
+    let unread = |said: String| match status.is_success() {
+        true => ChatFailure::Unknown(said),
+        false => ChatFailure::Refused { status: status.as_u16(), detail: said },
+    };
+    let bytes = read_capped_with_limit(resp, max_response_bytes).await.map_err(|e| unread(e.message().to_string()))?;
     let value: Value = serde_json::from_slice(&bytes)
-        .map_err(|e| GatewayError::Upstream(format!("non-JSON upstream ({status}): {e}")))?;
+        .map_err(|e| unread(format!("non-JSON upstream ({status}): {e}")))?;
     if !status.is_success() {
         let detail = value
             .get("error")
             .map(|e| e.to_string())
             .unwrap_or_else(|| status.to_string());
-        return Err(GatewayError::Upstream(format!("upstream {status}: {detail}")));
+        return Err(ChatFailure::Refused { status: status.as_u16(), detail: format!("upstream {status}: {detail}") });
     }
-    Ok(match provider.protocol {
+    let usage = told_usage(provider.protocol, &value);
+    let answer = match provider.protocol {
         Protocol::OpenAi => value,
         Protocol::Anthropic => {
             // Ordinary chat preserves the existing normalization contract.
             // Scoped text completion must not flatten tool/thinking/refusal
             // blocks or synthesize "stop" from a missing/unknown stop reason.
-            if text_only { validate_text_only_anthropic(&value)?; }
+            if text_only { validate_text_only_anthropic(&value).map_err(|e| ChatFailure::Unknown(e.message().to_string()))?; }
             anthropic_response_to_openai(&value)
         }
-    })
+    };
+    Ok(Told { answer, usage })
 }
 
 fn validate_text_only_anthropic(value: &Value) -> Result<(), GatewayError> {
@@ -217,6 +288,11 @@ pub async fn chat_stream(provider: &AiProvider, mut body: Value) -> Result<reqwe
 /// Models list. OpenAI proxies `GET base/v1/models`; Anthropic synthesizes a
 /// one-entry list from the configured model (avoids an extra round trip).
 pub async fn models(provider: &AiProvider) -> Result<Value, GatewayError> {
+    models_told(provider).await.map_err(ChatFailure::into_gateway)
+}
+
+/// [`models`], saying how a failure stands.
+pub(crate) async fn models_told(provider: &AiProvider) -> Result<Value, ChatFailure> {
     if provider.protocol == Protocol::Anthropic {
         let data: Vec<Value> = provider
             .model
@@ -228,19 +304,16 @@ pub async fn models(provider: &AiProvider) -> Result<Value, GatewayError> {
     let key = provider.api_key.clone();
     let target = egress::target(&provider.base_url, "/v1/models", provider.allow_local)
         .await
-        .map_err(GatewayError::BadRequest)?;
-    let client = client_for(provider, false, provider.allow_local, &target)?;
+        .map_err(|e| ChatFailure::NotSent(GatewayError::BadRequest(e)))?;
+    let client = client_for(provider, false, provider.allow_local, &target).map_err(ChatFailure::NotSent)?;
     let rb = apply_auth(client.get(target.url.clone()), provider, key.as_deref());
-    let resp = rb
-        .send()
-        .await
-        .map_err(|e| GatewayError::Upstream(format!("request failed: {e}")))?;
+    let resp = rb.send().await.map_err(unsent)?;
     let status = resp.status();
-    let bytes = read_capped(resp).await?;
+    let bytes = read_capped(resp).await.map_err(|e| ChatFailure::Unknown(e.message().to_string()))?;
     let value: Value = serde_json::from_slice(&bytes)
-        .map_err(|e| GatewayError::Upstream(format!("non-JSON upstream ({status}): {e}")))?;
+        .map_err(|e| ChatFailure::Unknown(format!("non-JSON upstream ({status}): {e}")))?;
     if !status.is_success() {
-        return Err(GatewayError::Upstream(format!("upstream {status}")));
+        return Err(ChatFailure::Refused { status: status.as_u16(), detail: format!("upstream {status}") });
     }
     Ok(value)
 }

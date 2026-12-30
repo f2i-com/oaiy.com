@@ -36,6 +36,8 @@ pub mod messages;
 pub mod calendar;
 pub mod modules;
 pub mod agent_tasks;
+/// Apps that ask several AI models for decisions, within the models and the money their owner approved.
+pub mod orchestrate;
 /// Backing up OAIY's data to one encrypted file, restoring it, and undoing a restore.
 pub mod backup;
 /// The setup wizard's record (`<data>/setup.json`) and routes.
