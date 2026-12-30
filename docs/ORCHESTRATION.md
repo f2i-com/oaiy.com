@@ -102,6 +102,12 @@ Each question goes to the first model in the order, and to the next when that on
 - turns the question down, or breaks off before its whole answer is there, where that cost nothing, or
 - could cost more than the app has left, or has no price.
 
+**Several of the owner's computers share the work.** While the first model is still answering, the next question goes to
+the next model in the order that is free, if it is OAIY's engine or a server of the owner's that costs nothing. So two
+agents asked at the same time are answered side by side by this computer and a paired one. One question on its own always
+goes to the first. A company's model never takes a question just because the others are busy. The owner can turn this off
+for each kind of work (**Share it out**): then a question waits for the first model.
+
 Until the owner sets an order, everyday work goes to the model OAIY's engine has. Quick and careful work go where everyday
 work does until they have an order of their own. A change counts from the next question on: the app does not ask again.
 

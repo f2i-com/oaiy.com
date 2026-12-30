@@ -2680,7 +2680,7 @@ impl Media {
         let media = cfg.get("media").cloned().unwrap_or(Json::Null);
         let device = int_or(&media, "device", 0);
         if refused_here(&cfg, job.kind, &job.request) {
-            return Err("the eGPU's card holds its pinned language model, and media are not made on this computer's GPU (media.fallback_here lets them)".into());
+            return Err("the eGPU keeps its language model loaded, so nothing else is made on it: untick Keep it loaded, in Engines, to let it".into());
         }
         if on_card(&cfg, job.kind, &job.request) && takes_card(job.kind, studio.egpu.is_lent(), studio.egpu.is_running()) && !job.cancel.load(Ordering::Relaxed) {
             let label = if job.incognito { "incognito job" } else { job.id.as_str() };

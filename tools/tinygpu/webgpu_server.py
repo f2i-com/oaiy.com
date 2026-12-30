@@ -41,7 +41,7 @@ the card, which over Thunderbolt has taken its link down until the enclosure was
 """
 from __future__ import annotations
 
-import collections, ctypes, hashlib, json, mmap, os, pathlib, signal, socket, struct, subprocess, sys, threading, time, traceback
+import collections, ctypes, hashlib, json, mmap, os, pathlib, re, signal, socket, struct, subprocess, sys, threading, time, traceback
 from concurrent.futures import ThreadPoolExecutor
 
 CACHE = pathlib.Path(os.environ.get("TINYGPU_CACHE") or pathlib.Path.home() / ".cache" / "tinygpu-webgpu")
@@ -115,13 +115,44 @@ def carried():
       shutil.copyfile(app, kept)
 
 
+class NoDocker(RuntimeError):
+  """Docker did not answer the compiler's shim."""
+
+
 def run_compiler(argv: list, what: str, env: dict | None = None):
   run = subprocess.run(argv, capture_output=True, text=True, env=env)
   if run.returncode != 0:
     said = run.stderr.strip()
-    if "docker daemon" in said.lower() or "docker: not found" in said.lower() or "docker: command not found" in said.lower():
-      raise RuntimeError(f"{what}: Docker is not running, and NVIDIA's compiler runs in it on a Mac: start Docker Desktop")
+    # (its words for an engine that is not running: Docker's own until 28, and since)
+    if re.search(r"docker daemon|docker api|docker: (command )?not found", said, re.I):
+      raise NoDocker(f"{what}: Docker is not running, and NVIDIA's compiler runs in it on a Mac: start Docker Desktop")
     raise RuntimeError(f"{what}: {said[-3000:]}")
+
+
+def start_docker(wait: float = 120) -> bool:
+  """Docker Desktop started, with no window, and waited for: whether its engine answers. After the Mac was started again
+  nothing else starts it, and a model that needs one kernel compiled would not run until its person had."""
+  import shutil
+  docker = shutil.which("docker", path=os.pathsep.join(DOCKER_BINS))
+  if sys.platform != "darwin" or docker is None or not os.path.isdir("/Applications/Docker.app"): return False
+  print("tinygpu-webgpu: a kernel is to be compiled and Docker is not running: starting Docker Desktop", flush=True)
+  subprocess.run(["/usr/bin/open", "-g", "-j", "-a", "Docker"], capture_output=True)
+  until = time.monotonic() + wait
+  while time.monotonic() < until:
+    try:
+      if subprocess.run([docker, "version", "--format", "{{.Server.Version}}"], capture_output=True, timeout=10).returncode == 0: return True
+    except subprocess.TimeoutExpired: pass
+    time.sleep(1)
+  return False
+
+
+def run_nvcc(args: list, compiler: tuple[str, dict | None]):
+  """nvcc with `args`, Docker started first where that is all it lacks."""
+  program, env = compiler
+  try: run_compiler([program, *args], "nvcc", env)
+  except NoDocker:
+    if not start_docker(): raise
+    run_compiler([program, *args], "nvcc", env)
 
 
 def nvcc() -> tuple[str, dict | None] | None:
@@ -158,7 +189,7 @@ def compile_cuda(src: str, arch: str) -> bytes:
       raise RuntimeError(f"kernel {name} ({arch}) is not in the eGPU's kernel pack, and there is no nvcc here to compile "
                          f"it: the eGPU plugin's setup sets up NVIDIA's compiler (in Docker), or an update of the plugin "
                          f"brings it (its source is kept in {missing})")
-    run_compiler([compiler[0], f"-arch={arch}", "-cubin", "-o", str(tmp), str(cu)], "nvcc", compiler[1])
+    run_nvcc([f"-arch={arch}", "-cubin", "-o", str(tmp), str(cu)], compiler)
     cu.rename(tmp.with_name(tmp.name.split(".")[0] + ".cu"))   # (beside its cubin, as it will be named)
   path = packed or cached(".cubin", (arch + "\0" + src).encode(), build)
   compile_cuda.last = path.stem

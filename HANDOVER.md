@@ -233,17 +233,29 @@ On `main` after 0.1.37, not released.
 - The owner lets each app in once, in OAIY's window, with a spending limit, a time, and whether a company's models may be asked at all. One agent can be fixed to one model.
 - **Connections → Orchestration** is the page for it: the orders and prices, the apps with who answered each question, and one question tried on two models at once.
 - **An order can hold** OAIY's engine, the engine of a paired computer with OAIY, and external APIs such as OpenAI and Anthropic. An API's key is entered where the model is added. An example for connecting an app is in the docs, not on the page.
+- **The owner's own computers share the work.** While the first model in an order is answering, the next question goes to the next free one that is OAIY's engine here, a paired computer's, or a server of the owner's that costs nothing. A company's model never takes a question for that reason. **Share it out**, under each order, turns it off.
 - **SoftN apps hosted on softn.com can use it too**, on a computer where OAIY runs. Tried on the live site in Chrome with a classic app and a Container v2 app. They need a `permission.json` ([which](docs/ORCHESTRATION.md#a-softn-app-on-softncom)); the starter has it.
 - OAIY keeps each agent's history apart, gives back only an action the app allowed, answers a repeated question from its record, and holds the most a call could cost before sending it. A question that may have been charged for is never sent to a second model. A finished run can be played again with every model off.
 - To try it: New SoftN app → **Rock Paper Scissors**. The Agent can build such apps, and its guide says how.
 - The client is one file, `platform/protocol/clients/javascript/oaiy-agents.js`. The core is `platform/desktop/src-tauri/src/orchestrate/`.
-- **Tested with made-up models only**, over HTTP and in the Agent's preview, including a business enquiry that goes from reception to sales. Not yet with a real model on this computer and a real company's together.
+- **Tested on two real computers** on 31 December: a stand-in model on a PC and MiniCPM-V 4.7 35B on a Mac mini's eGPU. Two questions asked together were answered side by side. One question on its own went to the first in the order.
+- **Not tested:** a real company's model.
 - **Not built:** what the brief has for FormLogic's servers (managed workers, credits, separate customers, a person's own computer answering for a server). It needs work on FormLogic's side, and can use the same operations.
 
 **MiniCPM-o no longer takes "next Tuesday" for a day in October.** On a real call it did, on 30 December: the date was in its note, but the caller's saved notes after it were full of bookings from October.
 - A call's note now ends with the coming days by name, each with its date. Text messages have the same list. MiniCPM-o also gets the date as the first thing it reads.
 - A saved note that names a day says when it was saved.
 - The same call was played to the real model: with the old prompt it asked for 6 October 2026, as it did for the caller. Putting the date first did not change that. With the list, it asked for 5 January 2027.
+
+**A PC and a Mac used together** ([how it works](docs/NETWORK.md))
+- Tried from Windows with a Mac mini on this version: pairing, chat, streaming, tool calls, a picture flow run on the Mac's eGPU, and the Mac's OAIY Voice speaking and hearing for the PC.
+- A computer found on the network is paired at whichever of its addresses answers. Before, only the first was tried.
+- A flow run asked of a paired computer with a misspelt field is refused. Before, `inputs` for `input` ran the flow on its own example.
+
+**The eGPU on a Mac starts Docker by itself when it has to** ([how it works](docs/TINYGPU.md))
+- A new engine has kernels the eGPU plugin does not carry yet, and NVIDIA's compiler for them runs in Docker. With Docker closed, the model did not load. Now Docker Desktop is started, with no window. This is in version 0.2.2 of the plugin.
+- When the language model is set to stay loaded, a picture asked of the eGPU is refused. The message now names the setting to change (**Keep it loaded**, in Engines).
+- Checked on an RTX 4090: MiniCPM-V 4.7 35B, pictures by FLUX.3 Klein and MOSS-Image, and an edit. The larger models of that Mac are on a drive that was not connected.
 
 **An engine started for a request no longer holds that request's connection** (Windows). A copy of the connection went to every program started while it was open, so the client's never ended until the engine did.
 

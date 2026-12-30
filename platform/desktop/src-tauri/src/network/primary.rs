@@ -291,6 +291,22 @@ async fn resolve(address: &str, port: u16) -> Result<std::net::SocketAddr, Strin
         .ok_or_else(|| format!("{with_port} is not on the local network: OAIY Network pairs with computers on the LAN alone"))
 }
 
+/// The address `node_id`, a computer found on the LAN, answers at: it announces one for each of its adapters, a virtual
+/// machine's or Docker's among them, which reaches no other computer (or this one, where it has the same adapter).
+async fn answering(id: &Identity, node_id: &str, addresses: &[String]) -> Option<String> {
+    use futures_util::StreamExt as _;
+    let client = tls::client(id, Pin::Record(Arc::default())).ok()?;
+    let asked = futures_util::stream::iter(addresses.to_vec()).map(|address| {
+        let ask = client.get(url(&address, "/worker/v1/health")).timeout(Duration::from_secs(4)).send();
+        async move {
+            let said = ask.await.ok()?.json::<Value>().await.ok()?;
+            (said.get("nodeId").and_then(Value::as_str) == Some(node_id)).then_some(address)
+        }
+    });
+    let mut answers = std::pin::pin!(asked.buffer_unordered(3).filter_map(std::future::ready));
+    answers.next().await
+}
+
 pub(super) fn url(address: &str, path: &str) -> String {
     format!("https://{address}{path}")
 }
@@ -331,11 +347,14 @@ async fn pair_start(State(net): State<Network>, Json(req): Json<PairStart>) -> R
     };
     let typed = match (&req.address, &req.node_id) {
         (Some(a), _) if !a.trim().is_empty() => a.trim().to_string(),
-        // (its first address: IPv4 where it has one, never an IPv6 link-local one, see discovery::reachable)
-        (_, Some(n)) => match lock(&net.inner().found).get(n).and_then(|f| f.addresses.first().cloned()) {
-            Some(a) => a,
-            None => return error(StatusCode::NOT_FOUND, "not_found", "that computer is no longer seen on the LAN: type its address"),
-        },
+        (_, Some(n)) => {
+            let found = lock(&net.inner().found).get(n).map(|f| f.addresses.clone());
+            let Some(found) = found else { return error(StatusCode::NOT_FOUND, "not_found", "that computer is no longer seen on the LAN: type its address") };
+            match answering(&id, n, &found).await {
+                Some(a) => a,
+                None => return error(StatusCode::BAD_GATEWAY, "unreachable", format!("it did not answer at any of its addresses ({})", found.join(", "))),
+            }
+        }
         _ => return error(StatusCode::BAD_REQUEST, "invalid_request", "the other computer's address (or a computer found on the LAN) is needed"),
     };
     let address = match resolve(&typed, super::store::DEFAULT_PORT).await {
@@ -1382,8 +1401,10 @@ async fn node_flows(State(net): State<Network>, Path(node_id): Path<String>) -> 
     }
 }
 
+/// (what it does not know is refused, as a run on this computer refuses it: `inputs` for `input` ran the flow on its own
+/// example, and answered with that)
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RunFlow {
     #[serde(default)]
     input: Option<Value>,

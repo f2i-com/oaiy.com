@@ -803,6 +803,8 @@ export interface WorkRoute {
   work: AgentWork;
   own: boolean;
   models: ModelWay[];
+  /** A question waits for the first model, rather than going to another of the owner's computers that is free. */
+  waits: boolean;
 }
 
 /** How an app's agents are routed: the ones fixed to one model, and whether OAIY may send the others to a company. */
@@ -916,8 +918,8 @@ export const orchestration = {
   end: (id: string) => request<void>(`/api/ai/orchestration/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   run: (id: string) => request<OrchestrationRun>(`/api/ai/orchestration/runs/${encodeURIComponent(id)}`),
   /** OAIY's order of models for a kind of work; an empty one gives up its own. */
-  setRoute: (work: AgentWork, models: { provider: string; model: string }[]) =>
-    request<void>('/api/ai/orchestration/routes', { method: 'POST', body: JSON.stringify({ work, models }) }),
+  setRoute: (work: AgentWork, models: { provider: string; model: string }[], waits = false) =>
+    request<void>('/api/ai/orchestration/routes', { method: 'POST', body: JSON.stringify({ work, models, waits }) }),
   /** Route an app that is let in another way, from its next question on. */
   reroute: (id: string, routing: AgentRouting) =>
     request<void>(`/api/ai/orchestration/sessions/${encodeURIComponent(id)}/routes`, { method: 'POST', body: JSON.stringify(routing) }),

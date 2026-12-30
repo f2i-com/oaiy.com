@@ -488,6 +488,28 @@ fn a_found_computer_is_paired_at_an_address_that_reaches_it() {
     assert!(discovery::reachable([ip("fe80::1")].into_iter(), 17975).is_empty(), "link-local alone: not kept");
 }
 
+/// A computer found on the LAN announces every adapter's address, a virtual machine's too: it is paired at the one
+/// where it answers, not at another computer's.
+#[tokio::test]
+async fn a_found_computer_is_paired_where_it_answers() {
+    let worker = node("worker-adapters", Role::Worker, None).await;
+    let other = node("worker-other", Role::Worker, None).await;
+    let primary = node("primary-adapters", Role::Primary, None).await;
+    let (p, id) = (router(primary.clone()), worker.identity().unwrap().node_id);
+    let at = |n: &Network| n.listening().unwrap().to_string();
+    let mut found = discovery::Found { node_id: id.clone(), name: "worker".into(), addresses: vec!["127.0.0.1:1".into(), at(&other), at(&worker)], protocol: super::PROTOCOL, hardware: None, seen_ms: 0 };
+    lock(&primary.inner().found).insert(id.clone(), found.clone());
+    let (status, started) = call(&p, "POST", "/api/network/pairings/start", Some(json!({ "nodeId": id }))).await;
+    assert_eq!((status, &started["worker"]["nodeId"], &started["worker"]["address"]), (StatusCode::OK, &json!(id), &json!(at(&worker))), "{started}");
+    found.addresses.pop();
+    lock(&primary.inner().found).insert(id.clone(), found);
+    let (status, said) = call(&p, "POST", "/api/network/pairings/start", Some(json!({ "nodeId": id }))).await;
+    assert_eq!((status, &said["error"]["code"]), (StatusCode::BAD_GATEWAY, &json!("unreachable")), "{said}");
+    for n in [&worker, &other, &primary] {
+        n.stop();
+    }
+}
+
 /// A port another program holds is refused before anything is kept, as the listener would find it: on Windows too,
 /// where a probe that let the address be reused would bind it beside a program that lets it be reused as well (and the
 /// listener, which does not, would then fail).
@@ -626,6 +648,9 @@ async fn a_primary_runs_the_flows_a_worker_shares_there() {
     let (status, refused) = call(&p, "POST", &format!("/api/network/nodes/{node_id}/flows/private/runs"), Some(json!({}))).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
     assert!(refused.to_string().contains("Let apps run it"), "{refused}");
+    // (a misspelt field is refused, not left out: the flow would have run on its own example)
+    let (status, refused) = call(&p, "POST", &format!("/api/network/nodes/{node_id}/flows/logo/runs"), Some(json!({ "inputs": { "Prompt": "a lighthouse" } }))).await;
+    assert!(status == StatusCode::UNPROCESSABLE_ENTITY && refused.to_string().contains("inputs"), "{status} {refused}");
     let (status, run) = call(&p, "POST", &format!("/api/network/nodes/{node_id}/flows/logo/runs"), Some(json!({ "input": { "Prompt": "a lighthouse" } }))).await;
     assert_eq!((status, &run["status"]), (StatusCode::CREATED, &json!("queued")), "{run}");
     let run_id = run["runId"].as_str().unwrap().to_string();

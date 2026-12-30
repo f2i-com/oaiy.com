@@ -11,8 +11,9 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use super::binding::{engine_way, is_same_model, lent, lent_way, look_up, set_up, Binding, Destination, Way};
+use super::binding::{engine_way, is_same_model, is_there, lent, lent_way, look_up, set_up, Binding, Destination, Way};
 use super::decision::{messages, read_reply, Action, Question, MAX_OUTPUT_TOKENS};
+use super::lanes::Turn;
 use super::money::{most_tokens, Price};
 use super::routing::shown_to_owner;
 use super::run::{shown_binding, to_app, Agent, Ended, Record, Run, Standing, Status, Usage, CHAT_STEP, SCHEMA_VERSION};
@@ -61,6 +62,7 @@ struct Call {
     attempt: u32,
     /// The models it may go to, the first choice first.
     ways: Vec<Way>,
+    binding: Binding,
     agent: Agent,
     messages: Vec<Value>,
     output: u32,
@@ -73,6 +75,17 @@ impl Call {
     /// The most tokens it can be, in and out.
     fn tokens(&self) -> (u64, u64) {
         (most_tokens(&self.messages), u64::from(self.output))
+    }
+}
+
+/// Whose turns a model's calls take, and how many it takes at once.
+fn lane_of(way: &Way) -> (&str, usize) {
+    match &way.destination {
+        Destination::Cloud { .. } => (&way.provider, CLOUD_AT_ONCE),
+        // (one computer's models share its memory, whichever program runs them)
+        place if place.is_here() => ("this computer", 1),
+        _ if way.is_oaiy() => (&way.provider, 1),
+        _ => (&way.base_url, 1),
     }
 }
 
@@ -313,6 +326,7 @@ impl Core {
             request: asked.request.clone(),
             attempt: asked.attempt,
             ways: inner.ways(session.cloud, binding),
+            binding: binding.clone(),
             agent: agent.clone(),
             messages,
             output,
@@ -366,9 +380,12 @@ impl Core {
     /// Put the question to the models it may go to, one after another, until one takes it.
     async fn ask_model(&self, ai: &AiState, call: &Call) -> Came {
         let mut passed: Vec<String> = Vec::new();
-        for (i, way) in call.ways.iter().enumerate() {
-            let last = i + 1 == call.ways.len();
-            let mut came = self.ask_one(ai, call, way, last).await;
+        let mut left: Vec<&Way> = call.ways.iter().collect();
+        while !left.is_empty() {
+            let (turn, at) = self.turn(call, &left).await;
+            let way = left.remove(at);
+            let last = left.is_empty();
+            let mut came = self.ask_one(ai, call, way, last, turn).await;
             match &mut came.what {
                 Err((code, why)) if NOT_TAKEN.contains(code) && came.ended.held == 0 && came.ended.charged == 0 => {
                     passed.push(why.clone());
@@ -389,16 +406,20 @@ impl Core {
         free("model_unavailable", "OAIY has no model for this".into())
     }
 
-    /// Put it to one model. `last` is whether there is no other after it.
-    async fn ask_one(&self, ai: &AiState, call: &Call, way: &Way, last: bool) -> Came {
-        let (lane, at_once) = match &way.destination {
-            Destination::Cloud { .. } => (way.provider.as_str(), CLOUD_AT_ONCE),
-            // (one computer's models share its memory, whichever program runs them)
-            place if place.is_here() => ("this computer", 1),
-            _ if way.is_oaiy() => (way.provider.as_str(), 1),
-            _ => (way.base_url.as_str(), 1),
-        };
-        let _turn = self.lanes.enter(lane, at_once, &call.run).await;
+    /// Wait for a turn with the first of `left`, or with whichever of those it shares its work with is free before it.
+    async fn turn(&self, call: &Call, left: &[&Way]) -> (Turn, usize) {
+        let among = self.lock().shared(&call.binding, left);
+        // (looked at in their order: of several that are free, the first is taken)
+        let waits = among.iter().map(|&i| {
+            let (lane, at_once) = lane_of(left[i]);
+            Box::pin(self.lanes.enter(lane, at_once, &call.run))
+        });
+        let (turn, at, _) = futures_util::future::select_all(waits).await;
+        (turn, among[at])
+    }
+
+    /// Put it to one model, in its `_turn`. `last` is whether there is no other after it.
+    async fn ask_one(&self, ai: &AiState, call: &Call, way: &Way, last: bool, _turn: Turn) -> Came {
         let mut sent: Option<(Way, Option<Price>, u64)> = None;
         let (told, (way, price, held)) = loop {
             let (provider, model) = match look_up(ai, way).await {
@@ -574,10 +595,20 @@ impl Core {
         };
         let mut choices = vec![json!({ "provider": engine.provider, "name": engine.provider_name, "model": model, "destination": engine.destination, "available": why.is_none(), "why": why })];
         let stored = ai.providers.lock().unwrap_or_else(|e| e.into_inner()).list();
+        let mut theirs: Vec<Way> = Vec::new();
         for p in stored.into_iter().filter(|p| p.capabilities.is_empty() || p.capabilities.contains(&crate::ai::providers::Capability::Chat)) {
             let destination = Destination::of(&p.base_url);
             let way = Way { provider: p.id, provider_name: p.name, model: p.model.unwrap_or_default(), base_url: p.base_url, destination };
-            let why = look_up(ai, &way).await.err();
+            theirs.push(way);
+        }
+        // (a program that is not running is found out here, not by the first question that goes to it)
+        let whys = futures_util::future::join_all(theirs.iter().map(|way| async {
+            look_up(ai, way).await.err().or(match way.destination.is_cloud() || is_there(&way.base_url).await {
+                true => None,
+                false => Some(format!("nothing answers at its address ({}): is it running?", way.base_url)),
+            })
+        })).await;
+        for (way, why) in theirs.into_iter().zip(whys) {
             choices.push(json!({ "provider": way.provider, "name": way.provider_name, "model": way.model, "destination": way.destination, "available": why.is_none(), "why": why }));
         }
         for l in lent() {

@@ -22,9 +22,9 @@ const office = { provider: 'oaiy-network:node1', name: 'Office PC', model: 'larg
 const way = (c: { provider: string; name: string; model: string; destination: object }) => ({ provider: c.provider, providerName: c.name, model: c.provider.startsWith('oaiy-') ? '' : c.model, destination: c.destination });
 const price = { provider: 'co', model: 'big', inputUsd: 3, outputUsd: 15, version: 1, setAtMs: 1 };
 const routes = (...everyday: (typeof engine)[]) => [
-  { work: 'everyday', own: true, models: everyday.map(way) },
-  { work: 'quick', own: false, models: everyday.map(way) },
-  { work: 'careful', own: false, models: everyday.map(way) },
+  { work: 'everyday', own: true, models: everyday.map(way), waits: false },
+  { work: 'quick', own: false, models: everyday.map(way), waits: false },
+  { work: 'careful', own: false, models: everyday.map(way), waits: false },
 ];
 const session = (more: object = {}) => ({
   id: 's1', app: { id: 'duel', name: 'Duel' }, from: { kind: 'program' }, live: true, cloud: false, createdAtMs: 1, expiresAtMs: 2, ceilingUsd: 1, spentUsd: 0.25, heldUsd: 0, uncertain: [], runs: [],
@@ -83,9 +83,9 @@ describe('OrchestrationPanel', () => {
     expect(everyday.textContent).toContain('A company. $3.00 for a million tokens in, $15.00 for a million out.');
     expect(work('Quick work').textContent).toContain('Goes to the same models as everyday work.');
     await press('Ask big earlier');
-    expect(api.setRoute).toHaveBeenCalledExactlyOnceWith('everyday', [{ provider: 'co', model: 'big' }, { provider: 'oaiy-engine', model: '' }]);
+    expect(api.setRoute).toHaveBeenCalledExactlyOnceWith('everyday', [{ provider: 'co', model: 'big' }, { provider: 'oaiy-engine', model: '' }], false);
     await press('Take big out');
-    expect(api.setRoute).toHaveBeenLastCalledWith('everyday', [{ provider: 'oaiy-engine', model: '' }]);
+    expect(api.setRoute).toHaveBeenLastCalledWith('everyday', [{ provider: 'oaiy-engine', model: '' }], false);
   });
 
   it('keeps one model for everyday work, and gives other work models of its own with a price first', async () => {
@@ -102,7 +102,7 @@ describe('OrchestrationPanel', () => {
     await put(field('Out', careful), '15');
     await press('Add', careful);
     expect(api.setPrice).toHaveBeenCalledExactlyOnceWith('co', 'bigger', { inputUsd: 3, outputUsd: 15 });
-    expect(api.setRoute).toHaveBeenCalledExactlyOnceWith('careful', [{ provider: 'co', model: 'bigger' }]);
+    expect(api.setRoute).toHaveBeenCalledExactlyOnceWith('careful', [{ provider: 'co', model: 'bigger' }], false);
     expect(button('Cancel')).toBeUndefined();
     await press('Add a model', work('Everyday work'));
     await put(field('From', work('Everyday work')), 'oaiy-engine');
@@ -119,12 +119,33 @@ describe('OrchestrationPanel', () => {
     expect(everyday.textContent).toContain('Whichever model Office PC has when a question comes, now large.');
     await press('Add', everyday);
     expect(api.setPrice).not.toHaveBeenCalled();
-    expect(api.setRoute).toHaveBeenCalledExactlyOnceWith('everyday', [{ provider: 'oaiy-engine', model: '' }, { provider: 'oaiy-network:node1', model: '' }]);
+    expect(api.setRoute).toHaveBeenCalledExactlyOnceWith('everyday', [{ provider: 'oaiy-engine', model: '' }, { provider: 'oaiy-network:node1', model: '' }], false);
     shows({ routes: routes(engine, { ...office, available: true }), choices: [engine, { ...office, available: false, why: 'Office PC does not answer' }] });
     await wait(3000);
     expect(everyday.textContent).toContain('large Office PCYour network. Costs nothing. Whichever model its engine has is used.');
     expect(everyday.textContent).toContain('Passed over now: Office PC does not answer.');
     expect(button('Change what large costs')).toBeUndefined();
+  });
+
+  it('shares work out among the owner’s computers unless they say not to', async () => {
+    shows({ routes: routes(engine, office), choices: [engine, office, company] });
+    await mount();
+    const share = () => work('Everyday work').querySelector<HTMLInputElement>('.route-share input');
+    expect(share()?.checked).toBe(true);
+    await act(async () => share()!.click());
+    expect(api.setRoute).toHaveBeenCalledExactlyOnceWith('everyday', [{ provider: 'oaiy-engine', model: '' }, { provider: 'oaiy-network:node1', model: '' }], true);
+    // A change of the order keeps it.
+    shows({ routes: routes(engine, office).map((r) => ({ ...r, waits: true })), choices: [engine, office, company] });
+    await wait(3000);
+    expect(share()?.checked).toBe(false);
+    await press('Ask large earlier');
+    expect(api.setRoute).toHaveBeenLastCalledWith('everyday', [{ provider: 'oaiy-network:node1', model: '' }, { provider: 'oaiy-engine', model: '' }], true);
+  });
+
+  it('says nothing of sharing where there is nothing to share it with', async () => {
+    shows({});
+    await mount();
+    expect(container.querySelector('.route-share')).toBeNull();
   });
 
   it('says how to pair another computer while there is none', async () => {
@@ -170,7 +191,7 @@ describe('OrchestrationPanel', () => {
     await put(field('Out', everyday), '15');
     await press('Add', everyday);
     expect(api.setPrice).toHaveBeenCalledExactlyOnceWith('anthropic', 'two', { inputUsd: 3, outputUsd: 15 });
-    expect(api.setRoute).toHaveBeenCalledExactlyOnceWith('everyday', [{ provider: 'oaiy-engine', model: '' }, { provider: 'anthropic', model: 'two' }]);
+    expect(api.setRoute).toHaveBeenCalledExactlyOnceWith('everyday', [{ provider: 'oaiy-engine', model: '' }, { provider: 'anthropic', model: 'two' }], false);
   });
 
   it('takes a typed name where a provider gives no list, and says when it is not in the one it gives', async () => {

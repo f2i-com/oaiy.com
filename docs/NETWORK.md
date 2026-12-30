@@ -82,7 +82,8 @@ models while it uses another's OAIY Voice, say.
    computer to use* (found by mDNS); where computers cannot find each other (Wi-Fi client isolation, VLANs, a
    firewall), type the address the other computer's page shows. Looking for them listens for mDNS on UDP port 5353,
    so Windows Firewall may ask to allow OAIY here too, though this computer lends nothing; refused, pairing by
-   address still works.
+   address still works. A computer that was found is paired at whichever of its addresses answers (some have several: a
+   cable and Wi-Fi, or a virtual network's that leads nowhere from here).
 3. Press **Pair**. This computer shows a six-digit code; the other's Networking page (or a prompt on whichever page
    it is on) shows the same code under *Asking to use this computer*. Approve it there only if the codes match. This
    computer then asks whether the other showed the same code: *Yes, pair* pairs them; *No* pairs nothing and the
@@ -342,7 +343,7 @@ restricted, as `/api/engines/` are):
 | `POST /api/network/nodes/:id/v1/chat/completions` | ai.use | Its language model, streamed |
 | `ANY /api/network/nodes/:id/gateway/*path` | ai.use | Its media routes, jobs and files |
 | `GET /api/network/nodes/:id/flows` | flows.read | The flows it shares |
-| `POST /api/network/nodes/:id/flows/:flow/runs` | runs.write | One run there (`{input?, timeoutMs?, wait?, key?}`) |
+| `POST /api/network/nodes/:id/flows/:flow/runs` | runs.write | One run there (`{input?, timeoutMs?, wait?, key?}`; anything else in it is refused, 422) |
 | `GET /api/network/nodes/:id/runs/:run`, `POST …/cancel` | runs.read, runs.write | A run there, as it is now; stopped |
 
 The worker (`/worker/v1/*` on its LAN port, TLS with client certificates): `health` (anyone: a name, a node id, the

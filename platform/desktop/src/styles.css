@@ -2347,6 +2347,8 @@ input.is-mono { font-family: var(--font-mono); font-size: 12px; }
 .route-head small { color: var(--faint); font-size: 12px; }
 .route-ways { display: flex; align-self: stretch; flex-direction: column; margin: 0; padding: 0; gap: 8px; list-style: none; }
 .route-ways > li { display: flex; align-items: flex-start; gap: 10px; font-size: 13px; }
+.route-share { display: flex; align-items: flex-start; gap: 8px; color: var(--muted); font-size: 13px; }
+.route-share input { flex: none; margin: 2px 0 0; }
 .route-ways > li + li { border-top: 1px solid var(--border); padding-top: 8px; }
 .route-ways > li > .banner-actions { flex: none; margin-left: auto; }
 .route-place { flex: none; min-width: 16px; color: var(--faint); font-family: var(--font-mono); font-size: 12px; line-height: 1.6; }

@@ -995,6 +995,69 @@ async fn a_paired_computers_engine_takes_questions_like_this_ones() {
     NETWORK.with(|n| *n.borrow_mut() = None);
 }
 
+/// Two agents asked at once are answered by two of the owner's computers at once, unless the owner said to wait for the
+/// first; and a company is not paid to save a wait.
+#[tokio::test]
+async fn questions_asked_at_once_are_shared_out_among_the_owners_computers() {
+    use crate::network::store::Role;
+    use crate::network::tests::{node, pair};
+    const NEAR: &str = "the-other-ones-model";
+    let slow = |model: &'static str| move |_: &Value| says(model, r#"{"action":"wait"}"#).after(Duration::from_millis(400));
+    let w = world().await;
+    let near = Model::new(NEAR, slow(NEAR)).await;
+    w.engine.answers(slow(LOCAL));
+    w.price(HOSTED, 1.0, 2.0).await;
+    let (here, other) = (node("primary-shares", Role::Primary, None).await, node("worker-shares", Role::Worker, Some(near.base.clone())).await);
+    let id = pair(&here, &other).await;
+    NETWORK.with(|n| *n.borrow_mut() = Some(here.clone()));
+    let models = json!([engine_agent(), company_agent(), { "provider": format!("oaiy-network:{id}") }]);
+    assert_eq!(order(&w, "everyday", models.clone()).await.0, 204);
+    let ask = w.asks(json!({
+        "schemaVersion": 1, "app": { "id": "duel", "name": "Duel" }, "purpose": "Two models play each other.",
+        "agents": [{ "id": "red" }, { "id": "blue" }, { "id": "home", "wants": { "where": "local" } }, { "id": "den", "wants": { "where": "local" } }],
+    })).await;
+    assert_eq!(w.owner("POST", &format!("/api/ai/orchestration/requests/{ask}/approve"), approval(json!({}), true, 1.0)).await.0, 204);
+    let (_, said) = send(&w.app, "GET", &format!("/api/orchestration/requests/{ask}"), None, Some(PAGE), Value::Null).await;
+    let app = Client { app: w.app.clone(), token: said["token"].as_str().unwrap().into(), origin: Some(PAGE) };
+    let run = app.open(json!({ "requestId": "game-1", "appId": "duel", "schemaVersion": 1, "agents": [{ "id": "red" }, { "id": "blue" }, { "id": "home" }, { "id": "den" }] })).await;
+    let both = |step: &'static str, agents: [&'static str; 2]| {
+        let (app, run) = (app.clone(), run.clone());
+        async move {
+            let began = std::time::Instant::now();
+            let (a, b) = tokio::join!(app.decide(&run, question(step, agents[0], 0)), app.decide(&run, question(step, agents[1], 0)));
+            let mut by = [a, b].map(|(_, d)| d["model"]["answered"].as_str().unwrap_or("nobody").to_string());
+            by.sort();
+            (by, began.elapsed())
+        }
+    };
+    let (by, took) = both("one", ["red", "blue"]).await;
+    assert_eq!(by, [LOCAL, NEAR]);
+    assert!(took < Duration::from_millis(750), "both at once: {took:?}");
+    // Two that must stay here wait for this computer.
+    let (by, _) = both("two", ["home", "den"]).await;
+    assert_eq!(by, [LOCAL, LOCAL]);
+    // The owner would rather wait for the first.
+    let (status, said) = w.owner("POST", "/api/ai/orchestration/routes", json!({ "work": "everyday", "models": models, "waits": true })).await;
+    assert_eq!(status, 204, "{said}");
+    let (by, _) = both("three", ["red", "blue"]).await;
+    assert_eq!((by, w.cloud.count()), ([LOCAL.to_string(), LOCAL.to_string()], 0));
+    let (_, all) = w.owner("GET", "/api/ai/orchestration", Value::Null).await;
+    assert_eq!((&all["routes"][0]["waits"], w.core.overview(&w.ai)["routes"] == w.restarted().1.overview(&w.ai)["routes"]), (&json!(true), true));
+    NETWORK.with(|n| *n.borrow_mut() = None);
+}
+
+/// A program of the owner's that is not running is said to be, before any question goes to it.
+#[tokio::test]
+async fn a_server_that_is_not_running_is_no_choice() {
+    let w = world().await;
+    let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    w.ai.providers.lock().unwrap().upsert(serde_json::from_value(json!({ "id": "mine", "name": "My server", "baseUrl": format!("http://{gone}"), "allowLocal": true, "model": "mine" })).unwrap()).unwrap();
+    let (_, all) = w.owner("GET", "/api/ai/orchestration?choices=true", Value::Null).await;
+    let of = |id: &str| all["choices"].as_array().unwrap().iter().find(|c| c["provider"] == id).cloned().unwrap();
+    assert_eq!((&of("mine")["available"], &of("company")["available"]), (&json!(false), &json!(true)), "{all}");
+    assert!(of("mine")["why"].as_str().unwrap().contains("is it running?"), "{all}");
+}
+
 #[tokio::test]
 async fn an_order_never_reaches_past_what_the_app_was_approved_for() {
     let w = world().await;

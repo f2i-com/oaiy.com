@@ -2,6 +2,8 @@
 //! must stay on this computer. OAIY has an order of models for each kind of work, kept by its owner, and sends a question
 //! to the first in it that can take it: one that is switched off, cannot be reached, is taken by a call, or costs more than
 //! is left is passed over. The owner may change the order at any time, and may fix one agent of an app to one model.
+//! While the first is answering another question, the next of the owner's own computers that is free takes this one, unless
+//! they said to wait: two agents asked at once are answered by two computers.
 //!
 //! An order never reaches past what an app was approved for: a company's model is passed over for an app that was not let
 //! out of this house, and anything that is not on this computer for an agent that must stay on it.
@@ -39,6 +41,9 @@ const ALL: [Work; 3] = [Work::Everyday, Work::Quick, Work::Careful];
 pub(super) struct Order {
     work: Work,
     ways: Vec<Way>,
+    /// Whether a question waits for its first choice while another of these computers is free.
+    #[serde(default)]
+    waits: bool,
 }
 
 /// A model, as the owner's page names it. An OAIY's engine answers with whichever it has: its name is not looked at.
@@ -56,6 +61,8 @@ pub(super) struct OrderBody {
     work: Work,
     /// None: everyday work goes to the engine again, and the others go the way everyday work does.
     models: Vec<Given>,
+    #[serde(default)]
+    waits: bool,
 }
 
 /// How an app's agents are routed: the ones fixed to a model of their own, and whether a company's may be asked at all.
@@ -74,9 +81,20 @@ fn missing_price(model: &str) -> Refusal {
 
 impl Inner {
     /// The order for `work`: its own, else everyday work's, else the engine alone.
-    fn order(&self, work: Work) -> Vec<Way> {
-        let own = |work| self.routes.iter().find(|o| o.work == work && !o.ways.is_empty()).map(|o| o.ways.clone());
-        own(work).or_else(|| own(Work::Everyday)).unwrap_or_else(|| vec![engine_way()])
+    fn order(&self, work: Work) -> Order {
+        let own = |work| self.routes.iter().find(|o| o.work == work && !o.ways.is_empty()).cloned();
+        own(work).or_else(|| own(Work::Everyday)).unwrap_or_else(|| Order { work, ways: vec![engine_way()], waits: false })
+    }
+
+    /// Which of `ways` a question to `agent` may be shared out among: where the first is on one of the owner's computers, all
+    /// that are and cost nothing. A company's model is not asked to save a wait.
+    pub(super) fn shared(&self, agent: &Binding, ways: &[&Way]) -> Vec<usize> {
+        let costs_nothing = |w: &Way| w.is_oaiy() || self.price(&w.provider, &w.base_url, &w.model).is_some_and(Price::is_free);
+        let own = |w: &Way| !w.destination.is_cloud() && costs_nothing(w);
+        match agent.pinned.is_none() && ways.first().is_some_and(|w| own(w)) && !self.order(agent.work).waits {
+            true => (0..ways.len()).filter(|&i| own(ways[i])).collect(),
+            false => vec![0],
+        }
     }
 
     /// The models a question to `agent` may go to, the first choice first. `cloud` is whether its app may be sent out to a
@@ -84,7 +102,7 @@ impl Inner {
     pub(super) fn ways(&self, cloud: bool, agent: &Binding) -> Vec<Way> {
         match &agent.pinned {
             Some(way) => vec![way.clone()],
-            None => self.order(agent.work).into_iter().filter(|w| match agent.local {
+            None => self.order(agent.work).ways.into_iter().filter(|w| match agent.local {
                 true => w.destination.is_here(),
                 false => cloud || !w.destination.is_cloud(),
             }).collect(),
@@ -108,9 +126,10 @@ impl Inner {
     }
 
     pub(super) fn orders(&self) -> Vec<Value> {
-        ALL.iter().map(|&work| json!({
-            "work": work, "own": self.routes.iter().any(|o| o.work == work && !o.ways.is_empty()), "models": self.order(work),
-        })).collect()
+        ALL.iter().map(|&work| {
+            let order = self.order(work);
+            json!({ "work": work, "own": self.routes.iter().any(|o| o.work == work && !o.ways.is_empty()), "models": order.ways, "waits": order.waits })
+        }).collect()
     }
 }
 
@@ -132,7 +151,7 @@ impl Core {
         let mut inner = self.lock();
         let before = inner.routes.clone();
         inner.routes.retain(|o| o.work != body.work);
-        inner.routes.push(Order { work: body.work, ways });
+        inner.routes.push(Order { work: body.work, ways, waits: body.waits });
         self.save(super::ROUTES_FILE, &inner.routes).map_err(|e| {
             inner.routes = before;
             Refusal::not_kept(e)

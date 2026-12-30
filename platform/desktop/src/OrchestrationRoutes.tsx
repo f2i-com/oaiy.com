@@ -4,7 +4,7 @@ import { orchestration, type AgentWork, type ModelPrice, type ModelWay } from '.
 import OrchestrationAdd from './OrchestrationAdd';
 import type { Orchestrating } from './OrchestrationPanel';
 import { PriceFields, usePriceDraft } from './PriceFields';
-import { ENGINE, WORK, isOaiy, keyOf, placeName, priceOf, priceWords, wayName } from './orchestrationWords';
+import { ENGINE, WORK, canShare, isOaiy, keyOf, placeName, priceOf, priceWords, wayName } from './orchestrationWords';
 
 /** Which model does which work: the order OAIY goes by, and what each model costs. */
 
@@ -16,8 +16,8 @@ type Props = Orchestrating & {
 
 export default function OrchestrationRoutes({ all, busy, act, refresh, onOpenNetwork }: Props) {
   const [adding, setAdding] = useState<AgentWork | null>(null);
-  const save = (work: AgentWork, ways: { provider: string; model: string }[], done: string) =>
-    act(() => orchestration.setRoute(work, ways.map(({ provider, model }) => ({ provider, model }))), done);
+  const save = (work: AgentWork, ways: { provider: string; model: string }[], waits: boolean, done: string) =>
+    act(() => orchestration.setRoute(work, ways.map(({ provider, model }) => ({ provider, model })), waits), done);
 
   return (
     <section className="service-section">
@@ -33,6 +33,7 @@ export default function OrchestrationRoutes({ all, busy, act, refresh, onOpenNet
         {WORK.map(({ id, name, what }) => {
           const route = all.routes.find((r) => r.work === id);
           const ways = route?.models ?? [];
+          const waits = route?.waits ?? false;
           const follows = id !== 'everyday' && !route?.own;
           return (
             <li key={id} className="route" aria-label={name}>
@@ -52,13 +53,26 @@ export default function OrchestrationRoutes({ all, busy, act, refresh, onOpenNet
                       busy={busy}
                       act={act}
                       place={i}
-                      onUp={i > 0 ? () => void save(id, [...ways.slice(0, i - 1), way, ways[i - 1], ...ways.slice(i + 1)], `${wayName(way, all.choices ?? [])} moved up`) : undefined}
+                      onUp={i > 0 ? () => void save(id, [...ways.slice(0, i - 1), way, ways[i - 1], ...ways.slice(i + 1)], waits, `${wayName(way, all.choices ?? [])} moved up`) : undefined}
                       onRemove={
-                        id !== 'everyday' || ways.length > 1 ? () => void save(id, ways.filter((_, at) => at !== i), `${wayName(way, all.choices ?? [])} taken out of ${name.toLowerCase()}`) : undefined
+                        id !== 'everyday' || ways.length > 1 ? () => void save(id, ways.filter((_, at) => at !== i), waits, `${wayName(way, all.choices ?? [])} taken out of ${name.toLowerCase()}`) : undefined
                       }
                     />
                   ))}
                 </ol>
+              )}
+              {!follows && canShare(ways, all.prices) && (
+                <label className="route-share">
+                  <input
+                    type="checkbox"
+                    checked={!waits}
+                    disabled={busy}
+                    onChange={(e) => void save(id, ways, !e.target.checked, e.target.checked ? `${name} is shared out` : `${name} waits for its first model`)}
+                  />
+                  <span>
+                    Share it out: while one of your computers is answering, the next free one takes the question
+                  </span>
+                </label>
               )}
               {adding === id ? (
                 <OrchestrationAdd
@@ -71,7 +85,7 @@ export default function OrchestrationRoutes({ all, busy, act, refresh, onOpenNet
                   onAdd={async (way, price) => {
                     const added = await act(async () => {
                       if (price) await orchestration.setPrice(way.provider, way.model, price);
-                      await orchestration.setRoute(id, [...(follows ? [] : ways), way].map(({ provider, model }) => ({ provider, model })));
+                      await orchestration.setRoute(id, [...(follows ? [] : ways), way].map(({ provider, model }) => ({ provider, model })), !follows && waits);
                     }, `${wayName(way, all.choices ?? [])} added to ${name.toLowerCase()}`);
                     if (added) setAdding(null);
                   }}

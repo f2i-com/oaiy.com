@@ -15,6 +15,8 @@ use crate::network::{chat_told_by, lent_models, Lent, Network};
 pub(super) const LENT: &str = "oaiy-network:";
 /// How long a provider's list of models is waited for.
 const LIST_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a program on this computer or its network has to take a connection.
+const LOOK_WAIT: std::time::Duration = std::time::Duration::from_millis(800);
 
 /// Where what an agent is told goes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,6 +243,12 @@ async fn offers(provider: &AiProvider, model: &str) -> Result<(), String> {
         true => Ok(()),
         false => Err(format!("{} has no model {model} in its list", provider.name)),
     }
+}
+
+/// Whether a program listens at `base_url`, on this computer or its network. Nothing is asked of it.
+pub(super) async fn is_there(base_url: &str) -> bool {
+    let Some((host, port)) = reqwest::Url::parse(base_url).ok().and_then(|u| Some((u.host_str()?.trim_matches(['[', ']']).to_string(), u.port_or_known_default()?))) else { return true };
+    matches!(tokio::time::timeout(LOOK_WAIT, tokio::net::TcpStream::connect((host, port))).await, Ok(Ok(_)))
 }
 
 /// Whether `listed` stands for `model`, however the provider writes it: with who made it in front, with a date or a tag,

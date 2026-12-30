@@ -131,7 +131,10 @@ done when the plugin's `setup.status` says so (the wizard asks every few seconds
    image (`extra/setup_nvcc_osx.sh`'s: about 2 GB from Ubuntu's and NVIDIA's servers), puts its shim in `~/.local/bin`
    as `nvcc` and `nvdisasm` (a program of the person's own there is left alone), and asks nvcc its version. The card's
    server looks for nvcc on its PATH, then in `~/.local/bin`, with Docker's folders on the shim's PATH
-   (`webgpu_server.nvcc`: OAIY starts it with a short PATH); a compile with Docker not running says to start it. The
+   (`webgpu_server.nvcc`: OAIY starts it with a short PATH). Where Docker is not running, the server starts Docker
+   Desktop itself, with no window, and waits up to two minutes (0.2.2): after a restart of the Mac nothing else had, and
+   a model with one new kernel did not run until its person did. Checked on 31 December 2026: Docker stopped, a new
+   kernel compiled after 3.6 s, and the next in 0.2 s. The
    plugin's shim is tinygrad's with two changes: one call at a time starts its container (calls in parallel each
    started one, and all but one failed on its name), and the container lives half an hour, where tinygrad's 5 minutes
    ended a pack's compiles halfway, every call at once.
