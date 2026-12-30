@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use super::binding::{engine_way, is_same_model, is_there, lent, lent_way, look_up, set_up, Binding, Destination, Way};
+use super::binding::{computer_at, engine_way, is_same_model, is_there, lent, lent_way, look_up, set_up, Binding, Destination, Way, HERE};
 use super::decision::{messages, read_reply, Action, Question, MAX_OUTPUT_TOKENS};
 use super::lanes::Turn;
 use super::money::{most_tokens, Price};
@@ -79,13 +79,12 @@ impl Call {
 }
 
 /// Whose turns a model's calls take, and how many it takes at once.
-fn lane_of(way: &Way) -> (&str, usize) {
+pub(super) fn lane_of(way: &Way) -> (String, usize) {
     match &way.destination {
-        Destination::Cloud { .. } => (&way.provider, CLOUD_AT_ONCE),
-        // (one computer's models share its memory, whichever program runs them)
-        place if place.is_here() => ("this computer", 1),
-        _ if way.is_oaiy() => (&way.provider, 1),
-        _ => (&way.base_url, 1),
+        Destination::Cloud { .. } => (way.provider.clone(), CLOUD_AT_ONCE),
+        place if place.is_here() => (HERE.into(), 1),
+        _ if way.is_oaiy() => (way.provider.clone(), 1),
+        _ => (computer_at(&way.base_url), 1),
     }
 }
 
@@ -352,8 +351,7 @@ impl Core {
         let began = Instant::now();
         let came = tokio::time::timeout_at(call.until.into(), self.ask_model(ai, &call)).await;
         let mut came = came.unwrap_or_else(|_| {
-            let held = self.lock().runs.get(&call.run).and_then(|r| r.decision(&call.request)).filter(|d| d.status == Status::Running).map_or(0, |d| d.held);
-            Came { what: Err(("timeout", "it was not answered in time".into())), ended: Ended { held, ..Ended::default() } }
+            Came { what: Err(("timeout", "it was not answered in time".into())), ended: Ended { held: self.held_by(&call), ..Ended::default() } }
         });
         came.ended.latency_ms = began.elapsed().as_millis() as u64;
         let request = call.request.clone();
@@ -377,6 +375,11 @@ impl Core {
         self.changed.notify_waiters();
     }
 
+    /// What the question of `call` holds of the money while a model has it.
+    fn held_by(&self, call: &Call) -> u64 {
+        self.lock().runs.get(&call.run).and_then(|r| r.decision(&call.request)).filter(|d| d.status == Status::Running).map_or(0, |d| d.held)
+    }
+
     /// Put the question to the models it may go to, one after another, until one takes it.
     async fn ask_model(&self, ai: &AiState, call: &Call) -> Came {
         let mut passed: Vec<String> = Vec::new();
@@ -385,7 +388,15 @@ impl Core {
             let (turn, at) = self.turn(call, &left).await;
             let way = left.remove(at);
             let last = left.is_empty();
-            let mut came = self.ask_one(ai, call, way, last, turn).await;
+            let asked = self.ask_one(ai, call, way, last, turn);
+            let mut came = match at {
+                0 => asked.await,
+                // (shared out, to one that costs nothing: a slow computer gives it back while the first can still answer)
+                _ => {
+                    let half = call.until.saturating_duration_since(Instant::now()) / 2;
+                    tokio::time::timeout(half, asked).await.unwrap_or_else(|_| Came { what: Err(("busy", format!("{} took too long", way.provider_name))), ended: Ended { held: self.held_by(call), ..Ended::default() } })
+                }
+            };
             match &mut came.what {
                 Err((code, why)) if NOT_TAKEN.contains(code) && came.ended.held == 0 && came.ended.charged == 0 => {
                     passed.push(why.clone());
@@ -412,7 +423,7 @@ impl Core {
         // (looked at in their order: of several that are free, the first is taken)
         let waits = among.iter().map(|&i| {
             let (lane, at_once) = lane_of(left[i]);
-            Box::pin(self.lanes.enter(lane, at_once, &call.run))
+            Box::pin(async move { self.lanes.enter(&lane, at_once, &call.run).await })
         });
         let (turn, at, _) = futures_util::future::select_all(waits).await;
         (turn, among[at])
@@ -603,10 +614,13 @@ impl Core {
         }
         // (a program that is not running is found out here, not by the first question that goes to it)
         let whys = futures_util::future::join_all(theirs.iter().map(|way| async {
-            look_up(ai, way).await.err().or(match way.destination.is_cloud() || is_there(&way.base_url).await {
+            if let Err(why) = look_up(ai, way).await {
+                return Some(why);
+            }
+            match way.destination.is_cloud() || is_there(&way.base_url).await {
                 true => None,
                 false => Some(format!("nothing answers at its address ({}): is it running?", way.base_url)),
-            })
+            }
         })).await;
         for (way, why) in theirs.into_iter().zip(whys) {
             choices.push(json!({ "provider": way.provider, "name": way.provider_name, "model": way.model, "destination": way.destination, "available": why.is_none(), "why": why }));

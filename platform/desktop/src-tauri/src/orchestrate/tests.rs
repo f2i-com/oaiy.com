@@ -1033,6 +1033,13 @@ async fn questions_asked_at_once_are_shared_out_among_the_owners_computers() {
     let (by, took) = both("one", ["red", "blue"]).await;
     assert_eq!(by, [LOCAL, NEAR]);
     assert!(took < Duration::from_millis(750), "both at once: {took:?}");
+    // The other one is slow this time: it gives the question back while there is time for the first to answer it.
+    near.answers(move |_: &Value| says(NEAR, r#"{"action":"wait"}"#).after(Duration::from_secs(20)));
+    let short = |agent| with(question("slow", agent, 0), json!({ "timeoutSeconds": 4 }));
+    let (a, b) = tokio::join!(app.decide(&run, short("red")), app.decide(&run, short("blue")));
+    assert_eq!([&a.1["model"]["answered"], &b.1["model"]["answered"]], [&json!(LOCAL), &json!(LOCAL)], "{} {}", a.1, b.1);
+    let (_, seen) = w.owner("GET", &format!("/api/ai/orchestration/runs/{run}"), Value::Null).await;
+    assert_eq!(seen.to_string().matches("took too long").count(), 1, "{seen}");
     // Two that must stay here wait for this computer.
     let (by, _) = both("two", ["home", "den"]).await;
     assert_eq!(by, [LOCAL, LOCAL]);
@@ -1056,6 +1063,29 @@ async fn a_server_that_is_not_running_is_no_choice() {
     let of = |id: &str| all["choices"].as_array().unwrap().iter().find(|c| c["provider"] == id).cloned().unwrap();
     assert_eq!((&of("mine")["available"], &of("company")["available"]), (&json!(false), &json!(true)), "{all}");
     assert!(of("mine")["why"].as_str().unwrap().contains("is it running?"), "{all}");
+}
+
+/// `localhost` has two addresses, and a program such as Ollama listens at the second alone.
+#[tokio::test]
+async fn a_server_is_found_at_whichever_address_of_its_name_it_listens() {
+    let there = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    assert!(super::binding::is_there(&format!("http://localhost:{}/v1", there.local_addr().unwrap().port())).await);
+}
+
+/// One computer's models share its memory, whichever program runs them: they take turns.
+#[tokio::test]
+async fn what_runs_on_one_computer_takes_turns() {
+    use crate::network::store::Role;
+    use crate::network::tests::{node, pair};
+    let at = |base: &str| super::work::lane_of(&super::binding::Way { provider: "mine".into(), provider_name: "Mine".into(), model: "m".into(), base_url: base.into(), destination: super::binding::Destination::Network { host: "x".into() } }).0;
+    assert_eq!(at("http://192.168.77.5:11434/v1"), at("http://192.168.77.5:1234/v1"));
+    assert_ne!(at("http://192.168.77.5:11434/v1"), at("http://192.168.77.6:11434/v1"));
+    // This computer by its address on the network, and (as these two "computers" are one) a paired one by its own.
+    assert_eq!(at("http://127.0.0.1:11434/v1"), "this computer");
+    let (here, other) = (node("primary-turns", Role::Primary, None).await, node("worker-turns", Role::Worker, None).await);
+    let id = pair(&here, &other).await;
+    NETWORK.with(|n| *n.borrow_mut() = Some(here));
+    assert_eq!(at("http://127.0.0.1:11434/v1"), format!("oaiy-network:{id}"));
 }
 
 #[tokio::test]

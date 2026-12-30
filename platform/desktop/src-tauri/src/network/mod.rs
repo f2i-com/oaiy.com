@@ -34,7 +34,7 @@ use serde_json::{json, Value};
 use self::identity::Identity;
 use self::store::{Peers, Role, Settings};
 
-pub(crate) use primary::{chat_told_by, lent_models, Lent};
+pub(crate) use primary::{chat_told_by, lent_models, worker_at, Lent};
 pub use primary::{apply_defaults, chat_on_worker, choose_default, default_chat_entry, remote_services, router, service_target, ServiceTarget};
 
 /// The protocol a worker and a primary speak (`/worker/v1`).
@@ -614,6 +614,11 @@ fn bind_address(settings: &Settings) -> Result<std::net::SocketAddr, String> {
 /// This computer's LAN addresses, as `ip:port` (what a primary is told to type where discovery is blocked): its
 /// adapters that are up (Windows lists those that are down, or not there, with their last address too), the one its
 /// default route leaves by first, where the system says which.
+/// Whether `ip` is one of this computer's own.
+pub(crate) fn is_own(ip: std::net::IpAddr) -> bool {
+    if_addrs::get_if_addrs().unwrap_or_default().iter().any(|i| i.ip() == ip)
+}
+
 fn lan_addresses(port: u16) -> Vec<String> {
     let adapters: Vec<Adapter> = if_addrs::get_if_addrs().unwrap_or_default().iter().map(|i| Adapter { ip: i.ip(), up: i.is_oper_up(), point_to_point: i.is_p2p() }).collect();
     offered(&adapters, default_route_address())

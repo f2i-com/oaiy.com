@@ -18,6 +18,9 @@ const LIST_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long a program on this computer or its network has to take a connection.
 const LOOK_WAIT: std::time::Duration = std::time::Duration::from_millis(800);
 
+/// This computer, as its turns are named.
+pub(super) const HERE: &str = "this computer";
+
 /// Where what an agent is told goes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -248,7 +251,28 @@ async fn offers(provider: &AiProvider, model: &str) -> Result<(), String> {
 /// Whether a program listens at `base_url`, on this computer or its network. Nothing is asked of it.
 pub(super) async fn is_there(base_url: &str) -> bool {
     let Some((host, port)) = reqwest::Url::parse(base_url).ok().and_then(|u| Some((u.host_str()?.trim_matches(['[', ']']).to_string(), u.port_or_known_default()?))) else { return true };
-    matches!(tokio::time::timeout(LOOK_WAIT, tokio::net::TcpStream::connect((host, port))).await, Ok(Ok(_)))
+    // (every address of a name at once: `localhost` is ::1 first, which Windows takes two seconds to find nobody at)
+    let look = async {
+        let all: Vec<_> = tokio::net::lookup_host((host, port)).await.ok()?.map(|at| Box::pin(tokio::net::TcpStream::connect(at))).collect();
+        match all.is_empty() {
+            true => None,
+            false => futures_util::future::select_ok(all).await.ok(),
+        }
+    };
+    matches!(tokio::time::timeout(LOOK_WAIT, look).await, Ok(Some(_)))
+}
+
+/// Which computer of the owner's network runs what is at `base_url`, as its turns are named: this one, a paired one, or
+/// another by its address. One computer's models share its memory, whichever program runs them.
+pub(super) fn computer_at(base_url: &str) -> String {
+    let host = reqwest::Url::parse(base_url).ok().and_then(|u| Some(u.host_str()?.trim_matches(['[', ']']).to_string())).unwrap_or_else(|| base_url.to_string());
+    let Ok(ip) = host.parse::<std::net::IpAddr>() else { return host };
+    let paired = network().and_then(|net| crate::network::worker_at(&net, ip));
+    match paired {
+        Some(node) => format!("{LENT}{node}"),
+        None if crate::network::is_own(ip) => HERE.into(),
+        None => host,
+    }
 }
 
 /// Whether `listed` stands for `model`, however the provider writes it: with who made it in front, with a date or a tag,

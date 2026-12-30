@@ -1080,6 +1080,12 @@ pub(crate) fn lent_models(net: &Network) -> Vec<Lent> {
     workers.into_iter().map(lent).collect()
 }
 
+/// The paired worker at `ip`, by its node id.
+pub(crate) fn worker_at(net: &Network, ip: std::net::IpAddr) -> Option<String> {
+    let at = |p: &&Peer| p.role == Role::Worker && p.address.parse::<std::net::SocketAddr>().is_ok_and(|a| a.ip() == ip);
+    net.inner().peers().list().iter().find(at).map(|p| p.node_id.clone())
+}
+
 /// Put a chat to a paired worker's language model and wait for the whole answer, saying how a failure stands
 /// (`ai::gateway::chat_told`, for a worker). Dropping the future drops the request.
 pub(crate) async fn chat_told_by(net: &Network, node_id: &str, body: &Value, most: u64) -> Result<Told, ChatFailure> {

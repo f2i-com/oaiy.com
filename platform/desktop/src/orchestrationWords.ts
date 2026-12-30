@@ -100,7 +100,7 @@ export function canShare(models: ModelWay[], prices: ModelPrice[]): boolean {
     const price = priceOf(prices, w.provider, w.model);
     return w.destination.kind !== 'cloud' && (isOaiy(w.provider) || (price !== undefined && !price.inputUsd && !price.outputUsd));
   };
-  const computer = (w: ModelWay) => (isHere(w.destination) ? 'here' : isOaiy(w.provider) ? w.provider : w.destination.kind !== 'engine' && w.destination.host);
+  const computer = (w: ModelWay) => (isHere(w.destination) ? 'here' : isOaiy(w.provider) ? w.provider : w.destination.kind !== 'engine' && w.destination.host.replace(/:\d+$/, ''));
   return models.length > 1 && free(models[0]) && new Set(models.filter(free).map(computer)).size > 1;
 }
 
