@@ -350,6 +350,19 @@ export class Desktop {
     return { recorded: result.recorded === true, id: typeof result.id === 'string' ? result.id : '', notified: result.notified === true };
   }
 
+  /**
+   * The model `call.started` offered (`converse`), which hears and speaks itself, is to hold the call as this has it. Resolves once
+   * it does; refused (a DesktopError) when it is not ready in time, and the call is then answered as any other.
+   */
+  async converse(callId: string, brief: { instructions: string; tools: unknown[] }, signal?: AbortSignal): Promise<void> {
+    await this.voice(callId, 'converse', brief, signal);
+  }
+
+  /** For the model that holds the call: what the tools it called gave (`call.tool`), and what it is to know. */
+  async told(callId: string, results: Array<{ id: string; content: string }>, notes: string[], signal?: AbortSignal): Promise<void> {
+    await this.voice(callId, 'told', { results, notes }, signal);
+  }
+
   /** Say goodbye, then hang up. */
   async finishCall(callId: string, goodbye: string, signal?: AbortSignal): Promise<{ ok: boolean; output: unknown }> {
     const result = await this.voice(callId, 'finish', { goodbye }, signal);

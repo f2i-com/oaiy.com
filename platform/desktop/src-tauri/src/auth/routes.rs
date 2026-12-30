@@ -451,6 +451,7 @@ pub static ROUTES: &[Route] = &[
     scope(Verb::Get, "/api/voice/voices", "calls.read"),
     scope(Verb::Get, "/api/voice/settings", "calls.read"),
     scope(Verb::Get, "/api/voice/lightweight", "calls.read"),
+    scope(Verb::Get, "/api/voice/speaker", "calls.read"),
     // The receptionist's transfers and messages (`ring/routes.rs`, `messages/routes.rs`) were built after the
     // design counted its routes, before the access model merged: four of these rows are the ones the design
     // reserved (`since: 2`, no route yet) and are now `since: 1`, since the routes exist and the guard that has
@@ -497,6 +498,9 @@ pub static ROUTES: &[Route] = &[
     scope(Verb::Put, "/api/voice/lightweight/:name", "calls.write"),
     scope(Verb::Delete, "/api/voice/lightweight/:name", "calls.write"),
     scope(Verb::Post, "/api/voice/calls/:id/message", "calls.write"),
+    // (the app's part of a call that a model which hears and speaks itself holds)
+    scope(Verb::Post, "/api/voice/calls/:id/converse", "calls.write"),
+    scope(Verb::Post, "/api/voice/calls/:id/told", "calls.write"),
     // calls.manage
     scope(Verb::Patch, "/api/messages/:id", "calls.manage"),
     scope(Verb::Delete, "/api/messages/:id", "calls.manage"),
@@ -506,6 +510,7 @@ pub static ROUTES: &[Route] = &[
     // Which local voice process handles calls belongs to the owner. The
     // Agent's calls.write permission alone cannot switch engines.
     scope(Verb::Put, "/api/voice/backend", "calls.settings"),
+    scope(Verb::Put, "/api/voice/speaker", "calls.settings"),
     scope(Verb::Get, "/api/ring/settings", "calls.settings"),
     scope(Verb::Put, "/api/ring/settings", "calls.settings"),
     // calendar.read
@@ -1165,12 +1170,12 @@ mod tests {
         // seven of the receptionist's transfers and messages).
         assert_eq!(
             want.len(),
-            161 + 41 + 60 - 1 + 4 + 7 + 8 + 3 + 6 + 1 + 19 + 1 + 4,
+            161 + 41 + 60 - 1 + 4 + 7 + 8 + 3 + 6 + 1 + 19 + 1 + 4 + 4,
             "the rows of the design and its documented differences"
         );
         assert_eq!(
-            added, 53,
-            "the routes added since the appendix include the local voice backend choice and the lightweight voices"
+            added, 57,
+            "the routes added since the appendix include the local voice backend choice, the lightweight voices and the model that holds calls itself"
         );
         // Four rows the appendix reserves were built (the messages and the ring's settings): the scope is the
         // design's and the `since` is 1, since the routes exist.

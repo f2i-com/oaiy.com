@@ -1,0 +1,86 @@
+# MiniCPM-o 5.5: a model that hears and speaks itself
+
+OpenBMB's [MiniCPM-o 5.5](https://huggingface.co/openbmb/MiniCPM-o-5_5-gguf) (Apache-2.0) takes sound in and gives sound
+out. It hears the caller second by second, decides when it is its turn, and speaks in a voice of its own, with no
+speech recognition or text-to-speech in between. OAIY can have it answer phone calls in place of the Agent's model and
+OAIY Voice. It is optional: calls work as before until you choose it.
+
+| Part | File | What it does |
+| --- | --- | --- |
+| Language model | `MiniCPM-o-5_5-Q4_K_M.gguf`, 21.2 GB | Qwen3.5-family mixture of experts (`qwen35moe`, 35B with 3B active). It also chats in text, like any other model |
+| Ears | `audio/MiniCPM-o-5_5-audio-F16.gguf` | A streaming Whisper-family encoder: each second of sound as a few rows for the language model |
+| Speech decoder | `tts/MiniCPM-o-5_5-tts-F16.gguf` | The language model's words and thoughts to 25 audio codes a second |
+| Voice | `token2wav-gguf/` | The codes to 24 kHz sound |
+
+It has one voice, speaks English and Chinese, and needs a **32 GB graphics card** for calls (about 26 GB with everything
+loaded). It stays loaded while it is chosen, so other models that need the same card wait or do not fit.
+
+**It streams both ways.** The caller's sound goes in a second at a time for as long as the call lasts, also while the model
+speaks, and its own sound comes out as it is made, before the sentence is finished. It can call a tool while it speaks. It
+decides once a second, so an answer begins about a second after the caller stops. It hears the
+caller while it speaks, and decides itself whether to stop.
+
+## Set it up
+
+1. **Engines → Get models → Chat → MiniCPM-o 5.5** (23.6 GB). With the files already on your computer, add the
+   `MiniCPM-o-5_5-Q4_K_M.gguf` instead: its other parts are found in the folders beside it, as OpenBMB lays them out.
+2. **Hours & Services → How the phone sounds → Who talks to callers**: choose it. It loads at once and answers from the next call.
+3. To go back, choose **OAIY Voice** there.
+
+## On a call
+
+- The model hears the call itself. It gets what your Agent would: your instructions for calls, the front desk's brief, what
+  is known about the caller, and the call's tools (booking requests, business lookups, reaching the owner, messages,
+  ending the call). Your Agent page runs those tools, with the same checks and your own flows before or in place of them.
+- OAIY Voice still writes down what the caller says, for the record and for the checks a booking goes through. So keep it
+  installed; a Low VRAM engine is enough.
+- **OAIY Voice and your Agent take over** when the model is not loaded, does not take the call within five seconds, falls more than six
+  seconds behind, or stops. The call goes on, in the other voice.
+- A model that is not loaded is never loaded during a call: it is loaded once the call is over, for the next one.
+- Two things stay as strict as before. It cannot tell a caller they are being put through before the owner has accepted (that is cut
+  before it is heard, and a true line said instead). And a desk that books on the call (FormLogic Dog Walking and
+  Appointments) is always answered by your Agent, because each line there is checked before it is said.
+- Voice effects such as `[laugh]`, your voice clips and the Low VRAM voices do not apply to it.
+
+How the desktop and the page share such a call is in [Phone calls](CALLS.md#a-model-that-talks-to-the-caller-itself).
+
+## For programs: `/v1/omni/sessions`
+
+A live conversation on the engines' gateway. One at a time: while it goes on, other requests to that model are answered
+503.
+
+`POST /v1/omni/sessions` with `{model, instructions, tools, temperature, seed, speak_over}` (`tools` in OpenAI's
+form) answers with one stream of server-sent events, each a JSON object with a `type`. Closing the stream ends the
+conversation.
+
+| Event | |
+| --- | --- |
+| `session` | `{id, model, context_length, input, output, ends_after_seconds}`: the formats of the sound both ways |
+| `opened` | The instructions are read; it listens |
+| `listening`, `speaking` | What it chose for the second just heard (`sure`: how sure it was) |
+| `text`, `audio` | What it says: its words, and base64 PCM16 at 24 kHz |
+| `line` | A line of yours (`say`) begins |
+| `turn_end` | It has finished (`hushed`: it was told to stop) |
+| `tool_call` | `{id, name, arguments}`; answer with `results`. `tool_call_unread`: one that could not be read (it is told) |
+| `done` | A second is dealt with: `{seconds, tokens}` |
+| `error` | It is over, and why |
+
+`POST /v1/omni/sessions/{id}/units` gives it the next second: `{audio, results, notes, say, hush}`. `audio` is up to a
+second of base64 PCM16 at 16 kHz; `results` is `[{id, content}]`; `notes` are things it is to know, which the other side does not
+hear; `say` is lines to say word for word; `hush` stops what it is saying. Send a second each second, silence too: its sense
+of time is the seconds it is given. After 20 seconds with none the conversation ends. `DELETE /v1/omni/sessions/{id}`
+ends it at once.
+
+## How it is built
+
+`crates/oaiy-llm-server/src/omni/`:
+
+- `hearing/`: the audio encoder, streaming: each second is heard with what the seconds before it left in its caches.
+- `session.rs`: the conversation as OpenBMB's duplex protocol has it: a unit a second, in which the model listens or
+  speaks, with tool calls and their results between units.
+- `talker/`: the speech decoder, a 20-layer Llama that reads the words with the language model's hidden states.
+- `voice/`: the codes to sound: a conformer encoder, a flow-matching transformer and a HiFT vocoder.
+- `speech.rs`: the three as one voice and one pair of ears. The language model's part is `engines/qwen/live.rs`.
+
+All of it reads the published files in place. On a GPU each part runs as chained compute passes; without one, on the
+processor (correct, and too slow for a call).

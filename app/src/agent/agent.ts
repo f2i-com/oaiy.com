@@ -1602,6 +1602,30 @@ export class Agent {
     }
   }
 
+  /** The tools of this conversation, for a model that holds it in this agent's place (a call's that hears and speaks itself). */
+  get toolSpecs(): ToolSpec[] {
+    return [...(this.options.tools ?? []), ...this.sessionToolList.map((t) => t.spec)];
+  }
+
+  /** Run one of them for that model as a run of this agent does: the person's flow before it, or in its place, and the tool. */
+  async runForSpeaker(call: ToolCall, signal?: AbortSignal): Promise<ToolResult> {
+    const failed = (why: string): ToolResult => ({ id: call.id, name: call.name, content: `Error: ${why}`, isError: true });
+    if (!this.toolSpecs.some((t) => t.name === call.name)) return failed(`${call.name} is not one of your tools`);
+    const hooks = this.hooksFor(call.name);
+    if (hooks.before) {
+      try {
+        const verdict = beforeVerdict(await hooks.before.run({ name: call.name, input: call.input }, signal));
+        if (verdict.stop) return failed(`your flow "${hooks.before.flowName}", which runs before ${call.name}, stopped this call: ${verdict.stop}`);
+        if (verdict.input) call = { ...call, input: { ...call.input, ...verdict.input } };
+      } catch (error) {
+        return failed(`your flow "${hooks.before.flowName}", which runs before ${call.name}, failed (${(error as Error).message}); the call did not run.`);
+      }
+    }
+    if (hooks.instead) return this.runInstead(hooks.instead, call, signal);
+    if (this.sessionToolList.some((t) => t.spec.name === call.name)) return this.runSessionTool(call, signal);
+    return runTool(call, this.toolContext);
+  }
+
   /** A tool of this conversation only: its answer, or the error it threw. */
   private async runSessionTool(call: ToolCall, signal?: AbortSignal): Promise<ToolResult> {
     const tool = this.sessionToolList.find((t) => t.spec.name === call.name)!;

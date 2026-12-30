@@ -18,6 +18,10 @@ made up, and the phone numbers are ones the ACMA keeps for fiction.
   is a short clip you choose on the Hours & Services page.
 - **A language model** for the agents that answer: the model chosen in OAIY's engines,
   or ChatGPT (calls then use a fast route of their own).
+- **Optional: a model that talks to callers itself.** With a 32 GB graphics card,
+  [MiniCPM-o 5.5](MINICPMO.md) can hear the caller and speak on its own, in place of the two
+  above. Choose it in Hours & Services, under **How the phone sounds**. OAIY Voice stays
+  installed: it writes down what callers say, and takes over if the model stops.
 
 ## The pages
 

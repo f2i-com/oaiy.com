@@ -33,6 +33,12 @@ crates/oaiy-media/src/faceage follows MiVOLO's model code (Apache-2.0, after tim
 Apache-2.0) and decodes YuNet's outputs as OpenCV does (Apache-2.0); YuNet is MIT. The weights
 are not distributed with OAIY. See docs/licenses/FACE-AGE-NOTICE.md.
 
+crates/oaiy-llm-server/src/omni implements MiniCPM-o 5.5 after its publisher's reference code: OpenBMB's
+model code (Apache-2.0) and llama.cpp-omni (https://github.com/tc-mb/llama.cpp-omni; MIT, Copyright (c)
+2023-2026 The ggml authors, Copyright (c) 2026 tc-mb), whose sample of the model's voice
+(default_ref_audio) is src/omni/voice_sample.wav. See docs/licenses/MIT-LLAMA-CPP-OMNI.txt. The weights,
+Apache-2.0, are not distributed with OAIY.
+
 platform/desktop/src-tauri/src/auth/bip39_english.txt is the English word list of BIP-39
 (https://github.com/bitcoin/bips/blob/master/bip-0039/english.txt), by Marek Palatinus,
 Pavol Rusnak, Aaron Voisine and Sean Bowe, published under the MIT License. oaiy-server's

@@ -1450,7 +1450,7 @@ where
                                 match found {
                                     Some(model) if model.loaded => {
                                         started["converse"] = json!({"model": model.model});
-                                        offered = Some(Offered { model, until: Instant::now() + converse::OPENS_WITHIN, asked: None });
+                                        offered = Some(Offered { model, until: Instant::now() + converse::ASKED_WITHIN, asked: None });
                                     }
                                     Some(model) => {
                                         log::warn!("voice: {}: {} is chosen for calls and is not loaded: OAIY Voice answers this one, and it is loaded after it", ids.call, model.model);
@@ -1770,6 +1770,11 @@ where
                         resume = None;
                         cut();
                     }
+                    // (the app has it answer this one itself: the greeting waits for nothing more)
+                    CallCommand::Converse { brief, reply } if brief.instructions.trim().is_empty() => {
+                        offered = offered.filter(|o| o.asked.is_some());
+                        let _ = reply.send(Ok(json!({})));
+                    }
                     CallCommand::Converse { brief, reply } => match offered.as_mut().filter(|o| o.asked.is_none()) {
                         Some(offer) => {
                             let (model, opened) = (offer.model.clone(), opened_tx.clone());
@@ -1777,6 +1782,7 @@ where
                                 let _ = opened.send(model.open(&brief).await);
                             });
                             offer.asked = Some((opening.abort_handle(), reply));
+                            offer.until = Instant::now() + converse::OPENS_WITHIN;
                         }
                         None => {
                             let _ = reply.send(Err("no model that speaks itself waits to hold this call".into()));
@@ -1948,11 +1954,13 @@ where
             }
             _ = tokio::time::sleep_until(offered.as_ref().map_or_else(|| Instant::now() + Duration::from_secs(3600), |o| o.until).into()), if offered.is_some() => {
                 if let Some(offer) = offered.take() {
-                    log::warn!("voice: {}: {} was not ready in {} s: OAIY Voice answers this call", ids.call, offer.model.model, converse::OPENS_WITHIN.as_secs());
+                    let why = if offer.asked.is_some() { format!("was not ready in {} s", converse::OPENS_WITHIN.as_secs()) } else { "was offered this call, and the app did not say what it is to be".to_string() };
+                    log::warn!("voice: {}: {} {why}: OAIY Voice answers this call", ids.call, offer.model.model);
                     offer.answer(Err("the model was not ready in time".into()));
                 }
             }
             Some(from) = from_live_rx.recv() => match from {
+                converse::From::Speaks => transfer.app_said(Instant::now()),
                 // As a line of the app's that promises the owner is not said: a line that is true is, and the model is told.
                 converse::From::Promised(said) => {
                     if transfer.may_speak() {
@@ -2151,12 +2159,7 @@ where
         let _ = held.await;
     }
     if let Some(model) = to_load.filter(|_| hub.live_calls().iter().all(|c| *c == ids.call)) {
-        tokio::spawn(async move {
-            match model.load().await {
-                Ok(()) => log::info!("voice: {} is loaded for the next call", model.model),
-                Err(e) => log::warn!("voice: {} was not loaded for the next call: {e}", model.model),
-            }
-        });
+        model.load();
     }
 
     // Whether this session still carried the call as it ended: one that another session has taken the call from (the phone opened a second stream for

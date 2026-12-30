@@ -1,0 +1,255 @@
+// A call that a model which hears and speaks itself holds in the agent's place: what it is told as it takes the call, what is
+// kept of what was said, whose tools it has, and what happens when it does not take the call or leaves it. The desktop and the
+// model are stood in for: no call is ever placed.
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Agent, type ToolHook } from '../../src/agent/agent';
+import type { Turn } from '../../src/agent/protocol';
+import { NetGate } from '../../src/gate/netgate';
+import { Vfs } from '../../src/vfs/vfs';
+import type { CallerNote, SessionInfo } from '../../src/vfs/projects';
+import { BOOKING_NUDGE, Sessions, TRANSFER_NOTES, type Session } from '../../src/sessions';
+import type { Desktop } from '../../src/desktop/bridge';
+import { DEFAULT_MESSAGE_SETTINGS, type MessageSettings } from '../../src/settings';
+import { OPENAI, fakeProvider } from './fakeProvider';
+
+afterEach(() => vi.unstubAllGlobals());
+
+const JANE = '+61491570006';
+const GREETING = 'Hi, you have reached Green Lawns.';
+type Brief = { instructions: string; tools: Array<{ type: string; function: { name: string } }> };
+type Told = { results: Array<{ id: string; content: string }>; notes: string[] };
+
+function setup(opts: { refuses?: string; hooks?: ToolHook[] } = {}) {
+  const callers: CallerNote[] = [{ number: JANE, name: 'Jane Smith', nameBy: 'owner', facts: ['Prefers mornings'], updatedAt: 0 }];
+  const project = {
+    loadSessions: async () => [] as SessionInfo[],
+    saveSessions: async () => {},
+    loadSessionChat: async () => [] as Turn[],
+    saveSessionChat: async () => {},
+    loadCallers: async () => callers,
+    saveCallers: async () => {},
+  };
+  const briefs: Brief[] = [];
+  const told: Told[] = [];
+  const said: string[] = [];
+  const phone: Array<[string, unknown]> = [];
+  const noted: Turn[] = [];
+  const statuses: string[] = [];
+  const desktop = {
+    say: async (_id: string, text: string) => void said.push(text),
+    converse: async (_id: string, brief: Brief) => {
+      briefs.push(brief);
+      if (opts.refuses) throw new Error(opts.refuses);
+    },
+    told: async (_id: string, results: Told['results'], notes: string[]) => void told.push({ results, notes }),
+    finishCall: async (_id: string, goodbye: string) => {
+      phone.push(['finish', goodbye]);
+      return { ok: true, output: { accepted: true } };
+    },
+    callTool: async (_id: string, name: string, args: unknown) => {
+      phone.push([name, args]);
+      if (name === 'transfer_to_owner') return { ok: true, output: { status: 'ringing', requestId: 'assist_1', ringSeconds: 30 } };
+      if (name === 'lookup_business_data') return { ok: true, output: { answer: 'Tuesday 9 to 12 is free.' } };
+      return { ok: true, output: { recorded: true } };
+    },
+  };
+  const messages: MessageSettings = { ...DEFAULT_MESSAGE_SETTINGS, answer: false, instructions: '', calls: true, callInstructions: 'Never quote a price for hedges.' };
+  const sessions = new Sessions(
+    project as never,
+    (extra) => new Agent({ vfs: new Vfs(), gate: new NetGate(), provider: () => OPENAI, projectSummary: () => '', toolHooks: opts.hooks, ...extra }),
+    () => messages,
+    () => desktop as unknown as Desktop,
+    { changed: () => {}, event: (_s, e) => void (e.type === 'status' && statuses.push(e.message)), noted: (_s, turn) => void noted.push(turn) },
+    () => 'We mow lawns.',
+  );
+  const event = (type: string, fields: Record<string, unknown> = {}) => sessions.callEvent({ type, callId: 'c1', ...fields });
+  const begin = (fields: Record<string, unknown> = {}) => event('call.started', { from: JANE, greeting: GREETING, instructions: 'Be brief.', converse: { model: 'minicpm-o-5.5' }, ...fields }) as Promise<Session>;
+  return { sessions, briefs, told, said, phone, noted, statuses, event, begin };
+}
+
+const until = async (ok: () => boolean) => {
+  for (let i = 0; i < 300 && !ok(); i++) await new Promise((r) => setTimeout(r, 5));
+  expect(ok()).toBe(true);
+};
+const texts = (s: Session) => s.agent.turns.slice(1).map((t) => (t.role === 'tool' ? `= ${t.results[0].content}` : t.role === 'assistant' && t.calls.length ? `> ${t.calls[0].name}` : `${t.role === 'user' ? '' : 'Us: '}${t.text}`));
+
+describe('a call held by a model that hears and speaks itself', () => {
+  it('is told what the agent is told, for one that hears, and has its tools', async () => {
+    const { bodies } = fakeProvider('openai', []);
+    const w = setup();
+    await w.sessions.load();
+    const s = await w.begin();
+    expect(s.speaker?.model).toBe('minicpm-o-5.5');
+    expect(w.briefs).toHaveLength(1);
+    const { instructions, tools } = w.briefs[0];
+    for (const part of ['You hear the caller and talk to them yourself', 'Never quote a price for hedges.', 'We mow lawns.', 'Jane Smith', 'Prefers mornings', 'Be brief.', GREETING]) expect(instructions).toContain(part);
+    expect(instructions).not.toMatch(/transcribed from speech|Everything you write is spoken/);
+    const names = tools.map((t) => t.function.name);
+    expect(names).toEqual(expect.arrayContaining(['end_call', 'request_appointment', 'lookup_business_data', 'read_file']));
+    expect(tools.every((t) => t.type === 'function')).toBe(true);
+    // The agent's own model is asked for nothing: not to read ahead, nor to answer.
+    await w.event('call.speech_started');
+    await w.event('call.caller', { text: 'Do you do hedges?', startMs: 4000, endMs: 5200 });
+    expect(bodies).toHaveLength(0);
+    expect(w.said).toEqual([]);
+  });
+
+  it('is kept as any call is: what was said, once each, and the greeting only in its note', async () => {
+    fakeProvider('openai', []);
+    const w = setup();
+    await w.sessions.load();
+    const s = await w.begin();
+    await w.event('call.said', { text: GREETING, startMs: 900, endMs: 3000 });
+    await w.event('call.caller', { text: 'Do you do hedges?', startMs: 4000, endMs: 5200 });
+    await w.event('call.said', { text: 'We do, yes.', startMs: 5800, endMs: 6900 });
+    await w.event('call.caller', { text: 'mm-hmm', startMs: 6000, endMs: 6300, over: true, backchannel: true });
+    expect(texts(s)).toEqual(['Caller [0:04]: Do you do hedges?', 'Us: We do, yes.', 'Caller [0:06, over you as you said "We do, yes."]: mm-hmm']);
+    expect(w.noted.map((t) => t.role)).toEqual(['user', 'assistant', 'user']);
+    expect(s.callerUtterances).toEqual(['Do you do hedges?']);
+    await w.event('call.ended');
+    expect([s.speaker, s.callId]).toEqual([undefined, undefined]);
+    expect(texts(s).at(-1)).toBe('[OAIY] 📞 The call ended.');
+  });
+
+  it('runs the tools it asks for, tells it what they gave, and what comes later', async () => {
+    fakeProvider('openai', []);
+    const w = setup();
+    await w.sessions.load();
+    const s = await w.begin();
+    await w.event('call.caller', { text: 'Is Tuesday free?', startMs: 4000, endMs: 5200 });
+    await w.event('call.tool', { id: 'call_1', name: 'lookup_business_data', arguments: { question: 'Is Tuesday free?' } });
+    await until(() => w.told.length === 2);
+    expect(w.told[0].results).toEqual([{ id: 'call_1', content: expect.stringContaining('Asked.') }]);
+    expect(w.told[1].notes[0]).toContain('Tuesday 9 to 12 is free.');
+    expect(texts(s).slice(1, 3)).toEqual(['> lookup_business_data', expect.stringContaining('= Asked.')]);
+    // One there is not, and one refused by what the caller said: it is told, and nothing is done.
+    await w.event('call.tool', { id: 'call_2', name: 'delete_everything', arguments: {} });
+    await until(() => w.told.length === 3);
+    expect(w.told[2].results[0].content).toContain('not one of your tools');
+    await w.event('call.caller', { text: 'Hang on, hold on a second.', startMs: 9000, endMs: 9900 });
+    await w.event('call.tool', { id: 'call_3', name: 'end_call', arguments: { goodbye: 'Bye!' } });
+    await until(() => w.told.length === 4);
+    expect(w.told[3].results[0].content).toContain('end_call did not run');
+    expect(w.phone.map(([name]) => name)).toEqual(['lookup_business_data']);
+  });
+
+  it("goes by the person's flows for its tools", async () => {
+    fakeProvider('openai', []);
+    const w = setup({
+      hooks: [
+        { tool: 'request_appointment', mode: 'before', flowName: 'Holidays', run: async () => '{"stop": "closed that day"}' },
+        { tool: 'lookup_business_data', mode: 'instead', flowName: 'My records', run: async () => 'Nothing on Tuesday.' },
+      ],
+    });
+    await w.sessions.load();
+    await w.begin();
+    await w.event('call.tool', { id: 'a', name: 'request_appointment', arguments: { callerName: 'Jane', service: 'mow', date: '2031-01-07', time: '09:00', agreementPhrase: 'yes' } });
+    await w.event('call.tool', { id: 'b', name: 'lookup_business_data', arguments: { question: 'Tuesday?' } });
+    await until(() => w.told.length === 2);
+    expect(w.told[0].results[0].content).toMatch(/Holidays.*stopped this call: closed that day/);
+    expect(w.told[1].results[0].content).toContain('Nothing on Tuesday.');
+    expect(w.phone).toEqual([]);
+  });
+
+  it('ends the call with its goodbye, and is told nothing after it', async () => {
+    fakeProvider('openai', []);
+    const w = setup();
+    await w.sessions.load();
+    await w.begin();
+    await w.event('call.caller', { text: 'Thanks, bye!', startMs: 9000, endMs: 9900 });
+    await w.event('call.tool', { id: 'call_1', name: 'end_call', arguments: { goodbye: 'Bye, Jane!' } });
+    await until(() => w.phone.length === 1);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(w.phone).toEqual([['finish', 'Bye, Jane!']]);
+    expect(w.told).toEqual([]);
+  });
+
+  it('is told how a try to reach the owner came out, and what the person writes', async () => {
+    fakeProvider('openai', []);
+    const w = setup();
+    await w.sessions.load();
+    await w.sessions.callEvent({ type: 'voice.features', transfer: true, messages: true });
+    const s = await w.begin({ allowTransfer: true });
+    expect(w.briefs[0].tools.map((t) => t.function.name)).toEqual(expect.arrayContaining(['transfer_to_owner', 'take_message']));
+    await w.event('call.tool', { id: 't', name: 'transfer_to_owner', arguments: { reason: 'caller_asked' } });
+    await until(() => w.told.length === 1);
+    // (told at once, also while the caller speaks: it hears them itself)
+    await w.event('call.speech_started');
+    await w.event('call.transfer', { requestId: 'assist_1', outcome: 'expired' });
+    await until(() => w.told.length === 2);
+    expect(w.told[1].notes).toEqual([TRANSFER_NOTES.nobody]);
+    await w.sessions.pass(s, 'Offer them ten per cent off.', true);
+    await until(() => w.told.length === 3);
+    expect(w.told[2].notes).toEqual([expect.stringContaining('Offer them ten per cent off.')]);
+  });
+
+  it('is told once of a booking it promised and did not ask for', async () => {
+    fakeProvider('openai', []);
+    const w = setup();
+    w.sessions.promiseGraceMs = 20;
+    await w.sessions.load();
+    await w.begin();
+    await w.event('call.caller', { text: 'Tuesday at nine please.', startMs: 4000, endMs: 5200 });
+    await w.event('call.said', { text: "I'll request Tuesday at nine for you.", startMs: 5800, endMs: 6900 });
+    await until(() => w.told.length === 1);
+    expect(w.told[0].notes).toEqual([BOOKING_NUDGE]);
+    await w.event('call.said', { text: "I'll request that now.", startMs: 7800, endMs: 8900 });
+    await new Promise((r) => setTimeout(r, 60));
+    expect(w.told).toHaveLength(1);
+  });
+
+  it("is the agent's where the model does not take it", async () => {
+    const { bodies } = fakeProvider('openai', [{ text: 'We do hedges.' }]);
+    const w = setup({ refuses: 'busy with something else' });
+    await w.sessions.load();
+    const s = await w.begin();
+    expect(s.speaker).toBeUndefined();
+    expect(w.statuses).toEqual(['minicpm-o-5.5 did not take this call (busy with something else): OAIY Voice answers it']);
+    const before = bodies.length;
+    await w.event('call.caller', { text: 'Do you do hedges?', startMs: 4000, endMs: 5200 });
+    await until(() => w.said.length === 1);
+    expect(bodies.length).toBeGreaterThan(before);
+    expect(w.said).toEqual(['We do hedges.']);
+  });
+
+  it('goes on with the agent where the model leaves it: what the caller said last is answered', async () => {
+    fakeProvider('openai', [{ text: 'Sorry about that. We do hedges.' }]);
+    const w = setup();
+    await w.sessions.load();
+    const s = await w.begin();
+    await w.event('call.caller', { text: 'Hello.', startMs: 3000, endMs: 3400 });
+    await w.event('call.said', { text: 'Hi Jane!', startMs: 3800, endMs: 4400 });
+    await w.event('call.caller', { text: 'Do you do hedges?', startMs: 5000, endMs: 6200 });
+    await w.event('call.model_left', { message: 'the engine stopped' });
+    await until(() => w.said.length > 0 && !s.running);
+    expect(w.said.join(' ')).toBe('Sorry about that. We do hedges.');
+    expect(texts(s).filter((t) => t.includes('Do you do hedges?'))).toHaveLength(1);
+    expect(s.speaker).toBeUndefined();
+  });
+
+  it('is handed back by the owner to the model, with what was said', async () => {
+    fakeProvider('openai', []);
+    const w = setup();
+    await w.sessions.load();
+    const s = await w.begin();
+    await w.event('call.caller', { text: 'It is about the hedge.', startMs: 5000, endMs: 6200 });
+    await w.event('call.handoff', { reason: 'the owner took it' });
+    expect(s.speaker).toBeUndefined();
+    await w.begin({ resume: { afterHandoff: true, handoffSeconds: 65 }, greeting: '' });
+    expect(s.speaker?.model).toBe('minicpm-o-5.5');
+    expect(w.briefs).toHaveLength(2);
+    expect(w.briefs[1].instructions).toContain('It is about the hedge.');
+    expect(w.briefs[1].instructions).toContain(TRANSFER_NOTES.back('1:05'));
+  });
+
+  it('is not given to the model where bookings are made on the call: each line is checked there', async () => {
+    fakeProvider('openai', []);
+    const w = setup();
+    await w.sessions.load();
+    const s = await w.begin({ instructions: '[FormLogic Dog Walking v1: 11111111-2222-3333-4444-555555555555]\nWe walk dogs.' });
+    expect(s.booking).toBeDefined();
+    expect(s.speaker).toBeUndefined();
+    expect(w.briefs).toEqual([{ instructions: '', tools: [] }]);
+    expect(w.statuses).toEqual([]);
+  });
+});

@@ -76,6 +76,7 @@ were added.
 |---|---|
 | [RECEPTIONIST.md](RECEPTIONIST.md) | The AI Receptionist, from the person's side. |
 | [CALLS.md](CALLS.md) | How a call is taken: listening all the time, taking turns, talking while a tool works, a sub-agent a call, missed calls. |
+| [MINICPMO.md](MINICPMO.md) | MiniCPM-o 5.5, a model that hears the caller and speaks itself: choosing it for calls, what stays OAIY's, and its live conversations for programs. |
 | [ecosystem/AOKIE_CONTRACT.md](ecosystem/AOKIE_CONTRACT.md) | What the Aokie phone bridge needs from OAIY: the process and its manifest, the voice loop, events, commands, the durable outbox, calls and texts. |
 | [ecosystem/SPEECH_MODELS.md](ecosystem/SPEECH_MODELS.md) | Research (September 2026) on the speech-to-text and text-to-speech models for real-time voice. |
 

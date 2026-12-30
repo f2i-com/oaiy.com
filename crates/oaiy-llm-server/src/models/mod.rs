@@ -2307,6 +2307,23 @@ impl Models {
         }
     }
 
+    /// What the model file at `path` hears and speaks with, where that is beside it (MiniCPM-o's): it then holds live
+    /// conversations. One whose parts do not load chats in text all the same.
+    fn speech_of(&self, name: &str, path: &Path, model: &crate::llm::Model, backend: &Arc<dyn ggml_rs::Backend>, tok: &tokenizer::Tokenizer) -> Option<Box<dyn crate::omni::live::Speech>> {
+        let parts = crate::omni::live::Parts::beside(path)?;
+        let began = std::time::Instant::now();
+        match crate::omni::speech::Organs::load(&parts, backend, tok, model.config().embedding_dim) {
+            Ok(organs) => {
+                self.say(format!("{name}: hears and speaks itself, in live conversations ({}, read in {:.1} s)", if organs.on_device() { "on the GPU" } else { "on the CPU" }, began.elapsed().as_secs_f64()));
+                Some(Box::new(organs))
+            }
+            Err(e) => {
+                self.say(format!("{name}: chats in text only: what it hears and speaks with did not load ({e})"));
+                None
+            }
+        }
+    }
+
     fn load_gguf(&self, spec: &Spec) -> Result<Live> {
         let o = &self.opts;
         let path = Kind::gguf_path(&spec.path)?;
@@ -2443,6 +2460,8 @@ impl Models {
                     Ok(mm)
                 }).transpose()?
             } else { None };
+            // (its ears and voice too, before its context is measured beside them)
+            let speech = if moe { self.speech_of(&spec.name, &path, &model, &backend, &tok) } else { None };
             // (a block: `whole` borrows the model, which the engine takes below)
             let max_seq = {
                 let base = self.dense_context(model.config().context_length);
@@ -2475,6 +2494,7 @@ impl Models {
                 cfg.image_token_id = Some(tok.token_id("<|image_pad|>").or_else(|| lfm2.then(|| tok.token_id("<image>")).flatten()).ok_or_else(|| Error::Arg("Qwen tokenizer lacks image_pad".into()))?);
             }
             cfg.qwen_vision = projector.as_ref().map(|p|p.config().clone());
+            cfg.speech = speech.is_some();
             // MiniCPM-V 4.7: its markers' ids from its own tokenizer
             if let Some(crate::llm::MmProj::MiniCpmV(m)) = &projector {
                 let id = |s: &str| tok.token_id(s).ok_or_else(|| Error::Arg(format!("MiniCPM-V's tokenizer lacks {s}")));
@@ -2501,7 +2521,7 @@ impl Models {
             } else {
                 crate::engines::qwen::Calls::Qwen
             };
-            let mut e = crate::engines::qwen::QwenEngine::new(model,projector,max_seq,!o.quiet && !o.silent).repetition_guard(o.repetition_guard).minicpmv(cfg.minicpmv.clone()).calls(calls);
+            let mut e = crate::engines::qwen::QwenEngine::new(model,projector,max_seq,!o.quiet && !o.silent).repetition_guard(o.repetition_guard).minicpmv(cfg.minicpmv.clone()).calls(calls).speech(speech);
             if let Some(dir) = &o.prompt_cache {
                 // Separate format/implementation namespace; replacing weights
                 // in place also invalidates states via size and modification time.

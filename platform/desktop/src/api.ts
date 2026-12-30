@@ -1944,6 +1944,14 @@ export interface CallVoiceInfo {
   voiceChoice?: boolean;
 }
 
+/** What answers calls: OAIY Voice with the Agent's model (`chosen` ''), or a model of the engines' that hears and speaks itself. */
+export interface CallSpeakers {
+  chosen: string;
+  models: { name: string; loaded: boolean }[];
+  /** One being loaded for calls, or why it was not. */
+  loading?: { model: string; failed: string | null } | null;
+}
+
 /** What a lightweight voice is changed by, from how it comes: `{pitch: -2, speed: 10}`. What is left out, or 0, is as it comes. */
 export type VoiceChanges = Record<string, number>;
 
@@ -1987,6 +1995,9 @@ export const voices = {
       { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file },
     ),
   remove: (name: string) => request<{ chosen: string | null }>(`/api/voice/voices/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  /** A 404 on an older desktop (see `optional`). Choosing one that is not loaded loads it. */
+  speakers: () => request<CallSpeakers>('/api/voice/speaker'),
+  chooseSpeaker: (model: string) => request<CallSpeakers>('/api/voice/speaker', { method: 'PUT', body: JSON.stringify({ model }) }),
   /** The lightweight engines' voices: each of these answers with all of them, as they are then. */
   lightweight: () => request<LightweightVoices>('/api/voice/lightweight'),
   chooseLightweight: (voice: string) => request<LightweightVoices>('/api/voice/lightweight', { method: 'PUT', body: JSON.stringify({ voice }) }),

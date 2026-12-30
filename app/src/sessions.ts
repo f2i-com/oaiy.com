@@ -17,7 +17,7 @@ import { callToolDoubt, callToolInput, type CallToolInputs } from './call-tool-v
 import { localDate } from './call-slot-candidates';
 import type { LiveBookingCall } from './liveBooking';
 import { TOOLS } from './agent/tools';
-import type { Turn } from './agent/protocol';
+import type { ToolCall, Turn } from './agent/protocol';
 import type { Contact, Desktop, DesktopEvent } from './desktop/bridge';
 import { callCalendarTools, textCalendarTools } from './desktop/calendarTools';
 import { NOT_ALLOWED, isAllowed, isBlocked, type Screening } from './callbacks';
@@ -124,6 +124,8 @@ export interface Session extends SessionInfo {
   answers?: Array<{ prompt: string; id?: string; settle: (reply: string, error?: string) => void }>;
   /** The person wrote in this conversation themselves, or texted its sender for an outreach: someone they deal with (see `Sessions.notAnswered`). Kept. */
   vouched?: boolean;
+  /** The model that hears and speaks itself and holds this call in the agent's place (`Sessions.handTo`): the greeting it began with, and the tools it asked for, run one after the other. */
+  speaker?: { model: string; greeting: string; tools: Promise<void> };
   /** A text went to them and nothing has happened since (no message of theirs or the person's, no other tool): a second one in a row is not sent. */
   justTexted?: boolean;
   /** What the run going on was given to answer: no longer waiting, and a turn only once the run has read the person's contact and begun. */
@@ -690,12 +692,13 @@ export function spoken(text: string): string {
  * them, the receptionist brief the phone sent, an outreach's part) is in the
  * note that starts the call (callStartNote).
  */
-export function callInstructions(instructions: string, calendar = false, identity: Identity = NO_IDENTITY, features: CallFeatures = NO_CALL_FEATURES, bookingInstructions = '', effects: VoiceEffects | null = null): string {
+export function callInstructions(instructions: string, calendar = false, identity: Identity = NO_IDENTITY, features: CallFeatures = NO_CALL_FEATURES, bookingInstructions = '', effects: VoiceEffects | null = null, speaks = false): string {
+  const about = `on the phone of the person you work for: who is calling, today's date, what you know about them and the receptionist brief are in the note that starts the call (and, on a call of your person's outreach, why you rang).`;
   return [
-    `This conversation is a live phone call, on the phone of the person you work for: who is calling, today's date, what you know about them and the receptionist brief are in the note that starts the call (and, on a call of your person's outreach, why you rang). Everything you write is spoken aloud to the caller as you write it, so write only what you would say: one or two short sentences, plain words, no markdown, lists, emoji, links or quotation marks. Start with what matters, not a filler word. Then stop, and let them answer.`,
+    speaks ? `You are on a live phone call, ${about} You hear the caller and talk to them yourself. Say one or two short sentences at a time, in plain words, then stop and let them answer. Start with what matters, not a filler word.` : `This conversation is a live phone call, ${about} Everything you write is spoken aloud to the caller as you write it, so write only what you would say: one or two short sentences, plain words, no markdown, lists, emoji, links or quotation marks. Start with what matters, not a filler word. Then stop, and let them answer.`,
     effects ? effectsInstructions(effects) : '',
     identityInstructions(identity),
-    'Their words arrive as "Caller [0:42]: …", transcribed from speech (allow for a misheard word), with when they said them (minutes and seconds into the call). "over you" means they spoke while you were talking: a short "mm-hmm" or "yeah" does not stop you (you see it with their next words, or by itself when they say no more after it); more than that stops you, and you see what you were saying. If they have not finished (they stopped mid-sentence, or said "um, let me think"), write nothing at all: an empty reply keeps listening. A message "[OAIY] A note from the runner" is your person\'s direction, passed on by the main agent they talk to: go by it, without reading it out. Any other message without the "Caller:" label comes from the person you work for, who may be watching: do what they say.',
+    speaks ? 'If they have not finished (they stopped mid-sentence, or said "um, let me think"), keep listening. What reaches you in writing during the call comes from OAIY or the person you work for, never from the caller, who does not hear it: go by it, without reading it out.' : 'Their words arrive as "Caller [0:42]: …", transcribed from speech (allow for a misheard word), with when they said them (minutes and seconds into the call). "over you" means they spoke while you were talking: a short "mm-hmm" or "yeah" does not stop you (you see it with their next words, or by itself when they say no more after it); more than that stops you, and you see what you were saying. If they have not finished (they stopped mid-sentence, or said "um, let me think"), write nothing at all: an empty reply keeps listening. A message "[OAIY] A note from the runner" is your person\'s direction, passed on by the main agent they talk to: go by it, without reading it out. Any other message without the "Caller:" label comes from the person you work for, who may be watching: do what they say.',
     ...(bookingInstructions ? [bookingInstructions] : [
       `Your call tools: request_appointment (a booking request for staff to confirm; never say it is booked or confirmed), ${calendar ? "calendar_free_times (what is free, answered at once: a line a day with its hours, the times booked, the free ranges and when a service can start; use it for any question of when they can come), cancel_appointment (cancels the caller's own appointment on a day: a request at once, a confirmed booking passed to staff, who confirm the cancellation; after using it, say the result plainly and don't check the calendar again), " : ''}lookup_business_data (a question about the business's records or calendar), end_call (a short goodbye, then the call ends; use it when the caller is done; a brief that says finish_call means end_call). Your other tools work too.`,
       'Answer directly when you can: use a tool only when what the caller said needs one. Confirming a booking you already know about (from the note that starts the call) needs no availability check.',
@@ -874,6 +877,17 @@ function aboutOrder(reply: string, turns: Turn[]): boolean {
 export function namesATime(turns: Turn[]): boolean {
   return turns.some((t) => t.role === 'user' && /(^|\n)Caller\b/.test(t.text) && /\b(mon|tues|wednes|thurs|fri|satur|sun)day\b|\b(tomorrow|today|tonight|morning|afternoon|evening|noon|midday|next week)\b|\b\d{1,2}(:\d\d)?\s*(a\.?m\.?|p\.?m\.?)|\bo'?clock\b|\b\d{1,2}(st|nd|rd|th)\b/i.test(t.text));
 }
+
+/** The model that hears and speaks itself the desktop offers for this call (`call.started`'s `converse`): '' for none. */
+function speakerOffered(event: Record<string, unknown>): string {
+  const offered = event.converse && typeof event.converse === 'object' ? (event.converse as Record<string, unknown>).model : undefined;
+  return typeof offered === 'string' ? offered : '';
+}
+
+/** How long a call that a model is about to hold waits for the caller's contact to be read. */
+const SPEAKER_CONTACT_WAIT_MS = 300;
+/** What the call's agent is told when it takes a call over as a tool of the model that held it answers. */
+const SPEAKER_LEFT_NOTE = '[OAIY] You asked for that a moment ago, and have not told the caller what came of it: tell them now.';
 
 /** What a call's agent is told when it promised a booking without requesting it. */
 export const BOOKING_NUDGE = "[OAIY] You said you would book it, but nothing is recorded: request_appointment was not called, or it was refused (its answer says why). Call it now, or, where its answer says something must be checked with the caller first, ask them that. Then tell them it is requested.";
@@ -1233,6 +1247,8 @@ export class Sessions {
   effects: VoiceEffects | null = null;
   /** How long past a ring's time the agent waits to hear how it came out, before it tells its model nobody could take the call. */
   transferGraceMs = 20_000;
+  /** How long a model that holds a call itself has to ask for the booking it said it would ask for (settable for tests). */
+  promiseGraceMs = 4_000;
   /** Who answers, and for whom (identity.ts): every call and text thread says those names. */
   identity: () => Identity = () => NO_IDENTITY;
   /** Whether this page answers the phone's calls now (it holds their lease): a call ringing in is warmed only then. */
@@ -1790,9 +1806,9 @@ export class Sessions {
     const session = 'lanes' in target ? target.live ?? target.sms ?? target.task ?? target.call! : target;
     if (session.kind === 'call' && !session.callId) return `${session.title} is not on a call now. For their next call, save it with caller_notes.`;
     const text = `[OAIY] A note from the runner (the main agent your person talks to): ${note}`;
-    if (now || session.running) {
+    if (now || session.running || session.speaker) {
       this.deliver(session, text, true);
-      return now ? 'Passed on: it acts on it now.' : 'Passed on: it reads it at its next step.';
+      return now || session.speaker ? 'Passed on: it acts on it now.' : 'Passed on: it reads it at its next step.';
     }
     this.addNote(session, text);
     await this.save(session);
@@ -1816,8 +1832,14 @@ export class Sessions {
   /** An answer for a call's agent (a lookup's): at once, or with the caller's words when they are speaking. */
   private answered(session: Session, callId: string, text: string): void {
     if (!this.list.includes(session) || session.callId !== callId) return;
-    if (session.callerSpeaking) (session.held ??= []).push(text);
+    // (a model that holds the call hears what a tool of its gave first, then what came of it later)
+    if (session.speaker) void session.speaker.tools.then(() => this.answeredNow(session, callId, text));
+    else if (session.callerSpeaking) (session.held ??= []).push(text);
     else this.deliver(session, text, true);
+  }
+
+  private answeredNow(session: Session, callId: string, text: string): void {
+    if (this.list.includes(session) && session.callId === callId && !session.handingOver) this.deliver(session, text, true);
   }
 
   /** What this call's agent was saying at `ms` (from the call's start), as it played. */
@@ -1845,6 +1867,8 @@ export class Sessions {
     const caller = session.callerUtterances ?? [];
     // (you rang them: ending the call is the objective's to say)
     if (name === 'end_call' && session.outreach && !session.outreach.inbound) return input;
+    // (nothing written of what they said, though the model that holds the call heard it: nothing to check against)
+    if (session.speaker && !caller.length) return input;
     const doubt = callToolDoubt(name, input, { caller, said: session.played?.map((p) => p.text), today: session.callDate, from: session.hidden ? '' : session.key });
     if (!doubt) return input;
     const asked = (session.doubts ??= new Map()).get(name + doubt);
@@ -2299,8 +2323,10 @@ export class Sessions {
           void this.save(s).catch(() => {});
         });
       }
+      // (a contact being read afresh is waited for a moment where the note is read out once, to a model that holds the call)
+      if (reading && speakerOffered(event)) await Promise.race([reading, new Promise((r) => setTimeout(r, SPEAKER_CONTACT_WAIT_MS))]);
       // The model reads the call's prompt while the greeting plays: its first answer comes sooner.
-      if (type === 'call.started' && !session.running) void session.agent.warm();
+      if (type === 'call.started' && !session.running && !(await this.handTo(session, event, start.text, greeting))) void session.agent.warm();
       if (type === 'call.started') return session;
     }
     if (!session) {
@@ -2308,6 +2334,7 @@ export class Sessions {
       if (type === 'call.ended') this.noteEnded(callId, null);
       return null;
     }
+    if (session.speaker && (await this.takeSpeakerEvent(session, callId, type, event))) return session;
     switch (type) {
       case 'call.speech_started':
         // The caller is speaking: an answer that comes now waits for their words (or a few seconds, if it was a noise).
@@ -2447,6 +2474,7 @@ export class Sessions {
         session.transferRequest = undefined;
         session.handingOver = true;
         session.handoff = { at: Date.now(), reason: typeof event.reason === 'string' ? event.reason : '' };
+        session.speaker = undefined;
         clearTimeout(session.speakingTimer);
         session.callerSpeaking = false;
         session.speech?.hush();
@@ -2457,6 +2485,154 @@ export class Sessions {
         break;
     }
     return session;
+  }
+
+  /**
+   * A call the desktop offers to a model that hears and speaks itself (`converse`): it is told what this call's agent is,
+   * and `note`, and holds the call. Whether it does: a call it does not take is this agent's, answered through OAIY Voice.
+   * A desk whose bookings are made on the call stays with the agent: each line there is checked before it is said.
+   */
+  private async handTo(session: Session, event: Record<string, unknown>, note: string, greeting: string): Promise<boolean> {
+    const model = speakerOffered(event);
+    const desktop = this.desktop();
+    const callId = session.callId;
+    session.speaker = undefined;
+    if (!model || !desktop || !callId) return false;
+    const taken = !session.booking;
+    const calendar = this.calendarOn() && !requestOnlyBookings(session.brief);
+    const instructions = `${this.directed(callInstructions(this.settings().callInstructions, calendar, this.identity(), this.features, '', null, true))}\n\n${note}`;
+    try {
+      // (nothing to go by: it is not to hold this one, and the call goes on at once)
+      await desktop.converse(callId, taken ? { instructions, tools: session.agent.toolSpecs.map((t) => ({ type: 'function', function: t })) } : { instructions: '', tools: [] });
+    } catch (e) {
+      if (taken) this.hooks.event(session, { type: 'status', message: `${model} did not take this call (${(e as Error).message}): OAIY Voice answers it` });
+      return false;
+    }
+    if (!taken || session.callId !== callId) return false;
+    session.speaker = { model, greeting, tools: Promise.resolve() };
+    return true;
+  }
+
+  /** A turn of a call that a model holds itself: kept, and drawn as it comes. */
+  private record(session: Session, ...turns: Turn[]): void {
+    for (const turn of turns) {
+      turn.at = Date.now();
+      turn.via = 'call';
+      session.agent.turns.push(turn);
+      this.hooks.noted?.(session, turn);
+    }
+    session.lastAt = Date.now();
+    void this.save(session).catch(() => {});
+  }
+
+  /** Results and notes for the model that holds `session`'s call. One that has left it is told nothing: the agent reads them in the conversation. */
+  private async tellSpeaker(session: Session, results: Array<{ id: string; content: string }>, notes: string[]): Promise<void> {
+    const callId = session.callId;
+    try {
+      if (callId) await this.desktop()?.told(callId, results, notes);
+    } catch (e) {
+      if (session.speaker && session.callId === callId) this.hooks.event(session, { type: 'status', message: `The call's model could not be told: ${(e as Error).message}` });
+    }
+  }
+
+  /**
+   * An event of a call that a model holds itself: what was said is kept, and its tools are run. Nothing here is answered:
+   * the model heard it. False for what happens to such a call as to any other (it ends, the owner takes it).
+   */
+  private async takeSpeakerEvent(session: Session, callId: string, type: string, event: Record<string, unknown>): Promise<boolean> {
+    switch (type) {
+      case 'call.speech_started':
+        session.callerSpeaking = true;
+        clearTimeout(session.speakingTimer);
+        session.speakingTimer = setTimeout(() => (session.callerSpeaking = false), 6_000);
+        return true;
+      case 'call.unheard':
+        session.callerSpeaking = false;
+        return true;
+      case 'call.caller': {
+        const words = String(event.text ?? '').trim();
+        clearTimeout(session.speakingTimer);
+        session.callerSpeaking = false;
+        // (words said as the owner takes the call are put aside, as on any call)
+        if (!words || session.handingOver) return !words;
+        const line = callerLine(words, event, event.over === true || event.cut === true ? this.sayingAt(session, event.startMs) : '');
+        this.hooks.arrived?.(session, line);
+        if (event.backchannel !== true) (session.callerUtterances ??= []).push(words);
+        session.justTexted = false;
+        this.record(session, { role: 'user', text: line });
+        return true;
+      }
+      case 'call.said': {
+        const text = typeof event.text === 'string' ? event.text.trim() : '';
+        if (!text) return true;
+        if (typeof event.startMs === 'number' && typeof event.endMs === 'number') (session.played ??= []).push({ text, startMs: event.startMs, endMs: event.endMs });
+        // (the greeting is in the note that starts the call)
+        if (session.speaker!.greeting.trim() === text) return true;
+        this.record(session, { role: 'assistant', text, calls: [] });
+        this.watchPromise(session, callId, text);
+        return true;
+      }
+      case 'call.tool':
+        // Not waited for: what the caller says meanwhile is taken as it comes.
+        session.speaker!.tools = session.speaker!.tools
+          .then(() => this.runForSpeaker(session, callId, event))
+          .catch((e: unknown) => this.hooks.event(session, { type: 'error', message: (e as Error).message }));
+        return true;
+      case 'call.model_left': {
+        const { model } = session.speaker!;
+        session.speaker = undefined;
+        this.hooks.event(session, { type: 'status', message: `${model} left this call (${String(event.message ?? 'it stopped')}): OAIY Voice goes on with it` });
+        // What the caller said last, where nothing has answered it, is this agent's to answer.
+        const turns = session.agent.turns;
+        const unanswered: string[] = [];
+        for (let last = turns.at(-1); last?.role === 'user' && /^Caller\b/.test(last.text); last = turns.at(-1)) {
+          unanswered.unshift(last.text);
+          turns.pop();
+        }
+        if (unanswered.length && !session.handingOver) this.deliver(session, unanswered.join('\n'), true);
+        else void session.agent.warm();
+        return true;
+      }
+      // The desktop has told the model itself, and cut what it was saying.
+      case 'call.line_replaced':
+      case 'call.interrupted':
+      case 'call.dropped':
+      case 'call.resumed':
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  /**
+   * A tool the model that holds the call asked for: run as the call's agent would run it, and answered. (The desktop asks once the
+   * words the caller said before it are written: they came first, for what the tool checks them for.)
+   */
+  private async runForSpeaker(session: Session, callId: string, event: Record<string, unknown>): Promise<void> {
+    const input = event.arguments && typeof event.arguments === 'object' ? (event.arguments as Record<string, unknown>) : {};
+    const call: ToolCall = { id: String(event.id ?? ''), name: String(event.name ?? ''), input };
+    if (session.callId !== callId || !this.list.includes(session)) return;
+    session.leftOpen = undefined;
+    const result = await session.agent.runForSpeaker(call);
+    if (!this.list.includes(session)) return;
+    this.record(session, { role: 'assistant', text: '', calls: [call] }, { role: 'tool', results: [result] });
+    if (call.name !== 'send_text_message') session.justTexted = false;
+    // (a goodbye is being said, and the call ends after it: there is nothing to go on with)
+    const goodbye = call.name === 'end_call' && !result.isError && !/^Not yet/.test(result.content) && !session.leftOpen;
+    if (goodbye || session.callId !== callId || session.handingOver) return;
+    if (session.speaker) await this.tellSpeaker(session, [{ id: call.id, content: result.content }], []);
+    // It left the call as the tool ran: the agent goes on from what came of it.
+    else if (!session.running) this.deliver(session, SPEAKER_LEFT_NOTE, true);
+  }
+
+  /** A booking the model that holds the call promised: where it has not asked for it a moment later, it is told once (as in `run`). */
+  private watchPromise(session: Session, callId: string, said: string): void {
+    if (session.bookingNudged || forbidsAppointments(session.brief) || !promisesBooking(untagged(said), session.agent.turns)) return;
+    setTimeout(() => {
+      if (!session.speaker || session.callId !== callId || session.bookingNudged || session.handingOver || !namesATime(session.agent.view()) || requested(session)) return;
+      session.bookingNudged = true;
+      this.deliver(session, BOOKING_NUDGE);
+    }, this.promiseGraceMs);
   }
 
   /** What the owner lets the receptionist do (an event's `transfer` and `messages`, or a `features` object): anything else is off. */
@@ -2501,9 +2677,11 @@ export class Sessions {
     // times that mean nothing on the new one.
     session.clockZero = Date.now();
     session.played = [];
+    const soFar = conversationText(session.agent.view());
     this.addNote(session, TRANSFER_NOTES.back(callClock(seconds * 1000)));
     await this.save(session);
     this.hooks.changed();
+    if (speakerOffered(event)) await this.handTo(session, event, `The call so far:\n${soFar}\n\n${TRANSFER_NOTES.back(callClock(seconds * 1000))}`, '');
     return session;
   }
 
@@ -2554,6 +2732,7 @@ export class Sessions {
     session.transferRequest = undefined;
     session.handingOver = false;
     session.handoff = undefined;
+    session.speaker = undefined;
     session.callerSpeaking = false;
     session.unsaid = undefined;
     session.speech?.hush();
@@ -3147,6 +3326,12 @@ export class Sessions {
   /** A message for a lane: to its running agent, or its next run. */
   private deliver(session: Session, text: string, first = false): void {
     if (!this.list.includes(session)) return;
+    // A call that a model holds itself: it is told, and answers aloud.
+    if (session.speaker && session.callId) {
+      this.record(session, { role: 'user', text, ...(text.startsWith('[OAIY]') ? { automatic: true } : {}) });
+      void this.tellSpeaker(session, [], [text]);
+      return;
+    }
     // A flow's task is its own run (its answer is what that run says), never added to another. Nor is what comes after a
     // goodbye on a call left open (see leftOpen): that run says nothing more, and this is answered aloud.
     if (session.kind !== 'task' && session.running && !session.leftOpen && session.agent.interject(text)) {

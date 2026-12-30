@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { ArrowDown, ArrowUp, AudioLines, CalendarDays, Coffee, Copy, Plus, Trash2, Undo2, Volume2, X } from 'lucide-react';
 import { bridge, calendar, isNotFound, optional, voices, type CalendarService, type CalendarSettings, type CalendarSpan, type CallVoiceInfo, type VoiceClip } from './api';
+import CallSpeaker from './CallSpeaker';
 import LightweightVoice from './LightweightVoice';
 import VoiceDevices from './VoiceDevices';
 import {
@@ -842,6 +843,7 @@ export function CallVoice({ phonePage, onOpenServices }: {
         </h3>
         <span className="hours-now">Changes here apply at once</span>
       </div>
+      <CallSpeaker />
       {voiceError ? <LoadError error={voiceError} what="Call voices" onRetry={load} />
         : loaded ? voiceControls : <p className="form-hint">Reading the voices…</p>}
       {isMs(delay) && <GreetingDelay saved={delay} onSaved={setDelay} onGone={() => setDelay(null)} onFail={(e) => fail('Not saved', e)} />}

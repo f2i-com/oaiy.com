@@ -1,4 +1,5 @@
 //! A call held by a model that hears and speaks itself: a stand-in for the engines' live conversations, and Aokie's.
+#![cfg(test)]
 
 use super::*;
 use base64::Engine as _;
@@ -274,9 +275,15 @@ async fn oaiy_voice_answers_where_the_model_does_not_take_the_call() {
     // The app never says what it is to be (one that does not know of it): not waited for longer than that.
     let mut h = Held::offered(LiveModel::default(), json!({}), |_| {}).await;
     let (after, _) = h.aokie.first_audio(secs(8)).await.expect("the greeting");
-    assert!(after >= converse::OPENS_WITHIN && after < converse::OPENS_WITHIN + secs(2), "{after:?}");
+    assert!(after >= converse::ASKED_WITHIN && after < converse::ASKED_WITHIN + secs(2), "{after:?}");
     assert_eq!(h.aokie.speech.spoken(), [GREETING]);
     assert_eq!(h.aokie.say("How can I help?").await.map(|_| ()), Ok(()));
+    // The app answers this one itself, and says so: the greeting is said at once.
+    let mut h = Held::offered(LiveModel::default(), json!({}), |_| {}).await;
+    assert!(h.ask(|reply| CallCommand::Converse { brief: serde_json::from_value(json!({"instructions": ""})).unwrap(), reply }).await.is_ok());
+    let (after, _) = h.aokie.first_audio(secs(3)).await.expect("the greeting");
+    assert!(after < converse::ASKED_WITHIN, "{after:?}");
+    assert_eq!(h.aokie.speech.spoken(), [GREETING]);
 }
 
 #[tokio::test]
@@ -351,6 +358,19 @@ async fn it_does_not_tell_the_caller_they_are_put_through_before_anyone_has_answ
     let sent = h.aokie.sent_within(Duration::from_millis(600)).await;
     assert_eq!(sent.iter().filter_map(|v| v["audio"].as_u64()).sum::<u64>(), 2 * 24 * 400, "{sent:?}");
     h.model.given("the note", |u| u["notes"][0].as_str().is_some_and(|n| n.contains(transfer::WAIT_LINE))).await;
+}
+
+#[tokio::test]
+async fn it_tells_the_caller_that_nobody_could_take_the_call_and_no_fixed_line_follows() {
+    // (the model hears of it with the next second, and answers in it: well within the wait before the desktop's own offer)
+    let mut h = transferable_held(transfer::Timing { offer_after: transfer::Timing::default().offer_after, ..quick() }).await;
+    h.model.then([says("I'm sorry, they can't come to the phone.", 900, false), says(" Can I take a message?", 900, true)]);
+    let declined = outcome(&h.aokie, "assist_1", "declined", None);
+    h.aokie.send(declined);
+    let mut said = h.aokie.events_within(secs(6)).await;
+    said.retain(|e| e["type"] == "call.said");
+    let said: Vec<&str> = said.iter().map(|e| e["text"].as_str().unwrap()).collect();
+    assert_eq!(said, ["I'm sorry, they can't come to the phone. Can I take a message?"]);
 }
 
 #[tokio::test]

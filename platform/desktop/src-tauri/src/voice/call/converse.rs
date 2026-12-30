@@ -23,7 +23,9 @@ const SILENT_FOR: Duration = Duration::from_millis(1_250);
 /// How long a turn's first sound is kept back. The model speaks a second at a time, each made in some part of the second
 /// before it, and that part varies: played at once, the first ran out before a second that took longer was there.
 const CUSHION: Duration = Duration::from_millis(300);
-/// How long the greeting waits for the model to read its instructions. After that the call is OAIY Voice's.
+/// How long the greeting waits for the app to say what the model is to be (an app that does not know of it never does).
+pub(super) const ASKED_WITHIN: Duration = Duration::from_millis(1_500);
+/// How long it then waits for the model to read its instructions. After that the call is OAIY Voice's.
 pub(super) const OPENS_WITHIN: Duration = Duration::from_secs(5);
 /// The seconds given and not dealt with, past which the model is too slow to hold a call.
 const MOST_BEHIND: u64 = 6;
@@ -72,8 +74,20 @@ impl Speaker {
     }
 
     /// Have it loaded, so that the next call finds it so: a conversation begun, and let go of.
-    pub async fn load(&self) -> Result<(), String> {
-        self.open(&Brief::default()).await.map(|_| ())
+    pub fn load(self) {
+        *LOADING.lock().unwrap() = Some(Loading { model: self.model.clone(), failed: None });
+        tokio::spawn(async move {
+            let loaded = self.open(&Brief::default()).await.map(|_| ());
+            match &loaded {
+                Ok(()) => log::info!("voice: {} is loaded for calls", self.model),
+                Err(e) => log::warn!("voice: {} is chosen for calls, and did not load: {e}", self.model),
+            }
+            // (another chosen meanwhile has this place)
+            let mut loading = LOADING.lock().unwrap();
+            if loading.as_ref().is_some_and(|l| l.model == self.model) {
+                *loading = loaded.err().map(|e| Loading { model: self.model.clone(), failed: Some(e) });
+            }
+        });
     }
 
     /// A conversation begun: its instructions read, and it listens.
@@ -120,6 +134,19 @@ impl Speaker {
         });
         Ok(Conversation { model: self.model.clone(), told, units, tasks: [reading.abort_handle(), giving.abort_handle()] })
     }
+}
+
+/// The model being loaded for calls, or why the last one was not.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Loading {
+    pub model: String,
+    pub failed: Option<String>,
+}
+
+static LOADING: Mutex<Option<Loading>> = Mutex::new(None);
+
+pub fn loading() -> Option<Loading> {
+    LOADING.lock().unwrap().clone()
 }
 
 /// A language model of the engines that can hold a call.
@@ -198,6 +225,8 @@ pub(super) enum To {
 
 /// What the call hears of it.
 pub(super) enum From {
+    /// It began a turn of its own, which the caller hears.
+    Speaks,
     /// It said that the call is being put through (its words so far), which is the call's to say.
     Promised(String),
     /// It holds the call no longer; the lines it had not said.
@@ -492,6 +521,9 @@ impl Holding {
                 }
                 let pcm = base64::engine::general_purpose::STANDARD.decode(event["audio"].as_str().unwrap_or("")).unwrap_or_default();
                 let samples = audio::samples(&pcm);
+                if self.line.is_none() && !self.sounded && !samples.is_empty() {
+                    let _ = self.from.send(From::Speaks);
+                }
                 self.sounded |= !samples.is_empty();
                 if self.open.is_some() && self.starts.is_none() {
                     self.play(&samples).await;

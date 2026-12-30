@@ -2719,7 +2719,12 @@ export class ChatPane {
    * written: that reply, cut off, reads as not said.
    */
   noteTurn(turn: Turn): void {
-    if (turn.role !== 'user') return;
+    // (what a model that holds a call itself said or did, outside any run of the call's agent)
+    if (turn.role !== 'user') {
+      this.drawTurns([turn], false);
+      this.scroll();
+      return;
+    }
     // (the reply being written is the call's while the call shown is live: the call streams here first)
     let cut: typeof this.quiet = null;
     if (this.current && this.live && parseCallEnd(turn.text) !== null) {

@@ -997,6 +997,7 @@ async fn message(State(hub): State<VoiceHub>, Path(id): Path<String>, Json(body)
 
 /// `POST /api/voice/calls/:id/converse {instructions, tools, temperature?}`: the model `call.started` offered
 /// (`converse`) is to hold the call as this has it. Answers once it does; refused, the app answers the call as ever.
+/// With no instructions it is not to hold this one: the app answers it, and the greeting waits for nothing more.
 async fn converse(State(hub): State<VoiceHub>, Path(id): Path<String>, Json(brief): Json<call::converse::Brief>) -> axum::response::Response {
     let Some(tx) = hub.command(&id) else { return no_call(&id) };
     let (reply, rx) = oneshot::channel();
@@ -1034,11 +1035,12 @@ async fn told(State(hub): State<VoiceHub>, Path(id): Path<String>, Json(body): J
     answer(rx.await.unwrap_or_else(|_| Err("the call ended".into())))
 }
 
-/// `GET /api/voice/speaker`: `{chosen, models: [{name, loaded}]}`, the models here that hear and speak themselves and
-/// the one chosen to hold calls ("": OAIY Voice answers them).
+/// `GET /api/voice/speaker`: `{chosen, models: [{name, loaded}], loading}`, the models here that hear and speak themselves,
+/// the one chosen to hold calls ("": OAIY Voice answers them), and one being loaded for them, or why it was not
+/// (`{model, failed}`).
 async fn speaker() -> axum::response::Response {
     let models = crate::ai::routes::engines_now().await.map(|(_, d)| call::converse::able(&d)).unwrap_or_default();
-    Json(json!({"chosen": voices::speaker().unwrap_or_default(), "models": models})).into_response()
+    Json(json!({"chosen": voices::speaker().unwrap_or_default(), "models": models, "loading": call::converse::loading()})).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1047,7 +1049,8 @@ struct ChosenSpeaker {
 }
 
 /// `PUT /api/voice/speaker {model}`: it holds calls from the next one on ("": OAIY Voice answers them). One that is not
-/// loaded is loaded now, unless a call is going on (`loading`).
+/// loaded is loaded now, unless a call is going on: it is then loaded once a call that had to do without it is over.
+/// Answers as `GET` does.
 async fn speaker_choose(State(hub): State<VoiceHub>, Json(body): Json<ChosenSpeaker>) -> axum::response::Response {
     let name = body.model.trim().to_string();
     let found = if name.is_empty() { None } else {
@@ -1059,16 +1062,10 @@ async fn speaker_choose(State(hub): State<VoiceHub>, Json(body): Json<ChosenSpea
     if let Err(e) = voices::set_speaker(&name) {
         return voice_error(StatusCode::INTERNAL_SERVER_ERROR, "not_kept", e);
     }
-    let to_load = found.filter(|s| !s.loaded && hub.live_calls().is_empty());
-    let loading = to_load.is_some();
-    if let Some(s) = to_load {
-        tokio::spawn(async move {
-            if let Err(e) = s.load().await {
-                log::warn!("voice: {} is chosen for calls, and did not load: {e}", s.model);
-            }
-        });
+    if let Some(s) = found.filter(|s| !s.loaded && hub.live_calls().is_empty()) {
+        s.load();
     }
-    Json(json!({"chosen": name, "loading": loading})).into_response()
+    speaker().await
 }
 
 async fn hush(State(hub): State<VoiceHub>, Path(id): Path<String>) -> axum::response::Response {

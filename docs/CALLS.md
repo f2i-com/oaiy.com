@@ -20,6 +20,7 @@ phone ── Bluetooth ── Aokie ── formlogic.realtime (24 kHz PCM16) ─
 [laugh, sigh, whisper and sing](../platform/desktop/docs/lightweight-voice.md#laughs-sighs-and-ways-to-speak)).
 Lightweight WebGPU falls back to CPU separately for recognition and synthesis.
 Choose Lightweight CPU to keep GPU memory free. The call protocol, and everything below, stays the same.
+A model that hears and speaks itself can hold calls instead: [below](#a-model-that-talks-to-the-caller-itself).
 
 ## Always listening
 
@@ -433,6 +434,26 @@ agent : "I'll try to reach them, please stay with me."  (it is trying: it does n
 The spoken lines of a transfer are the agent's own (it holds the conversation and the voice). They are
 not said in the speak-only mode below: that mode, used on a live call's id, would detach the live call,
 so a speak-only session no longer unregisters a call or says it ended.
+
+## A model that talks to the caller itself
+
+**Hours & Services → How the phone sounds → Who talks to callers** can give calls to
+[MiniCPM-o 5.5](MINICPMO.md), which hears the caller and speaks itself (`GET` and `PUT /api/voice/speaker`). Only the one who
+speaks changes: the desktop still hears for the record, times and cuts what is said, asks the phone for transfers and ends the
+call; the Agent page still says what the call is about and runs its tools. In `voice/call/converse.rs`:
+
+1. `call.started` carries `converse: {model}` when that model is chosen and loaded. The greeting waits for it.
+2. The page answers with `POST /api/voice/calls/{id}/converse {instructions, tools}`: the agent's instructions for a call, the
+   call's note, and its tools. With empty instructions it keeps the call for its agent. A page that says nothing for 1.5
+   seconds, or a model that is not ready 5 seconds later, leaves the call to OAIY Voice, and the greeting is said.
+3. The caller's sound goes to the model a second at a time, silence too. What it says goes to the phone after 300 ms
+   of its first sound are there, so that a slower second is not heard as a gap.
+4. A tool it calls is `call.tool {id, name, arguments}`, sent once the words the caller said before it are written down (the checks on a
+   booking read them). The page runs it and answers `POST /api/voice/calls/{id}/told {results, notes}`. Notes also bring it what comes
+   later: a lookup's answer, how a try to reach the owner came out, a word from you.
+5. The desktop's own lines (the greeting, a goodbye, "Connecting you now") are said by the model word for word.
+6. `call.model_left {message}`: it failed or fell behind. The page's agent goes on with the call through OAIY Voice, and answers
+   what the caller said last if nothing has.
 
 ## A line only to be said
 

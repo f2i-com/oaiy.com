@@ -237,4 +237,112 @@ mod tests {
         drop(jobs);
         engine.join().unwrap();
     }
+
+    /// The real model on the CPU, asked aloud (`OAIY_MINICPMO`: its folder): `OAIY_MINICPMO_ASK`, a recorded question
+    /// (16 kHz PCM16 mono), and `OAIY_MINICPMO_ASK_HOURS`, one about a shop's opening hours, which it has a tool for. It
+    /// prints what it says and how long each second took. `OAIY_MINICPMO_SAID`: where its voice is written, a WAV each.
+    #[test]
+    fn the_real_model_answers_a_recorded_question() {
+        let Ok(folder) = std::env::var("OAIY_MINICPMO") else { return };
+        let asked = |name: &str| {
+            let wav = std::fs::read(std::env::var(name).ok()?).unwrap();
+            Some(wav[44..].chunks_exact(2).map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0).collect::<Vec<f32>>())
+        };
+        let (question, hours) = (asked("OAIY_MINICPMO_ASK"), asked("OAIY_MINICPMO_ASK_HOURS"));
+        if question.is_none() && hours.is_none() {
+            return;
+        }
+        let path = std::path::Path::new(&folder).join("MiniCPM-o-5_5-Q4_K_M.gguf");
+        let backend: Arc<dyn ggml_rs::Backend> = Arc::new(ggml_rs::CpuBackend::new());
+        let began = std::time::Instant::now();
+        let experts = |_: usize, e: crate::llm::ExpertBlocks| -> crate::llm::Result<Box<dyn ggml_rs::exl3::Experts>> {
+            let data = ggml_rs_wgpu::quant::moe::QuantExpertsData { hidden: e.hidden, ff: e.ff, experts: e.experts, gate: e.gate, up: e.up, down: e.down, shared: e.shared, routing: e.routing };
+            ggml_rs_wgpu::quant::moe::quant_experts_cpu(data).map_err(crate::llm::LlamaError::Config)
+        };
+        let model = Model::Qwen35(crate::llm::Qwen35Model::from_gguf_with(&gguf::GgufFile::open(&path).unwrap(), Arc::clone(&backend), Some(&experts)).unwrap());
+        let tok = model.tokenizer().clone();
+        let organs = crate::omni::speech::Organs::load(&crate::omni::live::Parts::beside(&path).unwrap(), &backend, &tok, model.config().embedding_dim).unwrap();
+        eprintln!("loaded in {:.1} s", began.elapsed().as_secs_f64());
+        let e = QwenEngine::new(model, None, 16_384, false).speech(Some(Box::new(organs)));
+        let (jobs, rx) = channel();
+        let engine = std::thread::spawn(move || e.run(rx));
+        if let Some(pcm) = question {
+            let (said, calls) = asked_aloud(&jobs, "You are a helpful assistant.", "[]", &pcm, "question");
+            assert!(said.trim().len() > 3 && calls == 0);
+        }
+        if let Some(pcm) = hours {
+            let tools = r#"[{"type":"function","function":{"name":"opening_hours","description":"The shop's opening hours on a day of the week","parameters":{"type":"object","properties":{"day":{"type":"string","description":"The day of the week"}},"required":["day"]}}}]"#;
+            let (said, calls) = asked_aloud(&jobs, "You answer the phone for Green Lawns, a garden shop. Look up the opening hours whenever a caller asks about them.", tools, &pcm, "hours");
+            assert!(calls == 1 && said.to_lowercase().contains("nine"), "{calls} calls, {said:?}");
+        }
+        drop(jobs);
+        engine.join().unwrap();
+    }
+
+    /// A conversation in which `pcm` is asked and then nothing: what the model says of it, and the calls it makes, each
+    /// answered with the shop's hours.
+    fn asked_aloud(jobs: &Sender<Job>, task: &str, tools: &str, pcm: &[f32], name: &str) -> (String, usize) {
+        let ((seconds, given), (told, tells)) = (channel(), channel());
+        let tools = crate::omni::wire::declared(oaiy_engine::json::Json::parse(tools.as_bytes()).unwrap().as_array().unwrap()).unwrap();
+        let brief = Brief { task: task.into(), tools, drawn: Drawn::default(), speak_over: 0.3, seed: 1 };
+        jobs.send(Job { live: Some(Box::new(Live { brief, seconds: given, told, holds: Box::new(()) }.into())), ..Job::none(channel().0) }).unwrap();
+        let began = std::time::Instant::now();
+        match tells.recv().unwrap() {
+            Told::Opened => eprintln!("its instructions read in {:.1} s", began.elapsed().as_secs_f64()),
+            Told::Failed(e) => panic!("{e}"),
+            _ => panic!("not opened"),
+        }
+        let asked = pcm.len().div_ceil(16_000);
+        let (mut said, mut sound, mut calls, mut results) = (String::new(), Vec::<f32>::new(), 0, Vec::new());
+        // (a few seconds are enough to answer in; after them it has not)
+        for n in 0..asked + 12 {
+            let mut second = pcm.get(n * 16_000..).map(|p| p[..p.len().min(16_000)].to_vec()).unwrap_or_default();
+            second.resize(16_000, 0.0);
+            seconds.send(Unit { pcm: second, results: std::mem::take(&mut results), ..Unit::default() }).unwrap();
+            let (mut line, mut over) = (String::new(), false);
+            loop {
+                match tells.recv().unwrap() {
+                    Told::Did(Did::Listened(p)) => line += &format!("listens ({p:.3})"),
+                    Told::Did(Did::Spoke(p)) => line += &format!("speaks ({p:.3}) "),
+                    Told::Did(Did::Words(w)) => {
+                        line += &w;
+                        said += &w;
+                    }
+                    Told::Did(Did::Sound(s)) => {
+                        line += &format!(" [{} ms]", s.len() / 24);
+                        sound.extend(s);
+                    }
+                    Told::Did(Did::TurnOver { .. }) => over = true,
+                    Told::Did(Did::Call { id, name, arguments }) => {
+                        line += &format!(" calls {name} {}", arguments.to_json());
+                        calls += 1;
+                        results.push((id, r#"{"open":"nine in the morning","close":"one in the afternoon"}"#.to_string()));
+                    }
+                    Told::Did(d) => line += &format!(" {d:?}"),
+                    Told::Done { took, held } => {
+                        eprintln!("second {:2}: {:5.2} s, {held} held: {line}", n + 1, took.as_secs_f64());
+                        break;
+                    }
+                    Told::Failed(e) => panic!("{e}"),
+                    Told::Opened => {}
+                }
+            }
+            // (with a result to come, what it said was that it is looking)
+            if over && n + 1 >= asked && results.is_empty() && (calls == 0 || said.to_lowercase().contains("nine")) {
+                break;
+            }
+        }
+        if let Ok(to) = std::env::var("OAIY_MINICPMO_SAID") {
+            let mut wav = Vec::from(&b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\xc0\x5d\0\0\x80\xbb\0\0\x02\0\x10\0data"[..]);
+            wav.extend((sound.len() as u32 * 2).to_le_bytes());
+            wav.extend(sound.iter().flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()));
+            let whole = wav.len() as u32 - 8;
+            wav[4..8].copy_from_slice(&whole.to_le_bytes());
+            std::fs::write(format!("{to}-{name}.wav"), wav).unwrap();
+        }
+        let loud = (sound.iter().map(|s| s * s).sum::<f32>() / sound.len().max(1) as f32).sqrt();
+        eprintln!("{name}: said {said:?}, {:.1} s of sound, {loud:.3} loud", sound.len() as f32 / 24_000.0);
+        assert!(sound.len() > 12_000 && loud > 0.005);
+        (said, calls)
+    }
 }
