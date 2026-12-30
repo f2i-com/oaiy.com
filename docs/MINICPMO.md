@@ -17,8 +17,9 @@ loaded). It stays loaded while it is chosen, so other models that need the same 
 
 **It streams both ways.** The caller's sound goes in a second at a time for as long as the call lasts, also while the model
 speaks, and its own sound comes out as it is made, before the sentence is finished. It can call a tool while it speaks. It
-decides once a second, so an answer begins about a second after the caller stops. It hears the
-caller while it speaks, and decides itself whether to stop.
+decides once a second, so an answer begins about a second after the caller stops. It hears the caller while it speaks, and
+decides itself whether to stop: OAIY does not cut it. Tested in the middle of a story, it went on through a "yeah", went
+quiet in the second it was told to stop or the one after, and answered what it was asked instead.
 
 ## Set it up
 

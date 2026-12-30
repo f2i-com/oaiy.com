@@ -202,7 +202,7 @@ On `main` after 0.1.37, not released.
 - The Agent page gives it the same instructions and tools as the Agent has on a call, and runs the tools it calls. OAIY Voice still writes down what the caller says, and takes the call over if the model is not loaded, is slow or stops.
 - A desk that books on the call stays with the Agent, because its lines are checked before they are said.
 - Engines → Get models has it (23.6 GB). It needs a 32 GB card for calls. Programs can use it at `/v1/omni/sessions`.
-- **Tested on the processor only**, with the real model: asked aloud "what is the capital of France?", it answered "The capital of France is Paris." in the second the question ended, and another speech recogniser heard those words in its voice. The processor takes 6 to 13 seconds for each second, so this says nothing about speed.
+- **Tested on the processor only**, with the real model: asked aloud "what is the capital of France?", it answered "The capital of France is Paris." in the second the question ended, and another speech recogniser heard those words in its voice. Asked "Are you open on Saturday?", it said it would check, called its tool in the same second and answered from the result. Spoken over in the middle of a story, it went on through a "yeah", and stopped within one or two seconds of being told to, then answered. The processor takes 6 to 18 seconds for each second, so this says nothing about speed.
 - **Not tested:** its speed and memory on a graphics card, and a real phone call.
 
 **Two of the desktop's tests** (`services/registry.rs`) failed now and then on a busy computer, because they allowed 2 seconds. They now allow 20.
