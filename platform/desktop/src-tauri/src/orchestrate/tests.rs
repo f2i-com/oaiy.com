@@ -1537,16 +1537,16 @@ fn where_a_model_is_is_read_from_its_address() {
 #[tokio::test]
 async fn runs_take_turns_and_a_turn_nobody_waits_for_is_passed_on() {
     let lanes = lanes::Lanes::default();
-    let first = lanes.enter("engine", 1, "busy").await;
-    let order: Arc<Mutex<Vec<&str>>> = Arc::default();
+    let first = lanes.stand("engine", 1, "busy", 0).turn().await.unwrap();
+    let order: Arc<Mutex<Vec<(&str, u64)>>> = Arc::default();
     let mut waiting = Vec::new();
-    for run in ["busy", "busy", "gone", "quiet"] {
-        let (lanes, order) = (lanes.clone(), order.clone());
+    // (whoever comes back goes before those of its run that came after it)
+    for (run, came) in [("busy", 3), ("busy", 1), ("gone", 0), ("quiet", 2)] {
+        let (place, order) = (lanes.stand("engine", 1, run, came), order.clone());
         waiting.push(tokio::spawn(async move {
-            let _turn = lanes.enter("engine", 1, run).await;
-            order.lock().unwrap().push(run);
+            let _turn = place.turn().await.unwrap();
+            order.lock().unwrap().push((run, came));
         }));
-        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     waiting.remove(2).abort();
     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1554,15 +1554,14 @@ async fn runs_take_turns_and_a_turn_nobody_waits_for_is_passed_on() {
     for one in waiting {
         tokio::time::timeout(Duration::from_secs(2), one).await.unwrap().unwrap();
     }
-    assert_eq!(*order.lock().unwrap(), ["quiet", "busy", "busy"]);
-    let last = tokio::time::timeout(Duration::from_secs(1), lanes.enter("engine", 1, "after")).await.expect("the lane is free again");
+    assert_eq!(*order.lock().unwrap(), [("quiet", 2), ("busy", 1), ("busy", 3)]);
+    let last = tokio::time::timeout(Duration::from_secs(1), lanes.stand("engine", 1, "after", 4).turn()).await.expect("the lane is free again");
     // However many gave up waiting, the turn passes them all at once.
     for _ in 0..50_000 {
-        let mut gone = Box::pin(lanes.enter("engine", 1, "gone"));
-        assert!(futures_util::FutureExt::now_or_never(gone.as_mut()).is_none());
+        assert!(matches!(lanes.stand("engine", 1, "gone", 5), lanes::Place::Waits(_)));
     }
     drop(last);
-    tokio::time::timeout(Duration::from_secs(1), lanes.enter("engine", 1, "after")).await.expect("free, and still standing");
+    tokio::time::timeout(Duration::from_secs(1), lanes.stand("engine", 1, "after", 6).turn()).await.expect("free, and still standing");
 }
 
 /// The bytes at `path`, and their type.
@@ -1768,6 +1767,49 @@ async fn jobs_queue_and_are_done_one_after_another_and_the_owner_can_take_one_ou
     let recent = all["recent"].as_array().unwrap().iter().map(|j| j["requestId"].as_str().unwrap()).collect::<Vec<_>>();
     assert_eq!(recent, ["p5", "p3", "p1", "p4", "p2"], "{all}");
     assert_eq!(std::fs::read_dir(w.core.dir.as_ref().unwrap().join("jobs")).unwrap().count(), 0, "nothing is kept of what is over");
+}
+
+/// What is asked for at the same moment is done in the order it was asked for, whichever task begins first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn jobs_that_come_together_are_done_in_the_order_they_came() {
+    let w = world().await;
+    let png = a_picture(4, 4);
+    w.engine.answers(move |_| paints(std::slice::from_ref(&png)).after(Duration::from_millis(20)));
+    for _ in 0..4 {
+        let (status, said) = w.owner("POST", "/api/ai/orchestration/trial", json!({ "work": "picture", "question": "a cat", "models": [null], "times": 8, "ceilingUsd": 0 })).await;
+        assert_eq!(status, 200, "{said}");
+        let path = format!("/api/ai/orchestration/runs/{}", said["runId"].as_str().unwrap());
+        for _ in 0..400 {
+            let (_, now) = w.owner("GET", &path, Value::Null).await;
+            let over = now["decisions"].as_array().unwrap().iter().map(|d| d["status"] == "decided").collect::<Vec<_>>();
+            assert!(over.is_sorted_by(|a, b| a >= b), "a later one was done before an earlier one: {now}");
+            if over.iter().all(|o| *o) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(w.owner("GET", &path, Value::Null).await.1["decisions"][7]["status"], "decided");
+    }
+    assert_eq!(w.engine.at_once.lock().unwrap().1, 1);
+}
+
+/// The picture model that is chosen does the work if it can; else another one that is there, and that can.
+#[test]
+fn a_picture_model_that_is_there_stands_in_for_one_that_is_not() {
+    use super::binding::chosen_for;
+    use super::routing::Work;
+    let has = |default: &str, there: bool| json!({
+        "defaults": { "image": default, "image_edit": default },
+        "models": { "image": [{ "id": "chosen", "files_present": there, "edits": true }, { "id": "makes", "files_present": true, "edits": false }, { "id": "changes", "files_present": true, "edits": true }] },
+    });
+    let who = |work, has: &Value| chosen_for(work, has, "OAIY's").unwrap();
+    assert_eq!([who(Work::Picture, &has("chosen", true)), who(Work::Edit, &has("chosen", true))], ["chosen", "chosen"]);
+    assert_eq!([who(Work::Picture, &has("chosen", false)), who(Work::Edit, &has("chosen", false))], ["makes", "changes"]);
+    assert_eq!([who(Work::Picture, &has("makes", true)), who(Work::Edit, &has("makes", true))], ["makes", "chosen"]);
+    assert_eq!(who(Work::Picture, &has("", false)), "makes");
+    let missing = json!({ "defaults": { "image": "chosen" }, "models": { "image": [{ "id": "chosen", "files_present": false }] } });
+    assert_eq!(chosen_for(Work::Picture, &missing, "OAIY's"), Err("the files of chosen are missing".into()));
+    assert!(chosen_for(Work::Edit, &json!({}), "OAIY's").unwrap_err().contains("no model that changes pictures is chosen"));
 }
 
 /// One that is stopped the moment it was asked leaves nothing behind; and one whose end cannot be written down has ended.

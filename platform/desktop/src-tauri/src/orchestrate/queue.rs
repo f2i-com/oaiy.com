@@ -9,7 +9,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 use tokio::task::AbortHandle;
 
-use super::call::{lane_of, Call, What};
+use super::call::{lane_of, Call, Line, What};
 use super::run::{Decision, Status};
 use super::{now_ms, sha256, Answer, Core, Inner, Refusal};
 use crate::ai::AiState;
@@ -118,14 +118,18 @@ impl Core {
         let waits = matches!(call.what, What::Pictures { .. }) || inner.queue.flying.values().any(|f| f.lane == lane);
         let (core, ai) = (self.clone(), ai.clone());
         let (attempt, session, weight) = (call.attempt, call.session.id.clone(), call.weight());
+        inner.queue.count += 1;
+        let since = inner.queue.count;
+        // (its place is taken here and now: the tasks of those that come together begin in any order. One that waited while OAIY
+        // was closed keeps nobody waiting until its model is up.)
+        let places = if again { Vec::new() } else { self.stand(inner, &call, &call.ways.iter().collect::<Vec<_>>(), since) };
+        let line = Line { came: since, places };
         let task = tokio::spawn(async move {
             if waits && !again {
                 core.keep_job(&call);
             }
-            core.work(&ai, call, again).await
+            core.work(&ai, call, line, again).await
         });
-        inner.queue.count += 1;
-        let since = inner.queue.count;
         inner.queue.flying.insert(key, Flying { call: task.abort_handle(), attempt, session, lane, since, paused: false, weight });
     }
 

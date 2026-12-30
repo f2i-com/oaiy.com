@@ -12,12 +12,12 @@ use serde_json::{json, Map, Value};
 
 use super::binding::{computer_at, is_same_model, look_up, Binding, Destination, Way, HERE};
 use super::decision::{read_reply, Action};
-use super::lanes::Turn;
+use super::lanes::{Place, Turn};
 use super::money::{most_tokens, picture_tokens, Amount, Price};
 use super::pictures::Picture;
 use super::routing::Work;
 use super::run::{Agent, Ended, Record, Status, Usage};
-use super::{now_ms, Core, Session};
+use super::{now_ms, Core, Inner, Session};
 use crate::ai::gateway::{ChatFailure, Told};
 use crate::ai::pictures::{Made, Wanted};
 use crate::ai::AiState;
@@ -142,6 +142,13 @@ struct Clock {
     began: Option<Instant>,
 }
 
+/// Where a call stands: when it came, which it keeps to its end, and its places with the models it waits for, by where they
+/// are among those it may still go to.
+pub(super) struct Line {
+    pub came: u64,
+    pub places: Vec<(usize, Place)>,
+}
+
 /// What a model gave.
 enum Given {
     Words(Told),
@@ -150,12 +157,12 @@ enum Given {
 
 impl Core {
     /// Make the call, and write down what came of it. `again`: it waited while OAIY was closed.
-    pub(super) async fn work(self: Arc<Self>, ai: &AiState, call: Call, again: bool) {
+    pub(super) async fn work(self: Arc<Self>, ai: &AiState, call: Call, mut line: Line, again: bool) {
         if again {
             self.comes_up(ai, &call).await;
         }
         let mut clock = Clock { left: Duration::from_secs(call.seconds.into()), began: None };
-        let mut came = self.ask_model(ai, &call, &mut clock).await;
+        let mut came = self.ask_model(ai, &call, &mut line, &mut clock).await;
         came.ended.latency_ms = clock.began.map_or(0, |b| b.elapsed().as_millis() as u64);
         let request = call.request.clone();
         let made: Vec<Picture> = came.what.as_ref().ok().and_then(|(_, given)| serde_json::from_value(given.get(PICTURES)?.clone()).ok()).unwrap_or_default();
@@ -198,7 +205,7 @@ impl Core {
 
     /// Put the question to the models it may go to, one after another, until one takes it. Those that were only taken by
     /// something else are gone back to.
-    async fn ask_model(&self, ai: &AiState, call: &Call, clock: &mut Clock) -> Came {
+    async fn ask_model(&self, ai: &AiState, call: &Call, line: &mut Line, clock: &mut Clock) -> Came {
         let mut passed: Vec<String> = Vec::new();
         let mut left: Vec<&Way> = call.ways.iter().collect();
         let mut taken: Vec<&Way> = Vec::new();
@@ -207,7 +214,7 @@ impl Core {
             if clock.left.is_zero() {
                 return late();
             }
-            let Ok((turn, at)) = tokio::time::timeout(call.waits(), self.turn(call, &left)).await else {
+            let Ok((turn, at)) = tokio::time::timeout(call.waits(), self.turn(call, &left, line)).await else {
                 return free("timeout", "its turn did not come in the time it could wait".into());
             };
             let way = left.remove(at);
@@ -247,16 +254,33 @@ impl Core {
         free("model_unavailable", "OAIY has no model for this".into())
     }
 
-    /// Wait for a turn with the first of `left`, or with whichever of those it shares its work with is free before it.
-    async fn turn(&self, call: &Call, left: &[&Way]) -> (Turn, usize) {
-        let among = self.lock().shared(&call.binding, call.work(), left);
-        // (looked at in their order: of several that are free, the first is taken)
-        let waits = among.iter().map(|&i| {
+    /// Take a place with the first of `left`, or with each of those it shares its work with: the first that is free will do.
+    pub(super) fn stand(&self, inner: &Inner, call: &Call, left: &[&Way], came: u64) -> Vec<(usize, Place)> {
+        let mut places = Vec::new();
+        for i in if left.is_empty() { Vec::new() } else { inner.shared(&call.binding, call.work(), left) } {
             let (lane, at_once) = lane_of(left[i]);
-            Box::pin(async move { self.lanes.enter(&lane, at_once, &call.run).await })
-        });
-        let (turn, at, _) = futures_util::future::select_all(waits).await;
-        (turn, among[at])
+            match self.lanes.stand(&lane, at_once, &call.run, came) {
+                Place::Has(turn) => return vec![(i, Place::Has(turn))],
+                waits => places.push((i, waits)),
+            }
+        }
+        places
+    }
+
+    /// Wait for a turn with one of `left`, in the places it has or takes now.
+    async fn turn(&self, call: &Call, left: &[&Way], line: &mut Line) -> (Turn, usize) {
+        loop {
+            let mut places = std::mem::take(&mut line.places);
+            if places.is_empty() {
+                places = self.stand(&self.lock(), call, left, line.came);
+            }
+            // (of several whose turn came, the first in their order is taken)
+            let waits = places.into_iter().map(|(at, place)| Box::pin(async move { (place.turn().await, at) }));
+            // (a turn is never lost, but one that was is asked for again rather than waited for)
+            if let ((Some(turn), at), ..) = futures_util::future::select_all(waits).await {
+                return (turn, at);
+            }
+        }
     }
 
     /// Put it to one model, in its `_turn`. `last` is whether there is no other after it, and `shared` whether it is here

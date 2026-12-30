@@ -216,15 +216,25 @@ pub(super) fn chosen_for(work: Work, has: &Value, whose: &str) -> Result<String,
         Work::Edit => ("image", "image_edit", "model that changes pictures"),
         _ => ("llm", "llm", "language model"),
     };
+    let models = || has.pointer(&format!("/models/{kind}")).and_then(Value::as_array).into_iter().flatten();
+    let is = |m: &Value, what: &str| m.get(what).and_then(Value::as_bool);
     let chosen = match kind {
         "llm" => crate::ai::routes::chosen_model(has),
-        _ => has.pointer(&format!("/defaults/{default}")).and_then(Value::as_str).unwrap_or("").to_string(),
+        _ => {
+            let chosen = has.pointer(&format!("/defaults/{default}")).and_then(Value::as_str).unwrap_or("");
+            // (one that was chosen and never downloaded, or that changes no pictures: another that is there does it)
+            let able = |m: &&Value| work != Work::Edit || is(m, "edits") != Some(false);
+            let named = |m: &&Value| m.get("id").and_then(Value::as_str) == Some(chosen);
+            let fits = models().find(named).is_some_and(|m| able(&m) && is(m, "files_present") != Some(false));
+            let instead = || models().filter(able).find(|m| is(m, "files_present") == Some(true)).and_then(|m| m.get("id")?.as_str());
+            if fits { chosen } else { instead().unwrap_or(chosen) }.to_string()
+        }
     };
     if chosen.is_empty() {
         return Err(format!("no {what} is chosen in {whose} Engines"));
     }
-    let model = has.pointer(&format!("/models/{kind}")).and_then(Value::as_array).into_iter().flatten().find(|m| m.get("id").and_then(Value::as_str) == Some(chosen.as_str()));
-    let says = |what: &str| model.and_then(|m| m.get(what)).and_then(Value::as_bool);
+    let model = models().find(|m| m.get("id").and_then(Value::as_str) == Some(chosen.as_str()));
+    let says = |what: &str| model.and_then(|m| is(m, what));
     if says("files_present") == Some(false) {
         return Err(format!("the files of {chosen} are missing"));
     }
