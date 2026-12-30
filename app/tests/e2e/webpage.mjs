@@ -1000,6 +1000,37 @@ document.getElementById('report').textContent =
   );
 });
 
+await check("a page has the person's clock, time zone and languages, and writes dates and money as their browser does", async () => {
+  // The same lines run by the page (on Zipp) and by this browser: nothing here says what any of them should be.
+  const asked = `const d = new Date(2027, 1, 1), s = new Date(2027, 6, 1, 15, 4), said = {
+    'hours behind': [d.getTimezoneOffset(), s.getTimezoneOffset()], instant: [d.toISOString(), s.toISOString(), Date.parse('2027-02-01T10:00'), new Date('2027-02-01').getTime()],
+    today: new Date().toDateString(), hour: new Date().getHours(), fields: [s.getFullYear(), s.getMonth(), s.getDate(), s.getDay(), s.getHours()], shifted: new Date(2027, 9, 31, 26).toISOString(),
+    zone: Intl.DateTimeFormat().resolvedOptions().timeZone, languages: [navigator.language, ...navigator.languages],
+    own: [d.toLocaleDateString(), s.toLocaleString(), (1234.5).toLocaleString()], British: d.toLocaleDateString('en-GB'), German: s.toLocaleString('de-DE'), long: d.toLocaleDateString('fr-FR', { dateStyle: 'full' }),
+    money: [(1234.5).toLocaleString('en-AU', { style: 'currency', currency: 'AUD' }), new Intl.NumberFormat('de-DE', { style: 'currency', currency: 'EUR' }).format(1234.5), (1234.5).toLocaleString('en-US', { style: 'currency', currency: 'AUD' })],
+    sorted: ['z', 'ä', 'a'].sort((a, b) => a.localeCompare(b, 'sv')), elsewhere: d.toLocaleString('en-US', { timeZone: 'Asia/Tokyo' }),
+    refused: (() => { try { return (1).toLocaleString('en-AU', { style: 'currency', currency: 'nonsense' }); } catch (e) { return e.name; } })() };`;
+  await write({ 'clock/index.html': `<!doctype html><html><body><pre id="said"></pre><script>${asked} document.getElementById('said').textContent = JSON.stringify(said);</script></body></html>` });
+  try {
+    for (const zone of ['Australia/Sydney', 'America/New_York', 'UTC', 'Asia/Calcutta']) {
+      await page.emulateTimezone(zone);
+      const checked = await tool('page_check', { path: 'clock/index.html' });
+      expect(!checked.isError, checked.content);
+      const said = JSON.parse(await frame().$eval('#said', (el) => el.textContent));
+      const browsers = await page.evaluate(`(() => { ${asked} return JSON.parse(JSON.stringify(said)); })()`);
+      expect(browsers.zone === zone, `this browser was to be in ${zone}, and is in ${browsers.zone}`);
+      for (const key of Object.keys(browsers)) expect(JSON.stringify(said[key]) === JSON.stringify(browsers[key]), `${zone}, ${key}: the page says ${JSON.stringify(said[key])}, the browser ${JSON.stringify(browsers[key])}`);
+    }
+  } finally {
+    await page.emulateTimezone();
+  }
+  // What the frame uses for this is not the page's to reach.
+  await write({ 'clock/index.html': '<!doctype html><html><body><pre id="said"></pre><script>document.getElementById("said").textContent = [typeof window.__oaiyPageLocale, typeof __softnZone].join();</script></body></html>' });
+  await tool('page_check', { path: 'clock/index.html' });
+  const left = await frame().$eval('#said', (el) => el.textContent);
+  expect(left === 'undefined,undefined', left);
+});
+
 await browser.close();
 await server.close();
 console.log(failures ? `\n${failures} failed` : '\nall passed');

@@ -147,9 +147,13 @@ On `main` after 0.1.37, not released.
 
 **For the next SoftN version**, one small thing: an element that was on the page from the start, and that the app makes larger or smaller, gives its old size the first time it is asked (`offsetWidth` in `requestAnimationFrame`). It is right a frame later and from then on. Chrome gives the new size at once. The Agent's guide says to take the size from a `ResizeObserver`.
 
-**Known in OAIY:** the preview of a plain web page (not a SoftN app) still writes every date and amount as US English, as ZIPP does by itself. SoftN asks the browser for the others (`guest-intl.ts`).
+**The runtime packs are refused in OAIY.** Every app that runs a .NET, Flash, Android, iOS, Office or BI program shows `Commercial licence required for "personal-noncommercial" on host "formlogic"`. SoftN's licence check allows personal use on the hosts `softn` and `oaiy`, and OAIY says it is `oaiy` (`app/src/preview/preview.ts`). But the hosted runtime passes on `hostKind: 'formlogic'` whatever it is told (`apps/formlogic-host/src/web.ts`, since `c514343a`). The fix belongs in SoftN, so nothing in OAIY works around it. Of SoftN's 22 example apps in OAIY's preview, the 4 that use no pack are fine, 15 are refused, and 3 open with the program inside them refused.
 
-**Not tested:** the runtime packs with programs of their own, and what the update of 29 December names.
+**Plain web pages have the person's clock and languages.** The preview of a page that is not a SoftN app ran in UTC and wrote dates and money as US English, and `navigator.language` was missing. It now uses SoftN's own code for this (`app/public/webpage/page-locale.js`, made by `npm run softn:page-locale`, to be run again after a SoftN update). `webpage.mjs` compares it with Chrome in four time zones. One difference is left: `String(date)` ends with the zone's name (`Australia/Sydney`), where Chrome writes `Australian Eastern Daylight Time`.
+
+**Still in UTC:** code in a flow's logic block, and the scripts and shell the Agent runs. There `new Date().getHours()` is the hour in UTC, and before 10 or 11 in the morning in Sydney "today" is yesterday. Changing it would change what saved flows answer, so it is left for the owner to decide.
+
+**Not tested:** what the update of 29 December names.
 
 ## Update of 29 December 2026
 

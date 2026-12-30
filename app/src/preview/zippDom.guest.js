@@ -630,6 +630,20 @@ var document = __host('document');
     // The engine's own is kept.
   }
 })();
+// The person's languages, and what is written in them: dates, amounts, lists and orders of words. The engine writes
+// American English alone; for the rest SoftN's guest-intl.ts, which page-host.js puts in here, asks the browser.
+(function () {
+  var languages = __objFreeze(__jsonParse(__host('languages')));
+  try {
+    __defineProp(navigator, 'language', { value: languages[0], configurable: true, enumerable: true });
+    __defineProp(navigator, 'languages', { value: languages, configurable: true, enumerable: true });
+  } catch (e) {
+    // The engine's own are kept.
+  }
+})();
+(function (host) {
+/*__OAIY_PAGE_LOCALE__*/
+})({ callSync: function (_store, _kind, text) { return __host('intl', text); } });
 var __setTimeout = window.setTimeout;
 var parent = window;
 var top = window;

@@ -31,6 +31,9 @@
   // (the Agent's own, which a desktop takes for its window). So it starts nowhere else, and says nothing to that parent.
   if (window.origin !== 'null') return;
   const MAGIC = '\u0000oaiy.agent.page:';
+  /** The person's clock and languages (page-locale.js, loaded before this), which the Zipp VM does not know. */
+  const pageLocale = window.__oaiyPageLocale || null;
+  delete window.__oaiyPageLocale;
   /** Instructions for one entry into the page's code: a loop that never ends is stopped. */
   const BUDGET = 400_000_000;
   // Cache host intrinsics at startup before any guest code runs so page-host logic stays
@@ -1219,6 +1222,12 @@
       return { $h: handle(window), c: ['Window'] };
     },
     document: () => document,
+    /** A date, an amount or an order of words in a language, as the browser writes it: text asked, text answered. */
+    intl: (text) => {
+      if (!pageLocale) throw new TypeError('intl is not available');
+      return pageLocale.answer(String(text));
+    },
+    languages: () => nativeJsonStringify(pageLocale ? pageLocale.languages() : ['en-US', 'en']),
     get(id, prop) {
       const obj = target(id);
       if (isBlockedProp(obj, prop)) return undefined;
@@ -1817,7 +1826,9 @@
       stop("the preview's DOM facade is missing its session token placeholder");
       return;
     }
-    const facadeSource = message.facade.replace('"__OAIY_ZDOM_TOKEN__"', () => nativeJsonStringify(zdomToken));
+    const facadeSource = message.facade
+      .replace('"__OAIY_ZDOM_TOKEN__"', () => nativeJsonStringify(zdomToken))
+      .replace('/*__OAIY_PAGE_LOCALE__*/', () => (pageLocale ? pageLocale.page : ''));
 
     engine = new glue.Engine();
     engine.setLocalStorageBridge({ getItem: answer, setItem() {}, removeItem() {}, clear() {} });
@@ -1825,7 +1836,8 @@
     engine.setInstructionBudget(BUDGET);
     facadeBooting = true;
     try {
-      engine.initScript(facadeSource);
+      // The person's clock comes first: the facade keeps the Date it finds. (An engine is given one such script.)
+      engine.initScript(`${pageLocale ? pageLocale.clock() : ''}\n${facadeSource}`);
     } catch (error) {
       stop(`the preview's DOM did not start on Zipp: ${error && error.message ? error.message : error}`);
       return;
