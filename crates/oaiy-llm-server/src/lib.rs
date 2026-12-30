@@ -34,6 +34,8 @@ pub mod media;
 // The models themselves: the GGUF ones and DeepSeek-V4.1.
 pub mod llm;
 pub mod dsv41;
+// Models that hear and speak themselves (MiniCPM-o): their sound in and out, and a live conversation with one.
+pub mod omni;
 
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
