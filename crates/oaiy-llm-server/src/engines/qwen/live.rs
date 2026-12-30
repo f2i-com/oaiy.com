@@ -70,7 +70,7 @@ impl QwenEngine {
     }
 
     /// `live` from its first second to its last. Nothing of it is kept, on the disk or in memory.
-    pub(super) fn converse(&mut self, live: Live) {
+    pub(super) fn converse(&mut self, mut live: Live) {
         self.forget_state();
         let QwenEngine { model, kv, speech, .. } = self;
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -85,7 +85,13 @@ impl QwenEngine {
                     return;
                 }
             };
-            let mut senses = speech.senses(live.brief.seed);
+            let mut senses = match speech.senses(live.brief.seed, live.voice.take()) {
+                Ok(senses) => senses,
+                Err(e) => {
+                    let _ = live.told.send(Told::Failed(e));
+                    return;
+                }
+            };
             hold(live, tok, &mut Reader { model, kv }, senses.as_mut());
         }));
         self.forget_state();
@@ -112,12 +118,13 @@ mod tests {
     use crate::engines::job::{Event, Job};
     use crate::omni::sampling::Drawn;
     use crate::omni::session::{Brief, Did, Senses, Unit};
+    use crate::omni::speech::Other;
     use crate::omni::tokens::tiny;
 
     struct Deaf;
     impl Speech for Deaf {
-        fn senses(&self, _: u64) -> Box<dyn Senses + '_> {
-            Box::new(Deaf)
+        fn senses(&mut self, _: u64, _: Option<Other>) -> Result<Box<dyn Senses + '_>, String> {
+            Ok(Box::new(Deaf))
         }
     }
     impl Senses for Deaf {
@@ -154,7 +161,7 @@ mod tests {
     fn call(jobs: &Sender<Job>) -> (Sender<Unit>, Receiver<Told>, Arc<AtomicBool>) {
         let ((seconds, rx), (told, tells), free) = (channel(), channel(), Arc::new(AtomicBool::new(false)));
         let brief = Brief { task: "Be kind.".into(), tools: Vec::new(), drawn: Drawn::default(), speak_over: 0.3, seed: 1 };
-        let live = Live { brief, seconds: rx, told, holds: Box::new(Free(free.clone())) };
+        let live = Live { brief, voice: None, seconds: rx, told, holds: Box::new(Free(free.clone())) };
         jobs.send(Job { live: Some(Box::new(live.into())), ..Job::none(channel().0) }).unwrap();
         (seconds, tells, free)
     }
@@ -294,7 +301,7 @@ mod tests {
         let ((seconds, given), (told, tells)) = (channel(), channel());
         let tools = crate::omni::wire::declared(tools.as_array().unwrap()).unwrap();
         let brief = Brief { task: task.into(), tools, drawn: Drawn::default(), speak_over: 0.3, seed: 1 };
-        jobs.send(Job { live: Some(Box::new(Live { brief, seconds: given, told, holds: Box::new(()) }.into())), ..Job::none(channel().0) }).unwrap();
+        jobs.send(Job { live: Some(Box::new(Live { brief, voice: None, seconds: given, told, holds: Box::new(()) }.into())), ..Job::none(channel().0) }).unwrap();
         let began = std::time::Instant::now();
         match tells.recv().unwrap() {
             Told::Opened => eprintln!("its instructions read in {:.1} s", began.elapsed().as_secs_f64()),

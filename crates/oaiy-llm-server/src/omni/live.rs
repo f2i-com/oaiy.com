@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use tokenizer::Tokenizer;
 
 use super::session::{Brief, Did, Senses, Session, Unit, Words};
+use super::speech::Other;
 
 /// How long the engine waits for a conversation's next second before it takes it for over: a client that went away
 /// without a word would keep the model from everyone else.
@@ -17,6 +18,8 @@ pub const ABANDONED: Duration = Duration::from_secs(20);
 /// A conversation asked of the engine.
 pub struct Live {
     pub brief: Brief,
+    /// The voice it is spoken in; None, the model's own.
+    pub voice: Option<Other>,
     /// Its seconds, one after another. Closed, it is over.
     pub seconds: Receiver<Unit>,
     /// What comes of it. Nobody there to be told, it is over.
@@ -37,12 +40,13 @@ pub enum Told {
 
 /// A model's ears and voice, which each conversation has a state of its own in.
 pub trait Speech: Send {
-    fn senses(&self, seed: u64) -> Box<dyn Senses + '_>;
+    /// `voice`: another than the model's own.
+    fn senses(&mut self, seed: u64, voice: Option<Other>) -> Result<Box<dyn Senses + '_>, String>;
 }
 
 /// `live` held to its end: until its client lets go of it, or leaves it for [`ABANDONED`].
 pub fn hold(live: Live, tok: &Tokenizer, words: &mut dyn Words, senses: &mut dyn Senses) {
-    let Live { brief, seconds, told, holds: _holds } = live;
+    let Live { brief, seconds, told, holds: _holds, voice: _ } = live;
     let failed = |e: String| {
         let _ = told.send(Told::Failed(e));
     };

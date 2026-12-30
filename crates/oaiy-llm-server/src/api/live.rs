@@ -1,6 +1,7 @@
 //! Live conversations with a model that hears and speaks itself ([`crate::omni`]):
 //!
-//! - `POST /v1/omni/sessions` begins one: `{model, instructions, tools, temperature, seed, speak_over}`. Its answer is a
+//! - `POST /v1/omni/sessions` begins one: `{model, instructions, tools, temperature, seed, speak_over, voice}` (`voice`, for
+//!   another than the model's own: `{made, sample}` in base64, see `omni/voice/made.rs`). Its answer is a
 //!   stream of server-sent events as long as the conversation: `session` (its id) once the model has read them, then
 //!   what the model does as it does it: `listening` or `speaking`, `line` (a line of `say` begins), `text`, `audio` (24 kHz mono PCM16 in base64),
 //!   `turn_end`, `tool_call`, `tool_call_unread`, and `done` as each second is dealt with; `error` where it fails.
@@ -14,6 +15,7 @@
 use super::*;
 use crate::omni::live::{Live, Told, ABANDONED};
 use crate::omni::session::{Brief, Did, Unit, UNIT_SAMPLES};
+use crate::omni::speech::Other;
 
 /// The longest a conversation waits to begin: a reply being written, then its instructions read. A caller is waiting.
 const OPENS_WITHIN: Duration = Duration::from_secs(30);
@@ -97,6 +99,21 @@ fn brief(body: &Json) -> Result<Brief, ApiError> {
     Ok(Brief { task, tools, drawn, speak_over, seed })
 }
 
+/// The voice asked for, where it is not the model's own.
+fn voice(body: &Json) -> Result<Option<Other>, ApiError> {
+    let voice = match body.get("voice") {
+        None | Some(Json::Null) => return Ok(None),
+        Some(voice) => voice,
+    };
+    let part = |key: &str| match voice.get(key) {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::Str(s)) => crate::dsv41::vision::base64_decode(s).map(Some).map_err(|e| bad(format!("voice.{key}: {e}"))),
+        Some(_) => Err(bad(format!("voice.{key} must be base64"))),
+    };
+    let made = part("made")?.ok_or_else(|| bad("a voice needs its `made`"))?;
+    Other::read(&made, part("sample")?.as_deref()).map(Some).map_err(bad)
+}
+
 fn unit(body: &Json) -> Result<Unit, ApiError> {
     let sound = body.get("audio").and_then(Json::as_str).unwrap_or("");
     let bytes = crate::dsv41::vision::base64_decode(sound).map_err(|e| bad(format!("audio: {e}")))?;
@@ -158,7 +175,7 @@ impl Server {
 
     fn live_begins(&self, req: &Request, w: &mut TcpStream) -> Result<bool, ApiError> {
         let body = Self::parse_body(req)?;
-        let brief = brief(&body)?;
+        let (brief, voice) = (brief(&body)?, voice(&body)?);
         let want = body.get("model").and_then(Json::as_str).filter(|s| !s.is_empty());
         let (a, holds) = self.models.begin_call(want).map_err(|e| match e {
             crate::models::NoCall::Busy(message) => ApiError { status: 503, message, code: "busy" },
@@ -170,7 +187,7 @@ impl Server {
         let (seconds, rx) = mpsc::channel();
         let (told, tells) = mpsc::channel();
         let (events, _) = mpsc::channel();
-        let job = Job { live: Some(Box::new(Live { brief, seconds: rx, told, holds: Box::new(holds) }.into())), ..Job::none(events) };
+        let job = Job { live: Some(Box::new(Live { brief, voice, seconds: rx, told, holds: Box::new(holds) }.into())), ..Job::none(events) };
         a.jobs.send(job).map_err(|_| ApiError { status: 503, message: "the model worker has stopped".into(), code: "unavailable" })?;
         match tells.recv_timeout(OPENS_WITHIN) {
             Ok(Told::Failed(message)) => return Err(bad(message)),
@@ -242,6 +259,18 @@ mod tests {
             assert_eq!(base64(&bytes).len() % 4, 0);
         }
         assert_eq!(pcm16(&[0.0, 2.0, -1.0]), base64(&[0, 0, 0xff, 0x7f, 0x01, 0x80]));
+    }
+
+    #[test]
+    fn a_voice_is_read_or_refused_and_none_is_the_models_own() {
+        let made = base64(&crate::omni::voice::made_bytes());
+        for own in ["{}", r#"{"voice":null}"#] {
+            assert!(voice(&json(own)).map_err(|e| e.message).unwrap().is_none());
+        }
+        assert!(voice(&json(&format!(r#"{{"voice":{{"made":"{made}"}}}}"#))).map_err(|e| e.message).unwrap().is_some());
+        for wrong in [r#"{"voice":"nova"}"#.to_owned(), r#"{"voice":{}}"#.into(), r#"{"voice":{"made":"AAAA"}}"#.into(), r#"{"voice":{"made":7}}"#.into(), format!(r#"{{"voice":{{"made":"{made}","sample":"AAAA"}}}}"#)] {
+            assert!(voice(&json(&wrong)).is_err(), "{wrong}");
+        }
     }
 
     #[test]

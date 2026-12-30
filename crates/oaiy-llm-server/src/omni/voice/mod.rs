@@ -2,9 +2,9 @@
 //!
 //! Three networks, one after another, all of them streaming: an upsampling conformer ([`encoder`]), a flow-matching
 //! diffusion transformer that makes a mel spectrogram in five steps ([`flow`]), and a causal HiFT vocoder ([`vocoder`]).
-//! They are read in place from the publisher's `token2wav-gguf` folder, whose `prompt_cache.gguf` is the default voice:
-//! the caches the networks have after hearing it, which every turn starts from. They run on the CPU, or on the backend's
-//! device ([`chain`]).
+//! They are read in place from the publisher's `token2wav-gguf` folder, whose `prompt_cache.gguf` is the published voice:
+//! the caches the networks have after hearing a recording of it, which every turn starts from. Another voice ([`Made`]) is
+//! a recording the networks hear here. They run on the CPU, or on the backend's device ([`chain`]).
 //!
 //! Ported from the publisher's MIT-licensed C++ (`tools/omni/token2wav` of the MiniCPM-o llama.cpp fork, its O5 path) and
 //! Python (`utils.py` of the model's repository, for when a turn's tokens are spoken); the design is CosyVoice's and
@@ -15,17 +15,26 @@ mod chain;
 mod encoder;
 mod flow;
 mod layers;
+mod made;
 mod noise;
 #[cfg(test)]
 mod tests;
 mod vocoder;
+
+/// The bytes of a voice, such as they are, for the tests of those who read one.
+#[cfg(test)]
+pub(crate) fn made_bytes() -> Vec<u8> {
+    made::tests::written(&[1.0; 192], &[7; 25], &[0; 25 * ROWS * 80])
+}
 
 use std::path::Path;
 use std::sync::Arc;
 
 use ggml_rs::Backend;
 
+use encoder::Reach;
 use layers::File;
+pub use made::Made;
 use noise::Stream;
 
 /// Samples of sound a second.
@@ -35,7 +44,7 @@ const CHUNK: usize = 25;
 const LOOKAHEAD: usize = 3;
 /// Spectrogram rows a token lasts.
 const ROWS: usize = 2;
-/// The newest spectrogram rows the networks look back over, behind the default voice's own.
+/// The newest spectrogram rows the networks look back over, behind the voice's recording's own.
 const HISTORY: usize = 100;
 /// The token of silence, and how many of them a turn starts with: its first sound would else begin in mid-air.
 const SILENCE: u32 = 4218;
@@ -50,7 +59,7 @@ const DIP: f64 = 720.0;
 /// Every turn's noise, so that the same tokens are the same sound.
 const SEED: u64 = 21;
 
-/// The voice: its networks' weights, and the default voice every turn starts with.
+/// The voice: its networks' weights, and what they have heard of it, which every turn starts with.
 pub struct Voice {
     networks: Networks,
     vocoder: vocoder::Vocoder,
@@ -84,18 +93,24 @@ enum Turn {
 impl Voice {
     /// The voice of `folder` (the publisher's `token2wav-gguf`: `encoder`, `flow_extra`, `flow_matching`, `causal_hift`
     /// and `prompt_cache`, each a `.gguf`), on `backend`'s device where it runs chains and has the room, else on the CPU
-    /// (always with `OAIY_NO_CHAIN` set).
-    pub fn load(folder: &Path, backend: Arc<dyn Backend>) -> Result<Self, String> {
+    /// (always with `OAIY_NO_CHAIN` set). It speaks as `made`, or as the folder's own voice.
+    pub fn load(folder: &Path, backend: Arc<dyn Backend>, made: Option<&Made>) -> Result<Self, String> {
         let open = |name: &str| File::open(folder, name);
         let (extra, prompt) = (open("flow_extra.gguf")?, open("prompt_cache.gguf")?);
         let (hift, matching, conformer) = (open("causal_hift.gguf")?, open("flow_matching.gguf")?, open("encoder.gguf")?);
         let vocoder = vocoder::Vocoder::load(&hift)?;
-        let (flow, flow_start) = flow::Flow::load(&matching, &extra, &prompt)?;
+        let (steps, published) = flow::Flow::published_voice(&matching, &prompt)?;
+        let mut flow = flow::Flow::load(&matching, &extra, steps, made.map_or(&published, |made| &made.speaker))?;
         if flow.mels != vocoder.mels {
             return Err(format!("the flow makes {} mels a row and the vocoder hears {}", flow.mels, vocoder.mels));
         }
-        let (encoder, encoder_start) = encoder::Encoder::load(&conformer, &extra, &prompt, flow.mels)?;
-        let (vocabulary, start) = (encoder.vocabulary, (encoder_start, flow_start));
+        let tokens = made.map_or_else(|| encoder::Encoder::published_tokens(&prompt), |made| Ok(made.tokens.len()))?;
+        let encoder = encoder::Encoder::load(&conformer, &extra, Reach::speaking(tokens), flow.mels)?;
+        let start = match made {
+            None => (encoder.published(&prompt)?, flow.published(&prompt)?),
+            Some(made) => hear(made, &encoder::Encoder::load(&conformer, &extra, Reach::hearing(tokens), flow.mels)?, &mut flow)?,
+        };
+        let vocabulary = encoder.vocabulary;
         if std::env::var_os("OAIY_NO_CHAIN").is_none() {
             let weights = hift.bytes + matching.bytes + conformer.bytes;
             if let Some(device) = chain::Device::of(backend, &encoder, &flow, &start, &vocoder, weights) {
@@ -143,6 +158,22 @@ impl Voice {
             vocoder: vocoder::Memory::default(),
         }
     }
+}
+
+/// What a turn starts with in the voice `made`: the networks' memories once they have heard its recording.
+fn hear(made: &Made, encoder: &encoder::Encoder, flow: &mut flow::Flow) -> Result<(encoder::Memory, flow::Memory), String> {
+    if made.mels() != flow.mels {
+        return Err(format!("the voice's recording has {} mels a row, where the flow makes {}", made.mels(), flow.mels));
+    }
+    if let Some(token) = made.tokens.iter().find(|&&t| t as usize >= encoder.vocabulary) {
+        return Err(format!("the voice's recording has the token {token}, where there are {}", encoder.vocabulary));
+    }
+    // (its first tokens again behind its last stand for what followed: the publisher's way)
+    let tokens = [&made.tokens[..], &made.tokens[..LOOKAHEAD]].concat();
+    let mut heard = encoder.deaf();
+    let lead = encoder.run(&tokens, false, &mut heard);
+    let noise = noise::normal(!SEED, Stream::Flow, 0, made.mel.len());
+    Ok((heard, flow.hear(&lead, &made.mel, noise)))
 }
 
 impl Speaking {

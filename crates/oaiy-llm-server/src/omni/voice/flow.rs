@@ -47,7 +47,8 @@ pub(super) struct Flow {
     pub prompt: Prompt,
 }
 
-/// The default voice's keys and values, for each step, block, pass and head: the turns share them.
+/// The voice's recording's keys and values, for each step, block, pass and head: the turns share them.
+#[derive(Default)]
 pub(super) struct Prompt {
     pub rows: usize,
     /// `[rows, head]` each.
@@ -97,8 +98,14 @@ fn gelu(x: f32) -> f32 {
     x / (1.0 + exp(-2.0 * 0.797_884_6 * x * (1.0 + 0.044_715 * x * x)))
 }
 
+/// The blocks `flow` has.
+fn blocks(flow: &File) -> usize {
+    (0..).take_while(|i| flow.shape(&format!("estimator.blocks.{i}.attn.to_q.weight")).is_ok()).count()
+}
+
 impl Flow {
-    pub fn load(flow: &File, extra: &File, prompt: &File) -> Result<(Self, Memory), String> {
+    /// The network, for a voice of the speaker's vector `voice`, that takes `steps` steps and has heard nothing yet.
+    pub fn load(flow: &File, extra: &File, steps: usize, voice: &[f32]) -> Result<Self, String> {
         let (width, inputs) = match flow.shape("estimator.in_proj.weight")?[..] {
             [w, i] if w > 0 && i > 0 && i % 4 == 0 => (w, i),
             ref other => return Err(format!("flow_matching.gguf: the first layer is {other:?}")),
@@ -109,14 +116,10 @@ impl Flow {
             ref other => return Err(format!("flow_matching.gguf: a head's norm is {other:?} for rows of {width}")),
         };
         let heads = width / head;
-        let count = (0..).take_while(|i| flow.shape(&format!("estimator.blocks.{i}.attn.to_q.weight")).is_ok()).count();
-        // the default voice's cache says how many steps it was made for
-        let (steps, rows) = match prompt.shape("prompt_cache.estimator_att_cache")?[..] {
-            [PASSES, slots, rows, kv] if count > 0 && kv == 2 * head && slots > 0 && slots % (count * heads) == 0 && rows > 0 => {
-                (slots / (count * heads), rows)
-            }
-            ref other => return Err(format!("prompt_cache.gguf: the flow's cache is {other:?} for {count} blocks of {heads} heads")),
-        };
+        let count = blocks(flow);
+        if count == 0 {
+            return Err("flow_matching.gguf: no blocks".into());
+        }
         let times: Vec<f32> = (0..=steps).map(|i| (1.0 - (i as f64 / steps as f64 * std::f64::consts::FRAC_PI_2).cos()) as f32).collect();
         // what each step's time does is the same in every chunk: worked out once
         let waves = match flow.shape("estimator.t_embedder.mlp.0.weight")?[..] {
@@ -161,9 +164,44 @@ impl Flow {
         if let Some(i) = blocks.iter().position(|b| b.conv1.k != 3 || b.conv2.k != 3) {
             return Err(format!("flow_matching.gguf: block {i}'s convolutions are not of three taps"));
         }
-        let voice = match prompt.shape("prompt_cache.spk_cb")?[..] {
-            [1, n] | [n] => prompt.values("prompt_cache.spk_cb", &prompt.shape("prompt_cache.spk_cb")?).map(|v| (n, v))?,
-            ref other => return Err(format!("prompt_cache.gguf: the voice is {other:?}")),
+        Ok(Self {
+            mels,
+            width,
+            heads,
+            times,
+            enter: flow.linear("estimator.in_proj", width, inputs)?,
+            blocks,
+            last_mods: flow.linear("estimator.final_layer.adaLN_modulation.1", 2 * width, width)?.run(&time),
+            leave: flow.linear("estimator.final_layer.linear", mels, width)?,
+            speaker: extra.linear("spk_embed_affine_layer", mels, voice.len())?.run(&unit(voice)),
+            prompt: Prompt::default(),
+        })
+    }
+
+    /// The steps the published voice's cache was made for, and its speaker's vector.
+    pub fn published_voice(flow: &File, prompt: &File) -> Result<(usize, Vec<f32>), String> {
+        let slots = match prompt.shape("prompt_cache.estimator_cnn_cache")?[..] {
+            [PASSES, slots, 2, _] => slots,
+            ref other => return Err(format!("prompt_cache.gguf: the flow's convolutions' cache is {other:?}")),
+        };
+        let count = blocks(flow);
+        if count == 0 || slots == 0 || slots % count != 0 {
+            return Err(format!("prompt_cache.gguf: the flow's cache is of {slots} blocks, where it has {count} a step"));
+        }
+        let shape = prompt.shape("prompt_cache.spk_cb")?;
+        match shape[..] {
+            [1, _] | [_] => Ok((slots / count, prompt.values("prompt_cache.spk_cb", &shape)?)),
+            ref other => Err(format!("prompt_cache.gguf: the voice is {other:?}")),
+        }
+    }
+
+    /// Takes the published voice's recording for heard; the memory a turn starts with.
+    pub fn published(&mut self, prompt: &File) -> Result<Memory, String> {
+        let (width, heads, head) = (self.width, self.heads, self.width / self.heads);
+        let (steps, count) = (self.steps(), self.blocks.len());
+        let rows = match prompt.shape("prompt_cache.estimator_att_cache")?[..] {
+            [_, _, rows, _] if rows > 0 => rows,
+            ref other => return Err(format!("prompt_cache.gguf: the flow's cache is {other:?}")),
         };
         let cache = prompt.values("prompt_cache.estimator_att_cache", &[PASSES, steps * count * heads, rows, 2 * head])?;
         let slots = steps * count * PASSES * heads;
@@ -191,19 +229,31 @@ impl Flow {
                 Past { keys: none(), values: none(), into1: [into(0, 0), into(1, 0)], into2: [into(0, width), into(1, width)] }
             })
             .collect();
-        let this = Self {
-            mels,
-            width,
-            heads,
-            times,
-            enter: flow.linear("estimator.in_proj", width, inputs)?,
-            blocks,
-            last_mods: flow.linear("estimator.final_layer.adaLN_modulation.1", 2 * width, width)?.run(&time),
-            leave: flow.linear("estimator.final_layer.linear", mels, width)?,
-            speaker: extra.linear("spk_embed_affine_layer", mels, voice.0)?.run(&unit(&voice.1)),
-            prompt: Prompt { rows, keys, values },
+        self.prompt = Prompt { rows, keys, values };
+        Ok(memory)
+    }
+
+    /// Hears a voice's recording: `mel`, its spectrogram, and `lead`, what the encoder makes of its tokens. The memory a
+    /// turn starts with.
+    pub fn hear(&mut self, lead: &[f32], mel: &[f32], noise: Vec<f32>) -> Memory {
+        let (rows, head) = (mel.len() / self.mels, self.width / self.heads);
+        let deaf = || {
+            let (none, zeros) = (|| vec![Vec::new(); PASSES * self.heads], || vec![0.0; 2 * self.width]);
+            Past { keys: none(), values: none(), into1: [zeros(), zeros()], into2: [zeros(), zeros()] }
         };
-        Ok((this, memory))
+        let mut memory: Memory = (0..self.steps() * self.blocks.len()).map(|_| deaf()).collect();
+        self.go(lead, mel, noise, &mut memory, rows);
+        let kept = |of: fn(&mut Past) -> &mut Vec<Vec<f32>>, memory: &mut Memory| -> Vec<Vec<f32>> { memory.iter_mut().flat_map(|past| of(past).iter_mut().map(std::mem::take)).collect() };
+        let keys = kept(|past| &mut past.keys, &mut memory).concat();
+        let across = kept(|past| &mut past.values, &mut memory);
+        let mut values = vec![0.0f32; keys.len()];
+        values.par_chunks_mut(rows * head).zip(across).for_each(|(values, across)| {
+            for (r, row) in across.chunks_exact(head).enumerate() {
+                row.iter().enumerate().for_each(|(d, &v)| values[d * rows + r] = v);
+            }
+        });
+        self.prompt = Prompt { rows, keys, values };
+        memory
     }
 
     pub fn steps(&self) -> usize {
@@ -212,9 +262,14 @@ impl Flow {
 
     /// The mel spectrogram (`[rows, mels]`) `lead` (the encoder's rows) and `noise` (as many) come to.
     pub fn run(&self, lead: &[f32], noise: Vec<f32>, memory: &mut Memory) -> Vec<f32> {
+        self.go(lead, &[], noise, memory, HISTORY)
+    }
+
+    /// [`Self::run`], told that the spectrogram is `known` (or nothing of it), with the newest `keep` rows kept.
+    fn go(&self, lead: &[f32], known: &[f32], noise: Vec<f32>, memory: &mut Memory, keep: usize) -> Vec<f32> {
         let mut x = noise;
         for step in 0..self.steps() {
-            let v = self.step(step, &x, lead, memory);
+            let v = self.one(step, &x, lead, known, memory, keep);
             let (guided, free) = v.split_at(x.len());
             let ahead = self.times[step + 1] - self.times[step];
             for ((x, g), f) in x.iter_mut().zip(guided).zip(free) {
@@ -225,16 +280,24 @@ impl Flow {
     }
 
     /// Where step `step` would take `x`: the guided pass's rows, then the free one's.
+    #[cfg(test)]
     pub fn step(&self, step: usize, x: &[f32], lead: &[f32], memory: &mut Memory) -> Vec<f32> {
+        self.one(step, x, lead, &[], memory, HISTORY)
+    }
+
+    fn one(&self, step: usize, x: &[f32], lead: &[f32], known: &[f32], memory: &mut Memory, keep: usize) -> Vec<f32> {
         let (w, mels, rows) = (self.width, self.mels, x.len() / self.mels);
-        // (the free pass is told neither what is said nor by whom; the last quarter is a mel to continue, which there
-        // never is)
+        // (the free pass is told neither what is said nor by whom; the last quarter is the spectrogram where it is known,
+        // which only a voice's own recording's is)
         let mut into = vec![0.0f32; PASSES * rows * 4 * mels];
         for (r, row) in into.chunks_exact_mut(4 * mels).enumerate() {
             row[..mels].copy_from_slice(&x[r % rows * mels..][..mels]);
             if r < rows {
                 row[mels..2 * mels].copy_from_slice(&lead[r * mels..][..mels]);
                 row[2 * mels..3 * mels].copy_from_slice(&self.speaker);
+                if let Some(known) = known.get(r * mels..(r + 1) * mels) {
+                    row[3 * mels..].copy_from_slice(known);
+                }
             }
         }
         let mut h = self.enter.run(&into);
@@ -242,7 +305,7 @@ impl Flow {
             let slot = step * self.blocks.len() + b;
             let mods = &block.mods[step * 9 * w..(step + 1) * 9 * w];
             let m = |i: usize| &mods[i * w..(i + 1) * w];
-            let y = self.attention(block, slot, &modulated(&h, m(0), m(1)), &mut memory[slot]);
+            let y = self.attention(block, slot, &modulated(&h, m(0), m(1)), &mut memory[slot], keep);
             add_gated(&mut h, &y, m(2));
             let y = convolved(block, &modulated(&h, m(6), m(7)), &mut memory[slot]);
             add_gated(&mut h, &y, m(8));
@@ -255,7 +318,7 @@ impl Flow {
     }
 
     /// Each pass's rows attending to the prompt's, the turn's newest and each other.
-    fn attention(&self, block: &Block, slot: usize, x: &[f32], past: &mut Past) -> Vec<f32> {
+    fn attention(&self, block: &Block, slot: usize, x: &[f32], past: &mut Past, keep: usize) -> Vec<f32> {
         let (w, heads) = (self.width, self.heads);
         let (head, rows) = (w / heads, x.len() / w / PASSES);
         let (mut q, mut k, v) = (block.q.run(x), block.k.run(x), block.v.run(x));
@@ -289,7 +352,7 @@ impl Flow {
                 axpy_fast(y, value, weight);
             }
         });
-        past.keys.iter_mut().chain(&mut past.values).for_each(|held| held.truncate(HISTORY * head));
+        past.keys.iter_mut().chain(&mut past.values).for_each(|held| held.truncate(keep * head));
         block.out.run(&y)
     }
 }

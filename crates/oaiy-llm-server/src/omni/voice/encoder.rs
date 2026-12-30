@@ -5,7 +5,7 @@ use ggml_quants::f32_dot::{axpy_fast, dot_rows_fast};
 use rayon::prelude::*;
 
 use super::layers::{map, silu, softmax, Conv, File, Linear, Norm};
-use super::{CHUNK, HISTORY, LOOKAHEAD};
+use super::{CHUNK, HISTORY, LOOKAHEAD, ROWS};
 
 /// One conformer layer: attention that knows how far apart two rows are, then a feed-forward.
 pub(super) struct Layer {
@@ -22,6 +22,26 @@ pub(super) struct Layer {
     pub norm_forward: Norm,
     pub up: Linear,
     pub down: Linear,
+}
+
+/// The tokens a chunk is heard with: those of the voice's prompt, the newest kept behind them, and the most a chunk has.
+#[derive(Clone, Copy)]
+pub(super) struct Reach {
+    pub prompt: usize,
+    pub history: usize,
+    pub most: usize,
+}
+
+impl Reach {
+    /// A turn's, in a voice whose recording has `prompt` tokens.
+    pub fn speaking(prompt: usize) -> Self {
+        Self { prompt, history: HISTORY / ROWS, most: CHUNK + LOOKAHEAD }
+    }
+
+    /// That recording's own: heard whole, and all of it kept.
+    pub fn hearing(prompt: usize) -> Self {
+        Self { prompt, history: 0, most: prompt }
+    }
 }
 
 /// The layers at one rate, and the window they look back over.
@@ -94,8 +114,7 @@ impl Memory {
 pub(super) const LEAK: f32 = 0.01;
 
 impl Encoder {
-    /// The network, and a turn's memory as the default voice's prompt left it.
-    pub fn load(encoder: &File, extra: &File, prompt: &File, mels: usize) -> Result<(Self, Memory), String> {
+    pub fn load(encoder: &File, extra: &File, reach: Reach, mels: usize) -> Result<Self, String> {
         let (vocabulary, width) = match extra.shape("input_embedding.weight")?[..] {
             [n, w] if n > 0 && w > 0 => (n, w),
             ref other => return Err(format!("flow_extra.gguf: the token table is {other:?}")),
@@ -104,20 +123,15 @@ impl Encoder {
             [h, d] if h > 0 && h.checked_mul(d) == Some(width) => h,
             ref other => return Err(format!("encoder.gguf: the heads are {other:?} for rows of {width}")),
         };
-        let (layers, frames) = match prompt.shape("prompt_cache.conformer_att_cache")?[..] {
-            [l, h, f, kv] if h == heads && kv == 2 * width / heads && f > 0 && f % 2 == 0 && f <= 1 << 14 => (l, f),
-            ref other => return Err(format!("prompt_cache.gguf: the encoder's cache is {other:?}")),
-        };
-        let count = |prefix: &str| (0..layers).take_while(|i| encoder.shape(&format!("{prefix}.{i}.norm_mha.weight")).is_ok()).count();
-        let (slow, fast) = (count("encoders"), count("up_encoders"));
-        if slow + fast != layers {
-            return Err(format!("the encoder has {slow} + {fast} layers and the default voice's cache {layers}"));
-        }
-        let stage = |prefix: &str, count: usize, prompt: usize, history: usize, most: usize| -> Result<Stage, String> {
-            let mut stage = Stage { layers: Vec::new(), prompt, history, most };
+        // (`rows` of a token's: one at the tokens' rate, two at the sound's)
+        let stage = |prefix: &str, rows: usize| -> Result<Stage, String> {
+            let mut stage = Stage { layers: Vec::new(), prompt: rows * reach.prompt, history: rows * reach.history, most: rows * reach.most };
             let places = places(&stage, width);
-            for i in 0..count {
+            for i in (0..).take_while(|i| encoder.shape(&format!("{prefix}.{i}.norm_mha.weight")).is_ok()) {
                 stage.layers.push(Layer::load(encoder, &format!("{prefix}.{i}"), width, heads, &places)?);
+            }
+            if stage.layers.is_empty() {
+                return Err(format!("encoder.gguf: no layers {prefix}"));
             }
             Ok(stage)
         };
@@ -130,18 +144,44 @@ impl Encoder {
             embed_norm: encoder.norm("embed.out.1", width, 1e-5)?,
             look1: encoder.conv("pre_lookahead_layer.conv1", width, width)?,
             look2: encoder.conv("pre_lookahead_layer.conv2", width, width)?,
-            slow: stage("encoders", slow, frames / 2, HISTORY / 2, CHUNK + LOOKAHEAD)?,
+            slow: stage("encoders", 1)?,
             up: encoder.conv("up_layer.conv", width, width)?,
             up_embed: encoder.linear("up_embed.out.0", width, width)?,
             up_norm: encoder.norm("up_embed.out.1", width, 1e-5)?,
-            fast: stage("up_encoders", fast, frames, HISTORY, 2 * (CHUNK + LOOKAHEAD))?,
+            fast: stage("up_encoders", ROWS)?,
             last_norm: encoder.norm("after_norm", width, 1e-5)?,
             to_mels: extra.linear("encoder_proj", mels, width)?,
         };
         if this.look1.k != LOOKAHEAD + 1 {
             return Err(format!("the encoder looks {} tokens ahead, not {LOOKAHEAD}", this.look1.k - 1));
         }
-        let (look, up) = (this.look2.k - 1, this.up.k - 1);
+        Ok(this)
+    }
+
+    /// A turn's memory before anything is heard.
+    pub fn deaf(&self) -> Memory {
+        let none = |stage: &Stage| {
+            let none = || vec![Vec::new(); self.heads];
+            stage.layers.iter().map(|_| Past { keys: none(), values: none() }).collect()
+        };
+        let rows = |conv: &Conv| vec![0.0; (conv.k - 1) * self.width];
+        Memory { look: rows(&self.look2), up: rows(&self.up), slow: none(&self.slow), fast: none(&self.fast) }
+    }
+
+    /// The tokens of the recording `prompt` (the published voice's) has.
+    pub fn published_tokens(prompt: &File) -> Result<usize, String> {
+        match prompt.shape("prompt_cache.conformer_att_cache")?[..] {
+            [_, _, f, _] if f > 0 && f % ROWS == 0 && f <= 1 << 14 => Ok(f / ROWS),
+            ref other => Err(format!("prompt_cache.gguf: the encoder's cache is {other:?}")),
+        }
+    }
+
+    /// A turn's memory as hearing the published voice left it.
+    pub fn published(&self, prompt: &File) -> Result<Memory, String> {
+        let (width, heads, frames) = (self.width, self.heads, self.fast.prompt);
+        let slow = self.slow.layers.len();
+        let layers = slow + self.fast.layers.len();
+        let (look, up) = (self.look2.k - 1, self.up.k - 1);
         let rows = prompt.values("prompt_cache.conformer_cnn_cache", &[1, look + up, width])?;
         let cache = prompt.values("prompt_cache.conformer_att_cache", &[layers, heads, frames, 2 * width / heads])?;
         let head = width / heads;
@@ -157,13 +197,12 @@ impl Encoder {
             };
             Past { keys: part(0), values: part(head) }
         };
-        let memory = Memory {
+        Ok(Memory {
             look: rows[..look * width].to_vec(),
             up: rows[look * width..].to_vec(),
-            slow: (0..slow).map(|l| past(l, frames / 2)).collect(),
+            slow: (0..slow).map(|l| past(l, frames / ROWS)).collect(),
             fast: (slow..layers).map(|l| past(l, frames)).collect(),
-        };
-        Ok((this, memory))
+        })
     }
 
     /// The rows (`[2 rows a token, mels]`) `tokens` lead the flow by: of all but the last three, which stay the next

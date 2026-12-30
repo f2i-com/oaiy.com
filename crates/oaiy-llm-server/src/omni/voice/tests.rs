@@ -13,7 +13,7 @@ fn folder() -> Option<PathBuf> {
 }
 
 fn on_the_cpu() -> Option<Voice> {
-    folder().map(|folder| Voice::load(&folder, Arc::new(CpuBackend::new())).unwrap())
+    folder().map(|folder| Voice::load(&folder, Arc::new(CpuBackend::new()), None).unwrap())
 }
 
 /// The publisher's program's own numbers for two turns, and the turns' plans: too large for the repository, so only where
@@ -78,11 +78,11 @@ fn a_voice_and_its_turns_go_between_threads() {
 fn what_cannot_be_spoken_is_an_error() {
     let empty = std::env::temp_dir().join(format!("oaiy-no-voice-{}", std::process::id()));
     std::fs::create_dir_all(&empty).unwrap();
-    let missing = Voice::load(&empty, Arc::new(CpuBackend::new())).err();
+    let missing = Voice::load(&empty, Arc::new(CpuBackend::new()), None).err();
     for name in ["encoder", "flow_extra", "flow_matching", "causal_hift", "prompt_cache"] {
         std::fs::write(empty.join(format!("{name}.gguf")), b"GGUF\x03\0\0\0 and no more").unwrap();
     }
-    let broken = Voice::load(&empty, Arc::new(CpuBackend::new())).err();
+    let broken = Voice::load(&empty, Arc::new(CpuBackend::new()), None).err();
     std::fs::remove_dir_all(&empty).unwrap();
     assert!(missing.is_some() && broken.is_some());
     let Some(voice) = on_the_cpu() else { return };
@@ -94,6 +94,38 @@ fn what_cannot_be_spoken_is_an_error() {
     let shortest = speaking.end(&voice).unwrap();
     assert_eq!(shortest.len(), SHORTEST * ROWS * vocoder::ROW);
     assert!(speaking.push(&voice, &[4218], false).is_err() && speaking.end(&voice).is_err());
+}
+
+/// A voice as its recording gives it, against the caches the publisher's converter writes for it from the same noise: a
+/// folder `OAIY_MINICPMO_MADE` names has the voice (`voice`), the noise (`noise.f32`) and the converter's
+/// `prompt_cache.gguf`.
+#[test]
+fn a_voice_is_heard_as_the_publishers_converter_hears_it() {
+    let (Some(folder), Some(made)) = (folder(), std::env::var_os("OAIY_MINICPMO_MADE").map(PathBuf::from)) else { return };
+    let voice = Made::read(&std::fs::read(made.join("voice")).unwrap()).unwrap();
+    let open = |folder: &Path, name: &str| File::open(folder, name).unwrap();
+    let (extra, matching, conformer) = (open(&folder, "flow_extra.gguf"), open(&folder, "flow_matching.gguf"), open(&folder, "encoder.gguf"));
+    let prompt = open(&made, "prompt_cache.gguf");
+    let (steps, speaker) = flow::Flow::published_voice(&matching, &prompt).unwrap();
+    assert!(apart(&voice.speaker, &speaker) < 1e-6);
+    let tokens = encoder::Encoder::published_tokens(&prompt).unwrap();
+    let load = |reach| encoder::Encoder::load(&conformer, &extra, reach, voice.mels()).unwrap();
+    let hearing = load(Reach::hearing(tokens));
+    let from = Instant::now();
+    let mut heard = hearing.deaf();
+    let lead = hearing.run(&[&voice.tokens[..], &voice.tokens[..LOOKAHEAD]].concat(), false, &mut heard);
+    let mut flow = flow::Flow::load(&matching, &extra, steps, &voice.speaker).unwrap();
+    let kept = flow.hear(&lead, &voice.mel, values(made.join("noise.f32")));
+    println!("{tokens} tokens heard in {:.1} s", from.elapsed().as_secs_f64());
+    let want = load(Reach::speaking(tokens)).published(&prompt).unwrap();
+    let all = |past: &[encoder::Past]| past.iter().flat_map(|p| p.keys.iter().chain(&p.values)).flatten().copied().collect::<Vec<f32>>();
+    let rows = |past: &flow::Memory| past.iter().flat_map(|p| p.into1.iter().chain(&p.into2)).flatten().copied().collect::<Vec<f32>>();
+    let mut far = vec![apart(&heard.look, &want.look), apart(&heard.up, &want.up), apart(&all(&heard.slow), &all(&want.slow)), apart(&all(&heard.fast), &all(&want.fast))];
+    let (keys, across) = (std::mem::take(&mut flow.prompt.keys), std::mem::take(&mut flow.prompt.values));
+    let published = flow.published(&prompt).unwrap();
+    far.extend([apart(&rows(&kept), &rows(&published)), apart(&keys, &flow.prompt.keys), apart(&across, &flow.prompt.values)]);
+    println!("the encoder's rows, keys and values {:.1e} {:.1e} {:.1e} {:.1e}, the flow's {:.1e} {:.1e} {:.1e}", far[0], far[1], far[2], far[3], far[4], far[5], far[6]);
+    assert!(far.iter().all(|&f| f < 1e-3), "{far:?}");
 }
 
 /// A turn keeps as much after seven seconds as after five.
@@ -200,7 +232,7 @@ fn whole_turns_are_the_publishers() {
 fn on_a_device() -> Option<Voice> {
     std::env::var("OAIY_WEBGPU_ADAPTER").ok().filter(|name| !name.trim().is_empty())?;
     let folder = folder()?;
-    let voice = Voice::load(&folder, Arc::new(ggml_rs_wgpu::WgpuBackend::new(Some(4 << 30)).unwrap())).unwrap();
+    let voice = Voice::load(&folder, Arc::new(ggml_rs_wgpu::WgpuBackend::new(Some(4 << 30)).unwrap()), None).unwrap();
     assert!(voice.on_device());
     Some(voice)
 }
