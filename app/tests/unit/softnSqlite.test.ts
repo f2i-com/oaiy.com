@@ -10,6 +10,10 @@ import {
   isSoftnApp,
   isWebApp,
 } from '../../src/softn/softn';
+import { exampleCatalogue } from '../../src/softn/knowledge';
+import INDEX_PHP from '../../starters/react-php/backend/index.php?raw';
+import SCHEMA_SQL from '../../starters/react-php/db/schema.sql?raw';
+import APP_TSX from '../../starters/react-php/src/App.tsx?raw';
 import { validateAppDatabases } from '../../src/softn/sqlite';
 import { Vfs } from '../../src/vfs/vfs';
 
@@ -24,6 +28,22 @@ const callTool = (ctx: ReturnType<typeof makeCtx>, name: string, input: Record<s
   runTool({ id: `t-${name}`, name, input }, ctx);
 
 describe('SoftN Container v2 full-stack & XDB SQLite harness', () => {
+  it("installs the React + PHP starter as it is on disk, with nothing for the check to say, and lists it among the starters", async () => {
+    const ctx = makeCtx();
+    const installed = await callTool(ctx, 'softn_examples', { name: 'react-php', install_to: 'apps' });
+    expect(installed.isError).toBe(false);
+    const [root] = findApps(ctx.vfs);
+    expect(root).toBe('apps/Repair-Desk');
+    expect(checkProject(ctx.vfs, root)).toEqual([]);
+    expect(await validateAppDatabases(ctx.vfs, root)).toEqual([]);
+    const onDisk: Record<string, string> = { 'src/App.tsx': APP_TSX, 'backend/index.php': INDEX_PHP, 'db/schema.sql': SCHEMA_SQL };
+    for (const [path, text] of Object.entries(onDisk)) expect(ctx.vfs.readText(`${root}/${path}`).replaceAll('\r\n', '\n')).toBe(text.replaceAll('\r\n', '\n'));
+    const listed = (await exampleCatalogue()).find((e) => e.slug === 'react-php');
+    expect(listed).toMatchObject({ name: 'Repair Desk', tags: ['React + PHP', 'web app', 'starter'] });
+    const jobs = await callTool(ctx, 'sqlite_query', { app: root, sql: 'SELECT item, name FROM jobs JOIN customers ON customers.id = customer_id ORDER BY jobs.id' });
+    expect(JSON.parse(jobs.content).rows).toEqual([{ item: 'Road bike: new chain', name: 'Ana Lopez' }, { item: 'Kettle: leaks at the base', name: 'Sam Reed' }]);
+  });
+
   it('installs the fullstack-sqlite starter, validates it with XDB SQLite WASM, and round-trips .softn export', async () => {
     const ctx = makeCtx();
     const installed = await callTool(ctx, 'softn_examples', { name: 'fullstack-sqlite', install_to: 'apps' });
@@ -85,6 +105,9 @@ describe('SoftN Container v2 full-stack & XDB SQLite harness', () => {
       params: ['Ship Container v2 full-stack app', 3],
     });
     expect(execRes.isError, execRes.content).toBe(false);
+    expect(JSON.parse(execRes.content)).not.toHaveProperty('note');
+    const timed = await callTool(ctx, 'sqlite_execute', { app: root, sql: "CREATE TABLE visits (id INTEGER PRIMARY KEY, at TEXT DEFAULT CURRENT_TIMESTAMP)" });
+    expect(JSON.parse(timed.content).note).toContain("SQLite's clock stands still here");
     const execJson = JSON.parse(execRes.content) as { file: string; bytes: number };
     expect(execJson.bytes).toBeGreaterThanOrEqual(4096);
     expect(ctx.vfs.exists(`/${root}/${execJson.file}`)).toBe(true);

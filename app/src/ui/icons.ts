@@ -144,6 +144,8 @@ export function fileIcon(name: string, dir = false, open = false): { icon: strin
     case 'js': case 'mjs': case 'cjs': case 'jsx': return { icon: 'code', tone: 'js' };
     case 'ts': case 'tsx': case 'mts': return { icon: 'code', tone: 'ts' };
     case 'py': return { icon: 'code', tone: 'py' };
+    case 'php': case 'phtml': case 'rs': return { icon: 'server', tone: 'ts' };
+    case 'sql': case 'db': case 'sqlite': case 'sqlite3': return { icon: 'database', tone: 'data' };
     case 'html': case 'htm': case 'xml': return { icon: 'code', tone: 'html' };
     case 'css': case 'scss': return { icon: 'hash', tone: 'css' };
     case 'json': case 'webmanifest': return { icon: 'braces', tone: 'json' };

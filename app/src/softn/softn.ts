@@ -23,7 +23,7 @@ import webGuide from './web-starters.md?raw';
 import { NetGate } from '../gate/netgate';
 import { SandboxHost } from '../sandbox/host';
 import { runInSandbox } from '../sandbox/runner';
-import { givesAll, pageGivesAll, pageHabits, scriptHabits } from './webHabits';
+import { givesAll, jsxHabits, pageGivesAll, pageHabits, scriptHabits, sqlClock } from './webHabits';
 
 export interface SoftnManifest {
   name?: unknown;
@@ -869,25 +869,31 @@ export function checkProject(vfs: Vfs, root = ''): Finding[] {
     const runtimeVue = present.has('vendor/vue.js');
     // (The app's own code: a library's is as its authors wrote it, and is not the agent's to change.)
     const ownCode = (path: string, bytes: Uint8Array): boolean =>
-      /\.(?:m?[jt]s|html?)$/i.test(path) && !/^(?:server|backend|private|__softn_generated__)\/|(?:^|\/)(?:vendors?|node_modules)\/|\.min\.m?js$/i.test(path) && bytes.byteLength <= 300_000;
+      /\.(?:m?[jt]s|[jt]sx|html?)$/i.test(path) && !/^(?:server|backend|private|__softn_generated__)\/|(?:^|\/)(?:vendors?|node_modules)\/|\.min\.m?js$/i.test(path) && bytes.byteLength <= 300_000;
     const given = [...files].filter(([path, bytes]) => ownCode(path, bytes)).flatMap(([path]) => (/\.html?$/i.test(path) ? pageGivesAll : givesAll)(vfs.readText(inApp(root, path))));
     for (const [path, bytes] of files) {
       if (/\.(?:db|sqlite|sqlite3)$/i.test(path) && bytes.byteLength > 0 && !isSqliteHeader(bytes)) {
         err(path, 'Not a valid SQLite 3 database file (missing SQLite format 3 header).');
       }
+      if (/\.(?:sql|php|rs|py|m?[jt]sx?)$/i.test(path) && !/(?:^|\/)(?:vendors?|node_modules)\//i.test(path) && bytes.byteLength <= 300_000) {
+        const clock = sqlClock(vfs.readText(inApp(root, path)), /\.sql$/i.test(path));
+        if (clock) warn(path, `line ${clock.line}: ${clock.message}`);
+      }
       if (/^(?:server|backend|private|__softn_generated__)\//i.test(path)) continue;
-      if (/\.(jsx|vue)$/i.test(path) && !present.has(`__softn_generated__/${path}.js`)) {
-        err(path, 'This component needs its prepared JavaScript module. Export it from SoftN Studio or Builder, or write it as a .js module (React.createElement for JSX, h(…) for a Vue template).');
+      if (/\.vue$/i.test(path) && !present.has(`__softn_generated__/${path}.js`)) {
+        err(path, 'This component needs its prepared JavaScript module. Export it from SoftN Studio or Builder, or write it as a .js module (h(…) for its template).');
       }
       if (ownCode(path, bytes)) {
         const text = vfs.readText(inApp(root, path));
-        for (const { line, message } of /\.html?$/i.test(path) ? pageHabits(text, runtimeVue, given) : scriptHabits(text, runtimeVue, given)) warn(path, `line ${line}: ${message}`);
+        const habits = /\.html?$/i.test(path) ? pageHabits(text, runtimeVue, given) : [...scriptHabits(text, runtimeVue, given), ...(/x$/i.test(path) ? jsxHabits(text) : [])];
+        for (const { line, message } of habits) warn(path, `line ${line}: ${message}`);
       }
       if (/\.html?$/i.test(path)) {
         for (const src of pageLogicSources(vfs.readText(inApp(root, path)))) {
           const url = src.split(/[?#]/)[0];
-          const script = url.startsWith('/') ? resolveInApp('index.html', url.slice(1)) : resolveInApp(path, url);
-          if (url && (!script || !present.has(script))) err(path, `Script ${src} is missing from the app.`);
+          // (from the site's root: the app's own, or its `frontendRoot`)
+          const places = url.startsWith('/') ? ['', frontendRoot && `${frontendRoot}/`].map((folder) => resolveInApp('index.html', folder + url.slice(1))) : [resolveInApp(path, url)];
+          if (url && !places.some((script) => script && present.has(script))) err(path, `Script ${src} is missing from the app.`);
         }
       }
     }
@@ -1216,12 +1222,12 @@ export const SOFTN_FULLSTACK_SQLITE: Array<[string, string]> = [
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   title TEXT NOT NULL,
   done INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  created_at TEXT
 );
 
-INSERT INTO items (title, done) VALUES
-  ('Explore embedded XDB SQLite backend', 0),
-  ('Add or toggle an item and reload to verify persistence', 0);
+INSERT INTO items (title, done, created_at) VALUES
+  ('Explore embedded XDB SQLite backend', 0, '2026-11-30T09:30:00.000Z'),
+  ('Add or toggle an item and reload to verify persistence', 0, '2026-11-30T09:31:00.000Z');
 `,
   ],
   [
@@ -1244,7 +1250,7 @@ function handleRequest(req) {
     const body = JSON.parse(req.body || '{}');
     const title = String(body.title || '').trim();
     if (!title) return json(400, { error: 'Title is required.' });
-    const res = db.run('INSERT INTO items (title, done) VALUES (?, 0)', [title]);
+    const res = db.run('INSERT INTO items (title, done, created_at) VALUES (?, 0, ?)', [title, new Date().toISOString()]);
     const item = db.first('SELECT id, title, done, created_at FROM items WHERE id = ?', [res.last_insert_rowid]);
     return json(201, { item: item });
   }

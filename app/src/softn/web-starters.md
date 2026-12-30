@@ -1,13 +1,13 @@
 # Build a SoftN Container v2 app in OAIY
 
-Choose the stack the user asks for. Vanilla JavaScript is the smallest starting point. React and Vue use the same HTML, CSS and JavaScript project layout. For apps that need a server API and relational database, use the **Full-Stack SQLite** starter (`fullstack-sqlite`), which runs an embedded backend and **XDB SQLite** completely offline inside the sandboxed Container v2 runtime.
+Choose the stack the user asks for. Vanilla JavaScript is the smallest starting point. React and Vue use the same HTML, CSS and JavaScript project layout. For an app that needs a server and a database, use **React + PHP** (`react-php`: React in TSX, a PHP API) or **Full-Stack SQLite** (`fullstack-sqlite`: plain JavaScript, a JavaScript API). Both keep their data in **XDB SQLite**, and run whole and offline inside the sandboxed Container v2 runtime. The backend can be PHP, JavaScript, TypeScript, Python or Rust, with any frontend.
 
 ## Start a project
 
-Call `softn_examples` with `name` set to `vanilla-js`, `react`, `vue`, or `fullstack-sqlite` and `install_to` set to a project folder. The tool returns the new app's path. Read its `app.js`, `index.html`, `manifest.json` (and `backend/server.js` / `db/schema.sql` for full-stack apps) before editing. For example, to build a full-stack SQLite app or a React tracker in the workspace:
+Call `softn_examples` with `name` set to `vanilla-js`, `react`, `vue`, `react-php` or `fullstack-sqlite` and `install_to` set to a project folder. The tool returns the new app's path and files. Read its scripts, `index.html`, `manifest.json` (and `backend/` and `db/schema.sql` for full-stack apps) before editing. For example, to build a React app with a PHP API or a React tracker in the workspace:
 
 ```json
-{"name":"fullstack-sqlite","install_to":"apps"}
+{"name":"react-php","install_to":"apps"}
 ```
 
 ```json
@@ -47,6 +47,22 @@ function Counter() {
 createRoot(document.getElementById('app')).render(React.createElement(Counter));
 ```
 
+JSX works too, with no build step and no `vendor/react.js`: SoftN brings a React of its own for `.tsx` and `.jsx` files. The `react-php` starter is written this way. Load the first file with `<script type="module" src="./src/main.tsx"></script>`:
+
+```tsx
+import { useState } from 'react';
+import { createRoot } from 'react-dom/client';
+
+function Counter() {
+  const [count, setCount] = useState(0);
+  return <button onClick={() => setCount(count + 1)}>{`Count ${count}`}</button>;
+}
+
+createRoot(document.getElementById('app')!).render(<Counter />);
+```
+
+Use one or the other in an app: JSX never uses `vendor/react.js`, so elements of the two do not mix.
+
 ## Vue
 
 The Vue starter includes its runtime in `vendor/vue.js`. Edit its component or add more JavaScript modules using `ref` and `h`:
@@ -66,9 +82,16 @@ createApp({
 
 ## Full-Stack Backends & XDB SQLite
 
-SoftN Container v2 supports embedded full-stack backends (`javascript`, `typescript`, `python`, `php`, `rust`) and pure-Rust **XDB SQLite** (`xdb-wasm.wasm`) right inside OAIY's sandboxed preview — no external server required!
+SoftN Container v2 runs embedded backends (`php`, `javascript`, `typescript`, `python`, `rust`) and **XDB SQLite** (`xdb-wasm.wasm`) inside OAIY's sandboxed preview, with no other server.
 
-Declare `backend` and `databases` in `manifest.json`:
+To give any web app a backend, new or existing:
+
+1. Write the entry file in `backend/` (`index.php`, `server.js`, `server.ts`, `server.py` or `src/main.rs`).
+2. Write the tables in `db/schema.sql`. It runs once, when the app is first opened.
+3. Declare both in `manifest.json`. `routes` are the paths the backend answers; every other path is a file of the app.
+4. Call it from the page with `fetch('/api/…')`. Check `response.ok`, and show the person what the backend refused and why.
+
+`softn_check` waits for the backend's first answers and reports what it could not run, or answered with 500.
 
 ```json
 {
@@ -93,9 +116,45 @@ Declare `backend` and `databases` in `manifest.json`:
 }
 ```
 
+### PHP backend (`backend/index.php`)
+
+Set `"runtime": "php"` and `"entry": "backend/index.php"`. Every request under `routes` runs the file from the top, as on a web server: `$_SERVER['REQUEST_METHOD']`, `$_SERVER['REQUEST_URI']`, `$_GET`, `php://input`, `http_response_code()` and `header()`. PDO opens the database by the manifest's `file`. Composer is not there: write your own classes, or put a library's files in `backend/vendor/`.
+
+```php
+<?php
+declare(strict_types=1);
+
+$db = new PDO('sqlite:app.db');
+$db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+$db->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
+$path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
+$input = json_decode(file_get_contents('php://input') ?: '{}', true) ?? [];
+
+function answer(array $data, int $status = 200): never
+{
+    http_response_code($status);
+    header('Content-Type: application/json');
+    echo json_encode($data);
+    exit;
+}
+
+if ($path === '/api/notes' && $_SERVER['REQUEST_METHOD'] === 'GET') {
+    answer(['notes' => $db->query('SELECT id, title FROM notes ORDER BY id DESC')->fetchAll()]);
+}
+if ($path === '/api/notes' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    $title = trim((string) ($input['title'] ?? ''));
+    if ($title === '') {
+        answer(['error' => 'Enter a title.'], 422);
+    }
+    $db->prepare('INSERT INTO notes (title) VALUES (?)')->execute([$title]);
+    answer(['id' => (int) $db->lastInsertId(), 'title' => $title], 201);
+}
+answer(['error' => 'Not found'], 404);
+```
+
 ### Embedded JavaScript / TypeScript backend (`backend/server.js`)
 
-Define a synchronous `handleRequest(req)` (where `req` has `method`, `path`, `query`, `headers`, `body`) and return `{ status, headers?, json? | body? }`. Use the built-in `sqlite.open('app.db')` handle (`query`, `execute`, `all`, `first`, `get`, `run`, `seedJson`, `close`):
+For TypeScript set `"runtime": "typescript"` and `"entry": "backend/server.ts"`; the rest is the same. Define a synchronous `handleRequest(req)` (where `req` has `method`, `path`, `query`, `headers`, `body`) and return `{ status, headers?, json? | body? }`. Use the built-in `sqlite.open('app.db')` handle (`query`, `execute`, `all`, `first`, `get`, `run`, `seedJson`, `close`):
 
 ```js
 function handleRequest(req) {
@@ -125,6 +184,40 @@ def handle_request(req):
     return {"status": 404, "json": {"error": "Not found"}}
 ```
 
+### Rust backend (`backend/src/main.rs`)
+
+Set `"runtime": "rust"` and `"entry": "backend/src/main.rs"`. Write an `axum` router with `serde`, and `sqlx`'s `SqlitePool` for the database. These are built in: nothing is downloaded or compiled ahead.
+
+```rust
+use axum::{extract::State, http::StatusCode, routing::get, Json, Router};
+use serde::{Deserialize, Serialize};
+use sqlx::{Row, SqlitePool};
+
+#[derive(Serialize)]
+struct Note { id: i64, title: String }
+
+#[derive(Deserialize)]
+struct NewNote { title: String }
+
+async fn list(State(db): State<SqlitePool>) -> Json<Vec<Note>> {
+    let rows = sqlx::query("SELECT id, title FROM notes ORDER BY id DESC").fetch_all(&db).await.unwrap();
+    Json(rows.into_iter().map(|row| Note { id: row.get("id"), title: row.get("title") }).collect())
+}
+
+async fn add(State(db): State<SqlitePool>, Json(note): Json<NewNote>) -> (StatusCode, Json<Note>) {
+    let done = sqlx::query("INSERT INTO notes (title) VALUES (?)").bind(&note.title).execute(&db).await.unwrap();
+    (StatusCode::CREATED, Json(Note { id: done.last_insert_rowid(), title: note.title }))
+}
+
+#[tokio::main]
+async fn main() {
+    let db = SqlitePool::connect("sqlite:app.db").await.unwrap();
+    let app = Router::new().route("/api/notes", get(list).post(add)).with_state(db);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await.unwrap();
+    axum::serve(listener, app).await.unwrap();
+}
+```
+
 ### Frontend-only XDB SQLite (`softn:sqlite`)
 
 Even without a backend, any Container v2 frontend module can import `softn:sqlite` directly:
@@ -149,12 +242,14 @@ These tools read and change the database file (or its seeds) in the project. The
 
 ## What differs from a browser
 
-An engine 2 app runs in SoftN's own sandbox. Nearly all of the browser's names work as they do on a web site: ES modules, `fetch` of the app's own files, `localStorage`, `sessionStorage`, IndexedDB, workers, canvas, SVG, forms, `<dialog>`, popovers, `history`, observers, `crypto.subtle`, `structuredClone`, downloads from a `Blob`, `window.print()`, and links to other pages of the app. TypeScript files run as they are, and `import React from 'react'` works. `softn_check` names the habits below where it finds them. Write these instead:
+An engine 2 app runs in SoftN's own sandbox. Nearly all of the browser's names work as they do on a web site: ES modules, `fetch` of the app's own files, `localStorage`, `sessionStorage`, IndexedDB, workers, canvas, SVG, forms, `<dialog>`, popovers, `history`, observers, `crypto.subtle`, `structuredClone`, downloads from a `Blob`, `window.print()`, and links to other pages of the app. TypeScript, TSX and JSX files run as they are. `softn_check` names the habits below where it finds them. Write these instead:
 
 - **Asking:** `confirm()` and `prompt()` throw. Show your own `<dialog>` (`showModal()`, `close()`) and carry on from its buttons. `alert()` works.
 - **Copying:** `navigator.clipboard.writeText(text)` works within a few seconds of the person's click or key, and is refused at any other time. The clipboard is never read: let the person paste into a field.
 - **Sizes:** the elements in the HTML have their size from the first line of the script. One the script adds or shows (a `<dialog>` just opened too) measures 0 until the next `requestAnimationFrame`. One the script makes larger or smaller can still give its old size there, the first time it is asked: take the size from a `ResizeObserver`, which comes at every change of size.
 - **Dates and money:** they follow the locale you name, and the person's own when you name none. Name one (`'en-AU'`) where the app is for one country, and the currency always: `n.toLocaleString('en-AU', { style: 'currency', currency: 'AUD' })`.
+- **The time in SQL:** `CURRENT_TIMESTAMP`, `datetime('now')` and the like always give 2026-01-01 00:00:00. Write the time from the backend's or the page's code, as a value of the `INSERT`: `gmdate('c')` in PHP, `new Date().toISOString()` in JavaScript.
+- **`<select>` in JSX:** it shows its last option at first, whatever its `value` says. Keep the choice in state and set it on the element too: `<select value={choice} onChange={(e) => setChoice(e.target.value)} ref={(el) => { if (el) el.value = choice; }}>`.
 - **Not there:** cookies, `speechSynthesis`, `Notification`, and other sites unless `permission.json` allows them.
 - **Vue:** the starter's Vue has no template compiler. Return `h(…)` from `setup()`; a `template` string or `{{ }}` in the page shows nothing.
 

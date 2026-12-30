@@ -84,6 +84,49 @@ try {
     for (const [name] of habits) expect(page.includes(`${name} fails`), `${name} works now: take it out of webHabits.ts and web-starters.md`);
   });
 
+  await check('a <select> in JSX and the time in SQL are wrong in this runtime, the check names both, and what it says to write instead works', async () => {
+    await app('react-habits', {
+      'index.html': html('<div id="root"></div><script type="module" src="./main.jsx"></script>'),
+      'main.jsx': `import { useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import sqlite from 'softn:sqlite';
+const db = await sqlite.open('a.db');
+const { at } = await db.first('SELECT CURRENT_TIMESTAMP AS at');
+const options = ['one', 'two', 'three'].map((v) => <option key={v} value={v}>{v}</option>);
+function App() {
+  const [choice, setChoice] = useState('two');
+  return <main>
+    <select aria-label="bare" value={choice} onChange={(e) => setChoice(e.target.value)}>{options}</select>
+    <select aria-label="with ref" value={choice} onChange={(e) => setChoice(e.target.value)} ref={(el) => { if (el) el.value = choice; }}>{options}</select>
+    <p>{\`chosen: \${choice}\`}</p><p>{\`sql: \${at}\`}</p>
+  </main>;
+}
+createRoot(document.getElementById('root')).render(<App />);`,
+    });
+    const checked = await tool('softn_check', { app: 'react-habits' });
+    expect(!checked.isError && checked.content.includes('line 10: a <select> shows its last option') && checked.content.includes("line 5: SQLite's clock stands still"), checked.content);
+    const page = await until('react-habits', 'sql: ');
+    expect(page.includes('[select "bare" = "three"'), `a <select> begins with its value now: take it out of webHabits.ts and web-starters.md\n${page}`);
+    expect(page.includes('sql: 2026-01-01 00:00:00'), `SQLite tells the time now: take it out of webHabits.ts and web-starters.md\n${page}`);
+    expect(page.includes('[select "with ref" = "two"'), page);
+    const chosen = await tool('softn_interact', { app: 'react-habits', actions: [{ select: 'with ref', value: 'one' }] });
+    expect(chosen.content.includes('chosen: one') && chosen.content.includes('[select "with ref" = "one"'), chosen.content);
+  });
+
+  await check("the agent's keys go where a person's would: Enter sends a form once, a game hears its keys, and a form the browser refuses says why", async () => {
+    const say = "const say = (t) => document.querySelector('ul').insertAdjacentHTML('beforeend', '<li>' + t + '</li>');";
+    await app('keys', {
+      'index.html': html('<form><input aria-label="Name" required><input aria-label="Price" type="number" min="0"><textarea aria-label="Note"></textarea><button>Save</button></form><ul></ul><script type="module" src="./app.js"></script>'),
+      'app.js': `${say}\ndocument.querySelector('form').addEventListener('submit', (e) => { e.preventDefault(); say('sent'); });\nwindow.addEventListener('keydown', (e) => say('down ' + e.code));\ndocument.addEventListener('keyup', (e) => say('up ' + e.code));`,
+    });
+    const held = await tool('softn_interact', { app: 'keys', actions: [{ key: 'ArrowRight', hold: 200 }, { key: 'Space' }, { key: '7' }, { key: 'w' }] });
+    for (const code of ['ArrowRight', 'Space', 'Digit7', 'KeyW']) expect(held.content.includes(`down ${code}`) && held.content.includes(`up ${code}`), `${code}:\n${held.content}`);
+    const refused = await tool('softn_interact', { app: 'keys', actions: [{ fill: 'Price', value: '1.5' }, { click: 'Save' }, { key: 'Enter' }] });
+    expect(/clicked \[button "Save"\], but the browser did not send the form\. "Name": .+ "Price": /.test(refused.content) && !refused.content.includes('sent\n'), refused.content);
+    const sent = await tool('softn_interact', { app: 'keys', actions: [{ fill: 'Price', value: '1' }, { fill: 'Note', value: 'a' }, { key: 'Enter' }, { fill: 'Name', value: 'Ana' }, { key: 'Enter' }] });
+    expect(!sent.content.includes('did not send') && (sent.content.match(/^\s*sent$/gm) ?? []).length === 1, sent.content);
+  });
+
   await check('what pages commonly do works, and the check says nothing of it: copying, popovers, crypto.subtle, dates and money', async () => {
     const works = [
       ['copy', "navigator.clipboard.writeText('copied by the app').then(() => say('works'), (e) => say(e.message));"],

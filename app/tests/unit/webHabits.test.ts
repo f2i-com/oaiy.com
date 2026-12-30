@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { checkProject } from '../../src/softn/softn';
 import { WEB_STARTER_EXAMPLES } from '../../src/softn/knowledge/web-starters.generated';
-import { codeOnly, pageGivesAll, pageHabits, scriptHabits } from '../../src/softn/webHabits';
+import { codeOnly, pageGivesAll, pageHabits, scriptHabits, jsxHabits, sqlClock } from '../../src/softn/webHabits';
 import { Vfs } from '../../src/vfs/vfs';
 
 const said = (source: string, vue = false) => scriptHabits(source, vue).map((h) => `${h.line}: ${h.message.split(' ')[0]}`);
@@ -78,10 +78,35 @@ describe("habits SoftN's web runtime does not have", () => {
       expect(performance.now() - from, long.slice(0, 20)).toBeLessThan(3000);
     }
     const from = performance.now();
+    for (const long of ['<select {', '<select {...a} ', '/* ', '-- ', "new  datetime('", "strftime('a' ", ' '.repeat(10)]) {
+      jsxHabits(long.repeat(30_000));
+      sqlClock(long.repeat(30_000));
+      sqlClock(long.repeat(30_000), false);
+    }
     pageHabits('<script'.repeat(40_000), true);
     pageHabits('<body '.repeat(40_000), true);
     pageHabits('<!-- '.repeat(40_000), true);
     expect(performance.now() - from).toBeLessThan(3000);
+  });
+
+  it('names a <select> of JSX that will show its last option, and reads the rest of JSX as code', () => {
+    const lines = (jsx: string) => jsxHabits(jsx).map((h) => h.line);
+    expect(lines("export const A = ({ v, set }) => (\n  <p>\n    Don't <b>stop</b>\n    <select value={v} onChange={(e) => { if (e.target.value > 'a') set(e); }}>\n")).toEqual([4]);
+    expect(lines('<select>{options}</select>')).toEqual([1]);
+    for (const fine of ['<select value={v} ref={(el) => { if (el) el.value = v; }}>', '<select multiple value={many}>', '<select {...field}>', '<Select value={v}>', "const s = '<select>';", '// <select>', '<selected />'])
+      expect(lines(fine), fine).toEqual([]);
+    expect(scriptHabits("const A = () => <p>Don't</p>;\nconst B = () => <button onClick={() => confirm('Sure?')}>x</button>;").map((h) => h.line)).toEqual([2]);
+  });
+
+  it("names what asks SQLite's clock, in SQL and in a backend's code", () => {
+    const line = (text: string, sql?: boolean) => sqlClock(text, sql)?.line ?? null;
+    expect(line('CREATE TABLE a (\n  at TEXT DEFAULT CURRENT_TIMESTAMP\n);')).toBe(2);
+    expect(line("create table a (at text default current_timestamp)")).toBe(1);
+    expect(line("-- CURRENT_TIMESTAMP\n/* datetime('now') */\nINSERT INTO a VALUES (strftime('%s', 'now'));")).toBe(3);
+    expect(line("$db->exec(\"DELETE FROM a WHERE at < datetime('now', '-1 day')\");", false)).toBe(1);
+    expect(line("db.run('UPDATE a SET at = datetime(\\'now\\')');", false)).toBe(1);
+    for (const fine of ["$at = new DateTime('now');", "$at = new \\DateTime('now');", '$current_time = time();', "$clock->date('now');", 'const current_date = new Date();', "say('now');"]) expect(line(fine, false), fine).toBeNull();
+    for (const fine of ["INSERT INTO a (at) VALUES ('2026-12-30');", 'SELECT date(at) FROM a;', '-- the time now']) expect(line(fine), fine).toBeNull();
   });
 
   it('reads a page: its own scripts and its Vue marks', () => {

@@ -8,9 +8,12 @@
 //   6. Full-stack Python backend + XDB SQLite inside Container v2
 //   7. Zero-config frontend softn:sqlite lazy XDB SQLite boot
 //   8. fullstack-sqlite starter installation + .softn archive export integrity
+//   9. The React (TSX) + PHP starter: its screens, its API, what it refuses, and its database over a reload
+//  10. Each backend as src/softn/web-starters.md shows it: PHP, JavaScript, TypeScript, Python and Rust
+//  11. What a PHP backend could not do is in softn_check, with its line
 //
 // Run: node tests/e2e/fullstack-sqlite.mjs
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { unzipSync } from 'fflate';
 import { createServer } from 'vite';
 import puppeteer from 'puppeteer-core';
@@ -325,6 +328,97 @@ document.getElementById('status').textContent = row.body;
     const inspected = await tool('softn_inspect', { app: 'apps/client-sql' });
     expect(!inspected.isError, inspected.content);
     expect(inspected.content.includes('Hello from browser softn:sqlite'), inspected.content);
+  });
+
+  await check('the React + PHP starter shows, saves, refuses and finds jobs, and keeps them over a reload', async () => {
+    const root = 'apps/Repair-Desk';
+    const installed = await tool('softn_examples', { name: 'react-php', install_to: 'apps' });
+    expect(!installed.isError && installed.content.includes(root), installed.content);
+    // (the check waits for PHP to start and answer: what it says of the page needs no wait after it)
+    const checked = await tool('softn_check', { app: root });
+    expect(!checked.isError && checked.content.includes('no problems found in the files') && checked.content.includes('rendered without reported errors'), checked.content);
+    const first = await tool('softn_inspect', { app: root });
+    expect(first.content.includes('2 open, worth $65.50') && first.content.includes('Kettle: leaks at the base'), first.content);
+
+    const refused = await tool('softn_interact', { app: root, actions: [{ click: 'Add job' }] });
+    expect(refused.content.includes('Enter the customer and the item.'), refused.content);
+    const added = await tool('softn_interact', { app: root, actions: [
+      { fill: 'Customer', value: "Zoë O'Neil 🚲" }, { fill: 'Item', value: "Laptop'; DROP TABLE jobs" }, { fill: 'Price', value: '120.50' }, { key: 'Enter' },
+      { click: 'Finish Road bike: new chain' },
+    ] });
+    expect(!added.isError && added.content.includes('2 open, worth $140.50') && added.content.includes("Laptop'; DROP TABLE jobs") && added.content.includes('named "Reopen Road bike: new chain"'), added.content);
+    const today = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+    expect(added.content.includes(`Zoë O'Neil 🚲 · added ${today}`), `the job's date is not today's (${today}):\n${added.content}`);
+    const found = await tool('softn_interact', { app: root, actions: [{ fill: 'Search jobs', value: "o'neil" }] });
+    expect(found.content.includes('Laptop') && !found.content.includes('Kettle'), found.content);
+
+    await page.evaluate(async (app) => { void window.harness.preview.render(true); await window.harness.preview.check({ kind: 'app', root: app }); }, root);
+    const again = await tool('softn_inspect', { app: root });
+    expect(again.content.includes('2 open, worth $140.50') && again.content.includes("Laptop'; DROP TABLE jobs"), again.content);
+    const names = await page.evaluate(async (app) => { const { buildSoftn } = await import('/src/softn/softn.ts'); return Array.from(buildSoftn(window.harness.preview.vfs, app)); }, root).then((bytes) => Object.keys(unzipSync(new Uint8Array(bytes))));
+    for (const name of ['manifest.json', 'index.html', 'src/App.tsx', 'backend/index.php', 'db/schema.sql']) expect(names.includes(name), `the export has no ${name}: ${names.join(', ')}`);
+  });
+
+  const guide = readFileSync('src/softn/web-starters.md', 'utf8').replaceAll('\r\n', '\n');
+  /** The guide's code of this language that has `words` in it. */
+  const shown = (language, words) => [...guide.matchAll(new RegExp(`\`\`\`${language}\\n([\\s\\S]*?)\`\`\``, 'g'))].map((m) => m[1]).find((code) => code.includes(words)) ?? '';
+  const js = shown('js', 'function handleRequest');
+  const backends = [
+    ['php', 'backend/index.php', shown('php', '<?php')],
+    ['javascript', 'backend/server.js', js],
+    ['typescript', 'backend/server.ts', js.replace('(req)', '(req: { method: string; path: string; body: string })')],
+    ['python', 'backend/server.py', shown('python', 'def handle_request')],
+    ['rust', 'backend/src/main.rs', shown('rust', 'Router::new()')],
+  ];
+  const notesApp = (root, runtime, entry, code) => page.evaluate((r, files) => { for (const [path, text] of files) window.harness.write(`${r}/${path}`, text); }, root, Object.entries({
+    'manifest.json': JSON.stringify({ name: root, version: '1.0.0', engine: 2, main: 'index.html', backend: { runtime, entry, routes: ['/api/'] }, databases: [{ name: 'app', engine: 'sqlite', file: 'app.db', seedSql: 'db/schema.sql', persist: true }] }),
+    'index.html': '<!DOCTYPE html><html><body><p>…</p><script type="module" src="./app.js"></script></body></html>',
+    'app.js': `const say = [];
+for (const [method, path, body] of [['POST', '/api/notes', { title: "Zoë's 🚲" }], ['GET', '/api/notes'], ['GET', '/api/none']]) {
+  const response = await fetch(path, { method, headers: { 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) });
+  const text = await response.text();
+  say.push(method + ' ' + response.status + ' ' + (/^[[{]/.test(text) ? JSON.stringify(JSON.parse(text)) : text));
+}
+document.querySelector('p').textContent = say.join(' | ');`,
+    'db/schema.sql': "CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL);\nINSERT INTO notes (title) VALUES ('First');",
+    [entry]: code,
+  }));
+  for (const [runtime, entry, code] of backends) {
+    await check(`the guide's ${runtime} backend runs as it is written there`, async () => {
+      expect(code.length > 100, 'the guide shows none');
+      const root = `apps/notes-${runtime}`;
+      await notesApp(root, runtime, entry, code);
+      const checked = await tool('softn_check', { app: root });
+      expect(!checked.isError && checked.content.includes('rendered without reported errors'), checked.content);
+      const { content } = await tool('softn_inspect', { app: root });
+      // (the guide's Python answers GET alone)
+      if (runtime !== 'python') expect(/POST 201 .*Zoë's 🚲|POST 201 .*"id":2/.test(content) && content.includes("Zoë's 🚲"), content);
+      expect(/GET 200 .*First/.test(content) && content.includes('GET 404'), content);
+    });
+  }
+
+  await check('what a PHP backend could not do is in softn_check with its line, and a page that asks without end is still checked', async () => {
+    const root = 'apps/notes-php';
+    const php = backends[0][2];
+    const broken = async (code) => { await page.evaluate((path, text) => window.harness.write(path, text), `${root}/backend/index.php`, code); return (await tool('softn_check', { app: root })).content; };
+    // (a page that reads every answer as JSON: its own error is there too, and does not hide the cause)
+    await page.evaluate(() => window.harness.write('apps/notes-php/app.js', "const r = await fetch('/api/notes'); document.querySelector('p').textContent = (await r.json()).notes.length;"));
+    const at = php.split('\n').findIndex((line) => line.startsWith('$path'));
+    const fatal = await broken(php.replace('$path = ', 'frobnicate();\n$path = '));
+    expect(fatal.includes('Unexpected token in JSON') && fatal.includes('undefined function frobnicate()') && fatal.includes(`line ${at + 1}`), fatal);
+    const sql = await broken(php.replaceAll('FROM notes', 'FROM note'));
+    expect(sql.includes('no such table: note'), sql);
+    const said = await broken("<?php http_response_code(503); echo 'The shop is shut';");
+    expect(said.includes("The app's backend answered 503 to GET /api/notes: The shop is shut"), said);
+    // (the runtime reports a PHP fault itself: once is enough)
+    expect(!sql.includes("The app's backend answered"), `the fault is said twice:\n${sql}`);
+    expect((await broken(php)).includes('rendered without reported errors'), 'the mended app is not clean');
+
+    await notesApp('apps/asks', 'php', 'backend/index.php', "<?php echo '1';");
+    await page.evaluate(() => window.harness.write('apps/asks/app.js', "let n = 0; const ask = async () => { await (await fetch('/api/n')).text(); document.querySelector('p').textContent = 'asked ' + ++n; setTimeout(ask, 10); }; ask();"));
+    const from = Date.now();
+    const checked = await tool('softn_check', { app: 'apps/asks' });
+    expect(checked.content.includes('rendered without reported errors') && Date.now() - from < 6000, `${Date.now() - from} ms:\n${checked.content}`);
   });
 
   expect(pageErrors.length === 0, `unexpected host pageerrors: ${pageErrors.join('; ')}`);

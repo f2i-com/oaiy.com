@@ -10,6 +10,8 @@
  *   - "inspect" describes what the page shows as text: headings, text,
  *     buttons, inputs with their values, checkboxes, links, images, canvases;
  *   - "act" clicks, fills, selects and presses keys, then describes the page;
+ *   - "backend" waits until an app's own backend has answered what the page asked
+ *     of it as it opened;
  *   - "screenshot" renders what the page shows to a PNG (with modern-screenshot,
  *     loaded beside this as bot-capture.js), at the frame's own size or the
  *     whole page.
@@ -94,6 +96,72 @@
   scrolling.textContent = '.softn-app { overflow: auto !important; }';
   (document.head || document.documentElement).appendChild(scrolling);
 
+  // --- the app's backend --------------------------------------------------------
+  // An app with a backend (PHP, JavaScript, …) runs it in a worker of the runtime's, and its page is empty until that
+  // has started and answered: a check that looked before then called the app good, and an action's result showed the
+  // page as it was before the click. What is asked of the worker and answered is counted here. An answer of 500 or
+  // more is a fault of the app's, and nothing else says so where the page shows a message of its own, or none.
+  const backend = { started: null, ready: false, asked: 0, answered: 0, waiting: new Map(), changed: 0 };
+  const NativeWorker = window.Worker;
+  if (typeof NativeWorker === 'function') {
+    const heard = (message) => {
+      if (!message || typeof message !== 'object') return;
+      if (message.type === 'ready') backend.ready = true;
+      const request = message.type === 'response' ? backend.waiting.get(message.reqId) : null;
+      if (request) {
+        backend.waiting.delete(message.reqId);
+        backend.answered++;
+      }
+      if (request || message.type === 'ready') backend.changed = performance.now();
+      if (!request || !(message.status >= 500)) return;
+      let body = '';
+      try {
+        body = clean(new TextDecoder().decode(message.bodyBytes)).slice(0, 600);
+      } catch {
+        /* no words of its own */
+      }
+      // (the runtime reports itself what stopped a PHP backend, in the same words: it is not said twice. An error of the
+      // page's own, which could not read such an answer, is another matter.)
+      setTimeout(() => {
+        const words = squeezed(body).slice(0, 60);
+        if (!words || !saidLately.slice(request.said).some((text) => text.includes(words))) report('error', `The app's backend answered ${message.status} to ${request.method} ${request.path}${body ? `: ${body}` : ''}`);
+      }, 50);
+    };
+    window.Worker = class Worker extends NativeWorker {
+      constructor(url, options) {
+        super(url, options);
+        if (!/^softn-backend/.test((options && options.name) || '')) return;
+        Object.assign(backend, { started: this, ready: false, asked: 0, answered: 0, changed: performance.now() });
+        backend.waiting.clear();
+        this.addEventListener('message', (event) => heard(event.data));
+        this.addEventListener('error', () => backend.waiting.clear());
+      }
+      postMessage(message, ...rest) {
+        super.postMessage(message, ...rest);
+        if (this !== backend.started || !message || message.type !== 'fetch') return;
+        backend.asked++;
+        backend.waiting.set(message.reqId, { method: message.method, path: message.path, said: saidLately.length });
+      }
+      terminate() {
+        super.terminate();
+        if (this === backend.started) Object.assign(backend, { started: null, waiting: new Map() });
+      }
+    };
+  }
+  /** Once the backend has answered all it was asked, and is asked nothing more for a moment, or `most` ms are over. */
+  const backendAnswered = async (most) => {
+    const until = performance.now() + most;
+    const first = [...backend.waiting.keys()];
+    const before = backend.answered;
+    while (backend.started && performance.now() < until) {
+      // (a page that asks again and again, for news, is never quiet: a dozen answers are enough)
+      if (backend.answered - before >= 12 && !first.some((id) => backend.waiting.has(id))) return;
+      // (a page asks its first question a moment after the backend is ready)
+      if (backend.ready && !backend.waiting.size && performance.now() - backend.changed > (backend.asked ? 100 : 400)) return;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  };
+
   // --- errors -----------------------------------------------------------------
   const format = (value) => {
     if (value instanceof Error) return `${value.name}: ${value.message}${value.stack ? `\n${value.stack.split('\n').slice(1, 4).join('\n')}` : ''}`;
@@ -107,10 +175,14 @@
   // Browser noise that is not the app's fault.
   const BENIGN = /ResizeObserver loop|Download the React DevTools|\[vite\]|AudioContext was not allowed to start/i;
   let reported = 0;
+  /** What has been reported, for telling a fault that has two reporters. */
+  const saidLately = [];
+  const squeezed = (text) => text.replace(/\s+/g, ' ').trim();
   const report = (level, message) => {
     const text = String(message).slice(0, 2000);
     if (!text || BENIGN.test(text) || reported > 200) return;
     reported++;
+    saidLately.push(squeezed(text));
     post({ type: 'bot:problem', level, message: text, at: Date.now() });
   };
   window.addEventListener('error', (event) => {
@@ -144,6 +216,14 @@
       return false;
     }
   };
+  /**
+   * The fields the browser refused in the action under way, with its reasons. It tells a person in a bubble by the
+   * field and sends nothing: a price of 1.50 in a number field that takes whole numbers looked, in an action's
+   * result, like a button that does nothing.
+   */
+  let refused = [];
+  const refuses = (event) => refused.push(`"${labelOf(event.target)}": ${event.target.validationMessage}`);
+  document.addEventListener('invalid', refuses, true);
   const nativeAttachShadow = Element.prototype.attachShadow;
   if (typeof nativeAttachShadow === 'function') {
     Element.prototype.attachShadow = function (init) {
@@ -151,6 +231,7 @@
       try {
         if (this && this.hasAttribute && this.hasAttribute('data-softn-box')) {
           containerRoots.set(this, sr);
+          sr.addEventListener('invalid', refuses, true);
           // Keep `lastBox` pointing at the outer container when nested `<softn-app>` widgets mount inside it.
           if (!lastBox || !lastBox.isConnected || isTopLevelBox(this)) lastBox = this;
         }
@@ -442,6 +523,20 @@
     await close();
     return wanted.length ? `chose ${texts.filter((t) => want.includes(t.toLowerCase())).map((t) => `"${t}"`).join(', ')} in "${name}"` : `chose nothing in "${name}"`;
   };
+  /**
+   * What was last filled, chosen or clicked: where a person's next key goes. A browser gives a field in this frame the
+   * focus only once the person has been in the frame, and the agent works while they are elsewhere.
+   */
+  let lastUsed = null;
+  const keyTarget = () => {
+    const sr = activeShadow();
+    const focused = (sr && sr.activeElement) || (document.activeElement && document.activeElement !== document.body && !(sr && document.activeElement === lastBox) ? document.activeElement : null);
+    if (focused) return focused;
+    // (a key pressed with nothing in focus is the page's, and the runtime passes that on to the app)
+    return lastUsed && lastUsed.isConnected && lastUsed.matches('input, textarea, select, button, a[href], [tabindex], [contenteditable="true"]') ? lastUsed : document.body;
+  };
+  /** The key's place on the keyboard, which games read. */
+  const codeOf = (key) => (key === ' ' ? 'Space' : /^[a-z]$/i.test(key) ? `Key${key.toUpperCase()}` : /^\d$/.test(key) ? `Digit${key}` : key);
   const act = async (action) => {
     // `times`: the click or the key press again and again (50 at most), a moment between them for the page to
     // take each; a list of the same action over and over is what a model without it writes, and may not stop writing.
@@ -450,6 +545,7 @@
     const moment = () => new Promise((resolve) => setTimeout(resolve, 40));
     if (typeof action.click === 'string') {
       const el = find(action.click, `${CONTROL}, ${COMBOBOX}, label, [onclick], [tabindex]`, action.nth, true);
+      lastUsed = el;
       el.scrollIntoView?.({ block: 'center' });
       for (let i = 0; i < times; i++) {
         if (i) await moment();
@@ -459,6 +555,7 @@
     }
     if (typeof action.fill === 'string') {
       const el = find(action.fill, 'input, textarea, [contenteditable="true"]', action.nth);
+      lastUsed = el;
       if (el.isContentEditable) {
         el.focus();
         el.textContent = String(action.value ?? '');
@@ -468,6 +565,7 @@
     }
     if (typeof action.select === 'string') {
       const el = find(action.select, `select, ${COMBOBOX}`, action.nth);
+      lastUsed = el;
       if (el.tagName !== 'SELECT') return chooseIn(el, action.value);
       const optionFor = (value) => {
         const option = [...el.options].find((o) => clean(o.textContent).toLowerCase() === String(value).toLowerCase() || o.value === String(value));
@@ -490,10 +588,9 @@
       return `chose "${clean(option.textContent)}" in "${labelOf(el)}"`;
     }
     if (typeof action.key === 'string') {
-      const sr = activeShadow();
-      const active = (sr && sr.activeElement) || (document.activeElement && document.activeElement !== document.body ? document.activeElement : null);
-      const target = active || (sr && (sr.querySelector('[data-softn-docroot]') || sr.querySelector('[data-softn-extension-viewport]') || sr.querySelector('[data-softn-viewport]'))) || document.body;
-      const init = { key: action.key, code: action.key.length === 1 ? `Key${action.key.toUpperCase()}` : action.key, bubbles: true, cancelable: true, composed: true };
+      const target = keyTarget();
+      const key = action.key === 'Space' ? ' ' : action.key;
+      const init = { key, code: codeOf(key), bubbles: true, cancelable: true, composed: true };
       // `hold`: the key kept down that long (ms) before it is let go, as a game that moves while a key is down reads
       // it: down and up in one instant is no time held, and nothing moves. A call's holds are HOLD_MOST in all: a
       // model that saw a game not do what it wanted asked for 20 s, 60 s, 120 s, a call after another (each 44 s
@@ -503,11 +600,12 @@
       holdLeft -= hold * times;
       for (let i = 0; i < times; i++) {
         if (i) await moment();
-        target.dispatchEvent(new KeyboardEvent('keydown', init));
+        const taken = !target.dispatchEvent(new KeyboardEvent('keydown', init));
+        // (Enter in a field sends its form, unless the page has taken the key. A web app's runtime sees to it itself.)
+        if (key === 'Enter' && !taken && !activeShadow() && target.tagName === 'INPUT') target.form?.requestSubmit?.();
         if (hold) await new Promise((resolve) => setTimeout(resolve, hold));
         target.dispatchEvent(new KeyboardEvent('keyup', init));
       }
-      if (action.key === 'Enter' && target.form) target.form.requestSubmit?.();
       const cut = asked > hold + 1 ? ` (${Math.round(asked)} ms asked: a call holds keys ${HOLD_MOST / 1000} s at most in all; a few hundred ms moves a game a step or two)` : '';
       return `pressed ${action.key}${again}${hold ? `, held ${Math.round(hold)} ms${times > 1 ? ' each' : ''}` : ''}${cut}`;
     }
@@ -762,12 +860,27 @@
         // that saw nothing come of them wrote them again)
         const actions = Array.isArray(data.actions) ? data.actions : [];
         holdLeft = HOLD_MOST;
+        // (a call waits for the backend this long in all, ms: an app may ask it something without end)
+        let patience = 8000;
         for (const action of actions.slice(0, MOST_ACTIONS)) {
+          const asked = backend.asked;
+          refused = [];
           done.push(await act(action));
+          await settle();
+          if (refused.length) done[done.length - 1] += `, but the browser did not send the form. ${[...new Set(refused)].join(' ')}`;
+          // (what the page shows of an action follows its backend's answer)
+          if (backend.asked === asked && !backend.waiting.size) continue;
+          const from = performance.now();
+          await backendAnswered(patience);
+          patience -= performance.now() - from;
           await settle();
         }
         if (actions.length > MOST_ACTIONS) done.push(`the other ${actions.length - MOST_ACTIONS} actions were not run (${MOST_ACTIONS} a call at most; "times" repeats one)`);
         result = { ok: true, done, page: describe() };
+      } else if (data.type === 'bot:backend') {
+        for (let i = 0; i < 40 && !backend.started; i++) await new Promise((resolve) => setTimeout(resolve, 25));
+        await backendAnswered(8000);
+        result = { ok: true, page: '' };
       } else if (data.type === 'bot:screenshot') {
         result = { ok: true, page: '', shot: await shoot(data.fullPage === true) };
       } else {

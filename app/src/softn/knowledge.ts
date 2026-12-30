@@ -17,31 +17,32 @@ import type { SoftnExample } from './knowledge/examples.generated';
 
 const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
 
+/** One of OAIY's own starters, from its files. */
+function starter(slug: string, name: string, description: string, tag: string, files: Array<[string, string]>): SoftnExample {
+  const bytes = zipSync(Object.fromEntries(files.map(([path, text]) => [path, strToU8(text.replaceAll('\r\n', '\n'))])), { level: 6 });
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return { slug, name, description, tags: [tag, 'web app', 'starter'], files: files.map(([path]) => path).sort(), softn: btoa(binary) };
+}
+
 let fullstackStarterCache: SoftnExample | null = null;
-function fullstackSqliteStarter(): SoftnExample {
-  if (!fullstackStarterCache) {
-    const entries: Record<string, Uint8Array> = {};
-    for (const [path, text] of SOFTN_FULLSTACK_SQLITE) entries[path] = strToU8(text);
-    const bytes = zipSync(entries, { level: 6 });
-    let binary = '';
-    for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
-    fullstackStarterCache = {
-      slug: 'fullstack-sqlite',
-      name: 'SQLite Tracker',
-      description: 'Full-stack Container v2 app with an embedded JS backend and persistent XDB SQLite database.',
-      tags: ['Full-Stack SQLite', 'web app', 'starter'],
-      files: SOFTN_FULLSTACK_SQLITE.map(([path]) => path).sort(),
-      softn: btoa(binary),
-    };
-  }
-  return fullstackStarterCache;
+const fullstackSqliteStarter = (): SoftnExample =>
+  (fullstackStarterCache ??= starter('fullstack-sqlite', 'SQLite Tracker', 'Full-stack Container v2 app with an embedded JS backend and persistent XDB SQLite database.', 'Full-Stack SQLite', SOFTN_FULLSTACK_SQLITE));
+
+/** The React + PHP + SQLite starter: starters/react-php, as it is on disk. */
+let reactPhpCache: Promise<SoftnExample> | null = null;
+function reactPhpStarter(): Promise<SoftnExample> {
+  const sources = import.meta.glob('../../starters/react-php/**/*', { query: '?raw', import: 'default' }) as Record<string, () => Promise<string>>;
+  reactPhpCache ??= Promise.all(Object.entries(sources).map(async ([path, load]) => [path.replace(/^.*\/react-php\//, ''), await load()] as [string, string])).then((files) =>
+    starter('react-php', 'Repair Desk', 'React screens (TSX), a PHP API and a persistent XDB SQLite database, in one app.', 'React + PHP', files));
+  return reactPhpCache;
 }
 
 const components = () => import('./knowledge/components.generated').then((m) => m.COMPONENT_REFERENCE);
 const docs = () => import('./knowledge/docs.generated').then((m) => m.DOC_PAGES);
 const examples = async () => {
-  const [web, classic] = await Promise.all([import('./knowledge/web-starters.generated'), import('./knowledge/examples.generated')]);
-  return [...web.WEB_STARTER_EXAMPLES, fullstackSqliteStarter(), ...classic.SOFTN_EXAMPLES];
+  const [web, classic, reactPhp] = await Promise.all([import('./knowledge/web-starters.generated'), import('./knowledge/examples.generated'), reactPhpStarter()]);
+  return [...web.WEB_STARTER_EXAMPLES, reactPhp, fullstackSqliteStarter(), ...classic.SOFTN_EXAMPLES];
 };
 
 /** Each component's events as its reference lists them ("Events …", then "- @name" lines), in lower case. */
@@ -106,7 +107,7 @@ export async function docsMap(guide: string): Promise<string> {
   }
   const list = await examples();
   return [
-    'For Vanilla JavaScript, React and Vue, read softn_docs topic "web-starters" and install the matching softn_examples starter. For classic apps, use the project writing guide and component reference.',
+    'For Vanilla JavaScript, React and Vue, and for an app with a backend (PHP, JavaScript, TypeScript, Python, Rust) and SQLite, read softn_docs topic "web-starters" and install the matching softn_examples starter. For classic apps, use the project writing guide and component reference.',
     '',
     '## The writing guide (softn_docs topic "guide", or "guide#<words from a heading>")',
     ...guideSections(guide).filter((s) => s.title && !s.title.startsWith('#')).map((s) => `- ${s.title}`),

@@ -129,9 +129,9 @@ Any `.glb` or `.gltf` file of the project is a 3D model the **Preview** tab can 
 
 OAIY can build [SoftN](https://github.com/f2i-com/softn.com) apps and show them running while they're being built.
 
-Ask the agent to build an app in **Vanilla JavaScript, React or Vue**. It can install an offline starter, edit its source and run it in Preview. For example, ask it to build a React practice timer, then try the Start button in Preview. Each starter uses an ordinary HTML entry and an editable `app.js`. [Framework guide and code examples](src/softn/web-starters.md)
+Ask the agent to build an app in **Vanilla JavaScript, React or Vue**, with a backend and a database when it needs them. Backends in **PHP, JavaScript, TypeScript, Python or Rust** and an **SQLite** database run inside the app's own container, in Preview and offline. It can install an offline starter, edit its source and run it in Preview. For example, ask it to build a React practice timer, then try the Start button in Preview. **React + PHP** is a small repair desk to begin from: React screens in TSX, a PHP API and SQLite tables. [Framework guide and code examples](src/softn/web-starters.md)
 
-Choose **New SoftN app** beside the Editor and Preview tabs. On a phone, open **Preview** or use the shortcut under AI setup. You can start without a model. The dialog shows the installed runtime version and offers a task list, a blank page, JavaScript, React, Vue, Full-Stack SQLite and six more examples. Choose **Current project** to add a folder. OAIY checks for conflicting files before writing anything.
+Choose **New SoftN app** beside the Editor and Preview tabs. On a phone, open **Preview** or use the shortcut under AI setup. You can start without a model. The dialog shows the installed runtime version and offers a task list, a blank page, JavaScript, React, Vue, React + PHP, Full-Stack SQLite and six more examples. Choose **Current project** to add a folder. OAIY checks for conflicting files before writing anything.
 
 An empty Preview also offers **Import .softn**. With an app open, use the download button in the preview toolbar to export the selected app. Preview runs in an isolated frame. To test an app that connects to local services, use its standalone host.
 

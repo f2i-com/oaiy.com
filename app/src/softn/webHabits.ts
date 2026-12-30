@@ -56,7 +56,8 @@ export function codeOnly(source: string): string {
       continue;
     }
     // A regular expression begins where a value may: `/["']/` is not a division by a string.
-    if (c === '/' && (!last || '(,=:[!&|?{};+-*%<>~^'.includes(last) || STATEMENT.test(word))) {
+    // (`</p>` closes an element.)
+    if (c === '/' && source[i - 1] !== '<' && (!last || '(,=:[!&|?{};+-*%<>~^'.includes(last) || STATEMENT.test(word))) {
       let at = i + 1;
       let set = false;
       while (at < source.length && source[at] !== '\n' && (set || source[at] !== '/')) {
@@ -163,6 +164,42 @@ export function scriptHabits(source: string, runtimeVue = false, given: readonly
     find(/(?<![.\w$])template\s*:\s*["'`]/, (m) =>
       /^\s*</.test(source.slice(m.index + m[0].length, m.index + m[0].length + 200)) ? "this app's Vue has no template compiler: a component with a `template` shows nothing. Return h(…) from setup() instead." : null);
   return out;
+}
+
+/**
+ * The habits in one file of JSX, which runs on SoftN's own React. (The starter's vendor/react.js is React itself, and
+ * JSX never uses it.)
+ */
+export function jsxHabits(source: string): Habit[] {
+  const code = codeOnly(source);
+  for (const m of code.matchAll(/<select(?=[\s>])/g)) {
+    let end = m.index;
+    for (let depth = 0; end < code.length && end < m.index + 4000 && (depth || code[end] !== '>'); end++) {
+      if (code[end] === '{') depth++;
+      else if (code[end] === '}') depth--;
+    }
+    // (one that takes several begins with none chosen, and a spread may bring anything)
+    if (/[\s}](?:ref\s*=|multiple\b)|\{\s*\.\.\./.test(code.slice(m.index, end))) continue;
+    return [{
+      line: code.slice(0, m.index).split('\n').length,
+      message: "a <select> shows its last option at first here, whatever its value says. Keep the choice in state (value={choice} and onChange), and add ref={(el) => { if (el) el.value = choice; }}.",
+    }];
+  }
+  return [];
+}
+
+/** What SQL or a backend asks SQLite's clock for: its first use, as a habit. `sql`: the file is SQL alone. */
+export function sqlClock(source: string, sql = true): Habit | null {
+  const code = sql ? source.replace(/--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)/g, (comment) => comment.replace(/[^\n]/g, ' ')) : source;
+  // (in code, `current_time` in small letters is a name, and PHP's `new DateTime('now')` asks PHP, whose clock is right)
+  const word = new RegExp('(?<![\\w$])CURRENT_(?:TIMESTAMP|DATE|TIME)\\b', sql ? 'i' : '');
+  const call = /(?<!new\s+|[.>$\\\w])(?:(?:datetime|date|time|julianday|unixepoch)\s*\(\s*|strftime\s*\(\s*(?:'[^']*'|"[^"]*")\s*,\s*)\\?["']now\\?["']/i;
+  const found = [code.search(word), code.search(call)].filter((at) => at >= 0);
+  if (!found.length) return null;
+  return {
+    line: code.slice(0, Math.min(...found)).split('\n').length,
+    message: "SQLite's clock stands still here: CURRENT_TIMESTAMP and 'now' always give 2026-01-01 00:00:00. Give the time from the app's code, as a value of the INSERT: gmdate('c') in PHP, new Date().toISOString() in JavaScript.",
+  };
 }
 
 /** A page's own scripts, each with the line it begins on, and the page with them and its comments blanked. */

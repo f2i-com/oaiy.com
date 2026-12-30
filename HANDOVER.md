@@ -6,7 +6,7 @@
 
 **29 December 2026:** SoftN v0.0.67, a Low VRAM voice for calls, calls closer to full duplex, and checks for the web apps the Agent builds. See [the update](#update-of-29-december-2026). Not released yet.
 
-**30 December 2026:** SoftN v0.0.70 with ZIPP v0.0.58, XDB v0.1.9 and new runtime packs. See [the update](#update-of-30-december-2026). Not released yet.
+**30 December 2026:** SoftN v0.0.70 with ZIPP v0.0.58, XDB v0.1.9 and new runtime packs, voices to choose and adjust that can laugh and whisper, and apps with a PHP backend. See [the update](#update-of-30-december-2026). Not released yet.
 
 **Before running saved flows**, review [the changes in saved flows](#saved-flows-that-answer-differently-now). In particular, steps after a loop that used to be skipped can now send messages or write files. Check those steps before running a flow with real data.
 
@@ -158,6 +158,23 @@ On `main` after 0.1.37, not released.
 - The chosen voice has sliders for pitch, speed, expression, size, fullness, brightness and pauses, and can be kept under a name of its own. The engine's other settings were measured to leave its neural voices as they are, so they are not offered.
 - Calls use it from the next one, plugins that speak from their next line, and a paired computer's lightweight engine speaks in it too, once OAIY there is updated.
 - With both ends of every slider, a speech recogniser understood the voices about as well as without (at most 8 of 91 words wrong, 1 to 5 as they come). The WebGPU path was tested on Windows' software graphics device, not on a graphics card, and no real phone call was made.
+
+**Laughs, sighs and ways to speak** ([how it works](platform/desktop/docs/lightweight-voice.md#laughs-sighs-and-ways-to-speak))
+- The Low VRAM voices make tts.computer's voice effects: 53 sounds, 25 ways to speak, pauses and songs, written in the text as `[laugh]` or `[whisper] …`. The Agent is told of them on calls, and they work in greetings. The voice's card plays each one.
+- An engine that cannot make them (Standard, or an older paired computer) is given the text without them, so none is read aloud.
+- Whispers are harder to understand (11 to 22 of 66 words misheard by a recogniser, against 1 to 5), so the Agent is told not to whisper details. Songs play, but how good they sound was not judged.
+
+**Apps with a backend: React, PHP and SQLite in one container** ([guide](app/src/softn/web-starters.md))
+- New starter **React + PHP** (`app/starters/react-php`), in New SoftN app and for the Agent: React screens in TSX, a PHP API and an SQLite database, with no build step.
+- The Agent's guide has PHP, TypeScript and Rust beside JavaScript and Python, and how to give an app you have a backend. `fullstack-sqlite.mjs` runs each sample as the guide shows it.
+- `softn_check` waits for the backend's first answers and reports what failed there, with its line. A page's "Unexpected token in JSON" used to hide the cause. It also takes JSX, which it refused.
+- `softn_interact`: a form the browser would not send says which field and why. Keys reach the app when the person is typing elsewhere, and Enter sends a form once; it did nothing, or sent it twice.
+- The editor colours PHP, SQL and Rust.
+
+**For SoftN and XDB,** found while building these. OAIY works around each, and `webapps.mjs` fails when one is fixed so that the workaround can go:
+- A `<select>` in JSX shows its last option at first, whatever its `value` says. The built-in React (`guest-react-vendor.ts`) sets the value before the options are there, and puts them in last to first. The built-in Preact (`guest-vendors.ts`) ignores `value` too.
+- XDB's SQLite has no clock: `CURRENT_TIMESTAMP` and `datetime('now')` always give 2026-01-01 00:00:00.
+- A Rust backend's database error says `Database(<sqlx_db_error>)`, not what was wrong.
 
 **Adding a model by a pasted path.** Engines → Models → Add a model refused a path in quotes, which is what Windows' "Copy as path" gives, as a name Windows does not allow. It now takes the path with or without them. A Neutrino-2 folder is also recognised by the folder above its `weights` folder.
 

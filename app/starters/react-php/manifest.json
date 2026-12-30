@@ -1,0 +1,21 @@
+{
+  "engine": 2,
+  "name": "Repair Desk",
+  "version": "1.0.0",
+  "description": "The jobs of a repair shop: React screens, a PHP API and a SQLite database.",
+  "main": "index.html",
+  "backend": {
+    "runtime": "php",
+    "entry": "backend/index.php",
+    "routes": ["/api/"]
+  },
+  "databases": [
+    {
+      "name": "desk",
+      "engine": "sqlite",
+      "file": "desk.db",
+      "seedSql": "db/schema.sql",
+      "persist": true
+    }
+  ]
+}

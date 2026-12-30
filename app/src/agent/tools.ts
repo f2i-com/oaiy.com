@@ -13,6 +13,7 @@ import { runInSandbox } from '../sandbox/runner';
 import { VfsError, normalizePath, parentOf, type Vfs } from '../vfs/vfs';
 import type { FrameReview, ToolCall, ToolResult, ToolSpec, Turn, VideoReview } from './protocol';
 import { appFiles, appLabel, checkProject, describeApp, findApps, formatFindings, guideFor, importSoftn, isWebApp, logicSyntax, resolveApp, softnAppOf } from '../softn/softn';
+import { sqlClock } from '../softn/webHabits';
 import { VIEWPORTS, targetLabel, type PageReport, type PreviewAction, type PreviewResult, type PreviewTarget, type ModelView, type Problem, type Shot, type Viewport, type ViewportInfo } from '../preview/preview';
 import { findPages, resolvePage } from '../preview/page';
 import { findModels, isModelPath, resolveModel } from '../preview/model';
@@ -1163,7 +1164,7 @@ export const TOOLS: ToolSpec[] = [
   {
     name: 'softn_examples',
     description:
-      'Editable Container v2 starters (vanilla-js, react, vue, fullstack-sqlite with embedded backend + XDB SQLite) and complete classic SoftN apps. ' +
+      'Editable Container v2 starters (vanilla-js, react, vue, react-php with a PHP backend + XDB SQLite, fullstack-sqlite with a JS one) and complete classic SoftN apps. ' +
       'No arguments: the list. `name`: an app\'s files and manifest. `name` + `file`: read one of its files. `name` + `install_to`: copy the whole app into the project, in a new folder (named after the app) inside install_to (it then shows in the preview; start from it or take parts of it).',
     parameters: { type: 'object', properties: { name: str, file: str, install_to: str } },
   },
@@ -2338,7 +2339,8 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
         ctx.reads.delete(manifestKey);
         ctx.reads.delete(`${manifestKey}#partial`);
       }
-      return JSON.stringify(res, null, 2);
+      const clock = sqlClock(sql);
+      return JSON.stringify(clock ? { ...res, note: clock.message } : res, null, 2);
     }
     case 'page_check': {
       if (!ctx.preview) throw new Error('there is no live preview in this session');

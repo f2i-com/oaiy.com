@@ -2596,7 +2596,7 @@ async function main(): Promise<void> {
 
   const EXAMPLE_ICONS: Record<string, string> = {
     notes: 'file-text', twenty48: 'hash', showcase: 'layers', 'three-demo': 'cube', 'gpu-demo': 'cpu', 'device-kit': 'camera',
-    'vanilla-js': 'braces', react: 'react', vue: 'vue', 'fullstack-sqlite': 'database',
+    'vanilla-js': 'braces', react: 'react', vue: 'vue', 'react-php': 'server', 'fullstack-sqlite': 'database',
   };
 
   /**

@@ -30,7 +30,7 @@ import type { Vfs } from '../vfs/vfs';
 import { clear, h } from '../ui/dom';
 import { icon } from '../ui/icons';
 import { onTheme, theme } from '../ui/theme';
-import { appFiles, appLabel, findApps, isSoftnApp, isWebApp, logicSyntax, softnOwnerApp } from '../softn/softn';
+import { appFiles, appLabel, findApps, isSoftnApp, isWebApp, logicSyntax, softnOwnerApp, readManifest } from '../softn/softn';
 import { findPages, pageFiles, pageLabel } from './page';
 import { findModels, modelFiles, modelLabel } from './model';
 import { KEPT_STATUS, KEPT_TITLE, LiveFrame, engineMismatch, fitNote, frameSays, isLoadSyntaxError, plainProblem, updateSaid } from './liveFrame';
@@ -1196,6 +1196,33 @@ export class Preview {
     return { client, assets };
   }
 
+  /**
+   * Once the app's own backend (its manifest's `backend`), if it has one, has answered what the app asked of it as it
+   * opened: until then the page is empty, and a backend that cannot start, or fails at its first question, has not
+   * said so yet. What it reports meanwhile is in `collecting`.
+   */
+  private async backendAnswered(root: string): Promise<void> {
+    if (readManifest(this.vfs, root)?.backend) await this.request({ type: 'bot:backend' }, 12_000).catch(() => null);
+  }
+
+  /**
+   * What an error ends a check with, as it comes. An app with a backend is given a moment more: the page's own error
+   * ("Unexpected token in JSON") comes before its cause, the backend's.
+   */
+  private failing(root: string, generation: number, errors: string[], warnings: string[]): () => void {
+    const settle = () => {
+      if (generation === this.generation) this.settle({ ok: false, errors: [...errors], warnings: [...warnings] });
+    };
+    let waiting = false;
+    return () => {
+      if (generation !== this.generation) return;
+      this.failStatus(errors[errors.length - 1]);
+      if (!readManifest(this.vfs, root)?.backend) return settle();
+      if (!waiting) setTimeout(settle, 250);
+      waiting = true;
+    };
+  }
+
   /** The problems that are a version the frame would not start (not something the running app raised). */
   private readonly keptProblems = new WeakSet<Problem>();
 
@@ -1217,11 +1244,7 @@ export class Preview {
     this.collecting = {
       errors,
       warnings,
-      settle: () => {
-        if (generation !== this.generation) return;
-        this.failStatus(errors[errors.length - 1]);
-        this.settle({ ok: false, errors: [...errors], warnings: [...warnings] });
-      },
+      settle: this.failing(root, generation, errors, warnings),
     };
     this.setStatus('updating…');
     const syntax = logicSyntax(this.vfs, root).catch(() => []);
@@ -1272,6 +1295,8 @@ export class Preview {
     }
     this.banner.hidden = true;
     this.setStatus(said.status, said.kind, said.title);
+    await this.backendAnswered(root);
+    if (generation !== this.generation || errors.length) return;
     this.settle({ ok: true, errors: [], warnings: [...warnings] });
   }
 
@@ -1430,11 +1455,7 @@ export class Preview {
     this.collecting = {
       errors,
       warnings,
-      settle: () => {
-        if (generation !== this.generation) return;
-        this.failStatus(errors[errors.length - 1]);
-        this.settle({ ok: false, errors: [...errors], warnings: [...warnings] });
-      },
+      settle: this.failing(root, generation, errors, warnings),
     };
     // (the file the banner leads with, when the logic does not compile)
     void syntax.then((found) => {
@@ -1465,6 +1486,8 @@ export class Preview {
           return;
         }
         this.setStatus(`live · ${new Date().toLocaleTimeString()}`, 'ok');
+        await this.backendAnswered(root);
+        if (generation !== this.generation || errors.length) return;
         this.settle({ ok: true, errors: [], warnings: [...warnings] });
       };
       channel.port1.onmessage = (e: MessageEvent) => {

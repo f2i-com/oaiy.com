@@ -9,7 +9,10 @@ import { html } from '@codemirror/lang-html';
 import { javascript } from '@codemirror/lang-javascript';
 import { json } from '@codemirror/lang-json';
 import { markdown } from '@codemirror/lang-markdown';
+import { php } from '@codemirror/lang-php';
 import { python } from '@codemirror/lang-python';
+import { rust } from '@codemirror/lang-rust';
+import { SQLite, sql } from '@codemirror/lang-sql';
 import { openSearchPanel } from '@codemirror/search';
 import { Compartment, EditorState, type Extension } from '@codemirror/state';
 import { EditorView, basicSetup } from 'codemirror';
@@ -51,6 +54,9 @@ function languageFor(path: string): Extension[] {
     case 'md': case 'markdown': return [markdown()];
     case 'html': case 'htm': case 'svg': case 'xml': case 'ui': case 'vue': return [html()];
     case 'css': case 'scss': return [css()];
+    case 'php': case 'phtml': return [php()];
+    case 'sql': return [sql({ dialect: SQLite })];
+    case 'rs': return [rust()];
     default: return [];
   }
 }
@@ -80,6 +86,7 @@ function languageLabel(path: string): string {
     case 'xml': return 'XML';
     case 'css': return 'CSS';
     case 'scss': return 'SCSS';
+    case 'php': case 'phtml': return 'PHP';
     case 'sql': return 'SQL';
     case 'rs': return 'Rust';
     case 'sh': case 'bash': return 'Shell';

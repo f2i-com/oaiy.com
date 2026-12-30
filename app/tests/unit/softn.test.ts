@@ -276,6 +276,20 @@ describe('ZIPP runtime extension bundles (applicationRuntime)', () => {
     expect(ios.warnings.some((w) => w.includes('EXPERIMENTAL'))).toBe(true);
   });
 
+  it("finds a script named from the site's root in frontendRoot, and takes JSX and TSX as they are", () => {
+    const files = {
+      'shop/manifest.json': JSON.stringify({ engine: 2, name: 'Shop', version: '1.0.0', frontendRoot: 'public', main: 'public/index.html' }),
+      'shop/public/index.html': '<div id="root"></div><script type="module" src="/src/main.jsx"></script><script type="module" src="/src/gone.tsx"></script>',
+      'shop/public/src/main.jsx': "import { App } from './App';\nrender(<App />);",
+      'shop/public/src/App.tsx': 'export const App = () => <h1>Shop</h1>;',
+      'shop/public/src/Old.vue': '<template><p>Old</p></template>',
+    };
+    expect(checkProject(write(files), 'shop').map((f) => `${f.level} ${f.file}: ${f.message.split('.')[0]}`)).toEqual([
+      'error public/index.html: Script /src/gone',
+      'error public/src/Old.vue: This component needs its prepared JavaScript module',
+    ]);
+  });
+
   it('supports frontendRoot resolution and validates databases[].migrations', () => {
     const vfs = write({
       'portal/manifest.json': JSON.stringify({
