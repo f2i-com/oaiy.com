@@ -311,27 +311,26 @@ fn chunked_body(r: &mut impl BufRead, limit: usize) -> Result<Vec<u8>, ReadError
     }
 }
 
-/// Read one request. `writer` receives the `100 Continue` interim response
-/// when the client asks for it.
-pub fn read_request(r: &mut BufReader<TcpStream>, writer: &mut TcpStream) -> Result<Request, ReadError> {
-    read_gated(r, writer, &mut |_| None)
+/// Read one request. The client is sent the `100 Continue` interim response when it asks for it.
+pub fn read_request(r: &mut BufReader<TcpStream>) -> Result<Request, ReadError> {
+    read_gated(r, &mut |_| None)
 }
 
 /// [`read_request`], `gate` asked about the request's head (its body still empty) before a `100 Continue` is sent or
 /// a byte of the body read. The socket's read timeout waits for the request to begin (the idle time between requests, or
 /// [`FIRST_BYTE`] on a new connection); once it has, the rest has [`HEAD_WITHIN`] and its body's time at [`BODY_RATE`],
 /// and the timeout is as it was after.
-fn read_gated(r: &mut BufReader<TcpStream>, writer: &mut TcpStream, gate: &mut dyn FnMut(&Request) -> Option<Refusal>) -> Result<Request, ReadError> {
+fn read_gated(r: &mut BufReader<TcpStream>, gate: &mut dyn FnMut(&Request) -> Option<Refusal>) -> Result<Request, ReadError> {
     if r.fill_buf()?.is_empty() {
         return Err(ReadError::Closed);
     }
     let before = r.get_ref().read_timeout().ok().flatten();
-    let got = read_begun(r, writer, gate);
+    let got = read_begun(r, gate);
     let _ = r.get_ref().set_read_timeout(before);
     got
 }
 
-fn read_begun(r: &mut BufReader<TcpStream>, writer: &mut TcpStream, gate: &mut dyn FnMut(&Request) -> Option<Refusal>) -> Result<Request, ReadError> {
+fn read_begun(r: &mut BufReader<TcpStream>, gate: &mut dyn FnMut(&Request) -> Option<Refusal>) -> Result<Request, ReadError> {
     let mut r = Within { r, until: Instant::now() + HEAD_WITHIN };
     let r = &mut r;
     let mut first = line(r)?;
@@ -360,7 +359,7 @@ fn read_begun(r: &mut BufReader<TcpStream>, writer: &mut TcpStream, gate: &mut d
         _ => None,
     };
     if req.header("expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue")) {
-        writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+        r.r.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
     }
     // (a chunked body says nothing of its size first: it has the time the largest would)
     let body_secs = if chunked { MAX_BODY } else { len.unwrap_or(0) } / BODY_RATE;
@@ -540,27 +539,29 @@ pub fn serve_gated(
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(FIRST_BYTE));
     let _ = stream.set_write_timeout(Some(WRITE_STALL));
-    let Ok(mut writer) = stream.try_clone() else { return };
+    // (One handle for both ways, not a duplicate to write to: on Windows a duplicate goes to every process started while
+    // it is open. An engine started for a request would then hold that request's connection for as long as it runs, and
+    // the client's would never end.)
     let mut reader = BufReader::new(stream);
     loop {
-        match read_gated(&mut reader, &mut writer, &mut gate) {
+        match read_gated(&mut reader, &mut gate) {
             Ok(req) => {
                 // (a client's now, that may keep it for its next request)
                 let _ = reader.get_ref().set_read_timeout(Some(IDLE));
                 let keep = req.keep_alive();
-                match handle(&req, &mut writer) {
+                match handle(&req, reader.get_mut()) {
                     Ok(true) if keep => continue,
                     _ => return,
                 }
             }
             Err(ReadError::Bad(m)) => {
                 let body = format!("{{\"error\":{{\"message\":{},\"type\":\"invalid_request_error\"}}}}", crate::json::Json::str(m).to_json());
-                let _ = respond(&mut writer, 400, "application/json", body.as_bytes(), false);
+                let _ = respond(reader.get_mut(), 400, "application/json", body.as_bytes(), false);
                 return;
             }
             Err(ReadError::Refused(r)) => {
-                let _ = respond(&mut writer, r.status, "application/json", r.body.as_bytes(), false);
-                linger(&mut reader, &writer);
+                let _ = respond(reader.get_mut(), r.status, "application/json", r.body.as_bytes(), false);
+                linger(&mut reader);
                 return;
             }
             Err(_) => return,
@@ -571,8 +572,8 @@ pub fn serve_gated(
 /// After a refusal sent with the body still coming: the rest of what is on its way (a little of it, briefly) read and
 /// dropped before closing, as closing on unread bytes resets the connection, which can lose the refusal before the
 /// client reads it.
-fn linger(reader: &mut BufReader<TcpStream>, writer: &TcpStream) {
-    let _ = writer.shutdown(std::net::Shutdown::Write);
+fn linger(reader: &mut BufReader<TcpStream>) {
+    let _ = reader.get_ref().shutdown(std::net::Shutdown::Write);
     let mut r = Within { r: reader, until: Instant::now() + Duration::from_secs(2) };
     let _ = io::copy(&mut (&mut r).take(1 << 20), &mut io::sink());
 }
@@ -1036,6 +1037,34 @@ mod tests {
         assert!(fetch_while("127.0.0.1:80", "GET", "/\r\nEvil: 1", &[], b"", t, &|| true).is_err());
     }
 
+    /// An engine started for a request runs on after it is answered: the request's connection ends with the answer, not
+    /// with the engine.
+    #[cfg(windows)]
+    #[test]
+    fn a_process_started_for_a_request_does_not_hold_its_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (started, engine) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            serve(stream, |_, w| {
+                let engine = std::process::Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+                started.send(engine).unwrap();
+                respond(w, 200, "text/plain", b"ready", true).map(|_| true)
+            });
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+        let mut answer = String::new();
+        let ended = client.read_to_string(&mut answer);
+        let mut engine = engine.recv_timeout(Duration::from_secs(10)).unwrap();
+        let running = matches!(engine.try_wait(), Ok(None));
+        let _ = engine.kill();
+        let _ = engine.wait();
+        assert!(ended.is_ok() && running && answer.ends_with("ready"), "{ended:?}, still running: {running}, {answer:?}");
+    }
+
     /// A server that reads one request and then says nothing, as a language model's server does until its whole answer
     /// is written: `asked` is told when the request is in, and `let_go` when the client closed its end (or after a minute).
     fn a_server_that_thinks(answer_after: Option<Duration>) -> (String, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Receiver<Instant>) {
@@ -1044,17 +1073,16 @@ mod tests {
         let (asked, asked_rx) = std::sync::mpsc::channel();
         let (let_go, let_go_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut reader = BufReader::new(listener.accept().unwrap().0);
             let _ = line(&mut reader);
             let _ = headers(&mut reader);
             let _ = asked.send(());
             if let Some(after) = answer_after {
                 std::thread::sleep(after);
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+                let _ = reader.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
                 return;
             }
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+            let _ = reader.get_ref().set_read_timeout(Some(Duration::from_secs(60)));
             let mut rest = Vec::new();
             let _ = reader.read_to_end(&mut rest);
             let _ = let_go.send(Instant::now());

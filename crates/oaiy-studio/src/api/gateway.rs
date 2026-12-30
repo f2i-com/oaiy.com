@@ -133,15 +133,14 @@ pub fn handle(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream, m: Matched
         ("files", _) if method == "POST" && m.rest.trim_matches('/').is_empty() => send(w, upload(studio, req)),
         ("files", _) => files(studio, req, w, m.rest.trim_start_matches('/')),
         ("images", "openai") if m.rest.is_empty() => {
-            let caller = w.try_clone().ok();
-            send(w, parse_body(req).and_then(|b| {
+            let made = parse_body(req).and_then(|b| {
                 let scratch = scratch_for(studio, req, Some(&b));
-                images_openai(studio, req, b, trusted, scratch, caller.as_ref())
-            }))
+                images_openai(studio, req, b, trusted, scratch, Some(w))
+            });
+            send(w, made)
         }
         ("edits", _) if m.rest.is_empty() => {
-            let caller = w.try_clone().ok();
-            send(w, edit_body(req).and_then(|(mut b, uploads)| {
+            let made = edit_body(req).and_then(|(mut b, uploads)| {
                 // Everything is parsed and checked before anything is written, so
                 // uploads land in the right folder (an `incognito` form field
                 // counts) and a rejected request leaves no files behind.
@@ -155,8 +154,9 @@ pub fn handle(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream, m: Matched
                     })?;
                     crate::util::set(&mut b, "images", Json::Arr(saved));
                 }
-                images_openai(studio, req, b, trusted, scratch, caller.as_ref())
-            }))
+                images_openai(studio, req, b, trusted, scratch, Some(w))
+            });
+            send(w, made)
         }
         ("images", "oaiy") | ("videos", "oaiy") => {
             let kind = if m.target == "images" { Kind::Image } else { Kind::Video };
@@ -169,12 +169,12 @@ pub fn handle(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream, m: Matched
         ("sound", _) => sound_openai(studio, req, w, method, &m.rest),
         ("model3d", _) => model3d_openai(studio, req, w, method, &m.rest, trusted),
         ("background", _) if m.rest.is_empty() => {
-            let caller = w.try_clone().ok();
-            send(w, parse_body(req).and_then(|b| picture_openai(studio, req, b, trusted, crate::media::picture::Op::RemoveBackground, caller.as_ref())))
+            let made = parse_body(req).and_then(|b| picture_openai(studio, req, b, trusted, crate::media::picture::Op::RemoveBackground, Some(w)));
+            send(w, made)
         }
         ("upscale", _) if m.rest.is_empty() => {
-            let caller = w.try_clone().ok();
-            send(w, parse_body(req).and_then(|b| picture_openai(studio, req, b, trusted, crate::media::picture::Op::Upscale, caller.as_ref())))
+            let made = parse_body(req).and_then(|b| picture_openai(studio, req, b, trusted, crate::media::picture::Op::Upscale, Some(w)));
+            send(w, made)
         }
         _ => send(w, Err(fail(404, format!("no route {} {}", method, req.route())))),
     }
@@ -286,8 +286,8 @@ fn egpu_chat(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream, cfg: &Json,
         headers.push(("X-OAIY-Session", session));
     }
     // (the caller watched until the answer begins, as `proxy` watches it)
-    let caller = w.try_clone().ok();
-    let wanted = || caller.as_ref().is_none_or(|c| !caller_gone(c));
+    let caller: &TcpStream = w;
+    let wanted = || !caller_gone(caller);
     let response = match fetch_while(&endpoint.addr, "POST", "/v1/chat/completions", &headers, &body, UPSTREAM_READ, &wanted) {
         Ok(r) => r,
         Err(e) if e.kind() == io::ErrorKind::ConnectionAborted && !wanted() => {
@@ -454,8 +454,8 @@ fn proxy_plugin_http(
     // At work until it is answered, so its model is not unloaded in the middle of it. A `GET` is not counted: a page that
     // watches the plugin holds one open for as long as it is shown, and the GPU's memory would never be given back.
     let _working = (!matches!(req.method.as_str(), "GET" | "HEAD")).then(|| studio.plugins.work(plugin_id));
-    let caller = w.try_clone().ok();
-    let wanted = || caller.as_ref().is_none_or(|c| !caller_gone(c));
+    let caller: &TcpStream = w;
+    let wanted = || !caller_gone(caller);
     let response = match fetch_while(addr, &req.method, upstream_path, &headers, body, UPSTREAM_READ, &wanted) {
         Ok(r) => r,
         Err(e) if e.kind() == io::ErrorKind::ConnectionAborted && !wanted() => {
@@ -694,8 +694,8 @@ fn proxy(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream, upstream: &str)
     }
     // (until the answer begins, the caller is watched: a reply asked for whole is written only when the model is done, and
     // one whose caller hung up is withdrawn from the model then, as a stream is at its next chunk, not minutes later)
-    let caller = w.try_clone().ok();
-    let wanted = || caller.as_ref().is_none_or(|c| !caller_gone(c));
+    let caller: &TcpStream = w;
+    let wanted = || !caller_gone(caller);
     let response = match fetch_while(&endpoint.addr, &req.method, upstream, &headers, &body, UPSTREAM_READ, &wanted) {
         Ok(r) => r,
         Err(e) if e.kind() == io::ErrorKind::ConnectionAborted && !wanted() => {
@@ -1132,8 +1132,7 @@ fn speech_openai(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream) -> io::
         }
     }
     // (the connection asking, whose hanging up cancels the job: the GPU is not held for a clip nobody will take)
-    let caller = w.try_clone().ok();
-    match speech_audio(studio, req, caller.as_ref()) {
+    match speech_audio(studio, req, Some(w)) {
         Ok((bytes, ctype)) => {
             respond(w, 200, ctype, &bytes, true)?;
             Ok(true)
@@ -1568,8 +1567,8 @@ fn voices(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream, rest: &str) ->
     match (req.method.as_str(), parts.as_slice()) {
         ("GET", []) => json_reply(w, 200, &Json::obj([("object", Json::str("list")), ("data", Json::Arr(crate::media::speech::list(&dir)))])),
         ("POST", []) => {
-            let caller = w.try_clone().ok();
-            send(w, create_voice(studio, req, &dir, caller.as_ref()))
+            let made = create_voice(studio, req, &dir, Some(w));
+            send(w, made)
         }
         ("GET", [name]) => match crate::media::speech::get(&dir, name) {
             Some(v) => json_reply(w, 200, &v),
@@ -1653,7 +1652,8 @@ fn create_voice(studio: &Arc<Studio>, req: &Request, dir: &std::path::Path, call
 }
 
 /// Whether the caller on `stream` has hung up (its end closed or reset): nothing more is due from it once its request is
-/// read, so anything but "nothing yet" says it has gone.
+/// read, so anything but "nothing yet" says it has gone. (Asked of the connection itself, never of a duplicate: on
+/// Windows one goes to whatever process is started meanwhile, as `oaiy_engine::http::serve_gated` has it.)
 fn caller_gone(stream: &TcpStream) -> bool {
     if stream.set_nonblocking(true).is_err() {
         return false;
@@ -2096,8 +2096,9 @@ mod tests {
                     if stopped.load(std::sync::atomic::Ordering::SeqCst) {
                         return;
                     }
-                    let Ok(mut stream) = stream else { continue };
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let Ok(stream) = stream else { continue };
+                    // (no duplicate to write to: a process another test starts meanwhile would hold it open)
+                    let mut reader = BufReader::new(stream);
                     let (mut head, mut length) = (String::new(), 0usize);
                     loop {
                         let mut line = String::new();
@@ -2112,7 +2113,7 @@ mod tests {
                     let mut body = vec![0; length];
                     let _ = reader.read_exact(&mut body);
                     kept.lock().unwrap().push((head, body));
-                    let _ = stream.write_all(answer.as_bytes());
+                    let _ = reader.get_mut().write_all(answer.as_bytes());
                 }
             });
             StandIn { addr, seen, stop }
@@ -2285,8 +2286,8 @@ mod tests {
             let mut client = std::net::TcpStream::connect(&gateway).unwrap();
             let request = format!("{method} {LIVE}{rest} HTTP/1.1\r\nHost: {gateway}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
             client.write_all(request.as_bytes()).unwrap();
-            let mut answer = String::new();
-            client.read_to_string(&mut answer).unwrap();
+            let (mut answer, asked) = (String::new(), std::time::Instant::now());
+            client.read_to_string(&mut answer).unwrap_or_else(|e| panic!("{method} {rest} after {:?}: {e} (so far {answer:?})", asked.elapsed()));
             answer
         };
         assert!(ask("POST", "/omni-1/units", "{}").contains(" 404 "));
