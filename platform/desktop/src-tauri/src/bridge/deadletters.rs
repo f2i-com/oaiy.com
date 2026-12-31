@@ -598,6 +598,7 @@ mod tests {
 
     #[test]
     fn the_file_is_compacted_instead_of_growing_without_bound() {
+        let _turn = crate::test_turns::turn();
         // Appending is O(1) per record, but replay is O(lines) — so the file has
         // to be compacted or every launch gets slower than the last.
         let dir = Dir::new("compact");

@@ -2089,6 +2089,7 @@ rl.on('line', (line) => {{
 
     #[test]
     fn the_real_host_can_be_warmed_into_readiness_without_a_job() {
+        let _turn = crate::test_turns::turn();
         // The mechanism the heartbeat's engine token rests on. A host is spawned
         // by the first job it is asked to serve, and a desktop nobody sends work
         // to has no first job — so unless something can bring one up on demand,
@@ -2117,6 +2118,7 @@ rl.on('line', (line) => {{
 
     #[test]
     fn the_real_script_host_answers_a_javascript_job_and_a_python_project() {
+        let _turn = crate::test_turns::turn();
         let Some((node, cli)) = staged_runner() else {
             eprintln!("no staged CLI or no node — skipping");
             return;
@@ -2124,8 +2126,8 @@ rl.on('line', (line) => {{
         let host = host_for(cli, &node);
         let started = Instant::now();
         let request = batch_request(vec![
-            json!({ "id": "js", "mode": "program", "source": "6 * 7" }),
-            json!({ "id": "body", "mode": "body", "source": "return { n: [1, 2, 3].map((x) => x * 2) }" }),
+            json!({ "id": "js", "mode": "program", "source": "6 * 7", "budgetMs": 20_000 }),
+            json!({ "id": "body", "mode": "body", "source": "return { n: [1, 2, 3].map((x) => x * 2) }", "budgetMs": 20_000 }),
             json!({
                 "id": "py", "language": "python", "mode": "python-project",
                 "files": {
@@ -2134,7 +2136,7 @@ rl.on('line', (line) => {{
                 },
                 "entry": "main", "call": "run", "args": [{ "n": 21 }], "budgetMs": 20_000
             }),
-            json!({ "id": "throws", "mode": "program", "source": "throw new Error('nope')" }),
+            json!({ "id": "throws", "mode": "program", "source": "throw new Error('nope')", "budgetMs": 20_000 }),
         ]);
         let r = host.evaluate(&request);
         eprintln!("real script host: first batch in {:?}", started.elapsed());
@@ -2161,7 +2163,7 @@ rl.on('line', (line) => {{
 
         // Warm: the second batch is a line each way.
         let t = Instant::now();
-        let r = host.evaluate(&batch_request(vec![json!({ "id": "again", "mode": "program", "source": "'warm'" })]));
+        let r = host.evaluate(&batch_request(vec![json!({ "id": "again", "mode": "program", "source": "'warm'", "budgetMs": 20_000 })]));
         assert_eq!(value_of(&r, "again"), json!("warm"));
         eprintln!("real script host: warm batch in {:?}", t.elapsed());
         assert_eq!(host.health().children, 1);
@@ -2185,18 +2187,19 @@ rl.on('line', (line) => {{
     /// case — that is what makes the shadow release a measurement rather than a
     /// gamble, and what PR9 is allowed to delete the grammar on.
 
-    /// What the real engine decides, asked again where time was all that was wrong. A computer that stands still for some
-    /// seconds (a busy CI runner has) runs each condition past its limit, one after another, and these tests are about the
-    /// answers. The limit has tests of its own.
+    /// What the real engine decides, asked again where it gave no answer at all: a computer that stands still for some
+    /// seconds (a busy CI runner has) runs a condition past its limit, or the whole batch, and these tests are about the
+    /// answers. The limits have tests of their own.
     fn decided(host: &ScriptHost, jobs: &[crate::bridge::conditions::ConditionJob], prelude: Prelude<'_>) -> Vec<crate::bridge::conditions::ConditionVerdict> {
-        use crate::bridge::conditions::{decide, Verdict};
+        use crate::bridge::conditions::decide;
         for _ in 0..5 {
             let out = decide(host, jobs, prelude);
-            if !out.iter().any(|v| matches!(&v.verdict, Verdict::Unknown(why) if why.starts_with("timeout:"))) {
+            let Some(none) = out.iter().find(|v| !v.answered) else {
                 return out;
-            }
-            eprintln!("the engine ran out of time: asked again");
-            std::thread::sleep(Duration::from_secs(2));
+            };
+            eprintln!("no answer, asked again: {:?}", none.verdict);
+            // (longer than the host waits before it starts a child again)
+            std::thread::sleep(Duration::from_secs(6));
         }
         decide(host, jobs, prelude)
     }
@@ -2218,6 +2221,7 @@ rl.on('line', (line) => {{
 
     #[test]
     fn the_real_conditions_can_call_the_providers_helpers_only_when_its_prelude_travels() {
+        let _turn = crate::test_turns::turn();
         // THE release blocker, measured. The conditions below are ordinary
         // authored conditions: they call the standard library the provider
         // publishes, which its browser compiles ahead of every expression.
@@ -2297,6 +2301,7 @@ rl.on('line', (line) => {{
 
     #[test]
     fn the_real_aokie_conditions_decide_the_same_way_on_zipp() {
+        let _turn = crate::test_turns::turn();
         use crate::bridge::conditions::{ConditionJob, Verdict};
         use crate::bridge::script_host::Prelude;
 

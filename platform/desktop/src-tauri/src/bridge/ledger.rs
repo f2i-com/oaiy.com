@@ -1477,6 +1477,7 @@ mod tests {
 
     #[test]
     fn the_journal_is_compacted_and_stays_bounded() {
+        let _turn = crate::test_turns::turn();
         // Many mutations must not grow the file without bound: compaction keeps
         // it proportional to the LIVE run set, not the mutation history.
         let d = JournalDir::new("compact");

@@ -22,6 +22,8 @@ pub mod relay;
 #[cfg(test)]
 mod source_scan;
 #[cfg(test)]
+mod test_turns;
+#[cfg(test)]
 pub(crate) mod test_dirs;
 pub mod ai;
 pub mod http;
