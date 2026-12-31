@@ -227,7 +227,9 @@ pub(super) fn chosen_for(work: Work, has: &Value, whose: &str) -> Result<String,
     let model = has.pointer(&format!("/models/{kind}")).and_then(Value::as_array).into_iter().flatten().find(|m| m.get("id").and_then(Value::as_str) == Some(chosen.as_str()));
     let says = |what: &str| model.and_then(|m| m.get(what)).and_then(Value::as_bool);
     if says("files_present") == Some(false) {
-        return Err(format!("the files of {chosen} are missing: download it, or choose another in {whose} Engines"));
+        let gone = model.and_then(|m| m.get("missing_files")).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+        let gone = if gone.is_empty() { String::new() } else { format!(" ({gone})") };
+        return Err(format!("a file of {chosen} is missing{gone}: say where it is in {whose} Engines, download it again, or choose another model there"));
     }
     if work == Work::Look && says("vision") == Some(false) {
         return Err(format!("{chosen} cannot look at pictures"));

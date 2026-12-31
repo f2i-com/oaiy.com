@@ -600,6 +600,8 @@ fn llm_and_media() -> (Arc<llm::Llm>, Arc<media::Media>) {
 /// meanwhile finds it starting and stops it, rather than the two loading on the GPU together.
 fn start_llm_beside_media(llm: &Arc<llm::Llm>, media: &media::Media, cfg: &Json, root: &std::path::Path) -> Result<bool, String> {
     if llm.paused() {
+        // (what is chosen now comes back, not what media stopped)
+        llm.set_paused(true);
         return Ok(false);
     }
     let Ok(_held) = media.chat_lease(media::needs_media_gpu(cfg, None), Duration::ZERO) else {

@@ -889,6 +889,47 @@ fn a_default_chosen_while_media_holds_its_gpu_is_loaded_once_media_is_done() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The language model a media job stopped is the one that comes back, not the default one (the model that answers the
+/// phone was gone after a picture, and the chat's in its place), unless another default was chosen meanwhile.
+#[test]
+fn the_language_model_media_stopped_is_the_one_that_comes_back() {
+    let dir = std::env::temp_dir().join(format!("oaiy-media-back-{}", std::process::id()));
+    let studio = quiet_studio(&dir, |c| {
+        let llm = crate::models::registry::obj_mut(c, &["llm"]).unwrap();
+        crate::util::set(llm, "models", body(r#"[{"name": "chat", "path": "chat.gguf"}, {"name": "phone", "path": "phone.gguf"}, {"name": "other", "path": "other.gguf"}]"#));
+        crate::util::set(llm, "default_model", Json::str("chat"));
+    });
+    // (each start is said as it is tried, the model it loads named first: the paths are to nothing, so each fails)
+    let first = || {
+        let log = studio.llm.log.tail(200);
+        let last = log.lines().rfind(|l| l.contains("studio: starting")).unwrap_or_default();
+        last.split("--name ").nth(1).and_then(|l| l.split(' ').next()).unwrap_or_default().to_string()
+    };
+    let stopped_with = |held: &str| {
+        studio.llm.adopt_serving("127.0.0.1:1", "k", &["chat", "phone", "other"]);
+        studio.llm.set_resident(held.to_string());
+        assert_eq!(studio.llm.resident().as_deref(), Some(held));
+        studio.llm.pause_for_media();
+        assert_eq!((studio.llm.paused(), studio.llm.resident()), (true, None));
+    };
+    stopped_with("phone");
+    studio.media.resume_llm(&studio);
+    assert_eq!((first().as_str(), studio.llm.paused()), ("phone", false));
+    // It is kept for that once: a start after it is the default's again.
+    let _ = studio.llm.start(&studio.config(), &studio.root);
+    assert_eq!(first(), "chat");
+    // Another default chosen while media has the GPU is what loads.
+    stopped_with("phone");
+    let mut next = studio.config();
+    crate::util::set(crate::models::registry::obj_mut(&mut next, &["llm"]).unwrap(), "default_model", Json::str("other"));
+    studio.set_config(next).unwrap();
+    until("the choice to be taken", || studio.log.tail(100).contains("other loads on this computer once the media jobs on its GPU are done"));
+    studio.media.resume_llm(&studio);
+    assert_eq!(first(), "other");
+    studio.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The studio's stop is for good: every job is cancelled, an incognito one too (a pin's loading is one); the runner
 /// ends without bringing back the language model a job paused, and the pins' keeper with it; a pin is not loaded, a
 /// job that comes after is cancelled as it comes, and nothing starts the language model's server again.

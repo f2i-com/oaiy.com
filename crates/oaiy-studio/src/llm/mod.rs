@@ -63,6 +63,8 @@ struct Inner {
     ready_after: Option<f64>,
     /// Stopped by the broker for a media job (and so restarted after it).
     paused: bool,
+    /// The model media stopped, which is the one to bring back: not always the default one (a call's, a chat's).
+    comes_back: Option<String>,
     last_used: Instant,
     /// Model names served by the running process, default first.
     models: Vec<String>,
@@ -426,6 +428,7 @@ impl Llm {
                 started: None,
                 ready_after: None,
                 paused: false,
+                comes_back: None,
                 last_used: Instant::now(),
                 models: Vec::new(),
                 resident: None,
@@ -519,8 +522,33 @@ impl Llm {
         self.lock().paused
     }
 
+    /// (which model comes back is forgotten with it: the default one does, unless `pause_for_media` says otherwise)
     pub fn set_paused(&self, paused: bool) {
-        self.lock().paused = paused;
+        let mut g = self.lock();
+        g.paused = paused;
+        g.comes_back = None;
+    }
+
+    /// Stopped for a media job on its GPU, to be brought back by [`Llm::start_again`] with the model it holds now.
+    pub fn pause_for_media(&self) {
+        let held = self.resident();
+        self.stop();
+        let mut g = self.lock();
+        g.paused = true;
+        g.comes_back = held;
+    }
+
+    /// Paused no more, and started as it was when media stopped it, or with the default model where that one is there no
+    /// more or another was chosen meanwhile.
+    pub fn start_again(self: &Arc<Self>, cfg: &Json, root: &Path) -> Result<(), String> {
+        let held = {
+            let mut g = self.lock();
+            g.paused = false;
+            g.comes_back.take()
+        };
+        // (one given to the eGPU meanwhile is not loaded beside the card's copy)
+        let held = held.filter(|name| !cfg.get("llm").is_some_and(|llm| egpu::assigned(llm, name)));
+        self.start_for(cfg, root, held.as_deref())
     }
 
     pub fn endpoint(&self) -> Option<Endpoint> {

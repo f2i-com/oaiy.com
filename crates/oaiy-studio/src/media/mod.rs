@@ -2663,15 +2663,17 @@ impl Media {
         if self.closed() {
             return;
         }
-        studio.llm.set_paused(false);
         let cfg = studio.config();
         if !crate::llm::holds_a_model(cfg.get("llm").unwrap_or(&Json::Null)) {
+            studio.llm.set_paused(false);
             self.log.push(crate::llm::ALL_ON_EGPU);
         } else if cfg.get("media").is_none_or(|m| bool_or(m, "resume_llm", true)) {
             self.log.push("restarting the LLM after media jobs");
-            if let Err(e) = studio.llm.start(&cfg, &studio.root) {
+            if let Err(e) = studio.llm.start_again(&cfg, &studio.root) {
                 self.log.push(format!("LLM restart failed: {e}"));
             }
+        } else {
+            studio.llm.set_paused(false);
         }
     }
 
@@ -2759,9 +2761,10 @@ impl Media {
         let paused_llm = pause && studio.llm.is_running();
         if paused_llm {
             self.log.push(format!("stopping the LLM to free GPU {device} for a media job"));
-            studio.llm.stop();
             if cfg.get("media").is_none_or(|m| bool_or(m, "resume_llm", true)) {
-                studio.llm.set_paused(true);
+                studio.llm.pause_for_media();
+            } else {
+                studio.llm.stop();
             }
         }
         // Release idle unloadable inference plugins and idle streaming TTS worker if sharing this GPU.

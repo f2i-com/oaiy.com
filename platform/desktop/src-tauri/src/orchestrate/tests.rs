@@ -1800,11 +1800,11 @@ fn no_other_picture_model_stands_in_for_the_one_that_was_chosen() {
     use super::routing::Work;
     let has = |default: &str, there: bool| json!({
         "defaults": { "image": default, "image_edit": default },
-        "models": { "image": [{ "id": "other", "files_present": true, "edits": true }, { "id": "chosen", "files_present": there, "edits": true }] },
+        "models": { "image": [{ "id": "other", "files_present": true, "edits": true }, { "id": "chosen", "files_present": there, "missing_files": if there { json!([]) } else { json!(["vae"]) }, "edits": true }] },
     });
     for work in [Work::Picture, Work::Edit] {
         assert_eq!(chosen_for(work, &has("chosen", true), "OAIY's"), Ok("chosen".into()));
-        assert_eq!(chosen_for(work, &has("chosen", false), "OAIY's"), Err("the files of chosen are missing: download it, or choose another in OAIY's Engines".into()));
+        assert_eq!(chosen_for(work, &has("chosen", false), "OAIY's"), Err("a file of chosen is missing (vae): say where it is in OAIY's Engines, download it again, or choose another model there".into()));
         assert!(chosen_for(work, &has("", true), "OAIY's").unwrap_err().ends_with("is chosen in OAIY's Engines"));
     }
 }
