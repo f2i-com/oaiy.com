@@ -81,9 +81,9 @@ describe('a call held by a model that hears and speaks itself', () => {
     const days = daysAhead(new Date(2026, 11, 30, 23, 59)).split('\n');
     expect(days).toHaveLength(9);
     expect(days[1]).toBe('- today, Wednesday: the 30th of December (2026-12-30)');
-    expect(days[2]).toBe('- tomorrow, Thursday: the 31st of December (2026-12-31)');
+    expect(days[2]).toBe('- tomorrow, Thursday: the 31st of December (2026-12-31); next Thursday, the 7th of January (2027-01-07)');
     expect(days[7]).toBe('- Tuesday or next Tuesday: the 5th of January (2027-01-05); the one after, the 12th of January (2027-01-12)');
-    expect(daysAhead(new Date(2027, 2, 31)).match(/the \d+\w+ of \w+/g)!.slice(0, 4)).toEqual(['the 31st of March', 'the 1st of April', 'the 2nd of April', 'the 9th of April']);
+    expect(daysAhead(new Date(2027, 2, 31)).match(/the \d+\w+ of \w+/g)!.slice(0, 4)).toEqual(['the 31st of March', 'the 1st of April', 'the 8th of April', 'the 2nd of April']);
   });
 
   it('is told what the agent is told, for one that hears, and has its tools', async () => {

@@ -347,7 +347,7 @@ export function daysAhead(now = new Date()): string {
   return [
     'The dates of the coming days. When they name a day, say and use its date from here:',
     `- today, ${name(0)}: ${said(day(0))}`,
-    `- tomorrow, ${name(1)}: ${said(day(1))}`,
+    `- tomorrow, ${name(1)}: ${said(day(1))}; next ${name(1)}, ${said(day(8))}`,
     ...[2, 3, 4, 5, 6, 7].map((n) => `- ${name(n)} or next ${name(n)}: ${said(day(n))}; the one after, ${said(day(n + 7))}`),
   ].join('\n');
 }

@@ -50,6 +50,24 @@ describe('reading a phone tool\'s arguments', () => {
   });
 });
 
+describe('a day and a date that contradict each other', () => {
+  // In a made-up call on 31 December 2026 the receptionist said "Wednesday the seventh of January", a Thursday, and requested the seventh.
+  const wrong = { ...booking, date: '2027-01-07', time: '07:00' };
+  const day = '2026-12-31';
+  it('are no proof of the date: the day the caller named is', () => {
+    for (const said of ['Wednesday the seventh of January at seven is free. Shall I request it?', 'The seventh of January, which is a Wednesday, is free.']) {
+      const doubt = callToolDoubt('request_appointment', wrong, { caller: ['Would Wednesday morning work? About seven?', 'Yes please.'], said: [said], today: day });
+      expect(doubt, said).toContain('the caller said Wednesday 6 January 2027 (2027-01-06), and the request is for Thursday 7 January 2027 (2027-01-07)');
+    }
+    // "Thursday" said on a Thursday is next week's, "today" is not.
+    expect(callToolDoubt('request_appointment', wrong, { caller: ['Can you come Thursday at seven in the morning?', 'Yes please.'], today: day })).toBeNull();
+    expect(callToolDoubt('request_appointment', wrong, { caller: ['Can you come today, Thursday?', 'Yes please.'], today: day })).toContain('the caller said Thursday 31 December 2026');
+    // Offered rightly and agreed to, another day is theirs.
+    expect(callToolDoubt('request_appointment', wrong, { caller: ['Would Wednesday morning work? About seven?', 'Yes please.'], said: ['Wednesday is full. Thursday the seventh of January at seven is free.'], today: day })).toBeNull();
+    expect(callToolDoubt('request_appointment', { ...wrong, date: '2027-01-06' }, { caller: ['Would Wednesday morning work? About seven?', 'Yes please.'], said: ['Wednesday the sixth of January at seven is free.'], today: day })).toBeNull();
+  });
+});
+
 describe('ordinary calls', () => {
   // Each of these is a caller getting what they asked for. A checker that reads speech by word lists refuses most of them.
   const calls: Array<[string, keyof CallToolInputs, unknown, string[], CallEvidence?]> = [

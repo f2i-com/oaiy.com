@@ -314,7 +314,7 @@ export function summarizeCall(call: ToolCall): string {
       const answers = i.answers && typeof i.answers === 'object' ? Object.entries(i.answers as Record<string, unknown>).map(([k, v]) => `${k}: ${v === true ? 'yes' : v === false ? 'no' : String(v)}`) : [];
       return [s('outcome').replace(/_/g, ' '), ...answers].filter(Boolean).join(' · ');
     }
-    case 'calendar_free_times': return s('from');
+    case 'calendar_free_times': return s('day') || s('from');
     case 'generate_image': case 'generate_video': case 'generate_music': case 'generate_sound_effect': case 'generate_3d_model': return s('path') || s('output') || '';
     case 'edit_image': return s('output') && s('path') && s('output') !== s('path') ? `${s('path')} → ${s('output')}` : s('output') || s('path') || '';
     case 'remove_background': case 'upscale_image': case 'upscale_video': case 'media_info': case 'inspect_video': case 'check_lipsync': case 'apply_lipsync': case 'video_frames': case 'video_split': return s('path') || s('input') || '';

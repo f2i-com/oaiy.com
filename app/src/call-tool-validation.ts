@@ -133,6 +133,8 @@ function otherDay(date: string, turns: readonly string[], { said = [], today }: 
     // "Friday week", "next Friday" and "last Friday" are whole weeks from the Friday a plain reading gives.
     const weeksApart = (Date.parse(slot.date) - Date.parse(date)) % (7 * 86400000) === 0;
     if (weeksApart && /\b(?:next|week|fortnight|after|last|previous)\b/i.test(turns[i])) return;
+    // "Thursday" said on a Thursday is seldom today, which is called that.
+    if (weeksApart && slot.date === today && !/\b(?:today|this)\b/i.test(turns[i])) return;
     if (turns.slice(i).some((t) => saysDayOfMonth(t, date)) || said.some((t) => spokenSlots(t, today).dates.includes(date))) return;
     return slot.date;
   }

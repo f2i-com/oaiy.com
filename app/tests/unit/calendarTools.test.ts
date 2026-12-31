@@ -152,7 +152,7 @@ describe("the calendar as the agent's tools", () => {
     expect(created[0]).toMatchObject({ date: '2026-10-02', time: '11:00', source: 'agent' });
     const out = await tools[3].run({ id: 'appt_2', status: 'confirmed' }, signal);
     expect(changed[0]).toEqual(['appt_2', { status: 'confirmed' }]);
-    expect(out).toBe('Changed: Lawn mowing on 2026-10-01 at 10:00, confirmed.');
+    expect(out).toBe('Changed: Lawn mowing on Thu 1 Oct (2026-10-01) at 10 am, confirmed.');
     await expect(calendarTools(() => null)[0].run({}, signal)).rejects.toThrow('not connected');
   });
 });
@@ -209,6 +209,16 @@ describe("cancel_appointment: the caller's own, found by their number", () => {
     // A hidden number finds nothing, whatever the day (a hidden caller's key is their call's id, which has digits).
     for (const hidden of ['', 'Private', 'call_1bdd37']) expect(await cancel(desktop, hidden).run({ date: '2026-10-01' }, signal)).toContain('Their number is hidden');
     expect(appointments.map((a) => a.status)).toEqual(['requested', 'confirmed', 'confirmed']);
+  });
+
+  it('is found by the day as they said it, and asked for when they named none', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date(2026, 11, 31, 21, 40) });
+    const { desktop, appointments } = calendarDesktop({ now: '2026-12-31T21:40', horizon: 60, appointments: [{ id: 'w', start: '2027-01-06T09:00', minutes: 60, status: 'requested', service: 'Lawn mowing', phone: '+61491570006' }] });
+    const cancel = callCalendarTools(() => desktop, () => '0491 570 006')[1];
+    await expect(cancel.run({}, signal)).rejects.toThrow('say which day it is on');
+    await expect(cancel.run({ day: 'next week' }, signal)).rejects.toThrow('"next week" is no one day');
+    expect(await cancel.run({ day: 'Wednesday', date: '2027-01-07' }, signal)).toContain('Cancelled: their Lawn mowing on Wed 6 Jan at 9 am');
+    expect(appointments[0].status).toBe('cancelled');
   });
 
   it('no match: none that day, none at that time, or two to choose from', async () => {
@@ -353,6 +363,27 @@ describe('what is free, as a summary per day', () => {
     const owner = await calendarTools(() => desktop)[0].run({ from: '2026-10-02', time: '13:00', service: 'Lawn mowing' }, signal);
     expect(owner.split('\n')[0]).toContain("isn't available for a 60-min Lawn mowing (it overlaps a booking; calendar_list says whose)");
     await expect(caller.run({ from: '2026-10-02', time: 'after lunch' }, signal)).rejects.toThrow('time is HH:MM');
+  });
+
+  // MiniCPM-o asked about the seventh, a Thursday, for "Wednesday morning, about seven", in three made-up calls of three.
+  it("the caller's own words for the day are what is checked, whatever date the model worked out", async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date(2026, 11, 31, 21, 40) });
+    const { desktop } = calendarDesktop({ now: '2026-12-31T21:40', horizon: 60, hours: [...WEEKDAYS.slice(0, 5), open('08:00', '12:00'), []] });
+    const free = callCalendarTools(() => desktop)[0];
+    const first = async (input: Record<string, unknown>) => (await free.run({ service: 'Lawn mowing', ...input }, signal)).split('\n');
+    const wednesday = await first({ day: 'Wednesday', from: '2027-01-07', time: '09:00' });
+    expect(wednesday.slice(0, 2)).toEqual(['"Wednesday" is Wed 6 Jan (2027-01-06).', 'Yes: 9 am on Wed 6 Jan (2027-01-06) is free for a 60-min Lawn mowing.']);
+    expect((await first({ day: 'next Friday', time: '09:00' }))[0]).toBe('"next Friday" is Fri 8 Jan (2027-01-08).');
+    // A day they named is the one day looked at, unless more are asked for.
+    const alone = await first({ day: 'the sixth' });
+    expect(alone.filter((l) => /can start|nothing fits/.test(l))).toHaveLength(1);
+    expect(alone.join('\n')).toContain('(2027-01-06)');
+    expect((await first({ day: 'Monday', days: 3 })).join('\n')).toContain('(2027-01-06)');
+    // Words that name no one day: the days from the date given, or a question, never today by default.
+    expect((await first({ day: 'early next week', from: '2027-01-04', time: '09:00' }))[0]).toContain('Yes: 9 am on Mon 4 Jan');
+    await expect(free.run({ day: 'some time next week', time: '09:00' }, signal)).rejects.toThrow('"some time next week" is no one day: ask which day they mean');
+    expect((await first({ day: '2027-01-06', time: '09:00' }))[0]).toBe('Yes: 9 am on Wed 6 Jan (2027-01-06) is free for a 60-min Lawn mowing.');
+    expect((await first({ from: '2027-01-08', time: '10:00' }))[0]).toBe('Yes: 10 am on Fri 8 Jan (2027-01-08) is free for a 60-min Lawn mowing.');
   });
 
   it('the same check again within two minutes says so, unless the calendar changed', async () => {

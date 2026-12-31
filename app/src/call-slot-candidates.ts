@@ -129,12 +129,56 @@ function clockTime(match: RegExpMatchArray): string | null {
   return pad(meridiem ? hour % 12 + (meridiem === 'p' ? 12 : 0) : hour) + ':' + pad(minute);
 }
 
+const weekAfter = new RegExp('\\b(?:(?<named>' + weekday + ') week(?! after| from)|(?:a|one) week (?:from|after) (?:this |next )?(?<from>' + weekday + '))\\b');
+const dayAlone = new RegExp('^(?:on |maybe |say )*(?:(?:next |this )?(?<stated>' + weekday + '),? )?(?:the )?(?<ordinal>' + ordinal + ')$');
+
+/**
+ * The day a caller's words name, "Wednesday", "next Friday", "Tuesday week", "the sixth", counted from `today`: the model
+ * passes on the words and is spared the date, which a small one gets wrong by a day. `undefined` where they name no one day.
+ * "Thursday" said on a Thursday is not today, and "next Friday" is not tomorrow: people call those today and tomorrow.
+ */
+export function daySaid(said: string, today: string): string | undefined {
+  const line = normalized(said).replace(/[.,!?]+$/, '').trim();
+  if (!validDate(today)) return;
+  const after = (n: number) => new Date(Date.parse(today) + n * 86_400_000).toISOString().slice(0, 10);
+  const gap = (name: string) => (days.indexOf(name) - new Date(today).getUTCDay() + 7) % 7;
+  const week = weekAfter.exec(line)?.groups;
+  if (week) return after((gap(week.named || week.from) || 7) + 7);
+  const alone = dayAlone.exec(line)?.groups;
+  if (alone) {
+    const wanted = numberOf(alone.ordinal);
+    for (let n = 0; n < 62; n++) {
+      if (Number(after(n).slice(8)) !== wanted) continue;
+      return !alone.stated || new Date(after(n)).getUTCDay() === days.indexOf(alone.stated) ? after(n) : undefined;
+    }
+    return;
+  }
+  const slot = callerSlot([line], today);
+  if (slot.ambiguousDate) return;
+  const [only, more] = [...line.matchAll(calendar)];
+  const { namedDay, which, nextWeek, statedOrdinal } = only?.groups ?? {};
+  if (namedDay && !more && !nextWeek && !statedOrdinal) {
+    if (!which && gap(namedDay) === 0) return after(7);
+    if (which === 'next' && gap(namedDay) === 1) return after(8);
+  }
+  return slot.date;
+}
+
+/** The weekday said with a date is that date's own: "Wednesday the seventh of January" names no day where the seventh is a Thursday. */
+function weekdayFits(date: string, { statedWeekday, trailingWeekday }: Record<string, string | undefined>): boolean {
+  const actual = days[new Date(date).getUTCDay()];
+  return (!statedWeekday || statedWeekday === actual) && (!trailingWeekday || trailingWeekday === actual);
+}
+
 /** Every day and time a line names, chosen or not ("Thursday is full, but Friday at 10 am is free" names two days). */
 export function spokenSlots(text: string, today?: string): { dates: string[]; times: string[] } {
   const line = normalized(text);
   const anchor = validDate(today) ? today : undefined;
   return {
-    dates: [...line.matchAll(calendar)].map((m) => resolveDate(m.groups!, anchor)).filter(validDate),
+    dates: [...line.matchAll(calendar)].flatMap((m) => {
+      const date = resolveDate(m.groups!, anchor);
+      return validDate(date) && weekdayFits(date, m.groups!) ? [date] : [];
+    }),
     times: [...line.matchAll(clock)].map(clockTime).filter((t) => t !== null),
   };
 }
@@ -182,9 +226,8 @@ export function callerSlot(utterances: readonly string[], today?: string): Calle
     for (const m of explicit) {
       const date = resolveDate(m.groups!, anchor);
       if (!date) continue;
-      const { statedWeekday, trailingWeekday, statedOrdinal } = m.groups!;
-      const actualWeekday = days[new Date(date).getUTCDay()];
-      if (!validDate(date) || (statedWeekday && statedWeekday !== actualWeekday) || (trailingWeekday && trailingWeekday !== actualWeekday) ||
+      const { statedOrdinal } = m.groups!;
+      if (!validDate(date) || !weekdayFits(date, m.groups!) ||
           (statedOrdinal && new Date(date).getUTCDate() !== numberOf(statedOrdinal)) ||
           otherDayBefore.test(text.slice(0, m.index)) || otherDayAfter.test(text.slice(m.index + m[0].length))) {
         result.ambiguousDate = true;

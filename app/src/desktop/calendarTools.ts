@@ -5,7 +5,7 @@
  * changes appointments for the person it works for.
  */
 import type { SessionTool } from '../agent/agent';
-import { hasPassed, localDate, validDate } from '../call-slot-candidates';
+import { daySaid, hasPassed, localDate, validDate } from '../call-slot-candidates';
 import type { Desktop } from './bridge';
 import { addDays, dayLabel, freeRule, parseClock, planDay, readRules, repeatNote, sayClock, sayDate, sayDay, sayDays, sayStarts, sayTime, stepOf, whyNot, type Audience } from './freeSummary';
 
@@ -18,8 +18,30 @@ function calendarDate(value: unknown, field = 'date'): string {
   if (!validDate(date)) throw new Error(field + ' is YYYY-MM-DD and a real day');
   return date;
 }
+/** When an appointment is, its weekday with it, so a day that is not the one meant shows: "Wed 6 Jan (2027-01-06) at 9 am". */
+function sayStart(start: unknown): string {
+  const [date, time = ''] = String(start ?? '').split('T');
+  return validDate(date) ? `${sayDate(date)} (${date})${time ? ` at ${sayTime(time.slice(0, 5))}` : ''}` : String(start ?? '');
+}
+
+const blank = (value: unknown) => value === undefined || value === null || (typeof value === 'string' && !value.trim());
 /** The first day of a question: today when none is given. */
-const fromDate = (value: unknown) => (value === undefined || value === null || value === '' ? today() : calendarDate(value, 'from'));
+const fromDate = (value: unknown) => (blank(value) ? today() : calendarDate(value, 'from'));
+
+/** What a tool says of its `day`: the words are passed on as they were said, and the date is worked out here. */
+const dayWords = (who: string) => `The day in the ${who}'s own words: "Wednesday", "next Friday", "tomorrow", "the sixth", "Tuesday week". Its date is worked out for you`;
+const WHOSE: Record<Audience, string> = { caller: 'caller', texter: 'person', owner: 'person' };
+
+/**
+ * The day a tool was asked about: the caller's own words for it (`day`) before any date the model worked out, which a small
+ * model gets wrong by a day ("Wednesday" for the seventh, a Thursday). `date` is null where neither says one.
+ */
+function dayAsked(input: Record<string, unknown>, field: 'from' | 'date'): { date: string | null; said: string } {
+  const said = typeof input.day === 'string' ? input.day.trim() : '';
+  const named = said ? (validDate(said) ? said : daySaid(said, today())) : undefined;
+  if (named) return { date: named, said: validDate(said) ? '' : said };
+  return { date: blank(input[field]) ? null : calendarDate(input[field], field), said: '' };
+}
 /** This machine's time, `YYYY-MM-DDTHH:MM`, when the desktop does not say its own. */
 const localNow = () => {
   const d = new Date();
@@ -36,15 +58,18 @@ function connected(desktop: () => Desktop | null): Desktop {
 }
 
 /** A free-times question, as asked: the first day, how many days, the service, and one start time to check. */
-function freeQuery(input: Record<string, unknown>): { from: string; days: number; service?: string; at: number | null } {
-  const from = fromDate(input.from);
+function freeQuery(input: Record<string, unknown>): { from: string; days: number; service?: string; at: number | null; said: string } {
+  const asked = dayAsked(input, 'from');
+  const from = asked.date ?? fromDate(undefined);
   const time = typeof input.time === 'string' ? input.time.trim() : '';
   const at = time ? parseClock(time) : null;
   if (time && at === null) throw new Error('time is HH:MM, 24-hour');
-  // A time is checked on the day `from`.
-  const days = at !== null ? 1 : Math.min(31, Math.max(1, Number(input.days) || 7));
+  // (a time is checked on one day: today would be the wrong one for words like "early next week")
+  if (at !== null && !asked.date && !blank(input.day)) throw new Error(`"${String(input.day).trim()}" is no one day: ask which day they mean, or leave time out to see several`);
+  // A time is checked on that day, and a day they named is the one they asked about.
+  const days = at !== null ? 1 : Math.min(31, Math.max(1, Number(input.days) || (asked.said ? 1 : 7)));
   const service = typeof input.service === 'string' && input.service.trim() ? input.service.trim() : undefined;
-  return { from, days, service, at };
+  return { from, days, service, at, said: asked.said };
 }
 
 /**
@@ -53,7 +78,7 @@ function freeQuery(input: Record<string, unknown>): { from: string; days: number
  * start (see freeSummary), then how to use it, for `audience`.
  */
 export async function freeTimes(d: Desktop, input: Record<string, unknown>, signal?: AbortSignal, audience: Audience = 'owner'): Promise<string> {
-  const { from, days, service, at } = freeQuery(input);
+  const { from, days, service, at, said } = freeQuery(input);
   // The hours and bookings (from the day before, for one that runs past midnight), and the desktop's own free starts.
   const [cal, free] = await Promise.all([d.calendar(addDays(from, -1), addDays(from, days), signal), d.calendarFree(from, days, service, signal)]);
   const rules = readRules(cal.settings);
@@ -78,6 +103,7 @@ export async function freeTimes(d: Desktop, input: Record<string, unknown>, sign
   };
 
   const lines: string[] = [];
+  if (said) lines.push(`"${said}" is ${dayLabel(from, onDesk)}.`);
   if (at !== null) {
     const p = plans[0];
     const asked = `${sayClock(at)} on ${dayLabel(p.date, onDesk)}`;
@@ -125,14 +151,15 @@ function freeTool(desktop: () => Desktop | null, audience: Audience): SessionToo
   return {
     spec: {
       name: 'calendar_free_times',
-      description: `What is free in the business calendar (on OAIY Desktop), a line per day: its opening hours, the times already booked (times only), the free ranges, and when the service can start. With time, whether that one start is free on the day from, and if not, the nearest free starts. ${freeRule(audience)}`,
+      description: `What is free in the business calendar (on OAIY Desktop), a line per day: its opening hours, the times already booked (times only), the free ranges, and when the service can start. With time, whether that one start is free on that day, and if not, the nearest free starts. ${freeRule(audience)}`,
       parameters: {
         type: 'object',
         properties: {
-          from: { type: 'string', description: 'The first day, YYYY-MM-DD (default today)' },
-          days: { type: 'number', description: 'How many days to look at (default 7, at most 31)' },
+          day: { type: 'string', description: dayWords(WHOSE[audience]) },
+          from: { type: 'string', description: 'The first day, YYYY-MM-DD, only when they named no day (default today)' },
+          days: { type: 'number', description: 'How many days to look at (default 7, or the one day they named; at most 31)' },
           service: { type: 'string', description: 'The service, by name (sets the length)' },
-          time: { type: 'string', description: 'One start time to check on the day from, HH:MM 24-hour' },
+          time: { type: 'string', description: 'One start time to check on that day, HH:MM 24-hour' },
         },
       },
     },
@@ -176,15 +203,16 @@ function cancelTool(desktop: () => Desktop | null, phone: () => string, audience
       description: `Cancel the ${who}'s own appointment on a day (found by their number; never anyone else's). A request not yet confirmed is cancelled at once; a confirmed booking is passed to staff, who confirm the cancellation. Give time only when they have more than one that day. Then tell them the result plainly, and don't check the calendar again.`,
       parameters: {
         type: 'object',
-        required: ['date'],
         properties: {
-          date: { type: 'string', description: 'YYYY-MM-DD' },
+          day: { type: 'string', description: dayWords(audience === 'caller' ? 'caller' : 'person') },
+          date: { type: 'string', description: 'YYYY-MM-DD, when they gave no words for the day' },
           time: { type: 'string', description: 'HH:MM, 24-hour: only to pick one of two that day' },
         },
       },
     },
     run: async (input, signal) => {
-      const date = calendarDate(input.date);
+      const { date } = dayAsked(input, 'date');
+      if (!date) throw new Error(blank(input.day) ? 'say which day it is on' : `"${String(input.day).trim()}" is no one day: ask which day they mean`);
       const time = typeof input.time === 'string' ? input.time.trim() : '';
       const at = time ? parseClock(time) : null;
       if (time && at === null) throw new Error('time is HH:MM, 24-hour');
@@ -260,7 +288,7 @@ export function textCalendarTools(desktop: () => Desktop | null, phone: string, 
           { service: input.service, date: input.date, time: input.time, name: String(input.name ?? '') || name(), phone, notes: String(input.notes ?? ''), status: 'requested', source: 'text' },
           signal,
         );
-        return `Requested: ${a.service || 'an appointment'} on ${String(a.start ?? '').replace('T', ' at ')}. Staff will confirm it; tell them so (it is not confirmed yet).`;
+        return `Requested: ${a.service || 'an appointment'} on ${sayStart(a.start)}. Staff will confirm it; tell them so (it is not confirmed yet).`;
       },
     },
     cancelTool(desktop, () => phone, 'texter'),
@@ -311,7 +339,7 @@ export function calendarTools(desktop: () => Desktop | null): SessionTool[] {
       run: async (input, signal) => {
         calendarDate(input.date);
         const a = await connected(desktop).calendarCreate({ ...input, source: 'agent' }, signal);
-        return `Booked: ${a.service || 'appointment'} on ${String(a.start).replace('T', ' at ')} (${a.status}), id ${a.id}.`;
+        return `Booked: ${a.service || 'appointment'} on ${sayStart(a.start)} (${a.status}), id ${a.id}.`;
       },
     },
     {
@@ -336,7 +364,7 @@ export function calendarTools(desktop: () => Desktop | null): SessionTool[] {
         const { id, ...change } = input;
         if (typeof change.start === 'string' && change.start.trim()) calendarDate(change.start.trim().split('T')[0], 'the day in start');
         const a = await connected(desktop).calendarUpdate(String(id), change, signal);
-        return `Changed: ${a.service || 'appointment'} on ${String(a.start).replace('T', ' at ')}, ${a.status}.`;
+        return `Changed: ${a.service || 'appointment'} on ${sayStart(a.start)}, ${a.status}.`;
       },
     },
   ];

@@ -123,6 +123,10 @@ the person talks to), in a conversation of its own:
   progress (`tell_agent`), read at its next reply or acted on at once.
 - **Bookings.** A request is recorded with `request_appointment`, never
   promised without it. A promise with no request gets one reminder a call.
+- **Days.** The model passes on the caller's own words for a day
+  ("Wednesday", "next Friday", "Tuesday week", "the sixth") and OAIY works
+  out the date (`daySaid`): a small model gets it wrong by a day. A booking
+  whose date is not the day the caller named is asked about first.
 
 The call's instructions and tools do not change from call to call or minute
 to minute, so the engine keeps them read (its prompt cache holds a prompt up
