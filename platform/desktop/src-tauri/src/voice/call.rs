@@ -3531,10 +3531,12 @@ mod tests {
         // Busy once: asked again, and heard.
         aokie.speech.hears_first(&[None]);
         aokie.speech.hears("Is Tuesday free?");
-        aokie.caller_live(saying(700));
+        let began = aokie.caller_live(saying(700));
         let heard = aokie.event("call.caller", secs(5)).await.expect("their words, for the app");
         assert_eq!(heard["text"].as_str(), Some("Is Tuesday free?"));
-        let told = aokie.events_within(Duration::from_millis(1_500)).await;
+        // (to the end of what the line carries, and a little more: a phone sends one sound at a time, and the quiet after
+        // these words mixed into the next left too little voice in them, on a busy computer)
+        let told = aokie.events_within((began + Duration::from_millis(4_200)).saturating_duration_since(Instant::now())).await;
         assert!(!told.iter().any(|v| v["type"] == "call.unheard" || v["type"] == "call.error"), "{told:?}");
         // Refused twice: nobody knows what they said, and the app is told so.
         aokie.speech.hears_first(&[None, None]);
