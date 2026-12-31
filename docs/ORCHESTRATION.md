@@ -96,7 +96,8 @@ The owner keeps an order of models for each kind of work, under **Connections â†
 from:
 
 - **OAIY's engine** on this computer, or on **another computer with OAIY** that is [paired with this one](NETWORK.md). Either
-  works with whichever model it has for that kind of work at the time, and costs nothing;
+  works with whichever model it has for that kind of work at the time (for pictures, the one chosen in its Engines, or another
+  where that one was never downloaded or cannot change pictures), and costs nothing;
 - **an external API**: OpenAI, Anthropic, OpenRouter, Google AI Studio, or any OpenAI-compatible server. Its key is entered
   right there, and is kept with the other AI providers. No app sees it. Anthropic makes no pictures.
 
@@ -285,7 +286,7 @@ await run.picture({ requestId: 'poster-2', agentId: 'retoucher', prompt: 'make i
 
 ## The queue
 
-What is asked waits for its turn and is done, one job after another, until all of it is. An OAIY's engine, and any other model on
+What is asked waits for its turn and is done, one job after another in the order they came, until all of it is. An OAIY's engine, and any other model on
 one computer, does one job at a time, with the runs taking turns, so that two apps do not push each other's models out of memory. A
 company's models do four at a time.
 
@@ -301,7 +302,7 @@ await run.withdraw('p3');
 
 - **Closed while jobs wait, OAIY goes on with them when it is open again.** A question that was being answered at that moment,
   with none waiting behind it, is `interrupted` and can be tried again. So is one that had left for a model that is paid for:
-  it is not sent twice.
+  it is not sent twice. What the owner asked for under **Try it** ends with OAIY's window.
 - The owner sees every job under **Connections â†’ Orchestration**, and can stop any of them.
 - A session has at most 64 jobs under way. The pictures that wait may take 128 MB of memory for one app and 256 MB for all.
 

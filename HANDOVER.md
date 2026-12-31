@@ -241,6 +241,8 @@ On `main` after 0.1.37, not released.
 - To try it: New SoftN app → **Rock Paper Scissors**. The Agent can build such apps, and its guide says how.
 - The client is one file, `platform/protocol/clients/javascript/oaiy-agents.js`. The core is `platform/desktop/src-tauri/src/orchestrate/`.
 - **Tested on two real computers** on 31 December: a stand-in model on a PC and MiniCPM-V 4.7 35B on a Mac mini's eGPU. Two questions asked together were answered side by side. One question on its own went to the first in the order.
+- **Pictures were tested there too,** asked for from the PC. MiniCPM-V said what a picture shows in 1.8 seconds. FLUX.3 Klein made three pictures one after another, 1024 by 1024, in 19 seconds, and changed one in 9. An app asked for four, OAIY was closed after the first and opened again, and the app got the other three in order.
+- An eGPU that keeps its language model loaded makes no pictures, and OAIY says so. Untick **Keep it loaded** in Engines to allow it.
 - **Not tested:** a real company's model, for questions or for pictures. The ways the companies are asked for pictures are from their documentation.
 - **Not built:** what the brief has for FormLogic's servers (managed workers, credits, separate customers, a person's own computer answering for a server). It needs work on FormLogic's side, and can use the same operations.
 
