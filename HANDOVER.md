@@ -4,9 +4,11 @@
 
 **28 December 2026:** SoftN v0.0.66, ZIPP v0.0.56, fixes for current Claude models, checks on what the phone agent asks for and dependency updates. See [the update](#update-of-28-december-2026) and [draft notes for 0.1.37](#draft-release-notes-for-0137).
 
-**29 December 2026:** SoftN v0.0.67, a Low VRAM voice for calls, calls closer to full duplex, and checks for the web apps the Agent builds. See [the update](#update-of-29-december-2026). Not released yet.
+**29 December 2026:** SoftN v0.0.67, a Low VRAM voice for calls, calls closer to full duplex, and checks for the web apps the Agent builds. See [the update](#update-of-29-december-2026). Released in 0.1.38.
 
-**30 December 2026:** SoftN v0.0.70 with ZIPP v0.0.58, XDB v0.1.9 and new runtime packs, voices to choose and adjust that can laugh and whisper, TinyASR for lightweight speech, speech engines that update without a new OAIY, and apps with a PHP backend. See [the update](#update-of-30-december-2026). Not released yet.
+**30 December 2026:** SoftN v0.0.70 with ZIPP v0.0.58, XDB v0.1.9 and new runtime packs, voices to choose and adjust that can laugh and whisper, TinyASR for lightweight speech, speech engines that update without a new OAIY, and apps with a PHP backend. See [the update](#update-of-30-december-2026). Released in 0.1.38.
+
+**31 December 2026:** 0.1.38 is released with everything below since 28 December. Releases are now signed without an approval click. See [the update](#update-of-31-december-2026).
 
 **Before running saved flows**, review [the changes in saved flows](#saved-flows-that-answer-differently-now). In particular, steps after a loop that used to be skipped can now send messages or write files. Check those steps before running a flow with real data.
 
@@ -135,9 +137,22 @@ After those runs only documents changed: this file and one paragraph of `docs/AG
 - Should the shell get `mapfile`, `readarray`, `shopt` and `exec`?
 - Should an open avatar session be allowed to hold the graphics card without a limit?
 
+## Update of 31 December 2026
+
+Released in 0.1.38.
+
+**Releases are signed automatically** ([how it works](docs/RELEASING.md#the-release-environment))
+- The owner asked for it. GitHub waited for three approval clicks for each release: the installers, the Mac image and the Mac update. Each now starts by itself once its builds and tests have passed.
+- The keys are still given only to release tags (the updater key) and to `main` (the Apple certificate). Pushing a version tag is therefore the decision to sign and publish.
+- This is safe while the owner is the only one who can push. Before anyone else gets write access, add the owner as a required reviewer again, in both environments.
+
+**A picture brings back the model it stopped.** Making a picture on the language model's card stops that model first. The default model was loaded afterwards, so the one that answers the phone was gone. The one that was stopped now comes back, unless another was chosen meanwhile. Tried on an RTX 5090: a picture in 20 seconds, and MiniCPM-o loaded again 22 seconds later.
+
+**A picture model with a missing file says which file**, and what to do about it.
+
 ## Update of 30 December 2026
 
-On `main` after 0.1.37, not released.
+Released in 0.1.38.
 
 **SoftN v0.0.70, ZIPP v0.0.58 and XDB v0.1.9**
 - The preview, the Agent's engine, both flow engines, their notices, and the Agent's guide and reference come from these releases. The runtime packs are .NET 0.0.6, Flash 0.0.8, Android 0.0.7, Office 0.0.2 and BI 0.0.2; iOS stays at 0.0.3.
@@ -270,7 +285,7 @@ On `main` after 0.1.37, not released.
 
 ## Update of 29 December 2026
 
-On `main` after 0.1.37, not released.
+Released in 0.1.38.
 
 **SoftN v0.0.67, ZIPP v0.0.57 and XDB v0.1.8**
 - The Agent's runtime, guide and examples come from this release. Web apps can print, and their mail and phone links reach OAIY's link bar.

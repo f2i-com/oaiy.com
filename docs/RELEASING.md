@@ -77,8 +77,9 @@ What keeps the key from everything that does not need it:
   altered installer would be. A missing or malformed digest, a digest that differs, and a
   signature or another installer beside the installer in an artifact (the other platform's, say) stop
   the job before anything is signed. This binds the transfer, not the build: a build that had
-  been compromised would record the digest of what it made, so the reviewer's approval, after
-  the builds and the gate have passed, is still what stands between a bad build and the key.
+  been compromised would record the digest of what it made, and nobody is asked before the key is
+  used (below), so what stands between a bad build and the key is what may be tagged: look at the
+  trial run on `main`, and at what changed in `.github/workflows`, before the tag is pushed.
 - **It runs on a tag only.** `sign` has `if: needs.meta.outputs.is_tag == 'true'`. A run on a
   branch (the trial run below) never starts it, and says in its log that its installers are
   unsigned. The job also waits for the verification gate and for every desktop build, so
@@ -96,7 +97,7 @@ uploaded as the artifact `signatures` and reach the release next to the installe
 ### The `release` environment
 
 Set this up ONCE, before the first tag. **If the environment does not exist when the first tag is
-pushed, GitHub creates it empty: no reviewer and no tag rule, and the job would run unprotected.**
+pushed, GitHub creates it empty: no tag rule, and the job would run unprotected.**
 
 What GitHub gives depends on the repository and its plan. This repository is public (checked with
 `gh repo view`), where environments, their secrets, their deployment rules and required reviewers
@@ -112,12 +113,13 @@ way the job does, and `platform/scripts/verify-signature.mjs` checks it) until i
    rules, `[0-9]*.[0-9]*.[0-9]*` and `v[0-9]*.[0-9]*.[0-9]*`. A branch, a pull request or any
    other ref then cannot start a job in this environment, whatever a workflow file on it
    says, so it can never be handed the secrets.
-3. **Required reviewers**: add the owner and anyone else who may cut a release. The `sign` job
-   waits for one of them to approve after the builds and the gate have passed: that click is
-   when someone looks at the run before the key is used. Look at what the tagged commit
-   changed in `.github/workflows`: the workflow that runs is the one at the tag, and it decides
-   what the job does with the key. (Turn on "Prevent self-review" only when there is a second
-   reviewer.)
+3. **Required reviewers**: none. Signing is automatic since 31 December 2026, as the owner asked:
+   the `sign` job starts by itself once the builds and the gate have passed, here and in the
+   environment `mac-signing`. So pushing a tag is the decision to sign and publish it. Look at
+   what the commit changed in `.github/workflows` BEFORE the tag: the workflow that runs is the
+   one at the tag, and it decides what the job does with the key. This holds while the owner is
+   the only one who can push to the repository. Give somebody else write access, and add the
+   owner here as a required reviewer first, in both environments: the jobs then wait for a click.
 4. **Environment secrets**: add the two secrets HERE, under the environment's own secrets, and
    delete any copy of them from the repository's Actions secrets. A repository secret can be
    read by a workflow on any branch, whatever the environment's rules; an environment secret
@@ -135,7 +137,7 @@ way the job does, and `platform/scripts/verify-signature.mjs` checks it) until i
 5. **A tag ruleset** (Settings, Rules, Rulesets, New tag ruleset): target the same two tag
    patterns; restrict who may create them to the people who cut releases, and block updates
    and deletions (a published tag is never moved: see below). Whoever can create a matching
-   tag can start a run that reaches the environment, and its reviewer is the last check.
+   tag can start a run that signs with the key, and nobody is asked again.
 
 None of this can be enforced from the workflow file: a rule that is missing is a weaker setup,
 not a failing build. A tag run whose environment lacks the secrets fails in the `sign` job,
@@ -280,8 +282,8 @@ everywhere, on a developer's machine and in the workflow, and the `sign` job sig
    installers and their `.sig` files before it writes the checksums, and stops if an
    installer or a signature is missing, or does not verify against the key in
    `tauri.conf.json`, or was made for another version or another kind of file. The `sign` job
-   comes after the gate and the desktop builds and waits for the `release` environment's
-   reviewer: approve it when `verify` and both desktop builds are green.
+   comes after the gate and the desktop builds, and starts by itself when `verify` and both
+   desktop builds are green.
 
    The build stops when a page is missing, but nothing lists a finished package, so look
    inside one the first time. `7z l oaiy-desktop-<v>-windows-x64-setup.exe` shows
@@ -312,7 +314,7 @@ Once the release is published, and with `main` still at the tagged commit:
 gh workflow run mac-build.yml --ref main -f version=0.1.3 -f release=v0.1.3
 ```
 
-The run builds the image as any Mac build does, its job `sign` waits for the owner's approval
+The run builds the image as any Mac build does, its job `sign` signs it and has Apple notarise it
 (the environment `mac-signing`: the Developer ID certificate and the notary's key), and its
 last job, `publish`, adds `oaiy-desktop-<v>-macos-arm64.dmg` and its `.sha256` to the release.
 That job stops, adding nothing, unless the image is the one `sign` made (by its digest, that
@@ -339,9 +341,8 @@ that release ([UPDATES.md](UPDATES.md#what-can-update-itself)).
 ### A Mac's update
 
 `publish` then starts the Mac update (`.github/workflows/mac-update.yml`) on the release's tag,
-which makes what an installed OAIY on a Mac updates itself from. **Its job `sign` waits for the
-owner's approval** (the environment `release`, the updater key: a third approval for a release,
-after release.yml's and the Mac build's). Its jobs:
+which makes what an installed OAIY on a Mac updates itself from. Its job `sign` uses the updater key
+(the environment `release`) and, like the other two, waits for nobody. Its jobs:
 
 1. `pack` (a Mac, no secret): the release's image by its exact name, held to its `.sha256` and to
    GitHub's own digest of it; Gatekeeper must say the image and the app in it are notarised, and
@@ -373,7 +374,7 @@ of `pack`), not by which files it has:
   and then failed: those are reused, since a file on a release is never replaced and a new pack
   is not the same bytes. The `.sig` must verify against the key in `tauri.conf.json` and the app
   in the archive must still be the app of the image (the same checks as a new pack), and `sign`
-  does not run, so there is nothing to approve; with the archive and no `.sig` it is signed as a
+  does not run; with the archive and no `.sig` it is signed as a
   new one would be;
 - `latest.pending.json` or `SHA256SUMS.pending.txt` left by a run cut short in its swap: the run
   only finishes the swap (nothing is packed or signed). If the rename itself keeps failing, the

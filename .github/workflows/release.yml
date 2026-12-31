@@ -607,8 +607,8 @@ jobs:
 
   # ---------------------------------------------------------------- signing
   # The only place the updater key is used, and the only job that can read it. The
-  # `release` environment holds the two secrets, and its rules (tags only, a required
-  # reviewer: docs/RELEASING.md) decide when a run may have them. The job starts on a tag
+  # `release` environment holds the two secrets, and its rules (tags only:
+  # docs/RELEASING.md) decide when a run may have them. The job starts on a tag
   # only, after the verification gate and the desktop builds, and does one thing to what
   # the builds made: it signs the NSIS setup.exe and the AppImage with `tauri signer sign`,
   # under the names the Tauri bundler gives them (OAIY_<v>_x64-setup.exe,

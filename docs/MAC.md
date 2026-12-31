@@ -32,9 +32,9 @@ open the `.dmg`, drag **OAIY** to **Applications**.
 
 **Signed and notarised, where the repository has a Developer ID.** With the variable
 `MAC_SIGNING` set to `on`, the workflow's job `sign` signs the app and every program in it
-with the Developer ID, has Apple notarise the image and staples the ticket on. It waits for
-the repository's owner to approve it on the run's page (its certificate and notary key are
-in the environment `mac-signing`, which nothing else may use), and uploads the image as the
+with the Developer ID, has Apple notarise the image and staples the ticket on. Its
+certificate and notary key are in the environment `mac-signing`, which gives them to runs on
+`main` only and asks nobody (it waited for the owner's approval until 31 December 2026). It uploads the image as the
 artifact `oaiy-macos-arm64-signed`. That image opens like any app: macOS says "Notarized
 Developer ID" of it and of the app inside (run 38021513866, 10 October 2026, which also ran
 a flow in the signed app). Told a published release's tag (the input `release`), the run's

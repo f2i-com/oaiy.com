@@ -6,8 +6,8 @@
 # for a Mac as its artifacts. It pushes no tag and makes no release; told a published release's tag (the input
 # `release`), its last job adds the signed, notarised image to that release, and that is all it ever publishes. That
 # job then starts the Mac update workflow (mac-update.yml) on the release's tag, which makes the file an installed OAIY
-# on a Mac updates itself from out of that image and adds the Mac to the release's update feed; its signing waits for
-# the owner's approval as the release's does.
+# on a Mac updates itself from out of that image and adds the Mac to the release's update feed. Nobody is asked
+# before any of it is signed (docs/RELEASING.md, The `release` environment).
 #
 # The build signs the app ad hoc (tauri.conf.json, bundle.macOS.signingIdentity "-"): a signature an Apple-silicon
 # Mac will run, with no Apple Developer ID behind it, which macOS asks about before it opens it the first time
@@ -16,8 +16,8 @@
 #
 # The job `sign` then signs that app with the repository's Developer ID and has Apple notarise it, so that a Mac
 # opens it like any app. It runs only when the repository says it has the identity (the variable MAC_SIGNING is
-# `on`), in the environment `mac-signing`, which holds the certificate and the notary's key and whose every use the
-# repository's owner approves. It is the only job that is given them, and it runs Apple's own tools and nothing of
+# `on`), in the environment `mac-signing`, which holds the certificate and the notary's key and gives them to runs
+# on `main` alone. It is the only job that is given them, and it runs Apple's own tools and nothing of
 # the project's: the jobs that build run the project's npm packages and crates, and see no secret.
 #
 # Before the upload's last word, the image is used as a person uses it: opened, the app copied out of it, started,
@@ -567,7 +567,7 @@ jobs:
   # tag names. It replaces nothing: a release that has the image already is left as it is, and the job fails.
   # The one job here that may write, and it runs none of the project's code: it has no checkout. Last, it starts the
   # Mac update (mac-update.yml) on the release's tag: a run the GitHub token may start (a workflow_dispatch), and
-  # whose signing job the owner approves in the `release` environment.
+  # whose signing job starts by itself in the `release` environment.
   publish:
     name: Add the signed image to the release
     needs: sign
@@ -619,7 +619,7 @@ jobs:
         run: |
           set -euo pipefail
           if gh workflow run mac-update.yml --repo "$GITHUB_REPOSITORY" --ref "$RELEASE" -f release="$RELEASE"; then
-            echo "The Mac update for $RELEASE is started: approve its signing (the release environment) on its run's page." >> "$GITHUB_STEP_SUMMARY"
+            echo "The Mac update for $RELEASE is started: it signs and publishes by itself." >> "$GITHUB_STEP_SUMMARY"
           else
             echo "::warning::the Mac update could not be started: run it by hand (Actions, Mac update, Use workflow from: Tags, $RELEASE)"
             # (the summary too, where the run's outcome is read: a warning alone is easy to miss on a green run)

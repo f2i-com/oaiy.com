@@ -25,7 +25,7 @@
 # holds it to its checksum (the release's .sha256 and GitHub's own digest), has Gatekeeper say it and the app in it
 # are notarised and of the release's version, packs the app, and unpacks the archive the way the updater does to see
 # that the app is still valid and notarised when it comes out. `sign` runs in the `release` environment (the updater
-# key; tags only, a reviewer approves), as release.yml's `sign` job does, and signs that archive, held to the digest
+# key; tags only), as release.yml's `sign` job does, and signs that archive, held to the digest
 # `pack` recorded, and nothing else. `publish` adds the files, then the feed: the feed never names a file the release
 # does not have yet.
 #
@@ -282,9 +282,9 @@ jobs:
           retention-days: 7
 
   # ---------------------------------------------------------------- signing
-  # The updater key, as release.yml's `sign` job uses it: in the `release` environment (tags only, a reviewer approves),
+  # The updater key, as release.yml's `sign` job uses it: in the `release` environment (tags only),
   # with the Tauri CLI from the desktop app's lockfile and no install scripts, signing what `pack` made and nothing else.
-  # Not run (and so not approved) when there is nothing to sign: a run that finishes an earlier one's swap, or reuses the
+  # Not run when there is nothing to sign: a run that finishes an earlier one's swap, or reuses the
   # .sig that run uploaded.
   sign:
     name: Sign the Mac update
