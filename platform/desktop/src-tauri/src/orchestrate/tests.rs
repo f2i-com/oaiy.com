@@ -1793,23 +1793,20 @@ async fn jobs_that_come_together_are_done_in_the_order_they_came() {
     assert_eq!(w.engine.at_once.lock().unwrap().1, 1);
 }
 
-/// The picture model that is chosen does the work if it can; else another one that is there, and that can.
+/// Pictures are made by the model that was chosen for them and no other: which else an app may have is for the owner to say.
 #[test]
-fn a_picture_model_that_is_there_stands_in_for_one_that_is_not() {
+fn no_other_picture_model_stands_in_for_the_one_that_was_chosen() {
     use super::binding::chosen_for;
     use super::routing::Work;
     let has = |default: &str, there: bool| json!({
         "defaults": { "image": default, "image_edit": default },
-        "models": { "image": [{ "id": "chosen", "files_present": there, "edits": true }, { "id": "makes", "files_present": true, "edits": false }, { "id": "changes", "files_present": true, "edits": true }] },
+        "models": { "image": [{ "id": "other", "files_present": true, "edits": true }, { "id": "chosen", "files_present": there, "edits": true }] },
     });
-    let who = |work, has: &Value| chosen_for(work, has, "OAIY's").unwrap();
-    assert_eq!([who(Work::Picture, &has("chosen", true)), who(Work::Edit, &has("chosen", true))], ["chosen", "chosen"]);
-    assert_eq!([who(Work::Picture, &has("chosen", false)), who(Work::Edit, &has("chosen", false))], ["makes", "changes"]);
-    assert_eq!([who(Work::Picture, &has("makes", true)), who(Work::Edit, &has("makes", true))], ["makes", "chosen"]);
-    assert_eq!(who(Work::Picture, &has("", false)), "makes");
-    let missing = json!({ "defaults": { "image": "chosen" }, "models": { "image": [{ "id": "chosen", "files_present": false }] } });
-    assert_eq!(chosen_for(Work::Picture, &missing, "OAIY's"), Err("the files of chosen are missing".into()));
-    assert!(chosen_for(Work::Edit, &json!({}), "OAIY's").unwrap_err().contains("no model that changes pictures is chosen"));
+    for work in [Work::Picture, Work::Edit] {
+        assert_eq!(chosen_for(work, &has("chosen", true), "OAIY's"), Ok("chosen".into()));
+        assert_eq!(chosen_for(work, &has("chosen", false), "OAIY's"), Err("the files of chosen are missing: download it, or choose another in OAIY's Engines".into()));
+        assert!(chosen_for(work, &has("", true), "OAIY's").unwrap_err().ends_with("is chosen in OAIY's Engines"));
+    }
 }
 
 /// One that is stopped the moment it was asked leaves nothing behind; and one whose end cannot be written down has ended.

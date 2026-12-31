@@ -96,8 +96,8 @@ The owner keeps an order of models for each kind of work, under **Connections â†
 from:
 
 - **OAIY's engine** on this computer, or on **another computer with OAIY** that is [paired with this one](NETWORK.md). Either
-  works with whichever model it has for that kind of work at the time (for pictures, the one chosen in its Engines, or another
-  where that one was never downloaded or cannot change pictures), and costs nothing;
+  works with whichever model it has for that kind of work at the time (for pictures, the one
+  chosen in its Engines, and never another), and costs nothing;
 - **an external API**: OpenAI, Anthropic, OpenRouter, Google AI Studio, or any OpenAI-compatible server. Its key is entered
   right there, and is kept with the other AI providers. No app sees it. Anthropic makes no pictures.
 
