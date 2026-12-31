@@ -349,11 +349,8 @@ mod tests {
 
     #[test]
     fn an_unreachable_issuer_says_so_rather_than_looking_like_a_refusal() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener); // nothing is listening now
         let err = broker(
-            &config(format!("http://127.0.0.1:{port}")),
+            &config(format!("http://{}", crate::test_turns::NOBODY)),
             "app_1",
             "aokie",
             None,

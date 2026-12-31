@@ -395,7 +395,7 @@ a paired app or the Agent.
 | `run_over`, `run_full`, `too_many_runs` | 409 | The run has ended or holds its 5,000 questions, or the session its 100 runs |
 | `run_open` | 409 | For the owner: a run cannot be deleted while its app is let in |
 | `rate_limited`, `too_many_at_once` | 429 | Too many apps are asking to be let in, or too many jobs are under way |
-| `not_kept` | 500 | OAIY could not write its record, so nothing was sent |
+| `not_kept` | 500 | OAIY could not write its record. Nothing was sent, unless `settlement` is `uncertain` |
 
 | Failed | Meaning |
 |---|---|

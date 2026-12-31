@@ -770,6 +770,7 @@ pub(super) fn to_app(code: &str, held: bool) -> Option<&'static str> {
             "OAIY has no model that can take this now: its owner sees why on Connections, Orchestration",
         "over_budget" => "this could cost more than is left to spend",
         "model_unreported" | "model_mismatch" => "it is not certain which model answered, so its answer was not taken",
+        "not_kept" if held => "OAIY could not write down what came of this, and it may have been charged for: what it could cost stays held until OAIY's owner settles it",
         "not_kept" => "OAIY could not write its record of this, so nothing was sent",
         _ => return None,
     })

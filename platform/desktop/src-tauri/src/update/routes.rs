@@ -214,9 +214,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_feed_that_is_down_is_a_failed_check_in_plain_words() {
-        // Nothing listening: bind a port, then let it go.
-        let port = { let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); l.local_addr().unwrap().port() };
-        let (app, _) = app_at(&format!("http://127.0.0.1:{port}/latest.json"));
+        let (app, _) = app_at(&format!("http://{}/latest.json", crate::test_turns::NOBODY));
         let (code, _, status) = call(&app, Method::POST, "/api/update/check", None).await;
         assert_eq!(code, StatusCode::OK);
         assert_eq!(status["state"], "failed");

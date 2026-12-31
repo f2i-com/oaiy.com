@@ -1111,7 +1111,7 @@ async fn questions_asked_at_once_are_shared_out_among_the_owners_computers() {
 #[tokio::test]
 async fn a_server_that_is_not_running_is_no_choice() {
     let w = world().await;
-    let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    let gone = crate::test_turns::NOBODY;
     w.ai.providers.lock().unwrap().upsert(serde_json::from_value(json!({ "id": "mine", "name": "My server", "baseUrl": format!("http://{gone}"), "allowLocal": true, "model": "mine" })).unwrap()).unwrap();
     let (_, all) = w.owner("GET", "/api/ai/orchestration?choices=true", Value::Null).await;
     let of = |id: &str| all["choices"].as_array().unwrap().iter().find(|c| c["provider"] == id).cloned().unwrap();
@@ -1809,6 +1809,13 @@ fn no_other_picture_model_stands_in_for_the_one_that_was_chosen() {
     }
 }
 
+/// What could not be written down was not sent, or it may have been charged for: an app is told which.
+#[test]
+fn an_app_is_told_whether_what_was_not_kept_may_have_cost_something() {
+    let said = |held| super::run::to_app("not_kept", held).unwrap();
+    assert!(said(false).ends_with("nothing was sent") && said(true).contains("may have been charged for"));
+}
+
 /// One that is stopped the moment it was asked leaves nothing behind; and one whose end cannot be written down has ended.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_job_that_is_stopped_at_once_leaves_nothing_behind() {
@@ -1816,7 +1823,7 @@ async fn a_job_that_is_stopped_at_once_leaves_nothing_behind() {
     w.engine.answers(|_| paints(&[]).after(Duration::from_secs(60)));
     let (app, run) = studio(&w, false, 0.0).await;
     let picture = pictures::as_url("image/png", &a_picture(400, 400));
-    let wish = |i: usize| json!({ "requestId": format!("p{i}"), "agentId": "retoucher", "prompt": "bluer", "images": [picture] });
+    let wish = |i: usize| json!({ "requestId": format!("p{i}"), "agentId": "retoucher", "prompt": if i == 21 { "greener" } else { "bluer" }, "images": [picture] });
     for i in 0..12 {
         app.call("POST", &format!("/runs/{run}/pictures"), wish(i)).await;
         assert_eq!(app.call("POST", &format!("/runs/{run}/decisions/p{i}/cancel"), json!({})).await.1["status"], "cancelled");
@@ -1826,12 +1833,25 @@ async fn a_job_that_is_stopped_at_once_leaves_nothing_behind() {
     assert_eq!(std::fs::read_dir(&jobs).map_or(0, |all| all.count()), 0);
     assert_eq!(w.core.lock().queue.weights(""), (0, 0));
 
+    // One that the engine has, and one that waits behind it.
     app.call("POST", &format!("/runs/{run}/pictures"), wish(20)).await;
+    for _ in 0..2_000 {
+        if app.call("GET", &format!("/runs/{run}/decisions/p20"), Value::Null).await.1["status"] == "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    app.call("POST", &format!("/runs/{run}/pictures"), wish(21)).await;
     std::fs::remove_file(w.core.run_path(&run).unwrap()).unwrap();
     let (status, said) = app.call("POST", &format!("/runs/{run}/decisions/p20/cancel"), json!({})).await;
     assert_eq!((status, code(&said)), (500, "not_kept"), "{said}");
-    let d = app.over(&run, "p20").await;
-    assert_eq!((&d["status"], &d["settlement"]), (&json!("failed"), &json!("free")), "{d}");
+    // The second has its turn now, and what cannot be written down is not sent.
+    for one in ["p20", "p21"] {
+        let d = app.over(&run, one).await;
+        assert_eq!((&d["status"], &d["error"]["code"], &d["settlement"]), (&json!("failed"), &json!("not_kept"), &json!("free")), "{d}");
+    }
+    let asked = w.engine.asked.lock().unwrap().iter().filter(|b| b["prompt"] == "greener").count();
+    assert_eq!(asked, 0, "it was sent all the same");
 }
 
 /// The first in the line waits for an engine that has a call: closed meanwhile, OAIY goes on with that one too.

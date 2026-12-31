@@ -336,10 +336,9 @@ fn formlogic() -> (Arc<StdMutex<Fake>>, String) {
     (f, base)
 }
 
-/// A port nothing listens on.
+/// Where nothing listens.
 fn closed() -> String {
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    format!("http://127.0.0.1:{port}")
+    format!("http://{}", crate::test_turns::NOBODY)
 }
 
 fn calendar() -> (Calendar, PathBuf) {
