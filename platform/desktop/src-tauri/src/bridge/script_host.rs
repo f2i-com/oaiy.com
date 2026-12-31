@@ -2185,6 +2185,22 @@ rl.on('line', (line) => {{
     /// case — that is what makes the shadow release a measurement rather than a
     /// gamble, and what PR9 is allowed to delete the grammar on.
 
+    /// What the real engine decides, asked again where time was all that was wrong. A computer that stands still for some
+    /// seconds (a busy CI runner has) runs each condition past its limit, one after another, and these tests are about the
+    /// answers. The limit has tests of its own.
+    fn decided(host: &ScriptHost, jobs: &[crate::bridge::conditions::ConditionJob], prelude: Prelude<'_>) -> Vec<crate::bridge::conditions::ConditionVerdict> {
+        use crate::bridge::conditions::{decide, Verdict};
+        for _ in 0..5 {
+            let out = decide(host, jobs, prelude);
+            if !out.iter().any(|v| matches!(&v.verdict, Verdict::Unknown(why) if why.starts_with("timeout:"))) {
+                return out;
+            }
+            eprintln!("the engine ran out of time: asked again");
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        decide(host, jobs, prelude)
+    }
+
     /// The provider's published standard library, in the document it publishes
     /// it in. Two helpers lifted verbatim from the served artifact — enough to
     /// prove the mechanism against the real engine without vendoring a
@@ -2240,7 +2256,7 @@ rl.on('line', (line) => {{
 
         // BEFORE: exactly what this desktop shipped until now.
         let started = Instant::now();
-        let bare = decide(&host, &jobs, Prelude::None);
+        let bare = decided(&host, &jobs, Prelude::None);
         eprintln!("without the prelude: {} conditions in {:?}", jobs.len(), started.elapsed());
         for (answer, (expr, data, _)) in bare.iter().zip(&table).take(5) {
             let Verdict::Unknown(why) = &answer.verdict else {
@@ -2257,7 +2273,7 @@ rl.on('line', (line) => {{
         // AFTER: the provider's own prelude in front of every one of them.
         let profile = published_profile();
         let started = Instant::now();
-        let out = decide(&host, &jobs, Prelude::Profile(&profile));
+        let out = decided(&host, &jobs, Prelude::Profile(&profile));
         eprintln!("with the prelude: {} conditions in {:?}", jobs.len(), started.elapsed());
         for (answer, (expr, data, expected)) in out.iter().zip(&table) {
             let want = if *expected { Verdict::True } else { Verdict::False };
@@ -2281,7 +2297,7 @@ rl.on('line', (line) => {{
 
     #[test]
     fn the_real_aokie_conditions_decide_the_same_way_on_zipp() {
-        use crate::bridge::conditions::{decide, ConditionJob, Verdict};
+        use crate::bridge::conditions::{ConditionJob, Verdict};
         use crate::bridge::script_host::Prelude;
 
         let Some((node, cli)) = staged_runner() else {
@@ -2343,7 +2359,7 @@ rl.on('line', (line) => {{
             .collect();
 
         let started = Instant::now();
-        let out = decide(&host, &jobs, Prelude::None);
+        let out = decided(&host, &jobs, Prelude::None);
         eprintln!("the real engine decided {} conditions in {:?}", jobs.len(), started.elapsed());
 
         for (answer, (expr, data, expected)) in out.iter().zip(&table) {
