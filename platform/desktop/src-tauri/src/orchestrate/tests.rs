@@ -1056,10 +1056,10 @@ async fn questions_asked_at_once_are_shared_out_among_the_owners_computers() {
     use crate::network::store::Role;
     use crate::network::tests::{node, pair};
     const NEAR: &str = "the-other-ones-model";
-    let slow = |model: &'static str| move |_: &Value| says(model, r#"{"action":"wait"}"#).after(Duration::from_millis(400));
+    let slow = |model: &'static str, ms: u64| move |_: &Value| says(model, r#"{"action":"wait"}"#).after(Duration::from_millis(ms));
     let w = world().await;
-    let near = Model::new(NEAR, slow(NEAR)).await;
-    w.engine.answers(slow(LOCAL));
+    let near = Model::new(NEAR, slow(NEAR, 1_500)).await;
+    w.engine.answers(slow(LOCAL, 1_500));
     w.price(HOSTED, 1.0, 2.0).await;
     let (here, other) = (node("primary-shares", Role::Primary, None).await, node("worker-shares", Role::Worker, Some(near.base.clone())).await);
     let id = pair(&here, &other).await;
@@ -1086,7 +1086,9 @@ async fn questions_asked_at_once_are_shared_out_among_the_owners_computers() {
     };
     let (by, took) = both("one", ["red", "blue"]).await;
     assert_eq!(by, [LOCAL, NEAR]);
-    assert!(took < Duration::from_millis(750), "both at once: {took:?}");
+    // (one after the other they take twice as long as one)
+    assert!(took < Duration::from_millis(2_900), "both at once: {took:?}");
+    w.engine.answers(slow(LOCAL, 400));
     // The other one is slow this time: it gives the question back while there is time for the first to answer it.
     near.answers(move |_: &Value| says(NEAR, r#"{"action":"wait"}"#).after(Duration::from_secs(20)));
     let short = |agent| with(question("slow", agent, 0), json!({ "timeoutSeconds": 4 }));
