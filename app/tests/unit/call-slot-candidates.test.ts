@@ -72,9 +72,10 @@ describe('caller slot evidence', () => {
       Wednesday: '2027-01-06', 'next Wednesday': '2027-01-06', 'on Wednesday morning, about seven?': '2027-01-06', 'Wednesday week': '2027-01-13', 'a week from Wednesday': '2027-01-13',
       'next Friday': '2027-01-08', 'Friday week': '2027-01-08', Friday: '2027-01-01', 'this Friday': '2027-01-01', tomorrow: '2027-01-01', today: '2026-12-31', Thursday: '2027-01-07', 'Thursday at nine': '2027-01-07', 'this Thursday': '2026-12-31', 'Thursday 31 December': '2026-12-31', 'next Thursday': '2027-01-07', 'Thursday week': '2027-01-14',
       'Tuesday next week': '2027-01-05', 'the sixth': '2027-01-06', '6th': '2027-01-06', 'the thirty-first': '2026-12-31', 'the twenty first.': '2027-01-21', 'Wednesday the sixth': '2027-01-06', 'next Friday the eighth': '2027-01-08', 'Friday the 8th': '2027-01-08',
+      'Wednesday the thirteenth at ten': '2027-01-13', 'the sixth in the morning': '2027-01-06', 'the 13th, after lunch': '2027-01-13', 'Wednesday the 13th please': '2027-01-13',
       'the sixth of January': '2027-01-06', 'January 6': '2027-01-06', 'in two weeks': '2027-01-14', 'the day after tomorrow': '2027-01-02', '2027-01-06': '2027-01-06',
     })) expect(says(said), said).toBe(date);
-    for (const none of ['', 'next week', 'any time', 'Thursday or Friday', 'the thirty-second', 'Wednesday the seventh', 'next Friday the ninth', 'next Friday or Saturday', 'not Thursday', 'not Friday', 'may']) expect(says(none), none).toBeUndefined();
+    for (const none of ['', 'next week', 'any time', 'Thursday or Friday', 'the thirty-second', 'Wednesday the seventh', 'Wednesday the seventh at seven', 'Monday the first', 'the fifth house', 'next Friday the ninth', 'next Friday or Saturday', 'not Thursday', 'not Friday', 'may']) expect(says(none), none).toBeUndefined();
     // Across a leap day, and a month with no thirty-first.
     expect(says('Tuesday', '2028-02-28')).toBe('2028-02-29');
     expect(says('the thirty first', '2027-04-02')).toBe('2027-05-31');

@@ -130,7 +130,8 @@ function clockTime(match: RegExpMatchArray): string | null {
 }
 
 const weekAfter = new RegExp('\\b(?:(?<named>' + weekday + ') week(?! after| from)|(?:a|one) week (?:from|after) (?:this |next )?(?<from>' + weekday + '))\\b');
-const dayAlone = new RegExp('^(?:on |maybe |say )*(?:(?:next |this )?(?<stated>' + weekday + '),? )?(?:the )?(?<ordinal>' + ordinal + ')$');
+const dayAlone = new RegExp('^(?:on |maybe |say )*(?:(?:next |this )?(?<stated>' + weekday + '),? )?(?:the )?(?<ordinal>' + ordinal + ')' +
+  '(?:,? (?:at|around|about|after|before|from|in the|morning|afternoon|evening|please)\\b.*)?$');
 
 /**
  * The day a caller's words name, "Wednesday", "next Friday", "Tuesday week", "the sixth", counted from `today`: the model
@@ -147,6 +148,7 @@ export function daySaid(said: string, today: string): string | undefined {
   const alone = dayAlone.exec(line)?.groups;
   if (alone) {
     const wanted = numberOf(alone.ordinal);
+    // (another weekday than the coming one's is asked about: a "Tuesday" heard as "Thursday" would fit a date a month later)
     for (let n = 0; n < 62; n++) {
       if (Number(after(n).slice(8)) !== wanted) continue;
       return !alone.stated || new Date(after(n)).getUTCDay() === days.indexOf(alone.stated) ? after(n) : undefined;
