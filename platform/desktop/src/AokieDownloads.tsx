@@ -5,7 +5,7 @@ import './aokie-downloads.css';
 
 // Only the desktop supplies these links. A plugin or imported manifest
 // cannot redirect a user to a download of its own choosing.
-const release = 'v0.0.12-managed-beta';
+const release = 'v0.0.13-managed-beta';
 const releases = 'https://github.com/f2i-com/aokie.com/releases';
 const builds = {
   windows: ['Windows x64', 'windows'],
