@@ -741,7 +741,10 @@ async fn a_model_its_provider_does_not_have_is_given_to_no_agent() {
     }
     let app = w.duel(1.0).await;
     w.cloud.server.abort();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // (waited for, not timed: on a busy computer it is still there after a while)
+    while !w.cloud.server.is_finished() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let (status, said) = app.call("POST", "/runs", json!({ "requestId": "g", "appId": "duel", "schemaVersion": 1, "agents": [{ "id": "red" }, { "id": "blue" }] })).await;
     assert_eq!((status, code(&said)), (409, "model_unavailable"), "{said}");
     assert_eq!(w.engine.count() + w.cloud.count(), 0);
@@ -766,7 +769,10 @@ async fn a_providers_own_words_for_a_failure_are_neither_told_nor_kept() {
         }
     }
     w.cloud.server.abort();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // (waited for, not timed: on a busy computer it is still there after a while)
+    while !w.cloud.server.is_finished() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let (_, d) = app.decide(&run, question("gone", "blue", 0)).await;
     assert!(!d.to_string().contains("127.0.0.1"), "{d}");
     let (_, seen) = w.owner("GET", &format!("/api/ai/orchestration/runs/{run}"), Value::Null).await;
@@ -856,7 +862,10 @@ async fn what_a_call_cost_is_known_or_stays_held() {
     assert_eq!((d["status"].as_str(), d["attempt"].as_u64()), (Some("decided"), Some(2)), "{d}");
     // Its server gone altogether: nothing was asked, nothing is held.
     w.cloud.server.abort();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // (waited for, not timed: on a busy computer it is still there after a while)
+    while !w.cloud.server.is_finished() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let (_, d) = app.decide(&run, question("gone", "blue", 0)).await;
     assert_eq!((code(&d), d["heldUsd"].as_f64()), ("provider_unreachable", Some(0.0)), "{d}");
 }
