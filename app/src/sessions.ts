@@ -939,11 +939,15 @@ interface Speaker {
   model: string;
   /** The greeting it began with. */
   greeting: string;
+  /** How many turns the conversation had as it took the call. */
+  from: number;
   /** The tools it asked for, run one after the other. */
   tools: Promise<void>;
   /** How many of them are not answered yet, and when it asked for the last. */
   running: number;
   askedAt: number;
+  /** The last of them ended the call: its goodbye is being said. */
+  parted?: boolean;
   /** It said it would check something and has asked for no tool since: when it is told so, and how often it was. */
   owes?: { timer?: ReturnType<typeof setTimeout> };
   reminded: number;
@@ -953,7 +957,7 @@ const SAME_BREATH_MS = 1_500;
 /** How often in a call its model is told that it looked nothing up. */
 const MOST_CHECK_NUDGES = 3;
 
-/** What the call's agent is told when it takes a call over as a tool of the model that held it answers. */
+/** What the call's agent is told when it takes a call over and a tool of the model that held it has answered, or does. */
 const SPEAKER_LEFT_NOTE = '[OAIY] You asked for that a moment ago, and have not told the caller what came of it: tell them now.';
 
 /** What a call's agent is told when it promised a booking without requesting it. */
@@ -2643,7 +2647,7 @@ export class Sessions {
       return false;
     }
     if (!taken || session.callId !== callId) return false;
-    session.speaker = { model, greeting, tools: Promise.resolve(), running: 0, askedAt: 0, reminded: 0 };
+    session.speaker = { model, greeting, from: session.agent.turns.length, tools: Promise.resolve(), running: 0, askedAt: 0, reminded: 0 };
     return true;
   }
 
@@ -2714,18 +2718,24 @@ export class Sessions {
         this.takeTool(session, callId, event);
         return true;
       case 'call.model_left': {
-        const { model } = session.speaker!;
-        this.checked(session.speaker!);
+        const speaker = session.speaker!;
+        const owes = !!speaker.owes;
+        this.checked(speaker);
         session.speaker = undefined;
-        this.hooks.event(session, { type: 'status', message: `${model} left this call (${String(event.message ?? 'it stopped')}): OAIY Voice goes on with it` });
-        // What the caller said last, where nothing has answered it, is this agent's to answer.
+        this.hooks.event(session, { type: 'status', message: `${speaker.model} left this call (${String(event.message ?? 'it stopped')}): OAIY Voice goes on with it` });
+        // What the caller said last, and what it was told, is this agent's to go on from where nothing has come of it.
         const turns = session.agent.turns;
         const unanswered: string[] = [];
-        for (let last = turns.at(-1); last?.role === 'user' && /^Caller\b/.test(last.text); last = turns.at(-1)) {
+        for (let last = turns.at(-1); !session.handingOver && turns.length > speaker.from && last?.role === 'user'; last = turns.at(-1)) {
           unanswered.unshift(last.text);
           turns.pop();
         }
-        if (unanswered.length && !session.handingOver) this.deliver(session, unanswered.join('\n'), true);
+        // So is what a tool gave it, or what it said it would check: the caller waits for that. (Not once it has said goodbye.)
+        if (!unanswered.length && !session.handingOver && !speaker.parted && !session.leftOpen) {
+          if (turns.at(-1)?.role === 'tool') unanswered.push(SPEAKER_LEFT_NOTE);
+          else if (owes) unanswered.push(this.checkNote(session));
+        }
+        if (unanswered.length) this.deliver(session, unanswered.join('\n'), true);
         else void session.agent.warm();
         return true;
       }
@@ -2755,6 +2765,7 @@ export class Sessions {
     if (call.name !== 'send_text_message') session.justTexted = false;
     // (a goodbye is being said, and the call ends after it: there is nothing to go on with)
     const goodbye = call.name === 'end_call' && !result.isError && !/^Not yet/.test(result.content) && !session.leftOpen;
+    if (session.speaker) session.speaker.parted = goodbye;
     if (goodbye || session.callId !== callId || session.handingOver) return;
     if (session.speaker) await this.tellSpeaker(session, [{ id: call.id, content: result.content }], []);
     // It left the call as the tool ran: the agent goes on from what came of it.
@@ -2809,8 +2820,12 @@ export class Sessions {
       speaker.owes = undefined;
       if (this.waitsForAnswer(session, speaker)) return;
       speaker.reminded++;
-      this.deliver(session, checkNudge(session.agent.toolSpecs.some((t) => t.name === 'calendar_free_times')));
+      this.deliver(session, this.checkNote(session));
     }, saying + this.checkGraceMs);
+  }
+
+  private checkNote(session: Session): string {
+    return checkNudge(session.agent.toolSpecs.some((t) => t.name === 'calendar_free_times'));
   }
 
   /** A booking the model that holds the call promised: where it has not asked for it a moment later, it is told once (as in `run`). */

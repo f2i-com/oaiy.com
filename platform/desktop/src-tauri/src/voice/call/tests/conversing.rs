@@ -405,6 +405,40 @@ async fn a_goodbye_the_caller_spoke_over_is_not_the_end_of_the_call() {
     assert!(done.get("cancelled").is_none(), "{done}");
 }
 
+/// The call is to end just as the model fails: what it had said is still playing to the caller, and the phone is told to
+/// hang up after the goodbye all the same.
+#[tokio::test]
+async fn a_goodbye_asked_for_as_the_model_leaves_is_said_and_ends_the_call() {
+    let mut h = Held::held().await;
+    h.model.then([says("Your table is booked for Friday at seven, and", 3_000, false)]);
+    h.aokie.first_audio(secs(4)).await.expect("a turn begun, and heard");
+    h.model.stream.lock().unwrap().take();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    h.aokie.say("You will have a text about it.").await.unwrap();
+    let id = finishes(&mut h, "Thanks, bye!").await;
+    let asked = h.aokie.text("formlogic.realtime.hangup_requested", secs(8)).await.expect("the phone hangs up");
+    assert_eq!(asked["toolCallId"], id);
+    assert_eq!(h.aokie.speech.spoken(), ["You will have a text about it.", "Thanks, bye!"]);
+}
+
+/// The caller cannot cut in on the greeting. It broke off with the model, and there is none any more.
+#[tokio::test]
+async fn a_greeting_that_broke_off_with_the_model_keeps_the_caller_from_nothing() {
+    let model = LiveModel::default();
+    model.breaks_off.store(true, Ordering::SeqCst);
+    let mut h = Held::offered(model, json!({}), |_| {}).await;
+    h.converse().await.unwrap();
+    h.aokie.first_audio(secs(4)).await.expect("the greeting begun, and heard");
+    h.model.stream.lock().unwrap().take();
+    h.aokie.event("call.model_left", secs(4)).await.expect("it is gone");
+    h.aokie.speech.lines_last(4_000);
+    h.aokie.say("Sorry about that. What can I do for you today?").await.unwrap();
+    h.aokie.first_audio(secs(4)).await.expect("OAIY Voice goes on");
+    h.aokie.speech.hears("I would like to order a cake.");
+    h.aokie.caller_live(saying(1_500));
+    h.aokie.event("call.interrupted", secs(4)).await.expect("they can cut in");
+}
+
 #[tokio::test]
 async fn a_hush_takes_back_what_the_phone_has_of_a_turn_and_stops_the_model() {
     let mut h = Held::held().await;

@@ -57,7 +57,8 @@ it does right away unless a call is going on.
   conversation does not know of it. OAIY Voice's speech recognition writes it instead when the model takes longer than
   3.5 seconds or fails, so keep it installed; a Low VRAM engine is enough.
 - **OAIY Voice and your Agent take over** when the model is not loaded, does not take the call within five seconds, falls more than six
-  seconds behind, or stops. The call goes on, in the other voice.
+  seconds behind, or stops. The call goes on, in the other voice, from whatever nothing has come of yet: what the caller said, a
+  tool's result, or the goodbye.
 - While it is chosen and loaded, a phone that rings does not have OAIY's engine load your Agent's model instead.
 - A model that is not loaded is never loaded during a call: it is loaded once the call is over, for the next one. After a restart of
   OAIY, calls are its own again a minute or so later, once Engines has loaded what it starts with.

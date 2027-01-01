@@ -420,8 +420,9 @@ pub(super) enum From {
     Speaks,
     /// It said that the call is being put through (its words so far), which is the call's to say.
     Promised(String),
-    /// It holds the call no longer; the lines it had not said.
-    Left { why: String, unsaid: Vec<SpeakJob> },
+    /// It holds the call no longer; the lines it had not said, and what it was given since it left (and may be yet, until
+    /// the call hears of this).
+    Left { why: String, unsaid: Vec<SpeakJob>, rest: mpsc::UnboundedReceiver<To> },
 }
 
 struct Holding {
@@ -521,7 +522,7 @@ pub(super) async fn hold(stage: Stage, mut talk: Conversation, mut to: mpsc::Unb
         }
     };
     drop(talk);
-    h.leave(why).await;
+    h.leave(why, to).await;
 }
 
 impl Holding {
@@ -601,7 +602,7 @@ impl Holding {
             return;
         }
         let Some(goodbye) = self.waiting.front().filter(|(job, _)| job.then_hangup.is_some()).map(|(job, _)| &job.text) else { return };
-        if !self.said_last.as_ref().is_some_and(|(said, at)| at.elapsed() < PARTED_WITHIN && parted(said, goodbye)) {
+        if !self.said_last.as_ref().is_some_and(|(said, at)| at.elapsed() < PARTED_WITHIN && parted(said, &goodbye)) {
             if !self.stage.caller.busy() {
                 self.give(vec![0; SECOND]);
             }
@@ -624,10 +625,19 @@ impl Holding {
     /// Nothing more of what it is saying is heard, and it stops with the next second.
     fn stop_the_model(&mut self) {
         self.given.clear();
-        self.line = None;
+        self.let_line_go();
         self.turn_done();
         self.hush = true;
         self.deaf_until = Some(self.sent + 1);
+    }
+
+    /// The line being said, which it does not come to the end of. Was it the greeting, the caller may cut in from now on.
+    fn let_line_go(&mut self) -> Option<SpeakJob> {
+        let line = self.line.take();
+        if line.as_ref().is_some_and(|l| l.greeting) {
+            self.stage.speaking.lock().unwrap().quiet_until = None;
+        }
+        line
     }
 
     fn turn_done(&mut self) {
@@ -818,7 +828,7 @@ impl Holding {
 
     /// The end: of the call (nothing more is said), or of the model's part in it (`why`; what it had said is played out,
     /// and what it had not is OAIY Voice's to say).
-    async fn leave(mut self, why: Option<String>) {
+    async fn leave(mut self, why: Option<String>, rest: mpsc::UnboundedReceiver<To>) {
         let Some(why) = why else {
             if let Some(item) = self.open.take() {
                 let cut = item.epoch != self.stage.epoch.load(Ordering::SeqCst);
@@ -826,7 +836,7 @@ impl Holding {
             }
             return;
         };
-        let line = self.line.take();
+        let line = self.let_line_go();
         let heard_some = self.heard_from.is_some();
         // (a line that was broken off is said again whole only if none of it was heard; a goodbye still ends the call)
         let mut unsaid: Vec<SpeakJob> = line.into_iter().filter(|l| !heard_some || l.then_hangup.is_some()).collect();
@@ -843,6 +853,6 @@ impl Holding {
             let cut = item.epoch != self.stage.epoch.load(Ordering::SeqCst);
             self.stage.close(item, cut).await;
         }
-        let _ = self.from.send(From::Left { why, unsaid });
+        let _ = self.from.send(From::Left { why, unsaid, rest });
     }
 }

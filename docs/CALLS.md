@@ -469,8 +469,9 @@ call; the Agent page still says what the call is about and runs its tools. In `v
    looks it up (`watchCheck` in `sessions.ts`; three times a call at most, and not while the records are being asked or the owner is rung).
 5. The desktop's own lines (the greeting, a goodbye, "Connecting you now") are said by the model word for word. A goodbye the
    caller speaks over is not the end: the model is told so, and the call goes on.
-6. `call.model_left {message}`: it failed or fell behind. The page's agent goes on with the call through OAIY Voice, and answers
-   what the caller said last if nothing has.
+6. `call.model_left {message}`: it failed or fell behind. The page's agent goes on with the call through OAIY Voice, from
+   whatever nothing has come of yet: what the caller said last, a note or a tool's result the model was given, or a check it
+   promised. What the desktop gave the model to say as it left is said by OAIY Voice, and after a goodbye the phone hangs up.
 
 A booking request the phone refuses is asked about once. Refused again for the same day and time after the caller has
 answered, the receptionist stops asking, tells them it could not put the request through, and the call shows you what they

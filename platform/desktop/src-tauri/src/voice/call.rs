@@ -1977,12 +1977,14 @@ where
                     }
                 }
                 // Gone in the middle of the call: OAIY Voice and the app go on with it.
-                converse::From::Left { why, unsaid } => {
+                converse::From::Left { why, unsaid, mut rest } => {
                     log::warn!("voice: {}: the model that held the call left it ({why}): OAIY Voice goes on with it", ids.call);
                     *live.lock().unwrap() = None;
                     scribe.model_is(None);
                     hub.emit(json!({"type": "call.model_left", "callId": ids.call, "message": why}));
-                    for job in unsaid {
+                    // (what the call gave it as it left, too: the goodbye may be among that, and the phone hangs up after it)
+                    let given_since = std::iter::from_fn(|| rest.try_recv().ok()).filter_map(|t| if let converse::To::Line(job) = t { Some(job) } else { None });
+                    for job in unsaid.into_iter().chain(given_since) {
                         let _ = speak_tx.send(Speak::Job(job));
                     }
                 }

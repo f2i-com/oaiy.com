@@ -348,6 +348,53 @@ describe('a call held by a model that hears and speaks itself', () => {
     expect(s.speaker).toBeUndefined();
   });
 
+  it('goes on with the agent from what a tool gave the model, or a note it was told, just before it left', async () => {
+    const { bodies } = fakeProvider('openai', [{ text: 'That is requested for Tuesday.' }, { text: 'Nobody can come to the phone.' }]);
+    const w = setup();
+    await w.sessions.load();
+    const s = await w.begin();
+    await w.event('call.caller', { text: 'Yes, Tuesday at nine for a mow.', startMs: 5000, endMs: 6200 });
+    await w.event('call.tool', { id: 't', name: 'remember', arguments: { facts: ['Has a dog'] } });
+    await until(() => w.told.length === 1);
+    await w.event('call.model_left', { message: 'the engine stopped' });
+    await until(() => w.said.length === 1 && !s.running);
+    expect(w.said).toEqual(['That is requested for Tuesday.']);
+    expect(JSON.stringify(bodies.at(-1))).toContain('have not told the caller what came of it');
+
+    const again = setup();
+    await again.sessions.load();
+    const t = await again.begin();
+    await again.event('call.said', { text: 'Let me see if they are there.', startMs: 5000, endMs: 6200 });
+    await again.sessions.pass(t, 'Nobody is in today.', true);
+    await again.event('call.model_left', { message: 'the engine stopped' });
+    await until(() => again.said.length === 1 && !t.running);
+    expect(again.said).toEqual(['Nobody can come to the phone.']);
+    expect(texts(t).filter((line) => line.includes('Nobody is in today.'))).toHaveLength(1);
+  });
+
+  it('goes on with the check the model promised as it left, and says nothing after a goodbye', async () => {
+    const { bodies } = fakeProvider('openai', [{ text: 'Wednesday is free.' }, { text: 'Are you still there?' }]);
+    const w = setup();
+    await w.sessions.load();
+    const s = await w.begin();
+    await w.event('call.caller', { text: 'Would Wednesday work?', startMs: 4000, endMs: 5200 });
+    await w.event('call.said', { text: 'Let me check Wednesday for you.', startMs: 5800, endMs: 6900 });
+    await w.event('call.model_left', { message: 'the engine stopped' });
+    await until(() => w.said.length === 1 && !s.running);
+    expect(w.said).toEqual(['Wednesday is free.']);
+    expect(JSON.stringify(bodies.at(-1))).toContain('You said you would check');
+
+    const over = setup();
+    await over.sessions.load();
+    const t = await over.begin();
+    await over.event('call.caller', { text: 'Thanks, bye!', startMs: 9000, endMs: 9900 });
+    await over.event('call.tool', { id: 'call_1', name: 'end_call', arguments: { goodbye: 'Bye, Jane!' } });
+    await until(() => t.agent.turns.at(-1)?.role === 'tool');
+    await over.event('call.model_left', { message: 'the engine stopped' });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(over.said).toEqual([]);
+  });
+
   it('is handed back by the owner to the model, with what was said', async () => {
     fakeProvider('openai', []);
     const w = setup();
