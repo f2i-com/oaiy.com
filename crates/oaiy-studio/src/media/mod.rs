@@ -2700,7 +2700,7 @@ impl Media {
         if !crate::llm::holds_a_model(cfg.get("llm").unwrap_or(&Json::Null)) {
             studio.llm.set_paused(false);
             self.log.push(crate::llm::ALL_ON_EGPU);
-        } else if cfg.get("media").is_none_or(|m| bool_or(m, "resume_llm", true)) {
+        } else if studio.llm.start_asked() || cfg.get("media").is_none_or(|m| bool_or(m, "resume_llm", true)) {
             self.log.push("restarting the LLM after media jobs");
             if let Err(e) = studio.llm.start_again(&cfg, &studio.root) {
                 self.log.push(format!("LLM restart failed: {e}"));

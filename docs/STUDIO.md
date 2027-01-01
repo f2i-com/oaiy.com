@@ -402,6 +402,13 @@ A model's own GPUs are set on its card under **Models**.
 `llm.idle_stop_minutes` stops an idle LLM so its RAM and VRAM return to the
 machine. The next request loads it again.
 
+A change of settings the LLM must restart for (a model added, its context, its
+GPUs, incognito) waits for the replies and the live call in progress, and the
+LLM then loads the model it held, or the default model where that was changed or
+the one it held is gone. `GET /api/state` says so meanwhile
+(`llm.restart_waits`), as the Engines page does; **Restart** there does it at
+once.
+
 ## The API gateway
 
 The **Endpoints** page edits `gateway.routes`. Each route has a `path`, a

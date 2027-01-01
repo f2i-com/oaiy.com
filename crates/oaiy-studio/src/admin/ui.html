@@ -1862,10 +1862,10 @@ $("#discard").onclick = () => { cfg = clone(saved); renderConfig(); dirty(); };
 
 /* ---------- incognito ---------- */
 $("#incognito").onchange = async e => {
-  // A mode, not a draft setting: it applies (and restarts the LLM) at once.
+  // A mode, not a draft setting: it applies at once (and restarts the LLM as soon as it answers nobody).
   if (["ready", "starting"].includes(state?.llm?.state)) {
     const r = await ask({title: e.target.checked ? "Turn incognito on?" : "Turn incognito off?",
-      text: "The language model restarts to switch modes, which stops any reply in progress.",
+      text: "The language model restarts to switch modes, once any reply or call in progress has ended.",
       buttons: [{label: "Cancel", value: null}, {label: "Restart and switch", value: "go", kind: "go"}]});
     if (!r) { e.target.checked = !e.target.checked; return; }
   }
@@ -3173,7 +3173,7 @@ function renderState() {
       : l.state === "ready" ? esc(`Serving ${l.model || ""} on the eGPU${l.runs_on ? ` (${l.runs_on})` : ""}. Loaded in ${l.load_seconds?.toFixed(1)} s, idle ${l.idle_seconds} s.`)
       : l.state === "starting" ? esc(`Loading ${l.model || ""} on the eGPU…`) : l.state === "failed" ? errorHtml(l.error, "egpu")
       : "Not running. It starts on the eGPU at the first chat request.")
-    : l.state === "ready" ? esc(`Serving ${l.resident || l.models[0] || ""} on ${l.runs_on || "the GPU"}${l.models.length > 1 ? ` (one model at a time; ${l.models.length - 1} more it loads in its place when asked)` : ""}. Loaded in ${l.load_seconds?.toFixed(1)} s, idle ${l.idle_seconds} s.`)
+    : l.state === "ready" ? esc(`Serving ${l.resident || l.models[0] || ""} on ${l.runs_on || "the GPU"}${l.models.length > 1 ? ` (one model at a time; ${l.models.length - 1} more it loads in its place when asked)` : ""}. Loaded in ${l.load_seconds?.toFixed(1)} s, idle ${l.idle_seconds} s.${l.restart_waits ? " Its settings were changed: it starts again with them once the reply or call in progress has ended, or now with Restart." : ""}`)
     : l.state === "starting" ? esc(`Loading ${l.resident || l.models[0] || ""}…`) : l.state === "failed" ? errorHtml(l.error, "llm") : l.paused_for_media ? "Paused while a media job uses its GPU." : "Not running. It starts on the first chat request.";
   // (a paired computer's model chosen as the default, in Engines' Other computers: OAIY's own chats use it, this
   // computer's gateway and Playground do not)

@@ -372,34 +372,7 @@ impl Studio {
         if listeners(&before) != listeners(&next) {
             *self.restart_required.write().unwrap_or_else(|p| p.into_inner()) = true;
         }
-        // Only a different launch restarts it: renaming the idle timeout must not
-        // unload a model mid-conversation.
-        let resident = self.llm.resident();
-        let launch = |v: &Json| {
-            let llm = v.get("llm").cloned().unwrap_or(Json::Null);
-            let args = llm::launch_settings(&llm, &self.root, None);
-            let active = resident.as_deref().and_then(|name| llm::launch_settings(&llm, &self.root, Some(name)));
-            let backend = ["server", "server_webgpu", "backend"].map(|k| str_or(&llm, k, "").to_string());
-            let incognito = v.get("privacy").is_some_and(|p| bool_or(p, "incognito", false));
-            (args, active, backend, llm.get("webgpu_gb").cloned(), bool_or(&llm, "enabled", true), incognito)
-        };
-        let llm_changed = launch(&before) != launch(&next);
-        if llm_changed && self.llm.is_running() {
-            self.log.push("LLM settings changed: restarting the language model");
-            self.llm.stop();
-            let llm = next.get("llm").unwrap_or(&Json::Null);
-            if !llm::holds_a_model(llm) {
-                self.log.push(llm::ALL_ON_EGPU);
-            } else if bool_or(llm, "enabled", true) {
-                // Saved either way; a failed restart is reported, not a failed save. Not beside a media job on the GPU
-                // the new settings load it on (another default model, on more GPUs): then once media is done.
-                match start_llm_beside_media(&self.llm, &self.media, &next, &self.root) {
-                    Ok(true) => {}
-                    Ok(false) => self.log.push("the LLM restarts once the media jobs on its GPU are done"),
-                    Err(e) => self.log.push(format!("the LLM did not restart: {e}")),
-                }
-            }
-        }
+        let (from, applied) = self.apply_to_the_model(&before, &next);
         // tinygrad's server holds one model under one set of settings: with either changed it stops, and the next
         // request for a model of its own starts it again.
         let egpu_launch = |v: &Json| {
@@ -416,9 +389,75 @@ impl Studio {
                 self.log.push("eGPU settings changed: tinygrad's server stops once the card is given back (it is lent to a picture worker)");
             }
         }
-        self.place_the_model(&before, &next);
+        if applied {
+            self.place_the_model(&from, &next);
+        }
         self.log.push("configuration saved");
         Ok(next)
+    }
+
+    /// This computer's language model started again where `next` starts it otherwise than it runs: with the model in use,
+    /// unless the default itself was changed. Not under a request, which may be a call: the change then waits for it
+    /// ([`Studio::look_after_the_model`]), and so does where the default model goes ([`Studio::place_the_model`]).
+    /// Answers the settings the model was placed by until now, and whether `next` is applied.
+    fn apply_to_the_model(&self, before: &Json, next: &Json) -> (Json, bool) {
+        let waited = self.llm.changed_from();
+        // (the server runs with the settings before the first of the changes that wait)
+        let from = waited.clone().unwrap_or_else(|| before.clone());
+        // Only a different launch restarts it: renaming the idle timeout must not
+        // unload a model mid-conversation.
+        let resident = self.llm.resident();
+        let launch = |v: &Json| {
+            let llm = v.get("llm").cloned().unwrap_or(Json::Null);
+            let args = llm::launch_settings(&llm, &self.root, None);
+            let active = resident.as_deref().and_then(|name| llm::launch_settings(&llm, &self.root, Some(name)));
+            let backend = ["server", "server_webgpu", "backend"].map(|k| str_or(&llm, k, "").to_string());
+            let incognito = v.get("privacy").is_some_and(|p| bool_or(p, "incognito", false));
+            (args, active, backend, llm.get("webgpu_gb").cloned(), bool_or(&llm, "enabled", true), incognito)
+        };
+        let same_default = placed(&from) == placed(next);
+        // (a default that goes to the eGPU has this computer's engine let go of its model, its launch the same or not)
+        let to_the_card = !same_default && placed(next).0;
+        if !self.llm.is_running() || (launch(&from) == launch(next) && !to_the_card) {
+            self.llm.forget_change();
+            return (from, true);
+        }
+        let Some(restarting) = self.llm.stop_for_change(&from, same_default) else {
+            if waited.is_none() {
+                self.log.push("LLM settings changed: the language model is answering, and starts again with them once it is done");
+            }
+            return (from, false);
+        };
+        self.log.push("LLM settings changed: restarting the language model");
+        let llm = next.get("llm").unwrap_or(&Json::Null);
+        // (the model in use, unless it was removed, switched off or given to the eGPU)
+        let held = restarting.model.clone().filter(|m| !egpu::assigned(llm, m) && media::resolve_model(next, Some(m)).as_ref() == Some(m));
+        if held.is_none() && !llm::holds_a_model(llm) {
+            self.log.push(llm::ALL_ON_EGPU);
+        } else if bool_or(llm, "enabled", true) {
+            // Saved either way; a failed restart is reported, not a failed save. Not beside a media job on the GPU
+            // the new settings load it on (another default model, on more GPUs): then once media is done.
+            match start_llm_beside_media(&self.llm, &self.media, next, &self.root, held) {
+                Ok(true) => {}
+                Ok(false) => self.log.push("the LLM restarts once the media jobs on its GPU are done"),
+                Err(e) => self.log.push(format!("the LLM did not restart: {e}")),
+            }
+        }
+        (from, true)
+    }
+
+    /// What waits for this computer's language model, looked at each second: settings changed while it answered.
+    pub(crate) fn look_after_the_model(&self) {
+        if self.closed() || !self.llm.change_due() {
+            return;
+        }
+        let _one = self.saving.lock().unwrap_or_else(|p| p.into_inner());
+        // (stopped or started by hand meanwhile: nothing waits any more)
+        let Some(from) = self.llm.changed_from() else { return };
+        let now = self.config();
+        if let (from, true) = self.apply_to_the_model(&from, &now) {
+            self.place_the_model(&from, &now);
+        }
     }
 
     /// One language model loaded at a time, where the default model runs: a default chosen on the eGPU (or moved
@@ -432,11 +471,6 @@ impl Studio {
     /// the settings as they are then, this default ([`start_llm_beside_media`]). Picking another model while a clip was
     /// made on GPU 1 loaded a model of GPUs 0 and 1 beside it.
     fn place_the_model(&self, before: &Json, next: &Json) {
-        let placed = |v: &Json| {
-            let llm = v.get("llm").cloned().unwrap_or(Json::Null);
-            let default = llm::default_model(&llm);
-            (egpu::assigned(&llm, &default), default, bool_or(&llm, "enabled", true))
-        };
         let (on_card, default, enabled) = placed(next);
         if placed(before) == (on_card, default.clone(), enabled) || !enabled || default.is_empty() || self.closed() {
             return;
@@ -459,7 +493,7 @@ impl Studio {
         // be gone, up to 25 s)
         let (egpu, mac, media, cfg, root, log) = (Arc::clone(&self.egpu), Arc::clone(&self.llm), Arc::clone(&self.media), next.clone(), self.root.clone(), Arc::clone(&self.log));
         let begun = std::thread::Builder::new().name("place-model".into()).spawn(move || {
-            let (where_, started) = if on_card { ("on the eGPU", egpu.start(&cfg, &root, &default).map(|()| true)) } else { ("on this computer", start_llm_beside_media(&mac, &media, &cfg, &root)) };
+            let (where_, started) = if on_card { ("on the eGPU", egpu.start(&cfg, &root, &default).map(|()| true)) } else { ("on this computer", start_llm_beside_media(&mac, &media, &cfg, &root, None)) };
             match started {
                 Ok(true) => log.push(format!("loading {default} {where_}")),
                 Ok(false) => log.push(format!("{default} loads {where_} once the media jobs on its GPU are done")),
@@ -590,26 +624,34 @@ fn llm_and_media() -> (Arc<llm::Llm>, Arc<media::Media>) {
     (llm, media)
 }
 
-/// This computer's language model started with `cfg` now (a change of settings, another default model), or left for
-/// media's end where it would load beside a media job: media has paused it (a job on its GPU, or one after another), or
-/// a job holds the GPU it would load on (`media::needs_media_gpu`). Media's runner brings back the language model it
-/// paused once its queue is empty, with the settings as they are then, so what was chosen meanwhile is what loads
-/// ([`media::Media::run`]); one that was not running is marked paused for it here. Whether it was started.
+/// Where the default model of these settings runs (whether on the eGPU), which it is, and whether the language model is on.
+fn placed(cfg: &Json) -> (bool, String, bool) {
+    let llm = cfg.get("llm").cloned().unwrap_or(Json::Null);
+    let default = llm::default_model(&llm);
+    (egpu::assigned(&llm, &default), default, bool_or(&llm, "enabled", true))
+}
+
+/// This computer's language model started with `cfg` now (a change of settings, another default model), with
+/// `held` or its default model, or left for media's end where it would load beside a media job: media has paused it (a
+/// job on its GPU, or one after another), or a job holds the GPU it would load on (`media::needs_media_gpu`). Media's
+/// runner brings back the language model it paused once its queue is empty, with the settings as they are then, so what
+/// was chosen meanwhile is what loads ([`media::Media::run`]); one that was not running is marked paused for it here.
+/// Whether it was started.
 ///
 /// A job is held off while it starts, as by a chat that shares its GPU ([`media::Media::chat_lease`]): one that comes
 /// meanwhile finds it starting and stops it, rather than the two loading on the GPU together.
-fn start_llm_beside_media(llm: &Arc<llm::Llm>, media: &media::Media, cfg: &Json, root: &std::path::Path) -> Result<bool, String> {
+fn start_llm_beside_media(llm: &Arc<llm::Llm>, media: &media::Media, cfg: &Json, root: &std::path::Path, held: Option<String>) -> Result<bool, String> {
     if llm.paused() {
         // (what is chosen now comes back, not what media stopped)
-        llm.set_paused(true);
+        llm.set_comes_back(held);
         return Ok(false);
     }
-    let Ok(_held) = media.chat_lease(media::needs_media_gpu(cfg, None), Duration::ZERO) else {
+    let Ok(_lease) = media.chat_lease(media::needs_media_gpu(cfg, held.as_deref()), Duration::ZERO) else {
         // (the runner is in that job meanwhile, and looks at the queue, and so at this, once it ends)
-        llm.set_paused(true);
+        llm.start_after_media(held);
         return Ok(false);
     };
-    llm.start(cfg, root).map(|()| true)
+    llm.start_with(cfg, root, held.as_deref()).map(|()| true)
 }
 
 #[cfg(test)]
@@ -1228,6 +1270,13 @@ pub fn launch_hosted(args: &Args, quiet: bool, host_pages: Option<HostPages>) ->
             }
             last = now;
         }
+    });
+    // (settings that wait for the language model to have answered)
+    let looked_after = Arc::downgrade(&studio);
+    let _ = std::thread::Builder::new().name("model-watch".into()).spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let Some(studio) = looked_after.upgrade().filter(|s| !s.closed()) else { return };
+        studio.look_after_the_model();
     });
     let ui = cfg.get("ui").cloned().unwrap_or(Json::Null);
     let gw = cfg.get("gateway").cloned().unwrap_or(Json::Null);

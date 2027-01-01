@@ -65,7 +65,16 @@ struct Inner {
     paused: bool,
     /// The model media stopped, which is the one to bring back: not always the default one (a call's, a chat's).
     comes_back: Option<String>,
+    /// Asked to start while a media job had its GPU ([`Llm::start_after_media`]): it does after it, also where
+    /// `media.resume_llm` has media bring back nothing of its own.
+    start_asked: bool,
     last_used: Instant,
+    /// When a request was last let in or answered (none since it started): see [`BETWEEN`].
+    last_asked: Option<Instant>,
+    /// A change of settings that waits until it has answered ([`Llm::stop_for_change`]).
+    change: Option<Change>,
+    /// Stopped for a change of settings, which starts it again at once: a request waits for that.
+    restarting: bool,
     /// Model names served by the running process, default first.
     models: Vec<String>,
     /// The model it holds now: the default when it starts, then the last one asked for.
@@ -84,6 +93,18 @@ struct Inner {
     /// Stopped for good, as the studio stops ([`Llm::close`]): nothing starts it again.
     closed: bool,
 }
+
+/// A change of settings the running server was not started with.
+struct Change {
+    /// The settings before it: what the server runs with.
+    from: Json,
+    /// It left the default model, and where that runs, as they were: the model in use is the one to start again with.
+    same_default: bool,
+}
+
+/// How long after a request the server still counts as answering: one is let in ([`Llm::ensure_ready`]) a moment before
+/// it holds the server ([`Llm::hold_endpoint`]).
+const BETWEEN: Duration = Duration::from_secs(1);
 
 /// How long after a failure a request starts a server again: 5 s, doubled with each failure after it, at most 2 min.
 /// A model that cannot load (a missing file, too little memory) was loaded again for every request, each one holding
@@ -170,6 +191,22 @@ impl Drop for Held<'_> {
         let mut g = self.0.lock();
         g.held = g.held.saturating_sub(1);
         g.last_used = Instant::now();
+        g.last_asked = Some(g.last_used);
+    }
+}
+
+/// The server stopped for a change of settings ([`Llm::stop_for_change`]): requests wait until this is dropped, by when
+/// whoever has it has started the server again, or chosen not to.
+pub(crate) struct Restarting<'a> {
+    llm: &'a Llm,
+    /// The model to start again with: the one it held, or none (the default) where the change was of the default.
+    pub model: Option<String>,
+}
+
+impl Drop for Restarting<'_> {
+    fn drop(&mut self) {
+        self.llm.lock().restarting = false;
+        self.llm.changed.notify_all();
     }
 }
 
@@ -237,6 +274,12 @@ fn not_started_with(name: &str, models: &[String]) -> String {
         "{name} is not loaded on this computer: its engine runs {} and was started without {name}, and it is not restarted for one request (one model is loaded at a time, and that would unload the one it holds)",
         models.join(", ")
     )
+}
+
+/// What a request for `name` is told by a server that answers somebody, and starts with the settings that have `name`
+/// once it has ([`Llm::stop_for_change`]).
+fn starts_with_it_later(name: &str) -> String {
+    format!("{name} is not loaded yet: the language model is answering, and starts again with the changed settings once it is done. Try again then, or press Restart in Engines to do it now")
 }
 
 /// What a start of the language model is told once the studio has stopped ([`Llm::close`]).
@@ -429,7 +472,11 @@ impl Llm {
                 ready_after: None,
                 paused: false,
                 comes_back: None,
+                start_asked: false,
                 last_used: Instant::now(),
+                last_asked: None,
+                change: None,
+                restarting: false,
                 models: Vec::new(),
                 resident: None,
                 context: None,
@@ -522,33 +569,61 @@ impl Llm {
         self.lock().paused
     }
 
+    /// Whether it was asked to start while a media job had its GPU ([`Llm::start_after_media`]).
+    pub fn start_asked(&self) -> bool {
+        self.lock().start_asked
+    }
+
     /// (which model comes back is forgotten with it: the default one does, unless `pause_for_media` says otherwise)
     pub fn set_paused(&self, paused: bool) {
-        let mut g = self.lock();
+        Self::pause(&mut self.lock(), paused, None);
+    }
+
+    fn pause(g: &mut Inner, paused: bool, comes_back: Option<String>) {
         g.paused = paused;
-        g.comes_back = None;
+        g.comes_back = comes_back;
+        g.start_asked = false;
     }
 
     /// Stopped for a media job on its GPU, to be brought back by [`Llm::start_again`] with the model it holds now.
     pub fn pause_for_media(&self) {
-        let held = self.resident();
+        // (another default chosen in settings that wait to be taken is the one that comes back)
+        let held = self.resident().filter(|_| self.lock().change.as_ref().is_none_or(|c| c.same_default));
         self.stop();
+        Self::pause(&mut self.lock(), true, held);
+    }
+
+    /// Left to media, whose job has the GPU it would load on: started once the queue is empty, with `held` or the
+    /// default model.
+    pub fn start_after_media(&self, held: Option<String>) {
         let mut g = self.lock();
-        g.paused = true;
-        g.comes_back = held;
+        Self::pause(&mut g, true, held);
+        g.start_asked = true;
+    }
+
+    /// The model that comes back once what it was stopped for is done, where it is not the default one.
+    pub fn comes_back(&self) -> Option<String> {
+        self.lock().comes_back.clone()
+    }
+
+    /// `held`, or the default model, is what comes back instead, after what it was stopped for.
+    pub(crate) fn set_comes_back(&self, held: Option<String>) {
+        self.lock().comes_back = held;
     }
 
     /// Paused no more, and started as it was when media stopped it, or with the default model where that one is there no
     /// more or another was chosen meanwhile.
     pub fn start_again(self: &Arc<Self>, cfg: &Json, root: &Path) -> Result<(), String> {
-        let held = {
-            let mut g = self.lock();
-            g.paused = false;
-            g.comes_back.take()
-        };
+        let held = self.comes_back();
+        self.set_paused(false);
+        self.start_with(cfg, root, held.as_deref())
+    }
+
+    /// [`Llm::start`] with the model it had, `held`, or with the default one where there is none or that one is gone.
+    pub fn start_with(self: &Arc<Self>, cfg: &Json, root: &Path, held: Option<&str>) -> Result<(), String> {
         // (one given to the eGPU meanwhile is not loaded beside the card's copy)
         let held = held.filter(|name| !cfg.get("llm").is_some_and(|llm| egpu::assigned(llm, name)));
-        self.start_for(cfg, root, held.as_deref())
+        self.start_for(cfg, root, held)
     }
 
     pub fn endpoint(&self) -> Option<Endpoint> {
@@ -681,6 +756,9 @@ impl Llm {
         g.resident = names.first().cloned();
         g.models = names;
         g.last_used = Instant::now();
+        g.last_asked = None;
+        // (it runs again, whatever started it: nothing is left to bring back)
+        Self::pause(&mut g, false, None);
         drop(g);
         self.changed.notify_all();
         let this = Arc::clone(self);
@@ -733,6 +811,8 @@ impl Llm {
                     g.state = State::Failed;
                     g.failures += 1;
                     g.failed_at = Some(Instant::now());
+                    // (the next start is with the settings as they are by then)
+                    g.change = None;
                     let tail = self.log.tail(12);
                     let runtime = if g.fermion { "Fermion Neutrino-2" } else { "oaiy-llm-server" };
                     g.error = Some(format!("{runtime} exited ({status}):\n{tail}"));
@@ -767,6 +847,46 @@ impl Llm {
         let child = Self::halt(&mut self.lock());
         self.changed.notify_all();
         self.end(child);
+    }
+
+    fn answering(g: &Inner) -> bool {
+        g.held > 0 || g.last_asked.is_some_and(|at| at.elapsed() < BETWEEN)
+    }
+
+    /// Stop the server for settings it was not started with, to be started again with them by the caller. Not under a
+    /// request, a live conversation's among them: `None` then, and the change waits ([`Llm::changed_from`]) for the
+    /// caller to ask again. Both under the state's lock, as in [`Llm::stop_if_idle`]. `from`: the settings it runs with.
+    pub(crate) fn stop_for_change(&self, from: &Json, same_default: bool) -> Option<Restarting<'_>> {
+        let _reap = self.reap.lock().unwrap_or_else(|p| p.into_inner());
+        let (child, model) = {
+            let mut g = self.lock();
+            if Self::answering(&g) {
+                g.change = Some(Change { from: from.clone(), same_default });
+                return None;
+            }
+            let model = g.resident.clone().filter(|_| same_default);
+            g.restarting = true;
+            (Self::halt(&mut g), model)
+        };
+        self.changed.notify_all();
+        self.end(child);
+        Some(Restarting { llm: self, model })
+    }
+
+    /// The settings the server runs with, where a change of them waits until it has answered.
+    pub(crate) fn changed_from(&self) -> Option<Json> {
+        self.lock().change.as_ref().map(|c| c.from.clone())
+    }
+
+    /// Whether a change of settings waits, and nothing is being answered now.
+    pub(crate) fn change_due(&self) -> bool {
+        let g = self.lock();
+        g.change.is_some() && !Self::answering(&g)
+    }
+
+    /// The settings are again the ones it runs with: nothing waits.
+    pub(crate) fn forget_change(&self) {
+        self.lock().change = None;
     }
 
     /// Stopped for good, as the studio stops (`crate::Studio::shutdown`): nothing starts it again, a media job's end
@@ -809,6 +929,8 @@ impl Llm {
         g.ready_after = None;
         g.context = None;
         g.resident = None;
+        // (the next start is with the settings as they are by then)
+        g.change = None;
         g.child.take()
     }
 
@@ -871,23 +993,40 @@ impl Llm {
             let error = error.unwrap_or_else(|| "oaiy-llm-server failed".into());
             return Err(format!("the language model failed just now, and is started again in {} s at the next request: {error}", left.as_millis().div_ceil(1000).max(1)));
         }
+        let deadline = Instant::now() + timeout;
+        {
+            // (stopped for a change of settings, which starts it again: not started here with the settings before it)
+            let mut g = self.lock();
+            while g.restarting && Instant::now() < deadline {
+                g = self.changed.wait_timeout(g, Duration::from_millis(500)).unwrap_or_else(|p| p.into_inner()).0;
+            }
+        }
         if matches!(self.state(), State::Stopped | State::Failed) {
             self.start_for(cfg, root, first)?;
         }
-        let deadline = Instant::now() + timeout;
         let mut g = self.lock();
         loop {
-            if let Some(name) = first.filter(|n| matches!(g.state, State::Starting | State::Ready) && !g.models.is_empty() && !g.models.iter().any(|m| m == *n)) {
-                return Err(not_started_with(name, &g.models));
+            let lacking = first.filter(|n| matches!(g.state, State::Starting | State::Ready) && !g.models.is_empty() && !g.models.iter().any(|m| m == *n));
+            if let Some(name) = lacking {
+                match &g.change {
+                    None => return Err(not_started_with(name, &g.models)),
+                    Some(_) if g.held > 0 => return Err(starts_with_it_later(name)),
+                    // (it starts again with the settings that have it in a moment)
+                    Some(_) => {}
+                }
             }
             match g.state {
+                _ if lacking.is_some() => {}
                 State::Ready => {
                     // (used as of now, under the lock an idle stop asks under: it is not stopped before the request is
                     // sent, nor while it is answered, which holds it: `hold`)
                     g.last_used = Instant::now();
+                    g.last_asked = Some(g.last_used);
                     return Ok(Endpoint { addr: g.addr.clone(), key: g.key.clone() });
                 }
                 State::Failed => return Err(g.error.clone().unwrap_or_else(|| "oaiy-llm-server failed".into())),
+                // (a change of settings starts it again: a request that waited for its load waits for that one)
+                State::Stopped if g.restarting => {}
                 State::Stopped => return Err("the language model was stopped".into()),
                 State::Starting => {}
             }
@@ -919,6 +1058,8 @@ impl Llm {
             ("models", Json::Arr(g.models.iter().map(Json::str).collect())),
             ("resident", g.resident.as_ref().filter(|_| matches!(g.state, State::Starting | State::Ready)).map_or(Json::Null, Json::str)),
             ("paused_for_media", Json::Bool(g.paused)),
+            // settings were changed that it starts again with once it has answered
+            ("restart_waits", Json::Bool(g.change.is_some())),
             ("uptime_seconds", g.started.filter(|_| g.state != State::Stopped).map_or(Json::Null, |s| Json::Int(s.elapsed().as_secs() as i64))),
             ("load_seconds", g.ready_after.map_or(Json::Null, Json::Num)),
             ("idle_seconds", Json::Int(g.last_used.elapsed().as_secs() as i64)),

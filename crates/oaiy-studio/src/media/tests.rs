@@ -930,6 +930,112 @@ fn the_language_model_media_stopped_is_the_one_that_comes_back() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Two language models on this computer, `chat` the default and `phone`, which answers the calls.
+fn chat_and_phone(c: &mut Json) {
+    let llm = crate::models::registry::obj_mut(c, &["llm"]).unwrap();
+    crate::util::set(llm, "models", body(r#"[{"name": "chat", "path": "chat.gguf"}, {"name": "phone", "path": "phone.gguf"}]"#));
+    crate::util::set(llm, "default_model", Json::str("chat"));
+}
+
+/// A stand-in for the language model's server, `phone` loaded in it as a call has it.
+fn phone_loaded(studio: &crate::Studio) {
+    studio.llm.adopt_serving("127.0.0.1:1", "k", &["chat", "phone"]);
+    studio.llm.set_resident("phone".into());
+}
+
+/// The models the server was started with so far, the one each loaded first. (Each start is said as it is tried: the
+/// server's path is to nothing, so each fails.)
+fn loaded_first(studio: &crate::Studio) -> Vec<String> {
+    let log = studio.llm.log.tail(200);
+    log.lines().filter(|l| l.contains("studio: starting")).map(|l| l.split("--name ").nth(1).and_then(|l| l.split(' ').next()).unwrap_or_default().to_string()).collect()
+}
+
+/// The settings saved with `edit` made to the language model's.
+fn save_llm(studio: &crate::Studio, edit: impl FnOnce(&mut Json)) {
+    let mut next = studio.config();
+    edit(crate::models::registry::obj_mut(&mut next, &["llm"]).unwrap());
+    studio.set_config(next).unwrap();
+}
+
+/// What the control page's server answers.
+fn page(studio: &Arc<crate::Studio>, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (u16, Json) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let served = Arc::clone(studio);
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        oaiy_engine::http::serve(stream, |req, w| crate::admin::handle(&served, req, w));
+    });
+    let mut all = vec![("Content-Type", "application/json")];
+    all.extend(headers);
+    let reply = oaiy_engine::http::fetch(&addr, method, path, &all, body.as_bytes(), Duration::from_secs(30)).unwrap();
+    (reply.status, Json::parse(&reply.body(8 << 20).unwrap()).unwrap_or(Json::Null))
+}
+
+/// Settings changed while the language model answers (a model added to the list, as a call was on) stopped its server
+/// under the reply, and the default model was loaded after it, not the one in use. They wait for the reply, and the
+/// model in use is started again with them.
+#[test]
+fn a_change_of_settings_waits_for_the_reply_and_keeps_the_model_in_use() {
+    let dir = std::env::temp_dir().join(format!("oaiy-media-change-{}", std::process::id()));
+    let studio = quiet_studio(&dir, chat_and_phone);
+    let waits = || studio.llm.status().get("restart_waits").and_then(Json::as_bool).unwrap();
+    phone_loaded(&studio);
+    let call = studio.llm.hold();
+    let three = r#"[{"name": "chat", "path": "chat.gguf"}, {"name": "phone", "path": "phone.gguf"}, {"name": "new", "path": "new.gguf"}]"#;
+    save_llm(&studio, |llm| crate::util::set(llm, "models", body(three)));
+    save_llm(&studio, |llm| crate::util::set(llm, "ctx", Json::Int(8192)));
+    studio.look_after_the_model();
+    assert_eq!((studio.llm.state(), studio.llm.resident().as_deref(), waits()), (crate::llm::State::Ready, Some("phone"), true), "{}", studio.log.tail(20));
+    assert_eq!(studio.log.tail(50).matches("starts again with them once it is done").count(), 1, "{}", studio.log.tail(20));
+    // (a model the running server does not have is not loaded by it meanwhile, and the request is told why)
+    let told = studio.llm.ensure_ready(&studio.config(), &studio.root, Some("new"), Duration::from_secs(5)).err().unwrap();
+    assert!(told.contains("starts again with the changed settings"), "{told}");
+    // The call ends: started again with both changes, its model first.
+    drop(call);
+    until("the changes to be taken", || {
+        studio.look_after_the_model();
+        !loaded_first(&studio).is_empty()
+    });
+    assert_eq!(loaded_first(&studio), ["phone"]);
+    let started = studio.llm.log.tail(200);
+    assert!(started.contains("--also new=") && started.contains("--ctx 8192") && !waits(), "{started}");
+
+    // Settings put back before the reply ended change nothing.
+    phone_loaded(&studio);
+    let call = studio.llm.hold();
+    save_llm(&studio, |llm| crate::util::set(llm, "ctx", Json::Int(4096)));
+    save_llm(&studio, |llm| crate::util::set(llm, "ctx", Json::Int(8192)));
+    assert!(!waits());
+    // Another default is what loads, and the phone's model in use is not kept for it.
+    save_llm(&studio, |llm| crate::util::set(llm, "default_model", Json::str("new")));
+    assert!(waits() && studio.llm.resident().as_deref() == Some("phone"));
+    drop(call);
+    until("the default to be loaded", || {
+        studio.look_after_the_model();
+        loaded_first(&studio).len() > 1
+    });
+    assert_eq!(loaded_first(&studio)[1], "new");
+
+    // With nobody answered it is taken at once, and a model that is gone gives way to the default.
+    studio.llm.adopt_serving("127.0.0.1:1", "k", &["chat", "phone", "new"]);
+    studio.llm.set_resident("phone".into());
+    let before = loaded_first(&studio).len();
+    save_llm(&studio, |llm| crate::util::set(llm, "models", body(r#"[{"name": "chat", "path": "chat.gguf"}, {"name": "new", "path": "new.gguf"}]"#)));
+    assert_eq!(loaded_first(&studio)[before..], ["new"]);
+
+    // Stop by hand does not wait.
+    phone_loaded(&studio);
+    let call = studio.llm.hold();
+    save_llm(&studio, |llm| crate::util::set(llm, "ctx", Json::Int(4096)));
+    assert!(waits());
+    assert_eq!(page(&studio, "POST", "/api/llm/stop", &[], "").0, 200);
+    assert!(studio.llm.state() == crate::llm::State::Stopped && !waits());
+    drop(call);
+    studio.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A media job's wait for the chats on its GPU has a limit, for a reply whose reader has gone; it held for a live call
 /// too, whose model was stopped ten minutes into it. A call is waited for until it ends, the job saying so, other chats
 /// going on meanwhile; and the job can be cancelled as it waits.
