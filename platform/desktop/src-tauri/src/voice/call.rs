@@ -1264,6 +1264,10 @@ where
                 if utterance.unheard {
                     how["beforeModel"] = json!(true);
                 }
+                // Which model holds the call, for a page that was not there as it began (reloaded in the middle of the call, say).
+                if let Some(model) = scribe.model() {
+                    how["model"] = json!(model);
+                }
                 // It stopped us for a moment, and we went on (`call.resumed`): said over us, not a cut.
                 if utterance.resumed {
                     how["resumed"] = json!(true);

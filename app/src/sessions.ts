@@ -2378,7 +2378,10 @@ export class Sessions {
     // this page need not have seen the handoff: a page reloaded while the owner had the call has lost that (a session's
     // handoff and call are kept only while the page is open), and must not greet the caller again, or drop them.
     if (type === 'call.started' && (session?.handoff || isResumeAfterHandoff(event))) return this.resumeAfterHandoff(session, event, callId);
-    if (type === 'call.started' || (!session && type === 'call.caller')) {
+    // A page opened (or reloaded) in the middle of a call that a model holds itself: these say which, and it goes on holding
+    // it. This agent would otherwise answer the caller as well.
+    const holder = typeof event.model === 'string' ? event.model : '';
+    if (type === 'call.started' || (!session && (type === 'call.caller' || holder))) {
       // A hidden number ("", "Private", "Withheld"): a conversation of its own for this call (never shared with another hidden caller), named as such.
       const hidden = isHidden(String(event.from ?? ''));
       const from = hidden ? callId : String(event.from);
@@ -2469,6 +2472,7 @@ export class Sessions {
       // The model reads the call's prompt while the greeting plays: its first answer comes sooner.
       if (type === 'call.started' && !session.running && !(await this.handTo(session, event, start.text, greeting))) void session.agent.warm();
       if (type === 'call.started') return session;
+      session.speaker = holder ? this.speakerOf(session, holder, '') : undefined;
     }
     if (!session) {
       // A call this page did not follow: its end is noted all the same, so its last words do not open it here.
@@ -2651,8 +2655,12 @@ export class Sessions {
       return false;
     }
     if (!taken || session.callId !== callId) return false;
-    session.speaker = { model, greeting, from: session.agent.turns.length, tools: Promise.resolve(), running: 0, askedAt: 0, reminded: 0 };
+    session.speaker = this.speakerOf(session, model, greeting);
     return true;
+  }
+
+  private speakerOf(session: Session, model: string, greeting: string): Speaker {
+    return { model, greeting, from: session.agent.turns.length, tools: Promise.resolve(), running: 0, askedAt: 0, reminded: 0 };
   }
 
   /** A turn of a call that a model holds itself: kept, and drawn as it comes. */

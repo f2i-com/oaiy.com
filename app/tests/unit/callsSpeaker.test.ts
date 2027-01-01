@@ -424,6 +424,29 @@ describe('a call held by a model that hears and speaks itself', () => {
     expect(w.told).toEqual([]);
   });
 
+  it('still holds the call for a page that is opened in the middle of it', async () => {
+    const { bodies } = fakeProvider('openai', [{ text: 'I am answering too.' }]);
+    const held = { model: 'minicpm-o-5.5' };
+    const w = setup();
+    await w.sessions.load();
+    const s = (await w.event('call.caller', { text: 'Do you do hedges?', startMs: 64_000, endMs: 65_200, ...held })) as Session;
+    expect(s.speaker?.model).toBe('minicpm-o-5.5');
+    await w.event('call.said', { text: 'We do, yes.', startMs: 65_800, endMs: 66_900 });
+    expect(texts(s)).toEqual(['Caller [1:04]: Do you do hedges?', 'Us: We do, yes.']);
+    expect([bodies.length, w.said]).toEqual([0, []]);
+    // The first it hears of the call is a tool: that is run, and answered.
+    const other = setup();
+    await other.sessions.load();
+    await other.event('call.tool', { id: 't', name: 'lookup_business_data', arguments: { question: 'Hedges?' }, ...held });
+    await until(() => other.told.length > 0);
+    expect(other.told[0].results[0].id).toBe('t');
+    // One that no model holds is the agent's.
+    const own = setup();
+    await own.sessions.load();
+    await own.event('call.caller', { text: 'Do you do hedges?', startMs: 64_000, endMs: 65_200 });
+    await until(() => own.said.length === 1);
+  });
+
   it('is handed back by the owner to the model, with what was said', async () => {
     fakeProvider('openai', []);
     const w = setup();

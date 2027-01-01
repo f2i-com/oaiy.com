@@ -285,6 +285,21 @@ async fn a_tool_it_calls_is_the_apps_to_run_after_the_callers_words_are_in() {
     h.model.given("nothing more", |u| u["results"] == json!([]) && u["notes"] == json!([])).await;
 }
 
+/// A page that is opened in the middle of a call hears from its events that a model holds it, and leaves the answering to it.
+#[tokio::test]
+async fn what_the_app_is_told_says_which_model_holds_the_call() {
+    let mut h = Held::held().await;
+    h.aokie.speech.hears("Do you have any rye?");
+    h.aokie.caller(&hello());
+    assert_eq!(h.aokie.event("call.caller", secs(3)).await.expect("their words")["model"], "minicpm-o");
+    h.model.then([vec![json!({"type": "listening", "sure": 0.1}), json!({"type": "tool_call", "id": "fc_call_000001", "name": "lookup_business_data", "arguments": {}})]]);
+    assert_eq!(h.aokie.event("call.tool", secs(4)).await.expect("the tool")["model"], "minicpm-o");
+    h.model.stream.lock().unwrap().take();
+    h.aokie.event("call.model_left", secs(4)).await.expect("it is gone");
+    h.aokie.caller(&hello());
+    assert!(h.aokie.event("call.caller", secs(4)).await.expect("their words").get("model").is_none());
+}
+
 /// `end_call`, as the app asks for it and the phone allows it: which call it is.
 async fn finishes(h: &mut Held, goodbye: &str) -> Value {
     let (reply, finished) = oneshot::channel();

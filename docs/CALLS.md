@@ -463,10 +463,12 @@ call; the Agent page still says what the call is about and runs its tools. In `v
    tells the model those words, unless they are a hello, which the greeting answers.
 3. The caller's sound goes to the model a second at a time, silence too. What it says goes to the phone after 300 ms
    of its first sound are there, so that a slower second is not heard as a gap.
-4. A tool it calls is `call.tool {id, name, arguments}`, sent once the words the caller said before it are written down (the checks on a
+4. A tool it calls is `call.tool {id, name, arguments, model}`, sent once the words the caller said before it are written down (the checks on a
    booking read them). They are the model's own: each utterance goes to its conversation's `/transcriptions`, and to
    speech-to-text only where that fails (`converse::Scribe`). The page runs it and answers `POST /api/voice/calls/{id}/told {results, notes}`. Notes also bring it what comes
    later: a lookup's answer, how a try to reach the owner came out, a word from you.
+   `call.caller` says `model` too while one holds the call, so that a page reloaded in the middle of it leaves the answering to
+   the model. (A tool called while no page was open is not run.)
    A model that says "Let me check" and calls no tool leaves the caller in silence: 2 seconds after that line it is told so, and
    looks it up (`watchCheck` in `sessions.ts`; three times a call at most, and not while the records are being asked or the owner is rung).
 5. The desktop's own lines (the greeting, a goodbye, "Connecting you now") are said by the model word for word, without the tags

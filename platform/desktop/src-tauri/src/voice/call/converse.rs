@@ -64,6 +64,7 @@ pub struct Speaker {
 /// Has the model that holds a call write down what was said in it.
 #[derive(Clone)]
 pub(super) struct Writer {
+    model: String,
     http: reqwest::Client,
     at: String,
 }
@@ -102,6 +103,11 @@ impl Scribe {
     /// Whether a model that hears the caller itself holds the call: their words are for the record then, and decide nothing.
     pub(super) fn model_hears(&self) -> bool {
         self.model.lock().unwrap().is_some()
+    }
+
+    /// Which one that is.
+    pub(super) fn model(&self) -> Option<String> {
+        self.model.lock().unwrap().as_ref().map(|w| w.model.clone())
     }
 
     pub(super) async fn write(&self, utterance: &[i16]) -> Result<String, String> {
@@ -255,7 +261,7 @@ impl Speaker {
                 }
             }
         });
-        Ok(Conversation { model: self.model.clone(), told, units, tasks: [reading.abort_handle(), giving.abort_handle()], writer: Writer { http: self.http.clone(), at: format!("{at}/transcriptions") }, ends: self.http.delete(at).timeout(Duration::from_secs(5)) })
+        Ok(Conversation { model: self.model.clone(), told, units, tasks: [reading.abort_handle(), giving.abort_handle()], writer: Writer { model: self.model.clone(), http: self.http.clone(), at: format!("{at}/transcriptions") }, ends: self.http.delete(at).timeout(Duration::from_secs(5)) })
     }
 }
 
@@ -823,7 +829,7 @@ impl Holding {
     /// A tool it called: the app's to run, once the words the caller said before it are written out (a booking is held
     /// against them).
     fn call(&self, id: String, name: String, arguments: Value) {
-        let (hub, caller, call) = (self.stage.hub.clone(), self.stage.caller.clone(), self.stage.ids.call.clone());
+        let (hub, caller, call, model) = (self.stage.hub.clone(), self.stage.caller.clone(), self.stage.ids.call.clone(), self.model.clone());
         tokio::spawn(async move {
             let asked = Instant::now();
             while caller.busy() && asked.elapsed() < WORDS_WAIT {
@@ -831,7 +837,7 @@ impl Holding {
             }
             // (marked as heard a moment before the app is told them)
             tokio::time::sleep(Duration::from_millis(50)).await;
-            hub.emit(json!({"type": "call.tool", "callId": call, "id": id, "name": name, "arguments": arguments}));
+            hub.emit(json!({"type": "call.tool", "callId": call, "id": id, "name": name, "arguments": arguments, "model": model}));
         });
     }
 
