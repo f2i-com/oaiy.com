@@ -2173,9 +2173,10 @@ async fn the_model_an_engine_names_to_stand_in_answers_for_it_and_no_other_does(
     for (step, answers, as_said) in [("one", "small", "decided"), ("two", LOCAL, "decided"), ("three", "smaller", "model_mismatch")] {
         w.engine.answers(move |_| says(answers, r#"{"action":"wait"}"#));
         let (_, d) = app.decide(&run, question(step, "red", 0)).await;
-        assert_eq!((if d["status"] == "failed" { code(&d) } else { d["status"].as_str().unwrap() }, &d["model"]["asked"]), (as_said, &json!(LOCAL)), "{d}");
         if as_said == "decided" {
-            assert_eq!(d["model"]["answered"], answers, "its app is told which it was: {d}");
+            assert_eq!(d["model"], json!({ "asked": LOCAL, "answered": answers, "where": "local" }), "its app is told which it was: {d}");
+        } else {
+            assert_eq!(code(&d), as_said, "{d}");
         }
     }
     // A paired computer's engine says so of its own.
