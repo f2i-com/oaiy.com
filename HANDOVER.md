@@ -12,7 +12,7 @@
 
 **1 January 2027:** SoftN v0.0.71, the day a caller names is worked out by OAIY, and the faults a check of the whole of OAIY found. See [the update](#update-of-1-january-2027). Released in 0.1.39.
 
-**After 0.1.39:** OAIY on a Linux server with no screen, with its AI engines and its dashboard, for x86-64 and ARM64. See [the update](#update-after-0139-oaiy-on-a-server).
+**Later on 1 January 2027:** OAIY on a Linux server with no screen, with its AI engines and its dashboard, for x86-64 and ARM64. See [the update](#update-after-0139-oaiy-on-a-server). Released in 0.1.40.
 
 **Before running saved flows**, review [the changes in saved flows](#saved-flows-that-answer-differently-now). In particular, steps after a loop that used to be skipped can now send messages or write files. Check those steps before running a flow with real data.
 
@@ -143,7 +143,7 @@ After those runs only documents changed: this file and one paragraph of `docs/AG
 
 ## Update after 0.1.39: OAIY on a server
 
-Not released yet. [docs/SERVER.md](docs/SERVER.md) is the guide for the person who runs one.
+Released in 0.1.40. [docs/SERVER.md](docs/SERVER.md) is the guide for the person who runs one.
 
 **New**
 - **The AI engines are in the server's download** and start with it: language models, pictures, video, music and speech, on a graphics card through WebGPU or on the processor.
@@ -163,16 +163,15 @@ Not released yet. [docs/SERVER.md](docs/SERVER.md) is the guide for the person w
 **Checked**
 - Clean Ubuntu 24.04 with no graphics card: installed, updated over itself, signed in with a browser, a model added, and a question answered.
 - The packed download, x86-64 and ARM64: flows, an AI step, the engines' page, the gateway, the dashboard and MCP (`scripts/smoke-server.mjs`).
-- ARM64 ran under emulation only.
+- ARM64: the packed download ran under emulation. On a real ARM64 processor (Apple M5 Pro, macOS) the tests of the processor's maths pass, and a 4B model answers with no graphics card.
 - A real Ubuntu 24.04 server with an NVIDIA A2 (16 GB, 40 W): installed with `install.sh`, a model downloaded with `oaiyctl models get`, and a flow run over MCP. Qwen3.5 9B writes 23 tokens a second and reads a 2,900-token prompt in 8 seconds. SDXL made a 1024 × 1024 picture in 86 seconds. Lightweight speech on its processor speaks and hears about 13 times faster than real time.
 
 **Not done**
 - On Windows the engines do not tell users apart: anyone signed in to a Windows server can open their pages.
-- No run on a real ARM64 computer.
+- No run on a real ARM64 computer with Linux, such as a Raspberry Pi 5.
 - A plugin's own screen does not open in the browser dashboard: the page's rules stop scripts written into it. The dashboard says so.
 - The Agent and the flow editor are not in the server's dashboard.
 - Two GPU kernels need more workgroup memory than the software graphics card has, so their tests fail on a computer with no real card.
-- The ARM64 release job has not run on GitHub yet.
 
 ## Update of 1 January 2027
 
