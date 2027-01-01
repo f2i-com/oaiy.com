@@ -105,7 +105,7 @@ fn worker(root: &Path, named: &str) -> Option<PathBuf> {
     }
     // The engines an installer carries (the engines write this path into the settings when they start; a studio
     // that was already running when this one started may not have).
-    #[cfg(feature = "gui")]
+    #[cfg(feature = "engines")]
     if let Some(dir) = crate::engines::bundled() {
         dirs.push(dir.to_path_buf());
     }

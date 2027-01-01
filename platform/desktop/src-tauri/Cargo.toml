@@ -28,12 +28,16 @@ gui = [
     "dep:tauri-plugin-single-instance",
     "dep:tauri-plugin-updater",
     "dep:reqwest13",
-    "dep:oaiy-studio",
+    "engines",
     "dep:tauri-build",
     "dep:webkit2gtk",
     "dep:gtk",
     "dep:webview2-com",
 ]
+# The engines (language models, pictures, speech ...) run by OAIY itself: `oaiy-studio`'s supervisor in this process, which
+# starts the engine programs beside it. The window has them, and so has the headless server a release carries
+# (`--features web,engines`); without them a server is told where a studio runs (`OAIY_ENGINES_UI`).
+engines = ["dep:oaiy-studio"]
 # The browser login of `oaiy-server` (design 4.7): the Argon2id password, the strength estimate and
 # the console. Enabled for the headless server and left off for the desktop, so the GUI carries the
 # guard and the credential store but none of the login.

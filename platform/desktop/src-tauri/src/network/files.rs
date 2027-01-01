@@ -381,7 +381,7 @@ async fn fetch_from(id: &super::identity::Identity, peer: &Peer, sha256: &str, s
 }
 
 /// The engines' downloads, getting model files from the computers this one uses first (the desktop's own engines).
-#[cfg(feature = "gui")]
+#[cfg(feature = "engines")]
 pub fn lend_to_engines(net: Network) {
     struct Lan {
         net: Network,
@@ -463,7 +463,7 @@ pub fn lend_to_engines(net: Network) {
 /// A worker's model as the engines' Playground lists it, from this desktop's catalogue entry for it: its route there
 /// below the worker's gateway (a language model's: the chat route, which [`lend_to_engines`]'s hook sends to the
 /// worker's chat).
-#[cfg(feature = "gui")]
+#[cfg(feature = "engines")]
 fn peer_model(e: &Value) -> Option<oaiy_studio::downloads::PeerModel> {
     let node = e["nodeId"].as_str()?.to_string();
     let kind = e["kind"].as_str()?.to_string();
@@ -483,7 +483,7 @@ fn peer_model(e: &Value) -> Option<oaiy_studio::downloads::PeerModel> {
 }
 
 /// The route the engines' Playground names a worker's language model's chats by.
-#[cfg(feature = "gui")]
+#[cfg(feature = "engines")]
 const CHAT_PATH: &str = "/v1/chat/completions";
 
 /// Pieces of an answer's body held for its reader at once: past them, the worker's stream waits for the reader.
@@ -491,7 +491,7 @@ const PIECES: usize = 8;
 
 /// An answer of this desktop's routes (a worker's, passed through) as a thread that is not the runtime's reads it (the
 /// engines'): its status, its type, the headers that say what its body is, and the body as it arrives.
-#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+#[cfg_attr(not(feature = "engines"), allow(dead_code))]
 pub(crate) struct Answer {
     pub status: u16,
     pub content_type: String,
@@ -527,7 +527,7 @@ impl std::io::Read for BodyReader {
 }
 
 /// `answer` for a reader on another thread ([`Answer`]): its body read on `rt` until it ends, or its reader is gone.
-#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+#[cfg_attr(not(feature = "engines"), allow(dead_code))]
 pub(crate) fn answer_of(rt: &tokio::runtime::Handle, answer: Response) -> Answer {
     use futures_util::StreamExt;
     let (parts, body) = answer.into_parts();

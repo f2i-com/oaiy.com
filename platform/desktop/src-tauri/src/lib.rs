@@ -268,11 +268,11 @@ pub mod companion;
 // above are tauri-free and shared by both binaries.
 #[cfg(feature = "gui")]
 mod embed;
-#[cfg(feature = "gui")]
-mod engines;
-#[cfg(feature = "gui")]
+#[cfg(feature = "engines")]
+pub mod engines;
+#[cfg(feature = "engines")]
 mod egpu;
-#[cfg(feature = "gui")]
+#[cfg(feature = "engines")]
 mod plugin_engines;
 #[cfg(feature = "gui")]
 mod migrate;

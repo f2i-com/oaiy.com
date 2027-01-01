@@ -277,7 +277,7 @@ impl PluginProcess {
                 .chain(bytes.iter().map(|b| format!("{b:02x}")))
                 .collect();
             env.insert("OAIY_PLUGIN_HTTP_TOKEN".into(), tok.clone());
-            #[cfg(feature = "gui")]
+            #[cfg(feature = "engines")]
             crate::engines::plugin_environment(manifest, &tok, &mut env)?;
             Some(tok)
         } else {

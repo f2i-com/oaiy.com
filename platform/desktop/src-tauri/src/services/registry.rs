@@ -536,14 +536,14 @@ fn bare_program_in(raw: &str, own: Vec<PathBuf>, bin: &Path, later: Vec<PathBuf>
     pick_program(program_in(raw, own), in_bin, program_in(raw, later))
 }
 
-/// The engines folder the installer carries, once the app has said where
-/// (`engines::set_bundled`). Only the app with its window has one: the
-/// headless server is no installer's, and has no `engines` module.
-#[cfg(feature = "gui")]
+/// The engines folder an installer or the headless server's archive carries,
+/// once the program has said where (`engines::set_bundled`). A build without
+/// the `engines` feature has none.
+#[cfg(feature = "engines")]
 fn installer_engines() -> Option<PathBuf> {
     crate::engines::bundled().map(Path::to_path_buf)
 }
-#[cfg(not(feature = "gui"))]
+#[cfg(not(feature = "engines"))]
 fn installer_engines() -> Option<PathBuf> {
     None
 }

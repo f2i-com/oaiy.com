@@ -1,5 +1,5 @@
 //! The engines (language models, pictures, video, speech, music, sound, 3D),
-//! run by OAIY Desktop itself: `oaiy-studio`'s supervisor, in this process (it
+//! run by OAIY itself, the desktop and the headless `oaiy-server` alike: `oaiy-studio`'s supervisor, in this process (it
 //! is std-only and runs on its own threads beside tokio), which starts
 //! `oaiy-llm-server` and `oaiy-media` as they are needed. Its gateway serves
 //! 8080 (the agent's models, Aokie's language-model fallback) and its control

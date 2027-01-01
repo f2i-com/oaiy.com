@@ -933,13 +933,13 @@ async fn engines_status() -> axum::response::Response {
 }
 
 /// The key the engines' gateway asks of a page at one of this computer's own names, where the engines are this
-/// desktop's own (`engines::gateway_key_if_hosted`); none on the headless server, whose engines are another program's.
+/// desktop's own (`engines::gateway_key_if_hosted`); none where they are another program's (`OAIY_ENGINES_UI`).
 fn engines_gateway_key() -> Option<&'static str> {
-    #[cfg(feature = "gui")]
+    #[cfg(feature = "engines")]
     {
         crate::engines::gateway_key_if_hosted()
     }
-    #[cfg(not(feature = "gui"))]
+    #[cfg(not(feature = "engines"))]
     {
         None
     }
@@ -1770,7 +1770,7 @@ fn this_process_loopback_pages() -> &'static LoopbackPages {
 /// Whether a page at `origin` is one of this computer's loopback addresses' that this build believes by its origin
 /// ([`LoopbackPages`]): the engines' gateway the desktop runs answers such a page without the key it gives the Agent too
 /// (`engines::host_pages`). A name under `localhost` (`http://oaiy.localhost`) is no loopback address, and is not one.
-#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+#[cfg_attr(not(feature = "engines"), allow(dead_code))]
 pub(crate) fn believed_loopback_page(origin: &str) -> bool {
     is_loopback_origin(origin) && this_process_loopback_pages().believes(origin)
 }
@@ -2224,10 +2224,10 @@ pub async fn serve(
     // Which modules (the phone, the calendar, the eGPU) a plugin provides: worked out now, then kept up to date.
     crate::modules::start(bridge.plugins.clone());
     // The eGPU's provider: what it says runs the card goes to the engines.
-    #[cfg(feature = "gui")]
+    #[cfg(feature = "engines")]
     crate::egpu::start(bridge.host.clone(), bridge.plugins.clone());
     // Verified schemaVersion 5 API & inference plugins: synced to embedded oaiy-studio.
-    #[cfg(feature = "gui")]
+    #[cfg(feature = "engines")]
     crate::plugin_engines::start(bridge.host.clone(), bridge.plugins.clone());
     // The setup wizard's record. Made now when there is none, so a desktop
     // already in use is recorded as set up before any window asks.
@@ -2303,7 +2303,7 @@ pub async fn serve(
     network.set_bridge(bridge_for_network.0, bridge_for_network.1);
     network.share();
     // (the engines' downloads get model files from the computers this one uses first)
-    #[cfg(feature = "gui")]
+    #[cfg(feature = "engines")]
     crate::network::files::lend_to_engines(network.clone());
     if !isolated {
         let started = network.clone();

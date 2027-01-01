@@ -38,10 +38,14 @@
 //! violation at once; `scripts/check-release.mjs` holds the unit to both).
 //!   OAIY_HF_TOKEN        HuggingFace token for this server's own gated
 //!                       downloads (not passed on to services)    [none]
-//!   OAIY_ENGINES_UI      the engines' control pages, when oaiy-studio runs beside
-//!                       this server (e.g. http://127.0.0.1:7860): /api/engines*,
-//!                       the AI gateway's engine provider and the control API's
-//!                       engine tools read and relay them          [none]
+//!   OAIY_ENGINES         the AI engines this server runs itself, from
+//!                       resources/engines beside it (a build with the `engines`
+//!                       feature, as the release's is): `launch`, `attach` (only
+//!                       use ones already running for this data folder) or `off`
+//!                                                 [launch; a debug build: attach]
+//!   OAIY_ENGINES_UI      the control pages of an oaiy-studio that runs beside this
+//!                       server instead (e.g. http://127.0.0.1:7860): this server
+//!                       then starts none of its own                [none]
 //!   OAIY_VOICE_GATEWAY   `off`: do not serve the voice gateway (17872), for a server
 //!                       tried beside the desktop, whose calls use it; a port
 //!                       number: serve it there instead (a stand-in phone's) [on]
@@ -514,6 +518,9 @@ async fn server_main() {
         },
     );
 
+    // The engines, before the plugins, which may use them (`engines::plugin_environment` waits for this).
+    start_engines(&data_dir, &models_dir, &downloads);
+
     // Plugins live under the data dir so relocating it takes them along; they
     // hold their own state and leaving it behind reads as data loss.
     let node_runtime = oaiy_desktop_lib::services::node_runtime::new_handle(data_dir.clone());
@@ -601,12 +608,6 @@ async fn server_main() {
         upstream: companion_upstream.clone(),
     });
 
-    // The engines, when a studio runs beside this server: the GUI finds or
-    // starts them itself (engines.rs); a headless server is told where they are.
-    if let Some(ui) = std::env::var("OAIY_ENGINES_UI").ok().map(|u| u.trim().trim_end_matches('/').to_string()).filter(|u| !u.is_empty()) {
-        http::set_engines_ui(&ui);
-    }
-
     // Newer releases: this server only REPORTS them (GET /api/update/status, and POST /api/update/check,
     // which reads the release feed when asked). It never downloads or replaces itself: see docs/UPDATES.md
     // for how to upgrade it by hand.
@@ -642,10 +643,45 @@ async fn server_main() {
     }
 }
 
+/// The engines: the ones `OAIY_ENGINES_UI` names, which another program runs, else this server's own, started on a thread
+/// of their own as the app does (launching them binds their ports, and the first start reads what the computer has).
+fn start_engines(data_dir: &std::path::Path, models_dir: &std::path::Path, downloads: &DownloadsHandle) {
+    if let Some(ui) = env_text("OAIY_ENGINES_UI").map(|u| u.trim().trim_end_matches('/').to_string()).filter(|u| !u.is_empty()) {
+        log::info!("engines: using the ones at {ui} (OAIY_ENGINES_UI)");
+        http::set_engines_ui(&ui);
+        return;
+    }
+    #[cfg(feature = "engines")]
+    {
+        use oaiy_desktop_lib::engines;
+        if let Some(beside) = std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf)) {
+            engines::set_bundled(beside.join("resources").join("engines"));
+        }
+        // (one token for every download, where this server was given one; else the one typed into the engines' own page)
+        if downloads.token().is_some() {
+            let read = downloads.clone();
+            engines::keep_hf_token(engines::HfToken {
+                read: Arc::new(move || read.token()),
+                keep: Arc::new(|_| Err("this server's token is OAIY_HF_TOKEN".into())),
+            });
+        }
+        let ready = engines::prepare_start(models_dir.to_path_buf());
+        let data_dir = data_dir.to_path_buf();
+        std::thread::spawn(move || {
+            if let Err(e) = engines::start(&data_dir) {
+                log::warn!("engines: {e}");
+            }
+            let _ = ready.send(());
+        });
+    }
+    #[cfg(not(feature = "engines"))]
+    let _ = (data_dir, models_dir, downloads);
+}
+
 /// Stop what this process started, in the order the app does on quit: the warm script host
 /// first (one Node child, which exits on a line), then the plugins (lighter to stop than
 /// model servers, and one holding hardware should get its graceful shutdown before anything
-/// slow runs), then the services.
+/// slow runs), then the engines, then the services.
 ///
 /// Every exit this server makes on purpose comes through here. On unix a plugin that ignores the
 /// close of its stdin (which is what ends one that follows the plugin contract when its server
@@ -664,6 +700,9 @@ async fn stop_children(registry: RegistryHandle, plugins: Option<Arc<PluginHost>
         }
         #[cfg(not(unix))]
         let _ = plugins;
+        // (the language model's server holds a graphics card's memory, and would outlive this process on unix)
+        #[cfg(feature = "engines")]
+        let _ = oaiy_desktop_lib::engines::stop();
     })
     .await;
     // Recover from a poisoned mutex: stopping services on exit matters more
