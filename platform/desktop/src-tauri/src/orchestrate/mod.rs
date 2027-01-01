@@ -149,6 +149,13 @@ impl Inner {
     fn spent_by(&self, session: &str) -> money::Spent {
         self.runs.values().fold(money::Spent::default(), |sum, run| sum.and(run.spent_by(Some(session))))
     }
+    /// Whether `session` may open one more.
+    fn room_for_a_run(&self, session: &Session) -> Answer<()> {
+        if self.runs.values().filter(|r| r.session == session.id).count() >= MAX_RUNS_EACH {
+            return Err(Refusal::conflict("too_many_runs", format!("a session opens at most {MAX_RUNS_EACH} runs")));
+        }
+        Ok(())
+    }
     /// Whether `run` still counts towards what an app that is let in may spend: forgotten, its cost would be too.
     fn is_counted(&self, run: &run::Run) -> bool {
         let now = now_ms();
@@ -166,6 +173,8 @@ pub(crate) struct Core {
     /// Where it is kept; `None` keeps it in memory alone (the tests').
     dir: Option<PathBuf>,
     lanes: lanes::Lanes,
+    /// Held while a plain call is taken in: one at a time, so that two of one name do not end up in two runs.
+    plain: Mutex<()>,
     /// Said whenever a decision changes: what a caller that waits listens for.
     changed: Notify,
     /// The hold on the folder, for as long as this lives.
@@ -244,7 +253,7 @@ impl Core {
     }
 
     fn with(inner: Inner, dir: Option<PathBuf>) -> Arc<Core> {
-        Arc::new(Core { inner: Mutex::new(inner), dir, lanes: lanes::Lanes::default(), changed: Notify::new(), holds: std::sync::OnceLock::new() })
+        Arc::new(Core { inner: Mutex::new(inner), dir, lanes: lanes::Lanes::default(), plain: Mutex::default(), changed: Notify::new(), holds: std::sync::OnceLock::new() })
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {

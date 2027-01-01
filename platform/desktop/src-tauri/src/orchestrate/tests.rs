@@ -1539,6 +1539,46 @@ async fn a_program_that_speaks_openais_chat_is_answered_by_the_agents_model_with
     assert_eq!((session["spentUsd"].as_f64(), session["runs"].as_array().map(Vec::len)), (Some(0.00012), Some(0)), "{session}");
 }
 
+/// Such a program knows nothing of runs: where one is full, its calls go on in another, each still answered once under its
+/// name, and all of them within the one limit.
+#[tokio::test]
+async fn plain_calls_go_on_past_what_one_run_holds_and_their_limit_goes_with_them() {
+    let w = world().await;
+    w.cloud.answers(|_| says(HOSTED, "Hello there."));
+    // (what 5,000 calls cost, and one more)
+    let app = w.duel(0.6004).await;
+    let says_hi = |key: &str| {
+        let body = json!({ "model": "blue", "messages": [{ "role": "user", "content": "Hi" }], "max_tokens": 50 });
+        let request = Request::post("/api/orchestration/v1/chat/completions").header("authorization", format!("Bearer {}", app.token)).header("origin", PAGE).header("idempotency-key", key);
+        let (request, router) = (request.body(Body::from(body.to_string())).unwrap(), w.app.clone());
+        async move {
+            let r = router.oneshot(request).await.unwrap();
+            (r.status().as_u16(), serde_json::from_slice::<Value>(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap())
+        }
+    };
+    assert_eq!(says_hi("first").await.0, 200);
+    {
+        let mut inner = w.core.lock();
+        let run = inner.runs.values_mut().next().unwrap();
+        for n in 1..work::MAX_DECISIONS {
+            let mut one = run.decisions[0].clone();
+            one.request = format!("k{n}");
+            run.decisions.push(one);
+        }
+    }
+    let (status, said) = says_hi("next").await;
+    assert_eq!((status, said["choices"][0]["message"]["content"].as_str()), (200, Some("Hello there.")), "{said}");
+    for known in ["first", "next", "k7"] {
+        assert_eq!(says_hi(known).await.0, 200, "{known}");
+    }
+    assert_eq!(w.cloud.count(), 2, "what was answered is not asked again, whichever run has it");
+    assert_eq!(w.core.lock().runs.len(), 2);
+    let (status, said) = says_hi("over").await;
+    assert_eq!((status, code(&said), w.cloud.count()), (402, "over_budget", 2), "{said}");
+    let (_, session) = app.call("GET", "/session", Value::Null).await;
+    assert_eq!((session["spentUsd"].as_f64(), &session["runs"]), (Some(0.60012), &json!([])), "{session}");
+}
+
 /// Whatever is wrong with what an app sends, it is told in the same form, with a code to go by.
 #[tokio::test]
 async fn what_cannot_be_read_is_refused_with_a_code() {

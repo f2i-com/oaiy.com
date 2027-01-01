@@ -15,7 +15,7 @@ use super::decision::{in_time, messages, Question, MAX_ASKED, MAX_OUTPUT_TOKENS}
 use super::pictures::{url_of, urls_of, Shown, MAX_SHOWN};
 use super::routing::Work;
 use super::run::{shown_binding, to_app, Agent, Record, Run, Standing, Status, CHAT_STEP, SCHEMA_VERSION};
-use super::{is_name, money, new_id, now_ms, sha256, usd, Answer, Core, Inner, Refusal, Session, MAX_RUNS_EACH};
+use super::{is_name, money, new_id, now_ms, sha256, usd, Answer, Core, Inner, Refusal, Session};
 use crate::ai::AiState;
 
 /// How long a model may take for an answer, and for pictures, in seconds. Waiting for a turn is not counted.
@@ -35,7 +35,7 @@ const MAX_INSTRUCTIONS: usize = 16_000;
 const MAX_PROMPT: usize = 32_000;
 pub(super) const MAX_PICTURES: u32 = 4;
 /// The decisions one run may hold: what an app that never stops asking comes to.
-const MAX_DECISIONS: usize = 5_000;
+pub(super) const MAX_DECISIONS: usize = 5_000;
 /// The most questions of one session under way at once, those waiting for their turn among them; and the most the pictures
 /// of all that wait may take of the memory.
 const MAX_UNDER_WAY: usize = 64;
@@ -103,9 +103,7 @@ impl Core {
             return Ok(opened(run));
         }
         self.live(&inner, &session.id)?;
-        if inner.runs.values().filter(|r| r.session == session.id).count() >= MAX_RUNS_EACH {
-            return Err(Refusal::conflict("too_many_runs", format!("a session opens at most {MAX_RUNS_EACH} runs")));
-        }
+        inner.room_for_a_run(session)?;
         let id = new_id("run_");
         let record = Record::Opened {
             run: id.clone(), open_id: body.request_id, session: session.id.clone(), app: session.app.id.clone(),
@@ -259,12 +257,18 @@ impl Core {
         self.send(ai, &mut inner, session, id, &agent, binding, what, asked)
     }
 
-    /// The run a session's plain calls are kept (and paid for) under, those of a program that speaks OpenAI's.
-    fn plain_run(&self, session: &Session) -> Answer<String> {
+    /// The run that the plain call named `request` is kept (and paid for) under, a call of a program that speaks OpenAI's: the
+    /// one that has it, or one with room. The program knows nothing of runs, so a full one is followed by another.
+    fn plain_run(&self, session: &Session, request: &str) -> Answer<String> {
         let mut inner = self.lock();
         self.live(&inner, &session.id)?;
-        if let Some(run) = inner.runs.values().find(|r| r.session == session.id && r.open_id == CHAT_STEP) {
+        let plain = || inner.runs.values().filter(|r| r.session == session.id && r.open_id == CHAT_STEP);
+        if let Some(run) = plain().find(|r| r.decision(request).is_some()).or_else(|| plain().find(|r| r.decisions.len() < MAX_DECISIONS)) {
             return Ok(run.id.clone());
+        }
+        // (the first is there for every session, however many runs it opened)
+        if plain().next().is_some() {
+            inner.room_for_a_run(session)?;
         }
         let id = new_id("run_");
         let record = Record::Opened {
@@ -273,6 +277,7 @@ impl Core {
         };
         let run = Run::open_new(record, self.run_path(&id)).map_err(Refusal::not_kept)?;
         inner.runs.insert(id.clone(), run);
+        self.prune(&mut inner);
         Ok(id)
     }
 
@@ -308,7 +313,8 @@ impl Core {
             ..Agent::default()
         };
         let hash = sha256(json!([agent, messages, output, settings]).to_string());
-        let id = self.plain_run(session)?;
+        let _one = self.plain.lock().unwrap_or_else(|e| e.into_inner());
+        let id = self.plain_run(session, request)?;
         let Some(attempt) = self.next_attempt(session, &id, request, &hash)? else { return Ok(id) };
         let given: Vec<String> = urls_of(&messages).map(str::to_string).collect();
         let shown = self.shown(session, &id, &given)?;
@@ -318,10 +324,8 @@ impl Core {
         }
         let mut inner = self.lock();
         self.live(&inner, &session.id)?;
-        // (asked twice at once: the first is the one)
-        if self.run_of(&inner, session, &id, false)?.knows(request, &hash, attempt)? {
-            return Ok(id);
-        }
+        // (one that is over takes nothing more)
+        self.run_of(&inner, session, &id, false)?.knows(request, &hash, attempt)?;
         let asked = Asked {
             request: request.to_string(), attempt, step: format!("{CHAT_STEP}{request}"), state_version: 0, hash, private: Vec::new(), events: Vec::new(),
             told: None, seconds: MAX_SECONDS, waits: Some(HELD_OPEN_SECONDS),
@@ -350,7 +354,8 @@ impl Core {
             },
             timeout_seconds: None, queue_seconds: Some(HELD_OPEN_SECONDS),
         };
-        let id = self.plain_run(session)?;
+        let _one = self.plain.lock().unwrap_or_else(|e| e.into_inner());
+        let id = self.plain_run(session, request)?;
         match self.next_attempt(session, &id, request, &body.hash())? {
             Some(attempt) => self.make(ai, session, &id, body, attempt).map(|()| id),
             None => Ok(id),
@@ -361,7 +366,8 @@ impl Core {
     #[allow(clippy::too_many_arguments)]
     fn send(self: &Arc<Self>, ai: &AiState, inner: &mut Inner, session: &Session, id: &str, agent: &Agent, binding: &Binding, what: What, asked: Asked) -> Answer<()> {
         let run = inner.runs.get(id).ok_or_else(|| Refusal::missing("run"))?;
-        if run.decisions.len() >= MAX_DECISIONS {
+        // (one that is asked again takes its own place)
+        if run.decisions.len() >= MAX_DECISIONS && run.decision(&asked.request).is_none() {
             return Err(Refusal::conflict("run_full", format!("a run holds at most {MAX_DECISIONS} questions")));
         }
         let over_ms = run.deadline_ms.min(session.expires_ms);

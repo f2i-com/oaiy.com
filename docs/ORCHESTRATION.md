@@ -371,7 +371,8 @@ agents:
 
 Each is held open until it is done, and waits ten minutes at most for its turn. It is counted, limited and stopped like the
 rest. Send an `Idempotency-Key`: a call whose answer was lost is then answered again, not done again. One without it is taken back
-when its caller hangs up, unless it had left for a model that is paid for.
+when its caller hangs up, unless it had left for a model that is paid for. OAIY keeps these calls under runs of its own making, 5,000 to
+each, which count towards the session's 100 and share its limit.
 
 ## What is kept, and what is private
 
@@ -397,7 +398,7 @@ a paired app or the Agent.
 | `stale_state`, `step_version`, `being_decided`, `already_committed`, `not_decided` | 409 | It does not fit where the run stands |
 | `request_reused`, `event_changed`, `event_not_for_agent` | 409 | It contradicts what was said before |
 | `not_retried`, `reconcile_first` | 409 | This `attempt` is not the next one, or the last one's cost is not known yet |
-| `run_over`, `run_full`, `too_many_runs` | 409 | The run has ended or holds its 5,000 questions, or the session its 100 runs |
+| `run_over`, `run_full`, `too_many_runs` | 409 | The run has ended or holds its 5,000 questions, or the session its 100 runs (plain calls go on in another run) |
 | `run_open` | 409 | For the owner: a run cannot be deleted while its app is let in |
 | `rate_limited`, `too_many_at_once` | 429 | Too many apps are asking to be let in, or too many jobs are under way |
 | `not_kept` | 500 | OAIY could not write its record. Nothing was sent, unless `settlement` is `uncertain` |
