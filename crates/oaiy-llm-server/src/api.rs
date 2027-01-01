@@ -34,6 +34,7 @@ use crate::dsv41::vision;
 use oaiy_engine::json::Json;
 
 use crate::engines::job::{Event, Finish, Job, JobImage, Sampling};
+use crate::models::Refused;
 use oaiy_engine::http::{respond, Refusal, Request, Stream};
 
 pub mod live;
@@ -131,6 +132,16 @@ struct ApiError {
     status: u16,
     message: String,
     code: &'static str,
+}
+
+impl From<Refused> for ApiError {
+    fn from(why: Refused) -> Self {
+        match why {
+            Refused::Busy(message) => ApiError { status: 503, message, code: "busy" },
+            Refused::Failed(message) => ApiError { status: 400, message, code: "model_not_found" },
+            Refused::Gone => closed(io::ErrorKind::ConnectionAborted.into()),
+        }
+    }
 }
 
 fn bad(message: impl Into<String>) -> ApiError {
@@ -466,13 +477,9 @@ impl Server {
     fn active(&self, body: &Json) -> Result<crate::models::Active, ApiError> {
         let want = body.get("model").and_then(Json::as_str).filter(|s| !s.is_empty());
         if self.models.on_call() {
-            return Err(ApiError { status: 503, message: crate::models::ON_CALL.into(), code: "busy" });
+            return Err(Refused::Busy(crate::models::ON_CALL.into()).into());
         }
-        self.models.activate(want).map_err(|message| ApiError {
-            status: 400,
-            message,
-            code: "model_not_found",
-        })
+        Ok(self.models.activate(want)?)
     }
 
     fn parse_body(req: &Request) -> Result<Json, ApiError> {

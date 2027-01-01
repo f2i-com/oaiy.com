@@ -783,11 +783,24 @@ impl Drop for OnCall {
     }
 }
 
-/// Why no live conversation began.
-#[derive(Debug)]
-pub enum NoCall {
+/// Why a model is not to be had.
+#[derive(Debug, PartialEq)]
+pub enum Refused {
+    /// It does something else for now: asked again later, it is.
     Busy(String),
     Failed(String),
+    /// Whoever asked has gone meanwhile.
+    Gone,
+}
+
+impl Refused {
+    /// In words, for whoever is told nothing else.
+    pub fn said(self) -> String {
+        match self {
+            Refused::Busy(why) | Refused::Failed(why) => why,
+            Refused::Gone => "nobody waits for it any more".into(),
+        }
+    }
 }
 
 impl Models {
@@ -931,8 +944,8 @@ impl Models {
     /// Already running: this is a lock and three clones. Otherwise the current
     /// engine is shut down and joined *before* the replacement loads, so the two
     /// models are never resident together.
-    pub fn activate(&self, want: Option<&str>) -> std::result::Result<Active, String> {
-        if let Some(want)=want {if !self.specs.iter().any(|s|s.name==want){return Err(format!("no configured model called {want}"));}}
+    pub fn activate(&self, want: Option<&str>) -> std::result::Result<Active, Refused> {
+        if let Some(want)=want {if !self.specs.iter().any(|s|s.name==want){return Err(Refused::Failed(format!("no configured model called {want}")));}}
         // During image work all chat turns stay on the controller. The media
         // supervisor clears this route after its worker has released memory.
         let target = || self.image_route.lock().unwrap_or_else(|p|p.into_inner()).clone().or(want.map(str::to_owned));
@@ -950,18 +963,29 @@ impl Models {
     }
 
     /// `want` made the running model as [`Self::activate`] does, for a live conversation: until the [`OnCall`] is
-    /// dropped it is not switched for another. One at a time, and none while pictures are being made.
-    pub fn begin_call(&self, want: Option<&str>) -> std::result::Result<(Active, OnCall), NoCall> {
+    /// dropped it is not switched for another. One at a time, and none while pictures are being made. `here`: whether
+    /// whoever asked still waits for it.
+    pub fn begin_call(&self, want: Option<&str>, here: &dyn Fn() -> bool) -> std::result::Result<(Active, OnCall), Refused> {
         // (under the lock a switch is made under: none goes on, and the next one sees that there is a call)
         let _switching = self.switch.lock().unwrap_or_else(|p| p.into_inner());
+        // (the switch before this one can take a minute, and a caller is not kept that long: what answers them instead
+        // has the model that was just loaded for it, and it is not taken away again for a call nobody holds)
+        if !here() {
+            return Err(Refused::Gone);
+        }
         if self.image_route.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
-            return Err(NoCall::Busy("the model is making pictures or video".into()));
+            return Err(Refused::Busy("the model is making pictures or video".into()));
         }
-        if self.on_call.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            return Err(NoCall::Busy(ON_CALL.into()));
+        if self.on_call() {
+            return Err(Refused::Busy(ON_CALL.into()));
         }
-        let on = OnCall(Arc::clone(&self.on_call));
-        self.switch_to(want).map(|a| (a, on)).map_err(NoCall::Failed)
+        // (there is a call once the model is there for it: a chat that comes while it loads waits, as for any switch)
+        let active = self.switch_to(want).map_err(Refused::Failed)?;
+        if !here() {
+            return Err(Refused::Gone);
+        }
+        self.on_call.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok((active, OnCall(Arc::clone(&self.on_call))))
     }
 
     /// Whether the model `name` hears and speaks itself: the files it does so with are beside it.
@@ -976,7 +1000,7 @@ impl Models {
         // Only publish the route after a successful unload-and-load handoff, no other switch between the two (a
         // switch reads the route under this lock).
         let _switching = self.switch.lock().unwrap_or_else(|p| p.into_inner());
-        drop(self.activate_inner(Some(&cfg.controller_name))?);
+        drop(self.activate_inner(Some(&cfg.controller_name)).map_err(Refused::said)?);
         *self.image_route.lock().unwrap_or_else(|p|p.into_inner())=Some(cfg.controller_name.clone());
         Ok(())
     }
@@ -984,11 +1008,11 @@ impl Models {
     pub fn release_images(&self) { *self.image_route.lock().unwrap_or_else(|p|p.into_inner())=None; }
 
     /// [`Self::activate`]'s switch, `switch` held: none while the model is on a call.
-    fn activate_inner(&self, want: Option<&str>) -> std::result::Result<Active, String> {
+    fn activate_inner(&self, want: Option<&str>) -> std::result::Result<Active, Refused> {
         if self.on_call() {
-            return Err(ON_CALL.into());
+            return Err(Refused::Busy(ON_CALL.into()));
         }
-        self.switch_to(want)
+        self.switch_to(want).map_err(Refused::Failed)
     }
 
     fn switch_to(&self, want: Option<&str>) -> std::result::Result<Active, String> {
@@ -2831,8 +2855,64 @@ fn startup_warm_profile(usage: Option<&Path>, tool_experts: bool) -> Option<(&Pa
 }
 
 #[cfg(test)]
+impl Models {
+    /// `loaded` is the running model, which hears and speaks, `other` is configured beside it, and there is nothing to
+    /// load it from. What is asked of the running one goes to `jobs`.
+    pub(crate) fn holding(loaded: &str, other: &str, jobs: Sender<Job>) -> Models {
+        let opts = Options { model: "no-such/model.gguf".into(), name: loaded.into(), extra_models: vec![(other.into(), "no-such/other.gguf".into())], ..Options::default() };
+        let models = Models::new(opts, true).unwrap();
+        let cfg = api::Config {
+            model_name: loaded.into(), api_key: None, max_seq: 4096, thinking: false, effort: 25, max_tokens: 64, temperature: 0.0, top_p: 1.0, repeat_penalty: 1.0,
+            vision: None, qwen_vision: None, minicpmv: None, gemma_vision: None, glm_vision: None, inkling_vision: None, unlimited_svg_vision: None,
+            image_token_id: None, speech: true, local_images: false,
+        };
+        let flavour = Flavour::Chatml(Arc::new(crate::omni::tokens::tiny().0), None);
+        *models.live.lock().unwrap() = Some(Live { name: loaded.into(), jobs, thread: std::thread::spawn(|| ()), cfg: Arc::new(cfg), flavour: Arc::new(flavour) });
+        models
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chat that waited for a switch finds a call begun when its turn comes: it is told to come back, and not that there
+    /// is no such model (which it would not ask again for).
+    #[test]
+    fn a_chat_that_waited_while_a_call_began_is_told_the_model_is_busy() {
+        let models = Arc::new(Models::holding("minicpm-o", "qwen", std::sync::mpsc::channel().0));
+        let switching = models.switch.lock().unwrap();
+        let chat = std::thread::spawn({
+            let models = Arc::clone(&models);
+            move || models.activate(Some("qwen")).map(|_| ())
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        models.on_call.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(switching);
+        assert_eq!(chat.join().unwrap(), Err(Refused::Busy(ON_CALL.into())));
+        assert_eq!(models.activate(Some("nobody")).map(|_| ()).unwrap_err(), Refused::Failed("no configured model called nobody".into()));
+    }
+
+    /// The model stays as it is for a caller who has been answered by something else since, and a call that could not begin
+    /// is none.
+    #[test]
+    fn a_call_nobody_waits_for_changes_no_model() {
+        let models = Models::holding("qwen", "minicpm-o", std::sync::mpsc::channel().0);
+        assert!(matches!(models.begin_call(Some("minicpm-o"), &|| false), Err(Refused::Gone)));
+        assert_eq!((models.loaded().as_deref(), models.on_call()), (Some("qwen"), false));
+        // (they left while it was made ready)
+        let looked = std::cell::Cell::new(0);
+        let here = || looked.replace(looked.get() + 1) == 0;
+        assert!(matches!(models.begin_call(Some("qwen"), &here), Err(Refused::Gone)) && !models.on_call());
+        // One who waits has the model alone until it is over.
+        let (_, call) = models.begin_call(Some("qwen"), &|| true).unwrap();
+        assert!(matches!(models.begin_call(Some("qwen"), &|| true), Err(Refused::Busy(why)) if why == ON_CALL));
+        assert!(models.on_call());
+        drop(call);
+        assert!(!models.on_call());
+        // One whose model does not load is no call either.
+        assert!(matches!(models.begin_call(Some("minicpm-o"), &|| true), Err(Refused::Failed(_))) && !models.on_call());
+    }
 
     /// GLM's three efforts as the words land on the 1-100 scale: "low" (50) and the Agent's brief thinking (25) are
     /// Low, "medium" and "high" (75) High, "max" (100) Max.

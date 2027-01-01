@@ -16,7 +16,7 @@
 //! There is one at a time, and the model answers nothing else while there is.
 
 use super::*;
-use crate::omni::live::{Given, Live, Told, Write, ABANDONED};
+use crate::omni::live::{Given, Holds, Live, Told, Write, ABANDONED};
 use crate::omni::session::{Brief, Did, Unit, Writing, UNIT_SAMPLES};
 use crate::omni::speech::Other;
 
@@ -148,6 +148,21 @@ fn unit(body: &Json) -> Result<Unit, ApiError> {
     Ok(Unit { pcm, results, notes: strings(body, "notes")?, say: strings(body, "say")?, hush: body.get("hush").and_then(Json::as_bool) == Some(true) })
 }
 
+/// Waits until the conversation has begun, its instructions read: not for ever, and no longer than its client is `here`.
+fn opened(tells: &mpsc::Receiver<Told>, model: &str, here: &dyn Fn() -> bool) -> Result<(), ApiError> {
+    let until = Instant::now() + OPENS_WITHIN;
+    loop {
+        match tells.recv_timeout(LOOKS) {
+            Ok(Told::Failed(message)) => return Err(bad(message)),
+            Ok(_) => return Ok(()),
+            Err(RecvTimeoutError::Timeout) if !here() => return Err(closed(io::ErrorKind::ConnectionAborted.into())),
+            Err(RecvTimeoutError::Timeout) if Instant::now() < until => {}
+            Err(RecvTimeoutError::Timeout) => return Err(ApiError { status: 503, message: format!("{model} is busy with something else"), code: "busy" }),
+            Err(RecvTimeoutError::Disconnected) => return Err(ApiError { status: 500, message: "the model failed as it read the instructions".into(), code: "server_error" }),
+        }
+    }
+}
+
 /// What came of the conversation, as the client is told.
 fn event(told: Told) -> Json {
     let kind = |t: &str| ("type", Json::str(t));
@@ -189,23 +204,21 @@ impl Server {
         let body = Self::parse_body(req)?;
         let (brief, voice) = (brief(&body)?, voice(&body)?);
         let want = body.get("model").and_then(Json::as_str).filter(|s| !s.is_empty());
-        let (a, holds) = self.models.begin_call(want).map_err(|e| match e {
-            crate::models::NoCall::Busy(message) => ApiError { status: 503, message, code: "busy" },
-            crate::models::NoCall::Failed(message) => ApiError { status: 400, message, code: "model_not_found" },
-        })?;
+        let (a, on_call) = self.models.begin_call(want, &|| client_alive(w))?;
         if !a.cfg.speech {
             return Err(ApiError { status: 400, message: format!("{} neither hears nor speaks: choose a model that does (MiniCPM-o)", a.cfg.model_name), code: "no_speech" });
         }
         let (seconds, rx) = mpsc::channel();
         let (told, tells) = mpsc::channel();
         let (events, _) = mpsc::channel();
-        let job = Job { live: Some(Box::new(Live { brief, voice, seconds: rx, told, holds: Box::new(holds) }.into())), ..Job::none(events) };
-        a.jobs.send(job).map_err(|_| ApiError { status: 503, message: "the model worker has stopped".into(), code: "unavailable" })?;
-        match tells.recv_timeout(OPENS_WITHIN) {
-            Ok(Told::Failed(message)) => return Err(bad(message)),
-            Ok(_) => {}
-            Err(RecvTimeoutError::Timeout) => return Err(ApiError { status: 503, message: format!("{} is busy with something else", a.cfg.model_name), code: "busy" }),
-            Err(RecvTimeoutError::Disconnected) => return Err(ApiError { status: 500, message: "the model failed as it read the instructions".into(), code: "server_error" }),
+        let holds = Holds::new(on_call);
+        let job = Job { live: Some(Box::new(Live { brief, voice, seconds: rx, told, holds: holds.clone() }.into())), ..Job::none(events) };
+        let begun = a.jobs.send(job).map_err(|_| ApiError { status: 503, message: "the model worker has stopped".into(), code: "unavailable" }).and_then(|()| opened(&tells, &a.cfg.model_name, &|| client_alive(w)));
+        if let Err(e) = begun {
+            // (it may still wait for its turn behind a long reply, and the caller is answered by something else
+            // meanwhile, which this model may be asked for too: there is no call from now on)
+            drop(holds.take());
+            return Err(e);
         }
         let id = random_id("omni-");
         self.talks.begin(id.clone(), seconds);
@@ -273,6 +286,38 @@ mod tests {
 
     fn json(s: &str) -> Json {
         Json::parse(s.as_bytes()).unwrap()
+    }
+
+    /// The phone rings while the model writes a long reply, and the desktop has the caller answered by something else
+    /// after a few seconds. That asks this same model, and is not told that it is on a call: there is none.
+    #[test]
+    fn a_caller_who_no_longer_waits_leaves_the_model_to_everyone_else() {
+        // (nothing takes the jobs: the engine is at its reply)
+        let (jobs, queue) = mpsc::channel();
+        let models = Arc::new(crate::models::Models::holding("minicpm-o", "qwen", jobs));
+        let images = Arc::new(crate::media::Images::new(Arc::clone(&models)));
+        let server = Arc::new(Server { images, models, api_key: None, local_images: false, incognito: false, ctx: 0, loopback: true, talks: Default::default() });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut w, _) = listener.accept().unwrap();
+        let waiting = std::thread::spawn({
+            let server = Arc::clone(&server);
+            move || {
+                let begin = Request::new("POST", "/v1/omni/sessions", Vec::new(), br#"{"model":"minicpm-o","instructions":"Be kind."}"#.to_vec());
+                server.handle(&begin, &mut w).unwrap()
+            }
+        });
+        let mut job: Job = queue.recv_timeout(Duration::from_secs(5)).expect("it is asked of the engine");
+        // While the call waits to begin, a chat is told to come back.
+        let chat = || server.active(&json("{}")).map(|_| ()).map_err(|e| (e.status, e.code));
+        assert_eq!(chat(), Err((503, "busy")));
+        let asked = Instant::now();
+        drop(client);
+        assert!(!waiting.join().unwrap(), "nobody is there to be told anything");
+        assert!(asked.elapsed() < Duration::from_secs(5), "{:?}", asked.elapsed());
+        assert_eq!(chat(), Ok(()));
+        // The engine, free at last, passes it over.
+        assert!(job.live.take().unwrap().into_inner().unwrap().holds.take().is_none());
     }
 
     #[test]

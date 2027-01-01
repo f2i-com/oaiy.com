@@ -91,9 +91,12 @@ impl QwenEngine {
 
     /// `live` from its first second to its last. Nothing of it is kept, on the disk or in memory.
     pub(super) fn converse(&mut self, mut live: Live) {
+        // (nobody waits for it any more: it leaves the chats' cache as it is)
+        let Some(holds) = live.holds.take() else { return };
         self.forget_state();
         let QwenEngine { model, kv, speech, .. } = self;
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _holds = holds;
             let Some(speech) = speech else {
                 let _ = live.told.send(Told::Failed("this model neither hears nor speaks".into()));
                 return;
@@ -138,7 +141,7 @@ mod tests {
     use super::*;
     use crate::engines::job::{Event, Job};
     use crate::omni::sampling::Drawn;
-    use crate::omni::live::{Given, Write};
+    use crate::omni::live::{Given, Holds, Write};
     use crate::omni::session::{Brief, Did, Senses, Unit, Writing};
     use crate::omni::speech::Other;
     use crate::omni::tokens::tiny;
@@ -186,7 +189,7 @@ mod tests {
     fn call(jobs: &Sender<Job>) -> (Sender<Given>, Receiver<Told>, Arc<AtomicBool>) {
         let ((seconds, rx), (told, tells), free) = (channel(), channel(), Arc::new(AtomicBool::new(false)));
         let brief = Brief { task: "Be kind.".into(), tools: Vec::new(), drawn: Drawn::default(), speak_over: 0.3, seed: 1 };
-        let live = Live { brief, voice: None, seconds: rx, told, holds: Box::new(Free(free.clone())) };
+        let live = Live { brief, voice: None, seconds: rx, told, holds: Holds::new(Free(free.clone())) };
         jobs.send(Job { live: Some(Box::new(live.into())), ..Job::none(channel().0) }).unwrap();
         (seconds, tells, free)
     }
@@ -275,6 +278,28 @@ mod tests {
         engine.join().unwrap();
     }
 
+    /// A call waits behind a long reply, and its caller is answered by something else meanwhile: it is not begun when its
+    /// turn comes, and the next chat finds the cache as the last one left it.
+    #[test]
+    fn a_call_taken_back_before_its_turn_is_passed_over() {
+        let (jobs, engine) = engine(true);
+        let cached = |events: &[Event]| events.iter().find_map(|e| if let Event::Prefilled { cached } = e { Some(*cached) } else { None });
+        assert!(answered(&chat(&jobs)));
+        let again = cached(&chat(&jobs));
+        assert!(again.is_some_and(|n| n > 0), "{again:?}");
+        let ((_seconds, rx), (told, tells), free) = (channel(), channel(), Arc::new(AtomicBool::new(false)));
+        let brief = Brief { task: "Be kind.".into(), tools: Vec::new(), drawn: Drawn::default(), speak_over: 0.3, seed: 1 };
+        let holds = Holds::new(Free(free.clone()));
+        let live = Live { brief, voice: None, seconds: rx, told, holds: holds.clone() };
+        drop(holds.take());
+        assert!(free.load(Ordering::SeqCst), "the model is free from then on");
+        jobs.send(Job { live: Some(Box::new(live.into())), ..Job::none(channel().0) }).unwrap();
+        assert_eq!(cached(&chat(&jobs)), again);
+        assert!(tells.try_recv().is_err(), "it did not begin");
+        drop(jobs);
+        engine.join().unwrap();
+    }
+
     #[test]
     fn a_call_that_fails_is_over_and_the_engine_goes_on() {
         let (jobs, engine) = engine(true);
@@ -351,7 +376,7 @@ mod tests {
         let ((seconds, given), (told, tells)) = (channel(), channel());
         let tools = crate::omni::wire::declared(tools.as_array().unwrap()).unwrap();
         let brief = Brief { task: task.into(), tools, drawn: Drawn::default(), speak_over: 0.3, seed: 1 };
-        jobs.send(Job { live: Some(Box::new(Live { brief, voice: None, seconds: given, told, holds: Box::new(()) }.into())), ..Job::none(channel().0) }).unwrap();
+        jobs.send(Job { live: Some(Box::new(Live { brief, voice: None, seconds: given, told, holds: Holds::new(()) }.into())), ..Job::none(channel().0) }).unwrap();
         let began = std::time::Instant::now();
         match tells.recv().unwrap() {
             Told::Opened => eprintln!("its instructions read in {:.1} s", began.elapsed().as_secs_f64()),

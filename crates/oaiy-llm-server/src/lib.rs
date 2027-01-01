@@ -460,7 +460,7 @@ pub fn start_listening(mut o: Options, listening: impl FnOnce(SocketAddr)) -> oa
     // start-up failure and not a 400 an hour later.
     let active = models
         .activate(start_model.as_deref())
-        .map_err(|e| oaiy_engine::Error::Arg(e))?;
+        .map_err(|e| oaiy_engine::Error::Arg(e.said()))?;
     log(format!(
         "{default_name} loaded in {:.1}s ({} token context)",
         t.elapsed().as_secs_f64(),

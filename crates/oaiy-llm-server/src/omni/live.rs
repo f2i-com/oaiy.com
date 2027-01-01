@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokenizer::Tokenizer;
@@ -25,8 +26,24 @@ pub struct Live {
     pub seconds: Receiver<Given>,
     /// What comes of it. Nobody there to be told, it is over.
     pub told: Sender<Told>,
-    /// Let go of when the conversation is over: what keeps the model from being asked anything else meanwhile.
-    pub holds: Box<dyn Send>,
+    /// What keeps the model from being asked anything else meanwhile.
+    pub holds: Holds,
+}
+
+/// What keeps the model for a conversation, let go of when that is over. The engine takes it as the conversation's turn
+/// comes; whoever asked for it takes it back where they wait no longer, and it is then passed over.
+#[derive(Clone)]
+pub struct Holds(Arc<Mutex<Option<Box<dyn Send>>>>);
+
+impl Holds {
+    pub fn new(what: impl Send + 'static) -> Self {
+        Holds(Arc::new(Mutex::new(Some(Box::new(what)))))
+    }
+
+    /// Given once: to the one who asks first.
+    pub fn take(&self) -> Option<Box<dyn Send>> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
 }
 
 /// What a conversation is given.
@@ -61,7 +78,7 @@ pub trait Speech: Send {
 
 /// `live` held to its end: until its client lets go of it, or leaves it for [`ABANDONED`].
 pub fn hold(live: Live, tok: &Tokenizer, words: &mut dyn Words, senses: &mut dyn Senses) {
-    let Live { brief, seconds, told, holds: _holds, voice: _ } = live;
+    let Live { brief, seconds, told, holds: _, voice: _ } = live;
     let failed = |e: String| {
         let _ = told.send(Told::Failed(e));
     };

@@ -70,7 +70,8 @@ How the desktop and the page share such a call is in [Phone calls](CALLS.md#a-mo
 ## For programs: `/v1/omni/sessions`
 
 A live conversation on the engines' gateway. One at a time: while it goes on, other requests to that model are answered
-503.
+503 (`busy`). A client that closes the connection before its conversation has begun (the model may be at a long reply) gives
+it up, and the others are answered again.
 
 `POST /v1/omni/sessions` with `{model, instructions, tools, temperature, seed, speak_over, voice}` (`tools` in OpenAI's
 form) answers with one stream of server-sent events, each a JSON object with a `type`. Closing the stream ends the
