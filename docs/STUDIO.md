@@ -390,6 +390,9 @@ A model's own GPUs are set on its card under **Models**.
   - When a job starts while such a model is loaded, the studio waits for that
     model's running chat requests to finish, stops `oaiy-llm-server`, runs the job,
     and restarts the LLM once the queue is empty (`media.resume_llm`).
+  - It waits 10 minutes at most for chats, and for a live call (the model that
+    hears and speaks) until the call ends. The job's `stage` says which, and it
+    can be cancelled meanwhile. Other chats go on during the call.
   - Chat requests for such a model that arrive meanwhile wait, up to 15
     minutes, and are then answered.
   - A model on other GPUs keeps answering while media runs.

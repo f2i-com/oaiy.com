@@ -225,6 +225,9 @@ struct Broker {
     media: bool,
     waiting_media: bool,
     speaking: usize,
+    /// Those of `chats` that are live conversations ([`ChatLease::conversation`]): a job waits for one however long it
+    /// is, and holds no other chat back meanwhile.
+    live: usize,
     /// The chats held back by any of these: the next line waits for them.
     waiting_chats: usize,
 }
@@ -319,6 +322,12 @@ pub fn keep_for(cfg: &Json) -> Duration {
     cfg.get("media").and_then(|m| m.get("keep_minutes")).and_then(Json::as_f64).filter(|m| m.is_finite() && *m >= 0.).map_or(KEEP_CARD, |m| Duration::from_secs_f64(m * 60.))
 }
 
+/// How long a media job waits for the chats on its GPU ([`Media::take_gpu`]), and what it says it waits for meanwhile.
+const CHATS_WAIT: Duration = Duration::from_secs(10 * 60);
+const WAITS_FOR_A_CALL: &str = "waiting for a live call to end";
+const WAITS_FOR_A_REPLY: &str = "waiting for a reply to end";
+const WAITS_FOR_SPEECH: &str = "waiting for speech to end";
+
 pub struct Media {
     serving: Mutex<Option<Serving>>,
     jobs: Mutex<VecDeque<Job>>,
@@ -367,16 +376,39 @@ impl Drop for SpeechTurn<'_> {
 }
 
 /// A chat request's hold on the LLM; released on drop.
-/// A chat request's hold on the LLM; `true` when its model shares the media GPU.
-pub struct ChatLease<'a>(&'a Media, bool);
+pub struct ChatLease<'a> {
+    media: &'a Media,
+    /// Its model shares the media GPU.
+    exclusive: bool,
+    /// A live conversation's, counted in [`Broker::live`].
+    live: bool,
+}
+
+impl ChatLease<'_> {
+    /// A live conversation's hold (a call answered by the model that hears and speaks): it lasts as long as the call
+    /// does, and a media job waits for its end with no limit. The limit for chats, which is for a reply whose reader has
+    /// gone, stopped the model under a caller ten minutes into a call.
+    pub fn conversation(mut self) -> Self {
+        if self.exclusive && !self.live {
+            self.live = true;
+            self.media.broker.lock().unwrap_or_else(|p| p.into_inner()).live += 1;
+            // (the job that waits says so, and the chats it held back go on)
+            self.media.broker_changed.notify_all();
+        }
+        self
+    }
+}
 
 impl Drop for ChatLease<'_> {
     fn drop(&mut self) {
-        let mut b = self.0.broker.lock().unwrap_or_else(|p| p.into_inner());
-        if self.1 {
+        let mut b = self.media.broker.lock().unwrap_or_else(|p| p.into_inner());
+        if self.exclusive {
             b.chats -= 1;
         }
-        self.0.broker_changed.notify_all();
+        if self.live {
+            b.live -= 1;
+        }
+        self.media.broker_changed.notify_all();
     }
 }
 
@@ -2025,7 +2057,7 @@ impl Media {
             speech_stream: Arc::new(speech::TtsStreamManager::new(Arc::clone(&log))),
             jobs: Mutex::new(VecDeque::new()),
             changed: Condvar::new(),
-            broker: Mutex::new(Broker { chats: 0, media: false, waiting_media: false, speaking: 0, waiting_chats: 0 }),
+            broker: Mutex::new(Broker { chats: 0, media: false, waiting_media: false, speaking: 0, live: 0, waiting_chats: 0 }),
             broker_changed: Condvar::new(),
             queue_signal: Condvar::new(),
             serving: Mutex::new(None),
@@ -2452,12 +2484,13 @@ impl Media {
 
     /// Hold the LLM for one chat request. With `exclusive` (its model shares the
     /// media GPU), waits (up to `timeout`) while a media job is queued to start or
-    /// running, or a line is streamed there, and a media job waits for it.
+    /// running, or a line is streamed there, and a media job waits for it. (Not for a
+    /// job that itself waits for a live conversation's end: that can be an hour.)
     pub fn chat_lease(&self, exclusive: bool, timeout: Duration) -> Result<ChatLease<'_>, String> {
         let mut b = self.broker.lock().unwrap_or_else(|p| p.into_inner());
         let deadline = std::time::Instant::now() + timeout;
         let mut waited = false;
-        while exclusive && (b.media || b.waiting_media || b.speaking > 0) {
+        while exclusive && (b.media || (b.waiting_media && b.live == 0) || b.speaking > 0) {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 if waited {
@@ -2480,7 +2513,7 @@ impl Media {
             // (the lines that waited for it)
             self.broker_changed.notify_all();
         }
-        Ok(ChatLease(self, exclusive))
+        Ok(ChatLease { media: self, exclusive, live: false })
     }
 
     /// The runner: one job at a time, forever. `studio` supplies configuration
@@ -2677,6 +2710,51 @@ impl Media {
         }
     }
 
+    /// This computer's GPU taken for `job`, once nothing else is on it. Chats whose model shares it finish first (and no
+    /// new ones start), or their streams time out on a client that stopped reading; either way, not for more than
+    /// `limit`. A line being streamed the same. A live conversation is waited for until it ends, and the limit counts
+    /// from then. Chats on other GPUs carry on. The job says what it waits for.
+    fn take_gpu(&self, job: &Job, limit: Duration) -> Result<(), String> {
+        let mut b = self.broker.lock().unwrap_or_else(|p| p.into_inner());
+        b.waiting_media = true;
+        let mut deadline = std::time::Instant::now() + limit;
+        let mut said = "";
+        // (and the job's cancel heard meanwhile, each half second: a job cancelled as it waited went on to stop
+        // the language model once the chats were done, and only then was told)
+        while (b.chats > 0 || b.speaking > 0) && !job.cancel.load(Ordering::Relaxed) {
+            let waits = if b.live > 0 { WAITS_FOR_A_CALL } else if b.chats > 0 { WAITS_FOR_A_REPLY } else { WAITS_FOR_SPEECH };
+            if said != waits {
+                said = waits;
+                // (not under the broker's lock: the runner takes the queue's first and then the broker's)
+                drop(b);
+                self.update(&job.id, |j| j.stage = waits.into());
+                b = self.broker.lock().unwrap_or_else(|p| p.into_inner());
+                continue;
+            }
+            if b.live > 0 {
+                deadline = std::time::Instant::now() + limit;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                self.log.push(format!("chat or speech requests still running after {} minutes; starting the media job anyway", limit.as_secs().div_ceil(60)));
+                break;
+            }
+            b = self.broker_changed.wait_timeout(b, left.min(Duration::from_millis(500))).unwrap_or_else(|p| p.into_inner()).0;
+        }
+        b.waiting_media = false;
+        if job.cancel.load(Ordering::Relaxed) {
+            // (nothing stopped for it, and the chats held back by its wait let go)
+            self.broker_changed.notify_all();
+            return Err("cancelled".into());
+        }
+        b.media = true;
+        drop(b);
+        if !said.is_empty() {
+            self.update(&job.id, |j| j.stage = "starting".into());
+        }
+        Ok(())
+    }
+
     fn run_one(&self, studio: &crate::Studio, job: &Job) -> Result<Json, String> {
         let cfg = studio.config();
         let media = cfg.get("media").cloned().unwrap_or(Json::Null);
@@ -2731,31 +2809,7 @@ impl Media {
                 Err(e) => self.log.push(format!("{label}: the eGPU is not free for it ({e}); this computer makes it")),
             }
         }
-        {
-            let mut b = self.broker.lock().unwrap_or_else(|p| p.into_inner());
-            // Chats whose model shares this GPU finish first (and no new ones start),
-            // or their streams time out on a client that stopped reading; either way,
-            // not forever. Chats on other GPUs carry on. A line being streamed the same.
-            b.waiting_media = true;
-            let deadline = std::time::Instant::now() + Duration::from_secs(10 * 60);
-            // (and the job's cancel heard meanwhile, each half second: a job cancelled as it waited went on to stop
-            // the language model once the chats were done, and only then was told)
-            while (b.chats > 0 || b.speaking > 0) && !job.cancel.load(Ordering::Relaxed) {
-                let left = deadline.saturating_duration_since(std::time::Instant::now());
-                if left.is_zero() {
-                    self.log.push("chat or speech requests still running after 10 minutes; starting the media job anyway");
-                    break;
-                }
-                b = self.broker_changed.wait_timeout(b, left.min(Duration::from_millis(500))).unwrap_or_else(|p| p.into_inner()).0;
-            }
-            b.waiting_media = false;
-            if job.cancel.load(Ordering::Relaxed) {
-                // (nothing stopped for it, and the chats held back by its wait let go)
-                self.broker_changed.notify_all();
-                return Err("cancelled".into());
-            }
-            b.media = true;
-        }
+        self.take_gpu(job, CHATS_WAIT)?;
         // The LLM stops only when the model it holds shares the media GPU.
         let pause = needs_media_gpu(&cfg, studio.llm.resident().as_deref());
         let paused_llm = pause && studio.llm.is_running();

@@ -930,6 +930,49 @@ fn the_language_model_media_stopped_is_the_one_that_comes_back() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A media job's wait for the chats on its GPU has a limit, for a reply whose reader has gone; it held for a live call
+/// too, whose model was stopped ten minutes into it. A call is waited for until it ends, the job saying so, other chats
+/// going on meanwhile; and the job can be cancelled as it waits.
+#[test]
+fn a_media_job_waits_for_a_live_call_with_no_limit() {
+    let media = Arc::new(Media::new());
+    let picture = || media.submit(Kind::Image, body(r#"{"prompt":"a","architecture":"sdxl"}"#), "anime".into(), "1x1".into(), 1, 0.0, 8, None);
+    let limit = Duration::from_millis(100);
+    let take = |job: &Job| {
+        let (media, job) = (Arc::clone(&media), job.clone());
+        std::thread::spawn(move || media.take_gpu(&job, limit))
+    };
+    let stage = |job: &Job| media.get(&job.id).map(|j| j.stage).unwrap_or_default();
+    let free = || media.broker.lock().unwrap().media = false;
+
+    let call = media.chat_lease(true, Duration::ZERO).unwrap().conversation();
+    let job = picture();
+    let waiting = take(&job);
+    until("the job to say what it waits for", || stage(&job) == WAITS_FOR_A_CALL);
+    std::thread::sleep(limit * 5);
+    assert!(!waiting.is_finished() && !media.broker.lock().unwrap().media, "the call is not cut");
+    // (a chat on the GPU meanwhile is not held back for the rest of the call; it has its limit once the call is over)
+    let chat = media.chat_lease(true, Duration::ZERO).unwrap();
+    drop(call);
+    until("the job to wait for the chat", || stage(&job) == WAITS_FOR_A_REPLY || waiting.is_finished());
+    assert!(waiting.join().unwrap().is_ok() && media.broker.lock().unwrap().media);
+    assert!(media.log.tail(10).contains("starting the media job anyway") && stage(&job) == "starting");
+    drop(chat);
+    free();
+
+    // It ends with the call, and a cancel is heard during one.
+    let call = media.chat_lease(true, Duration::ZERO).unwrap().conversation();
+    let (ends, cancelled) = (take(&picture()), picture());
+    let waiting = take(&cancelled);
+    assert!(media.cancel(&cancelled.id));
+    assert_eq!(waiting.join().unwrap().unwrap_err(), "cancelled");
+    assert!(!ends.is_finished());
+    drop(call);
+    assert!(ends.join().unwrap().is_ok());
+    free();
+    assert!(media.chat_lease(true, Duration::ZERO).is_ok());
+}
+
 /// The studio's stop is for good: every job is cancelled, an incognito one too (a pin's loading is one); the runner
 /// ends without bringing back the language model a job paused, and the pins' keeper with it; a pin is not loaded, a
 /// job that comes after is cancelled as it comes, and nothing starts the language model's server again.

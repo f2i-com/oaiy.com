@@ -680,6 +680,8 @@ fn proxy(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream, upstream: &str)
     let Some((held, fermion)) = studio.llm.hold_endpoint(&endpoint) else {
         return send(w, Err(busy("The language model changed while loading. Please try again.")));
     };
+    // (a live conversation has the GPU for as long as it lasts: a media job waits for its end)
+    let lease = if upstream == LIVE { lease.conversation() } else { lease };
     if fermion {
         if let Some(adapted) = neutrino_request(&body, &llm) {
             body = std::borrow::Cow::Owned(adapted);
@@ -2375,6 +2377,45 @@ mod tests {
         std::thread::sleep(Duration::from_millis(500));
         assert!(engine.requests().is_empty(), "this computer's engine was not asked in the card's place");
         studio.egpu.stop();
+    }
+
+    /// A live conversation has its GPU for as long as it lasts: a picture asked for meanwhile says that it waits for the
+    /// call, and is made once the caller has gone.
+    #[test]
+    fn a_picture_waits_for_the_live_conversation_on_its_gpu() {
+        let dir = std::env::temp_dir().join(format!("oaiy-gateway-live-{}", std::process::id()));
+        let cfg = br#"{"llm": {"enabled": true, "server": "no-such/oaiy-llm-server", "server_webgpu": "no-such/oaiy-llm-server-webgpu", "models": [{"name": "small", "path": "small.gguf"}]},
+            "media": {"llm_policy": "pause_llm", "resume_llm": false, "worker": "no-such-worker-here"}}"#;
+        let studio = Arc::new(Studio::for_test(&dir, Json::parse(cfg).unwrap()));
+        let (engine, asked, _let_go) = a_model_that_thinks();
+        studio.llm.adopt(&engine, "sk-studio-test");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let gateway = listener.local_addr().unwrap();
+        let served = Arc::clone(&studio);
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            oaiy_engine::http::serve(stream, |req, w| handle(&served, req, w, Matched { target: "omni".into(), spec: "openai".into(), rest: String::new() }, true));
+        });
+        let mut call = std::net::TcpStream::connect(gateway).unwrap();
+        std::io::Write::write_all(&mut call, b"POST /v1/omni/sessions HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+        asked.recv_timeout(Duration::from_secs(30)).expect("the conversation began");
+        let runner = Arc::clone(&studio);
+        std::thread::spawn(move || Arc::clone(&runner.media).run(&runner));
+        let picture = Json::parse(br#"{"prompt":"a","architecture":"sdxl"}"#).unwrap();
+        let job = studio.media.submit(media::Kind::Image, picture, "anime".into(), "1x1".into(), 1, 0.0, 8, None);
+        let until = |what: &str, done: &dyn Fn(media::Job) -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while !studio.media.get(&job.id).is_some_and(done) {
+                assert!(std::time::Instant::now() < deadline, "waited too long for {what}: {:?}", studio.media.get(&job.id).map(|j| (j.status, j.stage)));
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        until("the picture to wait for the call", &|j| j.stage == "waiting for a live call to end");
+        assert_eq!(studio.llm.state(), crate::llm::State::Ready);
+        drop(call);
+        until("the picture's turn", &|j| j.finished());
+        studio.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A plugin at `addr` with one language model, and what it says of the GPU.
