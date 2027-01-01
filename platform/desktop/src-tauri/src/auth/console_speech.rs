@@ -81,16 +81,16 @@ fn show(call: Call<'_>, io: &mut Io<'_>) -> Result<(), String> {
     Ok(())
 }
 
-fn on(wanted: &str, call: Call<'_>, pause: Duration, io: &mut Io<'_>) -> Result<(), String> {
-    let Some((wanted, words)) = ENGINES.iter().find(|(id, _)| *id == wanted) else {
-        return Err(format!("{wanted:?} is not a speech engine: cpu, webgpu or standard"));
+fn on(choice: &str, call: Call<'_>, pause: Duration, io: &mut Io<'_>) -> Result<(), String> {
+    let Some((choice, words)) = ENGINES.iter().find(|(id, _)| *id == choice) else {
+        return Err(format!("{choice:?} is not a speech engine: cpu, webgpu or standard"));
     };
     let mut now = service(call)?;
-    if now["voiceBackend"] != *wanted {
+    if now["voiceBackend"] != *choice {
         if matches!(now["status"].as_str(), Some("running" | "starting")) {
             ask(call, Method::POST, &format!("{SERVICE}/stop"), None)?;
         }
-        ask(call, Method::PUT, "/api/voice/backend", Some(json!({ "backend": wanted })))?;
+        ask(call, Method::PUT, "/api/voice/backend", Some(json!({ "backend": choice })))?;
         now = service(call)?;
     }
     if now["installed"] != true {

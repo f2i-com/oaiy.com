@@ -25,14 +25,17 @@ prints the owner's password once. Needs systemd and glibc 2.35 or later (Ubuntu 
 Nothing is open to the network after an install. Reach it through SSH:
 
 ```sh
-ssh -L 17972:127.0.0.1:17972 -L 7860:127.0.0.1:7860 -L 8080:127.0.0.1:8080 you@your-server
+ssh -L 27972:127.0.0.1:17972 -L 17860:127.0.0.1:7860 -L 18080:127.0.0.1:8080 you@your-server
 ```
+
+Each port is 10000 higher on your computer than on the server, so that OAIY Desktop can run there too. The dashboard finds
+the Engines page by the same difference.
 
 | Page | Address |
 |---|---|
-| Dashboard | <http://dash.oaiy.localhost:17972> |
+| Dashboard | <http://dash.oaiy.localhost:27972> |
 | Engines: download and choose models | open it from the dashboard, which brings its key |
-| The models' API, as OpenAI's | `http://127.0.0.1:8080/v1`, with the key the dashboard shows under Engines |
+| The models' API, as OpenAI's | `http://127.0.0.1:18080/v1` (port 8080 on the server itself), with the key the dashboard shows under Engines |
 
 If your browser cannot find `dash.oaiy.localhost`, add `127.0.0.1 dash.oaiy.localhost` to your computer's hosts file.
 
@@ -85,7 +88,8 @@ It asks for no key, so every user of the server can have it speak.
 sudo oaiyctl auth token create --preset mcp
 ```
 
-Give the client the address `http://127.0.0.1:17972/api/mcp` and the token as its bearer token. It can then read and change
+Give the client the address `http://127.0.0.1:27972/api/mcp` (port 17972 on the server itself) and the token as its bearer
+token. It can then read and change
 OAIY's settings, flows, contacts and calendar. **A change is made at once, without asking you.**
 
 For a client that may only look:

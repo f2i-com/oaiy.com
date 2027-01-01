@@ -29,6 +29,7 @@ pub mod console;
 pub mod console_cli;
 #[cfg(feature = "web")]
 mod console_models;
+#[cfg(feature = "web")]
 mod console_speech;
 #[cfg(feature = "web")]
 pub mod cookie;

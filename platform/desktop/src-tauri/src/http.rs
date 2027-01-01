@@ -865,6 +865,14 @@ fn is_engine_control_path(path: &str) -> bool {
     path == "/api/engines/defaults" || path == "/api/engines/egpu" || path == "/api/engines/open" || path.starts_with("/api/engines/llm/")
 }
 
+/// The port this API listens on, once it does: a server's dashboard opened through SSH at another one tells from it
+/// where the engines' page is then (`ServerEngines` in `EmbeddedPage.tsx`).
+static API_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+fn api_port() -> Option<u16> {
+    Some(API_PORT.load(std::sync::atomic::Ordering::Relaxed)).filter(|p| *p != 0)
+}
+
 /// Where the engines' control pages are, once the desktop found or started them (see `engines.rs`).
 static ENGINES_UI: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
 
@@ -918,6 +926,7 @@ async fn engines_status(asker: Option<axum::Extension<crate::auth::principal::Pr
         // (where the gateway is, as the engines say: the port they have, which is not their configuration's where another
         // program held that one; the Agent's page looks for OAIY here)
         "gatewayUrl": state.get("gateway_url"),
+        "apiPort": api_port(),
         // (the key the gateway of the engines this desktop started asks of a page at one of this computer's own names: a
         // restricted read, so OAIY's own pages, a page paired with the Agent's access and a token holder are told it, and
         // no other website)
@@ -2475,6 +2484,7 @@ pub async fn serve(
             guard.config().exposure.name()
         );
     }
+    API_PORT.store(listener.local_addr().map_or(port, |a| a.port()), std::sync::atomic::Ordering::Relaxed);
     // The console's credential and the port it is on are written only now that the listener is bound: a console that
     // finds them finds a server that answers. (A clean exit removes them; the binary does that.)
     #[cfg(feature = "web")]

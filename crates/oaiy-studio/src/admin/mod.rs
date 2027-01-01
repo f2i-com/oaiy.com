@@ -69,12 +69,15 @@ pub fn allowed_host(host: &str, port: u16, configured: &str) -> bool {
 ///
 /// Where the host tells this computer's users apart (`HostPages::control_key`: on a server) `at_home` is false for a
 /// program of another user, and that key, not the gateway's, opens the controls: what they say is run as this user.
+/// There a loopback name is taken with any port, and always asked for the key with another port than this listener's: a
+/// person reaches a server through SSH, and their own computer may have an OAIY on the same port.
 pub fn gate(studio: &Studio, req: &Request, port: u16, at_home: bool) -> Option<Refusal> {
     let refuse = |status: u16, message: &str| Some(Refusal { status, body: error_json(message, "invalid_request_error", "invalid_request").to_json() });
     let cfg = studio.config();
     let ui_host = cfg.get("ui").map_or("127.0.0.1", |u| str_or(u, "host", "127.0.0.1")).to_string();
     let host = req.header("host");
-    if !host.is_some_and(|h| allowed_host(h, port, &ui_host)) {
+    let named = host.is_some_and(|h| allowed_host(h, port, &ui_host));
+    if !named && !(studio.control_key().is_some() && host.is_some_and(oaiy_engine::http::loopback_name)) {
         return refuse(403, "unexpected Host header");
     }
     if let Some(origin) = req.header("origin") {
@@ -86,7 +89,7 @@ pub fn gate(studio: &Studio, req: &Request, port: u16, at_home: bool) -> Option<
     // Reached from another machine (or by another name): the gateway key guards the controls too.
     // Never gate this on live `ui.host` alone, because switching `ui.host` back to loopback before
     // restart still leaves the socket bound on all interfaces.
-    let local = at_home && host.is_some_and(oaiy_engine::http::loopback_name);
+    let local = at_home && named && host.is_some_and(oaiy_engine::http::loopback_name);
     let key = studio.control_key().map_or_else(|| cfg.get("gateway").map_or("", |g| str_or(g, "api_key", "")), |k| k).to_string();
     let route = req.route();
     let font = FONTS.iter().any(|(path, _)| *path == route);
@@ -918,6 +921,22 @@ mod tests {
         }
         assert_eq!(status(&server, "GET", "/", None, false), None, "the page itself, which then asks for the key");
         assert_eq!(gate(&server, &Request::new("GET", "/api/state?key=control-key", vec![("Host".into(), "127.0.0.1:7860".into())], Vec::new()), 7860, false).map(|r| r.status), None);
+        // Through SSH at another port: the key, whoever's connection it is, and no site's own name or page.
+        let through = |studio: &Studio, host: &str, origin: Option<&str>, key: Option<&str>, at_home: bool| {
+            let mut headers = vec![("Host".to_string(), host.to_string())];
+            headers.extend(origin.map(|o| ("Origin".to_string(), o.to_string())));
+            headers.extend(key.map(|k| ("Authorization".to_string(), format!("Bearer {k}"))));
+            gate(studio, &Request::new("POST", "/api/config", headers, Vec::new()), 7860, at_home).map(|r| r.status)
+        };
+        for host in ["127.0.0.1:17860", "localhost:17860"] {
+            let own = format!("http://{host}");
+            assert_eq!(through(&server, host, Some(&own), Some("control-key"), false), None, "{host}");
+            assert_eq!(through(&server, host, Some(&own), None, false), Some(401), "{host}");
+            assert_eq!(through(&server, host, Some(&own), None, true), Some(401), "{host}");
+            assert_eq!(through(&server, host, Some("http://127.0.0.1:3000"), Some("control-key"), false), Some(403), "another page");
+        }
+        assert_eq!(through(&server, "evil.example:17860", None, Some("control-key"), true), Some(403), "another name");
+        assert_eq!(through(&Studio::for_test(&root, cfg.clone()), "127.0.0.1:17860", None, Some("gateway-key"), true), Some(403), "not on a desktop");
         let empty = Studio::for_test(&root, cfg).hosted_by(crate::HostPages { key: String::new(), serves: Arc::new(|_| false), control_key: Some(String::new()) });
         assert_eq!(status(&empty, "GET", "/api/state", Some(""), false), Some(403), "no key could be made: nobody else");
     }

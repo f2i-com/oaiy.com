@@ -392,7 +392,19 @@ struct Client {
     http: reqwest::blocking::Client,
 }
 
+/// How long a server that has only just been started is waited for: it writes the console's files once it listens.
+const STARTING: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 15 });
+
 impl Client {
+    /// [`Self::connect`], once the server has written the console's files or has had `wait` to do it.
+    fn connect_soon(auth_dir: &Path, wait: Duration) -> Result<Client, String> {
+        let until = std::time::Instant::now() + wait;
+        while matches!(auth_dir.join(INFO_FILE).try_exists(), Ok(false)) && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Self::connect(auth_dir)
+    }
+
     /// Read `console.json` and `console.token`.
     fn connect(auth_dir: &Path) -> Result<Client, String> {
         let read = |name: &str| -> Result<String, String> {
@@ -560,7 +572,7 @@ fn auth_command(command: Command, io: &mut Io<'_>) -> i32 {
         None,
     ) {
         Ok(store) => Way::Stopped(Box::new(store)),
-        Err(StoreError::Lock(LockError::InUse { .. })) => match Client::connect(&auth_dir) {
+        Err(StoreError::Lock(LockError::InUse { .. })) => match Client::connect_soon(&auth_dir, STARTING) {
             Ok(c) => Way::Running(c),
             Err(why) => return fail(io, why),
         },
@@ -1962,6 +1974,23 @@ mod tests {
         );
         assert_eq!(code, EXIT_FAILED);
         assert!(err.contains("no password was set"), "{err}");
+    }
+
+    #[test]
+    fn a_server_that_is_still_starting_is_waited_for() {
+        let dir = TempDir::new("cli-starting");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        assert!(Client::connect_soon(&dir.0, Duration::ZERO).is_err_and(|e| e.contains(INFO_FILE)));
+        let at = dir.0.clone();
+        let server = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            std::fs::write(at.join(TOKEN_FILE), "secret\n").unwrap();
+            std::fs::write(at.join("part"), r#"{"port":4567}"#).unwrap();
+            std::fs::rename(at.join("part"), at.join(INFO_FILE)).unwrap();
+        });
+        let client = Client::connect_soon(&dir.0, Duration::from_secs(20)).unwrap();
+        assert!(client.base.ends_with(":4567"), "{}", client.base);
+        server.join().unwrap();
     }
 
     #[test]

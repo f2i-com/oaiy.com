@@ -152,6 +152,7 @@ Not released yet. [docs/SERVER.md](docs/SERVER.md) is the guide for the person w
 - **`oaiyctl models`** lists, downloads and chooses AI models from a terminal, with no browser. **`oaiyctl speech on`** sets up speaking and hearing the same way.
 - **ARM64.** A release builds `oaiy-server-<v>-linux-arm64.tar.gz` on an ARM64 runner.
 - **MCP tokens.** `--preset mcp` can change things, at once and without asking. `--preset readonly --scope control.read` can only look; it still reads contacts and logs. `auth token create`, `list` and `revoke` now work while the server runs (before, it had to be stopped first).
+- **A server and an OAIY Desktop can be open on one computer.** The guide and the installer give SSH ports 10000 above the usual ones, and the dashboard finds the Engines page and the models' address by the same difference. Before, Open Engines opened the desktop's own engines. The engines' page takes a loopback name at another port on a server only, and then always asks for the key.
 - **The engines ask other users of the server for a key.** Their settings name programs to run, so another account on the same computer could have run one as OAIY. On Linux the server sees which user made a connection: OAIY's own programs go on as before, and anyone else, a browser over SSH included, needs a key. The dashboard opens Engines with its key, and shows the one for the models' API.
 
 **Changed**

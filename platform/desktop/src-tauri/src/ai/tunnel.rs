@@ -2846,8 +2846,10 @@ mod tests {
         until("the chat turn", || completed_as(&server, "chat-1").is_some()).await;
         assert_eq!(completed_as(&server, "chat-1").as_deref(), Some("done"));
 
-        until("the picture", || completed_as(&server, "picture-1").is_some()).await;
+        // (read here and not after the picture, whose own work takes a busy computer longer)
         assert!(started.elapsed() < Duration::from_secs(10), "the chat turn waited for the picture: {:?}", started.elapsed());
+
+        until("the picture", || completed_as(&server, "picture-1").is_some()).await;
         assert!(overlapped.load(Ordering::SeqCst), "the picture was being made while the chat turn was answered");
         let order = server.lines();
         let at = |line: &str| order.iter().position(|l| l == line).unwrap();

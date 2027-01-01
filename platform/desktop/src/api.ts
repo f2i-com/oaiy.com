@@ -2569,6 +2569,8 @@ export interface EnginesStatus {
   uiUrl?: string;
   /** Where the engines' gateway is: the port they have, which is not their configuration's where another program held it. */
   gatewayUrl?: string | null;
+  /** The port OAIY's own API listens on. */
+  apiPort?: number | null;
   /** What a program of another user of a server's computer gives the gateway. */
   gatewayKey?: string | null;
   llm?: { state: string | null; resident: string | null; models: string[] | null; loadSeconds: number | null };

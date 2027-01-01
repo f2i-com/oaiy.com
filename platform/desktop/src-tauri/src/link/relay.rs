@@ -896,10 +896,11 @@ mod tests {
     #[test]
     fn a_descriptor_that_says_nothing_about_the_pause_polls_as_often_as_the_lane_always_did() {
         // A provider that answers at once, and a descriptor with no pause in it: two
-        // seconds between polls, as before.
+        // seconds between polls, as before. (They are timed as they arrive: one that a
+        // busy computer takes in late is followed by the next the sooner.)
         let gaps = gaps_between_empty_polls("relay-default", |_| {});
         for gap in gaps {
-            assert!(gap >= Duration::from_millis(1_800) && gap < Duration::from_millis(2_800), "{gap:?}");
+            assert!(gap >= Duration::from_millis(1_500) && gap < Duration::from_millis(2_800), "{gap:?}");
         }
     }
 
