@@ -67,6 +67,27 @@ test('an answer lost on the way is asked for again under the same name, and a re
   await assert.rejects(run.decide({ requestId: 'r2' }), { code: 'over_budget', status: 402, leftUsd: 0.1, message: 'that is too much' });
 });
 
+test('a refusal in plain words is told as one, at once, and a page of a server that is down is not', async () => {
+  const plain = (text, status) => () => new Response(text, { status });
+  const ways = {
+    http: (fetch) => OaiyAgents.http({ origin: '', fetch }),
+    web: (fetch) => OaiyAgents.web({ fetch }),
+  };
+  for (const [way, connect] of Object.entries(ways)) {
+    for (const [answer, calls, said] of [
+      [plain('Failed to buffer the request body: length limit exceeded', 413), 1, { code: 'failed', status: 413, message: 'Failed to buffer the request body: length limit exceeded' }],
+      [plain('', 413), 1, { code: 'failed', status: 413, message: 'OAIY answered 413' }],
+      [plain('<h1>Bad gateway</h1>', 502), 3, { code: 'not_reached', status: 0 }],
+    ]) {
+      let asked = 0;
+      const client = connect(async () => (asked++ ? answer() : new Response('{"agents":[]}')));
+      await client.session();
+      await assert.rejects(soon(() => client.openRun({ requestId: 'g' })), said, way);
+      assert.equal(asked - 1, calls, way);
+    }
+  }
+});
+
 test('a job is left in the queue, looked after and taken back by its name, and its place is told', async () => {
   const oaiy = scripted([
     [200, { runId: 'run_1' }], [200, { status: 'queued', requestId: 'p1', queue: { ahead: 2, paused: false } }],

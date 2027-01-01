@@ -1539,6 +1539,29 @@ async fn a_program_that_speaks_openais_chat_is_answered_by_the_agents_model_with
     assert_eq!((session["spentUsd"].as_f64(), session["runs"].as_array().map(Vec::len)), (Some(0.00012), Some(0)), "{session}");
 }
 
+/// Whatever is wrong with what an app sends, it is told in the same form, with a code to go by.
+#[tokio::test]
+async fn what_cannot_be_read_is_refused_with_a_code() {
+    let w = world().await;
+    let app = w.duel(1.0).await;
+    let run = app.opens().await;
+    let long = "x".repeat(300 << 10);
+    for path in ["/requests".to_string(), "/runs".into(), format!("/runs/{run}/commits")] {
+        let sent = |body: String| {
+            let request = Request::post(format!("/api/orchestration{path}")).header("authorization", format!("Bearer {}", app.token)).header("origin", PAGE).header("content-type", "application/json");
+            let (request, router) = (request.body(Body::from(body)).unwrap(), w.app.clone());
+            async move {
+                let r = router.oneshot(request).await.unwrap();
+                let (status, bytes) = (r.status().as_u16(), axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap());
+                let said: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| panic!("{status} {}", String::from_utf8_lossy(&bytes)));
+                (status, code(&said).to_string())
+            }
+        };
+        assert_eq!(sent(json!({ "requestId": long }).to_string()).await, (413, "too_large".into()), "{path}");
+        assert_eq!(sent("{".into()).await, (400, "invalid_request".into()), "{path}");
+    }
+}
+
 #[test]
 fn money_is_exact_and_rounds_against_the_app() {
     use money::{Amount, Rate};

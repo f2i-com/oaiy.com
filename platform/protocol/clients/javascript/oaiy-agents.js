@@ -50,6 +50,20 @@ var OaiyAgents = (function () {
     return problem;
   }
 
+  /**
+   * The `{status, body}` of an HTTP answer. What was turned down in words of another kind than the API's (by something that
+   * stands before OAIY, or an older OAIY) is a refusal all the same: asked again, it would be turned down again.
+   */
+  async function read(reply) {
+    var text = await reply.text();
+    try {
+      return { status: reply.status, body: text ? JSON.parse(text) : null };
+    } catch (page) {
+      if (reply.status < 400 || reply.status >= 500) throw page;
+      return { status: reply.status, body: { error: { message: text } } };
+    }
+  }
+
   /** `send(method, path, body, token)` gives `{status, body}`, or throws where nothing answered. */
   function connection(send) {
     async function call(method, path, body) {
@@ -184,9 +198,7 @@ var OaiyAgents = (function () {
     return async function (method, path, body, token) {
       var headers = { 'content-type': 'application/json' };
       if (token) headers.authorization = 'Bearer ' + token;
-      var reply = await ask(origin + API + path, { method: method, headers: headers, body: body === undefined ? undefined : JSON.stringify(body) });
-      var text = await reply.text();
-      return { status: reply.status, body: text ? JSON.parse(text) : null };
+      return read(await ask(origin + API + path, { method: method, headers: headers, body: body === undefined ? undefined : JSON.stringify(body) }));
     };
   }
 
@@ -253,9 +265,7 @@ var OaiyAgents = (function () {
   function web(api, options) {
     return either(async function (method, path, body) {
       var reply = await api.fetch(API + path, { method: method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
-      var said;
-      try { said = JSON.parse(await reply.text() || 'null'); } catch (page) { return null; }
-      return { status: reply.status, body: said };
+      try { return await read(reply); } catch (page) { return null; }
     }, function (url, init) { return fetch(url, init); }, options);
   }
 

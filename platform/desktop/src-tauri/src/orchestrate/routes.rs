@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -94,6 +94,21 @@ impl IntoResponse for Refusal {
     }
 }
 
+/// The JSON an app sends. Where there is none to read, the app is told why as of anything else it is refused, with a code:
+/// `Json` alone would answer in plain text.
+struct Sent(Value);
+
+#[axum::async_trait]
+impl<S: Send + Sync> FromRequest<S> for Sent {
+    type Rejection = Refusal;
+    async fn from_request(request: Request, state: &S) -> Result<Sent, Refusal> {
+        Json::from_request(request, state).await.map(|Json(body)| Sent(body)).map_err(|e| match e.status() {
+            StatusCode::PAYLOAD_TOO_LARGE => Refusal::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", format!("this request holds at most {} KB", MAX_ASKED >> 10)),
+            status => Refusal::new(status, "invalid_request", e.body_text()),
+        })
+    }
+}
+
 /// `body` as a `T`, or what is wrong with it in the API's own words.
 fn read<T: DeserializeOwned>(body: Value) -> Answer<T> {
     serde_json::from_value(body).map_err(|e| Refusal::invalid(e.to_string()))
@@ -132,7 +147,7 @@ async fn overview(State(api): State<Api>, Query(looks): Query<Looks>) -> Respons
 }
 
 /// An app in the Agent's preview, which cannot ask for itself: its frame has no address of its own.
-async fn ask_for_preview(State(api): State<Api>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+async fn ask_for_preview(State(api): State<Api>, headers: HeaderMap, Sent(body): Sent) -> Response {
     let origin = headers.get(header::ORIGIN).and_then(|o| o.to_str().ok()).unwrap_or("").to_string();
     told(read::<AskBody>(body).and_then(|mut body| {
         let project = body.project.take().and_then(|p| crate::bridge::pairing::shown_label(Some(p))).unwrap_or_else(|| "a project".into());
@@ -283,7 +298,7 @@ fn origin_of(headers: &HeaderMap) -> Result<Option<String>, &'static str> {
     }
 }
 
-async fn ask(State(api): State<Api>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+async fn ask(State(api): State<Api>, headers: HeaderMap, Sent(body): Sent) -> Response {
     let from = match origin_of(&headers) {
         Ok(None) => From::Program,
         // (a name any program on this computer's port 80 can have: the question would read as OAIY's own)
@@ -321,7 +336,7 @@ async fn end_own_session(State(api): State<Api>, headers: HeaderMap) -> Response
     done(api.session(&headers).and_then(|s| api.core.end_session(&s.id)))
 }
 
-async fn open_run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+async fn open_run(State(api): State<Api>, headers: HeaderMap, Sent(body): Sent) -> Response {
     let (session, body) = match api.session(&headers).and_then(|s| Ok((s, read::<OpenBody>(body)?))) {
         Ok(both) => both,
         Err(e) => return e.into_response(),
@@ -459,7 +474,7 @@ struct CommitBody {
     state_hash: Option<String>,
 }
 
-async fn commit(State(api): State<Api>, headers: HeaderMap, Path(id): Path<String>, Json(body): Json<Value>) -> Response {
+async fn commit(State(api): State<Api>, headers: HeaderMap, Path(id): Path<String>, Sent(body): Sent) -> Response {
     told(api.session(&headers).and_then(|session| {
         let body = read::<CommitBody>(body)?;
         if body.state_hash.as_ref().is_some_and(|h| h.is_empty() || h.len() > 128 || !h.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_:+/=".contains(&b))) {
