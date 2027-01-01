@@ -1,4 +1,4 @@
-import { callerSlot, hasPassed, saysDayOfMonth, saysHour, spokenSlots, validDate } from './call-slot-candidates';
+import { callerSlot, hasPassed, saysDayOfMonth, saysHour, spelled, spokenSlots, validDate } from './call-slot-candidates';
 
 /**
  * What the model asks a phone call's tools to do, checked before the desktop hears of it.
@@ -130,9 +130,9 @@ function otherDay(date: string, turns: readonly string[], { said = [], today }: 
     const slot = callerSlot([turns[i]], today);
     if (!slot.date && !slot.ambiguousDate) continue;
     if (!slot.date || slot.date === date) return;
-    // "Friday week", "next Friday" and "last Friday" are whole weeks from the Friday a plain reading gives.
+    // "Next Friday" may be whole weeks from the Friday a plain reading gives. ("Friday week" is a day of its own.)
     const weeksApart = (Date.parse(slot.date) - Date.parse(date)) % (7 * 86400000) === 0;
-    if (weeksApart && /\b(?:next|week|fortnight|after|last|previous)\b/i.test(turns[i])) return;
+    if (weeksApart && /\b(?:next|week|fortnight|after|last|previous)\b/.test(spelled(turns[i], today))) return;
     // "Thursday" said on a Thursday is seldom today, which is called that.
     if (weeksApart && slot.date === today && !/\b(?:today|this)\b/i.test(turns[i])) return;
     if (turns.slice(i).some((t) => saysDayOfMonth(t, date)) || said.some((t) => spokenSlots(t, today).dates.includes(date))) return;

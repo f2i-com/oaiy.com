@@ -79,6 +79,8 @@ describe('ordinary calls', () => {
     ['a day of the month', 'request_appointment', { ...booking, date: '2027-01-05' }, ['Thursday? No wait.', 'The 5th at 10am.']],
     ['next Friday, a week on', 'request_appointment', { ...booking, date: '2027-01-08' }, ['Next Friday at 10am.']],
     ['Friday week', 'request_appointment', { ...booking, date: '2027-01-08' }, ['Friday week at 10am.']],
+    ['the first Monday of a month', 'request_appointment', { ...booking, date: '2027-02-01' }, ['The first Monday in February at 10am.']],
+    ['a Friday of a month, once its day is agreed', 'request_appointment', { ...booking, date: '2027-02-05' }, ['Do you have a Friday in February, at 10am?', 'Yes please.']],
     ['half past two', 'request_appointment', { ...booking, time: '14:30' }, ['Friday at half past two.']],
     ['a time changed without am or pm', 'request_appointment', { ...booking, time: '14:00' }, ['Friday at 10am.', 'Actually make it two.']],
     ['another language', 'request_appointment', booking, ['Hola, soy Sam. ¿Puede ser el viernes a las diez?', 'Sí, por favor.']],
@@ -111,6 +113,7 @@ describe('ordinary calls', () => {
 describe('a request the call contradicts', () => {
   it.each<[string, keyof CallToolInputs, unknown, string[], RegExp, CallEvidence?]>([
     ['the wrong date for a weekday', 'request_appointment', { ...booking, date: '2027-01-02' }, ['Friday at 10am.', 'Yes please.'], /caller said Friday 1 January 2027 \(2027-01-01\).*Saturday 2 January 2027/],
+    ['the coming Friday for the one after it', 'request_appointment', { ...booking, date: '2027-01-01' }, ['Friday week at 10am.'], /caller said Friday 8 January/],
     ['a week later than they said', 'request_appointment', { ...booking, date: '2027-01-08' }, ['Friday at 10am.'], /caller said Friday 1 January/],
     ['a day they moved from', 'request_appointment', booking, ['Friday at 10am.', 'Actually, Saturday instead.'], /caller said Saturday 2 January/],
     ['morning for afternoon', 'request_appointment', { ...booking, time: '02:30' }, ['Friday at 2:30 pm.'], /caller said 14:30/],

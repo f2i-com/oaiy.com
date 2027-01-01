@@ -133,7 +133,7 @@ function clockTime(match: RegExpMatchArray): string | null {
 
 const howMany = '(?:a|\\d{1,2}|' + counts.slice(1, 13).join('|') + ')';
 const weekAfter = new RegExp('\\b(?:(?<named>' + weekday + ')(?: (?<fortnight>fortnight)| week(?! after| from))|' +
-  '(?<span>' + howMany + ' weeks?|a fortnight) (?:(?:from|after|on) (?:this |next )?(?<from>' + weekday + ')|(?:from )?(?<near>today|tomorrow)))\\b');
+  '(?<!once |twice |times )(?<span>' + howMany + ' weeks?|a fortnight) (?:(?:from|after|on) (?:this |next )?(?<from>' + weekday + ')|(?:from )?(?<near>today|tomorrow)))\\b');
 /** "The first Monday in February", "the last Friday of the month". */
 const nthWeekday = new RegExp('\\b(?<nth>first|second|third|fourth|last) (?<name>' + weekday + ') (?:in|of) (?:(?<that>the|this|next) month|(?<month>' + months.join('|') + '))\\b');
 const nextMonth = new RegExp('^(?:on )?(?:(?<stated>' + weekday + '),? )?(?:the )?(?<ordinal>' + ordinal + ')(?:,? (?:of|in))? next month$');
@@ -152,6 +152,37 @@ const shortNames: Array<[RegExp, string]> = [
   ...Object.entries({ mon: 'monday', 'tues?': 'tuesday', 'weds?': 'wednesday', 'thu(?:rs?)?': 'thursday', fri: 'friday', sat: 'saturday', sun: 'sunday' })
     .map(([short, name]): [RegExp, string] => [new RegExp('\\b' + short + '\\b\\.?', 'g'), name]),
 ];
+/** The day of "Tuesday week", "a fortnight from Tuesday" or "a week tomorrow". */
+function weekOn(week: Record<string, string>, today: string): string {
+  const weeks = week.fortnight || week.span?.endsWith('fortnight') ? 2 : week.span ? numberOf(week.span.split(' week')[0]) : 1;
+  const gap = (days.indexOf(week.named || week.from) - new Date(today).getUTCDay() + 7) % 7;
+  return daysOn(today, (week.near ? Number(week.near === 'tomorrow') : gap || 7) + 7 * weeks);
+}
+/**
+ * A turn with the days it takes several words to name ("Tuesday fortnight", "the first Monday in February", "the fifth of
+ * next month") written as their dates, and without a day that has been ("the same as last Friday").
+ */
+export function spelled(turn: string, today?: string): string {
+  const line = normalized(turn);
+  if (!validDate(today)) return line;
+  const all = (words: RegExp) => new RegExp(words.source, 'g');
+  const inNext = new RegExp('\\b(?:the )?(?<ordinal>' + ordinal + ')(?:,? (?:of|in))? next month\\b', 'g');
+  const dated = (date: (groups: Record<string, string>) => string | undefined) => (words: string, ...rest: unknown[]) => {
+    const found = date(rest.at(-1) as Record<string, string>);
+    return validDate(found) ? found : words;
+  };
+  return line.replace(all(nthWeekday), dated((g) => nthOf(g, today)))
+    .replace(all(weekAfter), dated((g) => weekOn(g, today)))
+    .replace(inNext, dated((g) => monthOn(today, 1).slice(0, 8) + pad(numberOf(g.ordinal))))
+    .replace(new RegExp('\\b(?:last|past|previous) (?:' + weekday + ')\\b', 'g'), 'then');
+}
+/** Words that make a weekday one of several: "a Friday in February", "the Friday after next". */
+const oneOfSeveral = new RegExp('^ (?:in (?:' + months.join('|') + '|next month)|after next)\\b');
+/** Whether the week beside a weekday, with a comma between, is another thought: "I'm away next week, Tuesday?", "Tuesday, next week is no good". */
+function anotherWeek({ which, nextWeek }: Record<string, string>, before: string, after: string): boolean {
+  if (nextWeek?.startsWith(',')) return /^,? ?(?:['’]s|(?:is|isn|i|we|won|doesn|no)\b)/.test(after);
+  return !!which?.includes(',') && /\b(?:away|not|cannot|no|busy|full|after|before|until|till|from|by|out|overseas|working|is|instead|than)\b|n['’]t\b/.test(before.split(/[.?!;]/).at(-1)!);
+}
 /** A line that names a day, and no more than that, in the words it is read by. */
 const dayWords = (said: string) => shortNames.reduce((line, [short, name]) => line.replace(short, name), normalized(said)).replace(/[.,!?]+$/, '').trim();
 const daysOn = (today: string, n: number) => new Date(Date.parse(today) + n * 86_400_000).toISOString().slice(0, 10);
@@ -186,10 +217,7 @@ export function daySaid(said: string, today: string): string | undefined {
   const nth = nthWeekday.exec(line)?.groups;
   if (nth) return nthOf(nth, today);
   const week = weekAfter.exec(line)?.groups;
-  if (week) {
-    const weeks = week.fortnight || week.span?.endsWith('fortnight') ? 2 : week.span ? numberOf(week.span.split(' week')[0]) : 1;
-    return after((week.near ? Number(week.near === 'tomorrow') : gap(week.named || week.from) || 7) + 7 * weeks);
-  }
+  if (week) return weekOn(week, today);
   const fits = (date: string | undefined, stated?: string) => (validDate(date) && (!stated || weekdayOf(date) === stated) ? date : undefined);
   const inNext = nextMonth.exec(line)?.groups;
   if (inNext) return fits(monthOn(today, 1).slice(0, 8) + pad(numberOf(inNext.ordinal)), inNext.stated);
@@ -265,7 +293,7 @@ function weekdayFits(date: string, { statedWeekday, trailingWeekday }: Record<st
 
 /** Every day and time a line names, chosen or not ("Thursday is full, but Friday at 10 am is free" names two days). */
 export function spokenSlots(text: string, today?: string): { dates: string[]; times: string[] } {
-  const line = normalized(text);
+  const line = spelled(text, today);
   const anchor = validDate(today) ? today : undefined;
   return {
     dates: [...line.matchAll(calendar)].flatMap((m) => {
@@ -294,7 +322,7 @@ export function callerSlot(utterances: readonly string[], today?: string): Calle
   const dates = new Set<string>(), times = new Set<string>();
   const result: CallerSlot = {};
   const anchor = validDate(today) ? today : undefined;
-  for (const text of utterances.flatMap(turn => normalized(turn).split(clauseBreak))) {
+  for (const text of utterances.flatMap(turn => spelled(turn, anchor).split(clauseBreak))) {
     // In "three may join" May is a verb, not a month.
     const dateMentions = [...text.matchAll(calendar)].filter(m => !(m.groups?.monthLast === 'may' &&
       /^ (?:join|need|come|be|attend|arrive)\b/.test(text.slice(m.index + m[0].length))));
@@ -319,10 +347,11 @@ export function callerSlot(utterances: readonly string[], today?: string): Calle
     for (const m of explicit) {
       const date = resolveDate(m.groups!, anchor);
       if (!date) continue;
-      const { statedOrdinal } = m.groups!;
-      if (!validDate(date) || !weekdayFits(date, m.groups!) ||
+      const { statedOrdinal, namedDay } = m.groups!;
+      const before = text.slice(0, m.index), after = text.slice(m.index + m[0].length);
+      if ((namedDay && oneOfSeveral.test(after)) || anotherWeek(m.groups!, before, after) || !validDate(date) || !weekdayFits(date, m.groups!) ||
           (statedOrdinal && new Date(date).getUTCDate() !== numberOf(statedOrdinal)) ||
-          otherDayBefore.test(text.slice(0, m.index)) || otherDayAfter.test(text.slice(m.index + m[0].length))) {
+          otherDayBefore.test(before) || otherDayAfter.test(after)) {
         result.ambiguousDate = true;
       } else dates.add(date);
     }

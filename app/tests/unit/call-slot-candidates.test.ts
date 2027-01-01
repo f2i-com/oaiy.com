@@ -102,6 +102,14 @@ describe('caller slot evidence', () => {
     expect(says('29/2', '2027-03-01')).toBe('2028-02-29');
     // The caller's own words, as evidence for a booking, are read the same way.
     for (const said of ['Could you do Tuesday of next week at ten?', 'Next week, Tuesday?', 'Tuesday, next week.']) expect([said, callerSlot([said], '2027-01-04').date]).toEqual([said, '2027-01-12']);
+    const evidence = (said: string) => callerSlot([said], '2027-01-04').date;
+    for (const [said, date] of Object.entries({
+      'Two weeks from Tuesday at ten': '2027-01-19', 'Could you do Tuesday fortnight?': '2027-01-19', 'A week tomorrow please': '2027-01-12', 'The first Monday in February, at two': '2027-02-01',
+      'Friday the fifth of next month': '2027-02-05', 'Tuesday at ten, same as last Friday': '2027-01-05', 'I need it mowed once a week on Tuesday': '2027-01-05', "I'm away this week. Next week, Tuesday at ten?": '2027-01-12',
+    })) expect([said, evidence(said)]).toEqual([said, date]);
+    for (const none of ["I'm away next week, Tuesday please", "Tuesday, next week I'm away", 'Tuesday, next week is no good', 'Is there a Friday in February?', 'the Friday after next', 'Thursday the fifth of next month', 'You came last Friday']) expect([none, evidence(none)]).toEqual([none, undefined]);
+    expect(says('once a week on Tuesday')).toBeUndefined();
+    expect(says("I'm away next week, Tuesday please")).toBeUndefined();
   });
   it('knows today by its weekday, and the days that several words mean', () => {
     for (const said of ['Monday', 'my Monday appointment', 'on Monday at ten', 'Mon']) expect([said, namesTodaysWeekday(said, '2027-01-04')]).toEqual([said, true]);
