@@ -2,7 +2,8 @@
 //!
 //! A model's kernels run on a WebGPU adapter (D3D12, Vulkan or Metal) with what
 //! does not fit there on the CPU, and a machine with no adapter at all runs on
-//! the CPU. `--backend` pins one.
+//! the CPU, as does one whose only adapter is a simulated one ([`simulated`]).
+//! `--backend` pins one.
 //!
 //! Which GPUs: the ones `--devices` (or a model's `--devices-for`) names, by
 //! their number as nvidia-smi counts them, the first carrying the model and the
@@ -26,6 +27,13 @@ fn cpu() -> Picked {
         backend: Arc::new(ggml_rs::CpuBackend::new()),
         label: "the CPU".into(),
     }
+}
+
+/// Whether a GPU is the CPU pretending to be one (Mesa's llvmpipe on a Linux server with no card, Windows' Basic Render
+/// Driver): a model on it does its work a longer way than on the CPU itself (a 1B Llama's steps took ten times as long).
+#[cfg(feature = "webgpu")]
+fn simulated(p: &Picked) -> bool {
+    p.backend.as_any().downcast_ref::<ggml_rs_wgpu::WgpuBackend>().is_some_and(|b| b.adapter().device_type == "Cpu")
 }
 
 /// What a list of devices asks for: the first GPU's number (None: the adapter WebGPU prefers, or the one
@@ -148,10 +156,12 @@ pub(crate) fn open(o: &Options, devices: &[usize]) -> Result<Picked> {
         }
         "cuda" => Err(Error::Arg("--backend cuda: there is no CUDA backend any more; auto or webgpu is the GPU".into())),
         _ => {
-            // auto: an adapter if there is one, else the CPU.
+            // auto: an adapter if there is one, else the CPU (a simulated one only where it was named).
             #[cfg(feature = "webgpu")]
             match webgpu(o, devices) {
-                Ok(p) => return Ok(p),
+                Ok(p) if !simulated(&p) || std::env::var("OAIY_WEBGPU_ADAPTER").is_ok_and(|a| !a.trim().is_empty()) => return Ok(p),
+                Ok(_) if !o.silent => eprintln!("oaiy-llm-server: no graphics card here (only a simulated one); running on the CPU"),
+                Ok(_) => {}
                 Err(e) if !o.silent => eprintln!("oaiy-llm-server: WebGPU unavailable ({e}); running on the CPU"),
                 Err(_) => {}
             }

@@ -12,7 +12,7 @@ use crate::read_f16;
 pub const BLOCK_SIZE: usize = 32;
 pub const BYTES_PER_BLOCK: usize = 18;
 
-#[inline]
+#[inline(always)]
 pub fn dequantize_block(src: &[u8], dst: &mut [f32]) {
     debug_assert_eq!(src.len(), BYTES_PER_BLOCK);
     debug_assert_eq!(dst.len(), BLOCK_SIZE);
@@ -28,6 +28,8 @@ pub fn dequantize_block(src: &[u8], dst: &mut [f32]) {
     }
 }
 
+// (into the loops made for wider vectors: src/unpack.rs)
+#[inline(always)]
 pub fn dequantize(src: &[u8], dst: &mut [f32]) {
     for (block, out) in src.chunks_exact(BYTES_PER_BLOCK).zip(dst.chunks_exact_mut(BLOCK_SIZE)) {
         dequantize_block(block, out);

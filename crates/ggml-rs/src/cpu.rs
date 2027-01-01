@@ -1,11 +1,9 @@
-//! Single-threaded fallback CPU backend with optional rayon parallelism on
-//! the heaviest op (linear / matmul).
+//! The CPU backend: what a model runs on where there is no GPU, and what runs the weights a GPU has no room for.
 //!
-//! No SIMD intrinsics yet — readability and correctness are the priority for
-//! v0. The hot-path is tiled+parallelized matmul; everything else is the
-//! straightforward loop. SIMD via `std::simd` or per-arch intrinsics is a
-//! follow-up.
+//! Nearly all of its time is matrices times vectors ([`multiply`]), on every thread and in the CPU's widest vectors
+//! (`ggml_quants::f32_dot`). The rest is plain loops, a prompt's rows spread over the threads.
 
+use ggml_quants::f32_dot;
 use rayon::prelude::*;
 
 use crate::backend::{Backend, RopeType};
@@ -13,16 +11,73 @@ use crate::quantized::QuantizedTensor;
 use crate::tensor::Tensor;
 
 #[derive(Debug, Default)]
-pub struct CpuBackend {
-    /// Min number of output rows below which matmul runs serial. Tuned by
-    /// rough rule-of-thumb; replace with a real heuristic later.
-    parallel_threshold: usize,
-}
+pub struct CpuBackend;
 
 impl CpuBackend {
     pub fn new() -> Self {
-        Self { parallel_threshold: 16 }
+        Self
     }
+}
+
+/// Rows of a matrix multiplied together (`f32_dot::dot_rows_fast` takes four at a time; a group is never cut, so that a
+/// row's sum is made one way whatever the threads and however many vectors there are).
+const GROUP: usize = 4;
+/// What a thread takes at least of a matrix (its packed bytes, times the vectors it meets): under it, waking the thread
+/// costs more than it does.
+const PIECE: usize = 64 << 10;
+/// Unpacked weights held at once: they are to stay in the core's own cache.
+const HELD: usize = 128 << 10;
+
+/// `x` [..., in] times a matrix of `out` rows, [..., out]. `rows` gives rows of the matrix as f32 (in the buffer it is
+/// handed, where they have to be unpacked) to the function it is handed. `row_bytes`: how much of memory a row is.
+fn multiply(x: &Tensor, out: usize, row_bytes: usize, rows: impl Fn(std::ops::Range<usize>, &mut Vec<f32>, &mut dyn FnMut(&[f32])) + Sync) -> Tensor {
+    let in_ = x.dim(x.rank() - 1);
+    let m = x.numel() / in_.max(1);
+    let mut shape = x.shape().to_vec();
+    *shape.last_mut().unwrap() = out;
+    if m == 0 || out == 0 {
+        return Tensor::from_vec(Vec::new(), shape);
+    }
+    let xd = x.data();
+    let held = (HELD / (in_ * 4).max(1)).clamp(GROUP, 64) / GROUP * GROUP;
+    // a few pieces a thread: a thread held up by something else leaves its later ones to the rest
+    let pieces = (out * row_bytes * m / PIECE).clamp(1, rayon::current_num_threads() * 3);
+    let piece = out.div_ceil(pieces).next_multiple_of(GROUP);
+    // each weight row with every vector, [out, m], so that a weight is read from memory once
+    let mut by_row = vec![0.0f32; out * m];
+    let work = |(at, ys): (usize, &mut [f32])| {
+        let (mut unpacked, mut sums) = (Vec::new(), [0.0f32; 64]);
+        for (b, ys) in ys.chunks_mut(held * m).enumerate() {
+            let from = at * piece + b * held;
+            let n = ys.len() / m;
+            rows(from..from + n, &mut unpacked, &mut |w| {
+                if m == 1 {
+                    return f32_dot::dot_rows_fast(w, xd, n, in_, ys);
+                }
+                for v in 0..m {
+                    f32_dot::dot_rows_fast(w, &xd[v * in_..(v + 1) * in_], n, in_, &mut sums[..n]);
+                    for (r, s) in sums[..n].iter().enumerate() {
+                        ys[r * m + v] = *s;
+                    }
+                }
+            });
+        }
+    };
+    if pieces == 1 {
+        by_row.chunks_mut(piece * m).enumerate().for_each(work);
+    } else {
+        by_row.par_chunks_mut(piece * m).enumerate().for_each(work);
+    }
+    if m == 1 {
+        return Tensor::from_vec(by_row, shape);
+    }
+    let mut y = vec![0.0f32; m * out];
+    y.par_chunks_mut(out).enumerate().for_each(|(v, ys)| {
+        for (o, y) in ys.iter_mut().enumerate() {
+            *y = by_row[o * m + v];
+        }
+    });
+    Tensor::from_vec(y, shape)
 }
 
 impl Backend for CpuBackend {
@@ -44,67 +99,15 @@ impl Backend for CpuBackend {
     fn linear(&self, x: &Tensor, w: &Tensor) -> Tensor {
         // x: [..., in]; w: [out, in]; result: [..., out]
         assert_eq!(w.rank(), 2, "linear: weight must be 2D, got rank {}", w.rank());
-        let in_ = x.dim(x.rank() - 1);
-        let out = w.dim(0);
-        assert_eq!(w.dim(1), in_, "linear: x[..,{in_}] vs w[{},{}]", w.dim(0), w.dim(1));
-
-        let b = x.numel() / in_;
-        let mut y = vec![0.0f32; b * out];
-        let xd = x.data();
-        let wd = w.data();
-
-        let body = |bi: usize, y_row: &mut [f32]| {
-            let xb = &xd[bi * in_..(bi + 1) * in_];
-            for o in 0..out {
-                let wo = &wd[o * in_..(o + 1) * in_];
-                let mut acc = 0.0f32;
-                for i in 0..in_ {
-                    acc += xb[i] * wo[i];
-                }
-                y_row[o] = acc;
-            }
-        };
-
-        if b >= self.parallel_threshold {
-            y.par_chunks_mut(out)
-                .enumerate()
-                .for_each(|(bi, row)| body(bi, row));
-        } else if out >= 256 {
-            // decode feeds one row; split the outputs instead
-            // (a tied 128k-vocab head is a second of single-thread work a
-            // token). Same products in the same order, so the same bits.
-            for bi in 0..b {
-                let xb = &xd[bi * in_..(bi + 1) * in_];
-                y[bi * out..(bi + 1) * out].par_chunks_mut(64).enumerate().for_each(|(ci, ys)| {
-                    for (j, yo) in ys.iter_mut().enumerate() {
-                        let o = ci * 64 + j;
-                        let wo = &wd[o * in_..(o + 1) * in_];
-                        let mut acc = 0.0f32;
-                        for i in 0..in_ {
-                            acc += xb[i] * wo[i];
-                        }
-                        *yo = acc;
-                    }
-                });
-            }
-        } else {
-            for (bi, row) in y.chunks_mut(out).enumerate() {
-                body(bi, row);
-            }
-        }
-
-        let mut shape = x.shape().to_vec();
-        *shape.last_mut().unwrap() = out;
-        Tensor::from_vec(y, shape)
+        let (in_, wd) = (w.dim(1), w.data());
+        assert_eq!(in_, x.dim(x.rank() - 1), "linear: x[..,{}] vs w[{},{in_}]", x.dim(x.rank() - 1), w.dim(0));
+        multiply(x, w.dim(0), in_ * 4, |rows, _, each| each(&wd[rows.start * in_..rows.end * in_]))
     }
 
     // quantized projections without a whole-matrix dequantize.
-    // The trait default inflates the entire weight to F32 on every call (and
-    // `linear` then runs one thread while fewer than 16 rows come in, i.e. every
-    // decode step). This dequantizes one weight row at a time per worker, dots
-    // it with each input row, and splits the output rows across threads. The
-    // per-element products and their order match `linear`'s, so results are
-    // the same bits; the WebGPU backend relies on it for weights left on the host.
+    // The trait default inflates the entire weight to F32 on every call. This unpacks a few rows at a time, as they are
+    // multiplied, and gives the bits `linear` gives of the unpacked weight: the WebGPU backend relies on it for weights
+    // left on the host.
     fn linear_q(&self, x: &Tensor, w: &QuantizedTensor) -> Tensor {
         let dtype = w.dtype();
         let in_ = x.dim(x.rank() - 1);
@@ -119,42 +122,14 @@ impl Backend for CpuBackend {
             ggml_quants::dequantize(dtype, host.bytes(), &mut dense).expect("linear_q: dequantize failed");
             return self.linear(x, &Tensor::from_vec(dense, host.shape().to_vec()));
         }
-        let out = w.dim(0);
         let row_bytes = in_ / dtype.block_size() * dtype.type_size();
         let bytes = w.bytes();
-        let m = x.numel() / in_;
-        let mut shape = x.shape().to_vec();
-        *shape.last_mut().unwrap() = out;
-        if m == 0 || out == 0 {
-            return Tensor::from_vec(Vec::new(), shape);
-        }
-        let xd = x.data();
-        // Output rows per task: enough work to amortize the scheduling.
-        const ROWS: usize = 16;
-        let mut yt = vec![0.0f32; out * m]; // [out, m]
-        yt.par_chunks_mut(m * ROWS).enumerate().for_each(|(ci, chunk)| {
-            let mut row = vec![0.0f32; in_];
-            for (ri, ys) in chunk.chunks_mut(m).enumerate() {
-                let o = ci * ROWS + ri;
-                ggml_quants::dequantize(dtype, &bytes[o * row_bytes..(o + 1) * row_bytes], &mut row)
-                    .expect("linear_q: dequantize failed");
-                for (bi, y) in ys.iter_mut().enumerate() {
-                    let xb = &xd[bi * in_..(bi + 1) * in_];
-                    let mut acc = 0.0f32;
-                    for i in 0..in_ {
-                        acc += xb[i] * row[i];
-                    }
-                    *y = acc;
-                }
-            }
-        });
-        let mut y = vec![0.0f32; m * out];
-        for o in 0..out {
-            for bi in 0..m {
-                y[bi * out + o] = yt[o * m + bi];
-            }
-        }
-        Tensor::from_vec(y, shape)
+        multiply(x, w.dim(0), row_bytes, |rows, unpacked, each| {
+            unpacked.resize(rows.len() * in_, 0.0);
+            ggml_quants::dequantize_fast(dtype, &bytes[rows.start * row_bytes..rows.end * row_bytes], unpacked)
+                .expect("linear_q: dequantize failed");
+            each(unpacked)
+        })
     }
 
     fn rmsnorm(&self, x: &Tensor, weight: &Tensor, eps: f32) -> Tensor {
@@ -610,6 +585,41 @@ mod tests {
                 assert!(worst < 1e-5, "seq {seq} past {past} window {window:?}: {worst}");
             }
         }
+    }
+
+    /// A decode step's matrices at a 1B Llama's shape (16 layers and the head, 0.8 GB of Q4_K and Q6_K), and a 64-token
+    /// prompt's: as a thread of its own calls them, and from inside the thread pool.
+    #[test]
+    #[ignore = "a timing; run with --nocapture"]
+    fn measure_a_step_at_a_1b_llamas_shape() {
+        use ggml_quants::GgmlType::{Q4_K, Q6_K};
+        let matrix = |rows: usize, k: usize, dtype: ggml_quants::GgmlType| {
+            let n = rows * k / dtype.block_size() * dtype.type_size();
+            QuantizedTensor::from_bytes_cpu((0..n).map(|i| (i * 31 % 61) as u8).collect(), vec![rows, k], dtype)
+        };
+        let layers: Vec<Vec<QuantizedTensor>> = (0..16)
+            .map(|_| [(2048, 2048), (512, 2048), (512, 2048), (2048, 2048), (16384, 2048), (2048, 8192)].iter().map(|&(r, k)| matrix(r, k, Q4_K)).collect())
+            .collect();
+        let head = matrix(128256, 2048, Q6_K);
+        let cpu = CpuBackend::new();
+        let step = |m: usize| {
+            let (x, wide) = (Tensor::from_vec(vec![0.01; 2048 * m], vec![m, 2048]), Tensor::from_vec(vec![0.01; 8192 * m], vec![m, 8192]));
+            for l in &layers {
+                l.iter().for_each(|w| drop(cpu.linear_q(if w.dim(1) == 2048 { &x } else { &wide }, w)));
+            }
+            drop(cpu.linear_q(&Tensor::from_vec(vec![0.01; 2048], vec![1, 2048]), &head));
+        };
+        let time = |what: &str, m: usize, n: u32, pooled: bool| {
+            let run = || (0..n).for_each(|_| step(m));
+            let t = std::time::Instant::now();
+            if pooled { rayon::scope(|_| run()) } else { run() }
+            println!("{what}: {:.1} ms", t.elapsed().as_secs_f64() * 1e3 / n as f64);
+        };
+        step(1);
+        time("a step", 1, 12, false);
+        time("a step, in the pool", 1, 12, true);
+        time("a 64-token prompt", 64, 2, false);
+        time("a 64-token prompt, in the pool", 64, 2, true);
     }
 
     /// Attention at a 3B Llama's shape (24 query heads, 8 KV heads of 128) over 2,000 positions: a decode step's (one

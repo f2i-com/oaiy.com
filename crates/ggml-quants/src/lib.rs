@@ -13,6 +13,7 @@
 pub mod dtype;
 pub mod error;
 pub mod f32_dot;
+mod unpack;
 
 // The block formats, a module each under the name GGML gives it (`q4_k`, `iq4_xs`, ...), their files grouped by
 // family: ggml's first formats (32 values a block and a scale, Q4_1's and Q5_1's a minimum too) with Q2_0; the
@@ -27,6 +28,7 @@ pub use legacy::{q2_0, q4_0, q4_1, q5_0, q5_1, q8_0};
 
 pub use dtype::GgmlType;
 pub use error::{QuantError, Result};
+pub use unpack::dequantize_fast;
 
 use half::f16;
 
@@ -111,6 +113,7 @@ fn dequant_f16(src: &[u8], dst: &mut [f32]) {
     }
 }
 
+#[inline(always)]
 fn dequant_bf16(src: &[u8], dst: &mut [f32]) {
     debug_assert_eq!(src.len(), dst.len() * 2);
     for (chunk, out) in src.chunks_exact(2).zip(dst.iter_mut()) {
