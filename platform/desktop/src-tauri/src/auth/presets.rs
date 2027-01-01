@@ -636,6 +636,8 @@ mod tests {
     /// The owner's side of the orchestration adds twelve: eleven are the owner's alone (`auth.read`, `auth.manage`, `auth.revoke`,
     /// `ai.admin`: who asks, letting an app in or out, which models are asked, prices and charges), and asking for an app in the Agent's preview is
     /// `agent.serve` (one, for `agent`: the owner is told it is the Agent that asks, so no other app may).
+    /// Opening the engines' controls with their key adds one (`services.define`, since their settings name programs to run: for `owner` and
+    /// `cli-admin`).
     #[test]
     fn what_each_preset_reaches_of_the_routes_that_existed() {
         let reaches: Vec<(&str, usize)> = ALL_PRESETS
@@ -645,14 +647,14 @@ mod tests {
         assert_eq!(
             reaches,
             [
-                ("owner", 165 + 11 + 8 + 3 + 6 + 1 + 19 + 1 + 4 + 6 + 5 + 14), // local voice backend
+                ("owner", 165 + 11 + 8 + 3 + 6 + 1 + 19 + 1 + 4 + 6 + 5 + 14 + 1), // local voice backend
                 ("agent", 78 + 5 + 7 + 3 + 5 + 2 + 4 + 4 + 4 + 1 + 1),
                 ("flows", 64 + 3 + 6 + 2 + 4),
                 ("flows-host", 54 + 3 + 6 + 2 + 4),
                 ("flows-web", 38 + 3 + 6 + 2),
                 ("formlogic", 36 + 3 + 1 + 2),
                 ("cli", 75 + 1 + 3 + 1 + 1 + 2 + 4),
-                ("cli-admin", 86 + 1 + 3 + 1 + 1 + 2 + 4),
+                ("cli-admin", 86 + 1 + 3 + 1 + 1 + 2 + 4 + 1),
                 ("mcp", 7),
                 ("readonly", 28 + 1 + 1 + 2),
                 ("companion", 17 + 4 + 1 + 2 + 1),

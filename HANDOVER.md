@@ -150,11 +150,13 @@ Not released yet. [docs/SERVER.md](docs/SERVER.md) is the guide for the person w
 - **The dashboard opens in a browser**, behind the owner's sign-in. A change that needs the password asks for it again.
 - **`install.sh`** installs or updates the server as a systemd service and makes the owner login.
 - **ARM64.** A release builds `oaiy-server-<v>-linux-arm64.tar.gz` on an ARM64 runner.
-- **MCP tokens.** `--preset mcp` can change things, at once and without asking. `--preset readonly --scope control.read` can only look; it still reads contacts and logs.
+- **MCP tokens.** `--preset mcp` can change things, at once and without asking. `--preset readonly --scope control.read` can only look; it still reads contacts and logs. `auth token create`, `list` and `revoke` now work while the server runs (before, it had to be stopped first).
+- **The engines ask other users of the server for a key.** Their settings name programs to run, so another account on the same computer could have run one as OAIY. On Linux the server sees which user made a connection: OAIY's own programs go on as before, and anyone else, a browser over SSH included, needs a key. The dashboard opens Engines with its key, and shows the one for the models' API.
 
 **Changed**
 - **Models on the processor are much faster.** Weights are unpacked with AVX2 or AVX-512 where the processor has them, several rows are multiplied at once, the threads stay awake through a step, and the number of threads is found by trying. In one step of a 1B model with 32 threads, 256 ms became 36 ms.
 - **A simulated graphics card is not used.** Where the only card is a software one (llvmpipe, Basic Render), the processor does the work. `OAIY_WEBGPU_ADAPTER` still names one on purpose.
+- **OAIY takes only its own engines for its own.** An OAIY that starts looks for engines already running. It took any at that port, also another person's or another OAIY's; now they must be run by the same user with the same settings.
 
 **Checked**
 - Clean Ubuntu 24.04 with no graphics card: installed, updated over itself, signed in with a browser, a model added, and a question answered.
@@ -162,6 +164,7 @@ Not released yet. [docs/SERVER.md](docs/SERVER.md) is the guide for the person w
 - ARM64 ran under emulation only.
 
 **Not done**
+- On Windows the engines do not tell users apart: anyone signed in to a Windows server can open their pages.
 - No run on a real ARM64 computer, or on a server with a graphics card.
 - A plugin's own screen does not open in the browser dashboard: the page's rules stop scripts written into it. The dashboard says so.
 - The Agent and the flow editor are not in the server's dashboard.

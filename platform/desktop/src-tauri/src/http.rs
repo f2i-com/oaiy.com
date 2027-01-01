@@ -3291,6 +3291,7 @@ mod tests {
             // Choosing the engines' models, starting and stopping their language model.
             (Method::PUT, "/api/engines/defaults"),
             (Method::PUT, "/api/engines/egpu"),
+            (Method::POST, "/api/engines/open"),
             (Method::POST, "/api/engines/llm/start"),
             (Method::POST, "/api/engines/llm/stop"),
             (Method::POST, "/api/engines/llm/restart"),

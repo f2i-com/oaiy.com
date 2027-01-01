@@ -8,32 +8,34 @@
 //! peer with no forwarded header and no `Origin` (4.5.3), and is `{"kind":"con","label":"console"}` in the audit
 //! log. Anyone who can read `console.token` is the data folder's owner or root: the same trust as editing the files.
 //!
-//! The five console-only routes (class `Console` in the table): `POST /api/auth/console/reset-password` (also the way
-//! `auth init` creates the first owner), `setup-code`, `session-link`, `sessions/revoke-all` and
-//! `GET /api/auth/console/status`.
+//! The eight console-only routes (class `Console` in the table): `POST /api/auth/console/reset-password` (also the way
+//! `auth init` creates the first owner), `setup-code`, `session-link`, `sessions/revoke-all`, `GET /api/auth/console/status`,
+//! and the tokens of `auth token`: made with `POST /api/auth/console/tokens`, listed with `GET`, revoked with
+//! `DELETE /api/auth/console/tokens/:id`.
 
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{Extension, State};
+use axum::extract::{Extension, Path as UrlPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::audit::Context as AuditContext;
 use super::guard::{Denial, RequestInfo};
 use super::login::{read_json, LoginState, Secret};
+use super::presets::Preset;
 use super::principal::{Actor, Principal};
 use super::scopes::ScopeSet;
 use super::scrub::scrub_line;
 use super::session::LoginFacts;
 use super::setup::{MakeError, VALID_MS};
-use super::store::MintSpec;
+use super::store::{canonical_origin, AuthStore, MintFailure, MintSpec};
 use super::token::Kind;
 
 /// The file the console credential is in.
@@ -51,6 +53,8 @@ pub fn routes() -> Router<Arc<LoginState>> {
         .route("/api/auth/console/session-link", post(session_link))
         .route("/api/auth/console/sessions/revoke-all", post(revoke_all))
         .route("/api/auth/console/status", get(status))
+        .route("/api/auth/console/tokens", get(token_list).post(token_create))
+        .route("/api/auth/console/tokens/:id", delete(token_revoke))
 }
 
 #[derive(Deserialize)]
@@ -226,6 +230,117 @@ async fn status(
     };
     command(&st, &actor, &info, "status");
     Json(st.status_json()).into_response()
+}
+
+// ---- the tokens of `auth token` ------------------------------------------------------------------
+
+const DAY_MS: u64 = 24 * 3_600_000;
+
+/// What `auth token create` asks for: of a stopped server's files and of a running server alike.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct TokenAsk {
+    pub preset: String,
+    /// Scopes beside the preset's.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// How long it lives. Unsaid: a day with a dangerous scope, 90 days with none.
+    #[serde(default, rename = "ttlMs")]
+    pub ttl_ms: Option<u64>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub origin: Option<String>,
+}
+
+impl TokenAsk {
+    /// The credential it asks for, or why there is none.
+    pub fn spec(&self) -> Result<MintSpec, String> {
+        let preset = Preset::by_name(&self.preset)
+            .filter(|p| p.grantable_on_request() || *p == Preset::CliAdmin)
+            .ok_or_else(|| format!("{:?} is not a preset a token can hold (the tokens' presets: cli, cli-admin, readonly, mcp, agent, flows, flows-web, formlogic, companion)", self.preset))?;
+        let more = ScopeSet::parse(self.scopes.iter().map(String::as_str)).map_err(|e| e.to_string())?;
+        let scopes = preset.scopes().union(&more);
+        let ttl_ms = self.ttl_ms.unwrap_or(if scopes.has_dangerous() { DAY_MS } else { 90 * DAY_MS });
+        let mut spec = MintSpec::new(Kind::Pat, self.label.as_deref().unwrap_or("console token"), scopes, ttl_ms);
+        spec.preset = Some(preset);
+        if let Some(origin) = &self.origin {
+            spec.origins = vec![canonical_origin(origin).ok_or_else(|| format!("{origin:?} is not an origin (scheme://host[:port])"))?];
+        }
+        Ok(spec)
+    }
+}
+
+/// The tokens that work now, as `auth token list` shows them: `{id, label, preset, daysLeft}`, never a secret.
+pub fn live_tokens(store: &AuthStore, now: u64) -> Vec<Value> {
+    store
+        .records()
+        .into_iter()
+        .filter(|r| r.kind == Kind::Pat && r.revoked_ms.is_none() && now < r.expires_ms)
+        .map(|r| json!({ "id": r.id, "label": r.label, "preset": r.preset, "daysLeft": (r.expires_ms - now) / DAY_MS }))
+        .collect()
+}
+
+async fn token_create(
+    State(st): State<Arc<LoginState>>,
+    principal: Option<Extension<Principal>>,
+    info: Option<Extension<RequestInfo>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let actor = match console_actor(principal) {
+        Ok(a) => a,
+        Err(d) => return failed(d),
+    };
+    let ask: TokenAsk = match read_json(&headers, body).await {
+        Ok(r) => r,
+        Err(d) => return failed(d),
+    };
+    command(&st, &actor, &info, "token-create");
+    let spec = match ask.spec() {
+        Ok(s) => s,
+        Err(why) => return failed(Denial::bad_request(why)),
+    };
+    match st.store().mint(spec) {
+        Ok(made) => {
+            st.critical("credential.created", Some(&actor), &ctx(&info), json!({ "id": made.id, "preset": ask.preset }));
+            Json(json!({ "id": made.id, "token": made.token })).into_response()
+        }
+        Err(e @ MintFailure::StoreUnavailable(_)) => failed(Denial::new(StatusCode::SERVICE_UNAVAILABLE, "store_unavailable", e.to_string())),
+        Err(e) => failed(Denial::bad_request(e.to_string())),
+    }
+}
+
+async fn token_list(
+    State(st): State<Arc<LoginState>>,
+    principal: Option<Extension<Principal>>,
+    info: Option<Extension<RequestInfo>>,
+) -> Response {
+    let actor = match console_actor(principal) {
+        Ok(a) => a,
+        Err(d) => return failed(d),
+    };
+    command(&st, &actor, &info, "token-list");
+    Json(json!({ "tokens": live_tokens(&st.store(), st.clock.now_ms()) })).into_response()
+}
+
+async fn token_revoke(
+    State(st): State<Arc<LoginState>>,
+    principal: Option<Extension<Principal>>,
+    info: Option<Extension<RequestInfo>>,
+    UrlPath(id): UrlPath<String>,
+) -> Response {
+    let actor = match console_actor(principal) {
+        Ok(a) => a,
+        Err(d) => return failed(d),
+    };
+    command(&st, &actor, &info, "token-revoke");
+    // (a token, and not this console's own credential or a session, which `auth sessions revoke-all` ends)
+    let is_token = st.store().record(&id).is_some_and(|r| r.kind == Kind::Pat);
+    if !is_token || !st.store().revoke(&id, "revoked") {
+        return failed(Denial::new(StatusCode::NOT_FOUND, "not_found", "There is no such live token: `auth token list` has them."));
+    }
+    st.critical("credential.revoked", Some(&actor), &ctx(&info), json!({ "id": id }));
+    Json(json!({ "ok": true })).into_response()
 }
 
 // ---- the credential and its files ----------------------------------------------------------------

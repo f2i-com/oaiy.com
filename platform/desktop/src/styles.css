@@ -2447,6 +2447,8 @@ input.is-mono { font-family: var(--font-mono); font-size: 12px; }
 .embedded-note h2 { margin: 10px 0 var(--stack-gap); font-size: 17px; }
 .embedded-note p { margin: 0 0 18px; font-size: var(--text-body); color: var(--muted); overflow-wrap: anywhere; }
 .embedded-note .btn { text-decoration: none; }
+.embedded-note h3 { margin: 24px 0 6px; font-size: var(--text-body); }
+.embedded-note pre { margin: 0 0 18px; white-space: pre-wrap; overflow-wrap: anywhere; }
 /* Under the webview while it opens (the first time, it is made): covered by the page once it is there. */
 .embedded-opening { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; gap: 8px; margin: 0; color: var(--faint); font-size: 12.5px; }
 

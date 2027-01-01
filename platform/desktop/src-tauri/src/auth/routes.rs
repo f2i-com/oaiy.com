@@ -222,6 +222,9 @@ pub static ROUTES: &[Route] = &[
     console_new(Verb::Post, "/api/auth/console/session-link"),
     console_new(Verb::Post, "/api/auth/console/sessions/revoke-all"),
     console_new(Verb::Get, "/api/auth/console/status"),
+    console_new(Verb::Get, "/api/auth/console/tokens"),
+    console_new(Verb::Post, "/api/auth/console/tokens"),
+    console_new(Verb::Delete, "/api/auth/console/tokens/:id"),
     // Desk credentials only (the role is read from the credential).
     desk_rsv(Verb::Get, "/api/local-protection/webview-key"),
     // Cookie sessions with their own rule (4.7); no scope.
@@ -1148,7 +1151,7 @@ mod tests {
             classes["any-credential"],
             ["GET /api/auth/whoami", "POST /api/auth/derive"]
         );
-        assert_eq!(classes["console"].len(), 5);
+        assert_eq!(classes["console"].len(), 8);
         assert_eq!(classes["session"].len(), 5);
         assert_eq!(classes["desk"], ["GET /api/local-protection/webview-key"]);
         assert!(!classes.contains_key("unclassified"));
@@ -1238,12 +1241,12 @@ mod tests {
         // seven of the receptionist's transfers and messages).
         assert_eq!(
             want.len(),
-            161 + 41 + 60 - 1 + 4 + 7 + 8 + 3 + 6 + 1 + 19 + 1 + 4 + 6 + 5 + 14 + 19,
+            161 + 41 + 60 - 1 + 4 + 7 + 8 + 3 + 6 + 1 + 19 + 1 + 4 + 6 + 5 + 14 + 19 + 1 + 3,
             "the rows of the design and its documented differences"
         );
         assert_eq!(
-            added, 64 + 14 + 19,
-            "the routes added since the appendix include the local voice backend choice, the lightweight voices, the model that holds calls itself, the speech engines and the orchestration (its owner's side and its apps')"
+            added, 64 + 14 + 19 + 1 + 3,
+            "the routes added since the appendix include the local voice backend choice, the lightweight voices, the model that holds calls itself, the speech engines, the orchestration (its owner's side and its apps'), opening the engines' controls and the console's tokens"
         );
         // Four rows the appendix reserves were built (the messages and the ring's settings): the scope is the
         // design's and the `since` is 1, since the routes exist.

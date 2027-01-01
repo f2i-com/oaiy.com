@@ -38,6 +38,8 @@
 #       ticked); the vault design's reserved /api/backup rows below are a different design's and are not these;
 #   + PUT /api/engines/egpu (models.write, as the engines' other choices beside it; marked "added since the
 #       appendix"): the language model set to run on a Mac's eGPU, chosen from the Agent page's header;
+#   + POST /api/engines/open (services.define, as installing a service: the engines' settings name programs to run;
+#       marked "added since the appendix"): the address the engines' own pages open at, their key in it;
 #   + the nineteen routes of OAIY Network (`network/primary.rs`, docs/NETWORK.md; marked "added since the appendix"):
 #       its status, settings, discovery and pairing, a worker's approval of a primary and unpairing (auth.read,
 #       auth.manage, auth.revoke: whom this computer trusts), a paired worker's models (ai.use, as this
@@ -78,6 +80,9 @@ POST /api/auth/console/setup-code console 2 all
 POST /api/auth/console/session-link console 2 all
 POST /api/auth/console/sessions/revoke-all console 2 all
 GET /api/auth/console/status console 2 all
+GET /api/auth/console/tokens console 2 all  # added since the appendix: `auth token` of a running server
+POST /api/auth/console/tokens console 2 all  # added since the appendix
+DELETE /api/auth/console/tokens/:id console 2 all  # added since the appendix
 GET /api/local-protection/webview-key desk 2 all
 POST /api/auth/logout session 2 all
 POST /api/auth/elevate session 2 all
@@ -109,6 +114,7 @@ POST /api/services scope:services.define 1 all
 DELETE /api/services/:id scope:services.define 1 all
 POST /api/services/:id/uninstall scope:services.define 1 all
 GET /api/services/:id/export scope:services.define 1 all
+POST /api/engines/open scope:services.define 1 all  # added since the appendix: the engines' own pages, with their key
 GET /api/models scope:models.read 1 all
 GET /api/models/catalog scope:models.read 1 all
 GET /api/models/downloads scope:models.read 1 all

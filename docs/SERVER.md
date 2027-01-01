@@ -67,6 +67,8 @@ sudo oaiyctl auth token create --preset readonly --scope control.read
 
 It still reads your contacts and the logs.
 
+`sudo oaiyctl auth token list` shows the tokens, and `sudo oaiyctl auth token revoke <id>` ends one at once.
+
 **Settings → Agent** in the dashboard has a switch that stops every change, and a list of the changes made.
 [What the tools do](AGENT_CONTROL.md).
 

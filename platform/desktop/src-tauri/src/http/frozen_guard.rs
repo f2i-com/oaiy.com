@@ -6,11 +6,12 @@
 //! for four lines of `is_personal_path` (marked there) that name the routes the receptionist's transfers and
 //! messages add (`/api/ring/*`, `/api/messages/*`) and for the lines (marked there) that name the routes of the
 //! backup (`/api/backup/status`, `/api/backup/agent/*`, `/api/backup/agent-import*`) and for the line (marked there)
-//! that names the route choosing the eGPU's model (`/api/engines/egpu`), and for the function and its lines (marked
+//! that names the route choosing the eGPU's model (`/api/engines/egpu`), for the line (marked there) that names the
+//! route opening the engines' controls (`/api/engines/open`), and for the function and its lines (marked
 //! there) that name OAIY Network's routes (`/api/network/*`). Those routes did not exist at
 //! 2ea1ee8 and were given the guard of every route of their kind (a read is a restricted read, a change is
 //! privileged, what carries the Agent's storage is an export read) when they were built, before the access model
-//! merged (the eGPU's, built after it, has the guard of the engines' other choices); the differential compares the
+//! merged (the eGPU's and the one that opens the controls, built after it, have the guard of the engines' other choices); the differential compares the
 //! live guard with this one on them, and can only do so fairly if this one knows them. Nothing else is changed. Do not edit it: the differential
 //! test in `legacy_neutrality.rs` exists to notice when the live guard stops answering as this one does, and
 //! it can only do that against a copy that does not move with it.
@@ -178,6 +179,8 @@ fn is_engine_control_path(path: &str) -> bool {
         // (Not in the guard of 2ea1ee8: the same line as the live guard's, for the route that chooses the eGPU's
         // model. See the module docs.)
         || path == "/api/engines/egpu"
+        // (Nor this one: the route that opens the engines' controls.)
+        || path == "/api/engines/open"
         || path.starts_with("/api/engines/llm/")
 }
 

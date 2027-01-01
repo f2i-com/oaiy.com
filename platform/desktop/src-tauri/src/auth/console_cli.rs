@@ -26,9 +26,7 @@
 //! form (a `sudo oaiy-server auth init` would otherwise make `/root/.oaiy-server` and report success); a permission
 //! error on an auth file is an error naming the file, never "corrupt". `check` is read-only and takes no lock.
 //!
-//! **What is not here.** `flows list|approve` belongs to the flow authority (a later package) and says so. A running
-//! server's credential routes (`auth token` against it) are the credentials API's (a later package): `token`
-//! edits the files of a stopped server, and says so when the server is running.
+//! **What is not here.** `flows list|approve` belongs to the flow authority (a later package) and says so.
 //!
 //! Exit codes: 0 done, 1 could not, 2 misused, 78 a refusal of the configuration or of a file (what the shipped unit
 //! does not restart).
@@ -43,18 +41,16 @@ use zeroize::Zeroizing;
 
 use super::audit::{AuditLog, Context as AuditContext};
 use super::clock::{Clock, SystemClock};
-use super::console::{status_lines, INFO_FILE, TOKEN_FILE};
+use super::console::{live_tokens, status_lines, TokenAsk, INFO_FILE, TOKEN_FILE};
 use super::exposure::{self, Config, Facts};
 use super::lock::LockError;
 use super::mode::Exposure;
 use super::owner::{self, CreateError, OwnerDoc};
 use super::password::{Argon2Engine, PasswordEngine};
 use super::policy::{self, Reason};
-use super::presets::Preset;
 use super::principal::Actor;
-use super::scopes::ScopeSet;
 use super::setup::{SetupCode, Status, VALID_MS};
-use super::store::{AuthStore, Host, MintFailure, MintSpec, SecureWriter, StoreError};
+use super::store::{AuthStore, Host, MintFailure, SecureWriter, StoreError};
 use super::token::{self, Kind};
 
 pub const EXIT_OK: i32 = 0;
@@ -733,24 +729,7 @@ fn stopped(
             EXIT_OK
         }
         Command::TokenList => {
-            let now = clock.now_ms();
-            let mut any = false;
-            for r in store.records().into_iter().filter(|r| r.kind == Kind::Pat && r.revoked_ms.is_none() && now < r.expires_ms) {
-                any = true;
-                say(
-                    io,
-                    format!(
-                        "{}  {}  preset {}  expires in {} days",
-                        r.id,
-                        r.label,
-                        r.preset.as_deref().unwrap_or("-"),
-                        (r.expires_ms - now) / DAY_MS
-                    ),
-                );
-            }
-            if !any {
-                say(io, "no paired tokens");
-            }
+            say_tokens(&live_tokens(store, clock.now_ms()), io);
             EXIT_OK
         }
         Command::TokenRevoke { id } => {
@@ -763,7 +742,20 @@ fn stopped(
             }
         }
         Command::TokenCreate { preset, scopes, ttl, label, origin } => {
-            token_create(store, preset, scopes, ttl.as_deref(), label.as_deref(), origin.as_deref(), io)
+            let made = token_ask(preset, scopes, ttl.as_deref(), label.as_deref(), origin.as_deref())
+                .and_then(|ask| ask.spec())
+                .and_then(|spec| store.mint(spec).map_err(|e| match e {
+                    MintFailure::ScopeNotGrantable(why) => why,
+                    e => e.to_string(),
+                }));
+            match made {
+                Ok(minted) => {
+                    let _ = store.flush();
+                    say_token(&minted.id, &minted.token, io);
+                    EXIT_OK
+                }
+                Err(why) => fail(io, why),
+            }
         }
         Command::Check | Command::Flows => EXIT_USAGE,
     };
@@ -852,62 +844,30 @@ pub fn parse_ttl(text: &str) -> Option<u64> {
     n.checked_mul(unit_ms)
 }
 
-fn token_create(
-    store: &AuthStore,
-    preset: &str,
-    extra_scopes: &[String],
-    ttl: Option<&str>,
-    label: Option<&str>,
-    origin: Option<&str>,
-    io: &mut Io<'_>,
-) -> i32 {
-    let Some(p) =
-        Preset::by_name(preset).filter(|p| p.grantable_on_request() || *p == Preset::CliAdmin)
-    else {
-        return fail(io, format!("{preset:?} is not a preset a token can hold (the tokens' presets: cli, cli-admin, readonly, mcp, agent, flows, flows-web, formlogic, companion)"));
-    };
-    let mut scopes = p.scopes();
-    if !extra_scopes.is_empty() {
-        match ScopeSet::parse(extra_scopes.iter().map(String::as_str)) {
-            Ok(more) => scopes = scopes.union(&more),
-            Err(e) => return fail(io, e.to_string()),
-        }
+/// What the words of `auth token create` ask for.
+fn token_ask(preset: &str, scopes: &[String], ttl: Option<&str>, label: Option<&str>, origin: Option<&str>) -> Result<TokenAsk, String> {
+    let ttl_ms = ttl.map(|t| parse_ttl(t).ok_or_else(|| format!("{t:?} is not a lifetime: use 30d, 12h, 90m or 600s"))).transpose()?;
+    Ok(TokenAsk {
+        preset: preset.to_string(),
+        scopes: scopes.to_vec(),
+        ttl_ms,
+        label: label.map(str::to_string),
+        origin: origin.map(str::to_string),
+    })
+}
+
+fn say_token(id: &str, token: &str, io: &mut Io<'_>) {
+    say(io, format!("id: {id}"));
+    say(io, format!("token (shown once): {token}"));
+}
+
+fn say_tokens(tokens: &[Value], io: &mut Io<'_>) {
+    for t in tokens {
+        let s = |k: &str| t[k].as_str().unwrap_or("-").to_string();
+        say(io, format!("{}  {}  preset {}  expires in {} days", s("id"), s("label"), s("preset"), t["daysLeft"]));
     }
-    // A dangerous scope is a 24-hour token; the rest live 90 days unless asked otherwise.
-    let default_ttl = if scopes.has_dangerous() {
-        DAY_MS
-    } else {
-        90 * DAY_MS
-    };
-    let ttl_ms = match ttl {
-        Some(t) => match parse_ttl(t) {
-            Some(ms) => ms,
-            None => {
-                return fail(
-                    io,
-                    format!("{t:?} is not a lifetime: use 30d, 12h, 90m or 600s"),
-                )
-            }
-        },
-        None => default_ttl,
-    };
-    let mut spec = MintSpec::new(Kind::Pat, label.unwrap_or("console token"), scopes, ttl_ms);
-    spec.preset = Some(p);
-    if let Some(o) = origin {
-        match super::store::canonical_origin(o) {
-            Some(c) => spec.origins = vec![c],
-            None => return fail(io, format!("{o:?} is not an origin (scheme://host[:port])")),
-        }
-    }
-    match store.mint(spec) {
-        Ok(minted) => {
-            let _ = store.flush();
-            say(io, format!("id: {}", minted.id));
-            say(io, format!("token (shown once): {}", minted.token));
-            EXIT_OK
-        }
-        Err(MintFailure::ScopeNotGrantable(why)) => fail(io, why),
-        Err(e) => fail(io, e.to_string()),
+    if tokens.is_empty() {
+        say(io, "no paired tokens");
     }
 }
 
@@ -955,12 +915,16 @@ fn running(command: Command, client: &Client, auth_dir: &Path, io: &mut Io<'_>) 
             ),
             Err(code) => return code,
         },
-        Command::TokenCreate { .. } | Command::TokenList | Command::TokenRevoke { .. } => {
-            return fail(
-                io,
-                "the server is running, and its credentials API is not part of this build: stop the server and run this again to edit its files",
-            )
+        Command::TokenCreate { preset, scopes, ttl, label, origin } => {
+            match token_ask(preset, scopes, ttl.as_deref(), label.as_deref(), origin.as_deref()) {
+                Ok(ask) => client.call(Method::POST, "/api/auth/console/tokens", Some(json!(ask))),
+                Err(why) => return fail(io, why),
+            }
         }
+        Command::TokenList => client.call(Method::GET, "/api/auth/console/tokens", None),
+        // (an id is hex: what is not one goes nowhere near the address)
+        Command::TokenRevoke { id } if !id.bytes().all(|b| b.is_ascii_alphanumeric()) => return fail(io, format!("no live credential {id}")),
+        Command::TokenRevoke { id } => client.call(Method::DELETE, &format!("/api/auth/console/tokens/{id}"), None),
         Command::Check | Command::Flows => return EXIT_USAGE,
     };
     let (status, body) = match outcome {
@@ -1010,6 +974,9 @@ fn running(command: Command, client: &Client, auth_dir: &Path, io: &mut Io<'_>) 
                 body["devices"].as_u64().unwrap_or(0)
             ),
         ),
+        Command::TokenCreate { .. } => say_token(body["id"].as_str().unwrap_or("?"), body["token"].as_str().unwrap_or("?"), io),
+        Command::TokenList => say_tokens(body["tokens"].as_array().map_or(&[][..], Vec::as_slice), io),
+        Command::TokenRevoke { id } => say(io, format!("revoked {id}")),
         Command::Init { .. } | Command::ResetPassword { .. } => {
             if body["created"] == true {
                 say(

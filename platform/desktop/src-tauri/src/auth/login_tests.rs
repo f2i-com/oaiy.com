@@ -68,9 +68,11 @@ const REAL: [&str; 16] = [
     "/api/auth/console/setup-code",
     "/api/auth/console/session-link",
 ];
-const REAL_MORE: [&str; 2] = [
+const REAL_MORE: [&str; 4] = [
     "/api/auth/console/sessions/revoke-all",
     "/api/auth/console/status",
+    "/api/auth/console/tokens",
+    "/api/auth/console/tokens/:id",
 ];
 
 /// The longest a test lets a call or a write wait to be let go, so that a test that failed before it let go cannot
@@ -2523,6 +2525,9 @@ async fn the_console_routes_need_the_console_credential_and_nothing_else_will_do
         (Method::POST, "/api/auth/console/session-link"),
         (Method::POST, "/api/auth/console/sessions/revoke-all"),
         (Method::GET, "/api/auth/console/status"),
+        (Method::GET, "/api/auth/console/tokens"),
+        (Method::POST, "/api/auth/console/tokens"),
+        (Method::DELETE, "/api/auth/console/tokens/0123456789abcdef"),
     ];
     for (m, path) in routes {
         // Anonymous, a paired token, a session (with everything a session sends).
@@ -2566,6 +2571,34 @@ async fn the_console_routes_need_the_console_credential_and_nothing_else_will_do
             "{path}"
         );
     }
+}
+
+/// `auth token` against a running server: made, used, listed without its secret, and gone at once when revoked.
+#[tokio::test]
+async fn the_console_makes_lists_and_revokes_tokens_while_the_server_runs() {
+    let e = env();
+    make_owner(&e, PASSWORD).await;
+    let con = console_token(&e);
+    let tokens = "/api/auth/console/tokens";
+    let made = go(&e, req(&e, Method::POST, tokens).bearer(&con).json(json!({ "preset": "mcp", "label": "my client" }))).await;
+    assert_eq!(made.status, 200, "{}", made.text);
+    let made: Value = serde_json::from_str(&made.text).unwrap();
+    let (id, token) = (made["id"].as_str().unwrap(), made["token"].as_str().unwrap());
+    let who = go(&e, req(&e, Method::GET, "/api/auth/whoami").bearer(token)).await;
+    assert_eq!(who.status, 200, "{}", who.text);
+    let listed = go(&e, req(&e, Method::GET, tokens).bearer(&con)).await;
+    assert!(listed.text.contains(id) && listed.text.contains("my client") && !listed.text.contains(token), "{}", listed.text);
+    let gone = go(&e, req(&e, Method::DELETE, &format!("{tokens}/{id}")).bearer(&con)).await;
+    assert_eq!(gone.status, 200, "{}", gone.text);
+    assert_eq!(go(&e, req(&e, Method::GET, "/api/auth/whoami").bearer(token)).await.status, 401, "revoked");
+    assert!(!go(&e, req(&e, Method::GET, tokens).bearer(&con)).await.text.contains(id));
+    assert_eq!(go(&e, req(&e, Method::DELETE, &format!("{tokens}/{id}")).bearer(&con)).await.status, 404);
+    // (what no token may be: the owner's own preset, a scope there is none of, and the console's own credential revoked)
+    for ask in [json!({ "preset": "owner" }), json!({ "preset": "mcp", "scopes": ["no.such"] }), json!({})] {
+        assert_eq!(go(&e, req(&e, Method::POST, tokens).bearer(&con).json(ask.clone())).await.status, 400, "{ask}");
+    }
+    let own = con.split('_').nth(1).unwrap();
+    assert_eq!(go(&e, req(&e, Method::DELETE, &format!("{tokens}/{own}")).bearer(&con)).await.status, 404);
 }
 
 #[tokio::test]

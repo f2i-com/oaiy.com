@@ -175,9 +175,8 @@ const typed = (...args) => {
 };
 typed('auth', 'init', '--generate', '--new-folder');
 const tokenOf = (...args) => typed('auth', 'token', 'create', ...args).split(/\s+/).find(word => word.length > 30);
-const mcpToken = tokenOf('--preset', 'mcp');
 const lookToken = tokenOf('--preset', 'readonly', '--scope', 'control.read');
-assert.ok(mcpToken && lookToken, 'the console gives the tokens');
+assert.ok(lookToken, 'the console gives a token before the server runs');
 const full = spawn(server, [], { cwd: root, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...wholeEnv, OAIY_SERVER_TOKEN: token } });
 let said = '';
 full.stdout.on('data', chunk => { said = (said + chunk).slice(-12000); });
@@ -206,6 +205,9 @@ try {
   const script = dashboard.body.match(/src="(\/assets\/[^"]+\.js)"/)?.[1];
   assert.ok(script, `the dashboard names its script: ${dashboard.body.slice(0, 600)}`);
   assert.match((await get(api, script, { Host: `dash.oaiy.localhost:${api}` })).headers['content-type'], /javascript/);
+  // (as the guide has it done: while the server runs)
+  const mcpToken = tokenOf('--preset', 'mcp');
+  assert.ok(mcpToken, 'the console gives a token while the server runs');
   const mcp = async (bearer, method, params) => {
     const res = await fetch(`http://127.0.0.1:${api}/api/mcp`, {
       method: 'POST', headers: { Authorization: `Bearer ${bearer}`, 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(20000),

@@ -940,6 +940,7 @@
       "oaiy-access": "not-a-store: the fallback folder of the access model's route export, in the system's temporary files",
       "oaiy-desktop-fallback": "not-a-store: the fallback name of a folder in the system's temporary files",
       "oaiy-desktop.log": "logs-and-caches",
+      "gateway-key": "engines",
       "oaiy-studio.json": "engines",
       "oaiy-voice.json": "templates",
       "ollama.json": "templates",
