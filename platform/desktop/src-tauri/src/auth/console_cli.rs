@@ -9,6 +9,7 @@
 //! oaiy-server auth token list | revoke <id>
 //! oaiy-server auth sessions revoke-all [--devices]
 //! oaiy-server auth status              exposure, login configured, counts, slow mode and blocked addresses, disk (no secrets)
+//! oaiy-server models | models get <name> | models use <name>             the running server's AI models (`console_models.rs`)
 //! oaiy-server check                    validate the configuration and the data folder; exit 78 lists every violation
 //! ```
 //!
@@ -41,6 +42,7 @@ use zeroize::Zeroizing;
 
 use super::audit::{AuditLog, Context as AuditContext};
 use super::clock::{Clock, SystemClock};
+use super::console_models::{self, Models};
 use super::console::{live_tokens, status_lines, TokenAsk, INFO_FILE, TOKEN_FILE};
 use super::exposure::{self, Config, Facts};
 use super::lock::LockError;
@@ -105,6 +107,7 @@ pub enum Command {
         devices: bool,
     },
     Status,
+    Models(Models),
     Check,
     Flows,
 }
@@ -122,6 +125,7 @@ impl Command {
             Command::TokenRevoke { .. } => "token-revoke",
             Command::SessionsRevokeAll { .. } => "sessions-revoke-all",
             Command::Status => "status",
+            Command::Models(_) => "models",
             Command::Check => "check",
             Command::Flows => "flows",
         }
@@ -137,6 +141,9 @@ pub const USAGE: &str = "usage:
   oaiy-server auth token list | revoke <id>
   oaiy-server auth sessions revoke-all [--devices]
   oaiy-server auth status
+  oaiy-server models                       the AI models here, and the ones to download
+  oaiy-server models get <name>            download one
+  oaiy-server models use <name>            use one that is here
   oaiy-server check
   oaiy-server flows list | approve <id> [--hash H]";
 
@@ -185,6 +192,15 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     let command = match head {
         "check" => Command::Check,
         "flows" => Command::Flows,
+        "models" => {
+            let mut word = || (!f.rest.is_empty()).then(|| f.rest.remove(0).to_string());
+            match (word(), word()) {
+                (None, _) => Command::Models(Models::List),
+                (Some(get), Some(name)) if get == "get" => Command::Models(Models::Get(name)),
+                (Some(take), Some(name)) if take == "use" => Command::Models(Models::Use(name)),
+                _ => return Err("models takes get <name>, use <name>, or nothing".into()),
+            }
+        }
         "auth" => {
             let Some(sub) = (!f.rest.is_empty()).then(|| f.rest.remove(0)) else {
                 return Err("auth needs a command".into());
@@ -332,11 +348,11 @@ pub fn run(args: &[String], io: &mut Io<'_>) -> i32 {
     }
 }
 
-fn say(io: &mut Io<'_>, text: impl AsRef<str>) {
+pub(super) fn say(io: &mut Io<'_>, text: impl AsRef<str>) {
     let _ = writeln!(io.out, "{}", text.as_ref());
 }
 
-fn fail(io: &mut Io<'_>, text: impl AsRef<str>) -> i32 {
+pub(super) fn fail(io: &mut Io<'_>, text: impl AsRef<str>) -> i32 {
     let _ = writeln!(io.err, "oaiy-server: {}", text.as_ref());
     EXIT_FAILED
 }
@@ -381,7 +397,8 @@ impl Client {
             .ok_or_else(|| format!("{} names no port", auth_dir.join(INFO_FILE).display()))?;
         let token = read(TOKEN_FILE)?.trim().to_string();
         let http = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(20))
+            // (long enough for what the engines look up online: what a model's download takes)
+            .timeout(Duration::from_secs(90))
             .build()
             .map_err(|e| format!("no HTTP client: {e}"))?;
         Ok(Client {
@@ -417,7 +434,7 @@ impl Client {
 }
 
 /// What a refusal of the server says, in a line.
-fn refusal(status: u16, body: &Value) -> String {
+pub(super) fn refusal(status: u16, body: &Value) -> String {
     let code = body["error"]["code"].as_str().unwrap_or("error");
     let message = body["error"]["message"].as_str().unwrap_or("");
     let reasons = body["reasons"]
@@ -685,6 +702,7 @@ fn stopped(
             io,
             "a session link is made by the running server (it keeps only the hash, in memory): start the server and run this again",
         ),
+        Command::Models(_) => fail(io, "the server is not running: its AI models are its own to show and change. Start it, and run this again"),
         Command::SessionsRevokeAll { devices } => {
             let revoked = store.revoke_where("revoked", &|r| r.kind == Kind::Ses);
             let mut removed = 0;
@@ -880,6 +898,7 @@ fn running(command: Command, client: &Client, auth_dir: &Path, io: &mut Io<'_>) 
         .next()
         .and_then(|p| p.parse::<u16>().ok());
     let outcome: Result<(u16, Value), String> = match &command {
+        Command::Models(what) => return console_models::run(what, &|m, path, body| client.call(m, path, body), Duration::from_secs(2), io),
         Command::SetupCode => client.call(Method::POST, "/api/auth/console/setup-code", None),
         Command::SessionLink => client.call(Method::POST, "/api/auth/console/session-link", None),
         Command::Status => client.call(Method::GET, "/api/auth/console/status", None),

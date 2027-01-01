@@ -28,6 +28,8 @@ pub mod console;
 #[cfg(feature = "web")]
 pub mod console_cli;
 #[cfg(feature = "web")]
+mod console_models;
+#[cfg(feature = "web")]
 pub mod cookie;
 pub mod cors;
 #[cfg(feature = "web")]

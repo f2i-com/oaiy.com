@@ -5001,8 +5001,9 @@ sleep 300
     #[test]
     fn an_event_while_formlogic_is_away_is_kept_and_reaches_its_flow_when_it_is_back() {
         let (sb, host) = host_with("outbox", vec![]);
-        // A port FormLogic is not on yet.
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // A port FormLogic is not on yet: of those no system hands out by itself, so that nothing else takes it before
+        // FormLogic is back.
+        let port = (20_000 + std::process::id() as u16 % 5_000..30_000).find(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok()).unwrap();
         std::fs::create_dir_all(sb.0.join("link")).unwrap();
         std::fs::write(
             sb.0.join("link").join("account.json"),

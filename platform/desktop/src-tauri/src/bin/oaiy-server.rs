@@ -165,6 +165,7 @@ const USAGE: &str = "usage:
   oaiy-server                 start the server, as the environment says (OAIY_DATA_DIR, OAIY_SERVER_PORT, ...)
   oaiy-server check           validate the configuration and the data folder
   oaiy-server auth ...        the console: setup, passwords, tokens, sessions
+  oaiy-server models ...      the running server's AI models: list, get <name>, use <name>
   oaiy-server flows ...       the flows the console can list and approve
   oaiy-server link --code <code> --base-url <url> [--name <device>] [--connector <id>]
                               link this server to a site's account with a one-time code made there
@@ -179,7 +180,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None => {}
-        Some("auth" | "check" | "flows") => std::process::exit(console(&args)),
+        Some("auth" | "check" | "flows" | "models") => std::process::exit(console(&args)),
         Some("link") => std::process::exit(link(&args[1..])),
         Some("--help") if args.len() == 1 => {
             println!("{USAGE}");
