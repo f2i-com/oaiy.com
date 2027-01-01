@@ -25,6 +25,9 @@ export default function SpeechEngines({ stamp, onChanged }: {
   /** What is being done: `check`, `hears`, or the kind of the engine that is changed. */
   const [doing, setDoing] = useState<string | null>(null);
   const [checked, setChecked] = useState(false);
+  /** Why they could not be read, and how often that was tried again. */
+  const [unread, setUnread] = useState<string | null>(null);
+  const [tries, setTries] = useState(0);
   const live = useRef(true);
   useEffect(() => {
     live.current = true;
@@ -36,16 +39,22 @@ export default function SpeechEngines({ stamp, onChanged }: {
     voices.engines().then(
       (r) => {
         if (!current) return;
+        setUnread(null);
         // (what a check found stays, for what has not been updated since)
         setShown((was) => ({ ...r, engines: r.engines.map((e) => {
           const before = was?.engines.find((b) => b.kind === e.kind && b.version === e.version && !e.missing && !e.older);
           return before?.latest ? { ...e, latest: before.latest, bytes: before.bytes } : e;
         }) }));
       },
-      (e) => { if (current && isNotFound(e)) setShown(null); },
+      (e) => {
+        if (!current) return;
+        // (not there on an older desktop: nothing to show, and nothing wrong)
+        setUnread(isNotFound(e) ? null : errText(e));
+        if (isNotFound(e)) setShown(null);
+      },
     );
     return () => { current = false; };
-  }, [stamp]);
+  }, [stamp, tries]);
 
   const act = useCallback(async (what: string, ask: () => Promise<Engines>, done?: (r: Engines) => string | null) => {
     setDoing(what);
@@ -67,7 +76,16 @@ export default function SpeechEngines({ stamp, onChanged }: {
     }
   }, [onChanged, toast]);
 
-  if (!shown) return null;
+  if (!shown) {
+    return unread === null ? null : (
+      <div className="speech-engines">
+        <p className="card-reason" role="alert">Could not read the speech engines: {unread}</p>
+        <button type="button" className="btn btn-secondary" onClick={() => setTries((n) => n + 1)}>
+          <RefreshCw size={13} aria-hidden /> Try again
+        </button>
+      </div>
+    );
+  }
   const { engines, hears } = shown;
   const tinyasr = engines.find((e) => e.kind === 'tinyasr');
   const update = (e: SpeechEngine) => act(e.kind, () => voices.updateEngine(e.kind), (r) => {

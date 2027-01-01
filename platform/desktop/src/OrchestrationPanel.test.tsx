@@ -7,7 +7,7 @@ const { api, ai, openExternal, push, askPerson } = vi.hoisted(() => ({
   ai: { list: vi.fn(), upsert: vi.fn(), setKey: vi.fn(), delete: vi.fn(), models: vi.fn() },
   openExternal: vi.fn(), push: vi.fn(), askPerson: vi.fn(),
 }));
-vi.mock('./api', () => ({ orchestration: api, aiProviders: ai, openExternal, API_BASE: 'http://127.0.0.1:17972' }));
+vi.mock('./api', () => ({ orchestration: api, aiProviders: ai, openExternal, API_BASE: 'http://127.0.0.1:17972', isNotFound: (e: unknown) => e instanceof Error && e.message.startsWith('404') }));
 vi.mock('./Toasts', () => ({ useToast: () => ({ push }) }));
 vi.mock('./ask', () => ({ ask: askPerson }));
 import OrchestrationPanel from './OrchestrationPanel';
@@ -304,6 +304,31 @@ describe('OrchestrationPanel', () => {
     await press('It was not');
     expect(api.settle).toHaveBeenCalledExactlyOnceWith('run_1', 't1-blue', false);
     expect(container.textContent).toContain('None now.');
+  });
+
+  it('goes on looking at a run, with its Stop, when one look fails, and not at one that is gone', async () => {
+    shows({});
+    await mount();
+    api.trial.mockResolvedValue({ runId: 'run_9', sessionId: 's9' });
+    const running = { runId: 'run_9', status: 'open', agents: [], decisions: [decision({ requestId: 'model-1', status: 'running' })] };
+    api.run.mockResolvedValue(running);
+    await press('Ask');
+    await wait(700);
+    api.run.mockRejectedValueOnce(new Error('OAIY did not answer'));
+    await wait(700);
+    expect(container.textContent).toContain('OAIY did not answer');
+    await press('Stop');
+    expect(api.withdraw).toHaveBeenCalledExactlyOnceWith('run_9', 'model-1');
+    await wait(700);
+    expect(container.textContent).not.toContain('OAIY did not answer');
+    expect(container.querySelectorAll('.try-answers > li')).toHaveLength(1);
+    api.run.mockRejectedValue(new Error('404: no such run'));
+    await wait(700);
+    expect(container.textContent).toContain('no such run');
+    const looked = api.run.mock.calls.length;
+    await wait(3000);
+    expect(api.run.mock.calls.length).toBe(looked);
+    expect(button('Ask').disabled).toBe(false);
   });
 
   it('puts one question to two models and shows both answers as they come', async () => {

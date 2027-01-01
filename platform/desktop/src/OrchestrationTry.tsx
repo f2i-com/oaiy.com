@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { FlaskConical, ImagePlus, X } from 'lucide-react';
-import { orchestration, type AgentWork, type ModelRate, type OrchestrationDecision, type OrchestrationRun } from './api';
+import { isNotFound, orchestration, type AgentWork, type ModelRate, type OrchestrationDecision, type OrchestrationRun } from './api';
 import type { Orchestrating } from './OrchestrationPanel';
 import { lasted, placeInQueue } from './OrchestrationQueue';
 import { WORK, dollars, forWork, isFree, isOaiy, isPictures, optionsFor, priceOf, routeOf, typedAmount, wayName, waysFor } from './orchestrationWords';
@@ -45,7 +45,8 @@ export default function OrchestrationTry({ all, work, onWork, onAsked }: Props) 
   const [picked, setPicked] = useState<Partial<Record<AgentWork, string[]>>>({});
   const [times, setTimes] = useState(1);
   const [limit, setLimit] = useState<string | null>(null);
-  const [run, setRun] = useState<{ id: string; seen: OrchestrationRun | null } | null>(null);
+  /** The run that is followed, as it was last seen, and why it could not be seen just now. */
+  const [run, setRun] = useState<{ id: string; seen: OrchestrationRun | null; lost?: string } | null>(null);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -79,7 +80,13 @@ export default function OrchestrationTry({ all, work, onWork, onAsked }: Props) 
     const timer = window.setTimeout(() => {
       orchestration.run(run.id).then(
         (seen) => setRun((now) => (now?.id === run.id ? { id: run.id, seen } : now)),
-        (e: unknown) => { setError(e instanceof Error ? e.message : String(e)); setRun(null); },
+        (e: unknown) => {
+          const why = e instanceof Error ? e.message : String(e);
+          // (one look that fails says nothing of the run, which goes on and may cost: it is looked at again, its Stop
+          // kept, unless OAIY has no such run any more)
+          if (isNotFound(e)) { setError(why); setRun(null); }
+          else setRun((now) => (now?.id === run.id ? { ...now, lost: why } : now));
+        },
       );
     }, LOOK_MS);
     return () => window.clearTimeout(timer);
@@ -235,6 +242,11 @@ export default function OrchestrationTry({ all, work, onWork, onAsked }: Props) 
       {error && (
         <p className="card-reason" role="alert">
           {error}
+        </p>
+      )}
+      {run?.lost && (
+        <p className="card-reason" role="status">
+          How it goes could not be read just now ({run.lost}). Trying again…
         </p>
       )}
       {run && decisions.length > 0 && (

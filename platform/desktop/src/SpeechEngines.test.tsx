@@ -122,6 +122,16 @@ describe('Speech engines', () => {
     expect(text()).toContain('These are the newest versions');
   });
 
+  it('says why they could not be read, and reads them when asked again', async () => {
+    answer['GET /api/voice/engines'] = () => say({ error: { message: 'the speech folder is locked' } }, 500);
+    await mount();
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('the speech folder is locked');
+    answer = {};
+    await press(button(/^Try again$/));
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(radio('TinyASR').checked).toBe(true);
+  });
+
   it('is not there on an older desktop', async () => {
     answer['GET /api/voice/engines'] = () => say({ error: { message: 'no such route' } }, 404);
     await mount();
