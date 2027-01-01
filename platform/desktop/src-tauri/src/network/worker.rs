@@ -23,6 +23,7 @@ use serde_json::{json, Value};
 use super::identity::{commitment, fingerprint, is_nonce, nonce, pairing_code, Identity};
 use super::store::{now_ms, Peer, Role};
 use super::{lock, tls, Network, PROTOCOL};
+use crate::ai::gateway::NO_WAIT;
 
 /// Pairing requests waiting at once (from one address, and in all), and how long one waits.
 const WAITING_PER_ADDRESS: usize = 2;
@@ -1175,7 +1176,7 @@ pub(crate) fn sanitized_resources(mut r: Value) -> Value {
 
 /// `POST /worker/v1/chat`: an OpenAI chat request to this worker's language model (the one chosen in its Engines),
 /// streamed back as it comes.
-async fn chat(State(net): State<Network>, Extension(caller): Extension<Caller>, body: axum::body::Bytes) -> Response {
+async fn chat(State(net): State<Network>, Extension(caller): Extension<Caller>, headers: axum::http::HeaderMap, body: axum::body::Bytes) -> Response {
     if primary_of(&net, &caller).is_none() {
         return not_paired(&net);
     }
@@ -1222,7 +1223,12 @@ async fn chat(State(net): State<Network>, Extension(caller): Extension<Caller>, 
         Ok(c) => c,
         Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
     };
-    let upstream = match client.post(format!("{}{path}", gateway.trim_end_matches('/'))).json(&request).send().await {
+    let mut call = client.post(format!("{}{path}", gateway.trim_end_matches('/'))).json(&request);
+    // (how long its chat may be kept waiting for this computer's GPU is the caller's to say)
+    if let Some(wait) = headers.get(NO_WAIT.0) {
+        call = call.header(NO_WAIT.0, wait.as_bytes());
+    }
+    let upstream = match call.send().await {
         Ok(r) => r,
         Err(e) => return refuse(StatusCode::BAD_GATEWAY, "engine_unreachable", format!("{}'s engine did not answer: {e}", net.display_name())),
     };

@@ -104,7 +104,8 @@ from:
 Each question goes to the first model in the order, and to the next when that one:
 
 - is switched off, has no key, or cannot be reached,
-- is an OAIY's engine while something that comes first has it, such as a phone call,
+- is an OAIY's engine while something that comes first has it, such as a phone call, or a picture or a video its owner has
+  made,
 - turns the question down, or breaks off before its whole answer is there, where that cost nothing, or
 - could cost more than the app has left, or has no price.
 
@@ -214,7 +215,8 @@ The answer has the `runId`. Opening again with the same `requestId` gives the sa
 ```
 
 `timeoutSeconds` (120 unless given, 600 at most) is how long models may take for it. The time it waits for its turn does not
-count: that is `queueSeconds`. `status` is `queued` or `running` while it is under way, and `decided`, `failed` or `cancelled` once it is over.
+count: that is `queueSeconds`. Nor does the time that something which comes first, such as a phone call, has the engine. Loading
+the model does count. `status` is `queued` or `running` while it is under way, and `decided`, `failed` or `cancelled` once it is over.
 `GET …/decisions/:requestId?waitSeconds=15` waits for the rest (25 seconds at most a time). A decided one:
 
 ```json
@@ -267,7 +269,8 @@ run. At most 8, and 11 MB together. The answer is a decision like any other.
 ```
 
 With `images`, given as above, it changes those. `size` is `"WxH"` or `"auto"`; without it, it is the model's to choose. `count` is 4 at
-most. `timeoutSeconds` is 900 unless given, 3,600 at most. An agent's `instructions` go before every prompt. The job is waited for,
+most. `timeoutSeconds` is 900 unless given, 3,600 at most, and here the pictures and videos of the owner's own that the engine
+makes first do count. An agent's `instructions` go before every prompt. The job is waited for,
 asked again, tried again, cancelled and paid for like a decision, under the same `requestId` rules, and there is nothing to commit.
 A decided one has, in place of an action:
 

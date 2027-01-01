@@ -15,6 +15,10 @@ use serde_json::{json, Value};
 
 /// Anthropic API version pin (matches the FormLogic reference).
 const ANTHROPIC_VERSION: &str = "2023-06-01";
+/// What an engine of OAIY's is told by whoever has another model to go to, or counts the time: a chat that finds the GPU
+/// taken by a picture or a video is to be turned down as `busy` at once. Without it an engine keeps the chat waiting for
+/// fifteen minutes, as an older one does all the same.
+pub(crate) const NO_WAIT: (&str, &str) = ("x-oaiy-wait", "0");
 /// Cap on a buffered (non-streaming) upstream response.
 pub const MAX_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
 /// Anthropic requires max_tokens; default when the OpenAI request omits it. (This
@@ -191,7 +195,8 @@ fn told_usage(protocol: Protocol, value: &Value) -> Option<(u64, u64)> {
 }
 
 /// [`chat_buffered`], saying what the provider counted and how a failure stands. Dropping the future drops the request:
-/// with `patient`, that is how its caller ends one that takes too long, and the usual two minutes do not.
+/// with `patient`, that is how its caller ends one that takes too long, and the usual two minutes do not. The caller counts
+/// the model's time then, and an engine is not to spend it waiting for the GPU ([`NO_WAIT`]).
 pub(crate) async fn chat_told(
     provider: &AiProvider,
     mut body: Value,
@@ -220,6 +225,7 @@ pub(crate) async fn chat_told(
     };
     let client = client.map_err(ChatFailure::NotSent)?;
     let rb = apply_auth(with_json_body(client.post(target.url.clone()), &out_body).map_err(ChatFailure::NotSent)?, provider, key.as_deref());
+    let rb = if patient && provider.id == super::routes::ENGINE_PROVIDER_ID { rb.header(NO_WAIT.0, NO_WAIT.1) } else { rb };
     read_told(rb.send().await.map_err(unsent)?, provider.protocol, max_response_bytes, text_only).await
 }
 

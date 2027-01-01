@@ -26,6 +26,8 @@ use std::time::Duration;
 
 /// How long a chat request waits for a media job holding the LLM's GPU.
 const CHAT_WAIT: Duration = Duration::from_secs(15 * 60);
+/// The header a caller says with, in seconds, that its chat is to wait for no longer than that.
+const WAIT_HEADER: &str = "x-oaiy-wait";
 /// How long a request waits for the LLM to load.
 const LOAD_WAIT: Duration = Duration::from_secs(10 * 60);
 /// Longest silence from the LLM (oaiy-llm-server sends keepalives every 10 s while streaming).
@@ -62,6 +64,13 @@ fn fail(status: u16, message: impl AsRef<str>) -> Reply {
 /// says what is wrong, and asking again changes nothing of it.)
 fn busy(message: impl AsRef<str>) -> Reply {
     Reply { status: 503, body: error_json(message.as_ref(), "server_error", "busy") }
+}
+
+/// How long the chat in `req` waits for a media job that has its GPU: [`CHAT_WAIT`], or less where its caller says so, which
+/// has another model to go to, or counts the time. What it says never makes the wait longer.
+fn chat_wait(req: &Request) -> Duration {
+    let said = req.header(WAIT_HEADER).and_then(|s| s.trim().parse().ok()).map(Duration::from_secs);
+    said.map_or(CHAT_WAIT, |said| said.min(CHAT_WAIT))
 }
 
 pub fn json_reply(w: &mut TcpStream, status: u16, v: &Json) -> io::Result<bool> {
@@ -272,7 +281,9 @@ fn egpu_chat(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream, cfg: &Json,
             studio.log.push(format!("the eGPU does not answer ({}): {answers} answers on this computer", why.lines().next().unwrap_or("")));
         }
     };
-    let (endpoint, lease) = match studio.egpu.ensure(cfg, &studio.root, name, LOAD_WAIT) {
+    // (a media job that has the card is waited for as one on this computer's GPU is; the model's loading, as ever)
+    let wait = if studio.egpu.is_lent() { chat_wait(req).min(LOAD_WAIT) } else { LOAD_WAIT };
+    let (endpoint, lease) = match studio.egpu.ensure(cfg, &studio.root, name, wait) {
         Ok(ready) => ready,
         Err(Unready::Gone(why)) => {
             here(&why);
@@ -545,7 +556,7 @@ fn plugin_llm_proxy(
     // (at work from before the language model is stopped for it: it comes back once the plugin is not)
     let _working = needs_gpu.then(|| studio.plugins.work(&target.plugin_id));
     let _lease = if needs_gpu {
-        let lease = match studio.media.chat_lease(true, CHAT_WAIT) {
+        let lease = match studio.media.chat_lease(true, chat_wait(req)) {
             Ok(l) => l,
             Err(e) => return send(w, Err(busy(e))),
         };
@@ -650,7 +661,7 @@ fn proxy(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream, upstream: &str)
     let exclusive = media::needs_media_gpu(&cfg, model.as_deref())
         || switching_off_media_gpu
         || (!studio.llm.is_running() && media::needs_media_gpu(&cfg, None));
-    let lease = match studio.media.chat_lease(exclusive, CHAT_WAIT) {
+    let lease = match studio.media.chat_lease(exclusive, chat_wait(req)) {
         Ok(l) => l,
         Err(e) => return send(w, Err(busy(e))),
     };
@@ -2148,6 +2159,11 @@ mod tests {
 
     /// A request for the gateway's `target` (`chat` or `completions`), likewise.
     fn ask(studio: &Arc<Studio>, target: &'static str, body: &str) -> (u16, String, String) {
+        ask_with(studio, target, &[], body)
+    }
+
+    /// The same, with `more` headers.
+    fn ask_with(studio: &Arc<Studio>, target: &'static str, more: &[(&str, &str)], body: &str) -> (u16, String, String) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let served = Arc::clone(studio);
@@ -2155,7 +2171,8 @@ mod tests {
             let (stream, _) = listener.accept().unwrap();
             oaiy_engine::http::serve(stream, |req, w| handle(&served, req, w, Matched { target: target.into(), spec: "openai".into(), rest: String::new() }, true));
         });
-        let reply = fetch(&addr, "POST", "/v1/whatever-the-route-is", &[("Content-Type", "application/json")], body.as_bytes(), Duration::from_secs(900)).unwrap();
+        let headers = [&[("Content-Type", "application/json")], more].concat();
+        let reply = fetch(&addr, "POST", "/v1/whatever-the-route-is", &headers, body.as_bytes(), Duration::from_secs(900)).unwrap();
         let (status, kind) = (reply.status, reply.header("content-type").unwrap_or("").to_string());
         (status, kind, String::from_utf8_lossy(&reply.body(8 << 20).unwrap()).into_owned())
     }
@@ -2582,6 +2599,36 @@ mod tests {
         assert!(began.elapsed() < Duration::from_secs(8), "no chat waited for the plugin that is writing: {:?}", began.elapsed());
         assert!(studio.plugins.log.said_since(0, "busy is at work"), "{}", studio.plugins.log.tail(20));
         drop(writing);
+    }
+
+    /// A caller that has another model to go to, or that counts the time, is told at once that something else has the GPU. It
+    /// can only ever ask to wait less.
+    #[test]
+    fn a_chat_waits_for_the_gpu_no_longer_than_its_caller_says() {
+        let asks = |said: &str| chat_wait(&Request::new("POST", "/v1/chat/completions", vec![("X-OAIY-Wait".into(), said.into())], Vec::new()));
+        assert_eq!(["0", " 7 ", "901", "-1", "soon", ""].map(asks), [Duration::ZERO, Duration::from_secs(7), CHAT_WAIT, CHAT_WAIT, CHAT_WAIT, CHAT_WAIT]);
+        assert_eq!(chat_wait(&Request::new("POST", "/v1/chat/completions", Vec::new(), Vec::new())), CHAT_WAIT);
+
+        let cfg = br#"{"llm": {"enabled": true, "server": "no-such/oaiy-llm-server", "server_webgpu": "no-such/oaiy-llm-server-webgpu",
+            "models": [{"name": "small", "path": "small.gguf"}]}, "media": {"llm_policy": "pause_llm"}}"#;
+        let studio = Arc::new(Studio::for_test(&std::env::temp_dir(), Json::parse(cfg).unwrap()));
+        let (engine, plugin) = (StandIn::new(ENGINE_SAYS), StandIn::new(ENGINE_SAYS));
+        let mut leased = gpu_plugin("leased", &plugin.addr, "auto");
+        leased.inference.as_mut().unwrap().gpu.needs_lease = true;
+        studio.provide_plugins(vec![leased]);
+        let line = studio.media.speech_turn(&studio, &studio.config()).expect("the GPU is free for a line");
+        studio.llm.adopt(&engine.addr, "sk-studio-test");
+        let ask = |model: &str| ask_with(&studio, "chat", &[("X-OAIY-Wait", "0")], &format!(r#"{{"model": "{model}", "messages": []}}"#));
+        let began = std::time::Instant::now();
+        for model in ["small", "plugin:leased/any"] {
+            let (status, _, said) = ask(model);
+            assert_eq!(status, 503, "{said}");
+            assert!(said.contains(r#""busy""#), "{said}");
+        }
+        assert!(began.elapsed() < Duration::from_secs(20), "it waited: {:?}", began.elapsed());
+        assert!(engine.requests().is_empty() && plugin.requests().is_empty());
+        drop(line);
+        assert_eq!(["small", "plugin:leased/any"].map(|model| ask(model).0), [200, 200]);
     }
 
     /// Something that stands for a server's process and stays for a minute.
@@ -3470,11 +3517,14 @@ open(log, "a").write("ended\n")
         assert_eq!((status_now.get("lent"), status_now.get("paused")), (Some(&Json::Bool(true)), Some(&Json::Bool(true))));
         assert!(studio.egpu.log.tail(400).contains("oaiy-egpu: paused"));
 
-        // A chat meanwhile waits for the card, and is answered once it is given back and the engine is there again.
+        // A chat meanwhile waits for the card, and is answered once it is given back and the engine is there again; one that
+        // has no time to wait is told that it is taken.
         let asked = {
             let studio = Arc::clone(&studio);
             std::thread::spawn(move || chat(&studio, ask_x))
         };
+        let (status, _, said) = ask_with(&studio, "chat", &[("X-OAIY-Wait", "0")], ask_x);
+        assert!(status == 503 && said.contains(r#""busy""#), "{status} {said}");
         std::thread::sleep(Duration::from_millis(1500));
         assert!(!asked.is_finished(), "a chat is not answered while the card is lent");
         studio.egpu.give_back();

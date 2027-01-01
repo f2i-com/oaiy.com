@@ -109,7 +109,7 @@ impl Model {
         let script: Arc<Mutex<Script>> = Arc::new(Mutex::new(Box::new(script)));
         let at_once: Arc<Mutex<(usize, usize)>> = Arc::default();
         let (log, answers, now, gateway) = (asked.clone(), script.clone(), at_once.clone(), base.clone());
-        let answer = move |uri: axum::http::Uri, bytes: axum::body::Bytes| {
+        let answer = move |uri: axum::http::Uri, headers: axum::http::HeaderMap, bytes: axum::body::Bytes| {
             let (log, answers, now) = (log.clone(), answers.clone(), now.clone());
             async move {
                 let mut body: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({ "form": String::from_utf8_lossy(&bytes) }));
@@ -121,6 +121,10 @@ impl Model {
                     let mut n = now.lock().unwrap();
                     n.0 += 1;
                     n.1 = n.1.max(n.0);
+                }
+                // (the script sees how long an engine is asked to keep it waiting as well)
+                if let Some(wait) = headers.get("x-oaiy-wait") {
+                    body["mayWait"] = json!(wait.to_str().unwrap());
                 }
                 let reply = (answers.lock().unwrap())(&body);
                 tokio::time::sleep(reply.after).await;
@@ -1929,6 +1933,52 @@ async fn waiting_for_a_turn_is_not_being_late() {
     assert_eq!(ends, ["decided", "decided", "decided", "failed"], "{said:?}");
     assert_eq!((code(&said[3].1), w.engine.count()), ("timeout", 3));
     assert_eq!(app.decide(&run, with(question("odd", "red", 0), json!({ "queueSeconds": 0 }))).await.0, 400);
+}
+
+/// While something else has an engine's GPU (a picture its owner has made), a question does not spend its model's time waiting
+/// there: it goes to the next model, or waits outside for the only one it has.
+#[tokio::test]
+async fn an_engine_that_makes_something_else_says_so_at_once() {
+    use crate::network::store::Role;
+    use crate::network::tests::{node, pair};
+    const NEAR: &str = "the-other-ones-model";
+    let w = world().await;
+    // As the studio does: it keeps a chat waiting for the GPU, unless it is told not to.
+    let making = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let engine = |model: &'static str| {
+        let making = making.clone();
+        move |body: &Value| match (making.load(std::sync::atomic::Ordering::SeqCst), body["mayWait"] == "0") {
+            (true, true) => Reply { status: 503, body: json!({ "error": { "code": "busy" } }), after: Duration::ZERO },
+            (true, false) => says(model, r#"{"action":"wait"}"#).after(Duration::from_secs(60)),
+            _ => says(model, r#"{"action":"wait"}"#),
+        }
+    };
+    w.engine.answers(engine(LOCAL));
+    let near = Model::new(NEAR, engine(NEAR)).await;
+    let (here, other) = (node("primary-busy", Role::Primary, None).await, node("worker-busy", Role::Worker, Some(near.base.clone())).await);
+    let id = pair(&here, &other).await;
+    NETWORK.with(|n| *n.borrow_mut() = Some(here.clone()));
+    w.price(HOSTED, 1.0, 2.0).await;
+    assert_eq!(order(&w, "everyday", json!([engine_agent(), { "provider": format!("oaiy-network:{id}") }, company_agent()])).await.0, 204);
+    let ask = w.asks(json!({
+        "schemaVersion": 1, "app": { "id": "duel", "name": "Duel" }, "purpose": "Two models play each other.",
+        "agents": [{ "id": "red", "wants": { "where": "local" } }, { "id": "blue" }],
+    })).await;
+    assert_eq!(w.owner("POST", &format!("/api/ai/orchestration/requests/{ask}/approve"), approval(json!({}), true, 1.0)).await.0, 204);
+    let (_, said) = send(&w.app, "GET", &format!("/api/orchestration/requests/{ask}"), None, Some(PAGE), Value::Null).await;
+    let app = Client { app: w.app.clone(), token: said["token"].as_str().unwrap().into(), origin: Some(PAGE) };
+    let run = app.opens().await;
+    let short = |agent| with(question("one", agent, 0), json!({ "timeoutSeconds": 2 }));
+    let (_, d) = app.decide(&run, short("blue")).await;
+    assert_eq!((&d["model"]["answered"], near.count()), (&json!(HOSTED), 1), "{d}");
+    // One that must stay here has all of its time yet when the GPU is free.
+    let free = async {
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        making.store(false, std::sync::atomic::Ordering::SeqCst);
+    };
+    let ((_, d), ()) = tokio::join!(app.decide(&run, short("red")), free);
+    assert_eq!(d["model"]["answered"], LOCAL, "{d}");
+    NETWORK.with(|n| *n.borrow_mut() = None);
 }
 
 /// A question has the time its app gave it, whatever every other caller of a provider is given.

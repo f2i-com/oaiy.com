@@ -24,7 +24,7 @@ use super::identity::{commitment, is_nonce, nonce, pairing_code, short, Identity
 use super::store::{now_ms, Peer, Role, Settings, WorkerDefault};
 use super::tls::{self, Pin};
 use super::{lock, worker, Network, PROTOCOL};
-use crate::ai::gateway::{read_told, unsent, ChatFailure, GatewayError, Told};
+use crate::ai::gateway::{read_told, unsent, ChatFailure, GatewayError, Told, NO_WAIT};
 use crate::ai::providers::Protocol;
 
 /// How often a paired worker is asked how it is, and how long it has to answer (it answers within five seconds
@@ -1103,10 +1103,11 @@ pub(crate) fn worker_at(net: &Network, ip: std::net::IpAddr) -> Option<String> {
 }
 
 /// Put a chat to a paired worker's language model and wait for the whole answer, saying how a failure stands
-/// (`ai::gateway::chat_told`, for a worker). Dropping the future drops the request.
+/// (`ai::gateway::chat_told`, for a worker). Dropping the future drops the request. Its engine says so at once where
+/// something else has the GPU there.
 pub(crate) async fn chat_told_by(net: &Network, node_id: &str, body: &Value, most: u64) -> Result<Told, ChatFailure> {
     let (peer, client) = worker_of(net, node_id).map_err(|_| ChatFailure::NotSent(GatewayError::BadRequest(format!("{node_id} is not a computer this one uses"))))?;
-    let sent = client.post(url(&peer.address, "/worker/v1/chat")).header("content-type", "application/json").body(body.to_string()).send().await;
+    let sent = client.post(url(&peer.address, "/worker/v1/chat")).header("content-type", "application/json").header(NO_WAIT.0, NO_WAIT.1).body(body.to_string()).send().await;
     let answer = match sent {
         Ok(resp) => read_told(resp, Protocol::OpenAi, most, false).await,
         Err(e) => {
