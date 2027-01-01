@@ -386,9 +386,9 @@ describe('scripted video character-reference-first & reference_images enforcemen
   const EDIT_MEDIA = {
     ...EMPTY_MEDIA,
     baseUrl: 'http://127.0.0.1:8080',
-    imageModel: 'Qwen Image 2.1 Uncensored',
+    imageModel: 'Qwen Image 2.1',
     videoModel: 'sulphur-3-turbo-8step',
-    imageModels: [{ id: 'Qwen Image 2.1 Uncensored', default: true, architecture: 'qwen-image', edits: true, maxReferences: 3 }],
+    imageModels: [{ id: 'Qwen Image 2.1', default: true, architecture: 'qwen-image', edits: true, maxReferences: 3 }],
     videoModels: [{ id: 'sulphur-3-turbo-8step', default: true, family: 'minimax-h3', startImage: true, endImage: true, lipSync: true }],
     discovered: { service: 'oaiy', version: '0.1', origin: 'http://127.0.0.1:8080', at: 0 },
   };
@@ -407,7 +407,7 @@ describe('scripted video character-reference-first & reference_images enforcemen
 
     const png = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 1]);
     vi.stubGlobal('fetch', async () =>
-      new Response(JSON.stringify({ model: 'Qwen Image 2.1 Uncensored', data: [{ b64_json: btoa(String.fromCharCode(...png)) }] }), {
+      new Response(JSON.stringify({ model: 'Qwen Image 2.1', data: [{ b64_json: btoa(String.fromCharCode(...png)) }] }), {
         headers: { 'Content-Type': 'application/json' },
       }),
     );

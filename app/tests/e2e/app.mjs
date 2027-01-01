@@ -450,14 +450,14 @@ try {
   await check('typing in a file that changes underneath asks which version to keep, instead of overwriting', async () => {
     await page.$$eval('.tree-row', (rows) => rows.find((r) => r.querySelector('.name')?.textContent === 'hello.py').click());
     await page.waitForFunction(() => document.querySelector('.editor-title')?.textContent === '/hello.py');
+    // The terminal changes the file before the editor saves (it waits 400 ms): the command is there first, so that only Enter is left.
+    await page.type('.term-input', 'echo "# theirs" >> hello.py');
     await page.click('.cm-content');
     await page.keyboard.down('Control');
     await page.keyboard.press('End');
     await page.keyboard.up('Control');
     await page.keyboard.type('\n# mine');
-    // The terminal changes the file before the editor saves (it waits 400 ms).
     await page.evaluate(() => document.querySelector('.term-input').focus());
-    await page.type('.term-input', 'echo "# theirs" >> hello.py');
     await page.keyboard.press('Enter');
     await page.waitForFunction(() => !document.querySelector('.editor-conflict')?.hidden, { timeout: 10_000 });
     expect((await terminal(page, 'tail -n 1 hello.py', 'theirs')).includes('# theirs'), 'the edit was overwritten before a choice');
