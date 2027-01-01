@@ -459,6 +459,8 @@ call; the Agent page still says what the call is about and runs its tools. In `v
 2. The page answers with `POST /api/voice/calls/{id}/converse {instructions, tools}`: the agent's instructions for a call, the
    call's note, and its tools. With empty instructions it keeps the call for its agent. A page that says nothing for 1.5
    seconds, or a model that is not ready 5 seconds later, leaves the call to OAIY Voice, and the greeting is said.
+   What the caller says meanwhile is not in what the model hears: its `call.caller` says `beforeModel: true`, and the page
+   tells the model those words, unless they are a hello, which the greeting answers.
 3. The caller's sound goes to the model a second at a time, silence too. What it says goes to the phone after 300 ms
    of its first sound are there, so that a slower second is not heard as a gap.
 4. A tool it calls is `call.tool {id, name, arguments}`, sent once the words the caller said before it are written down (the checks on a

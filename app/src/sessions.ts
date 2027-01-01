@@ -1080,6 +1080,10 @@ export const PAD_ASKS_MS = 2_000;
 /** A hello alone ("Hello? Is anyone there?"): the greeting answers it. */
 const HELLO = /\b(?:hello|hi|hey|hiya|g'?day|good (?:morning|afternoon|evening)|is (?:anyone|anybody|somebody) there|are you there)\b/gi;
 
+/** What the model that holds a call is told of words the caller said before it was on the line: it has not heard them. */
+export const speakerMissedNote = (words: string): string =>
+  `[OAIY] Before you were on the line, the caller said: "${words}". You did not hear that, and the greeting does not answer it: do that as soon as the greeting is said.`;
+
 /** Whether words said before the greeting had been said are more than a hello or a name: the greeting does not answer them. */
 export function asksBeforeGreeting(words: string): boolean {
   return words.replace(HELLO, ' ').split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w)).length >= 4;
@@ -2695,9 +2699,12 @@ export class Sessions {
         if (!words || session.handingOver) return !words;
         const line = callerLine(words, event, event.over === true || event.cut === true ? this.sayingAt(session, event.startMs) : '');
         this.hooks.arrived?.(session, line);
-        if (event.backchannel !== true) (session.callerUtterances ??= []).push(words);
+        // (said as it read its instructions: no sound of it came to the model. A hello alone is what the greeting is for.)
+        const missed = event.beforeModel === true && (event.beforeGreeting !== true || asksBeforeGreeting(words));
+        if (event.backchannel !== true || missed) (session.callerUtterances ??= []).push(words);
         session.justTexted = false;
         this.record(session, { role: 'user', text: line });
+        if (missed) void this.tellSpeaker(session, [], [speakerMissedNote(words)]);
         // ("Okay, thanks", or the rest of what they asked: it has a moment more)
         if (session.speaker!.owes) this.awaitCheck(session, callId, 0);
         return true;

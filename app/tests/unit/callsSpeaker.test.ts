@@ -7,7 +7,7 @@ import type { Turn } from '../../src/agent/protocol';
 import { NetGate } from '../../src/gate/netgate';
 import { Vfs } from '../../src/vfs/vfs';
 import type { CallerNote, SessionInfo } from '../../src/vfs/projects';
-import { BOOKING_NUDGE, Sessions, TRANSFER_NOTES, checkNudge, daysAhead, promisesCheck, speakerInstructions, today, type Session } from '../../src/sessions';
+import { BOOKING_NUDGE, Sessions, TRANSFER_NOTES, checkNudge, daysAhead, promisesCheck, speakerInstructions, speakerMissedNote, today, type Session } from '../../src/sessions';
 import type { Desktop } from '../../src/desktop/bridge';
 import { DEFAULT_MESSAGE_SETTINGS, type MessageSettings } from '../../src/settings';
 import { OPENAI, fakeProvider } from './fakeProvider';
@@ -393,6 +393,35 @@ describe('a call held by a model that hears and speaks itself', () => {
     await over.event('call.model_left', { message: 'the engine stopped' });
     await new Promise((r) => setTimeout(r, 50));
     expect(over.said).toEqual([]);
+  });
+
+  it('is told what the caller said before it was on the line, once, and not a hello', async () => {
+    fakeProvider('openai', []);
+    const w = setup();
+    await w.sessions.load();
+    const s = await w.begin();
+    const early = (text: string) => w.event('call.caller', { text, startMs: 900, endMs: 2400, backchannel: true, beforeGreeting: true, beforeModel: true });
+    await early('Hello? Is anyone there?');
+    await early('Hi, do you have time to mow on Tuesday?');
+    await until(() => w.told.length > 0);
+    await w.event('call.caller', { text: 'It is a big lawn.', startMs: 6000, endMs: 7200 });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(w.told).toEqual([{ results: [], notes: [speakerMissedNote('Hi, do you have time to mow on Tuesday?')] }]);
+    expect(s.callerUtterances).toEqual(['Hi, do you have time to mow on Tuesday?', 'It is a big lawn.']);
+    expect(texts(s).filter((t) => t.includes('mow on Tuesday'))).toHaveLength(1);
+  });
+
+  it('leaves those words to the agent where it does not take the call: answered once', async () => {
+    fakeProvider('openai', [{ text: 'Tuesday is fine.' }, { text: 'Anything else?' }]);
+    const w = setup({ refuses: 'was not ready in time' });
+    await w.sessions.load();
+    const s = await w.begin();
+    await w.event('call.caller', { text: 'Hi, do you have time to mow on Tuesday?', startMs: 10, endMs: 20, backchannel: true, beforeGreeting: true, beforeModel: true });
+    await w.event('call.said', { text: GREETING, startMs: 30, endMs: 40 });
+    await until(() => w.said.length === 1 && !s.running);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(w.said).toEqual(['Tuesday is fine.']);
+    expect(w.told).toEqual([]);
   });
 
   it('is handed back by the owner to the model, with what was said', async () => {

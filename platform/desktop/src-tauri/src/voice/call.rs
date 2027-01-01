@@ -698,6 +698,8 @@ struct Utterance {
     decides: bool,
     /// Begun before the greeting was said (a "Hello?" as the line opened): the greeting answers it.
     early: bool,
+    /// Begun while the model that is to hold the call read its instructions: it has not heard it, or not from its start.
+    unheard: bool,
     /// Its words, heard at a pause in it: not heard again.
     words: Option<Arc<tokio::sync::OnceCell<String>>>,
     /// Only an acknowledgement of a reply it cut off, which went on.
@@ -1259,6 +1261,9 @@ where
                 if utterance.early {
                     how["beforeGreeting"] = json!(true);
                 }
+                if utterance.unheard {
+                    how["beforeModel"] = json!(true);
+                }
                 // It stopped us for a moment, and we went on (`call.resumed`): said over us, not a cut.
                 if utterance.resumed {
                     how["resumed"] = json!(true);
@@ -1290,8 +1295,8 @@ where
 
     let mut detector = Detector::new(WIRE_RATE);
     let mut hearing = Hearing::default();
-    // The utterance being heard began before the greeting was said.
-    let mut early = false;
+    // The utterance being heard began before the greeting was said, and before the model offered the call was on the line.
+    let (mut early, mut unheard) = (false, false);
     // The greeting, waiting for the line to open (see `Opening`), and what is to be said after it meanwhile.
     let mut opening: Option<Opening> = None;
     let mut after_greeting: Vec<SpeakJob> = Vec::new();
@@ -1604,7 +1609,7 @@ where
                                     hearing = Hearing { may_cut: next.may_cut && !scribe.model_hears(), ..next };
                                     so_far = None;
                                     said_over += 1;
-                                    early = opening.is_some();
+                                    (early, unheard) = (opening.is_some(), offered.is_some());
                                     if tell {
                                         let _ = out_tx.send(ids.event("formlogic.realtime.speech_started", json!({}))).await;
                                     }
@@ -1668,7 +1673,7 @@ where
                                     }
                                     let paused = settle.as_mut();
                                     let words = paused.as_ref().map(|s| s.words.clone());
-                                    let utterance = Utterance { audio, start_ms, end_ms, over: hearing.over, cut: hearing.cut, decides: hearing.may_cut, early, words, resumed: false, brief, seq: caller.ended() };
+                                    let utterance = Utterance { audio, start_ms, end_ms, over: hearing.over, cut: hearing.cut, decides: hearing.may_cut, early, unheard, words, resumed: false, brief, seq: caller.ended() };
                                     match paused {
                                         // It cut off a reply that may yet go on: it waits for its words, heard at its pause.
                                         Some(s) if resume.is_some() => {
@@ -2036,7 +2041,7 @@ where
                         };
                         let seq = caller.ended();
                         caller.speaking.store(detector.in_speech(), Ordering::SeqCst);
-                        let _ = utter_tx.send(Utterance { audio, start_ms, end_ms, over: hearing.over, cut: false, decides: false, early: false, words: Some(s.words), resumed: true, brief: false, seq });
+                        let _ = utter_tx.send(Utterance { audio, start_ms, end_ms, over: hearing.over, cut: false, decides: false, early: false, unheard: false, words: Some(s.words), resumed: true, brief: false, seq });
                         hearing = Hearing::default();
                         hub.emit(json!({"type": "call.resumed", "callId": ids.call, "itemId": r.item, "fromSentence": r.from, "sentences": r.lines, "atMs": clock.ms(Instant::now())}));
                         for line in r.lines {

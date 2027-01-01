@@ -439,6 +439,23 @@ async fn a_greeting_that_broke_off_with_the_model_keeps_the_caller_from_nothing(
     h.aokie.event("call.interrupted", secs(4)).await.expect("they can cut in");
 }
 
+/// What the caller says while the model reads its instructions is not in what it hears: the app is told which words those are.
+#[tokio::test]
+async fn words_said_before_the_model_was_on_the_line_are_marked_for_the_app() {
+    let mut h = Held::offered(LiveModel::default(), json!({}), |_| {}).await;
+    h.aokie.speech.hears("Hi, do you have any sourdough left?");
+    h.aokie.caller(&hello());
+    let words = h.aokie.event("call.caller", secs(3)).await.expect("their words");
+    assert_eq!((&words["beforeModel"], &words["beforeGreeting"]), (&json!(true), &json!(true)), "{words}");
+    h.converse().await.unwrap();
+    h.aokie.event("call.said", secs(5)).await.expect("the greeting");
+    h.aokie.text("formlogic.realtime.output_item_done", secs(3)).await.expect("played out");
+    h.aokie.speech.hears("And a baguette, please.");
+    h.aokie.caller(&hello());
+    let words = h.aokie.event("call.caller", secs(3)).await.expect("their words");
+    assert!(words.get("beforeModel").is_none(), "it heard these itself: {words}");
+}
+
 #[tokio::test]
 async fn a_hush_takes_back_what_the_phone_has_of_a_turn_and_stops_the_model() {
     let mut h = Held::held().await;
