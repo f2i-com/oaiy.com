@@ -12,6 +12,8 @@
 
 **1 January 2027:** SoftN v0.0.71, the day a caller names is worked out by OAIY, and the faults a check of the whole of OAIY found. See [the update](#update-of-1-january-2027). Released in 0.1.39.
 
+**After 0.1.39:** OAIY on a Linux server with no screen, with its AI engines and its dashboard, for x86-64 and ARM64. See [the update](#update-after-0139-oaiy-on-a-server).
+
 **Before running saved flows**, review [the changes in saved flows](#saved-flows-that-answer-differently-now). In particular, steps after a loop that used to be skipped can now send messages or write files. Check those steps before running a flow with real data.
 
 | Branch | Starts from | What is on it |
@@ -138,6 +140,33 @@ After those runs only documents changed: this file and one paragraph of `docs/AG
 - Are triggers for a time of day wanted? There are none.
 - Should the shell get `mapfile`, `readarray`, `shopt` and `exec`?
 - Should an open avatar session be allowed to hold the graphics card without a limit?
+
+## Update after 0.1.39: OAIY on a server
+
+Not released yet. [docs/SERVER.md](docs/SERVER.md) is the guide for the person who runs one.
+
+**New**
+- **The AI engines are in the server's download** and start with it: language models, pictures, video, music and speech, on a graphics card through WebGPU or on the processor.
+- **The dashboard opens in a browser**, behind the owner's sign-in. A change that needs the password asks for it again.
+- **`install.sh`** installs or updates the server as a systemd service and makes the owner login.
+- **ARM64.** A release builds `oaiy-server-<v>-linux-arm64.tar.gz` on an ARM64 runner.
+- **MCP tokens.** `--preset mcp` can change things, at once and without asking. `--preset readonly --scope control.read` can only look; it still reads contacts and logs.
+
+**Changed**
+- **Models on the processor are much faster.** Weights are unpacked with AVX2 or AVX-512 where the processor has them, several rows are multiplied at once, the threads stay awake through a step, and the number of threads is found by trying. In one step of a 1B model with 32 threads, 256 ms became 36 ms.
+- **A simulated graphics card is not used.** Where the only card is a software one (llvmpipe, Basic Render), the processor does the work. `OAIY_WEBGPU_ADAPTER` still names one on purpose.
+
+**Checked**
+- Clean Ubuntu 24.04 with no graphics card: installed, updated over itself, signed in with a browser, a model added, and a question answered.
+- The packed download, x86-64 and ARM64: flows, an AI step, the engines' page, the gateway, the dashboard and MCP (`scripts/smoke-server.mjs`).
+- ARM64 ran under emulation only.
+
+**Not done**
+- No run on a real ARM64 computer, or on a server with a graphics card.
+- A plugin's own screen does not open in the browser dashboard: the page's rules stop scripts written into it. The dashboard says so.
+- The Agent and the flow editor are not in the server's dashboard.
+- Two GPU kernels need more workgroup memory than the software graphics card has, so their tests fail on a computer with no real card.
+- The ARM64 release job has not run on GitHub yet.
 
 ## Update of 1 January 2027
 
