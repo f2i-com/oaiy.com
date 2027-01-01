@@ -212,7 +212,7 @@ pub fn document(studio: &Studio, base: &str, authorized: bool) -> Json {
             let fermion = crate::llm::is_neutrino(m);
             let has_vision = !fermion && (!str_or(m, "vision_projector", "").is_empty()
                 || has_builtin_llm_vision(&studio.root, m));
-            with_files(
+            let mut entry = with_files(
                 Json::obj([
                     ("id", Json::str(name)),
                     ("default", Json::Bool(name == llm_default)),
@@ -225,7 +225,14 @@ pub fn document(studio: &Studio, base: &str, authorized: bool) -> Json {
                     ("egpu", Json::Bool(crate::llm::egpu::assigned(&llm, name))),
                 ]),
                 missing_files(&studio.root, m, &LLM_FILES),
-            )
+            );
+            // (the model its owner chose to answer in its place where the card does not: the card away, or a picture that
+            // tinygrad's server does not read. The answer names that one: `gateway::proxy`)
+            let stands_in = crate::llm::egpu::fallback(&llm, name);
+            if crate::llm::egpu::assigned(&llm, name) && stands_in != name {
+                crate::util::set(&mut entry, "stands_in", Json::str(stands_in));
+            }
+            entry
         })
         .collect();
     // Dynamically include models served by active schemaVersion 5 inference plugins (both `llm`
@@ -710,6 +717,23 @@ mod tests {
         assert_eq!(endpoint.get("url").and_then(Json::as_str), Some("http://127.0.0.1:8080/v1/3d/models"));
         assert_eq!(endpoint.get("models").map(Json::len), Some(2));
         assert_eq!(endpoint.get("operations").map(Json::len), Some(7));
+    }
+
+    /// An app that asks for the model on a Mac's eGPU is told which other its owner chose to answer in its place, so that it
+    /// can tell that answer from a wrong one.
+    #[test]
+    fn a_model_on_the_egpu_says_which_one_stands_in_for_it() {
+        let stands_in = |egpu: &str| {
+            let models = r#"[{"name": "big", "path": "big.gguf", "egpu": true}, {"name": "small", "path": "small.gguf"}]"#;
+            let cfg = format!(r#"{{"llm": {{"enabled": true, "egpu": {egpu}, "models": {models}}}}}"#);
+            let doc = document(&studio_with(&std::env::temp_dir(), Json::parse(cfg.as_bytes()).unwrap()), "http://127.0.0.1:8080", true);
+            let listed = doc.get("models").and_then(|m| m.get("llm")).and_then(Json::as_array).unwrap();
+            ["big", "small"].map(|id| listed.iter().find(|m| str_or(m, "id", "") == id).unwrap().get("stands_in").and_then(Json::as_str).map(String::from))
+        };
+        assert_eq!(stands_in(r#"{"enabled": true, "fallback_model": "small"}"#), [Some("small".into()), None]);
+        // The model itself answers here, or the card is switched off and it always does.
+        assert_eq!(stands_in(r#"{"enabled": true}"#), [None, None]);
+        assert_eq!(stands_in(r#"{"enabled": false, "fallback_model": "small"}"#), [None, None]);
     }
 
     #[test]

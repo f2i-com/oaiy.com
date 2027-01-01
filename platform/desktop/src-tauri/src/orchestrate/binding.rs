@@ -238,22 +238,32 @@ pub(super) fn chosen_for(work: Work, has: &Value, whose: &str) -> Result<String,
     Ok(chosen)
 }
 
+/// The model that may answer for `model`, as the engines themselves say (`has`): the one their owner chose for when the eGPU's
+/// card does not answer. No other is taken for it.
+pub(super) fn stand_in(has: &Value, model: &str) -> Option<String> {
+    let models = has.pointer("/models/llm").and_then(Value::as_array)?;
+    models.iter().find(|m| m["id"] == model)?["stands_in"].as_str().map(str::to_string)
+}
+
 /// The model a paired computer has for `work`, or why it cannot be asked.
 pub(super) fn lends(lent: &Lent, work: Work) -> Result<String, String> {
     lent.off.clone().map_or_else(|| chosen_for(work, &lent.has, &format!("{}'s", lent.name)), Err)
 }
 
-/// The provider of `way` and the model to ask it for now for `work`, or why it cannot be asked.
-pub(super) async fn look_up(ai: &AiState, way: &Way, work: Work) -> Result<(Provider, String), String> {
+/// The provider of `way`, the model to ask it for now for `work` and the one that may answer in its place ([`stand_in`]); or why
+/// it cannot be asked.
+pub(super) async fn look_up(ai: &AiState, way: &Way, work: Work) -> Result<(Provider, String, Option<String>), String> {
     if let Some(node) = way.lender() {
         let lent = lent_by(node, &way.provider_name)?;
         let model = lends(&lent, work)?;
-        return Ok((Provider::Lent(lent.node_id), model));
+        let stands_in = stand_in(&lent.has, &model);
+        return Ok((Provider::Lent(lent.node_id), model, stands_in));
     }
     if way.is_engine() {
         let (gateway, discovery) = crate::ai::routes::engine_discovery(ai).await?;
         let chosen = chosen_for(work, &discovery, "OAIY's")?;
-        return Ok((Provider::Known(crate::ai::routes::engine_provider(gateway, chosen.clone())), chosen));
+        let stands_in = stand_in(&discovery, &chosen);
+        return Ok((Provider::Known(crate::ai::routes::engine_provider(gateway, chosen.clone())), chosen, stands_in));
     }
     let provider = set_up(ai, &way.provider)?;
     if work.is_pictures() {
@@ -269,7 +279,7 @@ pub(super) async fn look_up(ai: &AiState, way: &Way, work: Work) -> Result<(Prov
     if provider.base_url != way.base_url {
         return Err(format!("{} was pointed at another address since it was put here: its owner chooses it again", provider.name));
     }
-    Ok((Provider::Known(provider), way.model.clone()))
+    Ok((Provider::Known(provider), way.model.clone(), None))
 }
 
 /// Whether `provider` has a way to be asked for pictures at all.
@@ -284,11 +294,11 @@ pub(super) fn makes_pictures(provider: &AiProvider) -> Result<(), String> {
 pub(super) async fn offered(ai: &AiState, way: &Way, work: Work) -> Result<(), String> {
     match look_up(ai, way, work).await? {
         // (a company's list of models often leaves out those that make pictures: only whether it answers is looked at)
-        (Provider::Known(provider), _) if !way.is_engine() && work.is_pictures() => match tokio::time::timeout(LIST_WAIT, models_told(&provider)).await {
+        (Provider::Known(provider), ..) if !way.is_engine() && work.is_pictures() => match tokio::time::timeout(LIST_WAIT, models_told(&provider)).await {
             Ok(Err(ChatFailure::NotSent(_))) => Err(format!("{} could not be reached", provider.name)),
             _ => Ok(()),
         },
-        (Provider::Known(provider), model) if !way.is_engine() => offers(&provider, &model).await,
+        (Provider::Known(provider), model, _) if !way.is_engine() => offers(&provider, &model).await,
         _ => Ok(()),
     }
 }

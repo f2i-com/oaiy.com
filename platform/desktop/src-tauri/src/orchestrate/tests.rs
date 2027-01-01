@@ -2077,6 +2077,38 @@ async fn an_engine_that_makes_something_else_says_so_at_once() {
     NETWORK.with(|n| *n.borrow_mut() = None);
 }
 
+/// A Mac whose eGPU is not there answers with the model its owner named for that: what its engine says stands in is taken for
+/// the model that was asked, under its own name, and nothing else is.
+#[tokio::test]
+async fn the_model_an_engine_names_to_stand_in_answers_for_it_and_no_other_does() {
+    use crate::network::store::Role;
+    use crate::network::tests::{node, pair};
+    let w = world().await;
+    let near = Model::new("big", |_| says("small", r#"{"action":"wait"}"#)).await;
+    near.has.lock().unwrap()["models"]["llm"] = json!([{ "id": "big", "files_present": true, "stands_in": "small" }, { "id": "small", "files_present": true }]);
+    let (here, other) = (node("primary-stands-in", Role::Primary, None).await, node("worker-stands-in", Role::Worker, Some(near.base.clone())).await);
+    let id = pair(&here, &other).await;
+    NETWORK.with(|n| *n.borrow_mut() = Some(here.clone()));
+    let app = w.duel(1.0).await;
+    let run = app.opens().await;
+    w.engine.has.lock().unwrap()["models"]["llm"][0]["stands_in"] = json!("small");
+    for (step, answers, as_said) in [("one", "small", "decided"), ("two", LOCAL, "decided"), ("three", "smaller", "model_mismatch")] {
+        w.engine.answers(move |_| says(answers, r#"{"action":"wait"}"#));
+        let (_, d) = app.decide(&run, question(step, "red", 0)).await;
+        assert_eq!((if d["status"] == "failed" { code(&d) } else { d["status"].as_str().unwrap() }, &d["model"]["asked"]), (as_said, &json!(LOCAL)), "{d}");
+        if as_said == "decided" {
+            assert_eq!(d["model"]["answered"], answers, "its app is told which it was: {d}");
+        }
+    }
+    // A paired computer's engine says so of its own.
+    assert_eq!(order(&w, "everyday", json!([{ "provider": format!("oaiy-network:{id}") }])).await.0, 204);
+    let session = w.core.lock().sessions[0].id.clone();
+    assert_eq!(w.owner("POST", &format!("/api/ai/orchestration/sessions/{session}/routes"), json!({ "agents": {} })).await.0, 204);
+    let (_, d) = app.decide(&run, question("four", "blue", 0)).await;
+    assert_eq!((&d["status"], &d["model"]), (&json!("decided"), &json!({ "asked": "big", "answered": "small", "where": "network" })), "{d}");
+    NETWORK.with(|n| *n.borrow_mut() = None);
+}
+
 /// A question has the time its app gave it, whatever every other caller of a provider is given.
 #[tokio::test]
 async fn a_model_may_take_as_long_as_the_question_says() {

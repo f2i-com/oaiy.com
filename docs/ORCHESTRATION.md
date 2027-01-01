@@ -97,7 +97,8 @@ from:
 
 - **OAIY's engine** on this computer, or on **another computer with OAIY** that is [paired with this one](NETWORK.md). Either
   works with whichever model it has for that kind of work at the time (for pictures, the one
-  chosen in its Engines, and never another), and costs nothing;
+  chosen in its Engines, and never another), and costs nothing. Where a Mac's eGPU does not answer, the model its owner named
+  for that (Engines, **When the card is not there, answer with**) does, and the answer says so;
 - **an external API**: OpenAI, Anthropic, OpenRouter, Google AI Studio, or any OpenAI-compatible server. Its key is entered
   right there, and is kept with the other AI providers. No app sees it. Anthropic makes no pictures.
 

@@ -297,8 +297,8 @@ impl Core {
     async fn ask_one(&self, ai: &AiState, call: &Call, way: &Way, last: bool, shared: bool, clock: &mut Clock, mut turn: Turn) -> Came {
         let mut sent: Option<(Way, Option<Price>, u64)> = None;
         let (mut pause, mut tries) = (BUSY_PAUSE, 0);
-        let (given, (way, price, held)) = loop {
-            let (provider, model) = match look_up(ai, way, call.work()).await {
+        let (given, (way, price, held), stands_in) = loop {
+            let (provider, model, stands_in) = match look_up(ai, way, call.work()).await {
                 Ok(found) => found,
                 Err(why) => return free("model_unavailable", why),
             };
@@ -352,7 +352,7 @@ impl Core {
                 }
                 Ok(given) => {
                     clock.left = clock.left.saturating_sub(now.elapsed());
-                    break (given, to);
+                    break (given, to, stands_in);
                 }
                 Err(_) => {
                     clock.left = clock.left.saturating_sub(now.elapsed());
@@ -384,7 +384,7 @@ impl Core {
                     held: if charged.is_some() { 0 } else { held },
                     latency_ms: 0,
                 };
-                Came { what: read(call, &way, &told.answer, model.as_deref()), ended }
+                Came { what: read(call, &way, stands_in.as_deref(), &told.answer, model.as_deref()), ended }
             }
             Ok(Given::Pictures(made)) => {
                 // (every one that came is paid for, whether or not it can be read)
@@ -442,11 +442,12 @@ fn not_written(e: std::io::Error) -> Came {
     free("not_kept", format!("OAIY could not write its record of this, so nothing was sent: {e}"))
 }
 
-/// The decision in an answer: from the model that was asked, whole, and one of the actions it could choose.
-fn read(call: &Call, way: &Way, answer: &Value, model: Option<&str>) -> Result<(String, Map<String, Value>), (&'static str, String)> {
+/// The decision in an answer: from the model that was asked (or the one its engine says `stands_in` for it), whole, and one of
+/// the actions it could choose.
+fn read(call: &Call, way: &Way, stands_in: Option<&str>, answer: &Value, model: Option<&str>) -> Result<(String, Map<String, Value>), (&'static str, String)> {
     match model {
         None => return Err(("model_unreported", format!("{} does not say which model answered, so it cannot be told from another", way.provider_name))),
-        Some(m) if !is_same_model(&way.model, m) => return Err(("model_mismatch", format!("{} was asked and {m} answered", way.model))),
+        Some(m) if !is_same_model(&way.model, m) && stands_in != Some(m) => return Err(("model_mismatch", format!("{} was asked and {m} answered", way.model))),
         _ => {}
     }
     let choice = answer.pointer("/choices/0").unwrap_or(&Value::Null);
