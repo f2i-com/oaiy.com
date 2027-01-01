@@ -73,10 +73,15 @@ export function isLocalHost(host: string): boolean {
 export interface ChangeLog {
   written: Set<string>;
   deleted: Set<string>;
+  /** What a program deleted that it had not made itself, as it was: one deleted by mistake can be put back. */
+  gone: Map<string, Uint8Array>;
 }
 
+/** The most that is held of what one run deletes. */
+const MOST_GONE = { files: 50, bytes: 10 << 20 };
+
 export class SandboxHost implements HostHandler {
-  readonly changes: ChangeLog = { written: new Set(), deleted: new Set() };
+  readonly changes: ChangeLog = { written: new Set(), deleted: new Set(), gone: new Map() };
   /** Stop: ends every program this host (and its nested ones) runs. */
   signal?: AbortSignal;
   private readonly deadline: number;
@@ -108,6 +113,22 @@ export class SandboxHost implements HostHandler {
     const key = normalizePath(path);
     this.changes.deleted.delete(key);
     this.changes.written.add(key);
+  }
+
+  /** Hold what is about to be deleted at `path`, a file or a folder, where there is not too much of it. */
+  private removing(path: string): void {
+    const { gone, written } = this.changes;
+    const there = this.vfs.stat(path);
+    const files = there?.type === 'dir' ? this.vfs.walk(path, { limit: MOST_GONE.files * 4 }).entries.filter((e) => e.type === 'file').map((e) => e.path) : there ? [normalizePath(path)] : [];
+    let bytes = [...gone.values()].reduce((n, b) => n + b.length, 0);
+    for (const file of files) {
+      const key = normalizePath(file);
+      if (written.has(key) || key.startsWith('.oaiy/')) continue;
+      const size = this.vfs.stat(`/${key}`)?.size ?? 0;
+      if (gone.size >= MOST_GONE.files || bytes + size > MOST_GONE.bytes) return;
+      gone.set(key, this.vfs.readBytes(`/${key}`));
+      bytes += size;
+    }
   }
 
   private removed(path: string): void {
@@ -162,6 +183,7 @@ export class SandboxHost implements HostHandler {
         vfs.mkdir(arg(0, 'path'), flag(1));
         return '';
       case 'fs.remove':
+        this.removing(arg(0, 'path'));
         vfs.remove(arg(0, 'path'), flag(1));
         this.removed(args[0]);
         return '';
@@ -555,6 +577,7 @@ export class SandboxHost implements HostHandler {
         }
         if (change.deleted) {
           if (this.vfs.exists(target)) {
+            this.removing(target);
             this.vfs.remove(target, false);
             this.removed(target);
           }

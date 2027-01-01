@@ -27,6 +27,8 @@ import { thinkingChoiceWords, thinkingReachNote } from './ui/chat/thinking';
 import { UNPAIRED, diffModules, followModules, isOn, readModules, sessionShown, whyOff, type Modules } from './modules';
 import { flowSessionTools, flowToolHooks, readFlowStore, type FlowTool } from './desktop/flowTools';
 import { pluginSessionTools, type PluginToolAudience } from './desktop/pluginTools';
+import { webAccess } from './desktop/webAccess';
+import { chosenToolSet, type ToolSet } from './agent/toolsets';
 import { TRANSCRIBE_TOOL, transcribeTool } from './desktop/transcribe';
 import { calendarTools } from './desktop/calendarTools';
 import { flowBuilderTools } from './desktop/flowBuilder';
@@ -351,6 +353,30 @@ async function main(): Promise<void> {
   let modules: Modules | null = null;
   const phoneOn = () => canDo('phone') && isOn(modules, 'phone');
   const calendarOn = () => canDo('calendar') && isOn(modules, 'calendar');
+  /** The desktop, where it opens the web for the Agent (`refreshWeb`). */
+  let webDesktop: Desktop | null = null;
+  /** What OAIY's engine says of the model a provider of it chats on. */
+  const engineModelOf = (p: ProviderConfig | null | undefined): LlmModel | undefined => {
+    if (!p || p.serverKind !== 'oaiy' || !engineFound) return undefined;
+    try {
+      if (p.baseUrl && originOf(p.baseUrl) !== engineFound.origin) return undefined;
+    } catch {
+      return undefined;
+    }
+    return engineFound.llm.details.find((m) => m.id === p.modelId);
+  };
+  /** The tool set of the provider's model (as Engines says, or by its name); one that cannot be read is said once, and OAIY's own tools used. */
+  let readSet: { said: unknown; model: string | undefined; set: ToolSet | null } | null = null;
+  const toolSetOf = (p: ProviderConfig | null | undefined): ToolSet | null => {
+    if (!p) return null;
+    const said = engineModelOf(p)?.toolSet;
+    if (readSet && readSet.said === said && readSet.model === p.modelId) return readSet.set;
+    const set = chosenToolSet(said, p.modelId);
+    const wrong = set && 'error' in set ? set.error : '';
+    readSet = { said, model: p.modelId, set: set && !('error' in set) ? set : null };
+    if (wrong) chat.system(`The list of tools for ${p.modelId} could not be used (${wrong}), so it has OAIY's own. It is chosen in Engines, Language models.`, 'error');
+    return readSet.set;
+  };
   /**
    * The plugins' actions offered to the agent in `where`, as the desktop's
    * modules list them now (so they come and go with the snapshot), while the
@@ -1689,16 +1715,11 @@ async function main(): Promise<void> {
         ...(withPreview ? { preview } : {}),
         compactAt: () => agentSettings.compactAt,
         media: () => media,
-        supportsVision: () => {
-          const p = agentProvider(kind());
-          if (!p || p.serverKind !== 'oaiy' || !engineFound) return undefined;
-          try {
-            if (p.baseUrl && originOf(p.baseUrl) !== engineFound.origin) return undefined;
-          } catch {
-            return undefined;
-          }
-          return engineFound.llm.details.find((m) => m.id === p.modelId)?.vision;
-        },
+        supportsVision: () => engineModelOf(agentProvider(kind()))?.vision,
+        // The tools the model was trained on, where they are not OAIY's.
+        toolSet: () => toolSetOf(agentProvider(kind())),
+        // The web, as the desktop opens it. A form with someone's details in it is sent only where the person is, and says so.
+        web: () => (webDesktop && webDesktop === desktop ? webAccess(webDesktop, given === undefined ? (question) => confirmAction(question) : undefined) : null),
         subAgents: () => {
           const p = agentProvider(kind());
           const window = p ? contextWindow(p).tokens : agentSettings.subAgentTokens;
@@ -3387,12 +3408,20 @@ With that done, Settings → Images, video and audio → Find OAIY sets it up.`)
     renderChips();
   }
 
+  /** Whether the desktop opens the web for the Agent (one from before it did does not). */
+  async function refreshWeb(): Promise<void> {
+    const d = desktop;
+    const opens = d ? await d.web().catch(() => null) : null;
+    if (d === desktop) webDesktop = opens ? d : null;
+  }
+
   /**
    * OAIY's control tools, listed again for the person's conversations (at
    * start, when the desktop's modules change, when it comes back, or when
    * another is paired). Flows made tools then give way to their names.
    */
   async function refreshControl(): Promise<void> {
+    void refreshWeb();
     const c = control;
     if (!c) return;
     c.refresh();

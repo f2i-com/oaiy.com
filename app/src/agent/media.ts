@@ -304,7 +304,8 @@ export type Discovery =
   | { state: 'needs-key' | 'forbidden' | 'absent'; origin: string; message: string };
 
 /** A language model the engine has: chosen in Engines (`default`), the one loaded, set to run on the eGPU, and whether vision is configured. */
-export type LlmModel = { id: string; default: boolean; loaded: boolean; egpu: boolean; vision?: boolean };
+/** (`toolSet`: the tools it is offered, as Engines says: toolsets.ts `chosenToolSet`.) */
+export type LlmModel = { id: string; default: boolean; loaded: boolean; egpu: boolean; vision?: boolean; toolSet?: unknown };
 
 /** A Mac's eGPU (a card in a Thunderbolt enclosure), where OAIY offers it: switched on, which engine runs there, the
  * model it holds or is loading (`state`: stopped, starting, ready, failed), and whether it is making a picture (`lent`:
@@ -401,7 +402,7 @@ export function readDiscovery(doc: Json, origin: string): Extract<Discovery, { s
     .filter((m) => !!str(m.id))
     .map((m) => {
       const vision = bool(m.vision);
-      return { id: str(m.id) as string, default: bool(m.default) ?? false, loaded: bool(m.loaded) ?? false, egpu: bool(m.egpu) ?? false, ...(vision !== undefined ? { vision } : {}) };
+      return { id: str(m.id) as string, default: bool(m.default) ?? false, loaded: bool(m.loaded) ?? false, egpu: bool(m.egpu) ?? false, ...(vision !== undefined ? { vision } : {}), ...(m.tool_set !== undefined && m.tool_set !== null ? { toolSet: m.tool_set } : {}) };
     });
   const egpuDoc = isRecord(doc.egpu) ? doc.egpu : {};
   const egpu: Egpu = {

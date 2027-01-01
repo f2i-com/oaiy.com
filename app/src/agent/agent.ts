@@ -14,7 +14,7 @@ import { DEFAULT_COMPACT_AT, budgetFor, contextWindow, formatTokens, outputLimit
 import { normalizePath, type Vfs } from '../vfs/vfs';
 import type { ProviderConfig } from './providers/types';
 import { isLocalLike, isOaiyLike, parseToolArgs, replaysReasoning, sendTurn, type Attachment, type FrameReview, type Reasoning, type Reply, type ToolCall, type ToolResult, type Turn, type Usage, type VideoReview } from './protocol';
-import { EDIT_TOOLS, EDIT_TOOLS_WINDOW, IMAGE_EDIT_TOOLS, MAIN_AGENT_ONLY, SENT_CODE_FILE, TOOLS, VIDEO_EDIT_TOOLS, checkApp, mediaDefaultsNote, mediaTools, planChanges, readPlan, readTasks, runTool, settlePlan, type Plan, type PreviewHost, type ReadSpanRecord, type ToolContext } from './tools';
+import { EDIT_TOOLS, EDIT_TOOLS_WINDOW, IMAGE_EDIT_TOOLS, MAIN_AGENT_ONLY, SENT_CODE_FILE, TOOLS, VIDEO_EDIT_TOOLS, checkApp, forgetDeleted, mediaDefaultsNote, mediaTools, planChanges, readPlan, readTasks, runTool, settlePlan, type Plan, type PreviewHost, type ReadSpanRecord, type ToolContext } from './tools';
 import { readProjectVoices } from './voices';
 import { DEFAULT_VIDEO_REVIEW_FRAMES, MAX_REDOS, MAX_REVIEW_FAILURES, MAX_VIDEO_REDOS, checklist, contentHash, countProblems, type PersonCount, type VideoCheck, readReviews, reviewOf, scriptExcerpt, storyFolder, videoChecklist, videoVerdictProblems, writeReviews } from './review';
 import { findProjectFiles, isStoryboardConceptImage, readVideoProject, recordSceneCheck } from '../media/project';
@@ -22,6 +22,8 @@ import { VIDEO_TOOL_RECIPES, runProgrammaticClipAudit } from './videoTools';
 import type { MediaSettings } from './media';
 import { queueFor } from './queue';
 import type { ToolSpec } from './protocol';
+import { ownCall, runsOf, setSpecs, type ToolSet } from './toolsets';
+import { WEB_ACCESS_TOOLS, WEB_FETCH, type WebAccess } from './web';
 import { appFiles, appLabel, findApps, resolveApp, softnAppOf } from '../softn/softn';
 import { findPages } from '../preview/page';
 import { findModels } from '../preview/model';
@@ -193,6 +195,8 @@ const MAX_KEPT_THINKING = 20_000;
 export const WARM_TOKENS = 32;
 /** For the same reply twice, with nothing done in between. */
 export const REPEAT_NUDGE = 'You gave the same reply again, and still no tool has run. Do not reply in words: your next reply must be a tool call (update_plan for a task, or the first tool the work needs).';
+/** For a reply, after some work, that announced the next step and ended there. */
+export const GO_ON_NUDGE = 'You said what you would do next, then stopped before doing it. Do it now, with the tool it needs; or, if everything is done, give your answer.';
 /** For a reply that only announced the work. */
 export const START_NUDGE = 'You said what you will do, but no tool has run yet, so nothing has started. Start now: call update_plan with the plan (for a task with several steps), then the first step\'s tools. Do not describe the work again; do it.';
 /** For a run that started calls, which are going on, and whose reply had no words: its plan is not pushed on (the result comes by itself), but the person is told. */
@@ -239,6 +243,14 @@ export function announcesWork(text: string): boolean {
   const read = new Set([...sentences.slice(0, Math.max(0, opens) + 1), ...sentences.slice(-2)]);
   const second = opens >= 0 ? sentences[opens + 1] ?? '' : '';
   return [...read].some((s) => !OFFER.test(s) && PROMISES.some((p) => p.test(s))) || (!OFFER.test(second) && MAKES.test(second));
+}
+/**
+ * Whether a reply breaks off at a step it announces: its last words are a promise and then a colon or dots, with nothing
+ * after them ("It is in /tmp. Let me put it back:"). Small models end a turn there, with the call never made.
+ */
+export function breaksOff(text: string): boolean {
+  const last = text.trim().split(/\n+/).pop()?.split(/(?<=[.!?])\s+(?=\p{Lu})/u).pop() ?? '';
+  return /(?::|…|\.\.\.)$/.test(last) && !OFFER.test(last) && PROMISES.some((p) => p.test(last));
 }
 /** Characters per token until the provider's own counts say otherwise. */
 const DEFAULT_CHARS_PER_TOKEN = 3.5;
@@ -616,6 +628,8 @@ const GUIDE_TEXT_MARK = /\[(?:OAIY|bot\.computer)\] The (app|web|video|media|doc
  * as a result.
  */
 const LISTED = new Set(['list_files', 'read_file', 'write_file', 'append_file', 'edit_file', 'rename_file', 'delete_file', 'grep', 'update_plan', 'guide']);
+/** And these, where the web is there to be looked at (`AgentOptions.web`). */
+const LISTED_WEB = new Set(['web_search', 'web_fetch']);
 
 /**
  * The listed tools' short forms where the tools are found: a line each, their parameters as they are (OAIY's engine
@@ -631,9 +645,18 @@ const SHORT: Record<string, string> = {
   rename_file: 'Rename or move a file/folder (updates project.json; overwrite: true replaces).',
   delete_file: 'Delete a file or folder (folders recursively).',
   grep: 'Search file contents by regular expression (glob narrows the files): path:line: text.',
+  web_search: 'Search the web (titles, addresses, summaries), for what you are not sure of and what changes: news, prices, versions, opening hours. Read the pages that matter with web_fetch and name them as your sources.',
+  web_fetch: 'Read web pages as text: url, or up to five at once (urls); query keeps the parts that speak of it, links shows where links go. For a page that must be used, find the browser tool.',
   update_plan:
     'The checklist the user watches: before work of several steps, the goal and 3 to 8 steps (items, each text and status — status MUST be exactly "pending", "active", or "done"). Mark each step done as you finish it ({"step": N, "status": "done"}); send items again to change the plan.',
 };
+
+/**
+ * The system prompt of a model with tools of its own (a tool set): [`FOUND_PROMPT`] without the names of OAIY's tools,
+ * and what the set says of its own.
+ */
+const setPrompt = (set: ToolSet) =>
+  `You are OAIY, an agent in the user's project: a virtual filesystem, "/" its root. Do what the request asks, on your own, in small checked steps; ask only when you cannot decide. Use a tool where one is needed, and answer at once where none is. Read a file before you change it.${set.others ? ' Your listed tools are the everyday ones: find others (pictures, video, sound, apps, OAIY itself) with find_tools and run them with use_tool. Before a kind of work with a guide (app, web, video, media, document), read it with guide.' : ''} When done, say briefly what you did and how you checked it.${set.notes ? `\n\n${set.notes}` : ''}`;
 
 /** `spec` as listed where the tools are found: its short form ([`SHORT`]), or as it is. */
 function shortSpec(spec: ToolSpec): ToolSpec {
@@ -768,6 +791,13 @@ export interface AgentOptions {
    * sub-agent's too.
    */
   discoverTools?: () => boolean;
+  /**
+   * The tools the model was trained on, where they are not OAIY's (toolsets.ts): listed in the place of the everyday
+   * ones, each run by OAIY's tool that does the same. Not in a conversation with a person, whose tools are its own.
+   */
+  toolSet?: () => ToolSet | null;
+  /** The web as OAIY Desktop opens it: adds web_search and browser, and web_fetch reads any site. */
+  web?: () => WebAccess | null;
   /** Added to the system prompt: a sub-agent's instructions. */
   role?: string;
   /** Model requests one run may make (default MAX_STEPS). */
@@ -1454,10 +1484,13 @@ export class Agent {
       media: options.media,
       spoken: new Map(),
       viewSize: options.viewSize,
+      web: options.web,
+      webSession: `agent-${crypto.randomUUID()}`,
     };
   }
 
   reset(): void {
+    this.closeWeb();
     this.turns = [];
     this.noImages.clear();
     this.toolContext.images = true;
@@ -1567,6 +1600,32 @@ export class Agent {
     const active = next.items.findIndex((i) => i.status === 'active');
     if (active >= 0) lines.push(`${files.length ? 'Then carry on with' : 'Now:'} ${step(active)}. Work on it until it is done, then mark it done ({"step": ${active + 1}, "status": "done"}).`);
     return { id: call.id, name: call.name, content: lines.join('\n\n'), isError: false };
+  }
+
+  /** Close this conversation's pages in the browser, where it opened some (they are closed by themselves after a while, too). */
+  closeWeb(): void {
+    const { web, webSession, gate } = this.toolContext;
+    if (!this.browsed || !webSession) return;
+    this.browsed = false;
+    this.unfollowGate?.();
+    this.unfollowGate = null;
+    void web?.()?.browser({ session: webSession, action: 'close' }, gate.getSettings()).catch(() => undefined);
+  }
+  private browsed = false;
+  private unfollowGate: (() => void) | null = null;
+
+  /** Pages are open in the browser from now on, under the `/internet` rules as they are and as they come to be: what a page has open to a site they refuse ends, and off closes it. */
+  private browsing(): void {
+    this.browsed = true;
+    const { web, webSession, gate } = this.toolContext;
+    let kept = JSON.stringify(gate.getSettings());
+    this.unfollowGate ??= gate.onChange(() => {
+      const now = JSON.stringify(gate.getSettings());
+      if (now === kept) return;
+      kept = now;
+      if (gate.mode === 'blocked') this.closeWeb();
+      else void web?.()?.browser({ session: webSession, action: 'rules' }, gate.getSettings()).catch(() => undefined);
+    });
   }
 
   /** This conversation's own tools, as they are now. */
@@ -1868,7 +1927,25 @@ export class Agent {
 
   /** Whether this agent's requests list only the everyday tools, the rest found (`AgentOptions.discoverTools`). */
   private get discovering(): boolean {
-    return !!this.options.discoverTools?.() && !this.options.finish && !this.options.conversation;
+    return (!!this.options.discoverTools?.() || !!this.toolSet) && !this.options.finish && !this.options.conversation;
+  }
+
+  /** The model's own tools, where it has some and this agent's work is not held to a few (a verdict, a conversation). */
+  private get toolSet(): ToolSet | null {
+    if (this.options.finish || this.options.conversation || this.options.callService?.()) return null;
+    return this.options.toolSet?.() ?? null;
+  }
+
+  /** Whether this agent may look at the web: a desktop opens it, and the person has not shut the internet off (/internet). */
+  private get webOpen(): boolean {
+    return this.options.gate.mode !== 'blocked' && !!this.options.web?.();
+  }
+
+  /** A call as OAIY's tool that runs it: one of the model's own tools, one run with use_tool, or the call as it is. */
+  private resolved(call: ToolCall): ToolCall {
+    const inner = call.name === 'use_tool' && this.discovering ? this.unwrapped(call) : call;
+    const set = this.toolSet;
+    return (set && ownCall(set, inner, this.usable)) ?? inner;
   }
 
   /** The tools each request lists: every one this agent may use, or where the rest are found, the everyday ones and the two that find and run the rest. */
@@ -1876,7 +1953,14 @@ export class Agent {
     const usable = this.usable;
     if (!this.discovering) return usable;
     const includePlanExit = !!this.options.reviewPlan || this.planModeEntered;
-    const base = usable.filter((t) => LISTED.has(t.name) || (includePlanExit && t.name === EXIT_PLAN_MODE_TOOL)).map(shortSpec);
+    const set = this.toolSet;
+    if (set) {
+      const own = setSpecs(set, new Set(usable.map((t) => t.name)));
+      const ours = usable.filter((t) => (t.name === 'guide' && set.others) || (includePlanExit && t.name === EXIT_PLAN_MODE_TOOL)).filter((t) => !own.some((o) => o.name === t.name));
+      return [...own, ...ours, ...(set.others ? [FIND_TOOLS, USE_TOOL] : [])];
+    }
+    const web = this.webOpen;
+    const base = usable.filter((t) => LISTED.has(t.name) || (web && LISTED_WEB.has(t.name)) || (includePlanExit && t.name === EXIT_PLAN_MODE_TOOL)).map(shortSpec);
     return [...base, FIND_TOOLS, USE_TOOL];
   }
 
@@ -1905,6 +1989,7 @@ export class Agent {
       this.discovering ? '1' : '0',
       hasAttachedImages ? '1' : '0',
       this.options.askUser ? '1' : '0',
+      this.webOpen ? '1' : '0',
       includePlanExit ? '1' : '0',
       [...guides].sort().join(','),
       media
@@ -1938,9 +2023,10 @@ export class Agent {
     if (this.usableCache && this.usableCache.key === cacheKey) return this.usableCache.tools;
 
     // A small window holds the instructions and core tools with room to work, not the video editing ones too.
-    const coreTools = (lean ? TOOLS.filter((t) => !EDIT_TOOLS.has(t.name)) : TOOLS).filter(
-      (t) => t.name !== ASK_USER_TOOL || !!this.options.askUser,
-    );
+    const web = this.webOpen;
+    const coreTools = (lean ? TOOLS.filter((t) => !EDIT_TOOLS.has(t.name)) : TOOLS)
+      .filter((t) => (t.name !== ASK_USER_TOOL || !!this.options.askUser) && (web || !WEB_ACCESS_TOOLS.has(t.name)))
+      .map((t) => (web && t.name === 'web_fetch' ? WEB_FETCH : t));
     const all = [
       ...coreTools,
       ...(includePlanExit ? [EXIT_PLAN_MODE_SPEC] : []),
@@ -2011,14 +2097,17 @@ export class Agent {
   private findTools(call: ToolCall): ToolResult {
     const listed = new Set(this.listed.map((t) => t.name));
     const usable = this.usable;
-    const others = usable.filter((t) => !listed.has(t.name));
+    // (nor what one of the model's own tools runs already: it has that by the name it knows)
+    const covered = new Set(this.toolSet?.tools.filter((t) => listed.has(t.name)).flatMap(runsOf));
+    const others = usable.filter((t) => !listed.has(t.name) && !covered.has(t.name));
     const formatCatalog = (list: ToolSpec[]) => {
       const groups: Array<[string, (n: string) => boolean]> = [
         ['Images', (n) => /^(generate_image|edit_image|view_image|remove_background|upscale_image|generate_3d_model)$/.test(n)],
         ['Video & Timeline', (n) => /^(generate_video|video_project|media_compose|upscale_video|video_frames|video_split|apply_lipsync)$/.test(n)],
         ['Review & Inspect', (n) => /^(review_frame|review_video|inspect_video|check_lipsync|media_info)$/.test(n)],
         ['Audio & Voice', (n) => /^(create_voice|generate_speech|generate_music|generate_sound_effect)$/.test(n)],
-        ['Apps & Web', (n) => /^(softn_|sqlite_|page_|preview_)/.test(n)],
+        ['Apps & Pages', (n) => /^(softn_|sqlite_|page_|preview_)/.test(n)],
+        ['The web', (n) => /^(web_|browser$)/.test(n)],
       ];
       const used = new Set<string>();
       const lines: string[] = [];
@@ -2077,6 +2166,7 @@ export class Agent {
       [/^(remove|erase|clean|cleanup|clutter|artifact|object)$/, ['edit_image', 'remove_background', 'video_project']],
       [/^(clip|animate|movie|timeline|assemble|compose|render|preview)$/, ['generate_video', 'video_project', 'media_compose']],
       [/^(voice|speech|speak|tts|dialogue|sfx|sound|music|audio|ambience)$/, ['create_voice', 'generate_speech', 'generate_sound_effect', 'generate_music', 'video_project']],
+      [/^(browse|browser|internet|online|website|google|lookup)$/, ['web_search', 'web_fetch', 'browser']],
       [/^(fix|repair|replace|redo|regenerate|swap|reorder|trim|split|rename)$/, ['video_project', 'edit_image', 'apply_lipsync']],
     ];
     for (const w of words) {
@@ -2313,7 +2403,8 @@ export class Agent {
     // (whole, unless too long for the window: its start and its end then, the cut marked).
     const video = read.includes('video') && !this.options.role;
     const summarized = this.requestOutOfView();
-    const base = discovering ? FOUND_PROMPT : `${BASE_PROMPT}${this.canPlan ? PLAN_GUIDE : ''}`;
+    const set = this.toolSet;
+    const base = set ? setPrompt(set) : discovering ? FOUND_PROMPT : `${BASE_PROMPT}${this.canPlan ? PLAN_GUIDE : ''}`;
     // (the person's own last: they come after everything OAIY says, and say they win where the two differ)
     const own = this.options.personInstructions?.().trim() ?? '';
     const baseFixedChars =
@@ -2491,6 +2582,7 @@ ${personInstructionsText(own)}` : ''}`;
         failure = e.message;
       }
     }, signal), this.heard ? [...this.heard] : null);
+    child.closeWeb();
     // What the sub-agent learned about apps is now this agent's to act on.
     for (const app of child.checkedApps()) {
       this.checkedRoots.add(app.root);
@@ -3644,7 +3736,7 @@ ${personInstructionsText(own)}` : ''}`;
         const res = resById.get(rawCall.id);
         if (res?.isError) continue;
         if (res && /^(?:Not written:|Not added:|Not made yet\.)/.test(res.content)) continue;
-        const c = rawCall.name === 'use_tool' ? this.unwrapped(rawCall) : rawCall;
+        const c = this.resolved(rawCall);
         if (c.parseError) continue;
         if (c.name === 'read_file' && typeof c.input.path === 'string') {
           read.add(normPath(c.input.path));
@@ -3833,6 +3925,7 @@ ${personInstructionsText(own)}` : ''}`;
           ...(local ? { beginMs: LOCAL_BEGIN_MS } : {}),
           signal,
           varied,
+          ...(this.toolSet?.sampling ? { sampling: this.toolSet.sampling } : {}),
           stripAnthropicThinking,
           ...this.thinking(b.reply),
           onFallback: () => {
@@ -4493,6 +4586,9 @@ ${personInstructionsText(own)}` : ''}`;
     if (repaired.repairedCalls > 0) this.turns = repaired.turns;
 
     this.running = true;
+    // (a helper's run is part of the run that asked for it)
+    const ownRun = !this.options.tools && !this.options.conversation;
+    if (ownRun) forgetDeleted(this.options.vfs);
     let unwatch = () => {};
     let stepResults: ToolResult[] = [];
     let stepStartedCallIds = new Set<string>();
@@ -4590,6 +4686,8 @@ ${personInstructionsText(own)}` : ''}`;
       // Replies cut off in the middle of a tool call, in a row.
       let cutOff = 0;
       let idleNudges = 0;
+      /** What was done when the model last broke off at a step it announced ([`breaksOff`]): asked to go on once for each time it did more. */
+      let brokeOffAt = 0;
       let progressAtNudge = { done: -1, changed: -1, acted: -1 };
       this.checkedRoots.clear();
       this.tasksThisRun = 0;
@@ -4802,6 +4900,13 @@ ${personInstructionsText(own)}` : ''}`;
             this.turns.push({ role: 'user', text: `[OAIY] ${unfinished}`, automatic: true });
             continue;
           }
+          // It did part of the work, announced the next step and ended there: asked to take it.
+          if (!unfinished && !finish && !this.options.conversation && !reply.truncated && acted > brokeOffAt && breaksOff(reply.text)) {
+            brokeOffAt = acted;
+            emit({ type: 'nudge', message: 'It stopped at a step it had announced; asked to take it.' });
+            this.turns.push({ role: 'user', text: `[OAIY] ${GO_ON_NUDGE}`, automatic: true });
+            continue;
+          }
           // Cut off with work still open: asked to carry on, not twice in a row (cut off again, it has not written less).
           if (reply.truncated && said && unfinished && !finish && !cutNudged && nudges < MAX_NUDGES && idleNudges < MAX_IDLE_NUDGES) {
             cutNudged = true;
@@ -4882,10 +4987,13 @@ ${personInstructionsText(own)}` : ''}`;
         };
 
         const sessionToolNames = new Set(this.sessionToolList.map((t) => t.spec.name));
+        // (a set of tools that is all its model may use: a call of another of OAIY's is no tool of its)
+        const held = this.toolSet?.others === false ? new Set(this.listed.map((t) => t.name)) : null;
+        const notOffered = new Set(held ? reply.calls.flatMap((c, i) => (held.has(c.name) ? [] : [i])) : []);
         const batchSpecs: BatchCallSpec[] = reply.calls.map((asked, index) => {
-          const call = asked.name === 'use_tool' && this.discovering ? this.unwrapped(asked) : asked;
+          const call = this.resolved(asked);
           const finding = call.name === 'find_tools' && this.discovering;
-          const allowed = finding || this.usable.some((t) => t.name === call.name);
+          const allowed = !notOffered.has(index) && (finding || this.usable.some((t) => t.name === call.name));
           const hooks = allowed ? this.hooksFor(call.name) : {};
           const isSession = sessionToolNames.has(call.name);
           // Read-only calls run in parallel even in Plan Mode (mutating calls are already non-parallel and blocked).
@@ -4925,7 +5033,7 @@ ${personInstructionsText(own)}` : ''}`;
             let call = spec.call;
             emit({ type: 'tool_call', call });
             const finding = call.name === 'find_tools' && this.discovering;
-            const allowed = finding || this.usable.some((t) => t.name === call.name);
+            const allowed = !notOffered.has(spec.index) && (finding || this.usable.some((t) => t.name === call.name));
             if (call.parseError) {
               return {
                 call,
@@ -4980,6 +5088,7 @@ ${personInstructionsText(own)}` : ''}`;
               if (times >= UNCHANGED_WRITE_STOP) unchangedStopRef.value = { path, times };
             }
             const usedInsteadHook = allowed && !scriptCheck && !!hooks.instead;
+            if (call.name === 'browser') this.browsing();
             const result: ToolResult = stopped
               ? stopped
               : finding
@@ -5273,6 +5382,7 @@ ${personInstructionsText(own)}` : ''}`;
       this.streamed = '';
     } finally {
       unwatch();
+      if (ownRun) forgetDeleted(this.options.vfs);
       this.running = false;
     }
   }

@@ -25,7 +25,7 @@ export function internetStatus(gate: NetGate): string {
   if (status.recentBlocked.length) {
     lines.push(`  recently blocked: ${status.recentBlocked.slice(-6).reverse().map((b) => `${b.host} (${b.via})`).join(', ')}`);
   }
-  lines.push('  covers: fetch/curl/wget in the sandbox and web_fetch. Requests to your AI provider are not gated. Local-network hosts (localhost, 192.168.x.x, …) need an explicit allow.');
+  lines.push('  covers: fetch/curl/wget in the sandbox, web_search, web_fetch and the browser. Requests to your AI provider are not gated. Local-network hosts (localhost, 192.168.x.x, …) need an explicit allow.');
   return lines.join('\n');
 }
 

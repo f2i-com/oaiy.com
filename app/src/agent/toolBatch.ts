@@ -29,6 +29,7 @@ export const PARALLEL_SAFE_TOOLS = new Set([
   'sqlite_schema',
   'sqlite_query',
   'web_fetch',
+  'web_search',
   'find_tools',
 ]);
 

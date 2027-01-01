@@ -2072,7 +2072,7 @@ dialog.modal[open]::backdrop, dialog.settings[open]::backdrop { animation: backd
 .modal-form { display: flex; flex-direction: column; gap: 14px; padding: 20px 22px 18px; }
 .modal-form h2 { margin: 0; font-size: 16px; font-weight: 650; line-height: 22px; }
 /* (a title and its line: the stacked-lines rule by .settings-section, 16 px on 22, 6 px, 13 px on 18) */
-.modal-message { margin: -4px 0 0; color: var(--muted); font-size: 13px; line-height: 18px; }
+.modal-message { margin: -4px 0 0; color: var(--muted); font-size: 13px; line-height: 18px; white-space: pre-line; overflow-wrap: anywhere; }
 .modal-field { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; color: var(--muted); }
 .modal-field input { font-size: 14px; padding: 7px 10px; color: var(--text); }
 /* (one ring, the fields' own: an outline as well drew two) */

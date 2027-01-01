@@ -6,6 +6,7 @@
  * boundary narration to the conversation rather than rewriting the initial
  * system prompt prefix, preserving 100% KV prompt cache hits.
  */
+import { usesPage } from './web';
 import type { ToolSpec } from './protocol';
 
 export const EXIT_PLAN_MODE_TOOL = 'exit_plan_mode';
@@ -52,6 +53,8 @@ export function isToolBlockedInPlanMode(
   if (PLAN_MODE_RESTRICTED_TOOLS.has(name)) return true;
   if (sessionToolNames?.has(name)) return true;
   if (name === 'video_project' && input?.action !== 'status') return true;
+  // (a page looked at is reading; one used may do something there)
+  if (name === 'browser' && usesPage(input)) return true;
   if (name === 'inspect_video' && input?.sheet === true) return true;
   if (name === 'softn_examples' && typeof input?.install_to === 'string') {
     return true;

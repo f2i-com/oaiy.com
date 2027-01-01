@@ -108,6 +108,7 @@ const READ_ONLY_OBSERVE_TOOLS = new Set([
   'inspect_video',
   'check_lipsync',
   'web_fetch',
+  'web_search',
   'sqlite_list_databases',
   'sqlite_schema',
   'sqlite_query',

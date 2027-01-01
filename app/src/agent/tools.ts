@@ -20,6 +20,7 @@ import { findModels, isModelPath, resolveModel } from '../preview/model';
 import { checkEvents, describeExample, docsMap, installExample, listExamples, lookupComponents, readTopic, searchKnowledge } from '../softn/knowledge';
 import { executeSqlite, inspectSqliteSchema, listSqliteDatabases, querySqlite, validateAppDatabases } from '../softn/sqlite';
 import { DEFAULT_VIEW_SIZE, MAX_VIEW_SIZE, imageMimeFor, imageSize, viewImage, type ImagePart } from './images';
+import { BROWSER, WEB_SEARCH, useBrowser, webFetch, webSearch, type WebAccess, type WebContext } from './web';
 import { DEFAULT_VIDEO_REVIEW_FRAMES, FRAME_KINDS, MAX_REDOS, MAX_REVIEW_FAILURES, MAX_VIDEO_REDOS, awaitingReview, contentHash, readReviews, reviewOf, storyFolder, writeReviews, type FrameKind } from './review';
 import { VOICES_FILE, keepVoice, ownVoice, projectVoiceList, readProjectVoices, savedName, voiceFor, writeProjectVoices, type ProjectVoices } from './voices';
 import { SOUNDTRACK_FORMATS, SPEECH_FORMATS, applyNoSubtitleDefaults, createVoice, defaultImageEditModel, defaultMediaModel, generate3dModel, generateImage, generateMusic, generateSoundEffect, generateSpeech, generateVideo, mediaBase, mediaReady, removeBackground, upscaleImage, upscaleVideo, type MediaFile, type MediaKind, type MediaSettings, type SpeechFormat } from './media';
@@ -96,6 +97,11 @@ function readStatus(value: unknown): PlanStatus {
  * (step, with its new status or text).
  */
 export function readPlan(input: Record<string, unknown>, current: Plan | null = null): Plan {
+  // (a checklist written as text, or under the name other agents' tools give it: a model trained on those)
+  if (input.items === undefined) {
+    if (Array.isArray(input.todos)) input = { ...input, items: input.todos };
+    else if (typeof input.plan === 'string') input = { goal: undefined, ...input, ...planText(input.plan) };
+  }
   const hasItems = Array.isArray(input.items) || (typeof input.items === 'string' && input.items.trim() !== '');
   if (!hasItems && input.step !== undefined) return changeStep(input, current);
   const raw = Array.isArray(input.items) ? input.items : typeof input.items === 'string' ? (() => {
@@ -106,13 +112,25 @@ export function readPlan(input: Record<string, unknown>, current: Plan | null = 
     }
   })() : [];
   const items = raw
-    .map((item) => (typeof item === 'string' ? { text: item, status: 'pending' } : (item as Record<string, unknown>)))
+    .map((item): Record<string, unknown> => (typeof item === 'string' ? { text: item, status: 'pending' } : { ...(item as Record<string, unknown>), text: (item as Record<string, unknown> | null)?.text ?? (item as Record<string, unknown> | null)?.content }))
     .filter((item) => typeof item?.text === 'string' && item.text.trim())
     .map((item) => ({ text: String(item.text).trim().slice(0, 200), status: readStatus(item.status) }))
     .slice(0, MAX_PLAN_STEPS);
   if (!items.length) throw new Error('items is empty: give the whole checklist, e.g. [{"text": "Write the page", "status": "active"}, {"text": "Check it", "status": "pending"}], or change one step of the plan with step and status');
   const goal = typeof input.goal === 'string' && input.goal.trim() ? input.goal.trim().slice(0, 300) : current && input.goal === undefined ? current.goal : '';
   return { goal, items };
+}
+
+/** A checklist written as text ("- [x] Read it", "2. Write it", its heading the goal), as update_plan's arguments. */
+function planText(text: string): Record<string, unknown> {
+  const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+  const step = /^(?:[-*+•]|\d+[.)])\s*(?:\[(.?)\]\s*)?(.+)$/;
+  const steps = lines.flatMap((l) => {
+    const m = step.exec(l);
+    return m ? [{ text: m[2]!, status: !m[1] || m[1] === ' ' ? 'pending' : /[xX✓]/.test(m[1]) ? 'done' : 'active' }] : [];
+  });
+  const heading = lines.find((l) => !step.test(l))?.replace(/^#+\s*|:$/g, '');
+  return { items: steps.length ? steps : lines, ...(steps.length && heading ? { goal: heading } : {}) };
 }
 
 /** One step of the current plan given a new status or wording. */
@@ -223,6 +241,9 @@ export interface ToolContext {
   progress?: (message: string) => void;
   /** The words of each speech file generate_speech saved, by project path: a clip that follows one is told what is said. */
   spoken?: Map<string, string>;
+  /** The web as OAIY Desktop opens it, when one is there (web_search, browser, and any site's page), and this conversation's name for its browser. */
+  web?: () => WebAccess | null;
+  webSession?: string;
 }
 
 /** Put the active default model first while preserving the relative order of the rest. */
@@ -1302,6 +1323,8 @@ export const TOOLS: ToolSpec[] = [
     description: 'Fetch a URL as text through the /internet gate. From a browser only sites that allow cross-origin requests (CORS) answer.',
     parameters: { type: 'object', required: ['url'], properties: { url: str, max_chars: int } },
   },
+  WEB_SEARCH,
+  BROWSER,
 ];
 
 /**
@@ -2190,6 +2213,7 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       const hint = browserHint(`${stderr}\n${stdout}`) ?? (lang === 'python' ? execHint(stderr, source, 'code_run') ?? (file === undefined ? moduleHint(stderr, source, 'code_run', pyFilesNamed(vfs)) : null) : null);
       if (hint) report.hint = hint;
       reportChanges(report, host.changes);
+      keepDeleted(ctx, report, host.changes);
       invalidateSandboxChanges(ctx, host.changes);
       return JSON.stringify(report, null, 1);
     }
@@ -2217,6 +2241,7 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       const hint = execHint(errors, command, 'sandbox_shell') ?? (/\bpython3?\s+-c\b/.test(command) ? moduleHint(errors, command, 'sandbox_shell', pyFilesNamed(vfs)) : null);
       if (hint) report.hint = hint;
       reportChanges(report, host.changes);
+      keepDeleted(ctx, report, host.changes);
       invalidateSandboxChanges(ctx, host.changes);
       return JSON.stringify(report, null, 1);
     }
@@ -3345,7 +3370,20 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       if (imported.root) invalidateReadTree(ctx, imported.root);
       return `Unpacked /${path} into ${appLabel(imported.root)} (${imported.files} files).\n${describeApp(vfs, imported.root)}\nRun softn_check with app "${imported.root}" to see it in the preview.`;
     }
+    case 'web_search':
+      return webSearch(input, webContext(ctx));
+    case 'browser': {
+      const { text, picture } = await useBrowser(input, webContext(ctx));
+      if (!picture) return text;
+      const view = await viewImage(picture, 'image/jpeg', { maxSize: Math.min(ctx.viewSize ?? MAX_VIEW_SIZE, MAX_VIEW_SIZE), label: 'the browser' });
+      out.images.push(view.image);
+      return text;
+    }
     case 'web_fetch': {
+      if (ctx.web?.()) {
+        const text = await webFetch(input, webContext(ctx));
+        return typeof input.max_chars === 'number' ? cut(text, Math.min(Math.max(1000, input.max_chars), OUTPUT_CHARS)) : text;
+      }
       const host = new SandboxHost(vfs, ctx.gate, 'web_fetch', 60_000);
       host.signal = ctx.signal;
       const response = JSON.parse(await host.call('net.fetch', [JSON.stringify({ url: need(input, 'url') })])) as { status: number; url: string; headers: Record<string, string>; body: string; truncated: boolean };
@@ -3359,6 +3397,13 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
     default:
       throw new Error(`unknown tool \`${call.name}\``);
   }
+}
+
+/** What the web's tools work with here; there are none without a desktop to open it. */
+function webContext(ctx: ToolContext): WebContext {
+  const web = ctx.web?.();
+  if (!web) throw new Error('the web is opened by OAIY Desktop, which is not connected to this page');
+  return { web, gate: ctx.gate, session: ctx.webSession ?? 'page', signal: ctx.signal, images: ctx.images };
 }
 
 function htmlToText(html: string): string {
@@ -3490,6 +3535,38 @@ function reportChanges(report: Record<string, unknown>, changes: { written: Set<
   const deleted = list(changes.deleted);
   if (written.length) report.files_written = written;
   if (deleted.length) report.files_deleted = deleted;
+}
+
+/** Where what a program deleted is kept until the request is done. */
+const DELETED_DIR = '/.oaiy/deleted';
+
+/**
+ * Keep what a program deleted of the project's, and say where: told to run a script with its data file away and put it
+ * back, a model ran `rm -f` on the file, and wrote one of made-up rows in its place.
+ */
+export function keepDeleted(ctx: Pick<ToolContext, 'vfs' | 'rawVfs' | 'disableSpill'>, report: Record<string, unknown>, changes: { gone: ReadonlyMap<string, Uint8Array> }): void {
+  const vfs = ctx.rawVfs ?? ctx.vfs;
+  if (ctx.disableSpill) return;
+  let kept = 0;
+  for (const [path, bytes] of changes.gone) {
+    if (vfs.exists(`/${path}`)) continue;
+    try {
+      vfs.writeFile(`${DELETED_DIR}/${path}`, bytes, { parents: true });
+      kept++;
+    } catch {
+      // (no room, or a project that is only read)
+    }
+  }
+  if (kept) report.deleted_kept = `What was deleted is kept in ${DELETED_DIR} until you finish, under the same path. If the user still needs a file, put it back from there (cp): never write its contents from memory.`;
+}
+
+/** Let go of what was kept of deleted files: the request they were deleted in is done. */
+export function forgetDeleted(vfs: Vfs): void {
+  try {
+    if (vfs.exists(DELETED_DIR)) vfs.remove(DELETED_DIR, true);
+  } catch {
+    // (a project that is only read)
+  }
 }
 
 const DEFAULT_TOOL_TIMEOUT_MS: Record<string, number> = {

@@ -23,7 +23,9 @@ const TOOLS: Record<string, [string, string]> = {
   glob: ['Found files', 'search'],
   code_run: ['Ran code', 'terminal'],
   sandbox_shell: ['Ran', 'terminal'],
-  web_fetch: ['Fetched', 'globe'],
+  web_fetch: ['Read the page', 'globe'],
+  web_search: ['Searched the web for', 'search'],
+  browser: ['Used the browser', 'globe'],
   present_file: ['Showed', 'eye'],
   view_image: ['Looked at', 'image'],
   generate_image: ['Made a picture', 'image'],
@@ -278,7 +280,9 @@ export function summarizeCall(call: ToolCall): string {
     case 'glob': return s('pattern');
     case 'sandbox_shell': return s('command').split('\n')[0];
     case 'code_run': return `${s('language') || 'javascript'}${s('file') ? ` ${s('file')}` : ''}`;
-    case 'web_fetch': return s('url');
+    case 'web_fetch': return s('url') || (Array.isArray(i.urls) ? i.urls.join(', ') : '');
+    case 'web_search': return s('query');
+    case 'browser': return [s('action'), s('url') || s('target') || s('key'), s('action') === 'fill' || s('action') === 'find' ? `"${s('text')}"` : ''].filter(Boolean).join(' ');
     case 'delegate': return Array.isArray(i.tasks) ? `${i.tasks.length} task${i.tasks.length === 1 ? '' : 's'}` : '';
     case 'present_file': case 'view_image': case 'file_info': case 'search_file': return s('path');
     case 'softn_import': return s('path');

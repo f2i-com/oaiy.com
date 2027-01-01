@@ -657,6 +657,20 @@ export class Desktop {
     return isRecord(body) ? body : {};
   }
 
+  /** What of the web this desktop opens for the Agent: null from one that opens none (from before it did, or access to it refused). */
+  async web(signal?: AbortSignal): Promise<{ browser: string | null } | null> {
+    const resp = await fetch(`${this.origin}/api/web`, { headers: this.headers(), signal });
+    if (!resp.ok) return null;
+    const body: unknown = await resp.json().catch(() => null);
+    return isRecord(body) ? { browser: isRecord(body.browser) ? String(body.browser.name ?? '') : null } : null;
+  }
+
+  /** One of the web's requests (`fetch`, `search`, `browser`), made by the desktop (web/routes.rs). */
+  async webAsk(what: 'fetch' | 'search' | 'browser', ask: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    const body = await reply(await fetch(`${this.origin}/api/web/${what}`, { method: 'POST', headers: this.headers(), body: JSON.stringify(ask), signal }));
+    return isRecord(body) ? body : {};
+  }
+
   /** The words spoken in `wav` (16 kHz mono, 16-bit), by the desktop's speech-to-text. */
   async transcribe(wav: Uint8Array<ArrayBuffer>, signal?: AbortSignal): Promise<string> {
     const body = await reply(await fetch(`${this.origin}/api/voice/transcribe`, {

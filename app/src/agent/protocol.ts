@@ -170,6 +170,8 @@ export interface RequestOptions {
   thinkBudget?: number;
   /** A reply that is prose to be read as it is written (a summary): no repeat penalty on it (proseFields). */
   plainProse?: boolean;
+  /** How the model is to be sampled, where its makers say (a tool set's): asked of a local server, not of an API. */
+  sampling?: { temperature?: number; top_p?: number };
   /** A step after the same step again and again: sampled anew where the server can be asked (variedFields). */
   varied?: boolean;
   /** Strip Anthropic thinking / redacted_thinking blocks when replaying turns (used on signature-error fallback or after prefix pruning). */
@@ -555,7 +557,7 @@ export async function sendTurn(
   // OpenAI's reasoning models take max_completion_tokens; other servers read max_tokens.
   if (isOpenAIHost(url)) body.max_completion_tokens = maxTokens;
   else body.max_tokens = maxTokens;
-  Object.assign(body, thinkingFields(provider, options), proseFields(provider, options), variedFields(provider, options));
+  Object.assign(body, thinkingFields(provider, options), proseFields(provider, options), isLocalLike(provider) ? options.sampling : {}, variedFields(provider, options));
   const stream = new OpenAIStream(options.sink);
   const outcome = await postStreamed(provider, url, body, options, stream);
   return decodeOpenAI(outcome.streamed ? stream.result() : outcome.data);
