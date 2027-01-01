@@ -2237,6 +2237,8 @@ pub async fn serve(
         crate::ring::init(&dir);
         // What callers leave for the owner.
         crate::messages::init(&dir);
+        // The Agent's searches, pages and browser: its settings, and what a browser left behind.
+        crate::web::init(&dir);
     }
     // The Agent's control API: its switch and its log live in the data folder too.
     // Whether the Agent may change OAIY when the person has not said (no `control.json`) depends on how the install
@@ -2400,6 +2402,7 @@ pub async fn serve(
         .merge(crate::calendar::routes::router())
         .merge(crate::modules::routes::router())
         .merge(crate::agent_tasks::router())
+        .merge(crate::web::routes::router())
         // Whether a newer release exists: read-only status, and a rate-limited check (never a download or an install).
         .merge(crate::update::routes::router(updater))
         .merge(crate::backup::routes::router(backup_data_dir))

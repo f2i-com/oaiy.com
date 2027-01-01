@@ -502,6 +502,25 @@ impl Part for ScriptHostPart {
     }
 }
 
+/// The browser the Agent uses, where it has pages open: ended, and its folder deleted, which a process left to itself would
+/// not do. It starts again when a page is next opened.
+struct BrowserPart;
+
+impl Part for BrowserPart {
+    fn name(&self) -> &'static str {
+        "the Agent's browser"
+    }
+
+    fn stop(&self) -> Result<(), String> {
+        crate::web::stop();
+        Ok(())
+    }
+
+    fn start(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 /// The plugins (Aokie holds the phone dongle: it gets its graceful shutdown before anything slow runs). Each plugin's stop waits for
 /// its process to exit (it kills its tree and waits for one that has not after its grace), so it leaves nothing exiting.
 struct PluginsPart {
@@ -628,6 +647,7 @@ fn parts_for(app: &AppHandle, remember_for_relaunch: bool) -> Vec<Box<dyn Part>>
     vec![
         Box::new(EnginesPart { app: app.clone(), started_here: Mutex::new(false), for_update: remember_for_relaunch, stopped: Mutex::new(None) }),
         Box::new(ScriptHostPart),
+        Box::new(BrowserPart),
         Box::new(PluginsPart { host: app.try_state::<Arc<PluginHost>>().map(|h| h.inner().clone()), was_running: Mutex::new(Vec::new()) }),
         Box::new(ServicesPart { registry, was_running: Mutex::new(Vec::new()), remember_for_relaunch }),
         Box::new(CodexPart { codex }),
@@ -796,7 +816,7 @@ mod tests {
         let src = this_file();
         let start = src.find("fn parts_for(").expect("the one list of parts");
         let list = &src[start..start + src[start..].find("\n}\n").unwrap()];
-        let order: Vec<usize> = ["EnginesPart {", "ScriptHostPart)", "PluginsPart {", "ServicesPart {"].iter().map(|part| list.find(&format!("Box::new({part}")).unwrap_or_else(|| panic!("{part} is in the list"))).collect();
+        let order: Vec<usize> = ["EnginesPart {", "ScriptHostPart)", "BrowserPart)", "PluginsPart {", "ServicesPart {"].iter().map(|part| list.find(&format!("Box::new({part}")).unwrap_or_else(|| panic!("{part} is in the list"))).collect();
         assert!(order.windows(2).all(|w| w[0] < w[1]), "engines, script host, plugins, services: {order:?}");
         // Both callers use that list, and the exit body stops nothing of its own any more.
         assert!(src.contains("fn install_parts(app: &AppHandle) -> Vec<Box<dyn Part>> {

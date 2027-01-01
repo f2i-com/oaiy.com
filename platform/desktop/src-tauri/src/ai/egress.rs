@@ -132,7 +132,7 @@ fn is_link_local_or_metadata(ip: IpAddr) -> bool {
     }
 }
 
-fn ip_blocked(ip: IpAddr, allow_local: bool) -> bool {
+pub(crate) fn ip_blocked(ip: IpAddr, allow_local: bool) -> bool {
     if allow_local {
         is_link_local_or_metadata(ip)
     } else {
@@ -144,7 +144,7 @@ fn ip_blocked(ip: IpAddr, allow_local: bool) -> bool {
 /// DNS answers from (a system proxy or VPN in TUN mode gives every public name an address in it and carries the
 /// connection on itself), so refusing it refused every provider for a person behind one. Nothing of this computer or
 /// its network answers there, and a URL that writes such an address itself is still refused.
-fn resolved_ip_blocked(ip: IpAddr, allow_local: bool) -> bool {
+pub(crate) fn resolved_ip_blocked(ip: IpAddr, allow_local: bool) -> bool {
     let fake_ip_pool = matches!(ip, IpAddr::V4(v4) if v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18);
     !fake_ip_pool && ip_blocked(ip, allow_local)
 }

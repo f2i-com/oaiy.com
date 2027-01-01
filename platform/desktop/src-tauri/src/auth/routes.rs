@@ -637,7 +637,13 @@ pub static ROUTES: &[Route] = &[
         "/api/backup/agent-import/:id/done",
         "agent.serve",
     ),
+    // The web for the Agent's page (`web/routes.rs`): whether it is there, a page read, a search, and its browser.
+    scope(Verb::Get, "/api/web", "agent.serve"),
+    scope(Verb::Post, "/api/web/fetch", "agent.serve"),
+    scope(Verb::Post, "/api/web/search", "agent.serve"),
+    scope(Verb::Post, "/api/web/browser", "agent.serve"),
     // agent.settings
+    scope(Verb::Put, "/api/web/settings", "agent.settings"),
     scope(Verb::Put, "/api/agent/preferences", "agent.settings"),
     scope_new(Verb::Post, "/api/agent/intents", "agent.settings"),
     // setup.read
@@ -1241,12 +1247,12 @@ mod tests {
         // seven of the receptionist's transfers and messages).
         assert_eq!(
             want.len(),
-            161 + 41 + 60 - 1 + 4 + 7 + 8 + 3 + 6 + 1 + 19 + 1 + 4 + 6 + 5 + 14 + 19 + 1 + 3,
+            161 + 41 + 60 - 1 + 4 + 7 + 8 + 3 + 6 + 1 + 19 + 1 + 4 + 6 + 5 + 14 + 19 + 1 + 3 + 5,
             "the rows of the design and its documented differences"
         );
         assert_eq!(
-            added, 64 + 14 + 19 + 1 + 3,
-            "the routes added since the appendix include the local voice backend choice, the lightweight voices, the model that holds calls itself, the speech engines, the orchestration (its owner's side and its apps'), opening the engines' controls and the console's tokens"
+            added, 64 + 14 + 19 + 1 + 3 + 5,
+            "the routes added since the appendix include the local voice backend choice, the lightweight voices, the model that holds calls itself, the speech engines, the orchestration (its owner's side and its apps'), opening the engines' controls, the console's tokens and the Agent's web"
         );
         // Four rows the appendix reserves were built (the messages and the ring's settings): the scope is the
         // design's and the `since` is 1, since the routes exist.

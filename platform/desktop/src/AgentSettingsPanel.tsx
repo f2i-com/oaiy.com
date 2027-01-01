@@ -15,6 +15,7 @@ import {
   type ControlLogEntry,
 } from './api';
 import { AgentMaySwitch, useControlSettings } from './AgentAccess';
+import { AgentWebSection } from './AgentWeb';
 import { codexModelOptions, describeChange, localModelLine, newestFirst } from './setupFlow';
 import { modelLineText, pairedDefault, pairedModelText } from './SetupEssentials';
 import { answered, errorText, RetryLine, usePoll } from './SetupParts';
@@ -23,7 +24,8 @@ import { answered, errorText, RetryLine, usePoll } from './SetupParts';
  * Settings → Agent: what the Agent may change in OAIY (the switch), the model
  * it thinks with (the engine's, ChatGPT with a model from Codex's catalogue, an
  * AI provider's, or a paired computer's language model over OAIY Network: its
- * own choice, or the engine's default where that is a paired computer's), and
+ * own choice, or the engine's default where that is a paired computer's), how it
+ * looks things up on the web (AgentWeb.tsx), and
  * every change it made through the MCP API, newest first.
  *
  * Each part reads a route a desktop may not have yet; without it, the part
@@ -40,6 +42,7 @@ export default function AgentSettingsPanel({ onOpenEngines }: { onOpenEngines: (
       </section>
       <ChangeLogSection />
       <AgentModelSection onOpenEngines={onOpenEngines} />
+      <AgentWebSection />
     </div>
   );
 }

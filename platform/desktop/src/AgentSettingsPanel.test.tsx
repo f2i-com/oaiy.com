@@ -30,6 +30,7 @@ vi.mock('./api', async (importOriginal) => {
     engines: { ...real.engines, catalog: m.catalog },
     codex: { ...real.codex, status: m.codexStatus },
     codexModels: m.codexModels,
+    agentWeb: { get: async () => null, set: vi.fn() },
     network: { ...real.network, nodes: m.nodes, setDefault: m.setDefault },
   };
 });

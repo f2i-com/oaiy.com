@@ -38,6 +38,8 @@ pub mod messages;
 pub mod calendar;
 pub mod modules;
 pub mod agent_tasks;
+/// The Agent's way to the web: pages read, searches, and a browser of its own.
+pub mod web;
 /// Apps that ask several AI models for decisions, within the models and the money their owner approved.
 pub mod orchestrate;
 /// Backing up OAIY's data to one encrypted file, restoring it, and undoing a restore.

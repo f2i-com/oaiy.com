@@ -701,6 +701,7 @@ async fn stop_children(registry: RegistryHandle, plugins: Option<Arc<PluginHost>
     // its grace period to answer the request to stop.
     let _ = tokio::task::spawn_blocking(move || {
         oaiy_desktop_lib::bridge::ScriptHost::global().shutdown();
+        oaiy_desktop_lib::web::stop();
         #[cfg(unix)]
         if let Some(host) = plugins {
             host.stop_all();

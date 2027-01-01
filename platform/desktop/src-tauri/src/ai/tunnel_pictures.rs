@@ -603,7 +603,7 @@ pub(crate) mod tests {
         for malformed in [json!({ "model": 7 }), json!({ "model": "a\nb" }), json!({ "model": "m".repeat(257) })] {
             assert_eq!(refused(malformed.clone()).code(), BAD_REQUEST, "{malformed}");
         }
-        // A name with spaces, as the engines' own are ("Qwen Image 2.1 Uncensored"), is taken as it is.
+        // A name with spaces, as the engines' own are ("Qwen Image 2.1"), is taken as it is.
         let spaced = PictureRequest::from_sealed(None, &sealed(json!({ "model": "Qwen Image 2.1" }))).unwrap();
         assert_eq!(spaced.model, "Qwen Image 2.1");
     }
@@ -715,7 +715,7 @@ pub(crate) mod tests {
         // (what oaiy-studio answers, word for word)
         for (status, message, code) in [
             (400, "image model qwen-image-2.1 is disabled", MODEL_DISABLED),
-            (400, "image model Qwen Image 2.1 Uncensored is disabled", MODEL_DISABLED),
+            (400, "image model Qwen Image 2.1 is disabled", MODEL_DISABLED),
             (400, "image generation is disabled", MODEL_DISABLED),
             (400, "unknown image model \"flux-9\"", MODEL_UNKNOWN),
             (400, "no image model is configured; add one under Models", MODEL_UNKNOWN),

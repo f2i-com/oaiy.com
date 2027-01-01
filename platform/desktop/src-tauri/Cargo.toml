@@ -117,6 +117,8 @@ chrono = { version = "0.4", features = ["serde"] }
 # UI can show "1.2 GB / 4.7 GB · 38 MB/s" instead of a frozen bar.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "blocking", "json"] }
 futures-util = "0.3"
+# The Agent's browser is spoken to over its DevTools socket (web/cdp.rs). The version axum's `ws` brings already.
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect"] }
 
 # Native python-build-standalone install: gunzip + untar the PBS release
 # in-process, so installing Python needs no PowerShell / tar.exe / .ps1.

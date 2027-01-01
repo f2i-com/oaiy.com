@@ -3182,6 +3182,21 @@ export const agentPreferences = {
     (await request<AgentPreferences | undefined>('/api/agent/preferences', { method: 'PUT', body: JSON.stringify(prefs) })) ?? prefs,
 };
 
+/** How the Agent looks things up (Settings → Agent): `braveKey` says only whether a key is kept. */
+export interface AgentWeb {
+  settings: { searxng: string; showBrowser: boolean };
+  braveKey: boolean;
+  browser: { name: string } | null;
+  canShow: boolean;
+}
+
+export const agentWeb = {
+  /** `null`: this desktop does not open the web for the Agent yet. */
+  get: () => optional(request<AgentWeb>('/api/web')),
+  /** `braveKey` only where it changes: a new one, or '' for none. */
+  set: (next: { searxng: string; showBrowser: boolean; braveKey?: string }) => request<AgentWeb>('/api/web/settings', { method: 'PUT', body: JSON.stringify(next) }),
+};
+
 /** One GPU, as Engines reports it. */
 export interface GpuMemory {
   name: string;

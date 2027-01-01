@@ -638,6 +638,8 @@ mod tests {
     /// `agent.serve` (one, for `agent`: the owner is told it is the Agent that asks, so no other app may).
     /// Opening the engines' controls with their key adds one (`services.define`, since their settings name programs to run: for `owner` and
     /// `cli-admin`).
+    /// The Agent's web adds five: whether it is there, a page, a search and the browser (`agent.serve`: four, for `owner` and `agent`), and its
+    /// settings (`agent.settings`: one, the owner's).
     #[test]
     fn what_each_preset_reaches_of_the_routes_that_existed() {
         let reaches: Vec<(&str, usize)> = ALL_PRESETS
@@ -647,8 +649,8 @@ mod tests {
         assert_eq!(
             reaches,
             [
-                ("owner", 165 + 11 + 8 + 3 + 6 + 1 + 19 + 1 + 4 + 6 + 5 + 14 + 1), // local voice backend
-                ("agent", 78 + 5 + 7 + 3 + 5 + 2 + 4 + 4 + 4 + 1 + 1),
+                ("owner", 165 + 11 + 8 + 3 + 6 + 1 + 19 + 1 + 4 + 6 + 5 + 14 + 1 + 5), // local voice backend
+                ("agent", 78 + 5 + 7 + 3 + 5 + 2 + 4 + 4 + 4 + 1 + 1 + 4),
                 ("flows", 64 + 3 + 6 + 2 + 4),
                 ("flows-host", 54 + 3 + 6 + 2 + 4),
                 ("flows-web", 38 + 3 + 6 + 2),

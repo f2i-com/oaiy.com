@@ -425,3 +425,8 @@ DELETE /api/ai/orchestration/queue/:run/:request scope:auth.revoke 1 all  # adde
 POST /api/ai/orchestration/prices scope:ai.admin 1 all  # added since the appendix
 POST /api/ai/orchestration/charges/settle scope:ai.admin 1 all  # added since the appendix
 DELETE /api/ai/orchestration/runs/:id scope:auth.revoke 1 all  # added since the appendix
+GET /api/web scope:agent.serve 1 all  # added since the appendix
+POST /api/web/fetch scope:agent.serve 1 all  # added since the appendix
+POST /api/web/search scope:agent.serve 1 all  # added since the appendix
+POST /api/web/browser scope:agent.serve 1 all  # added since the appendix
+PUT /api/web/settings scope:agent.settings 1 all  # added since the appendix

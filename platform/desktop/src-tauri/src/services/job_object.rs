@@ -159,6 +159,9 @@ mod windows_impl {
     /// kill-on-close set, ends every process still in the job.
     pub(super) struct OwnJob(HANDLE);
 
+    // A handle to a kernel object, which any thread may close: it is kept beside a child that a task owns.
+    unsafe impl Send for OwnJob {}
+
     impl Drop for OwnJob {
         fn drop(&mut self) {
             // SAFETY: the handle is this value's own, open since `own_job` made it, and closed only here.

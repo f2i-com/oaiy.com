@@ -80,6 +80,14 @@
       "redo": "Enter your Hugging Face token again if you use one."
     },
     {
+      "id": "web-search-key",
+      "class": "excluded",
+      "paths": ["web-search.key"],
+      "what": "Your key for Brave's web search",
+      "reason": "Your key for Brave's web search.",
+      "redo": "Enter your Brave Search key again if you use one (Settings, Agent)."
+    },
+    {
       "id": "provider-keys",
       "class": "excluded",
       "paths": ["ai/providers.json"],
@@ -134,8 +142,8 @@
     {
       "id": "logs-and-caches",
       "class": "excluded",
-      "paths": ["logs/**", "tmp/**", "cache/**", "**/*.log", "**/*.log.1"],
-      "pattern": "logs/**, tmp/**, cache/**, *.log",
+      "paths": ["logs/**", "tmp/**", "cache/**", "web-browser/**", "**/*.log", "**/*.log.1"],
+      "pattern": "logs/**, tmp/**, cache/**, web-browser/**, *.log",
       "what": "Logs, caches and temporary files",
       "reason": "Logs, caches and temporary files."
     },
@@ -289,9 +297,9 @@
       "class": "runs",
       "tick": "settings",
       "category": "settings",
-      "paths": ["setup.json", "agent.json", "control.json"],
-      "what": "Setup state, the Agent's model and the Agent's switch",
-      "reason": "They decide what OAIY and the Agent may do: whether the Agent may change OAIY, which plugin permissions count as accepted, which model the Agent uses."
+      "paths": ["setup.json", "agent.json", "control.json", "web.json"],
+      "what": "Setup state, the Agent's model, the Agent's switch and where it searches the web",
+      "reason": "They decide what OAIY and the Agent may do: whether the Agent may change OAIY, which plugin permissions count as accepted, which model the Agent uses, and the address its web searches are sent to."
     },
     {
       "id": "autostart",
@@ -989,6 +997,13 @@
       "voice-presets.json": "rebuilt",
       "voices": "voices",
       "voices/backend.json": "voices",
+      "web-browser": "logs-and-caches",
+      "web-search.key": "web-search-key",
+      "web.json": "settings-files",
+      "Applications": "not-a-store: the Applications folder of a Mac's user, looked in for a browser the Agent can use (web/cdp.rs); never written",
+      "ms-playwright": "not-a-store: where Playwright keeps its browsers on Windows, looked in for one the Agent can use (web/cdp.rs); never written",
+      ".cache/ms-playwright": "not-a-store: the same on Linux (web/cdp.rs); never written",
+      "Library/Caches/ms-playwright": "not-a-store: the same on a Mac (web/cdp.rs); never written",
       "webview": "not-a-store: the webview profile folder inside an isolated plugin-qualification launch's own root (isolated.rs)"
     },
     "agentNames": {
