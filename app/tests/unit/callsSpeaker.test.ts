@@ -7,7 +7,7 @@ import type { Turn } from '../../src/agent/protocol';
 import { NetGate } from '../../src/gate/netgate';
 import { Vfs } from '../../src/vfs/vfs';
 import type { CallerNote, SessionInfo } from '../../src/vfs/projects';
-import { BOOKING_NUDGE, Sessions, TRANSFER_NOTES, daysAhead, speakerInstructions, today, type Session } from '../../src/sessions';
+import { BOOKING_NUDGE, Sessions, TRANSFER_NOTES, checkNudge, daysAhead, promisesCheck, speakerInstructions, today, type Session } from '../../src/sessions';
 import type { Desktop } from '../../src/desktop/bridge';
 import { DEFAULT_MESSAGE_SETTINGS, type MessageSettings } from '../../src/settings';
 import { OPENAI, fakeProvider } from './fakeProvider';
@@ -215,6 +215,82 @@ describe('a call held by a model that hears and speaks itself', () => {
     await w.event('call.said', { text: "I'll request that now.", startMs: 7800, endMs: 8900 });
     await new Promise((r) => setTimeout(r, 60));
     expect(w.told).toHaveLength(1);
+  });
+
+  it('knows a line that leaves the caller waiting for a lookup', () => {
+    for (const line of ['Let me check.', 'Let me check Wednesday morning.', "Sure, I'll check that for you.", "Let me just check next Friday at nine. One moment.", 'One moment, please.', 'Okay, just a moment.', "I'll have a quick look.", 'Let me see.', "Let me see what's free on Monday.", "I'm just checking that now.", 'One moment while I check.', 'Got it, thirty metres. Let me check Wednesday at seven for you.'])
+      expect([line, promisesCheck(line)]).toEqual([line, true]);
+    for (const line of ['', 'Let me check Wednesday. Is seven all right?', "Let me check I've got that right: twelve Harbour Road.", 'Let me check that I have your name right.', "I'll check with the owner and someone will ring you.", "I'll confirm with the team.", 'We look forward to it.', "We'll see you Wednesday.", "I'll see you then.", "I'll look after that.", 'Wednesday at seven is free.', 'Let me check. Wednesday at seven is free.', 'Someone will check the site first.', 'It takes a minute.'])
+      expect([line, promisesCheck(line)]).toEqual([line, false]);
+  });
+
+  it('is told when it said "let me check" and looked nothing up, a few times at most', async () => {
+    fakeProvider('openai', []);
+    const w = setup();
+    w.sessions.checkGraceMs = 20;
+    await w.sessions.load();
+    const s = await w.begin();
+    const nudge = checkNudge(s.agent.toolSpecs.some((t) => t.name === 'calendar_free_times'));
+    const ask = (text: string) => w.event('call.caller', { text, startMs: 4000, endMs: 5200 });
+    const says = (text: string) => w.event('call.said', { text, startMs: 5800, endMs: 5810 });
+    const rest = () => new Promise((r) => setTimeout(r, 70));
+    await ask('Would Wednesday work?');
+    await says('Let me check Wednesday for you.');
+    // (the rest of what they asked: the wait begins again)
+    await ask('About seven.');
+    await until(() => w.told.length === 1);
+    expect(w.told[0].notes).toEqual([nudge]);
+    await rest();
+    expect(w.told).toHaveLength(1);
+    // It goes on by itself: nothing to say to it.
+    await ask('What about Thursday?');
+    await says('Let me check.');
+    await says('Thursday is free from nine.');
+    await rest();
+    expect(w.told).toHaveLength(1);
+    // While they speak it waits, and no longer.
+    await says('One moment, please.');
+    await w.event('call.speech_started');
+    await rest();
+    expect(w.told).toHaveLength(1);
+    await ask('Thanks.');
+    await until(() => w.told.length === 2);
+    await says('Let me look.');
+    await until(() => w.told.length === 3);
+    await says('Let me look.');
+    await rest();
+    expect(w.told).toHaveLength(3);
+  });
+
+  it('is not told to look up what it has asked for, or what is on its way', async () => {
+    fakeProvider('openai', []);
+    const w = setup();
+    w.sessions.checkGraceMs = 20;
+    await w.sessions.load();
+    const s = await w.begin();
+    const rest = () => new Promise((r) => setTimeout(r, 70));
+    const notes = () => w.told.flatMap((t) => t.notes).filter((n) => n.startsWith('[OAIY] You said you would check'));
+    // The tool comes with the line, before it is heard or after.
+    await w.event('call.caller', { text: 'What do you charge?', startMs: 4000, endMs: 5200 });
+    await w.event('call.said', { text: 'Let me check.', startMs: 5800, endMs: 5810 });
+    await w.event('call.tool', { id: 't1', name: 'lookup_business_data', arguments: { question: 'What does mowing cost?' } });
+    await w.event('call.said', { text: "I'm checking that for you.", startMs: 6800, endMs: 6810 });
+    await rest();
+    expect(notes()).toEqual([]);
+    // The records are still being asked, or the owner rung.
+    for (const on of [{ lookingUp: 1 }, { lookingUp: 0, transferRequest: 'assist_1' }]) {
+      Object.assign(s, on);
+      s.speaker!.askedAt = 0;
+      await w.event('call.said', { text: 'One moment, please.', startMs: 7800, endMs: 7810 });
+      await rest();
+      expect(notes()).toEqual([]);
+    }
+    // The call is over before the time is.
+    s.transferRequest = undefined;
+    await w.event('call.said', { text: 'Let me check.', startMs: 8800, endMs: 8810 });
+    await w.event('call.ended');
+    await rest();
+    expect(notes()).toEqual([]);
   });
 
   it("is the agent's where the model does not take it", async () => {

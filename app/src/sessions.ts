@@ -126,8 +126,10 @@ export interface Session extends SessionInfo {
   answers?: Array<{ prompt: string; id?: string; settle: (reply: string, error?: string) => void }>;
   /** The person wrote in this conversation themselves, or texted its sender for an outreach: someone they deal with (see `Sessions.notAnswered`). Kept. */
   vouched?: boolean;
-  /** The model that hears and speaks itself and holds this call in the agent's place (`Sessions.handTo`): the greeting it began with, and the tools it asked for, run one after the other. */
-  speaker?: { model: string; greeting: string; tools: Promise<void> };
+  /** The model that hears and speaks itself and holds this call in the agent's place (`Sessions.handTo`). */
+  speaker?: Speaker;
+  /** Questions to the business's records that are not answered yet (their answers come in messages of their own). */
+  lookingUp?: number;
   /** A text went to them and nothing has happened since (no message of theirs or the person's, no other tool): a second one in a row is not sent. */
   justTexted?: boolean;
   /** What the run going on was given to answer: no longer waiting, and a turn only once the run has read the person's contact and begun. */
@@ -932,11 +934,49 @@ function speakerOffered(event: Record<string, unknown>): string {
 
 /** How long a call that a model is about to hold waits for the caller's contact to be read. */
 const SPEAKER_CONTACT_WAIT_MS = 300;
+/** A model that hears and speaks itself, as it holds a call (`Session.speaker`). */
+interface Speaker {
+  model: string;
+  /** The greeting it began with. */
+  greeting: string;
+  /** The tools it asked for, run one after the other. */
+  tools: Promise<void>;
+  /** How many of them are not answered yet, and when it asked for the last. */
+  running: number;
+  askedAt: number;
+  /** It said it would check something and has asked for no tool since: when it is told so, and how often it was. */
+  owes?: { timer?: ReturnType<typeof setTimeout> };
+  reminded: number;
+}
+/** A tool comes with the line it belongs to ("Let me check."), a little before the line is heard or after it. */
+const SAME_BREATH_MS = 1_500;
+/** How often in a call its model is told that it looked nothing up. */
+const MOST_CHECK_NUDGES = 3;
+
 /** What the call's agent is told when it takes a call over as a tool of the model that held it answers. */
 const SPEAKER_LEFT_NOTE = '[OAIY] You asked for that a moment ago, and have not told the caller what came of it: tell them now.';
 
 /** What a call's agent is told when it promised a booking without requesting it. */
 export const BOOKING_NUDGE = "[OAIY] You said you would book it, but nothing is recorded: request_appointment was not called, or it was refused (its answer says why). Call it now, or, where its answer says something must be checked with the caller first, ask them that. Then tell them it is requested.";
+
+/** What a call's model is told when it said it would check something and looked nothing up: the caller waits for it in silence. */
+export const checkNudge = (calendar: boolean): string =>
+  `[OAIY] You said you would check, but nothing has been looked up and the caller is waiting. Call the tool for it now (${calendar ? 'calendar_free_times for a day or a time' : 'lookup_business_data'}), then tell them what it says. If no tool can check it, say so and offer to take a message.`;
+
+/**
+ * Whether a line leaves the caller waiting for something to be looked up: it ends with "Let me check that for you", "I'll
+ * have a look" or "One moment". Reading back ("let me check I have that right"), asking the owner ("I'll check with them")
+ * and a question are not that.
+ */
+export function promisesCheck(text: string): boolean {
+  const last = text.trim().split(/(?<=[.!?…])\s+/).at(-1) ?? '';
+  if (!last || /\?\s*$/.test(last)) return false;
+  if (/\b(?:check|look|see|confirm)\b[^.]{0,30}?\bwith\s+(?:the|my|our|them|him|her|someone|somebody)\b|\bcheck\s+(?:that\s+)?(?:i|we)(?:['’]ve|\s+have|\s+got|\s+heard|\s+understood)\b|\blook(?:ing)?\s+(?:forward|after)\b/i.test(last)) return false;
+  return /\b(?:let me|i['’]ll|i will|i['’]m going to|while i)\s+(?:(?:just|quickly|go ahead and|have to|need to)\s+)*(?:check|look|have a (?:quick )?look|take a (?:quick )?look|find out|pull (?:that|it) up|see\s+(?:if|what|whether|when|which))\b/i.test(last)
+    || /\blet me see\b[^a-z]*$/i.test(last)
+    || /\bi['’]m\s+(?:just\s+)?(?:checking|looking)\b/i.test(last)
+    || /^(?:(?:ok(?:ay)?|sure|great|alright|right)\b[\s,.!]*)?(?:just\s+)?(?:(?:one|a)\s+(?:moment|second|sec|minute)|bear with me|hold on|hang on)\b[^a-z]*(?:please\b[^a-z]*)?$/i.test(last);
+}
 
 /** What end_call answers on a phone that does not hang up for the receptionist, when the desktop gives no words of its own. */
 const LEFT_OPEN = 'Your goodbye is being said. This phone does not let you hang up: the call stays open until the caller hangs up. Write nothing more unless they speak again, and answer them if they do.';
@@ -1295,6 +1335,8 @@ export class Sessions {
   transferGraceMs = 20_000;
   /** How long a model that holds a call itself has to ask for the booking it said it would ask for (settable for tests). */
   promiseGraceMs = 4_000;
+  /** How long after it has said "Let me check" the caller waits for a lookup that was not asked for, before its model is told (settable for tests). */
+  checkGraceMs = 2_000;
   /** Who answers, and for whom (identity.ts): every call and text thread says those names. */
   identity: () => Identity = () => NO_IDENTITY;
   /** Whether this page answers the phone's calls now (it holds their lease): a call ringing in is warmed only then. */
@@ -2050,10 +2092,12 @@ export class Sessions {
         run: async (input) => {
           const { desktop, callId } = live();
           const { question } = this.checkCallTool(session, 'lookup_business_data', input);
+          session.lookingUp = (session.lookingUp ?? 0) + 1;
           void desktop
             .callTool(callId, 'lookup_business_data', { question })
             // No records to ask (no business-lookup flow on the desktop, or it failed): say so plainly, so nothing is made up.
             .then((r) => (JSON.stringify(r.output ?? '').includes('LOOKUP UNAVAILABLE') ? LOOKUP_UNAVAILABLE : outcome(r)), (e: unknown) => `The lookup failed (${(e as Error).message}). ${LOOKUP_UNAVAILABLE}`)
+            .finally(() => void session.lookingUp!--)
             .then((answer) => this.answered(session, callId, `[OAIY] The answer to your lookup "${question}":\n${answer}`));
           return LOOKUP_ASKED;
         },
@@ -2578,7 +2622,7 @@ export class Sessions {
       return false;
     }
     if (!taken || session.callId !== callId) return false;
-    session.speaker = { model, greeting, tools: Promise.resolve() };
+    session.speaker = { model, greeting, tools: Promise.resolve(), running: 0, askedAt: 0, reminded: 0 };
     return true;
   }
 
@@ -2629,6 +2673,8 @@ export class Sessions {
         if (event.backchannel !== true) (session.callerUtterances ??= []).push(words);
         session.justTexted = false;
         this.record(session, { role: 'user', text: line });
+        // ("Okay, thanks", or the rest of what they asked: it has a moment more)
+        if (session.speaker!.owes) this.awaitCheck(session, callId, 0);
         return true;
       }
       case 'call.said': {
@@ -2639,16 +2685,16 @@ export class Sessions {
         if (session.speaker!.greeting.trim() === text) return true;
         this.record(session, { role: 'assistant', text, calls: [] });
         this.watchPromise(session, callId, text);
+        this.watchCheck(session, callId, text, event);
         return true;
       }
       case 'call.tool':
         // Not waited for: what the caller says meanwhile is taken as it comes.
-        session.speaker!.tools = session.speaker!.tools
-          .then(() => this.runForSpeaker(session, callId, event))
-          .catch((e: unknown) => this.hooks.event(session, { type: 'error', message: (e as Error).message }));
+        this.takeTool(session, callId, event);
         return true;
       case 'call.model_left': {
         const { model } = session.speaker!;
+        this.checked(session.speaker!);
         session.speaker = undefined;
         this.hooks.event(session, { type: 'status', message: `${model} left this call (${String(event.message ?? 'it stopped')}): OAIY Voice goes on with it` });
         // What the caller said last, where nothing has answered it, is this agent's to answer.
@@ -2692,6 +2738,58 @@ export class Sessions {
     if (session.speaker) await this.tellSpeaker(session, [{ id: call.id, content: result.content }], []);
     // It left the call as the tool ran: the agent goes on from what came of it.
     else if (!session.running) this.deliver(session, SPEAKER_LEFT_NOTE, true);
+  }
+
+  private takeTool(session: Session, callId: string, event: Record<string, unknown>): void {
+    const speaker = session.speaker!;
+    this.checked(speaker);
+    speaker.askedAt = Date.now();
+    speaker.running++;
+    speaker.tools = speaker.tools
+      .then(() => this.runForSpeaker(session, callId, event))
+      .catch((e: unknown) => this.hooks.event(session, { type: 'error', message: (e as Error).message }))
+      .finally(() => void speaker.running--);
+  }
+
+  /** What the model said it would check is checked, or no longer waited for. */
+  private checked(speaker: Speaker): void {
+    clearTimeout(speaker.owes?.timer);
+    speaker.owes = undefined;
+  }
+
+  /**
+   * "Let me check", and then nothing: a small model now and then says it and calls no tool, and the caller waits in silence.
+   * It is told, and looks it up. Whatever else it says, or a tool it asks for, settles it; and there is nothing to remind it
+   * of while the records are being asked or the owner is being rung.
+   */
+  private watchCheck(session: Session, callId: string, said: string, event: Record<string, unknown>): void {
+    const speaker = session.speaker!;
+    this.checked(speaker);
+    if (this.waitsForAnswer(session, speaker) || Date.now() - speaker.askedAt < SAME_BREATH_MS || speaker.reminded >= MOST_CHECK_NUDGES || !promisesCheck(untagged(said))) return;
+    speaker.owes = {};
+    // (told of as it begins to be said)
+    const lasts = typeof event.startMs === 'number' && typeof event.endMs === 'number' ? event.endMs - event.startMs : 0;
+    this.awaitCheck(session, callId, Math.min(Math.max(lasts, 0), 10_000));
+  }
+
+  /** Something is being looked up for the caller, the owner is being rung or has the call, or it has been said goodbye to. */
+  private waitsForAnswer(session: Session, speaker: Speaker): boolean {
+    return speaker.running > 0 || !!session.lookingUp || !!session.transferRequest || !!session.handingOver || !!session.leftOpen;
+  }
+
+  private awaitCheck(session: Session, callId: string, saying: number): void {
+    const speaker = session.speaker!;
+    const owes = speaker.owes!;
+    clearTimeout(owes.timer);
+    owes.timer = setTimeout(() => {
+      if (session.speaker !== speaker || speaker.owes !== owes || session.callId !== callId) return;
+      // (they are speaking: it waits for their words)
+      if (session.callerSpeaking) return this.awaitCheck(session, callId, 0);
+      speaker.owes = undefined;
+      if (this.waitsForAnswer(session, speaker)) return;
+      speaker.reminded++;
+      this.deliver(session, checkNudge(session.agent.toolSpecs.some((t) => t.name === 'calendar_free_times')));
+    }, saying + this.checkGraceMs);
   }
 
   /** A booking the model that holds the call promised: where it has not asked for it a moment later, it is told once (as in `run`). */

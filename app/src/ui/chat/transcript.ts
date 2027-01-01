@@ -252,6 +252,7 @@ const NOTES_FOR_PEOPLE: Array<[RegExp, (m: RegExpExecArray) => string]> = [
   [/^Not said: the caller spoke before you could say "([\s\S]*)", so it was dropped/, (m) => `Not said (the caller spoke first): "${m[1]}"`],
   [/^They said that while you were talking, and have been quiet since/, () => 'Said while the agent was talking; it answers now, as they have been quiet since.'],
   [/^The caller said something(?: at ([\d:]+))? that could not be made out/, (m) => `Something the caller said${m[1] ? ` at ${m[1]}` : ''} could not be made out: asked to say it again.`],
+  [/^You said you would check, but nothing has been looked up/, () => 'The receptionist said it would check without looking anything up: reminded to.'],
   [/^You said you would book it, but nothing is recorded/, () => 'The receptionist said it would book it without asking for the booking: reminded to.'],
   [/^The call ended before you recorded the result/, () => "The call ended before its result was recorded: the receptionist records it from what was said."],
   [/^A note from the runner \(the main agent your person talks to\): ([\s\S]*)/, (m) => `From the runner: ${m[1]}`],

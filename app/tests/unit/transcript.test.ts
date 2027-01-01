@@ -213,7 +213,7 @@ describe("OAIY's notes to a model, as the person reads them", () => {
   });
 
   it('say what happened on a call, never what the model is told to do', async () => {
-    const { TRANSFER_NOTES, unsaidNote, BOOKING_NUDGE } = await import('../../src/sessions');
+    const { TRANSFER_NOTES, unsaidNote, BOOKING_NUDGE, checkNudge } = await import('../../src/sessions');
     const { OUTREACH_AFTER_CALL } = await import('../../src/outreach');
     const { noteForPeople } = await import('../../src/ui/chat/transcript');
     expect(noteForPeople(TRANSFER_NOTES.accepted)).toBe('You accepted: the call is being put through to you.');
@@ -226,6 +226,7 @@ describe("OAIY's notes to a model, as the person reads them", () => {
     expect(noteForPeople(TRANSFER_NOTES.replaced('Putting you through now.', 'One moment please.'))).toBe('Not said: "Putting you through now." (nobody had taken the call). The caller heard "One moment please.".');
     expect(noteForPeople(unsaidNote(['We are open', 'until five.']))).toBe('Not said (the caller spoke first): "We are open until five."');
     expect(noteForPeople(BOOKING_NUDGE)).toMatch(/^The receptionist said it would book it/);
+    expect(noteForPeople(checkNudge(true))).toMatch(/^The receptionist said it would check/);
     expect(noteForPeople(OUTREACH_AFTER_CALL)).toMatch(/^The call ended before its result was recorded/);
     expect(noteForPeople('[OAIY] A note from the runner (the main agent your person talks to): Tell callers we are closed Monday.')).toBe('From the runner: Tell callers we are closed Monday.');
     expect(noteForPeople('[OAIY] The answer to your lookup "open Sunday?":\nNo, closed on Sundays.')).toBe('Looked up "open Sunday?"\nNo, closed on Sundays.');

@@ -458,6 +458,8 @@ call; the Agent page still says what the call is about and runs its tools. In `v
    booking read them). They are the model's own: each utterance goes to its conversation's `/transcriptions`, and to
    speech-to-text only where that fails (`converse::Scribe`). The page runs it and answers `POST /api/voice/calls/{id}/told {results, notes}`. Notes also bring it what comes
    later: a lookup's answer, how a try to reach the owner came out, a word from you.
+   A model that says "Let me check" and calls no tool leaves the caller in silence: 2 seconds after that line it is told so, and
+   looks it up (`watchCheck` in `sessions.ts`; three times a call at most, and not while the records are being asked or the owner is rung).
 5. The desktop's own lines (the greeting, a goodbye, "Connecting you now") are said by the model word for word.
 6. `call.model_left {message}`: it failed or fell behind. The page's agent goes on with the call through OAIY Voice, and answers
    what the caller said last if nothing has.
