@@ -457,6 +457,12 @@ jobs:
           npm run tauri:build
           echo "::notice::this build is unsigned: no step that builds is given the updater key. A tag run signs the setup.exe and the AppImage afterwards, in the sign job; a run on a branch never signs."
 
+      # The installer's own steps, tried over programs that are running: one in use once stopped an update half way.
+      # After the build, which is what fetches makensis.
+      - name: Check the installer replaces a program that is in use (Windows)
+        if: matrix.label == 'windows'
+        run: node platform/desktop/scripts/check-installer-hooks.mjs
+
       # The Linux installers are used before they are published: the .deb installed on this runner, the AppImage
       # started as it is, each on a virtual screen, and a flow run through each
       # (platform/desktop/scripts/smoke-desktop.mjs). A package keeps the app's resources away from the program

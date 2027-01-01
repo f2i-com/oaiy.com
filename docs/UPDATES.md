@@ -184,9 +184,15 @@ save, and ends its turn, as quitting does.
    which may have handed it to another program.
    The Windows installer waits too, before it writes any file (`windows/hooks.nsh` beside
    `tauri.conf.json`, the `NSIS_HOOK_PREINSTALL` of Tauri's installer): during an update it tries
-   each program in `resources\engines` for writing every half second, 30 seconds at most, and then
-   goes on. It ends nothing. It is the new release's installer that has it, so it also covers an
-   update from a release older than this wait.
+   each program in `resources\engines` for writing every half second, 30 seconds at most. It ends
+   nothing. A program still in use after that is somebody else's: a server started from OAIY's own
+   folder (`oaiy-server.exe`, for an app under development, say), or the engines it runs. Its file
+   is renamed to `oaiy-server.exe.in-use-1`, which Windows allows while it runs, and the new one
+   takes its place; the running server goes on as it was until it is started again. The installer
+   used to stop there with half of its files written. The next install, update or removal deletes
+   the old file once nothing uses it. `platform/desktop/scripts/check-installer-hooks.mjs` tries
+   all of this with running programs, in the release's Windows job too. It is the new release's
+   installer that has the hook, so it also covers an update from an older release.
 6. The installer takes the verified bytes. On Windows that starts the installer and ends
    this process; the installer replaces OAIY and opens it again (the old tray icon may stay
    on screen until the mouse passes over it: OAIY does not remove it before the installer is
