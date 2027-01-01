@@ -295,7 +295,8 @@ company's models do four at a time.
 
 A job that waits has `"status": "queued"` and `"queue": {"ahead": 2, "paused": false}`: how many are before it, and whether its model is
 busy with something else that comes first, such as a phone call. It waits as long as its run is open, or for `queueSeconds` (a day
-at most). With the client:
+at most). Meanwhile those behind it that have another model in their order go there, and the others keep their places. With the
+client:
 
 ```js
 for (const [i, prompt] of prompts.entries()) await run.picture({ requestId: `p${i}`, agentId: 'painter', prompt }, { wait: false });

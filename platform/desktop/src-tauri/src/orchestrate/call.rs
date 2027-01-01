@@ -12,7 +12,7 @@ use serde_json::{json, Map, Value};
 
 use super::binding::{computer_at, is_same_model, look_up, Binding, Destination, Way, HERE};
 use super::decision::{read_reply, Action};
-use super::lanes::{Place, Turn};
+use super::lanes::{Place, Seeker, Turn, Word};
 use super::money::{most_tokens, picture_tokens, Amount, Price};
 use super::pictures::Picture;
 use super::routing::Work;
@@ -214,13 +214,17 @@ impl Core {
             if clock.left.is_zero() {
                 return late();
             }
-            let Ok((turn, at)) = tokio::time::timeout(call.waits(), self.turn(call, &left, line)).await else {
+            let Ok((turn, at)) = tokio::time::timeout(call.waits(), self.turn(call, &left, line, !taken.is_empty())).await else {
                 return free("timeout", "its turn did not come in the time it could wait".into());
             };
             let way = left.remove(at);
             let last = left.is_empty() && taken.is_empty();
             // (shared out, to one that costs nothing: a slow computer gives it back while the first can still answer)
-            let mut came = self.ask_one(ai, call, way, last, at > 0, clock, turn).await;
+            let mut came = match turn {
+                Some(turn) => self.ask_one(ai, call, way, last, at > 0, clock, turn).await,
+                // (the one before it found that out, and waits for it)
+                None => is_taken(way),
+            };
             match &mut came.what {
                 Err((code, why)) if NOT_TAKEN.contains(code) && came.ended.held == 0 && came.ended.charged == 0 => {
                     if !passed.contains(why) {
@@ -255,11 +259,13 @@ impl Core {
     }
 
     /// Take a place with the first of `left`, or with each of those it shares its work with: the first that is free will do.
-    pub(super) fn stand(&self, inner: &Inner, call: &Call, left: &[&Way], came: u64) -> Vec<(usize, Place)> {
+    /// `others` is whether there are more it can go to than `left`.
+    pub(super) fn stand(&self, inner: &Inner, call: &Call, left: &[&Way], came: u64, others: bool) -> Vec<(usize, Place)> {
         let mut places = Vec::new();
         for i in if left.is_empty() { Vec::new() } else { inner.shared(&call.binding, call.work(), left) } {
             let (lane, at_once) = lane_of(left[i]);
-            match self.lanes.stand(&lane, at_once, &call.run, came) {
+            let who = Seeker { run: call.run.clone(), came, of: left[i].provider.clone(), other: others || left.len() > 1 };
+            match self.lanes.stand(&lane, at_once, who) {
                 Place::Has(turn) => return vec![(i, Place::Has(turn))],
                 waits => places.push((i, waits)),
             }
@@ -267,26 +273,28 @@ impl Core {
         places
     }
 
-    /// Wait for a turn with one of `left`, in the places it has or takes now.
-    async fn turn(&self, call: &Call, left: &[&Way], line: &mut Line) -> (Turn, usize) {
+    /// Wait for a turn with one of `left`, in the places it has or takes now. None: that one is taken, and it can go to another.
+    async fn turn(&self, call: &Call, left: &[&Way], line: &mut Line, others: bool) -> (Option<Turn>, usize) {
         loop {
             let mut places = std::mem::take(&mut line.places);
             if places.is_empty() {
-                places = self.stand(&self.lock(), call, left, line.came);
+                places = self.stand(&self.lock(), call, left, line.came, others);
             }
             // (of several whose turn came, the first in their order is taken)
-            let waits = places.into_iter().map(|(at, place)| Box::pin(async move { (place.turn().await, at) }));
+            let waits = places.into_iter().map(|(at, place)| Box::pin(async move { (place.word().await, at) }));
             // (a turn is never lost, but one that was is asked for again rather than waited for)
-            if let ((Some(turn), at), ..) = futures_util::future::select_all(waits).await {
-                return (turn, at);
+            match futures_util::future::select_all(waits).await.0 {
+                (Some(Word::Turn(turn)), at) => return (Some(turn), at),
+                (Some(Word::Taken), at) => return (None, at),
+                (None, _) => {}
             }
         }
     }
 
-    /// Put it to one model, in its `_turn`. `last` is whether there is no other after it, and `shared` whether it is here
+    /// Put it to one model, in its `turn`. `last` is whether there is no other after it, and `shared` whether it is here
     /// only because the first was taken: it then has half of the time.
     #[allow(clippy::too_many_arguments)]
-    async fn ask_one(&self, ai: &AiState, call: &Call, way: &Way, last: bool, shared: bool, clock: &mut Clock, _turn: Turn) -> Came {
+    async fn ask_one(&self, ai: &AiState, call: &Call, way: &Way, last: bool, shared: bool, clock: &mut Clock, mut turn: Turn) -> Came {
         let mut sent: Option<(Way, Option<Price>, u64)> = None;
         let (mut pause, mut tries) = (BUSY_PAUSE, 0);
         let (given, (way, price, held)) = loop {
@@ -326,11 +334,20 @@ impl Core {
                         return free("model_unavailable", format!("{} did not take it: {}", engine_of(way), short(&detail)));
                     }
                     if !last || call.waits() < pause {
-                        return free("busy", format!("{} is taken by something that comes first, such as a call", engine_of(way)));
+                        return is_taken(way);
                     }
                     self.pause(call, true);
-                    tokio::time::sleep(pause).await;
+                    let sleep = tokio::time::sleep(pause);
                     pause = (pause * 2).min(BUSY_AT_MOST);
+                    if busy {
+                        // (that can take long: whoever is behind it and has another model to go to goes there meanwhile)
+                        let aside = turn.step_aside(&way.provider);
+                        sleep.await;
+                        let Ok(Some(again)) = tokio::time::timeout(call.waits(), aside.back()).await else { return is_taken(way) };
+                        turn = again;
+                    } else {
+                        sleep.await;
+                    }
                     self.pause(call, false);
                 }
                 Ok(given) => {
@@ -401,6 +418,10 @@ impl Core {
 /// An engine by whose it is.
 fn engine_of(way: &Way) -> String {
     if way.is_engine() { "OAIY's engine".into() } else { format!("{}'s engine", way.provider_name) }
+}
+
+fn is_taken(way: &Way) -> Came {
+    free("busy", format!("{} is taken by something that comes first, such as a call", engine_of(way)))
 }
 
 /// As much of what an engine said as fits in a line.

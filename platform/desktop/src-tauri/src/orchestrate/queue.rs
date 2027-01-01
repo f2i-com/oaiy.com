@@ -122,7 +122,7 @@ impl Core {
         let since = inner.queue.count;
         // (its place is taken here and now: the tasks of those that come together begin in any order. One that waited while OAIY
         // was closed keeps nobody waiting until its model is up.)
-        let places = if again { Vec::new() } else { self.stand(inner, &call, &call.ways.iter().collect::<Vec<_>>(), since) };
+        let places = if again { Vec::new() } else { self.stand(inner, &call, &call.ways.iter().collect::<Vec<_>>(), since, false) };
         let line = Line { came: since, places };
         let task = tokio::spawn(async move {
             if waits && !again {

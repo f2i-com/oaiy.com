@@ -1412,6 +1412,47 @@ async fn this_computers_model_takes_one_question_at_a_time_and_waits_out_a_call(
     assert_eq!((w.engine.at_once.lock().unwrap().1, w.engine.count()), (1, 5));
 }
 
+/// One question waits out a phone call, as the engine is all it may go to. Those behind it that have another model go there,
+/// and those that have not are answered after it, in the order they came.
+#[tokio::test]
+async fn a_question_that_waits_out_a_call_holds_up_nobody_who_has_another_model() {
+    let w = world().await;
+    let call = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let on = call.clone();
+    w.engine.answers(move |_| match on.load(std::sync::atomic::Ordering::SeqCst) {
+        true => Reply { status: 503, body: json!({ "error": { "code": "busy" } }), after: Duration::from_millis(200) },
+        false => says(LOCAL, r#"{"action":"wait"}"#).after(Duration::from_millis(20)),
+    });
+    w.price(HOSTED, 1.0, 2.0).await;
+    assert_eq!(order(&w, "everyday", json!([engine_agent(), company_agent()])).await.0, 204);
+    let ask = w.asks(json!({
+        "schemaVersion": 1, "app": { "id": "duel", "name": "Duel" }, "purpose": "Two models play each other.",
+        "agents": [{ "id": "red", "wants": { "where": "local" } }, { "id": "blue" }],
+    })).await;
+    assert_eq!(w.owner("POST", &format!("/api/ai/orchestration/requests/{ask}/approve"), approval(json!({}), true, 1.0)).await.0, 204);
+    let (_, said) = send(&w.app, "GET", &format!("/api/orchestration/requests/{ask}"), None, Some(PAGE), Value::Null).await;
+    let app = Client { app: w.app.clone(), token: said["token"].as_str().unwrap().into(), origin: Some(PAGE) };
+    let run = app.opens().await;
+    for (step, agent) in [("one", "red"), ("two", "red"), ("three", "blue")] {
+        assert_eq!(app.call("POST", &format!("/runs/{run}/decisions"), question(step, agent, 0)).await.0, 200);
+    }
+    // It stood in the line before anyone knew of the call, and one that comes now need not stand there at all.
+    for step in ["three", "four"] {
+        let (_, d) = app.decide(&run, question(step, "blue", 0)).await;
+        assert_eq!(d["model"]["answered"], HOSTED, "{d}");
+    }
+    let (_, all) = w.owner("GET", "/api/ai/orchestration", Value::Null).await;
+    let names = |of: &Value| of.as_array().unwrap().iter().map(|j| j["requestId"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(names(&all["queue"]), ["one-red", "two-red"], "{all}");
+    call.store(false, std::sync::atomic::Ordering::SeqCst);
+    for step in ["one", "two"] {
+        let (_, d) = app.decide(&run, question(step, "red", 0)).await;
+        assert_eq!(d["model"]["answered"], LOCAL, "{d}");
+    }
+    let (_, all) = w.owner("GET", "/api/ai/orchestration", Value::Null).await;
+    assert_eq!(names(&all["recent"])[..2], ["two-red", "one-red"], "the last that was done is the first: {all}");
+}
+
 #[tokio::test]
 async fn an_app_is_let_in_from_the_dashboard_alone_with_a_price_for_what_costs_something() {
     let w = world().await;
@@ -1543,14 +1584,15 @@ fn where_a_model_is_is_read_from_its_address() {
 #[tokio::test]
 async fn runs_take_turns_and_a_turn_nobody_waits_for_is_passed_on() {
     let lanes = lanes::Lanes::default();
-    let first = lanes.stand("engine", 1, "busy", 0).turn().await.unwrap();
+    let stands = |run: &str, came: u64| lanes.stand("engine", 1, seeks(run, came, "engine", false));
+    let first = has_turn(stands("busy", 0)).await;
     let order: Arc<Mutex<Vec<(&str, u64)>>> = Arc::default();
     let mut waiting = Vec::new();
     // (whoever comes back goes before those of its run that came after it)
     for (run, came) in [("busy", 3), ("busy", 1), ("gone", 0), ("quiet", 2)] {
-        let (place, order) = (lanes.stand("engine", 1, run, came), order.clone());
+        let (place, order) = (stands(run, came), order.clone());
         waiting.push(tokio::spawn(async move {
-            let _turn = place.turn().await.unwrap();
+            let _turn = has_turn(place).await;
             order.lock().unwrap().push((run, came));
         }));
     }
@@ -1561,13 +1603,67 @@ async fn runs_take_turns_and_a_turn_nobody_waits_for_is_passed_on() {
         tokio::time::timeout(Duration::from_secs(2), one).await.unwrap().unwrap();
     }
     assert_eq!(*order.lock().unwrap(), [("quiet", 2), ("busy", 1), ("busy", 3)]);
-    let last = tokio::time::timeout(Duration::from_secs(1), lanes.stand("engine", 1, "after", 4).turn()).await.expect("the lane is free again");
+    let last = has_turn(stands("after", 4)).await;
     // However many gave up waiting, the turn passes them all at once.
     for _ in 0..50_000 {
-        assert!(matches!(lanes.stand("engine", 1, "gone", 5), lanes::Place::Waits(_)));
+        assert!(matches!(stands("gone", 5), lanes::Place::Waits(_)));
     }
     drop(last);
-    tokio::time::timeout(Duration::from_secs(1), lanes.stand("engine", 1, "after", 6).turn()).await.expect("free, and still standing");
+    // Free, and still standing.
+    has_turn(stands("after", 6)).await;
+}
+
+fn seeks(run: &str, came: u64, of: &str, other: bool) -> lanes::Seeker {
+    lanes::Seeker { run: run.into(), came, of: of.into(), other }
+}
+async fn has_turn(place: lanes::Place) -> lanes::Turn {
+    match tokio::time::timeout(Duration::from_secs(2), place.word()).await {
+        Ok(Some(lanes::Word::Turn(turn))) => turn,
+        Ok(_) => panic!("it was sent elsewhere"),
+        Err(_) => panic!("its turn does not come"),
+    }
+}
+
+/// A phone call has the engine: whoever found that out keeps its place at the head, and keeps nobody else from a model that
+/// is free.
+#[tokio::test]
+async fn one_that_steps_aside_goes_first_again_and_holds_up_only_those_who_want_the_same_model() {
+    let lanes = lanes::Lanes::default();
+    let stands = |run: &str, came: u64, of: &str, other: bool| lanes.stand("here", 1, seeks(run, came, of, other));
+    let waits = |place: &mut lanes::Place| match place {
+        lanes::Place::Waits(word) => matches!(word.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)),
+        _ => false,
+    };
+    let head = has_turn(stands("a", 1, "engine", false)).await;
+    let (elsewhere, mut behind, other_program) = (stands("b", 2, "engine", true), stands("c", 3, "engine", false), stands("d", 4, "ollama", false));
+    let aside = head.step_aside("engine");
+    // Who can go elsewhere does, at once, and so does whoever comes now; another program's model is free to answer.
+    assert!(matches!(elsewhere.word().await, Some(lanes::Word::Taken)));
+    assert!(matches!(stands("b", 5, "engine", true), lanes::Place::Taken));
+    let answers = has_turn(other_program).await;
+    assert!(waits(&mut behind), "the engine is still taken");
+    // Back, it waits for that one to be done, and for nobody else.
+    let mut late = stands("e", 6, "ollama", false);
+    let back = tokio::spawn(aside.back());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!back.is_finished());
+    drop(answers);
+    let head = tokio::time::timeout(Duration::from_secs(2), back).await.unwrap().unwrap().unwrap();
+    assert!(waits(&mut behind) && waits(&mut late));
+    drop(head);
+    let behind = has_turn(behind).await;
+    // One that is stopped while it is aside leaves the model to the next.
+    let next = stands("f", 7, "engine", false);
+    let aside = behind.step_aside("engine");
+    has_turn(late).await;
+    drop(aside);
+    drop(has_turn(next).await);
+    // (and one that gives up on its way back leaves the lane as it was)
+    let aside = has_turn(stands("g", 8, "engine", false)).await.step_aside("engine");
+    let held = has_turn(stands("h", 9, "ollama", false)).await;
+    assert!(tokio::time::timeout(Duration::from_millis(20), aside.back()).await.is_err());
+    drop(held);
+    has_turn(stands("i", 10, "engine", true)).await;
 }
 
 /// The bytes at `path`, and their type.
