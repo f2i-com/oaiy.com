@@ -579,12 +579,13 @@ mod tests {
         let time = |what: &str, m: usize, n: u32, together: bool| {
             let run = || (0..n).for_each(|_| step(m));
             let t = std::time::Instant::now();
-            if together { crew::together(run) } else { run() }
+            if together { (0..n).for_each(|_| crew::together(m == 1, || step(m))) } else { run() }
             println!("{what}: {:.1} ms", t.elapsed().as_secs_f64() * 1e3 / n as f64);
         };
         step(1);
         time("a step", 1, 12, false);
-        time("a step, by the crew", 1, 12, true);
+        time("a step, by the crew (and its trials of fewer threads)", 1, 16, true);
+        time("a step, by as many as were fastest", 1, 12, true);
         time("a 64-token prompt", 64, 2, false);
         time("a 64-token prompt, by the crew", 64, 2, true);
     }

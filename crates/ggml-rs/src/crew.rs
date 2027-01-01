@@ -5,6 +5,10 @@
 //! words a second on 32 threads of rayon's pool and 21 on 4. These look for the next piece of work without sleeping, and
 //! go to sleep once nothing has come for a while ([`AWAKE`]), so that between replies they cost nothing.
 //!
+//! How many of them: as many as make a step soonest, found by trying ([`Pace`]). On a computer with nothing else to do
+//! that is every core; on one busy with something else a step waits for whichever thread was put aside, and fewer are
+//! faster (8 threads' steps took 42 ms where 16's took 140).
+//!
 //! Only inside [`together`]; outside it [`chunks`] shares its work in rayon's pool.
 
 use rayon::prelude::*;
@@ -29,10 +33,52 @@ struct Job {
     batch: usize,
 }
 
+/// Steps of each size in a trial, and from one trial to the next.
+const TRIES: usize = 4;
+const BETWEEN: usize = 256;
+
+/// How many threads make a step soonest: each size is tried for a few steps, the best kept, and all of it done again
+/// now and then, as what else the computer does changes.
+struct Pace {
+    /// Each size, and the soonest step of its last trial.
+    sizes: Vec<(usize, Duration)>,
+    steps: usize,
+}
+
+impl Pace {
+    fn new(all: usize) -> Self {
+        let mut sizes: Vec<(usize, Duration)> = [all, all * 3 / 4, all / 2, all / 4].iter().map(|&n| (n.max(1), Duration::MAX)).collect();
+        sizes.dedup_by_key(|s| s.0);
+        Self { sizes, steps: 0 }
+    }
+
+    /// The size on trial at this step, None once the trial is over.
+    fn trial(&self) -> Option<usize> {
+        Some(self.steps % BETWEEN / TRIES).filter(|i| *i < self.sizes.len())
+    }
+
+    fn members(&self) -> usize {
+        match self.trial() {
+            Some(i) => self.sizes[i].0,
+            None => self.sizes.iter().min_by_key(|s| s.1).map_or(1, |s| s.0),
+        }
+    }
+
+    fn took(&mut self, step: Duration) {
+        if let Some(i) = self.trial() {
+            let best = &mut self.sizes[i].1;
+            *best = if self.steps % TRIES == 0 { step } else { step.min(*best) };
+        }
+        self.steps += 1;
+    }
+}
+
 struct Crew {
     /// Held by the thread that leads, for its whole step: there is one job at a time.
-    lead: Mutex<()>,
+    lead: Mutex<Pace>,
+    /// Its threads, the leader counted, and how many of them this step is for.
     size: usize,
+    members: AtomicUsize,
     /// The number of the job that is open, 0 while there is none.
     open: Line<AtomicUsize>,
     job: UnsafeCell<Option<Job>>,
@@ -67,9 +113,11 @@ fn cores() -> usize {
 fn crew() -> &'static Crew {
     static CREW: OnceLock<&'static Crew> = OnceLock::new();
     CREW.get_or_init(|| {
+        let size = cores();
         let crew: &'static Crew = Box::leak(Box::new(Crew {
-            lead: Mutex::new(()),
-            size: cores(),
+            lead: Mutex::new(Pace::new(size)),
+            size,
+            members: AtomicUsize::new(size),
             open: Line(AtomicUsize::new(0)),
             job: UnsafeCell::new(None),
             next: Line(AtomicUsize::new(0)),
@@ -81,14 +129,15 @@ fn crew() -> &'static Crew {
         }));
         for i in 1..crew.size {
             // (one that cannot be made is one fewer: the leader does whatever nobody takes)
-            let _ = std::thread::Builder::new().name(format!("oaiy-cpu-{i}")).spawn(move || crew.work());
+            let _ = std::thread::Builder::new().name(format!("oaiy-cpu-{i}")).spawn(move || crew.work(i));
         }
         crew
     })
 }
 
 impl Crew {
-    fn work(&self) {
+    /// The `me`-th thread's life (the leader is the 0th).
+    fn work(&self, me: usize) {
         let mut last = 0;
         let mut since = Instant::now();
         loop {
@@ -103,6 +152,10 @@ impl Crew {
                 }
                 continue;
             }
+            last = n;
+            if me >= self.members.load(SeqCst) {
+                continue;
+            }
             self.inside.0.fetch_add(1, SeqCst);
             if self.open.0.load(SeqCst) == n {
                 // SAFETY: counted `inside` and the job still open after that: see `Crew`'s `Sync`.
@@ -111,7 +164,6 @@ impl Crew {
                         self.failed.store(true, SeqCst);
                     }
                 }
-                last = n;
             }
             self.inside.0.fetch_sub(1, SeqCst);
             since = Instant::now();
@@ -159,7 +211,7 @@ impl Crew {
         // SAFETY: the reference outlives its use. It is given to threads counted `inside`, and this function does not
         // return, nor unwind, before the job is closed and that count is 0 (`Close`).
         let work: &'static (dyn Fn(usize) + Sync) = unsafe { std::mem::transmute(work) };
-        let job = Job { work, pieces, batch: (pieces / (self.size * 4)).max(1) };
+        let job = Job { work, pieces, batch: (pieces / (self.members.load(SeqCst) * 4)).max(1) };
         // SAFETY: this thread leads, no job is open, and nobody is `inside` who could read it: see `Crew`'s `Sync`.
         unsafe { *self.job.get() = Some(job) };
         self.next.0.store(0, SeqCst);
@@ -178,28 +230,35 @@ impl Crew {
     }
 }
 
-/// Run `f` with the crew awake for the work it shares out ([`chunks`]). Where another thread leads already (two models
-/// at once), `f` runs all the same, on rayon's pool.
-pub fn together<R>(f: impl FnOnce() -> R) -> R {
+/// Run `f` with the crew awake for the work it shares out ([`chunks`]). `a_step`: `f` is one of many alike (a word of a
+/// reply), which the crew finds its size by; anything else (a prompt) is for all of it. Where another thread leads
+/// already (two models at once), `f` runs all the same, on rayon's pool.
+pub fn together<R>(a_step: bool, f: impl FnOnce() -> R) -> R {
     if LEADS.get() {
         return f();
     }
     let crew = crew();
-    let Ok(_lead) = crew.lead.try_lock().or_else(|e| match e {
+    let Ok(mut pace) = crew.lead.try_lock().or_else(|e| match e {
         std::sync::TryLockError::Poisoned(p) => Ok(p.into_inner()),
         std::sync::TryLockError::WouldBlock => Err(()),
     }) else {
         return f();
     };
+    crew.members.store(if a_step { pace.members() } else { crew.size }, SeqCst);
     LEADS.set(true);
+    let began = Instant::now();
     let done = catch_unwind(AssertUnwindSafe(f));
     LEADS.set(false);
+    if a_step {
+        pace.took(began.elapsed());
+    }
+    drop(pace);
     done.unwrap_or_else(|e| resume_unwind(e))
 }
 
 /// Threads a job is shared among here.
 pub(crate) fn threads() -> usize {
-    if LEADS.get() { crew().size } else { rayon::current_num_threads() }
+    if LEADS.get() { crew().members.load(SeqCst) } else { rayon::current_num_threads() }
 }
 
 /// What is worth sharing out, in elements of an ordinary loop.
@@ -242,7 +301,7 @@ mod tests {
     fn every_piece_is_done_once_and_before_it_returns() {
         let want: Vec<f32> = (0..10_007).map(|i| i as f32).collect();
         assert_eq!(fill(10_007, 64), want);
-        together(|| {
+        together(false, || {
             for round in 0..3000 {
                 assert_eq!(fill(10_007, 1 + round % 900), want, "round {round}");
             }
@@ -256,26 +315,44 @@ mod tests {
         let want: Vec<f32> = (0..3000).map(|i| i as f32).collect();
         std::thread::scope(|s| {
             for _ in 0..3 {
-                s.spawn(|| (0..200).for_each(|_| assert_eq!(together(|| fill(3000, 7)), want)));
+                s.spawn(|| (0..200).for_each(|_| assert_eq!(together(true, || fill(3000, 7)), want)));
             }
         });
-        together(|| {
+        together(false, || {
             let mut out = vec![0.0f32; 64];
             chunks(&mut out, 1, |_, c| c[0] = fill(300, 7).iter().sum());
             assert!(out.iter().all(|&v| v == (0..300).sum::<i32>() as f32));
         });
     }
 
+    /// It settles on the size whose steps were soonest, and looks again later, when another may be.
+    #[test]
+    fn the_size_is_the_one_that_was_fastest() {
+        let mut pace = Pace::new(16);
+        assert_eq!(pace.sizes.iter().map(|s| s.0).collect::<Vec<_>>(), [16, 12, 8, 4]);
+        for fastest in [8usize, 16] {
+            let mut kept = 0;
+            for _ in 0..BETWEEN {
+                let n = pace.members();
+                kept += (n == fastest) as usize;
+                pace.took(Duration::from_millis(40 + 5 * n.abs_diff(fastest) as u64));
+            }
+            assert_eq!(kept, BETWEEN - 3 * TRIES, "all but the trials of the other sizes");
+        }
+        assert_eq!(Pace::new(1).members(), 1);
+        assert_eq!(Pace::new(2).sizes.iter().map(|s| s.0).collect::<Vec<_>>(), [2, 1]);
+    }
+
     /// A panic in a piece reaches the caller, and the crew is as good as before.
     #[test]
     fn a_panic_reaches_the_caller_and_the_crew_goes_on() {
         for bad in [0usize, 63] {
-            let failed = catch_unwind(|| together(|| {
+            let failed = catch_unwind(|| together(false, || {
                 let mut out = vec![0.0f32; 64];
                 chunks(&mut out, 1, |i, _| assert_ne!(i, bad));
             }));
             assert!(failed.is_err());
-            assert_eq!(together(|| fill(100, 3)).len(), 100);
+            assert_eq!(together(true, || fill(100, 3)).len(), 100);
         }
     }
 }

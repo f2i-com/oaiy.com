@@ -258,7 +258,7 @@ impl Model {
     pub fn forward(&self, tokens: &[u32], kv: &mut KvCache) -> Tensor {
         // On the CPU a step is a hundred small matrices: its threads stay awake from one to the next.
         if self.backend().as_any().is::<ggml_rs::CpuBackend>() {
-            return ggml_rs::crew::together(|| self.step(tokens, kv));
+            return ggml_rs::crew::together(tokens.len() == 1, || self.step(tokens, kv));
         }
         self.step(tokens, kv)
     }
