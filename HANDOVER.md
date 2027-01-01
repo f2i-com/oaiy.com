@@ -149,7 +149,7 @@ Not released yet. [docs/SERVER.md](docs/SERVER.md) is the guide for the person w
 - **The AI engines are in the server's download** and start with it: language models, pictures, video, music and speech, on a graphics card through WebGPU or on the processor.
 - **The dashboard opens in a browser**, behind the owner's sign-in. A change that needs the password asks for it again.
 - **`install.sh`** installs or updates the server as a systemd service and makes the owner login.
-- **`oaiyctl models`** lists, downloads and chooses AI models from a terminal, with no browser.
+- **`oaiyctl models`** lists, downloads and chooses AI models from a terminal, with no browser. **`oaiyctl speech on`** sets up speaking and hearing the same way.
 - **ARM64.** A release builds `oaiy-server-<v>-linux-arm64.tar.gz` on an ARM64 runner.
 - **MCP tokens.** `--preset mcp` can change things, at once and without asking. `--preset readonly --scope control.read` can only look; it still reads contacts and logs. `auth token create`, `list` and `revoke` now work while the server runs (before, it had to be stopped first).
 - **The engines ask other users of the server for a key.** Their settings name programs to run, so another account on the same computer could have run one as OAIY. On Linux the server sees which user made a connection: OAIY's own programs go on as before, and anyone else, a browser over SSH included, needs a key. The dashboard opens Engines with its key, and shows the one for the models' API.
@@ -163,10 +163,11 @@ Not released yet. [docs/SERVER.md](docs/SERVER.md) is the guide for the person w
 - Clean Ubuntu 24.04 with no graphics card: installed, updated over itself, signed in with a browser, a model added, and a question answered.
 - The packed download, x86-64 and ARM64: flows, an AI step, the engines' page, the gateway, the dashboard and MCP (`scripts/smoke-server.mjs`).
 - ARM64 ran under emulation only.
+- A real Ubuntu 24.04 server with an NVIDIA A2 (16 GB, 40 W): installed with `install.sh`, a model downloaded with `oaiyctl models get`, and a flow run over MCP. Qwen3.5 9B writes 23 tokens a second and reads a 2,900-token prompt in 8 seconds. SDXL made a 1024 × 1024 picture in 86 seconds. Lightweight speech on its processor speaks and hears about 13 times faster than real time.
 
 **Not done**
 - On Windows the engines do not tell users apart: anyone signed in to a Windows server can open their pages.
-- No run on a real ARM64 computer, or on a server with a graphics card.
+- No run on a real ARM64 computer.
 - A plugin's own screen does not open in the browser dashboard: the page's rules stop scripts written into it. The dashboard says so.
 - The Agent and the flow editor are not in the server's dashboard.
 - Two GPU kernels need more workgroup memory than the software graphics card has, so their tests fail on a computer with no real card.

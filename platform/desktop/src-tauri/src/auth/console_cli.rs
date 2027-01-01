@@ -10,6 +10,7 @@
 //! oaiy-server auth sessions revoke-all [--devices]
 //! oaiy-server auth status              exposure, login configured, counts, slow mode and blocked addresses, disk (no secrets)
 //! oaiy-server models | models get <name> | models use <name>             the running server's AI models (`console_models.rs`)
+//! oaiy-server speech | speech on [cpu|webgpu|standard] | speech off      speaking and hearing (`console_speech.rs`)
 //! oaiy-server check                    validate the configuration and the data folder; exit 78 lists every violation
 //! ```
 //!
@@ -43,6 +44,7 @@ use zeroize::Zeroizing;
 use super::audit::{AuditLog, Context as AuditContext};
 use super::clock::{Clock, SystemClock};
 use super::console_models::{self, Models};
+use super::console_speech::{self, Speech};
 use super::console::{live_tokens, status_lines, TokenAsk, INFO_FILE, TOKEN_FILE};
 use super::exposure::{self, Config, Facts};
 use super::lock::LockError;
@@ -108,6 +110,7 @@ pub enum Command {
     },
     Status,
     Models(Models),
+    Speech(Speech),
     Check,
     Flows,
 }
@@ -126,6 +129,7 @@ impl Command {
             Command::SessionsRevokeAll { .. } => "sessions-revoke-all",
             Command::Status => "status",
             Command::Models(_) => "models",
+            Command::Speech(_) => "speech",
             Command::Check => "check",
             Command::Flows => "flows",
         }
@@ -144,6 +148,7 @@ pub const USAGE: &str = "usage:
   oaiy-server models                       the AI models here, and the ones to download
   oaiy-server models get <name>            download one
   oaiy-server models use <name>            use one that is here
+  oaiy-server speech                       whether it can speak and hear; speech on [cpu|webgpu|standard], speech off
   oaiy-server check
   oaiy-server flows list | approve <id> [--hash H]";
 
@@ -199,6 +204,15 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                 (Some(get), Some(name)) if get == "get" => Command::Models(Models::Get(name)),
                 (Some(take), Some(name)) if take == "use" => Command::Models(Models::Use(name)),
                 _ => return Err("models takes get <name>, use <name>, or nothing".into()),
+            }
+        }
+        "speech" => {
+            let mut word = || (!f.rest.is_empty()).then(|| f.rest.remove(0).to_string());
+            match (word().as_deref(), word()) {
+                (None, _) => Command::Speech(Speech::Show),
+                (Some("on"), engine) => Command::Speech(Speech::On(engine.unwrap_or_else(|| "cpu".into()))),
+                (Some("off"), None) => Command::Speech(Speech::Off),
+                _ => return Err("speech takes on [cpu|webgpu|standard], off, or nothing".into()),
             }
         }
         "auth" => {
@@ -703,6 +717,7 @@ fn stopped(
             "a session link is made by the running server (it keeps only the hash, in memory): start the server and run this again",
         ),
         Command::Models(_) => fail(io, "the server is not running: its AI models are its own to show and change. Start it, and run this again"),
+        Command::Speech(_) => fail(io, "the server is not running, and its speech runs under it. Start it, and run this again"),
         Command::SessionsRevokeAll { devices } => {
             let revoked = store.revoke_where("revoked", &|r| r.kind == Kind::Ses);
             let mut removed = 0;
@@ -899,6 +914,7 @@ fn running(command: Command, client: &Client, auth_dir: &Path, io: &mut Io<'_>) 
         .and_then(|p| p.parse::<u16>().ok());
     let outcome: Result<(u16, Value), String> = match &command {
         Command::Models(what) => return console_models::run(what, &|m, path, body| client.call(m, path, body), Duration::from_secs(2), io),
+        Command::Speech(what) => return console_speech::run(what, &|m, path, body| client.call(m, path, body), Duration::from_secs(1), io),
         Command::SetupCode => client.call(Method::POST, "/api/auth/console/setup-code", None),
         Command::SessionLink => client.call(Method::POST, "/api/auth/console/session-link", None),
         Command::Status => client.call(Method::GET, "/api/auth/console/status", None),

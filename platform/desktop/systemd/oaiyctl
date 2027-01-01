@@ -6,6 +6,7 @@
 #   oaiyctl auth session-link        a single-use link that signs you in, for an incident
 #   oaiyctl auth status              exposure, login, sessions, slow mode, blocked addresses (no secrets)
 #   oaiyctl models                   the AI models here and to download; models get <name>, models use <name>
+#   oaiyctl speech                   whether it can speak and hear; speech on, speech off
 #   oaiyctl check                    validate the configuration and the data folder
 #
 # `oaiyctl ...` is `oaiy-server ...` as the service user, with the OAIY_* settings of the unit's environment file
@@ -36,7 +37,7 @@ unit=${OAIYCTL_UNIT:-oaiy-server}
 proc=${OAIYCTL_PROC:-/proc}
 
 if [ "$#" -eq 0 ]; then
-  echo "usage: oaiyctl auth setup-code | auth init [--generate] | auth reset-password | auth session-link | auth status | models [get|use <name>] | check" >&2
+  echo "usage: oaiyctl auth setup-code | auth init [--generate] | auth reset-password | auth session-link | auth status | models [get|use <name>] | speech [on|off] | check" >&2
   echo "       (oaiyctl runs 'oaiy-server ...' as the user $service_user; see oaiy-server auth for every command)" >&2
   exit 2
 fi

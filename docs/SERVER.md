@@ -56,6 +56,29 @@ numbers of threads during a reply and keeps the fastest.
 
 A model file you already have goes in `/var/lib/oaiy/models`, readable by the user `oaiy`. Then add it in Engines.
 
+With a graphics card, leave room for the conversation as well as the model. On an NVIDIA A2 (16 GB, 40 W), `qwen3.5-9b`
+writes 23 tokens a second and reads a 2,900-token prompt in 8 seconds. A picture model is downloaded the same way:
+`sdxl-base` made a 1024 × 1024 picture there in 86 seconds.
+
+## Speaking and hearing
+
+```sh
+sudo oaiyctl speech on      # set it up (about 54 MB), start it, and start it with the server from now on
+sudo oaiyctl speech         # how it stands
+sudo oaiyctl speech off
+```
+
+This is the [lightweight speech](../platform/desktop/docs/lightweight-voice.md): English, 13 voices, on the processor, so the
+graphics card stays free for the models. `speech on webgpu` tries the card, and `speech on standard` takes the full-size
+models (about 4.3 GB). Flows use whichever is on. A program on the server can ask it too:
+
+```sh
+curl http://127.0.0.1:8783/v1/audio/speech -H 'content-type: application/json' \
+  -d '{"input": "The digger arrives on Tuesday at nine.", "voice": "Serena"}' -o hello.wav
+```
+
+It asks for no key, so every user of the server can have it speak.
+
 ## Connect an AI client (MCP)
 
 ```sh
