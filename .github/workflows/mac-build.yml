@@ -315,7 +315,11 @@ jobs:
 
       - name: Build the headless server
         working-directory: platform/desktop/src-tauri
-        run: cargo build --release --no-default-features --features web --bin oaiy-server
+        run: cargo build --release --no-default-features --features web,engines --bin oaiy-server
+
+      - name: Build the server's pages
+        working-directory: platform/desktop
+        run: npm run build:server
 
       - name: Stage complete headless distribution
         run: node platform/desktop/scripts/package-server.mjs platform/desktop/src-tauri/target/release/oaiy-server headless-dist

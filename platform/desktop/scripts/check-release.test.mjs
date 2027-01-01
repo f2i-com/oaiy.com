@@ -20,14 +20,14 @@ const without = (text, find, replace) => {
   assert.ok(text.includes(find), `the workflow has no ${find}`);
   return text.replace(find, replace);
 };
-const BUILD = 'cargo build --release --no-default-features --features web --bin oaiy-server';
+const BUILD = 'cargo build --release --no-default-features --features web,engines --bin oaiy-server';
 
 test('a release build of the server without the web feature fails', () => {
   for (const build of [
-    'cargo build --release --no-default-features --bin oaiy-server',
-    'cargo build --release --bin oaiy-server',
-    'cargo build --release --no-default-features --features gui --bin oaiy-server',
-    'cargo build --release --no-default-features --features webx --bin oaiy-server',
+    'cargo build --release --no-default-features --features engines --bin oaiy-server',
+    'cargo build --release --features engines --bin oaiy-server',
+    'cargo build --release --no-default-features --features gui,engines --bin oaiy-server',
+    'cargo build --release --no-default-features --features webx,engines --bin oaiy-server',
   ]) {
     const problems = problemsOf({ ...real, release: without(real.release, BUILD, build) });
     assert.equal(problems.length, 1, build);
@@ -37,13 +37,20 @@ test('a release build of the server without the web feature fails', () => {
 
 test('every way of saying the web feature is one', () => {
   for (const build of [
-    'cargo build --release --no-default-features --features=web --bin oaiy-server',
-    'cargo build --release --no-default-features --features "gui,web" --bin oaiy-server',
-    'cargo build --release --no-default-features -F web --bin oaiy-server',
-    'cargo build --release --bin oaiy-server --no-default-features --features web',
+    'cargo build --release --no-default-features --features=web,engines --bin oaiy-server',
+    'cargo build --release --no-default-features --features "gui,web,engines" --bin oaiy-server',
+    'cargo build --release --no-default-features -F web,engines --bin oaiy-server',
+    'cargo build --release --bin oaiy-server --no-default-features --features web,engines',
   ]) {
     assert.deepEqual(problemsOf({ ...real, release: without(real.release, BUILD, build) }), [], build);
   }
+});
+
+test('a release build of the server without the engines fails', () => {
+  const build = 'cargo build --release --no-default-features --features web --bin oaiy-server';
+  const problems = problemsOf({ ...real, release: without(real.release, BUILD, build) });
+  assert.equal(problems.length, 1);
+  assert.match(problems[0], /without the engines feature/);
 });
 
 test('a build step that is gone, renamed or no longer builds the server fails', () => {
@@ -54,9 +61,9 @@ test('a build step that is gone, renamed or no longer builds the server fails', 
 });
 
 test('the evidence of the release says how the server was built', () => {
-  const metadata = 'headless: ["--no-default-features", "--features web"]';
+  const metadata = 'headless: ["--no-default-features", "--features web,engines"]';
   const problems = problemsOf({ ...real, release: without(real.release, metadata, 'headless: ["--no-default-features"]') });
-  assert.equal(problems.length, 1);
+  assert.equal(problems.length, 2, 'the login and the engines');
   assert.match(problems[0], /evidence/);
   assert.match(problemsOf({ ...real, release: without(real.release, metadata, 'headless: []') })[0], /evidence/);
 });

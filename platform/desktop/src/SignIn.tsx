@@ -46,7 +46,7 @@ function Login() {
       </label>
       <Problem>{problem}</Problem>
       <button className="btn btn-primary" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
-      <p className="signin-note">Forgot it? On the server, run <code>oaiy-server auth reset-password --generate</code>.</p>
+      <p className="signin-note">Forgot it? On the server, run<br /><code>oaiy-server auth reset-password --generate</code></p>
     </form>
   );
 }

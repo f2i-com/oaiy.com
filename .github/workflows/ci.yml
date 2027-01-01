@@ -407,10 +407,10 @@ jobs:
       - name: Native tests (headless, no default features)
         working-directory: platform/desktop/src-tauri
         run: cargo test --locked --no-default-features
-      # The headless server ships WITH the web login (release.yml builds it with `--features web`): its tests too.
+      # The headless server ships WITH the web login and the engines (release.yml builds it with `--features web,engines`): its tests too.
       - name: 'Native tests (shipping headless server: the web login)'
         working-directory: platform/desktop/src-tauri
-        run: cargo test --locked --no-default-features --features web
+        run: cargo test --locked --no-default-features --features web,engines
       - name: Native tests (shipping GUI features)
         working-directory: platform/desktop/src-tauri
         run: cargo test --locked --features gui

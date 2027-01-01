@@ -17,7 +17,7 @@ function BrowserPage({ page }: { page: Page }) {
       {page === 'engines' && SERVER_PAGE ? (
         <>
           <h2>Engines has a page of its own</h2>
-          <p>It is on this server at port 7860, for this computer only. From another computer, keep this running first:</p>
+          <p>The server answers it only to itself, at port 7860. To open it from your own computer, keep this running there first:</p>
           <pre><code>ssh -L 7860:127.0.0.1:7860 {window.location.hostname === 'dash.oaiy.localhost' ? '<server>' : window.location.hostname}</code></pre>
           <a className="btn btn-primary" href="http://127.0.0.1:7860" target="_blank" rel="noopener noreferrer">
             Open Engines <ExternalLink size={14} aria-hidden />

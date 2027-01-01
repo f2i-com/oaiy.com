@@ -631,9 +631,16 @@ fn source_files() -> Vec<(String, String)> {
     out
 }
 
+/// The one fallback of the main router: the dashboard's files (`crate::pages`), which hold no secret and answer nothing
+/// under `/api` (`pages::tests::nothing_else_is_served`), so the guard's rows lose nothing by it.
+const PAGES: &str = "pages.rs:";
+
 /// The scan of the real source, with the routes that are not on the main router taken out.
 pub(crate) fn scan_main_router() -> Scan {
     let mut s = scan(&source_files());
+    let all = s.problems.len();
+    s.problems.retain(|p| !(p.starts_with(PAGES) && p.contains("fallback")));
+    assert_eq!(all - s.problems.len(), 2, "the pages' own router and its place on the main one; another fallback there is to be looked at");
     let listed: BTreeSet<(&str, &str)> = NOT_ON_MAIN_ROUTER.iter().copied().collect();
     let mut seen = BTreeSet::new();
     s.found.retain(|f| {

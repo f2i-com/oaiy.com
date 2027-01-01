@@ -3454,7 +3454,9 @@ mod tests {
                     keyed += line.matches("windowFetch(").count();
                     // (the one other `fetch`: the dashboard's own fonts, from the page's own address, for a plugin's screen)
                     let own_fonts = name == "PluginScreenPage.tsx" && line.contains("fetch(`/fonts/");
-                    assert!(!call.is_match(line) || own_fonts, "{name}:{}: a request that does not go through windowFetch: {}", n + 1, line.trim());
+                    // (a server's page, in a browser: on its session, with no window and no key: `serverPage.ts`)
+                    let signed_in = name == "serverPage.ts";
+                    assert!(!call.is_match(line) || own_fonts || signed_in, "{name}:{}: a request that does not go through windowFetch: {}", n + 1, line.trim());
                 }
                 assert!(!headerless.is_match(line), "{name}:{}: a request no key can go with: {}", n + 1, line.trim());
             }
@@ -3462,6 +3464,11 @@ mod tests {
         // The JSON requests of every page (one `request`), the modules, a voice heard, the contacts' file, a run's picture,
         // health, a plugin screen's files and its two bounded sessions.
         assert!(keyed >= 9, "{keyed} requests through windowFetch");
+
+        // `serverPage.ts` has its own `fetch`, and is asked by `windowFetch` alone, in a server's build alone.
+        for (name, text) in dashboard_sources() {
+            assert!(!text.contains("serverFetch(") || ["serverPage.ts", "windowKey.ts"].contains(&name.as_str()), "{name} asks the server past windowFetch");
+        }
 
         // The page's half of the key: it knows the refusal by the words this guard says it in, asks the desktop's command
         // for the key, and keeps it nowhere but in memory.

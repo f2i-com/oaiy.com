@@ -1,4 +1,4 @@
-// The release builds the headless server WITH the web login, CI tests that build, and the systemd unit does not restart a
+// The release builds the headless server WITH the web login and the AI engines, CI tests that build, and the systemd unit does not restart a
 // server that its own configuration refused.
 //
 //   node scripts/check-release.mjs          from platform/desktop (check-access.mjs runs it first)
@@ -6,7 +6,8 @@
 // oaiy-server's startup rules (design 4.5.5) make a lan install need an owner login and a proxied one need the sign-in, and
 // both are the `web` feature: a build without it says "this build has no web login" and cannot serve either. The release
 // workflow built the headless server with `--no-default-features` alone, so what it shipped could not be put on a network.
-// This fails when `.github/workflows/release.yml` builds `oaiy-server` without `--features web`, when the release evidence
+// The engines are the `engines` feature: without it the server carries their programs and never starts them.
+// This fails when `.github/workflows/release.yml` builds `oaiy-server` without `--features web,engines`, when the release evidence
 // does not say so, or when `ci.yml` does not run the tests of that configuration.
 //
 // It reads text and runs nothing: no cargo, no network, no socket.
@@ -25,6 +26,12 @@ function featuresOf(command) {
   return out;
 }
 
+/** The features the server that ships has, and what it is without each. */
+const SHIPS = [
+  ['web', 'a lan or a proxied install needs the web login, and would say so and stop'],
+  ['engines', 'it would carry the AI engines and never start them'],
+];
+
 /** What is wrong with the two workflows, each as a line; none means they hold. */
 export function problemsOf({ release, ci, unit }) {
   const problems = [];
@@ -37,20 +44,26 @@ export function problemsOf({ release, ci, unit }) {
     const command = run ? run[1].split('\n').filter((l) => /cargo\s+build/.test(l)).join(' ') : '';
     if (!/cargo\s+build\b/.test(command) || !/--bin[ =]oaiy-server\b/.test(command)) {
       problems.push(`the step "Build the headless server" does not run \`cargo build ... --bin oaiy-server\` (${command.trim() || 'no cargo build in it'})`);
-    } else if (!featuresOf(command).includes('web')) {
-      problems.push(`release.yml builds the headless server without the web feature (${command.trim()}): a lan or a proxied install needs the web login, and would say so and stop. Add \`--features web\``);
+    } else {
+      for (const [feature, why] of SHIPS) {
+        if (!featuresOf(command).includes(feature)) {
+          problems.push(`release.yml builds the headless server without the ${feature} feature (${command.trim()}): ${why}. Add \`--features web,engines\``);
+        }
+      }
     }
   }
   // The evidence that goes out with the release says how the headless server was built.
   const evidence = /headless:\s*\[([^\]]*)\]/.exec(release);
   if (!evidence) problems.push('release.yml records no features for the headless server in the release evidence');
-  else if (!/\bweb\b/.test(evidence[1])) {
-    problems.push(`the release evidence says the headless server has the features ${evidence[1].trim()}, without web`);
+  else {
+    for (const [feature] of SHIPS) {
+      if (!new RegExp(`\\b${feature}\\b`).test(evidence[1])) problems.push(`the release evidence says the headless server has the features ${evidence[1].trim()}, without ${feature}`);
+    }
   }
   // CI runs the tests of the configuration that ships.
   const tests = ci.split('\n').filter((l) => /cargo\s+test\b/.test(l));
-  if (!tests.some((l) => /--no-default-features/.test(l) && featuresOf(l).includes('web'))) {
-    problems.push('ci.yml does not run `cargo test --no-default-features --features web`: the headless server that ships is not tested');
+  if (!tests.some((l) => /--no-default-features/.test(l) && SHIPS.every(([f]) => featuresOf(l).includes(f)))) {
+    problems.push('ci.yml does not run `cargo test --no-default-features --features web,engines`: the headless server that ships is not tested');
   }
   // The unit that ships does not restart a server that its own configuration refused (exit 78, EX_CONFIG): the comments of
   // oaiy-server.rs and of `auth::exposure` say so, and without these lines the unit restarted it every 3 seconds.
@@ -96,5 +109,5 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
     console.error('check-release: the release does not build and test what the startup rules need:\n  ' + problems.join('\n  '));
     process.exit(1);
   }
-  console.log('check-release: ok. The headless server is built with --features web, CI tests that build, and the unit does not restart exit 78.');
+  console.log('check-release: ok. The headless server is built with --features web,engines, CI tests that build, and the unit does not restart exit 78.');
 }

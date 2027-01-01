@@ -853,6 +853,8 @@
       ".lock.pid": "access",
       ".model-catalog.seed.json": "rebuilt",
       "flow-files": "not-a-store: the CLI's own data folder for a confined flow run, on a headless server and on the desktop (bridge/worker.rs confine_child: its flows' databases and memory, kept apart from the server's credentials), as the CLI's data folder is for a run that is not confined: the CLI's, not a store of the desktop's",
+      "dashboard": "not-a-store: the folder of the dashboard's built pages beside oaiy-server (resources/dashboard), read once as it starts and served to a browser (pages.rs); the program's, never in the data folder",
+      "dist-server": "not-a-store: the same pages where the repository builds them, for a debug build of the server (pages.rs)",
       "Contents": "not-a-store: the folder inside a Mac app bundle (OAIY.app/Contents), looked at by the updater to know the app it would replace (update/kind.rs); the app's, never in the data folder",
       "oaiy-voice-cpu": "not-a-store: the folder of the lightweight speech engines' files in the models folder (voice-assets.mjs, with their updates: voice-updates.mjs), looked into to know whether TinyASR is there; downloaded again by its installer, never in the data folder",
       "scripts/voice-cpu.mjs": "rebuilt",

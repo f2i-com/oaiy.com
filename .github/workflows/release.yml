@@ -476,12 +476,17 @@ jobs:
           SMOKE_OWN_NODE=1 xvfb-run -a dbus-run-session -- node platform/desktop/scripts/smoke-desktop.mjs /usr/bin/oaiy-desktop
           xvfb-run -a dbus-run-session -- node platform/desktop/scripts/smoke-desktop.mjs "$(ls $bundle/appimage/*.AppImage)" --appimage-extract-and-run
 
-      # WITH the web login (the `web` feature): oaiy-server's startup rules (design 4.5.5) make a lan or a proxied install
+      # WITH the AI engines (`engines`: it starts the three programs staged above) and the web login (the `web` feature): oaiy-server's startup rules (design 4.5.5) make a lan or a proxied install
       # need it (the owner, the sign-in, `oaiy-server auth init`), and a build without it cannot serve either. Its default
       # access mode is then `scoped`, and it refuses OAIY_ACCESS_MODE=legacy. `check-access.mjs` fails if this line loses it.
       - name: Build the headless server
         working-directory: platform/desktop/src-tauri
-        run: cargo build --release --no-default-features --features web --bin oaiy-server
+        run: cargo build --release --no-default-features --features web,engines --bin oaiy-server
+
+      # The dashboard as the server's own pages, for a browser (src/pages.rs serves them behind the sign-in).
+      - name: Build the server's pages
+        working-directory: platform/desktop
+        run: npm run build:server
 
       - name: Stage complete headless distribution
         shell: bash
@@ -583,7 +588,7 @@ jobs:
             fs.writeFileSync(`release/release-evidence-${process.env.LABEL}.json`, JSON.stringify({
               component: "desktop+headless", version: process.env.VERSION, revision: process.env.REVISION,
               target: process.env.LABEL, runner: process.env.RUNNER_OS,
-              features: { desktop: ["gui"], headless: ["--no-default-features", "--features web"] },
+              features: { desktop: ["gui"], headless: ["--no-default-features", "--features web,engines"] },
               cli,
               // The Node version comes from the runtime itself (an unexported shell variable used to leave it empty).
               toolchain: { rustc: process.argv[1], cargo: process.argv[2], node: process.version },

@@ -131,3 +131,99 @@ fn answer(file: &File, head: bool) -> Response {
     headers.insert(header::CONTENT_LENGTH, HeaderValue::from(file.bytes.len()));
     response
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::clock::ManualClock;
+    use crate::auth::guard::GuardConfig;
+    use crate::auth::mode::AccessMode;
+    use crate::auth::store::AuthStore;
+    use axum::extract::ConnectInfo;
+    use crate::secret_file::testing::TempDir;
+    use std::net::SocketAddr;
+    use tower::ServiceExt;
+
+    const PROXIED: [(&str, &str); 1] = [("OAIY_PUBLIC_URL", "https://dash.example.com")];
+
+    /// A server with a built dashboard of three files, a note that is no part of it, and an API route of its own.
+    fn server(env: &'static [(&'static str, &'static str)]) -> (Router, TempDir) {
+        let dir = TempDir::new("pages");
+        std::fs::create_dir_all(dir.0.join("assets")).unwrap();
+        for (name, text) in [("index.html", "<title>OAIY</title>"), ("favicon.svg", "<svg/>"), ("assets/a-1.js", "1"), ("notes.txt", "mine")] {
+            std::fs::write(dir.0.join(name), text).unwrap();
+        }
+        let clock = Arc::new(ManualClock::new(1_790_000_000_000));
+        let store = Arc::new(AuthStore::memory(clock.clone()));
+        let (config, _) = GuardConfig::from_env(&|n| env.iter().find(|(k, _)| *k == n).map(|(_, v)| v.to_string()), false, false, 41000);
+        let guard = Arc::new(Guard::new(AccessMode::Scoped, config, store, None, None, clock));
+        let app = Router::new().route("/api/health", axum::routing::get(|| async { "up" }));
+        (serve_from(app, &dir.0, guard).unwrap(), dir)
+    }
+
+    async fn ask(app: &Router, method: &str, host: &str, path: &str, peer: &str, proto: Option<&str>) -> Response {
+        let mut req = Request::builder().method(method).uri(path).header("host", host);
+        if let Some(p) = proto {
+            req = req.header("x-forwarded-proto", p).header("x-forwarded-for", "203.0.113.9");
+        }
+        let mut req = req.body(Body::empty()).unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+        app.clone().oneshot(req).await.unwrap()
+    }
+
+    const ME: &str = "127.0.0.1:50000";
+    const DASH: &str = "dash.oaiy.localhost:41000";
+
+    #[tokio::test]
+    async fn the_dashboards_own_name_has_the_page_and_its_files() {
+        let (app, _dir) = server(&[]);
+        for path in PAGES {
+            let r = ask(&app, "GET", DASH, path, ME, None).await;
+            assert_eq!((r.status().as_u16(), r.headers()["content-type"].to_str().unwrap()), (200, "text/html; charset=utf-8"), "{path}");
+            assert!(r.headers()["content-security-policy"].to_str().unwrap().contains("frame-ancestors 'none'"));
+            assert_eq!(r.headers()["cache-control"], "no-cache");
+            assert_eq!(axum::body::to_bytes(r.into_body(), 99).await.unwrap(), "<title>OAIY</title>");
+        }
+        let r = ask(&app, "GET", DASH, "/assets/a-1.js", ME, None).await;
+        assert!(r.status().is_success() && r.headers()["cache-control"].to_str().unwrap().contains("immutable"));
+        let head = ask(&app, "HEAD", DASH, "/favicon.svg", ME, None).await;
+        assert_eq!((head.status().as_u16(), &head.headers()["content-length"]), (200, &HeaderValue::from(6)));
+        assert!(ask(&app, "GET", DASH, "/api/health", ME, None).await.status().is_success(), "the API is answered as before");
+    }
+
+    #[tokio::test]
+    async fn nothing_else_is_served() {
+        let (app, _dir) = server(&[]);
+        for path in ["/notes.txt", "/nothing", "/assets/", "/assets/../index.html", "/..%2findex.html", "/api", "/api/nothing", "//index.html"] {
+            assert_eq!(ask(&app, "GET", DASH, path, ME, None).await.status(), 404, "{path}");
+        }
+        assert_eq!(ask(&app, "POST", DASH, "/", ME, None).await.status(), 404);
+        // (another name, another app's, a network address; and one that claims a proxy where there is none)
+        for host in ["evil.example.com", "agent.oaiy.localhost:41000", "192.168.1.5:41000"] {
+            assert_eq!(ask(&app, "GET", host, "/", ME, None).await.status(), 404, "{host}");
+        }
+        assert_eq!(ask(&app, "GET", DASH, "/", ME, Some("https")).await.status(), 404);
+    }
+
+    #[tokio::test]
+    async fn this_computers_other_names_send_a_page_on_to_it() {
+        let (app, _dir) = server(&[]);
+        for host in ["127.0.0.1:41000", "localhost:41000"] {
+            let r = ask(&app, "GET", host, "/auth/link", ME, None).await;
+            assert_eq!((r.status().as_u16(), r.headers()["location"].to_str().unwrap()), (307, "http://dash.oaiy.localhost:41000/auth/link"));
+            assert_eq!(ask(&app, "GET", host, "/assets/a-1.js", ME, None).await.status(), 404);
+        }
+        // (through `ssh -L 9000:…`: the port is the one the browser used)
+        assert_eq!(ask(&app, "GET", "127.0.0.1:9000", "/", ME, None).await.headers()["location"], "http://dash.oaiy.localhost:9000/");
+    }
+
+    #[tokio::test]
+    async fn a_public_host_has_it_over_https_alone() {
+        let (app, _dir) = server(&PROXIED);
+        assert_eq!(ask(&app, "GET", "dash.example.com", "/", ME, Some("https")).await.status(), 200);
+        for proto in [Some("http"), None] {
+            assert_eq!(ask(&app, "GET", "dash.example.com", "/", ME, proto).await.status(), 404, "{proto:?}");
+        }
+        assert_eq!(ask(&app, "GET", "dash.example.com", "/", "203.0.113.7:1", Some("https")).await.status(), 404, "a proxy nobody named");
+    }
+}
