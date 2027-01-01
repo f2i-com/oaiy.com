@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Bot, Cpu, ExternalLink, Loader2, RotateCw, TriangleAlert, Workflow } from 'lucide-react';
 import { isTauri, tauriInvoke } from './api';
+import { SERVER_PAGE } from './serverPage';
 
 const NAME = { agent: 'The Agent', flows: 'The flow editor', engines: 'Engines' } as const;
 type Page = keyof typeof NAME;
@@ -13,7 +14,16 @@ function BrowserPage({ page }: { page: Page }) {
   return (
     <div className="embedded-note">
       <Icon size={24} aria-hidden />
-      {page === 'engines' ? (
+      {page === 'engines' && SERVER_PAGE ? (
+        <>
+          <h2>Engines has a page of its own</h2>
+          <p>It is on this server at port 7860, for this computer only. From another computer, keep this running first:</p>
+          <pre><code>ssh -L 7860:127.0.0.1:7860 {window.location.hostname === 'dash.oaiy.localhost' ? '<server>' : window.location.hostname}</code></pre>
+          <a className="btn btn-primary" href="http://127.0.0.1:7860" target="_blank" rel="noopener noreferrer">
+            Open Engines <ExternalLink size={14} aria-hidden />
+          </a>
+        </>
+      ) : page === 'engines' ? (
         <>
           <h2>Manage engines in OAIY Desktop</h2>
           <p>Open Engines in the desktop app on the computer that runs your models.</p>

@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react';
-import { Loader2, LogOut } from 'lucide-react';
-import { confirmPassword, declineConfirm, findOut, makeOwner, serverState, signIn, signInByLink, signOut, watchServerState } from './serverPage';
+import { Loader2 } from 'lucide-react';
+import { confirmPassword, declineConfirm, findOut, makeOwner, serverState, signIn, signInByLink, watchServerState } from './serverPage';
 import './signin.css';
 
 const useServerState = () => useSyncExternalStore(watchServerState, serverState);
@@ -107,7 +107,6 @@ export default function SignedIn({ children }: { children: ReactNode }) {
       <>
         {children}
         {confirming && <Confirm />}
-        <button type="button" className="btn btn-ghost signout" onClick={() => void signOut()}><LogOut size={14} aria-hidden /> Sign out</button>
       </>
     );
   }

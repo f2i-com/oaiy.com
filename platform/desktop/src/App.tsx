@@ -14,6 +14,7 @@ import {
   Inbox,
   LayoutDashboard,
   ListChecks,
+  LogOut,
   Menu,
   Moon,
   Package,
@@ -61,6 +62,7 @@ import PluginScreenPage from './PluginScreenPage';
 import ConnectionsPanel from './ConnectionsPanel';
 import WindowKeyBanner from './WindowKeyBanner';
 import { windowFetch } from './windowKey';
+import { SERVER_PAGE, signOut } from './serverPage';
 import PairingPrompt from './PairingPrompt';
 import OrchestrationPanel from './OrchestrationPanel';
 import OrchestrationPrompt from './OrchestrationPrompt';
@@ -1045,6 +1047,12 @@ export default function App() {
           <Settings2 size={18} />
           <span>Settings</span>
         </button>
+        {SERVER_PAGE && (
+          <button type="button" className="settings" aria-label="Sign out" title="Sign out" onClick={() => void signOut()}>
+            <LogOut size={18} />
+            <span>Sign out</span>
+          </button>
+        )}
       </>
   );
 
