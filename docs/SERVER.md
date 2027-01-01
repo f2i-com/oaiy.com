@@ -47,7 +47,7 @@ To serve the dashboard on a name of your own, put a proxy with HTTPS in front of
 ```sh
 sudo oaiyctl models                 # what is here, and what can be downloaded
 sudo oaiyctl models get qwen3-4b    # download one
-sudo oaiyctl models use qwen3-4b    # when there are several: the one to use
+sudo oaiyctl models use qwen3-4b    # when there are several, the one to use
 ```
 
 Or open Engines in the dashboard and go to **Get models**. Without a graphics card, pick a small one: a model of 1 to 4 billion

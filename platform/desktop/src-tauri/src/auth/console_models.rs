@@ -151,11 +151,18 @@ fn get(id: &str, call: Call<'_>, pause: Duration, io: &mut Io<'_>) -> Result<(),
 fn choose(name: &str, call: Call<'_>, io: &mut Io<'_>) -> Result<(), String> {
     let chosen = ask(call, Method::GET, "/api/engines/defaults", None)?;
     let here = here(&chosen);
-    let Some((group, _)) = here.iter().find(|(_, n)| n == name) else {
+    // (the name in full, or the catalog's, which the name here begins with: `qwen3-4b` for `qwen3-4b-q4-k-m`)
+    let catalogs = format!("{}-", name.to_ascii_lowercase().replace('.', "-"));
+    let mut begins = here.iter().filter(|(_, n)| n.starts_with(&catalogs));
+    let only = match (begins.next(), begins.next()) {
+        (Some(one), None) => Some(one),
+        _ => None,
+    };
+    let Some((group, name)) = here.iter().find(|(_, n)| n == name).or(only) else {
         let names: Vec<&str> = here.iter().map(|(_, n)| n.as_str()).collect();
         return Err(format!("{name:?} is not on this server. Here: {}", if names.is_empty() { "no model yet".to_string() } else { names.join(", ") }));
     };
-    if chosen["defaults"][group] == *name {
+    if chosen["defaults"][group] == **name {
         say(io, format!("{name} is in use already"));
         return Ok(());
     }
@@ -238,6 +245,11 @@ mod tests {
         let (code, said, asked) = against(&Models::Use("big".into()), vec![(200, defaults()), (200, json!({}))]);
         assert!(code == EXIT_OK && said.contains("big is the language model now"), "{said}");
         assert_eq!(asked[1], r#"PUT /api/engines/defaults {"group":"llm","model":"big"}"#);
+        let several = json!({ "running": true, "defaults": { "llm": null }, "models": { "llm": ["qwen3-5-4b-q4-k-m", "qwen3-5-9b-q4-k-m"] } });
+        let (_, _, asked) = against(&Models::Use("qwen3.5-9b".into()), vec![(200, several.clone()), (200, json!({}))]);
+        assert_eq!(asked[1], r#"PUT /api/engines/defaults {"group":"llm","model":"qwen3-5-9b-q4-k-m"}"#, "the catalog's name");
+        let (code, _, asked) = against(&Models::Use("qwen3.5".into()), vec![(200, several)]);
+        assert!(code != EXIT_OK && asked.len() == 1, "one of two is not guessed");
         let (code, said, asked) = against(&Models::Use("small".into()), vec![(200, defaults())]);
         assert!(code == EXIT_OK && said.contains("already") && asked.len() == 1, "{said}");
         let (code, said, _) = against(&Models::Use("none".into()), vec![(200, defaults())]);
