@@ -461,8 +461,9 @@ call; the Agent page still says what the call is about and runs its tools. In `v
    seconds, or a model that is not ready 5 seconds later, leaves the call to OAIY Voice, and the greeting is said.
    What the caller says meanwhile is not in what the model hears: its `call.caller` says `beforeModel: true`, and the page
    tells the model those words, unless they are a hello, which the greeting answers.
-3. The caller's sound goes to the model a second at a time, silence too. What it says goes to the phone after 300 ms
-   of its first sound are there, so that a slower second is not heard as a gap.
+3. The caller's sound goes to the model a second at a time, silence too. What it says comes back a second at a time as
+   well, so the first sound of a turn is held until the next second's is due: a second less its own length, and 140 ms more
+   for a slower second, which would otherwise be heard as a gap.
 4. A tool it calls is `call.tool {id, name, arguments, model}`, sent once the words the caller said before it are written down (the checks on a
    booking read them). They are the model's own: each utterance goes to its conversation's `/transcriptions`, and to
    speech-to-text only where that fails (`converse::Scribe`). The page runs it and answers `POST /api/voice/calls/{id}/told {results, notes}`. Notes also bring it what comes
