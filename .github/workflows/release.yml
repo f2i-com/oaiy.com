@@ -697,11 +697,11 @@ jobs:
           VERSION: ${{ needs.meta.outputs.version }}
         run: |
           set -euo pipefail
-          mkdir -p release verified
+          mkdir -p release headless-verified
           node platform/desktop/scripts/package-server.mjs platform/desktop/src-tauri/target/release/oaiy-server headless-dist
           tar -C headless-dist -czf "release/oaiy-server-$VERSION-linux-arm64.tar.gz" .
-          tar -C verified -xzf "release/oaiy-server-$VERSION-linux-arm64.tar.gz"
-          node platform/desktop/scripts/smoke-server.mjs verified
+          tar -C headless-verified -xzf "release/oaiy-server-$VERSION-linux-arm64.tar.gz"
+          node platform/desktop/scripts/smoke-server.mjs headless-verified
 
       - name: Release evidence (linux-arm64)
         env:
@@ -719,7 +719,7 @@ jobs:
               toolchain: { rustc: said("rustc --version"), cargo: said("cargo --version"), node: process.version },
               verification: { status: "unverified", gate: ".github/workflows/ci.yml@" + process.env.REVISION },
               dependencyAudit: { status: "pending", tool: "npm audit --audit-level=high; cargo audit --deny warnings (ci.yml)", level: "high", revision: process.env.REVISION },
-              tests: { extractedHeadlessSmoke: "smoke-server.mjs verified (fresh profile, no system Node)" },
+              tests: { extractedHeadlessSmoke: "smoke-server.mjs headless-verified (fresh profile, no system Node)" },
               artifacts: files, builtAt: new Date().toISOString(),
             }, null, 2) + "\n");
           '

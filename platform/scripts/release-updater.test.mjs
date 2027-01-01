@@ -465,7 +465,7 @@ describe('the installers and the feed in the release', () => {
   it('takes the signatures from the sign job, next to the installers, before the feed is written', () => {
     const upload = steps.find((s) => s.job === SIGN_JOB && s.uses?.startsWith('actions/upload-artifact@'));
     assert.deepEqual(upload.with, { name: 'signatures', path: 'signatures/*', 'if-no-files-found': 'error' });
-    assert.deepEqual(document.jobs.release.needs, ['meta', 'verify', 'web', 'desktop', 'sign']);
+    assert.deepEqual(document.jobs.release.needs, ['meta', 'verify', 'web', 'desktop', 'server-arm64', 'sign']);
     // The release job merges every artifact into artifacts/, the signatures among them.
     const download = steps.find((s) => s.job === 'release' && s.uses?.startsWith('actions/download-artifact@'));
     assert.deepEqual(download.with, { path: 'artifacts', 'merge-multiple': 'true' });

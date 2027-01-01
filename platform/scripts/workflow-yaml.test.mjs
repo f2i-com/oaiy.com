@@ -134,9 +134,9 @@ describe('the workflows', () => {
     const ci = parseYaml(workflow('ci.yml'));
     assert.deepEqual(Object.keys(ci.jobs), ['revision', 'zipp', 'web', 'webapp', 'cli', 'desktop', 'vault-linux', 'vault-windows']);
     const release = parseYaml(workflow('release.yml'));
-    assert.deepEqual(Object.keys(release.jobs), ['meta', 'verify', 'web', 'desktop', 'sign', 'release']);
+    assert.deepEqual(Object.keys(release.jobs), ['meta', 'verify', 'web', 'desktop', 'server-arm64', 'sign', 'release']);
     assert.equal(release.jobs.verify.uses, './.github/workflows/ci.yml');
-    assert.deepEqual(release.jobs.release.needs, ['meta', 'verify', 'web', 'desktop', 'sign']);
+    assert.deepEqual(release.jobs.release.needs, ['meta', 'verify', 'web', 'desktop', 'server-arm64', 'sign']);
 
     const steps = workflowSteps(release);
     const version = steps.find((step) => step.job === 'meta' && step.id === 'v');
