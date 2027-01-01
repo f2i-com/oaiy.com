@@ -256,10 +256,9 @@ impl Model {
     }
 
     pub fn forward(&self, tokens: &[u32], kv: &mut KvCache) -> Tensor {
-        // On the CPU a step is a hundred small matrices, each shared out to the thread pool: run as one of the pool's own
-        // threads it does its part of each at once, where a thread from outside goes to sleep and is woken for every one.
-        if self.backend().as_any().is::<ggml_rs::CpuBackend>() && rayon::current_thread_index().is_none() {
-            return rayon::scope(|_| self.step(tokens, kv));
+        // On the CPU a step is a hundred small matrices: its threads stay awake from one to the next.
+        if self.backend().as_any().is::<ggml_rs::CpuBackend>() {
+            return ggml_rs::crew::together(|| self.step(tokens, kv));
         }
         self.step(tokens, kv)
     }

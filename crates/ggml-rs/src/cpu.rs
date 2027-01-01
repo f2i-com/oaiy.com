@@ -1,10 +1,11 @@
 //! The CPU backend: what a model runs on where there is no GPU, and what runs the weights a GPU has no room for.
 //!
 //! Nearly all of its time is matrices times vectors ([`multiply`]), on every thread and in the CPU's widest vectors
-//! (`ggml_quants::f32_dot`). The rest is plain loops, a prompt's rows spread over the threads.
+//! (`ggml_quants::f32_dot`), shared out by [`crew`]. The rest is plain loops, a prompt's rows spread over the threads.
 
 use ggml_quants::f32_dot;
-use rayon::prelude::*;
+
+use crate::crew;
 
 use crate::backend::{Backend, RopeType};
 use crate::quantized::QuantizedTensor;
@@ -22,9 +23,9 @@ impl CpuBackend {
 /// Rows of a matrix multiplied together (`f32_dot::dot_rows_fast` takes four at a time; a group is never cut, so that a
 /// row's sum is made one way whatever the threads and however many vectors there are).
 const GROUP: usize = 4;
-/// What a thread takes at least of a matrix (its packed bytes, times the vectors it meets): under it, waking the thread
-/// costs more than it does.
-const PIECE: usize = 64 << 10;
+/// What a thread takes at least of a matrix (its packed bytes, times the vectors it meets): under it, handing it over
+/// costs more than doing it.
+const PIECE: usize = 32 << 10;
 /// Unpacked weights held at once: they are to stay in the core's own cache.
 const HELD: usize = 128 << 10;
 
@@ -41,40 +42,29 @@ fn multiply(x: &Tensor, out: usize, row_bytes: usize, rows: impl Fn(std::ops::Ra
     let xd = x.data();
     let held = (HELD / (in_ * 4).max(1)).clamp(GROUP, 64) / GROUP * GROUP;
     // a few pieces a thread: a thread held up by something else leaves its later ones to the rest
-    let pieces = (out * row_bytes * m / PIECE).clamp(1, rayon::current_num_threads() * 3);
+    let pieces = (out * row_bytes * m / PIECE).clamp(1, crew::threads() * 3);
     let piece = out.div_ceil(pieces).next_multiple_of(GROUP);
     // each weight row with every vector, [out, m], so that a weight is read from memory once
     let mut by_row = vec![0.0f32; out * m];
-    let work = |(at, ys): (usize, &mut [f32])| {
-        let (mut unpacked, mut sums) = (Vec::new(), [0.0f32; 64]);
+    crew::chunks(&mut by_row, piece * m, |at, ys| {
+        let mut unpacked = Vec::new();
         for (b, ys) in ys.chunks_mut(held * m).enumerate() {
             let from = at * piece + b * held;
             let n = ys.len() / m;
-            rows(from..from + n, &mut unpacked, &mut |w| {
-                if m == 1 {
-                    return f32_dot::dot_rows_fast(w, xd, n, in_, ys);
-                }
-                for v in 0..m {
-                    f32_dot::dot_rows_fast(w, &xd[v * in_..(v + 1) * in_], n, in_, &mut sums[..n]);
-                    for (r, s) in sums[..n].iter().enumerate() {
-                        ys[r * m + v] = *s;
-                    }
-                }
-            });
+            rows(from..from + n, &mut unpacked, &mut |w| f32_dot::dot_tile_fast(w, xd, n, m, in_, ys));
         }
-    };
-    if pieces == 1 {
-        by_row.chunks_mut(piece * m).enumerate().for_each(work);
-    } else {
-        by_row.par_chunks_mut(piece * m).enumerate().for_each(work);
-    }
+    });
     if m == 1 {
         return Tensor::from_vec(by_row, shape);
     }
     let mut y = vec![0.0f32; m * out];
-    y.par_chunks_mut(out).enumerate().for_each(|(v, ys)| {
-        for (o, y) in ys.iter_mut().enumerate() {
-            *y = by_row[o * m + v];
+    // (turned a block of vectors at a time, so that a line of `by_row` is read once)
+    const TURN: usize = 16;
+    crew::chunks(&mut y, out * TURN, |b, ys| {
+        for o in 0..out {
+            for (v, &s) in by_row[o * m + b * TURN..(o + 1) * m].iter().take(TURN).enumerate() {
+                ys[v * out + o] = s;
+            }
         }
     });
     Tensor::from_vec(y, shape)
@@ -138,7 +128,8 @@ impl Backend for CpuBackend {
         let mut out = vec![0.0f32; x.numel()];
         let xd = x.data();
         let wd = weight.data();
-        let norm = |(xr, or): (&[f32], &mut [f32])| {
+        let norm = |i: usize, or: &mut [f32]| {
+            let xr = &xd[i * last..(i + 1) * last];
             let mut sum_sq = 0.0f32;
             for v in xr { sum_sq += v * v; }
             let inv_rms = 1.0 / (sum_sq / last as f32 + eps).sqrt();
@@ -147,11 +138,7 @@ impl Backend for CpuBackend {
             }
         };
         // a prompt's rows on every thread (each row's sum as before).
-        if x.numel() >= PARALLEL_FROM {
-            xd.par_chunks(last).zip(out.par_chunks_mut(last)).for_each(norm);
-        } else {
-            xd.chunks(last).zip(out.chunks_mut(last)).for_each(norm);
-        }
+        by_rows(&mut out, last, norm);
         Tensor::from_vec(out, x.shape().to_vec())
     }
 
@@ -236,7 +223,7 @@ impl Backend for CpuBackend {
         let freqs: Vec<(f32, f32)> = (0..half)
             .map(|k| (theta.powf(-2.0 * k as f32 / head_dim as f32), freq_factors.map(|f| f[k]).unwrap_or(1.0)))
             .collect();
-        let rotate = |(s, row): (usize, &mut [f32])| {
+        let rotate = |s: usize, row: &mut [f32]| {
             let pos = positions[s] as f32;
             let sc: Vec<(f32, f32)> = freqs.iter().map(|&(freq, factor)| (pos * freq / factor).sin_cos()).collect();
             for h in 0..n_heads {
@@ -254,13 +241,7 @@ impl Backend for CpuBackend {
             }
         };
         let width = n_heads * head_dim;
-        let parallel = seq * width >= PARALLEL_FROM;
-        let xd = x.data_mut();
-        if parallel {
-            xd.par_chunks_mut(width).enumerate().for_each(rotate);
-        } else {
-            xd.chunks_mut(width).enumerate().for_each(rotate);
-        }
+        by_rows(x.data_mut(), width, rotate);
     }
 
     // the fused gate-up's activation, a prompt's rows on every thread (the trait's default, one by one,
@@ -271,18 +252,15 @@ impl Backend for CpuBackend {
         let host = fused.to_host();
         let src = host.data();
         let mut out = vec![0.0f32; seq * ff];
-        let act = |(row, dst): (&[f32], &mut [f32])| {
+        let act = |i: usize, dst: &mut [f32]| {
+            let row = &src[i * 2 * ff..(i + 1) * 2 * ff];
             for j in 0..ff {
                 let g = row[j];
                 let u = row[ff + j];
                 dst[j] = (g / (1.0 + (-g).exp())) * u;
             }
         };
-        if seq * ff >= PARALLEL_FROM {
-            src.par_chunks(2 * ff).zip(out.par_chunks_mut(ff)).for_each(act);
-        } else {
-            src.chunks(2 * ff).zip(out.chunks_mut(ff)).for_each(act);
-        }
+        by_rows(&mut out, ff, act);
         Tensor::from_vec(out, vec![seq, ff])
     }
 
@@ -294,7 +272,8 @@ impl Backend for CpuBackend {
         let mut out = vec![0.0f32; seq * ff];
         const SQRT_2_OVER_PI: f32 = 0.7978845608028654;
         const COEFF: f32 = 0.044715;
-        let act = |(row, dst): (&[f32], &mut [f32])| {
+        let act = |i: usize, dst: &mut [f32]| {
+            let row = &src[i * 2 * ff..(i + 1) * 2 * ff];
             for j in 0..ff {
                 let g = row[j];
                 let u = row[ff + j];
@@ -303,11 +282,7 @@ impl Backend for CpuBackend {
                 dst[j] = gelu_v * u;
             }
         };
-        if seq * ff >= PARALLEL_FROM {
-            src.par_chunks(2 * ff).zip(out.par_chunks_mut(ff)).for_each(act);
-        } else {
-            src.chunks(2 * ff).zip(out.chunks_mut(ff)).for_each(act);
-        }
+        by_rows(&mut out, ff, act);
         Tensor::from_vec(out, vec![seq, ff])
     }
 
@@ -347,7 +322,7 @@ impl Backend for CpuBackend {
         let kd = k.data();
         let mut scores = vec![0.0f32; seq * n_h * kv_len];
         // Outer parallelism: rayon over (s, h).
-        scores.par_chunks_mut(kv_len).enumerate().for_each(|(sh, row)| {
+        crew::chunks(&mut scores, kv_len, |sh, row| {
             let s = sh / n_h;
             let h = sh % n_h;
             let q_off = (s * n_h + h) * hd;
@@ -379,7 +354,7 @@ impl Backend for CpuBackend {
         let scd = scores.data();
         let vd = v.data();
         let mut out = vec![0.0f32; seq * n_h * hd];
-        out.par_chunks_mut(hd).enumerate().for_each(|(sh, row)| {
+        crew::chunks(&mut out, hd, |sh, row| {
             let s = sh / n_h;
             let h = sh % n_h;
             for d in 0..hd {
@@ -418,7 +393,8 @@ impl Backend for CpuBackend {
         // A task a (query, KV head): the group's n_rep query heads read each of the head's K and V rows once between
         // them (each row was read n_rep times, one task a query head: 3 times for a 3B Llama, most of its decode
         // step's attention at long context). Each query's sums in the same order as one task a query head.
-        out.par_chunks_mut(n_rep * hd).enumerate().for_each_init(Vec::new, |scores: &mut Vec<f32>, (skh, rows)| {
+        thread_local!(static SCORES: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) });
+        crew::chunks(&mut out, n_rep * hd, |skh, rows| SCORES.with_borrow_mut(|scores| {
             let (s, kh) = (skh / n_h_kv, skh % n_h_kv);
             let q_pos = past + s;
             // the positions this query sees: causal, and within the window if there is one
@@ -439,7 +415,7 @@ impl Backend for CpuBackend {
             for t in lo..hi {
                 let kv = &kd[(t * n_h_kv + kh) * hd..(t * n_h_kv + kh + 1) * hd];
                 for r in 0..n_rep {
-                    let sc = dot8(&qd[q0 + r * hd..q0 + (r + 1) * hd], kv) * scale;
+                    let sc = f32_dot::dot_fast(&qd[q0 + r * hd..q0 + (r + 1) * hd], kv) * scale;
                     if sc > m[r] {
                         m[r] = sc;
                     }
@@ -460,12 +436,10 @@ impl Backend for CpuBackend {
                 for r in 0..n_rep {
                     let p = scores[r * span + (t - lo)] * inv[r];
                     let row = &mut rows[r * hd..(r + 1) * hd];
-                    for d in 0..hd {
-                        row[d] += p * vv[d];
-                    }
+                    f32_dot::axpy_fast(row, vv, p);
                 }
             }
-        });
+        }));
         Tensor::from_vec(out, vec![seq, n_h_q, hd])
     }
 
@@ -488,20 +462,13 @@ impl Backend for CpuBackend {
     }
 }
 
-// elements from which an elementwise op spreads its rows over the threads (a decode step's stay on one).
-const PARALLEL_FROM: usize = 1 << 16;
-
-// `a . b` as 8 running sums added at the end, so the loop vectorizes.
-fn dot8(a: &[f32], b: &[f32]) -> f32 {
-    let mut acc = [0.0f32; 8];
-    let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
-    let tail: f32 = ca.remainder().iter().zip(cb.remainder()).map(|(x, y)| x * y).sum();
-    for (x, y) in ca.zip(cb) {
-        for l in 0..8 {
-            acc[l] += x[l] * y[l];
-        }
+/// `f(i, row)` for each `width` elements of `out`, on every thread where there is enough of it (a prompt's rows).
+fn by_rows(out: &mut [f32], width: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
+    if crew::worth_it(out.len()) {
+        crew::chunks(out, width, f);
+    } else {
+        out.chunks_mut(width).enumerate().for_each(|(i, row)| f(i, row));
     }
-    acc.iter().sum::<f32>() + tail
 }
 
 // ----- tests ---------------------------------------------------------------
@@ -588,7 +555,7 @@ mod tests {
     }
 
     /// A decode step's matrices at a 1B Llama's shape (16 layers and the head, 0.8 GB of Q4_K and Q6_K), and a 64-token
-    /// prompt's: as a thread of its own calls them, and from inside the thread pool.
+    /// prompt's: on rayon's pool, and by the crew.
     #[test]
     #[ignore = "a timing; run with --nocapture"]
     fn measure_a_step_at_a_1b_llamas_shape() {
@@ -609,17 +576,17 @@ mod tests {
             }
             drop(cpu.linear_q(&Tensor::from_vec(vec![0.01; 2048], vec![1, 2048]), &head));
         };
-        let time = |what: &str, m: usize, n: u32, pooled: bool| {
+        let time = |what: &str, m: usize, n: u32, together: bool| {
             let run = || (0..n).for_each(|_| step(m));
             let t = std::time::Instant::now();
-            if pooled { rayon::scope(|_| run()) } else { run() }
+            if together { crew::together(run) } else { run() }
             println!("{what}: {:.1} ms", t.elapsed().as_secs_f64() * 1e3 / n as f64);
         };
         step(1);
         time("a step", 1, 12, false);
-        time("a step, in the pool", 1, 12, true);
+        time("a step, by the crew", 1, 12, true);
         time("a 64-token prompt", 64, 2, false);
-        time("a 64-token prompt, in the pool", 64, 2, true);
+        time("a 64-token prompt, by the crew", 64, 2, true);
     }
 
     /// Attention at a 3B Llama's shape (24 query heads, 8 KV heads of 128) over 2,000 positions: a decode step's (one

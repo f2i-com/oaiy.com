@@ -15,6 +15,7 @@ pub mod backend;
 pub mod chain;
 pub mod exl3;
 pub mod cpu;
+pub mod crew;
 pub mod ops;
 pub mod quantized;
 pub mod tensor;
