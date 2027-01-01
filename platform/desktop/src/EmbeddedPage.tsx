@@ -1,10 +1,57 @@
 import { useEffect, useRef, useState } from 'react';
 import { Bot, Cpu, ExternalLink, Loader2, RotateCw, TriangleAlert, Workflow } from 'lucide-react';
-import { isTauri, tauriInvoke } from './api';
+import { engines, isTauri, tauriInvoke, type EnginesStatus } from './api';
+import { CopyButton } from './RunParts';
 import { SERVER_PAGE } from './serverPage';
 
 const NAME = { agent: 'The Agent', flows: 'The flow editor', engines: 'Engines' } as const;
 type Page = keyof typeof NAME;
+
+/** The engines of a server have a page of their own, at an address only the server itself answers: reached over SSH. */
+function ServerEngines() {
+  const [now, setNow] = useState<EnginesStatus | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  /** Opened, and the browser would not open a new tab: the address to press. */
+  const [address, setAddress] = useState<string | null>(null);
+  const failed = (e: unknown) => setProblem(e instanceof Error ? e.message : String(e));
+  useEffect(() => void engines.status().then(setNow, failed), []);
+  const port = (url: string | null | undefined, usual: string) => (url && new URL(url).port) || usual;
+  const [page, api] = [port(now?.uiUrl, '7860'), port(now?.gatewayUrl, '8080')];
+  const server = window.location.hostname === 'dash.oaiy.localhost' ? '<server>' : window.location.hostname;
+  const open = async () => {
+    setProblem(null);
+    try {
+      const { url } = await engines.open();
+      const tab = window.open(url, '_blank');
+      if (tab) tab.opener = null;
+      setAddress(tab ? null : url);
+    } catch (e) {
+      failed(e);
+    }
+  };
+  if (now && !now.running) return <p>The AI engines are not running. The server’s log says why.</p>;
+  return (
+    <>
+      <h2>Engines has a page of its own</h2>
+      <p>It opens through SSH. Keep this running on your own computer first:</p>
+      <pre><code>ssh -L {page}:127.0.0.1:{page} -L {api}:127.0.0.1:{api} {server}</code></pre>
+      {address ? (
+        <a className="btn btn-primary" href={address} target="_blank" rel="noopener noreferrer">Open Engines <ExternalLink size={14} aria-hidden /></a>
+      ) : (
+        <button type="button" className="btn btn-primary" onClick={() => void open()}>Open Engines <ExternalLink size={14} aria-hidden /></button>
+      )}
+      {problem && <p role="alert">{problem}</p>}
+      {now?.gatewayKey && (
+        <>
+          <h3>Use the models in other programs</h3>
+          <p>They work with any program that takes an OpenAI address and key.</p>
+          <p>Address <code>{now.gatewayUrl}/v1</code> <CopyButton value={`${now.gatewayUrl}/v1`} label="Copy the address" /></p>
+          <p>Key <CopyButton value={now.gatewayKey} label="Copy the key" text="Copy" /></p>
+        </>
+      )}
+    </>
+  );
+}
 
 /** A dashboard opened in a browser has no native child webviews. Keep the
  * hosted workspace separate from this server and its local data. */
@@ -15,14 +62,7 @@ function BrowserPage({ page }: { page: Page }) {
     <div className="embedded-note">
       <Icon size={24} aria-hidden />
       {page === 'engines' && SERVER_PAGE ? (
-        <>
-          <h2>Engines has a page of its own</h2>
-          <p>The server answers it only to itself, at port 7860. To open it from your own computer, keep this running there first:</p>
-          <pre><code>ssh -L 7860:127.0.0.1:7860 {window.location.hostname === 'dash.oaiy.localhost' ? '<server>' : window.location.hostname}</code></pre>
-          <a className="btn btn-primary" href="http://127.0.0.1:7860" target="_blank" rel="noopener noreferrer">
-            Open Engines <ExternalLink size={14} aria-hidden />
-          </a>
-        </>
+        <ServerEngines />
       ) : page === 'engines' ? (
         <>
           <h2>Manage engines in OAIY Desktop</h2>

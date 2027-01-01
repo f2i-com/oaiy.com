@@ -2262,7 +2262,7 @@ mod tests {
         std::fs::create_dir_all(plugins.join("demo")).unwrap();
         std::fs::write(plugins.join("invalid.zip"), b"invalid").unwrap();
         let studio = crate::Studio::for_test(&root, crate::config::default_json())
-            .hosted_by(crate::HostPages { key: String::new(), serves: Arc::new(|_| false) });
+            .hosted_by(crate::HostPages { key: String::new(), serves: Arc::new(|_| false), control_key: None });
         let manager = &studio.plugins;
         manager.sync_local(&studio);
         assert_eq!(manager.log.latest(), 0, "a scan would report the invalid archive");

@@ -862,7 +862,7 @@ fn is_control_path(path: &str) -> bool {
 /// model (`control/engines.rs`): the engines' configuration, taken on the
 /// privileged gate like their downloads.
 fn is_engine_control_path(path: &str) -> bool {
-    path == "/api/engines/defaults" || path == "/api/engines/egpu" || path.starts_with("/api/engines/llm/")
+    path == "/api/engines/defaults" || path == "/api/engines/egpu" || path == "/api/engines/open" || path.starts_with("/api/engines/llm/")
 }
 
 /// Where the engines' control pages are, once the desktop found or started them (see `engines.rs`).
@@ -885,7 +885,9 @@ pub(crate) fn clear_engines_ui() {
 /// `GET /api/engines`: the engines' state for the window — the language model
 /// (loaded or not, which one), the GPUs, where their pages are. Their control
 /// port answers only its own origin, so the desktop asks it for the window.
-async fn engines_status() -> axum::response::Response {
+async fn engines_status(asker: Option<axum::Extension<crate::auth::principal::Principal>>) -> axum::response::Response {
+    // (a token that may only look is not given what the models are used with)
+    let may_use = asker.as_ref().is_none_or(|p| p.has("ai.use"));
     let Some(ui) = ENGINES_UI.read().ok().and_then(|g| g.clone()) else {
         return Json(serde_json::json!({ "running": false })).into_response();
     };
@@ -919,7 +921,7 @@ async fn engines_status() -> axum::response::Response {
         // (the key the gateway of the engines this desktop started asks of a page at one of this computer's own names: a
         // restricted read, so OAIY's own pages, a page paired with the Agent's access and a token holder are told it, and
         // no other website)
-        "gatewayKey": engines_gateway_key(),
+        "gatewayKey": engines_gateway_key().filter(|_| may_use),
         "llm": {
             "state": llm.get("state"),
             "resident": llm.get("resident"),
@@ -942,6 +944,19 @@ fn engines_gateway_key() -> Option<&'static str> {
     #[cfg(not(feature = "engines"))]
     {
         None
+    }
+}
+
+/// `POST /api/engines/open`: the address the signed-in owner opens the engines' controls at, its key in it. What can
+/// open them can name a program for them to run, so it takes what defining a service does (`services.define`).
+async fn engines_open() -> axum::response::Response {
+    #[cfg(feature = "engines")]
+    let address = crate::engines::controls_address();
+    #[cfg(not(feature = "engines"))]
+    let address: Option<String> = None;
+    match address.or_else(engines_ui) {
+        Some(url) => Json(serde_json::json!({ "url": url })).into_response(),
+        None => (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": "The engines are not running." }))).into_response(),
     }
 }
 
@@ -2381,6 +2396,7 @@ pub async fn serve(
         .merge(crate::backup::routes::router(backup_data_dir))
         .merge(setup_routes)
         .route("/api/engines", axum::routing::get(engines_status))
+        .route("/api/engines/open", axum::routing::post(engines_open))
         .route("/api/engines/catalog", axum::routing::get(engines_catalog))
         .merge(companion_routes)
         .merge(link_routes)

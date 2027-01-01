@@ -1669,7 +1669,7 @@ const safeJobId = id => {
 };
 // Remote control ports need the key on media links too (an <img> sends no header).
 const keyed = jobs => { for (const j of jobs || []) { j.files = (j.files || []).map(fileUrl); j.preview = fileUrl(j.preview); } return jobs; };
-const key = (() => { try { const k = new URLSearchParams(location.search).get("key"); if (k) sessionStorage.setItem("studio-key", k); return sessionStorage.getItem("studio-key") || ""; } catch { return ""; } })();
+const key = (() => { try { const k = new URLSearchParams(location.search).get("key"); if (k) { sessionStorage.setItem("studio-key", k); const u = new URL(location.href); u.searchParams.delete("key"); history.replaceState(null, "", u); } return sessionStorage.getItem("studio-key") || ""; } catch { return ""; } })();
 // A list's rows kept from one render to the next: each item's markup is one element, known by the item's id, and an
 // element whose markup is what it was stays as it is, in its place. The page reads its state every 1.5 s, and a list
 // written whole each time made every picture in it a new element, loaded and drawn again: the pictures flickered,
@@ -1728,8 +1728,8 @@ function ask({title, text = "", input = null, buttons}) {
 let keyAsked = false;
 async function needKey() {
   if (keyAsked) return; keyAsked = true;
-  const r = await ask({title: "Enter the API key", text: "OAIY's engines here are reachable from other computers, so their controls need the gateway's API key.",
-    input: {type: "password", placeholder: "API key"}, buttons: [{label: "Unlock", value: "ok", kind: "go"}]});
+  const r = await ask({title: "Enter the key", text: "These controls need a key. On a server, open Engines from OAIY's dashboard, which brings it. Otherwise it is the gateway's API key.",
+    input: {type: "password", placeholder: "Key"}, buttons: [{label: "Unlock", value: "ok", kind: "go"}]});
   if (r?.text.trim()) { try { sessionStorage.setItem("studio-key", r.text.trim()); } catch {} location.reload(); }
   keyAsked = false;
 }

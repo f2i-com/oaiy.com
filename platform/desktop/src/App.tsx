@@ -1048,7 +1048,8 @@ export default function App() {
           <span>Settings</span>
         </button>
         {SERVER_PAGE && (
-          <button type="button" className="settings" aria-label="Sign out" title="Sign out" onClick={() => void signOut()}>
+          <button type="button" className="settings" aria-label="Sign out" title="Sign out"
+            onClick={() => void signOut().catch((e: unknown) => toast?.push({ kind: 'error', title: 'You are still signed in', body: e instanceof Error ? e.message : String(e) }))}>
             <LogOut size={18} />
             <span>Sign out</span>
           </button>

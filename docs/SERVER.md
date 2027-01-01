@@ -31,8 +31,10 @@ ssh -L 17972:127.0.0.1:17972 -L 7860:127.0.0.1:7860 -L 8080:127.0.0.1:8080 you@y
 | Page | Address |
 |---|---|
 | Dashboard | <http://dash.oaiy.localhost:17972> |
-| Engines: download and choose models | <http://127.0.0.1:7860> |
-| The models' API, as OpenAI's | `http://127.0.0.1:8080/v1` |
+| Engines: download and choose models | open it from the dashboard, which brings its key |
+| The models' API, as OpenAI's | `http://127.0.0.1:8080/v1`, with the key the dashboard shows under Engines |
+
+If your browser cannot find `dash.oaiy.localhost`, add `127.0.0.1 dash.oaiy.localhost` to your computer's hosts file.
 
 The Agent and the flow editor are not in the server's dashboard. Use them on [oaiy.com](https://oaiy.com/workspace.html) or
 in OAIY Desktop, which can pair with the server.
@@ -42,7 +44,7 @@ To serve the dashboard on a name of your own, put a proxy with HTTPS in front of
 
 ## Choose a model
 
-Open Engines, go to **Get models** and download one. Without a graphics card, pick a small one: a model of 1 to 4 billion
+In the dashboard open Engines, go to **Get models** and download one. Without a graphics card, pick a small one: a model of 1 to 4 billion
 parameters in a 4-bit GGUF file answers at a readable speed on an ordinary server processor. The engine tries several
 numbers of threads during a reply and keeps the fastest.
 
@@ -80,6 +82,11 @@ They are in `/etc/oaiy/oaiy.env`. After a change: `sudo systemctl restart oaiy-s
 | `OAIY_SERVER_BIND` | `lan` to listen on the network (tokens only, no dashboard) |
 
 [All of them](../platform/desktop/README.md#headless-server-oaiy-server).
+
+## Who can reach it
+
+Only this computer can. Another user of it needs a key for the engines, as your own browser does over SSH; programs that run as
+the user `oaiy` need none. On Windows, anyone signed in to the computer can open the engines' pages without one.
 
 ## When something is wrong
 

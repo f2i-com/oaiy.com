@@ -10,6 +10,17 @@
  * request waits for it here and is then sent once more.
  */
 
+/** What a request of the dashboard says beside the rest of its `init`, for a server's page. */
+export interface ServerInit extends RequestInit {
+  /**
+   * Whether the person is asked for the password where it takes one. Unsaid: for a change, and not for a read. A page that
+   * sends something by itself, every few seconds, says no: nobody is asked for a password they did nothing to be asked for.
+   */
+  asks?: boolean;
+  /** The caller's time limit: stopped while the person types, and begun again with what is sent after. */
+  clock?: { stop(): void; start(): AbortSignal };
+}
+
 /** Whether this build is the server's (set by vite.config.ts; the desktop's is not). */
 export const SERVER_PAGE: boolean = typeof __OAIY_SERVER_PAGE__ !== 'undefined' && __OAIY_SERVER_PAGE__;
 
@@ -92,9 +103,26 @@ export const makeOwner = async (code: string, password: string) => signedIn(awai
 /** A link from the server's console (`oaiy-server auth session-link`), which works once. */
 export const signInByLink = async (code: string) => signedIn(await ask('/api/auth/link', { code }));
 
+/** Sign out. It throws where the server did not: this browser is then still signed in, and the page says so. */
 export async function signOut(): Promise<void> {
-  await ask('/api/auth/logout', {}).catch(() => undefined);
+  const leave = () => ask('/api/auth/logout', {});
+  await leave().catch(async () => {
+    if (await sessionStands()) await leave();
+  });
+  gone();
+}
+
+/** Ask again for the value that goes with changes (a sign-in in another tab made a new one). Whether there is a session. */
+async function sessionStands(): Promise<boolean> {
+  const said = await ask('/api/auth/session');
+  csrf = said.csrf ?? '';
+  return said.authenticated === true;
+}
+
+/** The session is over: what waited for the password is not sent, now or after the next sign-in. */
+function gone(): void {
   csrf = '';
+  settle(false);
   become({ standing: 'signed-out' });
 }
 
@@ -132,19 +160,22 @@ async function codeOf(response: Response): Promise<string | undefined> {
 }
 
 /** `fetch` for a request to this page's own server: on its session, and sent again once the password was given again. */
-export async function serverFetch(url: string, init?: RequestInit): Promise<Response> {
-  const send = () => {
-    const headers = new Headers(init?.headers);
+export async function serverFetch(url: string, init: ServerInit = {}): Promise<Response> {
+  const { asks = !reads(init), clock, ...rest } = init;
+  const send = (signal = rest.signal) => {
+    const headers = new Headers(rest.headers);
     if (!reads(init)) headers.set('X-OAIY-CSRF', csrf);
-    return fetch(url, { ...init, headers, credentials: 'same-origin' });
+    return fetch(url, { ...rest, signal, headers, credentials: 'same-origin' });
   };
-  const response = await send();
+  let response = await send();
+  if (response.status === 403 && !reads(init) && (await codeOf(response)) === 'csrf' && (await sessionStands().catch(() => false))) {
+    response = await send();
+  }
   if (response.status === 401) {
-    csrf = '';
-    become({ standing: 'signed-out' });
-  } else if (response.status === 403 && !reads(init) && (await codeOf(response)) === 'elevation_required') {
-    // (only for what the person did: a page that looks something up by itself asks nobody for a password)
-    if (await askAgain()) return send();
+    gone();
+  } else if (response.status === 403 && asks && (await codeOf(response)) === 'elevation_required') {
+    clock?.stop();
+    if (await askAgain()) return send(clock?.start());
   }
   return response;
 }

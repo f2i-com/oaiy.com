@@ -326,17 +326,12 @@ fn start_with(data_dir: &Path, m: Mode) -> Result<String, String> {
 /// `embed::desktop_script`), and a page paired with the desktop that may read the engines (`GET /api/engines`, its
 /// `gatewayKey`: the Agent in a browser tab, or in the OAIY Agent app): the engines this desktop starts answer a page at
 /// one of this computer's own names only with it ([`host_pages`]). Made once per run from the system's randomness and
-/// never written down; empty when the system gave none (then no such page is answered).
+/// never written down (a server keeps its own: [`tell_users_apart`]); empty when the system gave none (then no such page
+/// is answered).
 pub fn gateway_key() -> &'static str {
-    static KEY: OnceLock<String> = OnceLock::new();
-    KEY.get_or_init(|| {
-        let mut bytes = [0u8; 32];
-        match getrandom::getrandom(&mut bytes) {
-            Ok(()) => bytes.iter().map(|b| format!("{b:02x}")).collect(),
-            Err(_) => String::new(),
-        }
-    })
+    GATEWAY_KEY.get_or_init(random_key)
 }
+static GATEWAY_KEY: OnceLock<String> = OnceLock::new();
 
 /// What the engines this desktop starts are told it vouches for (`oaiy_studio::HostPages`): its key, and the pages at
 /// this computer's loopback addresses it believes without one (`http::believed_loopback_page`: the Agent's own port
@@ -344,7 +339,48 @@ pub fn gateway_key() -> &'static str {
 /// debug build). A page at a name under `localhost` (the Agent's window in OAIY and the OAIY Agent app, on Windows) is
 /// never believed by its name: it carries the key, or is not answered.
 fn host_pages() -> oaiy_studio::HostPages {
-    oaiy_studio::HostPages { key: gateway_key().to_string(), serves: std::sync::Arc::new(crate::http::believed_loopback_page) }
+    oaiy_studio::HostPages { key: gateway_key().to_string(), serves: std::sync::Arc::new(crate::http::believed_loopback_page), control_key: CONTROL_KEY.get().cloned() }
+}
+
+/// The key of the engines' controls, on a server ([`tell_users_apart`]); none in the desktop app.
+static CONTROL_KEY: OnceLock<String> = OnceLock::new();
+
+/// For `oaiy-server`, before [`start`]: its computer may have other users, and the engines' controls run the programs
+/// their settings name. So programs of other users (a browser over SSH is one) are asked for a key: for the controls one
+/// of this run, which the signed-in owner's dashboard opens them with ([`controls_address`]); for the gateway one that
+/// is kept in the data folder, since it is typed into the programs that use the models.
+pub fn tell_users_apart(data_dir: &Path) -> Result<(), String> {
+    let _ = CONTROL_KEY.set(random_key());
+    let path = data_dir.join("engines").join("gateway-key");
+    crate::secret_file::create_private_dir(&data_dir.join("engines")).map_err(|e| format!("could not make the engines' folder: {e}"))?;
+    let kept = std::fs::read_to_string(&path).map(|k| k.trim().to_string()).ok().filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()));
+    let key = match kept {
+        Some(key) => key,
+        None => {
+            let key = random_key();
+            if !key.is_empty() {
+                crate::secret_file::write(&path, &key).map_err(|e| format!("could not keep the gateway's key: {e}"))?;
+            }
+            key
+        }
+    };
+    let _ = GATEWAY_KEY.set(key);
+    Ok(())
+}
+
+/// Where the signed-in owner opens the engines' controls, with the key they ask another user of this computer for.
+pub fn controls_address() -> Option<String> {
+    let url = ui_url().filter(|_| started_here())?;
+    Some(match CONTROL_KEY.get().filter(|k| !k.is_empty()) {
+        Some(key) => format!("{url}/?key={key}"),
+        None => url,
+    })
+}
+
+/// 64 hexadecimal digits of the system's randomness; empty when it gave none.
+fn random_key() -> String {
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes).map_or_else(|_| String::new(), |()| bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// The gateway's key, where the engines are this desktop's own (started here); none for engines found running, which

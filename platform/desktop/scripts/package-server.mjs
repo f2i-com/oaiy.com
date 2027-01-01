@@ -66,8 +66,8 @@ It makes the owner login, starts the server, and says how to open the engines' p
 Run it again from a newer download to update. To try it without installing anything, read on.
 ` : ''}
 The dashboard is on http://dash.oaiy.localhost:17972 (sign in with the password oaiy-server auth init makes).
-The AI engines start with the server: their pages are on http://127.0.0.1:7860 and their API on http://127.0.0.1:8080/v1,
-for this computer only. They use a graphics card through Vulkan where there is one, else the processor. OAIY_ENGINES=off
+The AI engines start with the server. Open their pages from the dashboard, under Engines; their API is on
+http://127.0.0.1:8080/v1, for this computer only, and another user of it needs the key shown there. They use a graphics card through Vulkan where there is one, else the processor. OAIY_ENGINES=off
 leaves them off. From another computer: ssh -L 17972:127.0.0.1:17972 -L 7860:127.0.0.1:7860 -L 8080:127.0.0.1:8080 <this computer>
 Set OAIY_SERVER_TOKEN to a private random credential (openssl rand -base64 32) before making API requests.
 Run ${path.basename(server)}. The default listener is loopback. OAIY_SERVER_BIND=lan needs an

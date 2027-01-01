@@ -32,6 +32,7 @@ mod llm;
 pub use llm::egpu::{available as egpu_available, Runtime as EgpuRuntime};
 // The media worker and the jobs it takes: pictures, speech, music, sound effects, 3D models.
 mod media;
+mod own_user;
 // Schema v5 API & inference plugin host (Desktop-verified and standalone Studio plugins).
 pub mod plugins;
 pub use plugins::{
@@ -126,6 +127,10 @@ pub struct HostPages {
     /// Whether the host serves the page at this origin itself now (or the person let it in by name), so that it is
     /// answered without the key. Given the origin as a browser writes it (lower case).
     pub serves: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    /// On a computer several people use (a server): what a program of another user of this computer gives for the
+    /// control port, which a browser over SSH is too. It gives `key`, or `gateway.api_key`, for the gateway. `None`: every
+    /// program on this computer is answered alike ([`own_user`]).
+    pub control_key: Option<String>,
 }
 
 /// How long a studio that stops waits for the eGPU's server to let the card go ([`Studio::shutdown`]): an ordinary quit
@@ -160,6 +165,13 @@ impl Studio {
         self.config.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
+    /// The keys the gateway takes: the one of its settings, and from another user of this computer the host's too.
+    fn gateway_keys(&self, stranger: bool) -> Vec<String> {
+        let set = self.config().get("gateway").map_or("", |g| str_or(g, "api_key", "")).to_string();
+        let hosts = self.host_pages.as_ref().filter(|_| stranger).map(|h| h.key.clone());
+        std::iter::once(set).chain(hosts).filter(|k| !k.is_empty()).collect()
+    }
+
     /// Whether a web page that `gateway.cors_origins` lets in is turned away because its host does not vouch for it
     /// ([`HostPages`]): its origin is one of this computer's own names, the host does not serve it, and the request does
     /// not carry the host's key.
@@ -168,6 +180,18 @@ impl Studio {
         let origin = origin.trim().trim_end_matches('/').to_ascii_lowercase();
         let keyed = !host.key.is_empty() && oaiy_engine::http::key_matches(authorization, &host.key);
         oaiy_engine::http::loopback_origin(&origin) && !(host.serves)(&origin) && !keyed
+    }
+
+    /// The key the control port asks a program of another user of this computer for, where the host wants one asked.
+    fn control_key(&self) -> Option<&str> {
+        self.host_pages.as_ref()?.control_key.as_deref()
+    }
+
+    /// Whether a connection is this computer's own: over loopback, and where others are to be told apart
+    /// ([`HostPages::control_key`]), made by this program's own user.
+    fn at_home(&self, stream: &std::net::TcpStream) -> bool {
+        let (Ok(peer), Ok(here)) = (stream.peer_addr(), stream.local_addr()) else { return false };
+        peer.ip().to_canonical().is_loopback() && (self.control_key().is_none() || own_user::made_it(peer, here))
     }
 
     /// Whether the studio has stopped for good ([`Studio::shutdown`]).
@@ -923,7 +947,7 @@ fn serve(listener: TcpListener, studio: Arc<Studio>, admin: bool) {
                 continue;
             };
             // (who is at the other end, for the control port: this computer's own clients connect over loopback)
-            let peer_loopback = stream.peer_addr().is_ok_and(|a| a.ip().to_canonical().is_loopback());
+            let at_home = studio.at_home(&stream);
             let studio = Arc::clone(&studio);
             let log = Arc::clone(&studio.log);
             // (a thread that cannot start drops its connection with it, rather than taking the accept loop down)
@@ -935,11 +959,11 @@ fn serve(listener: TcpListener, studio: Arc<Studio>, admin: bool) {
                         if studio.closed() {
                             return Some(oaiy_engine::http::Refusal { status: 503, body: util::error_json("the studio has stopped", "server_error", "stopped").to_json() });
                         }
-                        let refused = if admin { admin::gate(&studio, req, port, peer_loopback) } else { gateway_gate(&studio, req) };
+                        let refused = if admin { admin::gate(&studio, req, port, at_home) } else { gateway_gate(&studio, req, at_home) };
                         refused.or_else(|| (probe_only && !probe(req, admin)).then(|| oaiy_engine::http::Refusal { status: 503, body: busy() }))
                     },
                     |req, w| {
-                        let keep = if admin { admin::handle(&studio, req, w) } else { public(&studio, req, w) }?;
+                        let keep = if admin { admin::handle(&studio, req, w) } else { public(&studio, req, w, at_home) }?;
                         Ok(keep && !probe_only)
                     },
                 );
@@ -981,8 +1005,9 @@ fn gateway_host_ok(host: &str, gateway: &Json) -> bool {
 /// 127.0.0.1, whose page then reads the pictures, videos and songs made here as its own -- a page's request to its
 /// own site carries no `Origin` to refuse); with no key, a web page of an origin not in `gateway.cors_origins`; with a
 /// key, a request without it (but for the routes that answer without one: health, discovery, and a file link's
-/// `?key=`).
-fn gateway_gate(studio: &Studio, req: &oaiy_engine::http::Request) -> Option<oaiy_engine::http::Refusal> {
+/// `?key=`). A program of another user of this computer (`at_home` false, where the host tells them apart) is asked for
+/// a key whether the gateway has one or not: the gateway's, or the host's.
+fn gateway_gate(studio: &Studio, req: &oaiy_engine::http::Request, at_home: bool) -> Option<oaiy_engine::http::Refusal> {
     use oaiy_engine::http::{key_matches, same_secret, Refusal};
     let refuse = |status: u16, message: &str, kind: &str, code: &str| Some(Refusal { status, body: util::error_json(message, kind, code).to_json() });
     let cfg = studio.config();
@@ -996,11 +1021,13 @@ fn gateway_gate(studio: &Studio, req: &oaiy_engine::http::Request) -> Option<oai
     };
     let query_key_allowed = plugin_match.as_ref().is_some_and(|pm| pm.route.query_key_auth)
         || matches!(target.as_deref(), Some("files"));
-    let keyed = !key.is_empty()
-        && (key_matches(req.header("authorization"), &key)
+    let stranger = studio.control_key().is_some() && !at_home;
+    let keyed = studio.gateway_keys(stranger).iter().any(|key| {
+        key_matches(req.header("authorization"), key)
             || (query_key_allowed
                 && req.method == "GET"
-                && req.query("key").is_some_and(|k| same_secret(k.as_bytes(), key.as_bytes()))));
+                && req.query("key").is_some_and(|k| same_secret(k.as_bytes(), key.as_bytes())))
+    });
     if !keyed && oaiy_engine::http::listens_on_loopback(str_or(&gateway, "host", "127.0.0.1")) && req.header("host").is_some_and(|h| !gateway_host_ok(h, &gateway)) {
         return refuse(403, "this gateway answers to its loopback address only (localhost or 127.0.0.1): set gateway.public_url for a proxy in front of it, or send the API key", "permission_error", "forbidden_host");
     }
@@ -1009,7 +1036,7 @@ fn gateway_gate(studio: &Studio, req: &oaiy_engine::http::Request) -> Option<oai
     }
     // A web page the user happens to visit can reach 127.0.0.1 too. Without a key, browser requests (they carry
     // Origin) are served only to the origins listed in gateway.cors_origins; apps and scripts send no Origin.
-    if key.is_empty() {
+    if key.is_empty() && !stranger {
         if let Some(origin) = req.header("origin") {
             let own_origin = req.header("host").is_some_and(|h| {
                 format!("http://{h}").eq_ignore_ascii_case(origin)
@@ -1047,7 +1074,7 @@ fn gateway_gate(studio: &Studio, req: &oaiy_engine::http::Request) -> Option<oai
 }
 
 /// The gateway listener: the route table (its key and origins checked on the head first, by [`gateway_gate`]).
-fn public(studio: &Arc<Studio>, req: &oaiy_engine::http::Request, w: &mut std::net::TcpStream) -> std::io::Result<bool> {
+fn public(studio: &Arc<Studio>, req: &oaiy_engine::http::Request, w: &mut std::net::TcpStream, at_home: bool) -> std::io::Result<bool> {
     if req.method == "OPTIONS" {
         oaiy_engine::http::respond(w, 204, "text/plain", b"", true)?;
         return Ok(true);
@@ -1056,7 +1083,8 @@ fn public(studio: &Arc<Studio>, req: &oaiy_engine::http::Request, w: &mut std::n
     let gateway = cfg.get("gateway").cloned().unwrap_or(Json::Null);
     let routes = gateway.get("routes").and_then(Json::as_array).map(<[Json]>::to_vec).unwrap_or_default();
     let key = str_or(&gateway, "api_key", "").to_string();
-    let keyed = |req: &oaiy_engine::http::Request| key.is_empty() || oaiy_engine::http::key_matches(req.header("authorization"), &key);
+    let stranger = studio.control_key().is_some() && !at_home;
+    let keyed = |req: &oaiy_engine::http::Request| (key.is_empty() && !stranger) || studio.gateway_keys(stranger).iter().any(|key| oaiy_engine::http::key_matches(req.header("authorization"), key));
     // Discovery answers without the key too, saying only that one is needed.
     if req.method == "GET" && req.route() == "/.well-known/oaiy.json" {
         return gateway::json_reply(w, 200, &discovery::document(studio, &gateway::public_base(studio, req), keyed(req)));
@@ -1230,7 +1258,13 @@ fn running_at(args: &Args) -> Option<String> {
     let reply = oaiy_engine::http::fetch(&addr, "GET", "/api/state", &[], b"", Duration::from_secs(2)).ok()?;
     let body = reply.body(4 << 20).ok()?;
     let state = Json::parse(&body).ok()?;
-    (state.get("config_path").is_some()).then(|| format!("http://{addr}"))
+    // (this configuration's, and run by this user: another person's studio, or another OAIY's, is not this one, and a
+    // program that only says it is would be told everything this one is asked)
+    let theirs = std::path::absolute(state.get("config_path")?.as_str()?).ok()?;
+    let real = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let ours = std::path::absolute(&args.config).ok()?;
+    let own = std::net::ToSocketAddrs::to_socket_addrs(&addr).ok()?.any(own_user::listens);
+    (own && real(&theirs) == real(&ours)).then(|| format!("http://{addr}"))
 }
 
 /// Load the configuration, bind both listeners and start the supervisors.
@@ -1584,6 +1618,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A server's gateway: OAIY's own programs as before, another user of the computer with a key.
+    #[test]
+    fn a_servers_gateway_asks_another_user_for_a_key() {
+        let root = std::env::temp_dir().join(format!("oaiy-studio-gateway-user-{}", std::process::id()));
+        let req = |method: &str, path: &str, key: Option<&str>| {
+            let mut headers = vec![("Host".to_string(), "127.0.0.1:8080".to_string())];
+            headers.extend(key.map(|k| ("Authorization".to_string(), format!("Bearer {k}"))));
+            oaiy_engine::http::Request::new(method, path, headers, Vec::new())
+        };
+        let pages = |control_key: Option<&str>| HostPages { key: "host-key".into(), serves: Arc::new(|_: &str| false), control_key: control_key.map(str::to_string) };
+        let server = Studio::for_test(&root, config::default_json()).hosted_by(pages(Some("control-key")));
+        let status = |s: &Studio, r: oaiy_engine::http::Request, at_home: bool| gateway_gate(s, &r, at_home).map(|r| r.status);
+        for path in ["/v1/chat/completions", "/v1/images/generations"] {
+            assert_eq!(status(&server, req("POST", path, None), true), None, "{path}: OAIY's own");
+            assert_eq!(status(&server, req("POST", path, None), false), Some(401), "{path}");
+            assert_eq!(status(&server, req("POST", path, Some("host-key")), false), None, "{path}");
+        }
+        assert_eq!(status(&server, req("GET", "/files/images/a.png?key=host-key", None), false), None, "a picture's link");
+        assert_eq!(status(&server, req("GET", "/files/images/a.png", None), false), Some(401));
+        assert_eq!(status(&server, req("GET", "/health", None), false), None);
+        let desktop = Studio::for_test(&root, config::default_json()).hosted_by(pages(None));
+        assert_eq!(status(&desktop, req("POST", "/v1/chat/completions", None), false), None, "a desktop's answers this computer as before");
+    }
+
+    /// A second launch finds the studio of its own settings, and takes no other for it.
+    #[test]
+    fn only_the_studio_of_the_same_settings_is_found_running() {
+        let root = std::env::temp_dir().join(format!("oaiy-studio-same-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (mine, other) = (root.join("mine.json"), root.join("other.json"));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for path in [&mine, &other] {
+            std::fs::write(path, format!(r#"{{"ui":{{"host":"127.0.0.1","port":{port}}}}}"#)).unwrap();
+        }
+        let studio = Arc::new(Studio { config_path: mine.clone(), ..Studio::for_test(&root, config::default_json()) });
+        serve(listener, Arc::clone(&studio), true);
+        let find = |config: &std::path::Path| running_instance(&Args { config: config.to_path_buf(), open: None, ui_port: None, port: None, start_llm: false });
+        assert_eq!(find(&mine), Some(format!("http://127.0.0.1:{port}")));
+        assert_eq!(find(&other), None);
+        studio.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The gateway's head checks: a site's own name for this computer (DNS rebinding) is refused where it listens on
     /// loopback, unless the key comes with it; another site's page without a key; a missing key on a keyed route.
     #[test]
@@ -1591,7 +1669,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("oaiy-studio-gateway-gate-{}", std::process::id()));
         let studio = Studio::for_test(&root, config::default_json());
         let req = |method: &str, path: &str, h: &[(&str, &str)]| oaiy_engine::http::Request::new(method, path, h.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), Vec::new());
-        let status = |s: &Studio, r: &oaiy_engine::http::Request| gateway_gate(s, r).map(|r| r.status);
+        let status = |s: &Studio, r: &oaiy_engine::http::Request| gateway_gate(s, r, true).map(|r| r.status);
         assert_eq!(status(&studio, &req("GET", "/v1/videos", &[("Host", "evil.example:8080")])), Some(403), "rebinding");
         assert_eq!(status(&studio, &req("OPTIONS", "/v1/videos", &[("Host", "evil.example:8080")])), Some(403));
         for host in ["127.0.0.1:8080", "localhost:8080", "[::1]:8080", "host.docker.internal:8080"] {
@@ -1633,7 +1711,7 @@ mod tests {
     #[test]
     fn in_oaiy_desktop_a_page_at_one_of_this_computers_names_is_answered_with_the_desktops_key_alone() {
         let root = std::env::temp_dir().join(format!("oaiy-studio-host-pages-{}", std::process::id()));
-        let pages = HostPages { key: "k".repeat(64), serves: Arc::new(|origin: &str| origin == AGENT_HTTP_ORIGIN) };
+        let pages = HostPages { key: "k".repeat(64), serves: Arc::new(|origin: &str| origin == AGENT_HTTP_ORIGIN), control_key: None };
         // (the defaults, and the Agent's own port, which a Mac's and Linux's settings list)
         let mut listed = config::default_json();
         let mut g = listed.get("gateway").unwrap().clone();
@@ -1644,7 +1722,7 @@ mod tests {
         let hosted = Studio::for_test(&root, listed.clone()).hosted_by(pages.clone());
         let alone = Studio::for_test(&root, listed);
         let req = |method: &str, path: &str, h: &[(&str, &str)]| oaiy_engine::http::Request::new(method, path, h.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), Vec::new());
-        let status = |s: &Studio, r: &oaiy_engine::http::Request| gateway_gate(s, r).map(|r| r.status);
+        let status = |s: &Studio, r: &oaiy_engine::http::Request| gateway_gate(s, r, true).map(|r| r.status);
         let with_key = format!("Bearer {}", pages.key);
         let named = ["http://oaiy.localhost", "http://oaiyagent.localhost", "http://localhost:5317", "http://127.0.0.1:5317"];
         let routes = [("POST", "/v1/chat/completions"), ("GET", "/v1/models"), ("GET", "/v1/videos"), ("GET", "/files/images/a.png"), ("POST", "/files"), ("GET", "/v1/discovery"), ("GET", "/health")];
@@ -1664,7 +1742,7 @@ mod tests {
                 assert_eq!(status(&hosted, &req("OPTIONS", path, &[("Host", "127.0.0.1:8080"), ("Origin", origin)])), None);
             }
         }
-        let refusal = gateway_gate(&hosted, &req("POST", "/v1/chat/completions", &[("Host", "127.0.0.1:8080"), ("Origin", "http://oaiy.localhost")])).unwrap();
+        let refusal = gateway_gate(&hosted, &req("POST", "/v1/chat/completions", &[("Host", "127.0.0.1:8080"), ("Origin", "http://oaiy.localhost")]), true).unwrap();
         assert!(refusal.body.contains("origin_not_allowed") && !refusal.body.contains(&pages.key), "{}", refusal.body);
         // What the desktop serves itself (a Mac's and Linux's Agent, from its own port), the origins no page has by name,
         // and a program are answered as before.
@@ -1687,7 +1765,7 @@ mod tests {
         let keyed = Studio::for_test(&root, cfg).hosted_by(pages.clone());
         assert_eq!(status(&keyed, &req("POST", "/v1/chat/completions", &[("Host", "127.0.0.1:8080"), ("Origin", "http://oaiy.localhost"), ("Authorization", "Bearer sk-test")])), None);
         // A host that has no key to give answers no page at such a name.
-        let keyless = Studio::for_test(&root, config::default_json()).hosted_by(HostPages { key: String::new(), serves: Arc::new(|_: &str| false) });
+        let keyless = Studio::for_test(&root, config::default_json()).hosted_by(HostPages { key: String::new(), serves: Arc::new(|_: &str| false), control_key: None });
         for auth in ["Bearer ", "Bearer"] {
             assert_eq!(status(&keyless, &req("POST", "/v1/chat/completions", &[("Host", "127.0.0.1:8080"), ("Origin", "http://oaiy.localhost"), ("Authorization", auth)])), Some(403), "{auth:?}");
         }

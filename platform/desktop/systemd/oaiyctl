@@ -44,12 +44,17 @@ current_user=$(id -un)
 if [ "$current_user" != "$service_user" ]; then
   # Become the service user: run this script again as them. sudo resets the environment, so the settings
   # (none of them secret) go along.
-  if ! command -v sudo >/dev/null 2>&1; then
-    echo "oaiyctl: this must run as $service_user and there is no sudo here: su to $service_user first" >&2
+  # (root needs no sudo for it, and a small install has none)
+  if [ "$(id -u)" -eq 0 ] && command -v runuser >/dev/null 2>&1; then
+    become='runuser -u'
+  elif command -v sudo >/dev/null 2>&1; then
+    become='sudo -u'
+  else
+    echo "oaiyctl: this must run as $service_user and there is no sudo here: run it as root" >&2
     exit 1
   fi
   self=$(command -v -- "$0" 2>/dev/null || printf '%s' "$0")
-  exec sudo -u "$service_user" -- env -- \
+  exec $become "$service_user" -- env -- \
     "OAIYCTL_ENV_FILE=$env_file" "OAIYCTL_USER=$service_user" "OAIYCTL_SERVER=$server" \
     "OAIYCTL_UNIT=$unit" "OAIYCTL_PROC=$proc" \
     /bin/sh -- "$self" "$@"

@@ -8,6 +8,7 @@
 
 import { visibleText } from './visibleText';
 import { desktopLaunch } from './nativeLaunch';
+import { SERVER_PAGE, type ServerInit } from './serverPage';
 import { KEY_REFUSAL, WINDOW_KEY_ERROR, windowFetch } from './windowKey';
 
 /** The native bootstrap is validated once before any API client can run. */
@@ -53,20 +54,30 @@ export function statusOf(e: unknown): number | null {
 
 async function request<T>(
   path: string,
-  init?: RequestInit,
+  init?: ServerInit,
   /** How long to wait (ms): 15 s unless a call is known to take longer (a model's plan asks Hugging Face and the network). */
   waitMs = 15000,
 ): Promise<T> {
   // Bound every call so a wedged OAIY Desktop handler (TCP accepted but no response)
   // can't leave the promise pending forever and stack up under the 1.5-2s pollers.
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), waitMs);
+  let ac = new AbortController();
+  let timer = setTimeout(() => ac.abort(), waitMs);
+  const clock = {
+    stop: () => clearTimeout(timer),
+    start: () => {
+      ac = new AbortController();
+      const now = ac;
+      timer = setTimeout(() => now.abort(), waitMs);
+      return ac.signal;
+    },
+  };
   try {
     // (with this window's key, as every request to the API is: windowKey.ts)
     const resp = await windowFetch(`${API_BASE}${path}`, {
       headers: { 'Content-Type': 'application/json' },
       ...init,
       signal: ac.signal,
+      ...(SERVER_PAGE ? { clock } : {}),
     }).catch((e: unknown) => {
       // (the 15 s bound: said as what happened, not as the browser's "signal is aborted without reason")
       if (ac.signal.aborted) throw new ApiError(504, `OAIY did not answer within ${Math.round(waitMs / 1000)} seconds. It may be busy: try again in a moment.`);
@@ -221,6 +232,7 @@ export const services = {
   export: (id: string) =>
     request<ServiceTemplateInput>(
       `/api/services/${encodeURIComponent(id)}/export`,
+      { asks: true },
     ),
   delete: (id: string) =>
     request<void>(`/api/services/${encodeURIComponent(id)}`, {
@@ -2557,6 +2569,8 @@ export interface EnginesStatus {
   uiUrl?: string;
   /** Where the engines' gateway is: the port they have, which is not their configuration's where another program held it. */
   gatewayUrl?: string | null;
+  /** What a program of another user of a server's computer gives the gateway. */
+  gatewayKey?: string | null;
   llm?: { state: string | null; resident: string | null; models: string[] | null; loadSeconds: number | null };
   gpus?: Array<{ index: number; name: string; memory_used_mb: number; memory_total_mb: number }> | null;
 }
@@ -2654,6 +2668,8 @@ export interface EngineCatalog {
 
 export const engines = {
   status: () => request<EnginesStatus>('/api/engines'),
+  /** Where the engines' own page opens, its key in the address (a server's: it asks who opens it). */
+  open: () => request<{ url: string }>('/api/engines/open', { method: 'POST' }),
   /** The catalog and the models chosen in Engines. */
   catalog: () => request<EngineCatalog>('/api/engines/catalog'),
   downloads: () => request<{ running: boolean; downloads: EngineDownload[]; error?: string }>('/api/engines/downloads'),
@@ -2906,7 +2922,8 @@ export const network = {
   setSettings: (change: Partial<NetworkSettings>) =>
     request<NetworkStatus>('/api/network/settings', { method: 'PUT', body: JSON.stringify(change) }),
   /** The workers advertised on the LAN (a primary). */
-  discover: () => request<{ discovery: boolean; found: NetworkFound[] }>('/api/network/discover', { method: 'POST' }),
+  /** `asks`: the person pressed something for it. The page looks by itself too, every few seconds. */
+  discover: (asks = false) => request<{ discovery: boolean; found: NetworkFound[] }>('/api/network/discover', { method: 'POST', asks }),
   /** Ask a worker to pair, by its address or as found on the LAN: the code to compare with its screen. */
   startPairing: (target: { address?: string; nodeId?: string; bothWays?: boolean }) =>
     request<NetworkPairing>('/api/network/pairings/start', { method: 'POST', body: JSON.stringify(target) }),

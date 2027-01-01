@@ -665,6 +665,11 @@ fn start_engines(data_dir: &std::path::Path, models_dir: &std::path::Path, downl
                 keep: Arc::new(|_| Err("this server's token is OAIY_HF_TOKEN".into())),
             });
         }
+        if let Err(e) = engines::tell_users_apart(data_dir) {
+            // (they would answer every user of this computer, and run what one of them says)
+            log::error!("engines: not started: {e}");
+            return;
+        }
         let ready = engines::prepare_start(models_dir.to_path_buf());
         let data_dir = data_dir.to_path_buf();
         std::thread::spawn(move || {

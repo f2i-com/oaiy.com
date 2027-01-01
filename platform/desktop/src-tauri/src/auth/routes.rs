@@ -307,6 +307,7 @@ pub static ROUTES: &[Route] = &[
     scope(Verb::Delete, "/api/services/:id", "services.define"),
     scope(Verb::Post, "/api/services/:id/uninstall", "services.define"),
     scope(Verb::Get, "/api/services/:id/export", "services.define"),
+    scope(Verb::Post, "/api/engines/open", "services.define"),
     // models.read
     scope(Verb::Get, "/api/models", "models.read"),
     scope(Verb::Get, "/api/models/catalog", "models.read"),

@@ -60,13 +60,16 @@ pub fn allowed_host(host: &str, port: u16, configured: &str) -> bool {
 
 /// What the control port refuses on a request's head, before its body is read (`None`: served): a `Host` not of this
 /// listener, another origin's page, and -- reached other than by this computer's own loopback, where it listens beyond
-/// it -- a request without the gateway's key. `peer_loopback`: whether the connection came over loopback.
+/// it -- a request without the gateway's key. `at_home`: whether the connection is this computer's own, over loopback.
 ///
 /// This computer's own clients (the app window, a second launch looking for this one) connect over loopback and name
 /// loopback as their `Host`, and are let through without the key, as on a local bind. Over loopback alone is not
 /// enough: a page of a site whose name its DNS points at this computer (DNS rebinding) connects over loopback too,
 /// names its own site, and is its own origin; listening on every interface, any `Host` passes the name check.
-pub fn gate(studio: &Studio, req: &Request, port: u16, peer_loopback: bool) -> Option<Refusal> {
+///
+/// Where the host tells this computer's users apart (`HostPages::control_key`: on a server) `at_home` is false for a
+/// program of another user, and that key, not the gateway's, opens the controls: what they say is run as this user.
+pub fn gate(studio: &Studio, req: &Request, port: u16, at_home: bool) -> Option<Refusal> {
     let refuse = |status: u16, message: &str| Some(Refusal { status, body: error_json(message, "invalid_request_error", "invalid_request").to_json() });
     let cfg = studio.config();
     let ui_host = cfg.get("ui").map_or("127.0.0.1", |u| str_or(u, "host", "127.0.0.1")).to_string();
@@ -83,8 +86,8 @@ pub fn gate(studio: &Studio, req: &Request, port: u16, peer_loopback: bool) -> O
     // Reached from another machine (or by another name): the gateway key guards the controls too.
     // Never gate this on live `ui.host` alone, because switching `ui.host` back to loopback before
     // restart still leaves the socket bound on all interfaces.
-    let local = peer_loopback && host.is_some_and(oaiy_engine::http::loopback_name);
-    let key = cfg.get("gateway").map_or("", |g| str_or(g, "api_key", "")).to_string();
+    let local = at_home && host.is_some_and(oaiy_engine::http::loopback_name);
+    let key = studio.control_key().map_or_else(|| cfg.get("gateway").map_or("", |g| str_or(g, "api_key", "")), |k| k).to_string();
     let route = req.route();
     let font = FONTS.iter().any(|(path, _)| *path == route);
     if !local && route != "/" && !font {
@@ -94,7 +97,7 @@ pub fn gate(studio: &Studio, req: &Request, port: u16, peer_loopback: bool) -> O
         let given = req.query("key");
         let keyed = oaiy_engine::http::key_matches(req.header("authorization"), &key) || given.is_some_and(|g| oaiy_engine::http::same_secret(g.as_bytes(), key.as_bytes()));
         if !keyed {
-            return refuse(401, "this control port needs the gateway API key");
+            return refuse(401, if studio.control_key().is_some() { "these controls need a key: open Engines from OAIY's dashboard" } else { "this control port needs the gateway API key" });
         }
     }
     // Reject changes to executable plugins before reading an upload. Listing,
@@ -118,7 +121,7 @@ pub fn handle(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream) -> io::Res
     let cfg = studio.config();
     // (a client other than this computer's own, as [`gate`] tells them: one that did not connect
     // over loopback naming loopback, independent of live `ui.host` edits awaiting restart)
-    let local = w.peer_addr().is_ok_and(|a| a.ip().to_canonical().is_loopback()) && req.header("host").is_some_and(oaiy_engine::http::loopback_name);
+    let local = studio.at_home(w) && req.header("host").is_some_and(oaiy_engine::http::loopback_name);
     let remote = !local;
     let route = req.route().to_string();
     let font = FONTS.iter().find(|(path, _)| *path == route).map(|(_, bytes)| *bytes);
@@ -892,13 +895,40 @@ mod tests {
         assert!(!allowed_host("192.168.1.20:9999", 7860, "0.0.0.0"));
     }
 
+    /// On a server the controls open to OAIY's own user, and to another user of the computer (a browser over SSH is one)
+    /// with the key its host gives, which is not the gateway's: what the controls name is run as this user.
+    #[test]
+    fn another_user_of_a_server_needs_the_hosts_key() {
+        let root = std::env::temp_dir().join(format!("oaiy-studio-other-user-{}", std::process::id()));
+        let cfg = Json::parse(br#"{"gateway":{"api_key":"gateway-key"}}"#).unwrap();
+        let server = Studio::for_test(&root, cfg.clone()).hosted_by(crate::HostPages {
+            key: "host-key".into(), serves: Arc::new(|_| false), control_key: Some("control-key".into()),
+        });
+        let status = |studio: &Studio, method: &str, path: &str, key: Option<&str>, at_home: bool| {
+            let mut headers = vec![("Host".to_string(), "127.0.0.1:7860".to_string())];
+            headers.extend(key.map(|k| ("Authorization".to_string(), format!("Bearer {k}"))));
+            gate(studio, &Request::new(method, path, headers, Vec::new()), 7860, at_home).map(|r| r.status)
+        };
+        for (method, path) in [("POST", "/api/config"), ("POST", "/api/llm/start"), ("GET", "/api/state")] {
+            assert_eq!(status(&server, method, path, None, true), None, "{path}: OAIY's own");
+            for key in [None, Some("gateway-key"), Some("host-key"), Some("")] {
+                assert_eq!(status(&server, method, path, key, false), Some(401), "{path} {key:?}");
+            }
+            assert_eq!(status(&server, method, path, Some("control-key"), false), None, "{path}");
+        }
+        assert_eq!(status(&server, "GET", "/", None, false), None, "the page itself, which then asks for the key");
+        assert_eq!(gate(&server, &Request::new("GET", "/api/state?key=control-key", vec![("Host".into(), "127.0.0.1:7860".into())], Vec::new()), 7860, false).map(|r| r.status), None);
+        let empty = Studio::for_test(&root, cfg).hosted_by(crate::HostPages { key: String::new(), serves: Arc::new(|_| false), control_key: Some(String::new()) });
+        assert_eq!(status(&empty, "GET", "/api/state", Some(""), false), Some(403), "no key could be made: nobody else");
+    }
+
     #[test]
     fn executable_plugins_are_managed_only_by_a_local_standalone_studio() {
         let root = std::env::temp_dir().join(format!("oaiy-plugin-gate-{}", std::process::id()));
         let cfg = Json::parse(br#"{"ui":{"host":"0.0.0.0"},"gateway":{"api_key":"test-key"}}"#).unwrap();
         let standalone = Studio::for_test(&root, cfg.clone());
         let hosted = Studio::for_test(&root, cfg).hosted_by(crate::HostPages {
-            key: String::new(), serves: Arc::new(|_| false),
+            key: String::new(), serves: Arc::new(|_| false), control_key: None,
         });
         let status = |studio: &Studio, method: &str, path: &str, local: bool| {
             let host = if local { "localhost:7860" } else { "192.168.1.20:7860" };

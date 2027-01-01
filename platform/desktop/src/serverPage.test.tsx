@@ -54,9 +54,10 @@ beforeEach(() => {
   };
 });
 afterEach(async () => {
+  answers = { '/api/auth/logout': [200, {}] };
   await act(async () => root.unmount());
   host.remove();
-  await signOut();
+  await signOut().catch(() => undefined);
   vi.unstubAllGlobals();
   window.history.replaceState(null, '', '/');
 });
@@ -143,4 +144,67 @@ test('a session that has ended shows the sign-in again', async () => {
   answers['/api/x'] = [401, wrong('session_expired', 'Sign in again.')];
   await act(async () => void (await serverFetch('/api/x')));
   expect(host.querySelector('h1')?.textContent).toBe('Sign in to OAIY');
+});
+
+test('a slow typist’s change is sent, and its time limit starts again with it', async () => {
+  await signedIn();
+  answers['/api/keys'] = [[403, wrong('elevation_required', 'Enter your password.')], [200, { done: true }]];
+  answers['/api/auth/elevate'] = [200, {}];
+  const late = new AbortController();
+  const clock = { stop: vi.fn(), start: vi.fn(() => new AbortController().signal) };
+  const sent = serverFetch('/api/keys', { method: 'POST', body: '{}', signal: late.signal, clock });
+  await settle();
+  expect(clock.stop).toHaveBeenCalledTimes(1);
+  await type('Password', 'mine');
+  await press('Continue');
+  expect((await sent).status).toBe(200);
+  expect(clock.start).toHaveBeenCalledTimes(1);
+});
+
+test('what a page sends by itself asks nobody, and a read that says so does', async () => {
+  await signedIn();
+  answers['/api/look'] = [403, wrong('elevation_required', 'Enter your password.')];
+  expect((await serverFetch('/api/look', { method: 'POST', asks: false })).status).toBe(403);
+  await settle();
+  expect(dialogs()).toBe(0);
+  const read = serverFetch('/api/look', { asks: true });
+  await settle();
+  expect(dialogs()).toBe(1);
+  await press('Cancel');
+  expect((await read).status).toBe(403);
+});
+
+test('a sign-in in another tab does not stop this one’s changes or its sign-out', async () => {
+  await signedIn();
+  answers['/api/auth/session'] = [200, { authenticated: true, csrf: 'newer' }];
+  answers['/api/x'] = [[403, wrong('csrf', 'no')], [200, {}]];
+  expect((await serverFetch('/api/x', { method: 'POST' })).status).toBe(200);
+  expect(last('/api/x')?.headers.get('X-OAIY-CSRF')).toBe('newer');
+  answers['/api/auth/logout'] = [[403, wrong('csrf', 'no')], [200, {}]];
+  await act(() => signOut());
+  expect(asked.filter((a) => a.path === '/api/auth/logout')).toHaveLength(2);
+  expect(host.querySelector('h1')?.textContent).toBe('Sign in to OAIY');
+});
+
+test('a sign-out the server did not do is not shown as one', async () => {
+  await signedIn();
+  answers['/api/auth/logout'] = [500, wrong('internal', 'It went wrong.')];
+  await expect(signOut()).rejects.toThrow('It went wrong.');
+  await settle();
+  expect(host.textContent).toBe('the dashboard');
+});
+
+test('what waited for the password is not sent after the session has ended', async () => {
+  await signedIn();
+  answers['/api/keys'] = [403, wrong('elevation_required', 'Enter your password.')];
+  const waiting = serverFetch('/api/keys', { method: 'POST' });
+  await settle();
+  answers['/api/x'] = [401, wrong('session_expired', 'Sign in again.')];
+  await act(async () => void (await serverFetch('/api/x')));
+  expect((await waiting).status).toBe(403);
+  expect(asked.filter((a) => a.path === '/api/keys')).toHaveLength(1);
+  answers['/api/auth/login'] = [200, { authenticated: true, csrf: 'c' }];
+  await type('Password', 'mine');
+  await press('Sign in');
+  expect(host.textContent).toBe('the dashboard');
 });

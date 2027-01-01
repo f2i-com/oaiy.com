@@ -3,6 +3,7 @@ import { AudioLines, Bot, Check, Copy, Unlock, Laptop, Link2, Loader2, Pin, PinO
 import { useVisiblePoll } from './useVisiblePoll';
 import { ask } from './ask';
 import {
+  ApiError,
   isNotFound,
   network,
   type NetworkDefault,
@@ -109,6 +110,7 @@ export default function NetworkPanel({ onNavigate }: { onNavigate?: (view: 'flow
 
   // (each read numbered: one answered after a newer one began, or after a change was saved, is not shown)
   const reads = useRef(0);
+  const [notLooking, setNotLooking] = useState(false);
   const refresh = useCallback(async () => {
     const seq = ++reads.current;
     try {
@@ -125,12 +127,14 @@ export default function NetworkPanel({ onNavigate }: { onNavigate?: (view: 'flow
       const [n, r, f] = await Promise.all([
         network.nodes(),
         s.lends ? network.requests() : Promise.resolve({ requests: [] }),
-        s.uses ? network.discover() : Promise.resolve({ discovery: false, found: [] }),
+        // (on a server, looking takes the password given in the last ten minutes: then only when the person asks)
+        s.uses ? network.discover().catch((e: unknown) => { if (e instanceof ApiError && e.status === 403) return null; throw e; }) : { found: [] },
       ]);
       if (seq !== reads.current) return;
+      setNotLooking(f === null);
       setNodes(n.nodes);
       setRequests(r.requests);
-      setFound(f.found);
+      setFound(f?.found ?? []);
     } catch (e) {
       if (seq !== reads.current) return;
       setError(e instanceof Error ? e.message : String(e));
@@ -218,7 +222,14 @@ export default function NetworkPanel({ onNavigate }: { onNavigate?: (view: 'flow
           }}
         />
       )}
-      {status.uses && <FindWorkers found={found} discovery={status.discovery} inProgress={status.pairings} lends={status.lends} onPaired={refresh} />}
+      {status.uses && notLooking && (
+        <p>
+          <button type="button" className="btn btn-secondary" onClick={() => void network.discover(true).then(refresh, (e: unknown) => setActionError(e instanceof Error ? e.message : String(e)))}>
+            Look for computers on this network
+          </button>
+        </p>
+      )}
+      {status.uses && <FindWorkers found={found} discovery={status.discovery && !notLooking} inProgress={status.pairings} lends={status.lends} onPaired={refresh} />}
       {(status.uses || status.lends) && (
         <PairedComputers
           nodes={nodes}
