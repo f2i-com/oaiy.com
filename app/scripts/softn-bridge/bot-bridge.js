@@ -149,7 +149,10 @@
       }
     };
   }
-  /** Once the backend has answered all it was asked, and is asked nothing more for a moment, or `most` ms are over. */
+  /**
+   * Once the backend has answered all it was asked, and is asked nothing more for a moment, or `most` ms are over: then
+   * what it still owes the page, in words ('' otherwise).
+   */
   const backendAnswered = async (most) => {
     const until = performance.now() + most;
     const first = [...backend.waiting.keys()];
@@ -158,18 +161,16 @@
       // (the runtime gives a request up after 30 s, and says nothing of it here)
       for (const [id, request] of backend.waiting) if (performance.now() - request.at > 30_000) backend.waiting.delete(id);
       // (a page that asks again and again, for news, is never quiet: a dozen answers are enough)
-      if (backend.answered - before >= 12 && !first.some((id) => backend.waiting.has(id))) return;
+      if (backend.answered - before >= 12 && !first.some((id) => backend.waiting.has(id))) return '';
       // (a page asks its first question a moment after the backend is ready)
-      if (backend.ready && !backend.waiting.size && performance.now() - backend.changed > (backend.asked ? 100 : 400)) return;
+      if (backend.ready && !backend.waiting.size && performance.now() - backend.changed > (backend.asked ? 100 : 400)) return '';
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
-  };
-
-  /** What the backend still owes the page once that wait is over, or ''. */
-  const unanswered = () => {
     if (!backend.started) return '';
     if (!backend.ready) return 'has not started yet';
-    const asked = [...new Set([...backend.waiting.values()].map((request) => `${request.method} ${request.path}`))];
+    // (what was asked only just now is not late: a page that asks again and again always has such a one)
+    const late = [...backend.waiting.values()].filter((request) => performance.now() - request.at > Math.min(most / 2, 1000));
+    const asked = [...new Set(late.map((request) => `${request.method} ${request.path}`))];
     return asked.length ? `has not answered ${asked.slice(0, 4).join(', ')}${asked.length > 4 ? ` and ${asked.length - 4} more` : ''} yet` : '';
   };
 
@@ -937,17 +938,16 @@
           // (what the page shows of an action follows its backend's answer)
           if (backend.asked === asked && !backend.waiting.size) continue;
           const from = performance.now();
-          await backendAnswered(patience);
+          const unanswered = await backendAnswered(patience);
           patience -= performance.now() - from;
           await settle();
-          if (unanswered()) done[done.length - 1] += `, but the app's backend ${unanswered()}: the page is as it was before that`;
+          if (unanswered) done[done.length - 1] += `, but the app's backend ${unanswered}: the page is as it was before that`;
         }
         if (actions.length > MOST_ACTIONS) done.push(`the other ${actions.length - MOST_ACTIONS} actions were not run (${MOST_ACTIONS} a call at most; "times" repeats one)`);
         result = { ok: true, done, page: describe() };
       } else if (data.type === 'bot:backend') {
         for (let i = 0; i < 40 && !backend.started; i++) await new Promise((resolve) => setTimeout(resolve, 25));
-        await backendAnswered(8000);
-        result = { ok: true, page: '', unanswered: unanswered() };
+        result = { ok: true, page: '', unanswered: await backendAnswered(8000) };
       } else if (data.type === 'bot:screenshot') {
         result = { ok: true, page: '', shot: await shoot(data.fullPage === true) };
       } else {

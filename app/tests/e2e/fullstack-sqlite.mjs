@@ -461,10 +461,11 @@ document.querySelector('p').textContent = say.join(' | ');`,
     expect((await broken(php)).includes('rendered without reported errors'), 'the mended app is not clean');
 
     await notesApp('apps/asks', 'php', 'backend/index.php', "<?php echo '1';");
-    await page.evaluate(() => window.harness.write('apps/asks/app.js', "let n = 0; const ask = async () => { await (await fetch('/api/n')).text(); document.querySelector('p').textContent = 'asked ' + ++n; setTimeout(ask, 10); }; ask();"));
+    await page.evaluate(() => window.harness.write('apps/asks/app.js', "let n = 0; const ask = async () => { await (await fetch('/api/n')).text(); document.querySelector('p').textContent = 'asked ' + ++n; void ask(); }; for (let i = 0; i < 4; i++) ask();"));
     const from = Date.now();
     const checked = await tool('softn_check', { app: 'apps/asks' });
     expect(checked.content.includes('rendered without reported errors') && Date.now() - from < 6000, `${Date.now() - from} ms:\n${checked.content}`);
+    // (one of its questions is always open: it was asked only just now, and is not one the backend leaves unanswered)
     expect(!checked.content.includes("The app's backend has not"), checked.content);
   });
 
