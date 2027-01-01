@@ -87,11 +87,7 @@ async fn change(hub: VoiceHub, ask: Vec<String>, hears: Option<Hears>) -> Result
         return Err("Wait for the call to finish before changing the speech engines.".into());
     }
     let registry = hub.inner.engines.registry().ok_or("OAIY Voice is not on this computer")?;
-    if let Some(hears) = hears {
-        lightweight::set_hears(hears)?;
-    }
-    let ask: Vec<&str> = ask.iter().map(String::as_str).collect();
-    let engines = run(&registry, &ask).await?;
+    let engines = made(&registry, &ask, hears).await?;
     let applied = live_call_count() == 0;
     if applied {
         // (what changed is in place by now, whether or not the service comes back with it)
@@ -99,6 +95,17 @@ async fn change(hub: VoiceHub, ask: Vec<String>, hears: Option<Hears>) -> Result
         again.map_err(|e| format!("The change is made, but OAIY Voice did not start again: {e}"))?;
     }
     Ok(shown(engines, Some(applied)))
+}
+
+/// ...done by the speech service's program. Who hears callers is kept once that has gone well: what was answered with an
+/// error is not in place when OAIY Voice starts the next time.
+async fn made(registry: &RegistryHandle, ask: &[String], hears: Option<Hears>) -> Result<Value, String> {
+    let ask: Vec<&str> = ask.iter().map(String::as_str).collect();
+    let engines = run(registry, &ask).await?;
+    if let Some(hears) = hears {
+        lightweight::set_hears(hears)?;
+    }
+    Ok(engines)
 }
 
 fn shown(engines: Value, applied: Option<bool>) -> Value {
@@ -164,4 +171,23 @@ pub async fn restore(State(hub): State<VoiceHub>, Path(kind): Path<String>) -> R
         return voice_error(StatusCode::NOT_FOUND, "speech_engines", format!("no speech engine called {kind:?}"));
     }
     changed(hub, vec!["--restore".into(), kind], None).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The page is told that the change was not made, so it is not: not after the next start either.
+    #[tokio::test]
+    async fn who_hears_stays_who_it_was_where_the_engines_cannot_be_looked_at() {
+        crate::voice::voices::init(&crate::test_dirs::process_path("oaiy-network-voices"));
+        let data = std::env::temp_dir().join(format!("oaiy-speech-engines-{}", uuid::Uuid::new_v4()));
+        let registry = crate::services::registry::Registry::init(data.clone(), data.join("models"), Vec::new()).unwrap();
+        let registry = std::sync::Arc::new(std::sync::Mutex::new(registry));
+        assert_eq!(lightweight::hears(), Hears::TinyAsr);
+        let refused = made(&registry, &["--versions".into()], Some(Hears::Stt)).await.unwrap_err();
+        assert!(refused.contains("Choose a lightweight engine"), "{refused}");
+        assert_eq!(lightweight::hears(), Hears::TinyAsr);
+        std::fs::remove_dir_all(data).unwrap();
+    }
 }
