@@ -30,9 +30,9 @@ import { downloadReleaseFile } from './release-download.mjs';
 import { DEFAULT_LOCK_PATH, embedSoftnExtensions, extensionsCurrent, removeEmbeddedExtensions } from './fetch-softn-extensions.mjs';
 import { unzipSync } from 'fflate';
 
-const RELEASE = 'v0.0.71';
+const RELEASE = 'v0.0.72';
 const ZIP = `softn-formlogic-runtime-${RELEASE}.zip`;
-const ZIP_SHA256 = process.env.SOFTN_ZIP_SHA256 || '2d04c87d7b907b779029e292d3852ab928abf76b9d9dad297d528a4633d46b95';
+const ZIP_SHA256 = process.env.SOFTN_ZIP_SHA256 || 'd96307c61adca8782562bcb175a3b6706ba5507da8980323465a8f0bc55b1661';
 const PREFIX = 'hosted-runtime/';
 const CORE_ONLY = process.argv.includes('--core-only') || process.env.SOFTN_CORE_ONLY === '1';
 const LOCK_PATH = process.env.SOFTN_EXTENSIONS_LOCK || DEFAULT_LOCK_PATH;
