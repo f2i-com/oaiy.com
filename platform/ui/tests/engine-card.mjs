@@ -1,6 +1,6 @@
 // Run with node platform/ui/tests/engine-card.mjs. What the embedded Engines
-// page's "Language model" card says and offers while changed settings
-// wait for a reply, without opening ports or starting an engine.
+// page's "Language model" card says and offers while the model is stopped for a
+// job or has settings waiting, without opening ports or starting an engine.
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -8,9 +8,9 @@ import fs from 'node:fs';
 const read = file => fs.readFileSync(new URL('../../../crates/oaiy-studio/src/' + file, import.meta.url), 'utf8');
 const cfg = JSON.parse(/pub const DEFAULT: &str = r#"([\s\S]*?)"#;/.exec(read('config.rs'))[1]);
 cfg.llm.models.push({ name: 'phone', path: '/models/phone.gguf', enabled: true });
-const stopped = { state: 'stopped', models: ['phone'], resident: null, paused_for_media: false, restart_waits: false };
+const stopped = { state: 'stopped', models: ['phone'], resident: null, paused_for_media: false, paused_for: null, restart_waits: false };
 const ready = { ...stopped, state: 'ready', resident: 'phone', runs_on: 'WebGPU', load_seconds: 1, idle_seconds: 0 };
-const state = { llm: stopped, gateway_url: 'http://studio.test', media: { jobs: [] }, egpu: {}, plugins: [] };
+const state = { llm: stopped, gateway_url: 'http://studio.test', media: { jobs: [] }, egpu: {}, plugins: [{ id: 'avatar', name: 'Avatar', state: 'running', models: [] }] };
 
 const browser = await chromium.launch();
 try {
@@ -43,6 +43,12 @@ try {
   };
   let card = await shown(stopped);
   assert.deepEqual([card.tag, card.buttons], ['Loads on use', ['start']]);
+  card = await shown({ ...stopped, paused_for_media: true });
+  assert.deepEqual([card.tag, card.buttons], ['Paused', ['stop']], 'no Start beside a media job');
+  assert.match(card.said, /Paused while a media job uses its GPU/);
+  card = await shown({ ...stopped, paused_for: 'avatar' });
+  assert.deepEqual([card.tag, card.buttons], ['Paused', ['start', 'stop']]);
+  assert.match(card.said, /the plugin Avatar uses its GPU/);
   card = await shown(ready);
   assert.doesNotMatch(card.said, /settings were changed/);
   card = await shown({ ...ready, restart_waits: true });

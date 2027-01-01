@@ -542,6 +542,8 @@ fn plugin_llm_proxy(
         body = std::borrow::Cow::Owned(rewritten);
     }
     let needs_gpu = target.inference.gpu.needs_lease && target.inference.gpu.device_policy != "coexist";
+    // (at work from before the language model is stopped for it: it comes back once the plugin is not)
+    let _working = needs_gpu.then(|| studio.plugins.work(&target.plugin_id));
     let _lease = if needs_gpu {
         let lease = match studio.media.chat_lease(true, CHAT_WAIT) {
             Ok(l) => l,
@@ -552,7 +554,7 @@ fn plugin_llm_proxy(
             && studio.llm.is_running()
             && !crate::media::pinned(cfg)
         {
-            studio.llm.stop();
+            studio.llm.pause_for_plugin(&target.plugin_id);
         }
         Some(lease)
     } else {

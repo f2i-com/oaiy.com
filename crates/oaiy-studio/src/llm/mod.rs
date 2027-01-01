@@ -65,6 +65,8 @@ struct Inner {
     paused: bool,
     /// The model media stopped, which is the one to bring back: not always the default one (a call's, a chat's).
     comes_back: Option<String>,
+    /// The plugin it was stopped for, where it was not a media job: it comes back once that one has done with the GPU.
+    paused_for: Option<String>,
     /// Asked to start while a media job had its GPU ([`Llm::start_after_media`]): it does after it, also where
     /// `media.resume_llm` has media bring back nothing of its own.
     start_asked: bool,
@@ -472,6 +474,7 @@ impl Llm {
                 ready_after: None,
                 paused: false,
                 comes_back: None,
+                paused_for: None,
                 start_asked: false,
                 last_used: Instant::now(),
                 last_asked: None,
@@ -565,8 +568,21 @@ impl Llm {
         self.lock().last_used.elapsed()
     }
 
+    /// Stopped for a media job or a plugin, and to be brought back.
     pub fn paused(&self) -> bool {
         self.lock().paused
+    }
+
+    /// [`Llm::paused`] for a media job, which brings it back.
+    pub fn paused_for_media(&self) -> bool {
+        let g = self.lock();
+        g.paused && g.paused_for.is_none()
+    }
+
+    /// The plugin it was stopped for, and waits for.
+    pub fn paused_for(&self) -> Option<String> {
+        let g = self.lock();
+        g.paused_for.clone().filter(|_| g.paused)
     }
 
     /// Whether it was asked to start while a media job had its GPU ([`Llm::start_after_media`]).
@@ -576,28 +592,38 @@ impl Llm {
 
     /// (which model comes back is forgotten with it: the default one does, unless `pause_for_media` says otherwise)
     pub fn set_paused(&self, paused: bool) {
-        Self::pause(&mut self.lock(), paused, None);
+        Self::pause(&mut self.lock(), paused, None, None);
     }
 
-    fn pause(g: &mut Inner, paused: bool, comes_back: Option<String>) {
+    fn pause(g: &mut Inner, paused: bool, comes_back: Option<String>, paused_for: Option<String>) {
         g.paused = paused;
         g.comes_back = comes_back;
+        g.paused_for = paused_for;
         g.start_asked = false;
     }
 
     /// Stopped for a media job on its GPU, to be brought back by [`Llm::start_again`] with the model it holds now.
     pub fn pause_for_media(&self) {
+        self.stop_to_return(None);
+    }
+
+    /// Stopped for `plugin`, which needs its GPU, to be brought back the same way once that one has done with it.
+    pub fn pause_for_plugin(&self, plugin: &str) {
+        self.stop_to_return(Some(plugin.to_string()));
+    }
+
+    fn stop_to_return(&self, plugin: Option<String>) {
         // (another default chosen in settings that wait to be taken is the one that comes back)
         let held = self.resident().filter(|_| self.lock().change.as_ref().is_none_or(|c| c.same_default));
         self.stop();
-        Self::pause(&mut self.lock(), true, held);
+        Self::pause(&mut self.lock(), true, held, plugin);
     }
 
     /// Left to media, whose job has the GPU it would load on: started once the queue is empty, with `held` or the
     /// default model.
     pub fn start_after_media(&self, held: Option<String>) {
         let mut g = self.lock();
-        Self::pause(&mut g, true, held);
+        Self::pause(&mut g, true, held, None);
         g.start_asked = true;
     }
 
@@ -758,7 +784,7 @@ impl Llm {
         g.last_used = Instant::now();
         g.last_asked = None;
         // (it runs again, whatever started it: nothing is left to bring back)
-        Self::pause(&mut g, false, None);
+        Self::pause(&mut g, false, None, None);
         drop(g);
         self.changed.notify_all();
         let this = Arc::clone(self);
@@ -847,6 +873,13 @@ impl Llm {
         let child = Self::halt(&mut self.lock());
         self.changed.notify_all();
         self.end(child);
+    }
+
+    /// Stopped by a person: a media job or a plugin that had stopped it does not bring it back either. The next request
+    /// loads it.
+    pub fn stop_by_hand(&self) {
+        self.stop();
+        self.set_paused(false);
     }
 
     fn answering(g: &Inner) -> bool {
@@ -1057,7 +1090,9 @@ impl Llm {
             ("error", g.error.as_ref().map_or(Json::Null, Json::str)),
             ("models", Json::Arr(g.models.iter().map(Json::str).collect())),
             ("resident", g.resident.as_ref().filter(|_| matches!(g.state, State::Starting | State::Ready)).map_or(Json::Null, Json::str)),
-            ("paused_for_media", Json::Bool(g.paused)),
+            ("paused_for_media", Json::Bool(g.paused && g.paused_for.is_none())),
+            // the plugin it was stopped for, and comes back after
+            ("paused_for", g.paused_for.as_ref().filter(|_| g.paused).map_or(Json::Null, Json::str)),
             // settings were changed that it starts again with once it has answered
             ("restart_waits", Json::Bool(g.change.is_some())),
             ("uptime_seconds", g.started.filter(|_| g.state != State::Stopped).map_or(Json::Null, |s| Json::Int(s.elapsed().as_secs() as i64))),

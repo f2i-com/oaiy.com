@@ -2469,7 +2469,7 @@ impl Media {
                 b = self.broker_changed.wait(b).unwrap_or_else(|p| p.into_inner());
             }
         }
-        let llm_here = (studio.llm.is_running() || studio.llm.paused()) && needs_media_gpu(cfg, studio.llm.resident().as_deref());
+        let llm_here = (studio.llm.is_running() || studio.llm.paused_for_media()) && needs_media_gpu(cfg, studio.llm.resident().as_deref());
         if self.closed() || llm_here || self.holds_pinned_where(cfg, Some(false)).is_some() {
             return None;
         }
@@ -2559,7 +2559,7 @@ impl Media {
                             // card is not its GPU, and a pinned model's worker keeps the card for as long as it is
                             // pinned, which left it stopped all that time. Not beside a picture worker kept here, which
                             // is let go first once the card is given back)
-                            if studio.llm.paused() && !self.serving.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|s| s.local) {
+                            if studio.llm.paused_for_media() && !self.serving.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|s| s.local) {
                                 drop(jobs);
                                 self.resume_llm(studio);
                                 jobs = self.lock();
@@ -2583,7 +2583,7 @@ impl Media {
                     if self.serving.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
                         let pinned_here = self.holds_pinned_where(&studio.config(), Some(false)).is_some();
                         // (a pin kept here: the language model media paused comes back beside it, as one starting does)
-                        if pinned_here && studio.llm.paused() {
+                        if pinned_here && studio.llm.paused_for_media() {
                             drop(jobs);
                             self.resume_llm(studio);
                             jobs = self.lock();
@@ -2600,7 +2600,7 @@ impl Media {
                     }
                     // (once a line being spoken on its GPU is done, which wakes this)
                     let speaking = self.broker.lock().unwrap_or_else(|p| p.into_inner()).speaking > 0;
-                    if studio.llm.paused() && !speaking {
+                    if studio.llm.paused_for_media() && !speaking {
                         drop(jobs);
                         self.resume_llm(studio);
                         jobs = self.lock();
@@ -2866,7 +2866,7 @@ impl Media {
         }
         let cfg = studio.config();
         let llm_needs_gpu = needs_media_gpu(&cfg, studio.llm.resident().as_deref());
-        !(studio.llm.paused() || (studio.llm.is_running() && llm_needs_gpu))
+        !(studio.llm.paused_for_media() || (studio.llm.is_running() && llm_needs_gpu))
     }
 
     /// The picture worker kept on this computer's GPU let go, where it is waiting for a picture (one making a picture

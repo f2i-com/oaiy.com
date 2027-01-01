@@ -236,7 +236,10 @@ pub fn handle(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream) -> io::Res
             Ok(studio.llm.status())
         }
         ("POST", "/api/llm/restart") => {
-            llm_stop(studio, &cfg);
+            // (one a media job stopped is not loaded beside it: it is brought back as it was, as by Start)
+            if !studio.llm.paused_for_media() {
+                llm_stop(studio, &cfg);
+            }
             llm_start(studio, &cfg).map(|_| studio.llm.status()).map_err(|e| (400, e))
         }
         // tinygrad's server on a Mac's eGPU: what the Pythons here have, and its start (with the model named, else
@@ -274,7 +277,7 @@ pub fn handle(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream) -> io::Res
                     return Err((409, "the language model is pinned (llm.pinned): unpin it to let it go".into()));
                 }
                 crate::resources::event("release", "", "", "asked: the language models let go");
-                studio.llm.stop();
+                studio.llm.stop_by_hand();
                 // (the card's own server is the one a lent card's picture worker uses: not while lent)
                 if !studio.egpu.is_lent() {
                     studio.egpu.stop();
@@ -496,13 +499,15 @@ pub fn handle(studio: &Arc<Studio>, req: &Request, w: &mut TcpStream) -> io::Res
                 let device = str_or(&b, "device", "gpu0").trim();
                 let vram_gb = b.get("vram_gb").and_then(Json::as_f64).unwrap_or(0.0);
                 let policy = str_or(&b, "device_policy", "auto");
+                // (at work until it has the lease: the language model stopped for it does not come back before)
+                let _working = studio.plugins.work(pid);
                 if policy == "pause_llm" && studio.llm.is_running() && !crate::media::pinned(&cfg) {
-                    studio.llm.stop();
+                    studio.llm.pause_for_plugin(pid);
                 }
                 if policy != "coexist" {
                     studio.media.let_go_local();
                 }
-                let lease = studio.plugins.acquire_gpu_lease(pid, device, vram_gb);
+                let lease = studio.plugins.acquire_gpu_lease(pid, device, vram_gb, policy == "pause_llm");
                 Ok(Json::obj([
                     ("ok", Json::Bool(true)),
                     ("plugin_id", Json::str(&lease.plugin_id)),
@@ -717,9 +722,14 @@ fn all_on_the_egpu(cfg: &Json) -> bool {
 /// eGPU: then the card's server's, with the default. Not that model here as well: the card showed "Stopped" over a model loaded on the eGPU, and its Start
 /// loaded the 27B a second time, on a 24 GB Mac's own GPU, beside the card's copy. (This computer's engine left
 /// failed, from standing in for a card that did not answer, is cleared by it: nothing else but Stop did.)
+///
+/// Not beside a media job on its GPU either: it starts once the job is done ([`Studio::start_model_by_hand`]).
 pub(crate) fn llm_start(studio: &Arc<Studio>, cfg: &Json) -> Result<(), String> {
     if !all_on_the_egpu(cfg) {
-        return studio.llm.start(cfg, &studio.root);
+        if !studio.start_model_by_hand(cfg)? {
+            studio.log.push("the language model starts once the media jobs on its GPU are done");
+        }
+        return Ok(());
     }
     let llm = cfg.get("llm").cloned().unwrap_or(Json::Null);
     if !crate::util::bool_or(&llm, "enabled", true) {
@@ -749,8 +759,10 @@ fn not_the_chosen_model(model: &str, chosen: &str, pin: bool) -> String {
 /// server too, which is where the model then is: a Stop that left it loaded there stopped nothing. Not while
 /// the card is lent to a picture or a video in the making, whose worker is on the socket that server holds: the
 /// model is not on the card then, and comes back when the job has it no more.
+///
+/// This computer's stays stopped where a media job or a plugin had paused it: nothing brings it back but a request.
 pub(crate) fn llm_stop(studio: &Arc<Studio>, cfg: &Json) {
-    studio.llm.stop();
+    studio.llm.stop_by_hand();
     let lent = cfg.get("llm").is_some_and(|llm| studio.egpu.status(llm).get("lent") == Some(&Json::Bool(true)));
     if all_on_the_egpu(cfg) && !lent {
         studio.egpu.stop();

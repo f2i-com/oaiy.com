@@ -1036,6 +1036,58 @@ fn a_change_of_settings_waits_for_the_reply_and_keeps_the_model_in_use() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Start pressed while a media job has the GPU loaded the language model beside it. It starts once the job is done,
+/// the model the job stopped as it was, also where the settings have media bring nothing back; and a Stop meanwhile is
+/// not undone by the job's end.
+#[test]
+fn start_and_stop_during_a_media_job_are_for_after_it() {
+    let dir = std::env::temp_dir().join(format!("oaiy-media-start-{}", std::process::id()));
+    let studio = quiet_studio(&dir, |c| {
+        chat_and_phone(c);
+        crate::util::set(crate::models::registry::obj_mut(c, &["media"]).unwrap(), "llm_policy", Json::str("pause_llm"));
+    });
+    let job = |on: bool| studio.media.broker.lock().unwrap().media = on;
+    let press = |button: &str| {
+        let (status, said) = page(&studio, "POST", &format!("/api/llm/{button}"), &[], "");
+        (status, said.get("paused_for_media").and_then(Json::as_bool))
+    };
+    for button in ["start", "restart"] {
+        phone_loaded(&studio);
+        studio.llm.pause_for_media();
+        job(true);
+        let before = loaded_first(&studio).len();
+        assert_eq!(press(button), (200, Some(true)));
+        assert_eq!(loaded_first(&studio).len(), before, "{button} loaded it beside the job");
+        job(false);
+        studio.media.resume_llm(&studio);
+        assert_eq!(loaded_first(&studio)[before..], ["phone"], "{button}");
+    }
+    // Nothing was paused (it was not running), and media is not to bring anything back of its own.
+    let mut next = studio.config();
+    crate::util::set(crate::models::registry::obj_mut(&mut next, &["media"]).unwrap(), "resume_llm", Json::Bool(false));
+    studio.set_config(next).unwrap();
+    studio.llm.stop_by_hand();
+    job(true);
+    assert_eq!(press("start"), (200, Some(true)));
+    job(false);
+    studio.media.resume_llm(&studio);
+    assert_eq!(loaded_first(&studio)[2..], ["chat"]);
+
+    // Stopped during the job: the runner leaves it so.
+    phone_loaded(&studio);
+    studio.llm.pause_for_media();
+    assert_eq!(press("stop"), (200, Some(false)));
+    phone_loaded(&studio);
+    studio.llm.pause_for_media();
+    assert_eq!(page(&studio, "POST", "/api/resources/release", &[], r#"{"what": "language"}"#).0, 200);
+    let runner = Arc::clone(&studio);
+    std::thread::spawn(move || Arc::clone(&runner.media).run(&runner));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(loaded_first(&studio).len(), 3, "it stays stopped");
+    studio.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A media job's wait for the chats on its GPU has a limit, for a reply whose reader has gone; it held for a live call
 /// too, whose model was stopped ten minutes into it. A call is waited for until it ends, the job saying so, other chats
 /// going on meanwhile; and the job can be cancelled as it waits.
@@ -1077,6 +1129,66 @@ fn a_media_job_waits_for_a_live_call_with_no_limit() {
     assert!(ends.join().unwrap().is_ok());
     free();
     assert!(media.chat_lease(true, Duration::ZERO).is_ok());
+}
+
+/// A plugin that has the language model stopped for its GPU (`pause_llm`), by a lease or by a chat with its own model:
+/// nothing brought the model back. It comes back as it was once the plugin has done, and not before; not one stopped by
+/// hand meanwhile.
+#[test]
+fn the_language_model_stopped_for_a_plugin_comes_back_after_it() {
+    let dir = std::env::temp_dir().join(format!("oaiy-media-plugin-{}", std::process::id()));
+    let studio = quiet_studio(&dir, chat_and_phone);
+    studio.provide_plugins(vec![crate::plugins::ExternalPlugin {
+        id: "avatar".into(),
+        name: "Avatar".into(),
+        version: "1.0.0".into(),
+        dir: PathBuf::from("."),
+        addr: "127.0.0.1:1".into(),
+        http_token: "tok".into(),
+        capabilities: vec!["oaiy.gpu.lease".into()],
+        routes: Vec::new(),
+        inference: None,
+        initial_models: Vec::new(),
+    }]);
+    let ask = |what: &str| {
+        let (status, said) = page(&studio, "POST", &format!("/api/plugins/gpu/{what}"), &[("X-OAIY-Broker-Token", "tok")], r#"{"plugin_id": "avatar", "device": "gpu0", "vram_gb": 4.0, "device_policy": "pause_llm"}"#);
+        assert_eq!(status, 200, "{}", said.to_json());
+    };
+    let paused_for = || studio.llm.status().get("paused_for").and_then(Json::as_str).map(str::to_owned);
+    phone_loaded(&studio);
+    ask("acquire");
+    assert_eq!((studio.llm.state(), paused_for().as_deref()), (crate::llm::State::Stopped, Some("avatar")));
+    // (the field the desktop reads is media's: a chat is not refused for a plugin)
+    assert_eq!(studio.llm.status().get("paused_for_media"), Some(&Json::Bool(false)));
+    studio.look_after_the_model();
+    assert!(loaded_first(&studio).is_empty(), "not beside the plugin");
+    ask("release");
+    studio.look_after_the_model();
+    assert_eq!((loaded_first(&studio).as_slice(), paused_for()), (&["phone".to_string()][..], None));
+
+    // A chat with the plugin's model: the plugin keeps it for the next for a while (`media.keep_minutes`).
+    phone_loaded(&studio);
+    let chat = studio.plugins.work("avatar");
+    studio.llm.pause_for_plugin("avatar");
+    studio.look_after_the_model();
+    drop(chat);
+    studio.look_after_the_model();
+    assert_eq!(loaded_first(&studio).len(), 1, "its next message would stop it again");
+    let mut next = studio.config();
+    crate::util::set(crate::models::registry::obj_mut(&mut next, &["media"]).unwrap(), "keep_minutes", Json::Int(0));
+    studio.set_config(next).unwrap();
+    studio.look_after_the_model();
+    assert_eq!(loaded_first(&studio)[1..], ["phone"]);
+
+    // Stopped by hand, it is not brought back.
+    phone_loaded(&studio);
+    ask("acquire");
+    assert_eq!(page(&studio, "POST", "/api/llm/stop", &[], "").0, 200);
+    ask("release");
+    studio.look_after_the_model();
+    assert_eq!(loaded_first(&studio).len(), 2);
+    studio.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The studio's stop is for good: every job is cancelled, an incognito one too (a pin's loading is one); the runner

@@ -893,6 +893,8 @@ pub struct GpuLeaseRecord {
     pub plugin_id: String,
     pub device: String,
     pub vram_gb: f64,
+    /// Taken with the policy `pause_llm`: the language model is not loaded beside it.
+    pub pauses_llm: bool,
     pub acquired_at: u64,
 }
 
@@ -919,6 +921,7 @@ pub(crate) struct Working {
 impl Drop for Working {
     fn drop(&mut self) {
         let mut working = self.plugins.working.lock().unwrap_or_else(|p| p.into_inner());
+        self.plugins.worked.lock().unwrap_or_else(|p| p.into_inner()).insert(self.id.clone(), Instant::now());
         if let Some(n) = working.get_mut(&self.id) {
             *n -= 1;
             if *n == 0 {
@@ -941,6 +944,8 @@ pub struct PluginManager {
     gpu_leases: Mutex<HashMap<String, GpuLeaseRecord>>,
     /// How many requests for work each plugin is at ([`PluginManager::work`]).
     working: Mutex<HashMap<String, usize>>,
+    /// When each plugin's last request for work ended, until it says it has done with the GPU.
+    worked: Mutex<HashMap<String, Instant>>,
     /// Held while local plugins are installed, removed or started: two at once (a restart that came due, and one
     /// pressed) would start a plugin twice.
     changing: Mutex<()>,
@@ -956,6 +961,7 @@ impl PluginManager {
             model_cache: RwLock::new(HashMap::new()),
             gpu_leases: Mutex::new(HashMap::new()),
             working: Mutex::new(HashMap::new()),
+            worked: Mutex::new(HashMap::new()),
             changing: Mutex::new(()),
             log: Arc::new(LogRing::new(500)),
         }
@@ -1926,12 +1932,24 @@ impl PluginManager {
         }
     }
 
-    /// Record a GPU lease acquired by a plugin via the internal GPU broker.
-    pub fn acquire_gpu_lease(&self, plugin_id: &str, device: &str, vram_gb: f64) -> GpuLeaseRecord {
+    /// Whether the language model stopped for plugin `id` may come back: no plugin holds a GPU lease that stops it, and
+    /// `id` is at no request, nor was in the last `keep` (it may keep its model for the next), unless it has let its
+    /// lease or its model go since.
+    pub(crate) fn done_with_the_gpu(&self, id: &str, keep: Duration) -> bool {
+        if self.active_gpu_leases().iter().any(|l| l.pauses_llm) || self.working.lock().unwrap_or_else(|p| p.into_inner()).contains_key(id) {
+            return false;
+        }
+        let waits = self.worked.lock().unwrap_or_else(|p| p.into_inner()).get(id).is_some_and(|at| at.elapsed() < keep);
+        !waits || !self.live_plugins().iter().any(|p| p.id == id)
+    }
+
+    /// Record a GPU lease acquired by a plugin via the internal GPU broker (`pauses_llm`: with the policy `pause_llm`).
+    pub fn acquire_gpu_lease(&self, plugin_id: &str, device: &str, vram_gb: f64, pauses_llm: bool) -> GpuLeaseRecord {
         let rec = GpuLeaseRecord {
             plugin_id: plugin_id.to_string(),
             device: device.to_string(),
             vram_gb: vram_gb.max(0.0),
+            pauses_llm,
             acquired_at: now(),
         };
         self.gpu_leases
@@ -1944,6 +1962,7 @@ impl PluginManager {
 
     /// Release a GPU lease held by a plugin.
     pub fn release_gpu_lease(&self, plugin_id: &str) -> bool {
+        self.worked.lock().unwrap_or_else(|p| p.into_inner()).remove(plugin_id);
         let removed = self
             .gpu_leases
             .lock()

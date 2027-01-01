@@ -439,16 +439,41 @@ impl Studio {
             // the new settings load it on (another default model, on more GPUs): then once media is done.
             match start_llm_beside_media(&self.llm, &self.media, next, &self.root, held) {
                 Ok(true) => {}
-                Ok(false) => self.log.push("the LLM restarts once the media jobs on its GPU are done"),
+                Ok(false) => self.log.push(format!("the LLM restarts once {}", what_has_the_gpu(&self.llm))),
                 Err(e) => self.log.push(format!("the LLM did not restart: {e}")),
             }
         }
         (from, true)
     }
 
-    /// What waits for this computer's language model, looked at each second: settings changed while it answered.
+    /// This computer's language model started by a person: Start in Engines. Not beside a media job on its GPU: then it
+    /// is brought back once media is done, the one a job stopped as it was. Whether it was started.
+    pub(crate) fn start_model_by_hand(&self, cfg: &Json) -> Result<bool, String> {
+        if !cfg.get("llm").is_some_and(|llm| bool_or(llm, "enabled", true)) {
+            return Err("the LLM is disabled in the configuration".into());
+        }
+        if self.llm.is_running() {
+            return Ok(true);
+        }
+        let held = self.llm.comes_back();
+        if self.llm.paused_for_media() {
+            self.llm.start_after_media(held);
+            self.media.wake();
+            return Ok(false);
+        }
+        // (one stopped for a plugin is started at once: the person asks for it beside the plugin)
+        self.llm.set_paused(false);
+        start_llm_beside_media(&self.llm, &self.media, cfg, &self.root, held)
+    }
+
+    /// What waits for this computer's language model, or it for, looked at each second: settings changed while it
+    /// answered, and a plugin it was stopped for.
     pub(crate) fn look_after_the_model(&self) {
-        if self.closed() || !self.llm.change_due() {
+        if self.closed() {
+            return;
+        }
+        self.after_a_plugin();
+        if !self.llm.change_due() {
             return;
         }
         let _one = self.saving.lock().unwrap_or_else(|p| p.into_inner());
@@ -457,6 +482,32 @@ impl Studio {
         let now = self.config();
         if let (from, true) = self.apply_to_the_model(&from, &now) {
             self.place_the_model(&from, &now);
+        }
+    }
+
+    /// The language model stopped for a plugin (`pause_llm`) brought back as it was, once the plugin has done with the
+    /// GPU: media does so for the one it stops, and nothing did for this one, which came back at the next chat that named
+    /// it, a minute's load as a caller waited.
+    fn after_a_plugin(&self) {
+        let Some(plugin) = self.llm.paused_for() else { return };
+        let cfg = self.config();
+        if !self.plugins.done_with_the_gpu(&plugin, media::keep_for(&cfg)) {
+            return;
+        }
+        let held = self.llm.comes_back();
+        self.llm.set_paused(false);
+        if !llm::holds_a_model(cfg.get("llm").unwrap_or(&Json::Null)) || !cfg.get("media").is_none_or(|m| bool_or(m, "resume_llm", true)) {
+            return;
+        }
+        // (what it keeps loaded for its next request makes way, as for a chat that starts the language model)
+        if media::needs_media_gpu(&cfg, held.as_deref()) {
+            self.plugins.unload_all_unloadable("the language model comes back to the GPU");
+        }
+        self.log.push(format!("{plugin} has done with the GPU: restarting the language model"));
+        match start_llm_beside_media(&self.llm, &self.media, &cfg, &self.root, held) {
+            Ok(true) => {}
+            Ok(false) => self.log.push(format!("the LLM restarts once {}", what_has_the_gpu(&self.llm))),
+            Err(e) => self.log.push(format!("the LLM did not restart: {e}")),
         }
     }
 
@@ -496,7 +547,7 @@ impl Studio {
             let (where_, started) = if on_card { ("on the eGPU", egpu.start(&cfg, &root, &default).map(|()| true)) } else { ("on this computer", start_llm_beside_media(&mac, &media, &cfg, &root, None)) };
             match started {
                 Ok(true) => log.push(format!("loading {default} {where_}")),
-                Ok(false) => log.push(format!("{default} loads {where_} once the media jobs on its GPU are done")),
+                Ok(false) => log.push(format!("{default} loads {where_} once {}", what_has_the_gpu(&mac))),
                 Err(e) => log.push(format!("{default} did not start loading {where_}: {e}")),
             }
         });
@@ -631,18 +682,23 @@ fn placed(cfg: &Json) -> (bool, String, bool) {
     (egpu::assigned(&llm, &default), default, bool_or(&llm, "enabled", true))
 }
 
-/// This computer's language model started with `cfg` now (a change of settings, another default model), with
+/// What [`start_llm_beside_media`] left the language model for, for the log.
+fn what_has_the_gpu(llm: &llm::Llm) -> String {
+    llm.paused_for().map_or("the media jobs on its GPU are done".into(), |plugin| format!("{plugin} has done with its GPU"))
+}
+
+/// This computer's language model started with `cfg` now (a change of settings, another default model, Start), with
 /// `held` or its default model, or left for media's end where it would load beside a media job: media has paused it (a
 /// job on its GPU, or one after another), or a job holds the GPU it would load on (`media::needs_media_gpu`). Media's
 /// runner brings back the language model it paused once its queue is empty, with the settings as they are then, so what
 /// was chosen meanwhile is what loads ([`media::Media::run`]); one that was not running is marked paused for it here.
-/// Whether it was started.
+/// One stopped for a plugin comes back after that one the same way. Whether it was started.
 ///
 /// A job is held off while it starts, as by a chat that shares its GPU ([`media::Media::chat_lease`]): one that comes
 /// meanwhile finds it starting and stops it, rather than the two loading on the GPU together.
 fn start_llm_beside_media(llm: &Arc<llm::Llm>, media: &media::Media, cfg: &Json, root: &std::path::Path, held: Option<String>) -> Result<bool, String> {
     if llm.paused() {
-        // (what is chosen now comes back, not what media stopped)
+        // (what is chosen now comes back, not what was stopped)
         llm.set_comes_back(held);
         return Ok(false);
     }
@@ -1271,7 +1327,7 @@ pub fn launch_hosted(args: &Args, quiet: bool, host_pages: Option<HostPages>) ->
             last = now;
         }
     });
-    // (settings that wait for the language model to have answered)
+    // (settings that wait for the language model to have answered, and one stopped for a plugin that has done since)
     let looked_after = Arc::downgrade(&studio);
     let _ = std::thread::Builder::new().name("model-watch".into()).spawn(move || loop {
         std::thread::sleep(Duration::from_secs(1));
@@ -1404,12 +1460,13 @@ pub fn console(studio: &Arc<Studio>, ui_url: &str) {
             "" => {}
             "help" => println!("status | start | stop | open | jobs | quit"),
             "status" => println!("{}", config::pretty(&studio.llm.status(), 0)),
-            "start" => match studio.llm.start(&studio.config(), &studio.root) {
+            "start" => match admin::llm_start(studio, &studio.config()) {
+                Ok(()) if studio.llm.paused() => println!("the LLM starts once {}", what_has_the_gpu(&studio.llm)),
                 Ok(()) => println!("starting the LLM..."),
                 Err(e) => println!("{e}"),
             },
             "stop" => {
-                studio.llm.stop();
+                admin::llm_stop(studio, &studio.config());
                 println!("LLM stopped");
             }
             "open" => open_ui(ui_url, "app"),

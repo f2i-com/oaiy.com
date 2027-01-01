@@ -3164,7 +3164,10 @@ function renderState() {
   const lent = onCard && !!card.lent, paused = onCard && !lent && !!card.paused;
   // (no language model here at all: nothing to start, and the card says where to get one)
   const set = saved || cfg, none = !!set && !(set.llm?.models || []).some(m => m.enabled !== false) && l.state === "stopped";
-  const label = none ? "No model" : lent || paused ? "Paused" : {stopped: "Loads on use", starting: "Loading", ready: "Model ready", failed: "Failed"}[l.state];
+  // (this computer's engine stopped for a media job or a plugin on its GPU, which it comes back after: Start would load
+  // it beside the job, so there is none then, and Stop leaves it stopped after the job too)
+  const forMedia = !onCard && !none && !!l.paused_for_media, forPlugin = !onCard && !none && l.paused_for;
+  const label = none ? "No model" : lent || paused || forMedia || forPlugin ? "Paused" : {stopped: "Loads on use", starting: "Loading", ready: "Model ready", failed: "Failed"}[l.state];
   $("#llm-tag").innerHTML = `<span class="tag ${lent || paused ? "" : l.state === "ready" ? "good" : l.state === "failed" ? "bad" : ""}">${label}</span>`;
   const said = none ? `No language model yet. Get one under Get models, or add a model file under Models.<div class="row"><button class="btn go" type="button" data-goto="get">Get models</button></div>`
     : onCard
@@ -3174,7 +3177,9 @@ function renderState() {
       : l.state === "starting" ? esc(`Loading ${l.model || ""} on the eGPU…`) : l.state === "failed" ? errorHtml(l.error, "egpu")
       : "Not running. It starts on the eGPU at the first chat request.")
     : l.state === "ready" ? esc(`Serving ${l.resident || l.models[0] || ""} on ${l.runs_on || "the GPU"}${l.models.length > 1 ? ` (one model at a time; ${l.models.length - 1} more it loads in its place when asked)` : ""}. Loaded in ${l.load_seconds?.toFixed(1)} s, idle ${l.idle_seconds} s.${l.restart_waits ? " Its settings were changed: it starts again with them once the reply or call in progress has ended, or now with Restart." : ""}`)
-    : l.state === "starting" ? esc(`Loading ${l.resident || l.models[0] || ""}…`) : l.state === "failed" ? errorHtml(l.error, "llm") : l.paused_for_media ? "Paused while a media job uses its GPU." : "Not running. It starts on the first chat request.";
+    : l.state === "starting" ? esc(`Loading ${l.resident || l.models[0] || ""}…`) : l.state === "failed" ? errorHtml(l.error, "llm")
+    : forMedia ? "Paused while a media job uses its GPU. It comes back once the job is done; Stop leaves it stopped."
+    : forPlugin ? esc(`Paused while the plugin ${(state.plugins || []).find(p => p.id === l.paused_for)?.name || l.paused_for} uses its GPU. It comes back after that, or now with Start.`) : "Not running. It starts on the first chat request.";
   // (a paired computer's model chosen as the default, in Engines' Other computers: OAIY's own chats use it, this
   // computer's gateway and Playground do not)
   const p = pairedDefault();
@@ -3188,9 +3193,9 @@ function renderState() {
   $("#llm-start").closest(".row").hidden = none;
   $("#llm-try").hidden = l.runtime !== "fermion" || l.state !== "ready" || !l.resident;
   $("#llm-autostart").closest("label").hidden = none;
-  $("#llm-start").disabled = none || lent || (!paused && (l.state === "ready" || l.state === "starting"));
+  $("#llm-start").disabled = none || lent || forMedia || (!paused && (l.state === "ready" || l.state === "starting"));
   $("#llm-restart").disabled = none || lent || (l.state !== "ready" && !paused);
-  $("#llm-stop").disabled = lent || l.state === "stopped";
+  $("#llm-stop").disabled = lent || (l.state === "stopped" && !forMedia && !forPlugin);
   // Only what can be done is drawn: Start while it is stopped, Restart and Stop while it runs (a filled Start that
   // could not be pressed stood beside them), and none of the three while the card is lent to a media job.
   for (const id of ["#llm-start", "#llm-restart", "#llm-stop"]) $(id).hidden = $(id).disabled;
