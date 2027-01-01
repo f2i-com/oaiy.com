@@ -174,7 +174,8 @@ const typed = (...args) => {
   return done.stdout;
 };
 typed('auth', 'init', '--generate', '--new-folder');
-const tokenOf = (...args) => typed('auth', 'token', 'create', ...args).split(/\s+/).find(word => word.length > 30);
+// (the data folder is said first, and its path is as long as a token on Windows)
+const tokenOf = (...args) => typed('auth', 'token', 'create', ...args).split(/\s+/).find(word => word.length > 30 && !/[\\/]/.test(word));
 const lookToken = tokenOf('--preset', 'readonly', '--scope', 'control.read');
 assert.ok(lookToken, 'the console gives a token before the server runs');
 const full = spawn(server, [], { cwd: root, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...wholeEnv, OAIY_SERVER_TOKEN: token } });

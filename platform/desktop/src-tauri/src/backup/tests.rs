@@ -175,12 +175,17 @@ fn options() -> RestoreOptions {
 }
 
 fn make_with(data: &Path, dest: &Path, pass: &str, keys: bool, agent: Option<&dyn AgentExport>) -> Result<CreateResult> {
+    // (the wait OAIY itself has: a page that answers does so at once, and on a busy computer not always within 0.3 s)
+    make_waiting(data, dest, pass, keys, agent, agent::AgentWait::default())
+}
+
+fn make_waiting(data: &Path, dest: &Path, pass: &str, keys: bool, agent: Option<&dyn AgentExport>, wait: agent::AgentWait) -> Result<CreateResult> {
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut o = CreateOptions::new(data, dest, pass);
     o.include_keys = keys;
     o.cost = Cost::Fixed(8);
     o.agent = agent;
-    o.agent_wait = create::short_wait();
+    o.agent_wait = wait;
     create(&o)
 }
 
@@ -1646,7 +1651,7 @@ fn a_missing_silent_or_failing_agent_page_makes_the_backup_partial_but_it_comple
     let cases: Vec<(&str, &dyn AgentExport)> = vec![("not open", &NoPage), ("silent", &SilentPage), ("failing", &failing)];
     for (what, page) in cases {
         let file = out.0.join(format!("{what}.oaiybackup").replace(' ', "-"));
-        let made = make_with(&data.0, &file, PASS, false, Some(page)).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let made = make_waiting(&data.0, &file, PASS, false, Some(page), create::short_wait()).unwrap_or_else(|e| panic!("{what}: {e}"));
         assert!(made.partial.iter().any(|w| w == MISSING_WARNING), "{what}: {:?}", made.partial);
         assert_eq!(MISSING_WARNING, "Agent conversations and projects were not included: open the Agent and try again");
         let manifest = manifest_of(&file, PASS);
@@ -4766,7 +4771,6 @@ fn make_with_disk(data: &Path, dest: &Path, script: &[u64], agent: Option<&dyn A
     // (each folder its own drive, as the script reads the space of each in turn)
     o.same_drive = |_, _| false;
     o.agent = agent;
-    o.agent_wait = create::short_wait();
     let made = create(&o);
     FREE_SCRIPT.with(|s| s.borrow_mut().clear());
     made
