@@ -165,6 +165,14 @@
     }
   };
 
+  /** What the backend still owes the page once that wait is over, or ''. */
+  const unanswered = () => {
+    if (!backend.started) return '';
+    if (!backend.ready) return 'has not started yet';
+    const asked = [...new Set([...backend.waiting.values()].map((request) => `${request.method} ${request.path}`))];
+    return asked.length ? `has not answered ${asked.slice(0, 4).join(', ')}${asked.length > 4 ? ` and ${asked.length - 4} more` : ''} yet` : '';
+  };
+
   // --- errors -----------------------------------------------------------------
   const format = (value) => {
     if (value instanceof Error) return `${value.name}: ${value.message}${value.stack ? `\n${value.stack.split('\n').slice(1, 4).join('\n')}` : ''}`;
@@ -932,13 +940,14 @@
           await backendAnswered(patience);
           patience -= performance.now() - from;
           await settle();
+          if (unanswered()) done[done.length - 1] += `, but the app's backend ${unanswered()}: the page is as it was before that`;
         }
         if (actions.length > MOST_ACTIONS) done.push(`the other ${actions.length - MOST_ACTIONS} actions were not run (${MOST_ACTIONS} a call at most; "times" repeats one)`);
         result = { ok: true, done, page: describe() };
       } else if (data.type === 'bot:backend') {
         for (let i = 0; i < 40 && !backend.started; i++) await new Promise((resolve) => setTimeout(resolve, 25));
         await backendAnswered(8000);
-        result = { ok: true, page: '' };
+        result = { ok: true, page: '', unanswered: unanswered() };
       } else if (data.type === 'bot:screenshot') {
         result = { ok: true, page: '', shot: await shoot(data.fullPage === true) };
       } else {

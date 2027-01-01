@@ -465,6 +465,28 @@ document.querySelector('p').textContent = say.join(' | ');`,
     const from = Date.now();
     const checked = await tool('softn_check', { app: 'apps/asks' });
     expect(checked.content.includes('rendered without reported errors') && Date.now() - from < 6000, `${Date.now() - from} ms:\n${checked.content}`);
+    expect(!checked.content.includes("The app's backend has not"), checked.content);
+  });
+
+  await check('a backend that never answers is in softn_check, and in what an action did', async () => {
+    // (the runtime stops a backend that loops for ever, and says so: what stays silent is one that is slow, or lost. Here
+    // the question is lost on its way to the backend's worker.)
+    await page.evaluateOnNewDocument(() => {
+      const post = Worker.prototype.postMessage;
+      Worker.prototype.postMessage = function (message, ...rest) {
+        return message?.type === 'fetch' && message.path === '/api/slow' ? undefined : post.call(this, message, ...rest);
+      };
+    });
+    await notesApp('apps/silent', 'php', 'backend/index.php', "<?php echo 'here';");
+    const app = (first) => page.evaluate((path) => window.harness.write('apps/silent/app.js', `const ask = async (path) => { document.querySelector('p').textContent = await (await fetch(path)).text(); };\nconst b = document.createElement('button'); b.textContent = 'More'; b.onclick = () => ask('/api/slow'); document.body.append(b);\nask('${path}');`), first);
+    await app('/api/slow');
+    const silent = (await tool('softn_check', { app: 'apps/silent' })).content;
+    expect(silent.includes("The app's backend has not answered GET /api/slow yet"), silent);
+    await app('/api/quick');
+    const quick = (await tool('softn_check', { app: 'apps/silent' })).content;
+    expect(quick.includes('rendered without reported errors') && !quick.includes("The app's backend has not"), quick);
+    const clicked = (await tool('softn_interact', { app: 'apps/silent', actions: [{ click: 'More' }] })).content;
+    expect(clicked.includes("but the app's backend has not answered GET /api/slow yet"), clicked);
   });
 
   expect(pageErrors.length === 0, `unexpected host pageerrors: ${pageErrors.join('; ')}`);

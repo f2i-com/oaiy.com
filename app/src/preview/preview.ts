@@ -308,7 +308,7 @@ const targetValue = (t: PreviewTarget): string => (t.kind === 'app' ? `app:${t.r
 /** Where an app folder's manifest is, in the project. */
 const manifestPath = (root: string): string => `/${root ? `${root}/` : ''}manifest.json`;
 
-type BridgeReply = Omit<PageReport, 'problems'> & { shot?: Omit<Shot, 'png'> & { png: ArrayBuffer } };
+type BridgeReply = Omit<PageReport, 'problems'> & { /** What the app's backend still owes the page, in words. */ unanswered?: string; shot?: Omit<Shot, 'png'> & { png: ArrayBuffer } };
 
 function abortError(signal?: AbortSignal): Error {
   const reason = signal?.reason;
@@ -1213,10 +1213,14 @@ export class Preview {
   /**
    * Once the app's own backend (its manifest's `backend`), if it has one, has answered what the app asked of it as it
    * opened: until then the page is empty, and a backend that cannot start, or fails at its first question, has not
-   * said so yet. What it reports meanwhile is in `collecting`.
+   * said so yet. What it reports meanwhile is in `collecting`. One that is still silent then is a warning: it may
+   * only be slow, and a check that said nothing of it called the app good on an empty page.
    */
-  private async backendAnswered(root: string): Promise<void> {
-    if (readManifest(this.vfs, root)?.backend) await this.request({ type: 'bot:backend' }, 12_000).catch(() => null);
+  private async backendAnswered(root: string, warnings: string[]): Promise<void> {
+    if (!readManifest(this.vfs, root)?.backend) return;
+    const from = Date.now();
+    const reply = await this.request({ type: 'bot:backend' }, 12_000).catch(() => null);
+    if (reply?.unanswered) warnings.push(`The app's backend ${reply.unanswered}, after ${Math.round((Date.now() - from) / 1000)} s: what the page shows may be from before its answer. It may only be slow to start: look again in a moment before you change anything.`);
   }
 
   /**
@@ -1309,7 +1313,7 @@ export class Preview {
     }
     this.banner.hidden = true;
     this.setStatus(said.status, said.kind, said.title);
-    await this.backendAnswered(root);
+    await this.backendAnswered(root, warnings);
     if (generation !== this.generation || errors.length) return;
     this.settle({ ok: true, errors: [], warnings: [...warnings] });
   }
@@ -1500,7 +1504,7 @@ export class Preview {
           return;
         }
         this.setStatus(`live · ${new Date().toLocaleTimeString()}`, 'ok');
-        await this.backendAnswered(root);
+        await this.backendAnswered(root, warnings);
         if (generation !== this.generation || errors.length) return;
         this.settle({ ok: true, errors: [], warnings: [...warnings] });
       };
