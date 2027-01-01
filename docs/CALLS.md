@@ -142,7 +142,10 @@ note instead. The engine reads a call before it is answered: as it rings in
 again as the greeting plays. Each read lets go at the model's first word, so
 the engine ends it cleanly (a request it cuts off mid-way through a tool call
 fails, and it then forgets what it held). On ChatGPT's live-call route there
-is nothing to read ahead.
+is nothing to read ahead. Nor is anything read for a call that [a model which
+talks to the caller itself](#a-model-that-talks-to-the-caller-itself) is there
+to hold, unless it is the Agent's model too: the engine has one model at a
+time, and would unload that one just before the call (`warmAhead`).
 
 The model is the one chosen in Engines: the Agent's OAIY provider names no
 model, so the engine answers with its choice (Qwen3.8-Flash-Next now).

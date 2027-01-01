@@ -358,6 +358,15 @@ export class Desktop {
     await this.voice(callId, 'converse', brief, signal);
   }
 
+  /** The model chosen to hold calls itself, where it is there for the next one (loaded, or being loaded): '' where the agent answers them. */
+  async callModel(signal?: AbortSignal): Promise<string> {
+    const body = await reply(await fetch(`${this.origin}/api/voice/speaker`, { headers: this.headers(), signal }));
+    if (!isRecord(body) || typeof body.chosen !== 'string' || !body.chosen) return '';
+    const { chosen, models, loading } = body;
+    const loaded = Array.isArray(models) && models.some((m) => isRecord(m) && m.name === chosen && m.loaded === true);
+    return loaded || (isRecord(loading) && loading.model === chosen && !loading.failed) ? chosen : '';
+  }
+
   /** For the model that holds the call: what the tools it called gave (`call.tool`), and what it is to know. */
   async told(callId: string, results: Array<{ id: string; content: string }>, notes: string[], signal?: AbortSignal): Promise<void> {
     await this.voice(callId, 'told', { results, notes }, signal);

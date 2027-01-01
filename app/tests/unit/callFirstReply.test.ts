@@ -81,7 +81,7 @@ function engine(answer: (body: Record<string, unknown>, n: number) => Answer, lo
   return sent;
 }
 
-function world(provider: ProviderConfig = ENGINE) {
+function world(provider: ProviderConfig = ENGINE, more: Partial<Desktop> = {}) {
   let index: SessionInfo[] = [];
   const chats = new Map<string, Turn[]>();
   let callers: CallerNote[] = [
@@ -112,6 +112,7 @@ function world(provider: ProviderConfig = ENGINE) {
       return { accepted: true };
     },
     calendarFree: async () => 'Fri 2 Oct: open 8–5; free 8–12, 1–5.',
+    ...more,
   };
   const messages: MessageSettings = { ...DEFAULT_MESSAGE_SETTINGS, answer: false, calls: true, instructions: '', callInstructions: 'Never quote a price for hedges.' };
   const sessions = new Sessions(
@@ -329,6 +330,51 @@ describe('the engine reads a call before it is answered', () => {
     const tools = (sent[0].body.tools as Array<{ function: { name: string; parameters: { properties: Record<string, unknown> } } }>).map((t) => t.function);
     expect(tools.map((t) => t.name)).toContain('record_result');
     expect(Object.keys(tools.find((t) => t.name === 'end_call')!.parameters.properties)).toEqual(['goodbye', 'silent']);
+  });
+
+  it('not where a model that speaks itself is there to hold the call: reading it would unload that one', async () => {
+    const sent = engine(() => ({ text: 'Hi.' }));
+    const ring = async (callModel: () => Promise<string>, provider = ENGINE) => {
+      const before = sent.length;
+      const { sessions } = world(provider, { callModel });
+      await sessions.load();
+      await sessions.desktopEvent(incoming({ callId: 'call_m', from: JANE }));
+      await until(() => sent.length > before);
+      return sent.length - before;
+    };
+    expect(await ring(async () => 'minicpm-o-5.5')).toBe(0);
+    // It is the Agent's own model too, or there is none for the call, or the desktop cannot say: read as ever.
+    expect(await ring(async () => 'Qwen3.8-Flash-Next')).toBe(1);
+    expect(await ring(async () => '')).toBe(1);
+    expect(await ring(async () => Promise.reject(new Error('HTTP 404')))).toBe(1);
+    // Another server's model takes no room in OAIY's engine.
+    expect(await ring(async () => 'minicpm-o-5.5', { ...ENGINE, serverKind: 'ollama', followEngine: undefined })).toBe(1);
+
+    // Nor as a dial goes out, nor a call back.
+    const before = sent.length;
+    const { sessions, outreach, log } = world(ENGINE, { callModel: async () => 'minicpm-o-5.5' });
+    await sessions.load();
+    const plan = outreach.plan(CAMPAIGN, null);
+    if (typeof plan === 'string') throw new Error(plan);
+    await outreach.create(plan, { kind: 'runner', projectId: 'front-desk', projectName: 'Front desk' });
+    await outreach.tick();
+    sessions.warmCall({ number: TOM, outbound: { purpose: 'They rang this morning.' } });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(log).toEqual(['call.dial']);
+    expect(sent).toHaveLength(before);
+  });
+
+  it('a call that began while the desktop was asked for its model is not read twice', async () => {
+    const sent = engine(() => ({ text: 'Hi.' }));
+    let say = (_model: string) => {};
+    const { sessions } = world(ENGINE, { callModel: () => new Promise((r) => (say = r)) });
+    await sessions.load();
+    await sessions.desktopEvent(incoming({ callId: 'call_q', from: JANE }));
+    await sessions.callEvent({ type: 'call.started', callId: 'call_q', from: JANE });
+    await until(() => sent.length === 1);
+    say('');
+    await new Promise((r) => setTimeout(r, 30));
+    expect(sent).toHaveLength(1);
   });
 
   it('a warm that cannot be made never stops the dial', async () => {

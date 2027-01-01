@@ -2253,7 +2253,8 @@ export class Sessions {
    * never listed or kept, whose warm is let go when another call warms, the
    * call ends before it began, or it is not needed (a call is going on here:
    * its turns come first). Nothing on a model that keeps no prompt (ChatGPT's
-   * live-call route): see Agent.warm.
+   * live-call route): see Agent.warm. Nor where another model is to hold the
+   * call: see warmAhead.
    */
   warmCall(call: WarmCall): void {
     try {
@@ -2286,7 +2287,27 @@ export class Sessions {
     const done = () => {
       if (this.warming === warming) this.warming = null;
     };
-    void probe.agent.warm(controller.signal).then(done, done);
+    void this.warmAhead(probe.agent, controller.signal).then(done, done);
+  }
+
+  /**
+   * ...but not for a call that a model which speaks itself is there to hold. OAIY's engine has one model at a time: it
+   * would put that one out to read this prompt, and the call, which comes seconds later, would be without it.
+   */
+  private async warmAhead(agent: Agent, signal: AbortSignal): Promise<void> {
+    const own = agent.engineModel;
+    if (own !== undefined) {
+      let holder = '';
+      try {
+        holder = (await this.desktop()?.callModel(signal)) ?? '';
+      } catch {
+        // (a desktop from before there was such a model)
+      }
+      if (holder && holder !== own) return;
+      // (the call may be over by now, or going on: what it needs was read as it began)
+      if (signal.aborted || this.list.some((s) => s.callId)) return;
+    }
+    await agent.warm(signal);
   }
 
   /** The warm of a call not begun yet (warmCall) is let go. */

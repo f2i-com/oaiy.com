@@ -15,6 +15,20 @@ function relay(replies: Array<[number, unknown]>) {
 }
 
 describe("the engines' models, through the desktop", () => {
+  it('knows the model that will hold the next call: the one chosen, where it is loaded or about to be', async () => {
+    const models = [{ name: 'minicpm-o-5.5', loaded: true }, { name: 'another', loaded: false }];
+    const answers: Array<[unknown, string]> = [
+      [{ chosen: 'minicpm-o-5.5', models, loading: null }, 'minicpm-o-5.5'],
+      [{ chosen: 'another', models, loading: null }, ''],
+      [{ chosen: 'another', models, loading: { model: 'another', failed: null } }, 'another'],
+      [{ chosen: 'another', models, loading: { model: 'another', failed: 'no room' } }, ''],
+      [{ chosen: '', models, loading: null }, ''],
+    ];
+    const requests = relay(answers.map(([body]) => [200, body]));
+    for (const [, model] of answers) expect(await new Desktop('http://127.0.0.1:17972', 'tok').callModel()).toBe(model);
+    expect(requests[0].url).toBe('http://127.0.0.1:17972/api/voice/speaker');
+  });
+
   it('chooses the language model the engines run, as their Engines page does', async () => {
     const requests = relay([[200, { group: 'llm', model: 'qwen3.5-9b' }], [400, { error: 'llm.default_model nope is not one of the listed models' }]]);
     const desktop = new Desktop('http://127.0.0.1:17972', 'tok');

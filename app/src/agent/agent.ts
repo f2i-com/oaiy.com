@@ -13,7 +13,7 @@ import { CHATGPT_SIGN_IN } from './providers/chatgpt';
 import { DEFAULT_COMPACT_AT, budgetFor, contextWindow, formatTokens, outputLimit, overflowWindow } from './context';
 import { normalizePath, type Vfs } from '../vfs/vfs';
 import type { ProviderConfig } from './providers/types';
-import { isLocalLike, parseToolArgs, replaysReasoning, sendTurn, type Attachment, type FrameReview, type Reasoning, type Reply, type ToolCall, type ToolResult, type Turn, type Usage, type VideoReview } from './protocol';
+import { isLocalLike, isOaiyLike, parseToolArgs, replaysReasoning, sendTurn, type Attachment, type FrameReview, type Reasoning, type Reply, type ToolCall, type ToolResult, type Turn, type Usage, type VideoReview } from './protocol';
 import { EDIT_TOOLS, EDIT_TOOLS_WINDOW, IMAGE_EDIT_TOOLS, MAIN_AGENT_ONLY, SENT_CODE_FILE, TOOLS, VIDEO_EDIT_TOOLS, checkApp, mediaDefaultsNote, mediaTools, planChanges, readPlan, readTasks, runTool, settlePlan, type Plan, type PreviewHost, type ReadSpanRecord, type ToolContext } from './tools';
 import { readProjectVoices } from './voices';
 import { DEFAULT_VIDEO_REVIEW_FRAMES, MAX_REDOS, MAX_REVIEW_FAILURES, MAX_VIDEO_REDOS, checklist, contentHash, countProblems, type PersonCount, type VideoCheck, readReviews, reviewOf, scriptExcerpt, storyFolder, videoChecklist, videoVerdictProblems, writeReviews } from './review';
@@ -1600,6 +1600,12 @@ export class Agent {
       if (signal?.aborted) throw error;
       return { id: call.id, name: call.name, content: `Error: your flow "${hook.flowName}", which runs instead of ${call.name}, failed: ${(error as Error).message}`, isError: true };
     }
+  }
+
+  /** The model that OAIY's engine answers this agent with ('' where that is not said); undefined where no such engine does. */
+  get engineModel(): string | undefined {
+    const provider = this.options.provider();
+    return provider && isOaiyLike(provider) ? provider.modelId?.trim() ?? '' : undefined;
   }
 
   /** The tools of this conversation, for a model that holds it in this agent's place (a call's that hears and speaks itself). */
