@@ -10,6 +10,8 @@
 
 **31 December 2026:** 0.1.38 is released with everything below since 28 December. Releases are now signed without an approval click. See [the update](#update-of-31-december-2026).
 
+**1 January 2027:** SoftN v0.0.71, the day a caller names is worked out by OAIY, and the faults a check of the whole of OAIY found. See [the update](#update-of-1-january-2027). Released in 0.1.39.
+
 **Before running saved flows**, review [the changes in saved flows](#saved-flows-that-answer-differently-now). In particular, steps after a loop that used to be skipped can now send messages or write files. Check those steps before running a flow with real data.
 
 | Branch | Starts from | What is on it |
@@ -136,6 +138,48 @@ After those runs only documents changed: this file and one paragraph of `docs/AG
 - Are triggers for a time of day wanted? There are none.
 - Should the shell get `mapfile`, `readarray`, `shopt` and `exec`?
 - Should an open avatar session be allowed to hold the graphics card without a limit?
+
+## Update of 1 January 2027
+
+Released in 0.1.39.
+
+**SoftN v0.0.71.** App links open in Safari's engine, and apps that say they work offline do. ZIPP, XDB and the runtime packs are the same as in v0.0.70. **The runtime packs are still refused in OAIY** (see 30 December): the hosted runtime of v0.0.71 still passes on `hostKind: 'formlogic'`.
+
+**The receptionist books the day the caller meant** ([how it works](docs/CALLS.md))
+- Small models get dates wrong by a day, so a call's model now passes on the caller's words ("Wednesday", "the sixth") and OAIY works out the date (`daySaid` in `app/src/call-slot-candidates.ts`). Aokie checks it again with its own reading, since Aokie 0.0.12.
+- Also read: "Tuesday of next week", "two weeks from Tuesday", "a week tomorrow", "the first Monday in February", "the fifth of next month", "this afternoon", "Wed", and "13/1" where only one reading fits.
+- "Next week", "the weekend" and "in March" are looked at as the days they are. Words that fit no one day ("a Friday in February", "3/4") are asked about. They used to be read as the coming Friday, or as today onwards.
+- "My Monday appointment", said on a Monday, is today's or next week's, whichever they have.
+- A model that says "let me check" and then looks nothing up is reminded to, so that the caller is not left in silence (`watchCheck` in `app/src/sessions.ts`). Aloud, MiniCPM-o looked it up by itself in every trial, so the reminder has not been seen at work on a spoken call.
+
+**An app's check says when its backend has not answered yet.** `softn_check` waited 8 seconds for it and then called the app good, on a page that was still empty. `softn_interact` says it of an action too.
+
+**Phone calls held by a model that speaks itself** ([how it works](docs/CALLS.md#a-model-that-talks-to-the-caller-itself))
+- A ringing phone no longer has the Agent's model loaded in the place of the one about to hold the call.
+- A caller who speaks over the goodbye keeps the call. The next cough no longer cuts the model off.
+- When the model leaves a call, its goodbye is still said and the phone hangs up. Otherwise the Agent goes on from whatever nothing has come of yet: words, a tool's result, or a promised check.
+- Words said before the model was on the line are passed on to it. Tags such as `[laugh]` are not read out.
+- A page reloaded in the middle of a call leaves the answering to the model. A tool the model calls while no page is open is still not run.
+- A call that was given up before it began no longer has chats refused as "on a call".
+
+**The graphics card, shared**
+- A change of settings that needs the language model to restart waits for the reply or the call in progress, and then loads the model that was in use. Engines says so, and **Restart** does it at once.
+- A picture or video waits for a live call to end, however long it lasts, and its stage says so.
+- **Start** during such a job takes effect after it. **Stop** stays stopped. The model comes back after a plugin that had paused it.
+- Not covered: tinygrad's server on a Mac's eGPU still stops under a reply when its settings change, a plugin that asks for `pause_llm` still stops the model during a live call, and a call made of separate requests (speech plus a chat model) can meet the restart between two turns.
+
+**Apps that use OAIY's models** ([the contract](docs/ORCHESTRATION.md))
+- A model may take as long as the question allows. Every answer was cut off after two minutes.
+- While one question waits out a phone call, questions with another model to go to are asked there. An engine busy with a picture says so at once (`X-OAIY-Wait`, [STUDIO.md](docs/STUDIO.md)).
+- The answer of the model an eGPU's owner chose to stand in for it is taken, and named. It was refused as the wrong model.
+- Plain calls go on past 5,000 in a session. Every refusal is JSON with a code, and every code is in the contract.
+- The page keeps following a tried run when one look at it fails, and says why the speech engines could not be read.
+
+None of these three groups has been tried on a real phone call or on a Mac's eGPU.
+
+**Libraries:** tokio 1.53.3, zbus 5.19.2, zvariant 5.15.2 and, in the relay's test fixture, curve25519-dalek 4.1.4, for published advisories. `npm audit` finds nothing. `cargo audit` is left with `zip` 8.6.0 through `candle-core`, which only reads model files with it.
+
+**In Aokie's `main`, not released yet:** it reads the same days as OAIY, and starts its radio again when the Bluetooth dongle was not there as it began (it went on waiting until the plugin was restarted by hand).
 
 ## Update of 31 December 2026
 
