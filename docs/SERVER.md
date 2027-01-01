@@ -55,8 +55,18 @@ sudo oaiyctl auth token create --preset mcp
 ```
 
 Give the client the address `http://127.0.0.1:17972/api/mcp` and the token as its bearer token. It can then read and change
-OAIY's settings, flows, contacts and calendar. **A change is made at once, without asking you**: give the token only to a
-client you trust with that. [What it can do](AGENT_CONTROL.md).
+OAIY's settings, flows, contacts and calendar. **A change is made at once, without asking you.**
+
+For a client that may only look:
+
+```sh
+sudo oaiyctl auth token create --preset readonly --scope control.read
+```
+
+It still reads your contacts and the logs.
+
+**Settings → Agent** in the dashboard has a switch that stops every change, and a list of the changes made.
+[What the tools do](AGENT_CONTROL.md).
 
 ## Settings
 

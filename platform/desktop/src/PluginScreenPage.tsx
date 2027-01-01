@@ -21,6 +21,7 @@ import { PluginVoiceControls } from './PluginVoiceControls';
 import { PluginScreenDocument } from './pluginScreenRpc';
 import { useVisiblePoll } from './useVisiblePoll';
 import PluginRunNote from './PluginRunNote';
+import { SERVER_PAGE } from './serverPage';
 import { windowFetch } from './windowKey';
 
 /**
@@ -1036,7 +1037,10 @@ function PluginScreenContent({ pluginId, navId, screenId, onNavigate, setup }: P
       )}
       <PluginVoiceControls view={voiceView} session={voiceSession.current} pluginName={record.manifest?.name ?? record.id} />
       {documentRevoked && <div className="banner banner-err" role="alert">This plugin document navigated or closed. Its voice permission and pending deliveries were revoked. Reopen the screen from OAIY to continue; actions already sent may still finish.</div>}
-      {doc === null ? (
+      {SERVER_PAGE ? (
+        // (a frame of this kind is held to the page's own rules, and a server's page runs no script written into it)
+        <div className="empty-state">A plugin’s own screen cannot be shown in a browser yet. The plugin still runs, and OAIY Desktop shows its screen.</div>
+      ) : doc === null ? (
         <div className="empty-state is-loading" role="status">Loading screen…</div>
       ) : (
         <iframe

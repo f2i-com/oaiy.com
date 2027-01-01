@@ -46,6 +46,10 @@ TimeoutStopSec=30
 # — so no manual mkdir/chown and no separate ReadWritePaths is needed.
 StateDirectory=oaiy oaiy/models
 StateDirectoryMode=0700
+# A folder in memory for the graphics libraries, which complain in the log without one.
+RuntimeDirectory=oaiy
+RuntimeDirectoryMode=0700
+Environment=XDG_RUNTIME_DIR=/run/oaiy
 
 # Hardening (relax if a managed service needs more).
 NoNewPrivileges=true

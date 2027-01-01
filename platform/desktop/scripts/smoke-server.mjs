@@ -174,8 +174,10 @@ const typed = (...args) => {
   return done.stdout;
 };
 typed('auth', 'init', '--generate', '--new-folder');
-const mcpToken = typed('auth', 'token', 'create', '--preset', 'mcp').split(/\s+/).find(word => word.length > 30);
-assert.ok(mcpToken, 'the console gives the token');
+const tokenOf = (...args) => typed('auth', 'token', 'create', ...args).split(/\s+/).find(word => word.length > 30);
+const mcpToken = tokenOf('--preset', 'mcp');
+const lookToken = tokenOf('--preset', 'readonly', '--scope', 'control.read');
+assert.ok(mcpToken && lookToken, 'the console gives the tokens');
 const full = spawn(server, [], { cwd: root, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...wholeEnv, OAIY_SERVER_TOKEN: token } });
 let said = '';
 full.stdout.on('data', chunk => { said = (said + chunk).slice(-12000); });
@@ -217,7 +219,11 @@ try {
   const tools = (await mcp(mcpToken, 'tools/list', {})).body.result.tools;
   const status = await mcp(mcpToken, 'tools/call', { name: 'status', arguments: {} });
   assert.ok(status.body.result && !status.body.result.isError, JSON.stringify(status.body).slice(0, 400));
-  console.log(`PASS: its own engines, their page and gateway, the dashboard, MCP with a token of its own (${tools.length} tools)`);
+  const looks = (await mcp(lookToken, 'tools/list', {})).body.result.tools;
+  assert.ok(looks.length > 10 && looks.every(tool => tool.annotations.readOnlyHint), 'a token that only looks is offered only what looks');
+  const change = await mcp(lookToken, 'tools/call', { name: 'flow_delete', arguments: { id: 'nothing' } });
+  assert.ok(change.body.result?.isError || change.body.error, 'and is refused the rest');
+  console.log(`PASS: its own engines, their page and gateway, the dashboard, MCP with a token of its own (${tools.length} tools; ${looks.length} for one that only looks: ${looks.map(t => t.name).join(' ')})`);
 } finally {
   const exited = once(full, 'exit');
   full.kill();

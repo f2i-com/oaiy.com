@@ -180,7 +180,7 @@ export function YourAiStep({
   const about =
     choice === 'engine' ? (
       <>
-        <p>A language model in OAIY’s engines: private, with nothing to pay per message. It needs a graphics card with enough memory.</p>
+        <p>A language model in OAIY’s engines: private, with nothing to pay per message. It is fastest on a graphics card with enough memory; without one, choose a small model.</p>
         {/* The model it uses; with none chosen yet, the card below offers the download instead. */}
         {line.kind === 'chosen' && <p className="ai-choice-fact">{modelLineText(line)}</p>}
         {reason && <p className="ai-choice-fact">{reason}</p>}
