@@ -130,7 +130,7 @@ pub(super) async fn chat_bounded(provider: &AiProvider, body: Value, max_respons
 }
 
 async fn chat_buffered(provider: &AiProvider, body: Value, max_response_bytes: u64, direct: bool, text_only: bool) -> Result<Value, GatewayError> {
-    chat_told(provider, body, max_response_bytes, direct, text_only).await.map(|told| told.answer).map_err(ChatFailure::into_gateway)
+    chat_told(provider, body, max_response_bytes, direct, text_only, false).await.map(|told| told.answer).map_err(ChatFailure::into_gateway)
 }
 
 /// What a buffered chat came to, with what its provider itself said of it: the translation of an Anthropic answer
@@ -190,13 +190,15 @@ fn told_usage(protocol: Protocol, value: &Value) -> Option<(u64, u64)> {
     }
 }
 
-/// [`chat_buffered`], saying what the provider counted and how a failure stands. Dropping the future drops the request.
+/// [`chat_buffered`], saying what the provider counted and how a failure stands. Dropping the future drops the request:
+/// with `patient`, that is how its caller ends one that takes too long, and the usual two minutes do not.
 pub(crate) async fn chat_told(
     provider: &AiProvider,
     mut body: Value,
     max_response_bytes: u64,
     direct: bool,
     text_only: bool,
+    patient: bool,
 ) -> Result<Told, ChatFailure> {
     ensure_model(provider, &mut body).map_err(ChatFailure::NotSent)?;
     if let Some(obj) = body.as_object_mut() {
@@ -212,7 +214,11 @@ pub(crate) async fn chat_told(
         Protocol::Anthropic => openai_chat_to_anthropic(&body),
     };
 
-    let client = client_for(provider, false, direct, &target).map_err(ChatFailure::NotSent)?;
+    let client = match patient {
+        true => egress::patient_client(direct || provider.allow_local, &target).map_err(GatewayError::Upstream),
+        false => client_for(provider, false, direct, &target),
+    };
+    let client = client.map_err(ChatFailure::NotSent)?;
     let rb = apply_auth(with_json_body(client.post(target.url.clone()), &out_body).map_err(ChatFailure::NotSent)?, provider, key.as_deref());
     read_told(rb.send().await.map_err(unsent)?, provider.protocol, max_response_bytes, text_only).await
 }

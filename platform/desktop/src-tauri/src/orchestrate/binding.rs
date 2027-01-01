@@ -148,10 +148,11 @@ pub(super) enum Provider {
 }
 
 impl Provider {
-    /// Put a chat to it and wait for the whole answer. `direct`: not through the computer's proxy.
+    /// Put a chat to it and wait for the whole answer, for as long as the caller does. `direct`: not through the computer's
+    /// proxy.
     pub async fn chat(&self, body: Value, most: u64, direct: bool) -> Result<Told, ChatFailure> {
         match self {
-            Provider::Known(provider) => chat_told(provider, body, most, direct, false).await,
+            Provider::Known(provider) => chat_told(provider, body, most, direct, false, true).await,
             Provider::Lent(node) => match network() {
                 Some(net) => chat_told_by(&net, node, &body, most).await,
                 None => Err(no_network()),

@@ -1931,6 +1931,22 @@ async fn waiting_for_a_turn_is_not_being_late() {
     assert_eq!(app.decide(&run, with(question("odd", "red", 0), json!({ "queueSeconds": 0 }))).await.0, 400);
 }
 
+/// A question has the time its app gave it, whatever every other caller of a provider is given.
+#[tokio::test]
+async fn a_model_may_take_as_long_as_the_question_says() {
+    use crate::ai::egress::tests::SHORT;
+    let w = world().await;
+    w.cloud.answers(|_| says(HOSTED, r#"{"action":"wait"}"#).after(Duration::from_millis(1_200)));
+    let app = w.duel(1.0).await;
+    let run = app.opens().await;
+    SHORT.set(Some(Duration::from_millis(300)));
+    let (_, d) = app.decide(&run, question("one", "blue", 0)).await;
+    assert_eq!((&d["status"], &d["settlement"]), (&json!("decided"), &json!("settled")), "{d}");
+    let company = w.ai.providers.lock().unwrap().get_full("company").unwrap();
+    assert!(crate::ai::gateway::chat(&company, json!({ "messages": [] })).await.is_err(), "the others keep their limit");
+    SHORT.set(None);
+}
+
 /// An engine that is taken is waited for; one that says something is wrong is asked a few times and no more.
 #[tokio::test]
 async fn a_model_that_will_not_load_does_not_hold_the_queue() {

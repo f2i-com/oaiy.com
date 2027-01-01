@@ -28,8 +28,9 @@ const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// from a picture model takes a minute or two to load the language model again), so neither cap above may cut
 /// it: the whole request and the silence before its first token get the engine's wait.
 const ENGINE_WAIT: Duration = Duration::from_secs(15 * 60);
-/// Pictures are answered once all of them are made, with not a byte before: whoever asks says how long that may take.
-const PICTURE_WAIT: Duration = Duration::from_secs(60 * 60);
+/// What is waited for by a clock of the asker's own, who drops the request when its time is up: pictures, which are
+/// answered once all of them are made, with not a byte before, and the questions apps ask (`orchestrate`).
+const PATIENT_WAIT: Duration = Duration::from_secs(60 * 60);
 
 /// Reject any address a proxy must never reach (identical predicate to
 /// `downloads::is_disallowed_ip`): loopback, RFC1918 private, link-local incl.
@@ -315,15 +316,18 @@ pub fn client(streaming: bool, target: &Target) -> Result<reqwest::Client, Strin
 /// loopback prompts off this computer. Ordinary configured gateways keep their
 /// existing proxy behavior.
 pub(super) fn provider_client(streaming: bool, direct: bool, target: &Target) -> Result<reqwest::Client, String> {
+    let (whole, idle) = (REQUEST_TIMEOUT, READ_IDLE_TIMEOUT);
+    #[cfg(test)]
+    let (whole, idle) = tests::SHORT.get().map_or((whole, idle), |short| (short, short));
     let mut builder = target.pin(reqwest::Client::builder())
         .user_agent(concat!("oaiy-desktop/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
         // Idle-read guard on BOTH paths: a stalled upstream is reclaimed even on
         // the streaming path, which omits the whole-request timeout below.
-        .read_timeout(READ_IDLE_TIMEOUT);
+        .read_timeout(idle);
     if !streaming {
-        builder = builder.timeout(REQUEST_TIMEOUT);
+        builder = builder.timeout(whole);
     }
     if direct { builder = builder.no_proxy(); }
     builder.build().map_err(|e| format!("http client build failed: {e}"))
@@ -334,9 +338,9 @@ pub(super) fn engine_client(streaming: bool, target: &Target) -> Result<reqwest:
     waiting_client(ENGINE_WAIT, !streaming, true, target)
 }
 
-/// The client pictures are asked for with: see `PICTURE_WAIT`.
+/// The client of an asker that keeps the time itself: see `PATIENT_WAIT`.
 pub(super) fn patient_client(direct: bool, target: &Target) -> Result<reqwest::Client, String> {
-    waiting_client(PICTURE_WAIT, true, direct, target)
+    waiting_client(PATIENT_WAIT, true, direct, target)
 }
 
 /// A client that hears nothing for as long as `wait` before it gives up, or has the `whole` answer within it.
@@ -356,8 +360,13 @@ fn waiting_client(wait: Duration, whole: bool, direct: bool, target: &Target) ->
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// What a test on this thread has in place of the two minutes `provider_client` gives a call.
+        pub(crate) static SHORT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+    }
 
     #[test]
     fn blocks_non_https_and_internal_targets() {
