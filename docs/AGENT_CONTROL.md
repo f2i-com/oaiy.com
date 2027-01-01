@@ -164,23 +164,28 @@ there is no dashboard to show it in. A plugin's permissions step is never record
 by a tool: `plugin_setup_step_done` refuses it, and `plugin_setup_finish` is refused
 until the person has accepted.
 
+## Connecting a client of your own
+
+On a [server](SERVER.md), make a token for it with `sudo oaiyctl auth token create --preset mcp`, and give the client the
+address `http://127.0.0.1:17972/api/mcp` with that token as its bearer token. A client that holds it makes changes at once:
+nobody is asked first, as the Agent's own screen does.
+
 ## Trying it
 
-With a headless `oaiy-server` started with a random `OAIY_SERVER_TOKEN` (`export OAIY_SERVER_TOKEN="$(openssl rand -base64 32)"`;
-the server refuses an example such as `secret` or `change-me`; see the
-[Building OAIY](DEVELOPING.md#the-headless-server)):
+On a server whose owner login exists (`oaiy-server auth init`), make a token for this and put it in `MCP_TOKEN`:
+`oaiy-server auth token create --preset mcp`. `OAIY_SERVER_TOKEN` is not one: it is refused here (`403 insufficient_scope`).
 
 ```sh
 curl -s http://127.0.0.1:17972/api/mcp \
-  -H "Authorization: Bearer $OAIY_SERVER_TOKEN" -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $MCP_TOKEN" -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"1"}}}'
 
 # the read tools only, as the Front desk's runner sees them
 curl -s http://127.0.0.1:17972/api/mcp \
-  -H "Authorization: Bearer $OAIY_SERVER_TOKEN" -H 'Content-Type: application/json' -H 'X-OAIY-Session: runner' \
+  -H "Authorization: Bearer $MCP_TOKEN" -H 'Content-Type: application/json' -H 'X-OAIY-Session: runner' \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
 
 curl -s http://127.0.0.1:17972/api/mcp \
-  -H "Authorization: Bearer $OAIY_SERVER_TOKEN" -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $MCP_TOKEN" -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"status","arguments":{}}}'
 ```

@@ -52,6 +52,11 @@ export function problemsOf({ release, ci, unit }) {
       }
     }
   }
+  // The other builds of it (ARM64's own job).
+  for (const line of release.split('\n').filter((l) => /cargo\s+build\b.*--bin[ =]oaiy-server\b/.test(l) && !step?.[0].includes(l))) {
+    const lacks = SHIPS.map(([f]) => f).filter((f) => !featuresOf(line).includes(f));
+    if (lacks.length) problems.push(`release.yml builds a headless server without ${lacks.join(' and ')} (${line.trim()})`);
+  }
   // The evidence that goes out with the release says how the headless server was built.
   const evidence = /headless:\s*\[([^\]]*)\]/.exec(release);
   if (!evidence) problems.push('release.yml records no features for the headless server in the release evidence');

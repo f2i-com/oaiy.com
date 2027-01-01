@@ -71,7 +71,7 @@ at other builds of the Agent and the flow editor.
 
 ```sh
 cd platform/desktop/src-tauri
-cargo build --release --no-default-features --features web --bin oaiy-server
+cargo build --release --no-default-features --features web,engines --bin oaiy-server
 export OAIY_SERVER_TOKEN="$(openssl rand -base64 32)"
 ./target/release/oaiy-server
 curl http://127.0.0.1:17972/api/health
@@ -79,7 +79,10 @@ curl http://127.0.0.1:17972/api/health
 
 Without the `gui` feature there is no Tauri, WebView or GTK. The `web` feature is the web login
 (the owner's password, the sign-in page, `oaiy-server auth init`): the release builds the server with it, and a
-server put on a network needs it. It is configured by environment variables, among them:
+server put on a network needs it. The `engines` feature starts the AI engines beside the server, from
+`OAIY_ENGINES_DIR`, `resources/engines` or the repository's `target/release`. `npm run build:server` in
+`platform/desktop` builds the dashboard it serves. [SERVER.md](SERVER.md) is the guide for the person who runs one. It is
+configured by environment variables, among them:
 
 | Variable | Default | What |
 |---|---|---|
@@ -88,7 +91,8 @@ server put on a network needs it. It is configured by environment variables, amo
 | `OAIY_SERVER_BIND` | loopback | `lan` listens on every interface, bearer tokens only, and needs an owner login first (`oaiy-server auth init`); or an address |
 | `OAIY_PUBLIC_URL`, `OAIY_TRUSTED_PROXIES` | none | `https://<host>` of the dashboard when a reverse proxy is in front, and the proxy's address or network (required with a bind beyond loopback) |
 | `OAIY_SERVER_TOKEN` | none | a bearer token for its protected routes: 32 to 256 characters, no common pattern (a guard against the obvious, not a strength meter: `openssl rand -base64 32`); one that has one stops the server (exit 78) |
-| `OAIY_ENGINES_UI` | none | an `oaiy-studio` control port to relay (`http://127.0.0.1:7860`) |
+| `OAIY_ENGINES` | on | `off` runs no AI engines |
+| `OAIY_ENGINES_UI` | none | an `oaiy-studio` started apart from the server, to relay (`http://127.0.0.1:7860`); the server then starts none |
 | `OAIY_VOICE_GATEWAY` | on | `off` (or `0`, `false`) leaves 17872 alone, for a server run beside a desktop; a port from 1024 up serves the gateway there; anything else (`on`, `1`) is on, at 17872 |
 | `OAIY_PLUGIN_SOURCES` | none | a folder of plugin folders the setup catalog offers |
 | `OAIY_MODELS_DIR`, `OAIY_HF_TOKEN` | | where downloads go, and a Hugging Face token |

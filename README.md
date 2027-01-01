@@ -117,7 +117,7 @@ provider. You choose the models and a spending limit when the app asks, and the 
 | **Mac** | [Disk image (`.dmg`)](https://github.com/f2i-com/oaiy.com/releases/latest) | Apple silicon only. Signed and notarised. |
 | **Linux** | [AppImage, `.deb` or `.rpm`](https://github.com/f2i-com/oaiy.com/releases/latest) | 64-bit Intel or AMD. Newer and less tested than Windows. |
 | **Browser** | [oaiy.com](https://oaiy.com/workspace.html) | The Agent and Flows, with nothing to install. Bring your own AI provider or local server. |
-| **Server** | [`oaiy-server`](https://github.com/f2i-com/oaiy.com/releases/latest) | OAIY without a window. [How to run it](docs/DEVELOPING.md#the-headless-server) |
+| **Server** | [`oaiy-server`](https://github.com/f2i-com/oaiy.com/releases/latest) | OAIY without a window, with its AI engines, for Linux (x86-64 and ARM64) and Windows. [How to run it](docs/SERVER.md) |
 
 1. **Open OAIY** and choose your AI: a model on this computer, or your ChatGPT account.
 2. **Decide what the Agent may change.** It can set up the rest of OAIY for you, and every

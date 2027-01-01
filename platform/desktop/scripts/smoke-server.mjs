@@ -150,3 +150,84 @@ try {
   assert.ok(path.basename(data).startsWith('oaiy-smoke-'));
   fs.rmSync(data, { recursive: true, force: true });
 }
+
+// The whole of it, as a person has it: a new data folder, the engines this download carries (no stand-in, and no model),
+// the dashboard's pages, and the MCP server.
+const whole = fs.mkdtempSync(path.join(os.tmpdir(), 'oaiy-smoke-'));
+async function freePort() {
+  const held = net.createServer().listen(0, '127.0.0.1');
+  await once(held, 'listening');
+  const { port: free } = held.address();
+  await new Promise(resolve => held.close(resolve));
+  return free;
+}
+const [api, ui, gateway] = [await freePort(), await freePort(), await freePort()];
+fs.mkdirSync(path.join(whole, 'engines'));
+fs.writeFileSync(path.join(whole, 'engines', 'oaiy-studio.json'), JSON.stringify({
+  ui: { host: '127.0.0.1', port: ui, open: 'none' }, gateway: { host: '127.0.0.1', port: gateway },
+}));
+const wholeEnv = { ...baseEnv, OAIY_DATA_DIR: whole, OAIY_SERVER_PORT: String(api), OAIY_ENGINES: 'launch', OAIY_VOICE_GATEWAY: 'off' };
+// (what the installer and its owner type: a login, and a token for an MCP client; neither is printed here)
+const typed = (...args) => {
+  const done = spawnSync(server, args, { cwd: root, env: wholeEnv, encoding: 'utf8', windowsHide: true, timeout: 30000 });
+  assert.equal(done.status, 0, `oaiy-server ${args.slice(0, 3).join(' ')}: ${done.stderr}`);
+  return done.stdout;
+};
+typed('auth', 'init', '--generate', '--new-folder');
+const mcpToken = typed('auth', 'token', 'create', '--preset', 'mcp').split(/\s+/).find(word => word.length > 30);
+assert.ok(mcpToken, 'the console gives the token');
+const full = spawn(server, [], { cwd: root, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...wholeEnv, OAIY_SERVER_TOKEN: token } });
+let said = '';
+full.stdout.on('data', chunk => { said = (said + chunk).slice(-12000); });
+full.stderr.on('data', chunk => { said = (said + chunk).slice(-12000); });
+const get = (port, route, headers = {}) => new Promise((resolve, reject) => {
+  http.get({ host: '127.0.0.1', port, path: route, headers, timeout: 10000 }, (res) => {
+    let body = '';
+    res.setEncoding('utf8').on('data', chunk => { body += chunk; }).on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }));
+  }).on('error', reject).on('timeout', function late() { this.destroy(new Error(`${route}: no answer in 10 s`)); });
+});
+try {
+  const mine = { Authorization: `Bearer ${token}` };
+  let engine = {};
+  for (let i = 0; i < 300 && engine.running !== true; i++) {
+    if (full.exitCode !== null) throw new Error(`Server exited ${full.exitCode}: ${said}`);
+    try { engine = JSON.parse((await get(api, '/api/engines', mine)).body); } catch { /* not listening yet */ }
+    await delay(100);
+  }
+  assert.equal(engine.running, true, `the engines in the download did not start: ${said}`);
+  const control = await get(ui, '/');
+  assert.equal(control.status, 200);
+  assert.match(control.body, /<html/i, 'the engines\' own page');
+  assert.equal((await get(gateway, '/v1/discovery')).status, 200, 'the gateway answers');
+  const dashboard = await get(api, '/', { Host: `dash.oaiy.localhost:${api}` });
+  assert.equal(dashboard.status, 200, dashboard.body.slice(0, 300));
+  const script = dashboard.body.match(/src="(\/assets\/[^"]+\.js)"/)?.[1];
+  assert.ok(script, `the dashboard names its script: ${dashboard.body.slice(0, 600)}`);
+  assert.match((await get(api, script, { Host: `dash.oaiy.localhost:${api}` })).headers['content-type'], /javascript/);
+  const mcp = async (bearer, method, params) => {
+    const res = await fetch(`http://127.0.0.1:${api}/api/mcp`, {
+      method: 'POST', headers: { Authorization: `Bearer ${bearer}`, 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(20000),
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    });
+    return { status: res.status, body: await res.json() };
+  };
+  const hello = { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'smoke', version: '1' } };
+  assert.equal((await mcp(token, 'initialize', hello)).status, 403, 'the plain server token is not an MCP client');
+  assert.ok((await mcp(mcpToken, 'initialize', hello)).body.result?.serverInfo, 'MCP says hello');
+  const tools = (await mcp(mcpToken, 'tools/list', {})).body.result.tools;
+  const status = await mcp(mcpToken, 'tools/call', { name: 'status', arguments: {} });
+  assert.ok(status.body.result && !status.body.result.isError, JSON.stringify(status.body).slice(0, 400));
+  console.log(`PASS: its own engines, their page and gateway, the dashboard, MCP with a token of its own (${tools.length} tools)`);
+} finally {
+  const exited = once(full, 'exit');
+  full.kill();
+  if (full.exitCode === null) await exited;
+  // (nothing it started is left holding a port)
+  let left = true;
+  for (let i = 0; i < 50 && left; i++) {
+    left = await get(gateway, '/v1/discovery').then(() => true, () => false);
+    if (left) await delay(100);
+  }
+  fs.rmSync(whole, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  assert.equal(left, false, 'the engines outlived the server');
+}

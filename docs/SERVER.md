@@ -1,0 +1,80 @@
+# OAIY on a server
+
+`oaiy-server` is OAIY without a window: flows, plugins, paired computers, the AI engines and an MCP server, on a Linux
+machine with no screen. It comes for x86-64 and for 64-bit ARM. A graphics card is used where there is one; without one,
+models run on the processor.
+
+## Install
+
+Download `oaiy-server-<version>-linux-x86_64.tar.gz` or `-linux-arm64.tar.gz` from the
+[latest release](https://github.com/f2i-com/oaiy.com/releases/latest), then:
+
+```sh
+mkdir oaiy && tar -C oaiy -xzf oaiy-server-*.tar.gz && cd oaiy
+sudo ./install.sh
+```
+
+It installs to `/opt/oaiy/<version>`, runs as a service under a user of its own (`oaiy`), starts with the computer, and
+prints the owner's password once. Needs systemd and glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36).
+
+- **Update:** unpack the new version and run its `install.sh`. Settings, models and flows stay.
+- **Remove:** `sudo ./install.sh --uninstall`. Your data stays in `/var/lib/oaiy`.
+
+## Open it from your own computer
+
+Nothing is open to the network after an install. Reach it through SSH:
+
+```sh
+ssh -L 17972:127.0.0.1:17972 -L 7860:127.0.0.1:7860 -L 8080:127.0.0.1:8080 you@your-server
+```
+
+| Page | Address |
+|---|---|
+| Dashboard | <http://dash.oaiy.localhost:17972> |
+| Engines: download and choose models | <http://127.0.0.1:7860> |
+| The models' API, as OpenAI's | `http://127.0.0.1:8080/v1` |
+
+The Agent and the flow editor are not in the server's dashboard. Use them on [oaiy.com](https://oaiy.com/workspace.html) or
+in OAIY Desktop, which can pair with the server.
+
+To serve the dashboard on a name of your own, put a proxy with HTTPS in front of it:
+[platform/desktop/README.md](../platform/desktop/README.md#the-web-login-oaiy-server-built-with---features-web).
+
+## Choose a model
+
+Open Engines, go to **Get models** and download one. Without a graphics card, pick a small one: a model of 1 to 4 billion
+parameters in a 4-bit GGUF file answers at a readable speed on an ordinary server processor. The engine tries several
+numbers of threads during a reply and keeps the fastest.
+
+A model file you already have goes in `/var/lib/oaiy/models`, readable by the user `oaiy`. Then add it in Engines.
+
+## Connect an AI client (MCP)
+
+```sh
+sudo oaiyctl auth token create --preset mcp
+```
+
+Give the client the address `http://127.0.0.1:17972/api/mcp` and the token as its bearer token. It can then read and change
+OAIY's settings, flows, contacts and calendar. **A change is made at once, without asking you**: give the token only to a
+client you trust with that. [What it can do](AGENT_CONTROL.md).
+
+## Settings
+
+They are in `/etc/oaiy/oaiy.env`. After a change: `sudo systemctl restart oaiy-server`.
+
+| Setting | What it does |
+|---|---|
+| `OAIY_ENGINES=off` | no AI engines on this server |
+| `OAIY_MODELS_DIR` | where model files are kept |
+| `OAIY_HF_TOKEN` | a Hugging Face token, for models that need one |
+| `OAIY_SERVER_BIND` | `lan` to listen on the network (tokens only, no dashboard) |
+
+[All of them](../platform/desktop/README.md#headless-server-oaiy-server).
+
+## When something is wrong
+
+```sh
+sudo oaiyctl check                 # what in the settings is not right
+journalctl -u oaiy-server -e       # what the server said
+sudo oaiyctl auth reset-password --generate
+```

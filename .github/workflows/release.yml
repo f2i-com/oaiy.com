@@ -610,6 +610,127 @@ jobs:
           path: release/*
           if-no-files-found: error
 
+  # ---------------------------------------------------------------- the server for ARM64
+  # `oaiy-server` with its AI engines for a 64-bit ARM Linux server (Ampere, Graviton, a Raspberry Pi 5): what the desktop
+  # job's Linux leg makes for x86-64, without the desktop, built and run on an ARM64 runner.
+  server-arm64:
+    name: Server (linux-arm64)
+    needs: meta
+    runs-on: ubuntu-22.04-arm
+    env:
+      ZIPP_RELEASE: ${{ needs.meta.outputs.zipp-release }}
+      ZIPP_SUMS_SHA256: ${{ needs.meta.outputs.zipp-sums-sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.meta.outputs.revision }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install the ZIPP release
+        run: node platform/scripts/fetch-zipp-release.mjs --ensure
+
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable (pinned revision)
+
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+        with:
+          workspaces: |
+            platform/desktop/src-tauri
+            . -> target
+
+      - name: Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev
+
+      - name: Stamp the version from the tag
+        shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          node -e '
+            const fs = require("fs"); const v = process.argv[1];
+            const conf = "platform/desktop/src-tauri/tauri.conf.json";
+            const j = JSON.parse(fs.readFileSync(conf, "utf8")); j.version = v;
+            fs.writeFileSync(conf, JSON.stringify(j, null, 2) + "\n");
+            const toml = "platform/desktop/src-tauri/Cargo.toml";
+            fs.writeFileSync(toml, fs.readFileSync(toml, "utf8").replace(/^version = "[^"]+"/m, `version = "${v}"`));
+            console.log("stamped", v);
+          ' "$VERSION"
+
+      - name: Install and build the CLI
+        working-directory: platform/cli
+        run: |
+          npm ci
+          npm run build
+
+      - name: Install the dashboard's dependencies
+        working-directory: platform/desktop
+        run: npm ci
+
+      - name: Build the AI engines and the voice
+        run: |
+          cargo build --release --locked -p oaiy-llm-server --no-default-features --features webgpu --bin oaiy-llm-server-webgpu
+          cargo build --release --locked -p oaiy-media
+          cargo build --release --locked -p oaiy-voice
+          for program in oaiy-llm-server-webgpu oaiy-media oaiy-voice; do "target/release/$program" --help > /dev/null; done
+
+      # What `tauri build` stages for the desktop: the CLI with its engine, and the three programs.
+      - name: Stage the CLI and the engines
+        working-directory: platform/desktop
+        run: |
+          node scripts/sync-cli.mjs
+          node scripts/stage-engines.mjs
+
+      - name: Build the ARM64 server and its pages
+        working-directory: platform/desktop
+        run: |
+          npm run build:server
+          cd src-tauri
+          cargo build --release --no-default-features --features web,engines --bin oaiy-server
+
+      - name: Package it, unpack it, and run a flow
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p release verified
+          node platform/desktop/scripts/package-server.mjs platform/desktop/src-tauri/target/release/oaiy-server headless-dist
+          tar -C headless-dist -czf "release/oaiy-server-$VERSION-linux-arm64.tar.gz" .
+          tar -C verified -xzf "release/oaiy-server-$VERSION-linux-arm64.tar.gz"
+          node platform/desktop/scripts/smoke-server.mjs verified
+
+      - name: Release evidence (linux-arm64)
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          REVISION: ${{ needs.meta.outputs.revision }}
+        run: |
+          node -e '
+            const fs = require("fs"); const crypto = require("crypto"); const { execSync } = require("child_process");
+            const said = (c) => execSync(c).toString().trim();
+            const files = fs.readdirSync("release").map(name => ({ name, sha256: crypto.createHash("sha256").update(fs.readFileSync("release/" + name)).digest("hex") }));
+            fs.writeFileSync("release/release-evidence-linux-arm64.json", JSON.stringify({
+              component: "headless", version: process.env.VERSION, revision: process.env.REVISION,
+              target: "linux-arm64", runner: process.env.RUNNER_OS + " " + process.env.RUNNER_ARCH,
+              features: { server: ["--no-default-features", "--features web,engines"] },
+              toolchain: { rustc: said("rustc --version"), cargo: said("cargo --version"), node: process.version },
+              verification: { status: "unverified", gate: ".github/workflows/ci.yml@" + process.env.REVISION },
+              dependencyAudit: { status: "pending", tool: "npm audit --audit-level=high; cargo audit --deny warnings (ci.yml)", level: "high", revision: process.env.REVISION },
+              tests: { extractedHeadlessSmoke: "smoke-server.mjs verified (fresh profile, no system Node)" },
+              artifacts: files, builtAt: new Date().toISOString(),
+            }, null, 2) + "\n");
+          '
+          cat release/release-evidence-linux-arm64.json
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: server-linux-arm64
+          path: release/*
+          if-no-files-found: error
+
   # ---------------------------------------------------------------- signing
   # The only place the updater key is used, and the only job that can read it. The
   # `release` environment holds the two secrets, and its rules (tags only:
@@ -717,7 +838,7 @@ jobs:
     name: Publish release
     # Publication needs the verification gate, every build AND the signatures, all at
     # the same resolved revision (OAI-01): a failing test in any lane blocks it.
-    needs: [meta, verify, web, desktop, sign]
+    needs: [meta, verify, web, desktop, server-arm64, sign]
     if: needs.meta.outputs.is_tag == 'true'
     runs-on: ubuntu-latest
     # The only job that writes to the repository (it publishes the release).
@@ -772,7 +893,7 @@ jobs:
             [[ "$run_id" == "$GITHUB_RUN_ID" ]] || { echo "::error::$f was attested by run '$run_id', not this run $GITHUB_RUN_ID"; exit 1; }
             count=$((count+1))
           done
-          [[ "$count" -ge 3 ]] || { echo "::error::expected evidence for web, linux and windows; found $count"; exit 1; }
+          [[ "$count" -ge 4 ]] || { echo "::error::expected evidence for web, linux, windows and linux-arm64; found $count"; exit 1; }
           echo "release evidence verified for $REVISION ($count files, run $GITHUB_RUN_ID attempt ${GITHUB_RUN_ATTEMPT:-1})"
 
       # The update feed OAIY Desktop reads (releases/latest/download/latest.json):
@@ -821,8 +942,11 @@ jobs:
             only when you press the button in Settings.
             The \`.msi\`, \`.deb\` and \`.rpm\` are not updated from inside OAIY: download a newer one.
 
-          **oaiy-server** — the same local API with no window, tray or GTK, for a Linux or
-          Windows host that the CLI or a hosted web app drives. See \`platform/desktop/README.md\`.
+          **oaiy-server** — OAIY without a window, for a server: the same API, flows and plugins, the AI engines
+          (on a graphics card through WebGPU, or the processor alone), an MCP server, and the dashboard in a browser.
+          - Linux: \`oaiy-server-$VERSION-linux-x86_64.tar.gz\` or \`-linux-arm64.tar.gz\`: unpack it and run
+            \`sudo ./install.sh\`. See \`docs/SERVER.md\`.
+          - Windows: \`oaiy-server-$VERSION-windows-x64.zip\`
 
           **oaiy-cli** — \`oaiy-cli-$VERSION.tar.gz\` is the CLI alone, OS-neutral (JavaScript +
           the ZIPP $ZIPP_RELEASE web-python engine), for a product that embeds it: \`oaiy.mjs\`, both

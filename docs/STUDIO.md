@@ -82,9 +82,8 @@ oaiy-media`, and the language-model server as the installer's build does it (`ca
 oaiy-llm-server-webgpu`), the three programs in one folder. Checked on a clean Ubuntu
 24.04 with no screen and no graphics card: the three build on Ubuntu 22.04, the host
 starts, and from another machine the page comes, the API answers the key and refuses
-without it. No model was run there. `oaiy-server` is the other half of OAIY without a
-window (flows, plugins, services: [its section](../platform/desktop/README.md#headless-server-oaiy-server));
-it serves an API and no pages.
+without it. No model was run there. To have all of OAIY on a server, with these engines
+in it, install `oaiy-server` instead: [SERVER.md](SERVER.md).
 
 ### The UI
 

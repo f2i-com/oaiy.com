@@ -313,15 +313,16 @@ desktop has; where there is none (a container, a minimal server),
 
 ## Headless server (`oaiy-server`)
 
+**To install one, see [docs/SERVER.md](../../docs/SERVER.md).** This section is how it is made.
+
 The same HTTP API (`/api/services`, `/api/models`, `/api/python`, …) without a
-window, tray, or webview — for running on a server where the Node CLI or a
-hosted oaiy-web drives it. It's a second binary in this crate
+window, tray, or webview. It's a second binary in this crate
 (`src/bin/oaiy-server.rs`) sharing all the service code; the GUI's
 AppHandle-backed config is swapped for an env-var one (`ConfigProvider`).
 
 ```bash
 cargo run --bin oaiy-server                                   # dev (links tauri)
-cargo build --release --no-default-features --features web --bin oaiy-server  # tauri-free, with the web login: what the release builds
+cargo build --release --no-default-features --features web,engines --bin oaiy-server  # tauri-free, with the web login and the AI engines: what the release builds
 ```
 
 The GUI and the server share one crate but split on a default **`gui`** Cargo
@@ -332,6 +333,9 @@ pass `--features gui` for the GUI. The **`web`** feature is the server's web log
 (the owner's password, the sign-in page, `oaiy-server auth init`); the release builds
 the server with it (`scripts/check-release.mjs` fails if it does not), its default access
 mode is `scoped`, and a lan or a proxied install needs it (a build without it says so).
+The **`engines`** feature starts the AI engines beside the server, as the desktop does; the release
+builds with it too. `npm run build:server` builds the dashboard (`dist-server`), which the server finds in
+`resources/dashboard` beside it and serves behind the sign-in (`src-tauri/src/pages.rs`).
 
 A server links to a FormLogic account with a one-time code made there ("Connect an OAIY
 server"), since the desktop's browser approval ends on the approving computer's own loopback:
@@ -360,6 +364,8 @@ Configuration is by environment variable (no pointer file):
 | `OAIY_PLUGIN_DEV_MODE` | debug: `true`, release: `false` | `0`/`false` runs plugins against real hardware; `1`/`true` simulates. Invalid values keep simulation enabled. **`1`/`true` also makes a release build start unsigned plugins** (a debug build always does, whatever this says: `0` there means real hardware); any other value in a release build does not. See [Package trust](../../docs/PLUGINS.md#package-trust). |
 | `OAIY_SERVER_TOKEN` | — | bearer token for non-public headless APIs: 32 to 256 printable characters with **no common pattern: a guard against the obvious, not a strength meter** (no placeholder word like `test`, no run like `1234` or `acegikmo` or `a1b2c3d4`, no repeated piece in either case, no phrase of common words, not the hash of `password`; 128 bits is estimated from the alphabet and the length, and says nothing of how the token was made). Make one with `openssl rand -base64 32`: every tool's tokens pass 99.7 times in a hundred or more. One that fails stops the server (exit 78) and the line says what matched and where, never what the token says there |
 | `OAIY_HF_TOKEN` | — | HuggingFace token for gated downloads |
+| `OAIY_ENGINES` | on | `off` runs no AI engines on this server |
+| `OAIY_ENGINES_UI` | — | the control port of an `oaiy-studio` started apart from the server (`http://127.0.0.1:7860`): the server relays it and starts none |
 | `OAIY_UPDATE_FEED` | — | **debug builds only** (a release build ignores it): read the update feed from this address instead of GitHub's, for tests against a local stub |
 
 **Auth:** set `OAIY_SERVER_TOKEN` and send it as `Authorization: Bearer …`.
