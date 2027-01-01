@@ -525,6 +525,11 @@ pub(super) async fn hold(stage: Stage, mut talk: Conversation, mut to: mpsc::Unb
     h.leave(why, to).await;
 }
 
+/// What the model is to say of a line: its words, without the tags of a lightweight voice, which it would read out.
+fn words(job: &SpeakJob) -> String {
+    crate::voice::effects::without(&job.text).trim().to_string()
+}
+
 impl Holding {
     fn given_by_the_call(&mut self, t: To) {
         match t {
@@ -536,8 +541,12 @@ impl Holding {
                     self.give(second);
                 }
             }
-            To::Line(job) => {
-                if job.epoch == self.stage.epoch.load(Ordering::SeqCst) && !job.text.trim().is_empty() {
+            To::Line(mut job) => {
+                // (a goodbye with no words in it ends the call all the same)
+                if job.then_hangup.is_some() && words(&job).is_empty() {
+                    job.text = DEFAULT_GOODBYE.into();
+                }
+                if job.epoch == self.stage.epoch.load(Ordering::SeqCst) && !words(&job).is_empty() {
                     let first = job.greeting && self.sent == 0;
                     self.waiting.push_back((job, Instant::now()));
                     // (the caller waits for it: a second of silence is given for it at once, theirs as it has passed)
@@ -566,7 +575,7 @@ impl Holding {
             if job.then_hangup.is_some() && self.turn && self.line.is_none() {
                 break;
             }
-            say.push(job.text.clone());
+            say.push(words(job));
             self.given.extend(self.waiting.pop_front().map(|(job, _)| job));
         }
         self.sent += 1;
@@ -601,7 +610,7 @@ impl Holding {
         if self.turn || self.line.is_some() || !self.given.is_empty() {
             return;
         }
-        let Some(goodbye) = self.waiting.front().filter(|(job, _)| job.then_hangup.is_some()).map(|(job, _)| &job.text) else { return };
+        let Some(goodbye) = self.waiting.front().filter(|(job, _)| job.then_hangup.is_some()).map(|(job, _)| words(job)) else { return };
         if !self.said_last.as_ref().is_some_and(|(said, at)| at.elapsed() < PARTED_WITHIN && parted(said, &goodbye)) {
             if !self.stage.caller.busy() {
                 self.give(vec![0; SECOND]);

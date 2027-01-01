@@ -456,6 +456,23 @@ async fn words_said_before_the_model_was_on_the_line_are_marked_for_the_app() {
     assert!(words.get("beforeModel").is_none(), "it heard these itself: {words}");
 }
 
+/// A lightweight voice's tags are for that voice: the model says the words alone. A goodbye with none still ends the call.
+#[tokio::test]
+async fn it_is_not_given_the_tags_of_a_lightweight_voice_to_read_out() {
+    let greeting = "[excited] Hi, this is the bakery! [laugh] How can I help?";
+    let mut h = Held::offered(LiveModel::default(), json!({"greeting": greeting}), |_| {}).await;
+    h.converse().await.unwrap();
+    h.aokie.caller_live(tone(60_000, 40.0));
+    // (the app knows the greeting by its whole text)
+    assert_eq!(h.aokie.event("call.said", secs(5)).await.unwrap()["text"], greeting);
+    h.aokie.text("formlogic.realtime.output_item_done", secs(3)).await.unwrap();
+    let id = finishes(&mut h, "[sigh]").await;
+    let asked = h.aokie.text("formlogic.realtime.hangup_requested", secs(4)).await.expect("the phone hangs up");
+    assert_eq!(asked["toolCallId"], id);
+    let said: Vec<Value> = h.model.units().iter().flat_map(|u| u["say"].as_array().cloned().unwrap_or_default()).collect();
+    assert_eq!(said, ["Hi, this is the bakery! How can I help?", DEFAULT_GOODBYE]);
+}
+
 #[tokio::test]
 async fn a_hush_takes_back_what_the_phone_has_of_a_turn_and_stops_the_model() {
     let mut h = Held::held().await;

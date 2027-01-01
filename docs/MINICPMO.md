@@ -45,7 +45,8 @@ it does right away unless a call is going on.
 - **How fast it speaks, and with how much feeling, is the model's own.** It has no setting for either.
 - **The voices are nobody's.** They were designed from written descriptions with Qwen3-TTS VoiceDesign, not copied from a
   person. The model speaks in each as it does in its own: from a few seconds of that voice.
-- Your own clips, the Low VRAM voices and voice effects such as `[laugh]` are OAIY Voice's, and do not apply to it.
+- Your own clips, the Low VRAM voices and voice effects such as `[laugh]` are OAIY Voice's, and do not apply to it: it says
+  a greeting without them.
 
 ## On a call
 
