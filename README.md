@@ -102,7 +102,7 @@ Other programs on your computer can use OAIY's models too, through an OpenAI-sty
 
 **In your own apps.** An app can have several AI agents, each with a different model: one on your computer, another from a
 provider. You choose the models and a spending limit when the app asks, and the app never sees a key.
-[How apps use OAIY's models](docs/ORCHESTRATION.md)
+[How apps use OAIY's models](docs/ORCHESTRATION.md) · [How the Agent looks things up](docs/WEB.md)
 
 > [!NOTE]
 > Projects, contacts, messages and the calendar are kept on your computer. When you choose an online

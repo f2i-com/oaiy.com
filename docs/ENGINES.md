@@ -67,6 +67,10 @@ Every token is a small, well-planned job:
   job API). Image and video weights sit on the GPU, in RAM or on the SSD per your
   memory settings, and media jobs pause the LLM only when they need its GPU. See
   [the studio guide](STUDIO.md).
+- **LoRA adapters for Qwen3.5 GGUF models.** An adapter in llama.cpp's GGUF form is worked into the
+  model as it loads: `--lora NAME=FILE`, or the adapter added beside the model in OAIY. Ajax 9B comes
+  this way, and is in Engines → Add a model. The Agent gives it
+  [the tools it was trained on](TOOL-SETS.md).
 - **OrcaSAQ2 27B from original EXL3 safetensors.** Native Rust loading of
   mixed 3/3.5/4-bit decoder projections, a 6-bit head and int8 embeddings,
   with Qwen reasoning, XML tool calls and prompt caching. See

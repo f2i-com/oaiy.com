@@ -24,6 +24,7 @@ for what OAIY is and how to get it.
 | [AGENT_CONTROL.md](AGENT_CONTROL.md) | The control MCP server the Agent configures OAIY with: sessions, the switch, the audit log, and its fifty tools. |
 | [OAIY Desktop](../platform/desktop/README.md) | The desktop host (Tauri 2 and axum on `127.0.0.1:17972`): its HTTP API, service templates, the headless `oaiy-server`, the data folder. |
 | [ORCHESTRATION.md](ORCHESTRATION.md) | How an app (SoftN, FormLogic, a page or a program) asks the owner's AI models for decisions: being let in, runs, spending limits, private events, replay, the client and the codes. |
+| [WEB.md](WEB.md) | The Agent looking things up: searching the web, reading pages and using a website in a browser; the search engine, what it never does, and the routes. |
 | [UPDATES.md](UPDATES.md) | How OAIY finds, downloads, verifies and installs a newer release, when it will not, the headless server's manual upgrade, and the signing key. |
 | [The bridge protocol](../platform/protocol/README.md) | OAIY Bridge Protocol v1: how apps discover, run and follow flows on a desktop, with its JSON schemas and conformance suite. |
 | [relay-hosting-matrix.md](relay-hosting-matrix.md) | What a PHP host must do before the OAIY Relay can run on it, the one-file host probe that finds out in ten minutes, and what has been measured so far. |
@@ -79,6 +80,7 @@ were added.
 | [RECEPTIONIST.md](RECEPTIONIST.md) | The AI Receptionist, from the person's side. |
 | [CALLS.md](CALLS.md) | How a call is taken: listening all the time, taking turns, talking while a tool works, a sub-agent a call, missed calls. |
 | [MINICPMO.md](MINICPMO.md) | MiniCPM-o 5.5, a model that hears the caller and speaks itself: choosing it for calls, what stays OAIY's, and its live conversations for programs. |
+| [TOOL-SETS.md](TOOL-SETS.md) | Giving a model the tools it was trained on, by its own names: how OAIY picks them, writing a list, and Ajax 9B. |
 | [ecosystem/AOKIE_CONTRACT.md](ecosystem/AOKIE_CONTRACT.md) | What the Aokie phone bridge needs from OAIY: the process and its manifest, the voice loop, events, commands, the durable outbox, calls and texts. |
 | [ecosystem/SPEECH_MODELS.md](ecosystem/SPEECH_MODELS.md) | Research (September 2026) on the speech-to-text and text-to-speech models for real-time voice. |
 

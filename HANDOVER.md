@@ -14,6 +14,8 @@
 
 **Later on 1 January 2027:** OAIY on a Linux server with no screen, with its AI engines and its dashboard, for x86-64 and ARM64. See [the update](#update-after-0139-oaiy-on-a-server). Released in 0.1.40.
 
+**2 January 2027:** the Agent searches the web and uses a browser, models can have tools of their own, Ajax 9B, and SoftN v0.0.72. See [the update](#update-of-2-january-2027). Not released yet.
+
 **Before running saved flows**, review [the changes in saved flows](#saved-flows-that-answer-differently-now). In particular, steps after a loop that used to be skipped can now send messages or write files. Check those steps before running a flow with real data.
 
 | Branch | Starts from | What is on it |
@@ -140,6 +142,32 @@ After those runs only documents changed: this file and one paragraph of `docs/AG
 - Are triggers for a time of day wanted? There are none.
 - Should the shell get `mapfile`, `readarray`, `shopt` and `exec`?
 - Should an open avatar session be allowed to hold the graphics card without a limit?
+
+## Update of 2 January 2027
+
+Not released yet.
+
+**The Agent looks things up** ([docs/WEB.md](docs/WEB.md))
+- `web_search` searches with DuckDuckGo, Brave Search (the owner's key) or the owner's SearXNG. Where DuckDuckGo wants a person to answer a check, Wikipedia is searched instead and the Agent is told so. On this computer that check came at once, so Brave or SearXNG is worth setting up.
+- `web_fetch` reads any public page through OAIY Desktop, up to five at once. In a browser tab with no OAIY it is as before.
+- `browser` uses a page in the computer's own Chrome, Edge, Brave or Chromium, in a clean profile. It never fills password, card or file boxes, saves no downloads, and asks before it sends a form with someone's details: also where a link, a box or the Enter key does the sending, and again if the page changes while the person reads.
+- `/internet` and Plan Mode hold for all three, and private addresses are refused. Calls and texts do not have them.
+- Settings → Agent → Looking things up has the search engine and "Show its browser". The code is in `platform/desktop/src-tauri/src/web` and `app/src/agent/web.ts`.
+- Two tests start a real browser and are left out of the usual run: `cargo test --lib --no-default-features --features web -- --ignored --test-threads 1 a_page_is_used what_a_page_holds`.
+
+**A model's own tools** ([docs/TOOL-SETS.md](docs/TOOL-SETS.md))
+- A model trained on other tools than OAIY's is given those, by their own names, and OAIY's tool that does the same runs them. Engines has the choice for each model; an `oaiy-tools.json` beside the weights is read by itself.
+- The list for Ajax comes with OAIY. Only the names and arguments of Odysseus's tools are used: its code and texts are under the AGPL and nothing of them is here.
+
+**Ajax 9B** is in Engines → Add a model, at the owner's request. Its LoRA adapter is a GGUF, which the engine now takes for Qwen3.5 models. Measured here on nine small jobs of several steps, each done twice: 16 of 18 right with the adapter and its own tools, 15 of 18 without the adapter, and 14 of 18 with the adapter and OAIY's tools. That is too few runs to tell the three apart for certain. Later, with the fixes below, the job that had failed was right six times out of six, and seven of the other eight; the wrong one was a count in a program it wrote.
+
+**A model that stops at a step it announced** ("Let me put it back:") after some work is asked, once each time, to take it. Before, only a run with a plan, or one that had done nothing yet, was.
+
+**What a program of the Agent's deletes is kept until the request is done**, in `/.oaiy/deleted` of the project, and the model is told so. Asked to run a script with its data file away and put it back, Ajax ran `rm -f` on the file and made up new rows.
+
+**The Engines page** has OAIY's current logo, in the sidebar and as its tab's icon, and no tagline.
+
+**SoftN v0.0.72.** PHP apps keep accented names in the text handed to them. ZIPP, XDB and the runtime packs are the same. The packs are still refused in OAIY: `apps/formlogic-host/src/web.ts:201` still passes `hostKind: 'formlogic'`.
 
 ## Update after 0.1.39: OAIY on a server
 
