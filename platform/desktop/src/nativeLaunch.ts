@@ -1,3 +1,5 @@
+import { SERVER_PAGE } from './serverPage';
+
 /** The normal desktop and plain-browser development endpoint stays unchanged. */
 export const DEFAULT_API_BASE = 'http://127.0.0.1:17972';
 
@@ -6,7 +8,8 @@ export interface DesktopLaunch {
   readonly isolated: boolean;
 }
 
-const DEFAULT_LAUNCH: DesktopLaunch = Object.freeze({ apiBase: DEFAULT_API_BASE, isolated: false });
+// (a server's own page asks the server it came from, whatever name and port that was reached at)
+const DEFAULT_LAUNCH: DesktopLaunch = Object.freeze({ apiBase: SERVER_PAGE ? window.location.origin : DEFAULT_API_BASE, isolated: false });
 const CONTEXT_KEY = '__OAIY_DESKTOP_LAUNCH__';
 const CONTEXT_ERROR = 'The OAIY desktop launch context is invalid.';
 

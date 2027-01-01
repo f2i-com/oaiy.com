@@ -18,8 +18,10 @@ import react from '@vitejs/plugin-react';
 // port while `devUrl` keeps pointing at this one, so the Tauri window loads
 // whatever *is* on 17973 — possibly another app entirely — or a blank page.
 // Failing to bind is the correct outcome.
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   plugins: [react()],
+  // (`npm run build:server`: the same dashboard as the page of a headless server, behind its sign-in: src/serverPage.ts)
+  define: { __OAIY_SERVER_PAGE__: JSON.stringify(mode === 'server') },
   clearScreen: false,
   server: {
     port: 17973,
@@ -29,7 +31,7 @@ export default defineConfig({
     watch: { ignored: ['**/src-tauri/**'] },
   },
   build: {
-    outDir: 'dist',
+    outDir: mode === 'server' ? 'dist-server' : 'dist',
     emptyOutDir: true,
   },
-});
+}));

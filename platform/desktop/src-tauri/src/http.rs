@@ -2397,6 +2397,12 @@ pub async fn serve(
         Some(state) => app.merge(crate::auth::login::router(state.clone())),
         None => app,
     };
+    // The dashboard's own pages, where there is a login to open them with: outside `/api/`, and no secret in them.
+    #[cfg(feature = "web")]
+    let app = match crate::pages::folder().filter(|_| login.is_some()) {
+        Some(folder) => crate::pages::serve_from(app, &folder, guard.clone())?,
+        None => app,
+    };
     // Inside the unchanged access/CORS guards, so qualification never grants
     // an otherwise unauthorized caller access to plugin installation or commands.
     let app = if isolated { app.layer(middleware::from_fn(crate::isolated_policy::guard)) } else { app };

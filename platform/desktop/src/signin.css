@@ -1,0 +1,20 @@
+/* The way into a server's dashboard (SignIn.tsx). */
+.signin { min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; background: var(--canvas); }
+.signin-box { width: min(380px, 100%); display: grid; gap: 18px; justify-items: start; }
+.signin-box > form, .signin-confirm > form { width: 100%; display: grid; gap: 16px; }
+.signin h1, .signin-confirm h2 { margin: 0; font-size: 22px; letter-spacing: 0; }
+.signin-confirm h2 { font-size: var(--text-title); }
+.signin-confirm p { margin: 0; color: var(--muted); font-size: var(--text-body); }
+.signin-field { display: grid; gap: 6px; }
+.signin-field > label { font-size: var(--text-body); font-weight: 600; }
+.signin-field > input { width: 100%; min-height: 40px; }
+.signin-field > p, .signin-note { margin: 0; color: var(--muted); font-size: var(--text-hint); line-height: 1.5; }
+.signin-remember { display: flex; align-items: center; gap: 8px; font-size: var(--text-body); }
+.signin-problem { margin: 0; color: var(--red); font-size: var(--text-body); line-height: 1.5; }
+.signin-wait { display: flex; align-items: center; gap: 8px; margin: 0; color: var(--muted); }
+.signin form > .btn-primary { min-height: 40px; justify-content: center; }
+.signin-confirm { width: min(400px, calc(100vw - 32px)); padding: 20px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); color: var(--text); }
+.signin-confirm::backdrop { background: rgb(0 0 0 / 0.5); }
+.signin-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.signout { position: fixed; left: 12px; bottom: 12px; z-index: 5; }
+@media (max-width: 900px) { .signout { left: auto; right: 12px; } }

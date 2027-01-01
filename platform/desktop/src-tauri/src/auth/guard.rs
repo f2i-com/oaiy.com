@@ -118,6 +118,15 @@ pub struct RequestInfo {
     pub channel: Channel,
 }
 
+/// Where a page (not the API) was asked for ([`Guard::page_host`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageHost {
+    /// The host of one of the apps: its own public name behind the proxy, or its name on this computer.
+    App(App),
+    /// `localhost` or an address of this computer, at the port the browser used (an `ssh -L` may give it another).
+    ThisComputer { port: u16 },
+}
+
 /// What `GET /api/health` adds to its answer (`access` and `storage`), put on every request by the guard.
 #[derive(Clone, Copy, Debug)]
 pub struct HealthExtras {
@@ -1034,6 +1043,29 @@ impl Guard {
                 }
                 Some(refusal.denial.into_response())
             }
+        }
+    }
+
+    /// Which page's host `req` was sent to, for what is no part of the API (`crate::pages`): no credential is read, and
+    /// the host is judged as every request's is (step 2). `None` where no page is served: a host that is not ours, a
+    /// network address (a `lan` install has no page over plain HTTP), a proxy in front of an install that was told of
+    /// none, or one that did not say `https` for a public host.
+    pub fn page_host(&self, req: &Request) -> Option<PageHost> {
+        let peer = req.extensions().get::<ConnectInfo<SocketAddr>>()?.0.ip();
+        let forwarded = forwarded_header(req.headers()).is_some();
+        if self.config.exposure == Exposure::Local && forwarded {
+            return None;
+        }
+        let text = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
+        let host = text.and_then(HostName::parse)?;
+        let class = self.config.hosts.classify(&host, peer.is_loopback() && !forwarded).ok()?;
+        let lines: Vec<Option<&str>> = req.headers().get_all("x-forwarded-proto").iter().map(|v| v.to_str().ok()).collect();
+        let trusted = self.config.trusted.contains(peer);
+        let over = channel(&self.config.hosts, &host, trusted, forwarded_proto(&lines), peer.is_loopback(), forwarded).ok()?;
+        match class {
+            HostClass::Public(app) | HostClass::LoopbackApp(app) => (over == Channel::Secure).then_some(PageHost::App(app)),
+            HostClass::Loopback if self.config.exposure == Exposure::Local => Some(PageHost::ThisComputer { port: host.port.unwrap_or(80) }),
+            _ => None,
         }
     }
 

@@ -270,6 +270,8 @@ pub mod companion;
 mod embed;
 #[cfg(feature = "engines")]
 pub mod engines;
+#[cfg(feature = "web")]
+mod pages;
 #[cfg(feature = "engines")]
 mod egpu;
 #[cfg(feature = "engines")]

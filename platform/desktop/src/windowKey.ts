@@ -14,6 +14,7 @@
  * (`windowKeyProblem`), instead of every page failing in its own words.
  */
 import { desktopLaunch } from './nativeLaunch';
+import { SERVER_PAGE, serverFetch } from './serverPage';
 
 /**
  * What the API answers a request that has one of OAIY's own windows' origins and no key (`NAME_ONLY_REFUSAL` in
@@ -163,6 +164,7 @@ async function refusedForTheKey(response: Response): Promise<boolean> {
  */
 export function windowFetch(url: string, init?: RequestInit): Promise<Response> {
   const bare = () => (init === undefined ? fetch(url) : fetch(url, init));
+  if (SERVER_PAGE && isOwnApi(url)) return serverFetch(url, init);
   // (a browser tab, or another address: the request as it always was, made at once)
   if (!bridge() || !isOwnApi(url)) return bare();
   return withTheKey(url, init, bare);

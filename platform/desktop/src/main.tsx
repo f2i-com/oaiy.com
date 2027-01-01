@@ -1,6 +1,8 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
+import SignedIn from './SignIn';
+import { SERVER_PAGE } from './serverPage';
 import { ToastProvider } from './Toasts';
 import { applyTheme, initialTheme } from './theme';
 import './styles.css';
@@ -17,7 +19,7 @@ applyTheme(initialTheme());
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <ToastProvider>
-      <App />
+      {SERVER_PAGE ? <SignedIn><App /></SignedIn> : <App />}
     </ToastProvider>
   </React.StrictMode>,
 );
