@@ -467,7 +467,8 @@ call; the Agent page still says what the call is about and runs its tools. In `v
    later: a lookup's answer, how a try to reach the owner came out, a word from you.
    A model that says "Let me check" and calls no tool leaves the caller in silence: 2 seconds after that line it is told so, and
    looks it up (`watchCheck` in `sessions.ts`; three times a call at most, and not while the records are being asked or the owner is rung).
-5. The desktop's own lines (the greeting, a goodbye, "Connecting you now") are said by the model word for word.
+5. The desktop's own lines (the greeting, a goodbye, "Connecting you now") are said by the model word for word. A goodbye the
+   caller speaks over is not the end: the model is told so, and the call goes on.
 6. `call.model_left {message}`: it failed or fell behind. The page's agent goes on with the call through OAIY Voice, and answers
    what the caller said last if nothing has.
 

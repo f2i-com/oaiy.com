@@ -21,6 +21,8 @@ struct LiveModel {
     let_go: Arc<AtomicBool>,
     /// What it writes down next of what was said, by turns; it has no time to where there is none.
     writes: Arc<Mutex<VecDeque<String>>>,
+    /// It does not come to the end of a line.
+    breaks_off: Arc<AtomicBool>,
 }
 
 /// `ms` of sound, as the engines send it.
@@ -98,7 +100,7 @@ impl LiveModel {
                         events.extend(planned);
                     }
                     for line in unit["say"].as_array().into_iter().flatten() {
-                        let mut said = says(line.as_str().unwrap(), 400, true);
+                        let mut said = says(line.as_str().unwrap(), 400, !given.breaks_off.load(Ordering::SeqCst));
                         said.insert(1, json!({"type": "line"}));
                         events.extend(said);
                     }
@@ -379,6 +381,28 @@ async fn a_model_that_fails_leaves_the_call_to_oaiy_voice() {
     assert!(h.aokie.first_audio(secs(3)).await.is_some());
     assert_eq!(h.aokie.speech.spoken(), ["Sorry, where were we?"]);
     assert!(!h.aokie.fence_broken.load(Ordering::SeqCst));
+}
+
+/// The caller has one more thing to ask as it says goodbye: the model is told that the call goes on, and is not cut
+/// off by every cough from then on, as the goodbye was by their first sound.
+#[tokio::test]
+async fn a_goodbye_the_caller_spoke_over_is_not_the_end_of_the_call() {
+    let mut h = Held::held().await;
+    // (it is still at the goodbye as they begin)
+    h.model.breaks_off.store(true, Ordering::SeqCst);
+    finishes(&mut h, "Thanks for calling the bakery. Have a lovely evening, bye!").await;
+    h.aokie.first_audio(secs(4)).await.expect("the goodbye, and heard");
+    h.aokie.speech.hears("Oh, one more thing.");
+    h.aokie.caller(&[tone(900, 6_000.0), tone(1_000, 40.0)].concat());
+    h.aokie.event("call.interrupted", secs(3)).await.expect("they are let speak");
+    h.model.given("the note", |u| u["notes"].to_string().contains("goodbye")).await;
+    h.model.then([says("Of course, what is it?", 3_000, true)]);
+    h.aokie.first_audio(secs(4)).await.expect("it goes on");
+    h.aokie.caller(&[tone(200, 6_000.0), tone(1_000, 40.0)].concat());
+    let sent = h.aokie.sent_within(secs(4)).await;
+    assert!(sent.iter().all(|v| v["type"] != "formlogic.realtime.speech_started" && v["type"] != "formlogic.realtime.hangup_requested"), "{sent:?}");
+    let done = sent.iter().find(|v| v["type"] == "formlogic.realtime.output_item_done").expect("it is said to its end");
+    assert!(done.get("cancelled").is_none(), "{done}");
 }
 
 #[tokio::test]

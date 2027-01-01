@@ -1494,6 +1494,9 @@ where
                                     hub.emit(json!({"type": "call.interrupted", "callId": ids.call, "itemId": item, "playedMs": v.get("playedMs"), "atMs": clock.ms(Instant::now())}));
                                     let played_ms = v.get("playedMs").and_then(Value::as_u64).unwrap_or_else(|| ledger.lock().unwrap().played_ms(item));
                                     let lines = cut();
+                                    if lines.iter().any(|l| l.goodbye) {
+                                        tell_live(converse::To::Note("The caller spoke over your goodbye, so the call is not ending: go on with what they say, and end the call again once they are done.".into()));
+                                    }
                                     // Their voice went on over it (they meant to cut in; never a goodbye): if their
                                     // words turn out to be only an acknowledgement, what they did not hear is said after all.
                                     resume = (hearing.cut && !ending).then(|| Resume::after(&lines, item, played_ms)).flatten();
@@ -1957,7 +1960,12 @@ where
                 }
             }
             Some(from) = from_live_rx.recv() => match from {
-                converse::From::Speaks => transfer.app_said(Instant::now()),
+                converse::From::Speaks => {
+                    transfer.app_said(Instant::now());
+                    // (as with a reply of the app's: speaking again after a goodbye the caller spoke over, the call goes on. Not
+                    // while the goodbye is still to come, or is being said.)
+                    ending &= after_greeting.iter().any(|j| j.then_hangup.is_some()) || ledger.lock().unwrap().lines.iter().any(|l| l.goodbye);
+                }
                 // As a line of the app's that promises the owner is not said: a line that is true is, and the model is told.
                 converse::From::Promised(said) => {
                     if transfer.may_speak() {
