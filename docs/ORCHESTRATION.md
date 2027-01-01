@@ -389,17 +389,19 @@ a paired app or the Agent.
 
 | Refused | HTTP | Meaning |
 |---|---|---|
-| `invalid_request` | 400 | Something in the body is missing, unknown or out of range |
+| `invalid_request` | 400 | Something in the body is missing, unknown or out of range (`415`: it was not sent as JSON) |
 | `session_ended` | 401 | No session, or it is over: ask to be let in |
 | `over_budget` | 402 | It could cost more than is left |
 | `origin_mismatch`, `wrong_app`, `owner_only` | 403 | The token is used from another place, for another app, or on the owner's side |
 | `not_found` | 404 | No such request, run, decision or picture of this app's |
+| `picture_gone` | 410 | The picture was made more than a day ago, or made room for newer ones, and is no longer kept |
+| `too_large` | 413 | The request holds more than 256 KB, or than 16 MB where it can have pictures |
 | `model_unavailable`, `not_local`, `price_missing`, `agent_not_approved` | 409 | The agent cannot be asked as it was approved |
 | `stale_state`, `step_version`, `being_decided`, `already_committed`, `not_decided` | 409 | It does not fit where the run stands |
 | `request_reused`, `event_changed`, `event_not_for_agent` | 409 | It contradicts what was said before |
 | `not_retried`, `reconcile_first` | 409 | This `attempt` is not the next one, or the last one's cost is not known yet |
 | `run_over`, `run_full`, `too_many_runs` | 409 | The run has ended or holds its 5,000 questions, or the session its 100 runs (plain calls go on in another run) |
-| `run_open` | 409 | For the owner: a run cannot be deleted while its app is let in |
+| `run_open`, `routed_meanwhile` | 409 | For the owner: a run cannot be deleted while its app is let in; the app's models were changed in the meantime |
 | `rate_limited`, `too_many_at_once` | 429 | Too many apps are asking to be let in, or too many jobs are under way |
 | `not_kept` | 500 | OAIY could not write its record. Nothing was sent, unless `settlement` is `uncertain` |
 

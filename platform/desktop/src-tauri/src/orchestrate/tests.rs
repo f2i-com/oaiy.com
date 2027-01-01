@@ -1602,6 +1602,21 @@ async fn what_cannot_be_read_is_refused_with_a_code() {
     }
 }
 
+/// The contract has every code that an app, or the owner's page, can be refused with.
+#[test]
+fn the_contract_names_every_code_of_a_refusal() {
+    const CONTRACT: &str = include_str!("../../../../../docs/ORCHESTRATION.md");
+    let sources = [
+        include_str!("asks.rs"), include_str!("binding.rs"), include_str!("call.rs"), include_str!("decision.rs"), include_str!("mod.rs"), include_str!("owner.rs"),
+        include_str!("pictures.rs"), include_str!("queue.rs"), include_str!("routes.rs"), include_str!("routing.rs"), include_str!("run.rs"), include_str!("trial.rs"), include_str!("work.rs"),
+    ];
+    let made = sources.iter().flat_map(|s| ["Refusal::new(", "Refusal::conflict("].into_iter().flat_map(|made| s.split(made).skip(1)));
+    let codes: HashSet<&str> = made.filter_map(|said| said.split('"').nth(1)).filter(|c| c.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')).collect();
+    assert!(codes.len() > 20 && codes.contains("over_budget"), "{codes:?}");
+    let unnamed: Vec<_> = codes.iter().filter(|c| !CONTRACT.contains(&format!("`{c}`"))).collect();
+    assert!(unnamed.is_empty(), "docs/ORCHESTRATION.md, Codes, does not say what these mean: {unnamed:?}");
+}
+
 #[test]
 fn money_is_exact_and_rounds_against_the_app() {
     use money::{Amount, Rate};

@@ -397,7 +397,9 @@ A model's own GPUs are set on its card under **Models**.
   - **Start** pressed during the job takes effect after it. **Stop** leaves the
     LLM stopped after the job too; the next request loads it.
   - Chat requests for such a model that arrive meanwhile wait, up to 15
-    minutes, and are then answered.
+    minutes, and are then answered. A caller that would rather go elsewhere
+    sends `X-OAIY-Wait: <seconds>`: after that time (at once for `0`) it gets a
+    `503` with the code `busy`. It can only shorten the wait.
   - A model on other GPUs keeps answering while media runs.
 - `pause_llm`: every job stops the LLM, whichever model it holds.
 - `coexist`: never; both must fit.
@@ -640,7 +642,8 @@ The rules, one GPU at a time:
   of memory, and a picture started beside them thrashed.
 - This computer's engine is not offered the models set to the eGPU: a request
   naming one would load it here beside the card's copy. Only where the card does
-  not answer is its model (or `llm.egpu.fallback_model`) loaded here.
+  not answer is its model (or `llm.egpu.fallback_model`) loaded here. The
+  discovery document names that other model as the first one's `stands_in`.
 - A job that runs out of GPU memory is tried once more with everything idle
   let go (a `retry` event). A job cancelled with `POST /api/jobs/{id}/cancel`
   is not retried.
