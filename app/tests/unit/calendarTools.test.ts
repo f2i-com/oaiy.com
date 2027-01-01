@@ -221,6 +221,26 @@ describe("cancel_appointment: the caller's own, found by their number", () => {
     expect(appointments[0].status).toBe('cancelled');
   });
 
+  it("on a Monday, their Monday appointment is today's or next week's, whichever they have", async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date(2027, 0, 4, 9, 40) });
+    const at = (id: string, start: string) => ({ id, start, minutes: 60, status: 'requested', service: 'Lawn mowing', phone: '+61491570006' });
+    const asks = (...appointments: Array<ReturnType<typeof at>>) => {
+      const { desktop } = calendarDesktop({ now: '2027-01-04T09:40', horizon: 60, appointments });
+      return (input: Record<string, unknown>) => callCalendarTools(() => desktop, () => '0491 570 006')[1].run(input, signal);
+    };
+    const [now, next, early] = [at('a', '2027-01-04T14:00'), at('b', '2027-01-11T14:00'), at('c', '2027-01-04T08:00')];
+    expect(await asks({ ...now })({ day: 'Monday' })).toContain('Cancelled: their Lawn mowing on Mon 4 Jan at 2 pm');
+    expect(await asks({ ...next })({ day: 'Monday' })).toContain('Cancelled: their Lawn mowing on Mon 11 Jan at 2 pm');
+    // (this morning's has been)
+    expect(await asks({ ...early }, { ...next })({ day: 'Monday' })).toContain('Cancelled: their Lawn mowing on Mon 11 Jan at 2 pm');
+    expect(await asks()({ day: 'Monday' })).toContain('They have no appointment on Mon 4 Jan or Mon 11 Jan');
+    const ask = asks({ ...now }, { ...next });
+    expect(await ask({ day: 'Monday' })).toBe('They have 2: Lawn mowing on Mon 4 Jan at 2 pm and Lawn mowing on Mon 11 Jan at 2 pm. Nothing was cancelled yet: ask which, then cancel_appointment with its date (2027-01-04 or 2027-01-11) and time, and no day.');
+    expect(await ask({ day: 'Monday', date: '2027-01-11', time: '14:00' })).toContain('Cancelled: their Lawn mowing on Mon 11 Jan at 2 pm');
+    expect(await asks({ ...now }, { ...next })({ day: 'Monday week' })).toContain('They have no appointment on Mon 18 Jan');
+    expect(await asks({ ...now }, { ...next })({ day: 'Monday of next week' })).toContain('Cancelled: their Lawn mowing on Mon 11 Jan at 2 pm');
+  });
+
   it('no match: none that day, none at that time, or two to choose from', async () => {
     const { desktop, appointments } = calendarDesktop({
       now: '2026-09-29T09:00',
@@ -382,6 +402,12 @@ describe('what is free, as a summary per day', () => {
     // Words that name no one day: the days from the date given, or a question, never today by default.
     expect((await first({ day: 'early next week', from: '2027-01-04', time: '09:00' }))[0]).toContain('Yes: 9 am on Mon 4 Jan');
     await expect(free.run({ day: 'some time next week', time: '09:00' }, signal)).rejects.toThrow('"some time next week" is no one day: ask which day they mean');
+    const week = await first({ day: 'some time next week' });
+    expect(week[0]).toBe('"some time next week" begins on Mon 4 Jan (2027-01-04).');
+    expect(week.join('\n')).toContain('Sat 9 Jan (2027-01-09)');
+    expect(week.join('\n')).not.toContain('(2027-01-01)');
+    expect((await first({ day: 'any day at all' }))[0]).toBe('"any day at all" is no one day: these are the days from today.');
+    expect((await first({ day: 'this evening', time: '21:45' }))[0]).toMatch(/^"this evening" is (?:today|Thu 31 Dec)/);
     expect((await first({ day: '2027-01-06', time: '09:00' }))[0]).toBe('Yes: 9 am on Wed 6 Jan (2027-01-06) is free for a 60-min Lawn mowing.');
     expect((await first({ from: '2027-01-08', time: '10:00' }))[0]).toBe('Yes: 10 am on Fri 8 Jan (2027-01-08) is free for a 60-min Lawn mowing.');
   });

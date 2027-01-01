@@ -5,7 +5,7 @@
  * changes appointments for the person it works for.
  */
 import type { SessionTool } from '../agent/agent';
-import { daySaid, hasPassed, localDate, validDate } from '../call-slot-candidates';
+import { daySaid, daysSaid, hasPassed, localDate, namesTodaysWeekday, validDate } from '../call-slot-candidates';
 import type { Desktop } from './bridge';
 import { addDays, dayLabel, freeRule, parseClock, planDay, readRules, repeatNote, sayClock, sayDate, sayDay, sayDays, sayStarts, sayTime, stepOf, whyNot, type Audience } from './freeSummary';
 
@@ -57,19 +57,27 @@ function connected(desktop: () => Desktop | null): Desktop {
   return d;
 }
 
-/** A free-times question, as asked: the first day, how many days, the service, and one start time to check. */
-function freeQuery(input: Record<string, unknown>): { from: string; days: number; service?: string; at: number | null; said: string } {
+/** A free-times question, as asked: the first day, how many days, the service, and one start time to check; and what their words for the day were read as. */
+function freeQuery(input: Record<string, unknown>): { from: string; days: number; service?: string; at: number | null; read: (today: string) => string } {
   const asked = dayAsked(input, 'from');
-  const from = asked.date ?? fromDate(undefined);
   const time = typeof input.time === 'string' ? input.time.trim() : '';
   const at = time ? parseClock(time) : null;
   if (time && at === null) throw new Error('time is HH:MM, 24-hour');
   // (a time is checked on one day: today would be the wrong one for words like "early next week")
   if (at !== null && !asked.date && !blank(input.day)) throw new Error(`"${String(input.day).trim()}" is no one day: ask which day they mean, or leave time out to see several`);
+  // "Next week" and "in March" are several days, whatever date the model made of them.
+  const words = typeof input.day === 'string' ? input.day.trim() : '';
+  const several = at === null && !asked.said && words ? daysSaid(words, today()) : undefined;
+  const from = several?.from ?? asked.date ?? fromDate(undefined);
   // A time is checked on that day, and a day they named is the one they asked about.
-  const days = at !== null ? 1 : Math.min(31, Math.max(1, Number(input.days) || (asked.said ? 1 : 7)));
+  const days = at !== null ? 1 : Math.min(31, Math.max(1, Number(input.days) || (asked.said ? 1 : (several?.days ?? 7))));
   const service = typeof input.service === 'string' && input.service.trim() ? input.service.trim() : undefined;
-  return { from, days, service, at, said: asked.said };
+  const read = (onDesk: string): string => {
+    if (asked.said) return `"${asked.said}" is ${dayLabel(from, onDesk)}.`;
+    if (several) return `"${words}" begins on ${dayLabel(from, onDesk)}.`;
+    return words && !asked.date ? `"${words}" is no one day: these are the days from today.` : '';
+  };
+  return { from, days, service, at, read };
 }
 
 /**
@@ -78,7 +86,7 @@ function freeQuery(input: Record<string, unknown>): { from: string; days: number
  * start (see freeSummary), then how to use it, for `audience`.
  */
 export async function freeTimes(d: Desktop, input: Record<string, unknown>, signal?: AbortSignal, audience: Audience = 'owner'): Promise<string> {
-  const { from, days, service, at, said } = freeQuery(input);
+  const { from, days, service, at, read } = freeQuery(input);
   // The hours and bookings (from the day before, for one that runs past midnight), and the desktop's own free starts.
   const [cal, free] = await Promise.all([d.calendar(addDays(from, -1), addDays(from, days), signal), d.calendarFree(from, days, service, signal)]);
   const rules = readRules(cal.settings);
@@ -103,7 +111,8 @@ export async function freeTimes(d: Desktop, input: Record<string, unknown>, sign
   };
 
   const lines: string[] = [];
-  if (said) lines.push(`"${said}" is ${dayLabel(from, onDesk)}.`);
+  const meant = read(onDesk);
+  if (meant) lines.push(meant);
   if (at !== null) {
     const p = plans[0];
     const asked = `${sayClock(at)} on ${dayLabel(p.date, onDesk)}`;
@@ -211,7 +220,7 @@ function cancelTool(desktop: () => Desktop | null, phone: () => string, audience
       },
     },
     run: async (input, signal) => {
-      const { date } = dayAsked(input, 'date');
+      const { date, said } = dayAsked(input, 'date');
       if (!date) throw new Error(blank(input.day) ? 'say which day it is on' : `"${String(input.day).trim()}" is no one day: ask which day they mean`);
       const time = typeof input.time === 'string' ? input.time.trim() : '';
       const at = time ? parseClock(time) : null;
@@ -219,18 +228,23 @@ function cancelTool(desktop: () => Desktop | null, phone: () => string, audience
       const tail = numberTail(phone());
       if (!tail) return `Their number is hidden, so their appointments can't be found: nothing was cancelled. Offer to take a message for staff.`;
       const d = connected(desktop);
-      const { appointments, now } = await d.calendar(date, addDays(date, 1), signal);
+      // "My Monday appointment", said on a Monday, is today's or next week's: whichever they have. (Their date picks one of two.)
+      const both = namesTodaysWeekday(said, today()) ? [today(), date] : [date];
+      const dates = both.length > 1 && both.includes(String(input.date)) ? [String(input.date)] : both;
+      const onDates = dates.map(sayDate).join(' or ');
+      const thatDay = dates.length > 1 ? '' : ' that day';
+      const { appointments, now } = await d.calendar(dates[0], addDays(dates.at(-1)!, 1), signal);
       const onDesk = deskNow(now).slice(0, 10);
       if (date < onDesk) throw new Error(hasPassed(date, onDesk));
       const startOf = (a: Record<string, unknown>) => String(a.start ?? '');
       const theirs = appointments.filter(
-        (a) => (a.status === 'requested' || a.status === 'confirmed') && startOf(a).startsWith(date) && String(a.phone ?? '').replace(/\D/g, '').endsWith(tail),
+        (a) => (a.status === 'requested' || a.status === 'confirmed') && dates.includes(startOf(a).slice(0, 10)) && (both.length === 1 || startOf(a).slice(0, 16) >= deskNow(now)) && String(a.phone ?? '').replace(/\D/g, '').endsWith(tail),
       );
       const picked = at === null ? theirs : theirs.filter((a) => parseClock(startOf(a).slice(11, 16)) === at);
-      const named = (a: Record<string, unknown>) => `${String(a.service ?? '') || 'appointment'} on ${sayDate(date)} at ${sayTime(startOf(a).slice(11, 16))}`;
-      if (!theirs.length) return `They have no appointment on ${sayDate(date)} (found by their number): nothing was cancelled. Tell them so, and ask which day they mean.`;
-      if (!picked.length) return `They have none at ${sayClock(at!)} on ${sayDate(date)}: theirs that day ${theirs.length === 1 ? 'is' : 'are'} ${theirs.map(named).join(' and ')}. Nothing was cancelled: ask which they mean.`;
-      if (picked.length > 1) return `They have ${picked.length} that day: ${picked.map(named).join(' and ')}. Nothing was cancelled yet: ask which, then cancel_appointment with its time.`;
+      const named = (a: Record<string, unknown>) => `${String(a.service ?? '') || 'appointment'} on ${sayDate(startOf(a).slice(0, 10))} at ${sayTime(startOf(a).slice(11, 16))}`;
+      if (!theirs.length) return `They have no appointment on ${onDates} (found by their number): nothing was cancelled. Tell them so, and ask which day they mean.`;
+      if (!picked.length) return `They have none at ${sayClock(at!)} on ${onDates}: theirs${thatDay} ${theirs.length === 1 ? 'is' : 'are'} ${theirs.map(named).join(' and ')}. Nothing was cancelled: ask which they mean.`;
+      if (picked.length > 1) return `They have ${picked.length}${thatDay}: ${picked.map(named).join(' and ')}. Nothing was cancelled yet: ask which, then cancel_appointment with its ${thatDay ? 'time' : `date (${dates.join(' or ')}) and time, and no day`}.`;
       const a = picked[0];
       const notes = String(a.notes ?? '').trim();
       const noted = (line: string) => [notes, line].filter(Boolean).join('\n');

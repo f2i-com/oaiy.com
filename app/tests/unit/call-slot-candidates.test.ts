@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { callerSlot, daySaid } from '../../src/call-slot-candidates';
+import { callerSlot, daySaid, daysSaid, namesTodaysWeekday } from '../../src/call-slot-candidates';
 
 describe('caller slot evidence', () => {
   const today = '2027-12-30';
@@ -80,6 +80,44 @@ describe('caller slot evidence', () => {
     expect(says('Tuesday', '2028-02-28')).toBe('2028-02-29');
     expect(says('the thirty first', '2027-04-02')).toBe('2027-05-31');
     expect(says('Friday', 'not a day')).toBeUndefined();
+  });
+  it('reads the other ways of naming a day, and asks where the words do not fit one', () => {
+    // (a Monday)
+    const says = (line: string, on = '2027-01-04') => daySaid(line, on);
+    for (const [said, date] of Object.entries({
+      'Tuesday of next week': '2027-01-12', 'next week, Tuesday': '2027-01-12', 'next week, on Tuesday': '2027-01-12', 'Tuesday, next week': '2027-01-12', 'Tuesday in next week at ten': '2027-01-12',
+      'two weeks from Tuesday': '2027-01-19', 'Tuesday fortnight': '2027-01-19', 'a fortnight from Tuesday': '2027-01-19', '3 weeks from Tuesday': '2027-01-26', 'a week on Tuesday': '2027-01-12', 'Monday week': '2027-01-18',
+      'a week today': '2027-01-11', 'a week tomorrow': '2027-01-12', 'two weeks today': '2027-01-18', 'a fortnight tomorrow': '2027-01-19', 'a week from tomorrow': '2027-01-12',
+      'the first Monday in February': '2027-02-01', 'first Monday of next month': '2027-02-01', 'the last Friday of the month': '2027-01-29', 'the second Tuesday in March': '2027-03-09', 'the first Monday in January': '2027-01-04', 'the first Friday of January': '2028-01-07',
+      'Wednesday 13/1': '2027-01-13', '13/1': '2027-01-13', '25/12': '2027-12-25', 'Wednesday 3/2': '2027-02-03', 'the fifth of next month': '2027-02-05', 'the 5th next month': '2027-02-05', 'Friday the fifth of next month': '2027-02-05',
+      'this afternoon': '2027-01-04', 'this afternoon at two': '2027-01-04', tonight: '2027-01-04', 'this arvo': '2027-01-04', 'Monday, this afternoon': '2027-01-04', 'today, this evening': '2027-01-04',
+      Wed: '2027-01-06', 'wed.': '2027-01-06', thurs: '2027-01-07', Thu: '2027-01-07', 'next Fri': '2027-01-08', tmrw: '2027-01-05', 'tues arvo': '2027-01-05', 'Sat 9 Jan': '2027-01-09', 'Tues week': '2027-01-12',
+      'Tuesday this week': '2027-01-05', 'Monday this week': '2027-01-11', 'Friday first thing': '2027-01-08', 'Friday after two': '2027-01-08', 'Friday before lunch, last thing': '2027-01-08', 'the first available Friday': '2027-01-08', 'Would Friday morning work? About seven?': '2027-01-08', 'Friday, the second one you said': '2027-01-08',
+    })) expect([said, says(said)]).toEqual([said, date]);
+    for (const none of ['Friday in February', 'a Friday in March', 'the Friday after next', 'Friday after next', 'the week after next, Friday', 'every Monday', 'any Monday', 'last Friday', 'the Friday after Christmas', 'the Friday before Easter', 'the Friday after', 'Friday in two weeks', 'Friday of the week after',
+      '3/4', '40/1', 'Thursday 13/1', 'the thirty-first of next month', 'Thursday the fifth of next month', 'Tuesday, this afternoon', 'tomorrow or this afternoon', 'the fifth Monday in February', 'next month', 'the weekend']) expect([none, says(none)]).toEqual([none, undefined]);
+    expect(says('Monday this week', '2027-01-06')).toBeUndefined();
+    expect(says('the first Monday of the month', '2027-01-06')).toBeUndefined();
+    expect(says('25/12', '2027-12-26')).toBe('2028-12-25');
+    expect(says('29/2', '2027-03-01')).toBe('2028-02-29');
+    // The caller's own words, as evidence for a booking, are read the same way.
+    for (const said of ['Could you do Tuesday of next week at ten?', 'Next week, Tuesday?', 'Tuesday, next week.']) expect([said, callerSlot([said], '2027-01-04').date]).toEqual([said, '2027-01-12']);
+  });
+  it('knows today by its weekday, and the days that several words mean', () => {
+    for (const said of ['Monday', 'my Monday appointment', 'on Monday at ten', 'Mon']) expect([said, namesTodaysWeekday(said, '2027-01-04')]).toEqual([said, true]);
+    for (const said of ['Tuesday', 'Monday week', 'next Monday', 'Monday next week', 'Monday the eleventh', 'today', 'Monday fortnight']) expect([said, namesTodaysWeekday(said, '2027-01-04')]).toEqual([said, false]);
+    const span = (said: string, on = '2027-01-06') => daysSaid(said, on);
+    expect(span('next week')).toEqual({ from: '2027-01-11', days: 7 });
+    expect(span('early next week')).toEqual({ from: '2027-01-11', days: 7 });
+    expect(span('the week after next')).toEqual({ from: '2027-01-18', days: 7 });
+    expect(span('later this week')).toEqual({ from: '2027-01-06', days: 5 });
+    expect(span('the weekend')).toEqual({ from: '2027-01-09', days: 2 });
+    expect(span('this weekend', '2027-01-10')).toEqual({ from: '2027-01-10', days: 1 });
+    expect(span('next month')).toEqual({ from: '2027-02-01', days: 28 });
+    expect(span('sometime in March')).toEqual({ from: '2027-03-01', days: 31 });
+    expect(span('January')).toEqual({ from: '2027-01-06', days: 26 });
+    expect(span('next month', '2027-12-31')).toEqual({ from: '2028-01-01', days: 31 });
+    for (const said of ['any time', 'not next week', 'before next week', 'Tuesday or next week', 'next weekend', '']) expect([said, span(said)]).toEqual([said, undefined]);
   });
   it('does not infer an unspecified year, meridiem, or date from a callback number', () => {
     expect(callerSlot(['Call +61 412 332 991 on January 3 at ten'])).toEqual({});
