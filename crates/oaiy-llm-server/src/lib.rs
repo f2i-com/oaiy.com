@@ -118,8 +118,8 @@ pub struct Options {
     /// Where a drafting model (by name) takes its multi-token-prediction layer from when its own file has none: a
     /// Qwen3.8-Flash-Next GGUF's from the same model's EXL3 checkpoint (a directory).
     pub mtp_from: std::collections::BTreeMap<String, PathBuf>,
-    /// LoRA adapters per Orca or Flash-Next model alias (PEFT folders; for Flash-Next also
-    /// llama.cpp GGUF LoRAs), applied together in order, each with its own strength when it
+    /// LoRA adapters per Orca, Flash-Next or dense Qwen3.5 GGUF model alias (PEFT folders; for Flash-Next also
+    /// llama.cpp GGUF LoRAs, and for a GGUF those alone), applied together in order, each with its own strength when it
     /// was given one.
     pub lora_adapters: std::collections::BTreeMap<String, Vec<(PathBuf, Option<f32>)>>,
     /// How strongly an alias's adapters apply when they give no strength of their own (1 = as trained).

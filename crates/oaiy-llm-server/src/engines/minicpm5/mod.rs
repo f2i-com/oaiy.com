@@ -551,4 +551,4 @@ pub(crate) fn normalize_in(text: &str, tools: &[Json], started_in_thought: bool)
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

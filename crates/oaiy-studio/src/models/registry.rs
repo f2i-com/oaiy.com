@@ -466,6 +466,7 @@ fn attach(cfg: &mut Json, d: &Detected, target: Option<(&str, &str)>, picked: &P
         // a GGUF of the language model alone)
         "vision_projector" if target.is_some_and(|(s, _)| s == "image") => ("image", "vision", Box::new(|m| str_or(m, "architecture", "qwen-image") == "qwen-image")),
         "vision_projector" => ("llm", "vision_projector", Box::new(|_| true)),
+        "llm_adapter" => ("llm", "lora", Box::new(|_| true)),
         // (not a distilled Turbo checkpoint: it takes no adapter)
         "adapter" => ("image", "adapter", Box::new(|m| str_or(m, "architecture", "qwen-image") == "qwen-image" && !bool_or(m, "distilled", false))),
         "minimax_h3_lora" => {
@@ -628,10 +629,15 @@ fn attach(cfg: &mut Json, d: &Detected, target: Option<(&str, &str)>, picked: &P
     let value = field_of(d, field).or_else(|| field_of(d, "vision_projector").filter(|_| field == "vision")).ok_or("detected part has no path")?;
     let lacks = |m: &Json| str_or(m, field, "").trim().is_empty();
     if section == "llm" {
+        // (an adapter changes what its model says: with no model named, it is the one's whose files it lies among)
+        let beside = |m: &Json| {
+            let model = Path::new(str_or(m, "path", ""));
+            picked.parent().is_some_and(|dir| model == dir || model.parent() == Some(dir))
+        };
         let Some(Json::Arr(models)) = obj_mut(cfg, &["llm", "models"]) else { return Err("no llm models".into()) };
         let default = models.iter().position(|m| target.is_some_and(|(_, n)| str_or(m, "name", "") == n))
-            .or_else(|| models.iter().position(lacks))
-            .ok_or("add the language model first, then its vision projector")?;
+            .or_else(|| models.iter().position(|m| lacks(m) && (field != "lora" || beside(m))))
+            .ok_or(if field == "lora" { "add the language model first, then choose this adapter in its own LoRA field" } else { "add the language model first, then its vision projector" })?;
         set(&mut models[default], field, value);
         return Ok(Added { section: "llm", name: str_or(&models[default], "name", "").into(), missing: Vec::new(), enabled: true });
     }

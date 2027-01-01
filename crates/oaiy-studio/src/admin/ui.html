@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>OAIY</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1' y='2' width='14' height='3' fill='%23E3A63B'/%3E%3Crect x='1' y='6.5' width='14' height='3' fill='%233DB5A6'/%3E%3Crect x='1' y='11' width='14' height='3' fill='%238E7DF2'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1024 1024'%3E%3Cdefs%3E%3ClinearGradient id='oaiyBg' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%236366f1'/%3E%3Cstop offset='1' stop-color='%234338ca'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='1024' height='1024' rx='224' fill='url(%23oaiyBg)'/%3E%3Cg fill='none' stroke='%23ffffff' stroke-width='30' stroke-linecap='round' opacity='0.92'%3E%3Cpath d='M300 320 C 470 360, 545 462, 700 504'/%3E%3Cpath d='M300 512 C 470 512, 560 512, 700 512'/%3E%3Cpath d='M300 704 C 470 664, 545 562, 700 520'/%3E%3C/g%3E%3Cg fill='%23ffffff'%3E%3Ccircle cx='300' cy='320' r='46'/%3E%3Ccircle cx='300' cy='512' r='46'/%3E%3Ccircle cx='300' cy='704' r='46'/%3E%3Ccircle cx='720' cy='512' r='112'/%3E%3C/g%3E%3Cpath d='M720 430 L745 487 L802 512 L745 537 L720 594 L695 537 L638 512 L695 487 Z' fill='%234338ca'/%3E%3C/svg%3E">
 <script>
 // Before the first paint: whether this is OAIY's window (`?in=oaiy`), and whether the sections go along the
 // bottom (`dock`): always there, where OAIY's own sidebar is already on the left, and in any window too narrow
@@ -95,10 +95,8 @@ a { color: var(--gpu-text); }
    and the open section a tinted row with its icon in the primary colour and a short bar at its edge. */
 .rail { border-right: 1px solid var(--line); background: var(--rail-bg); padding: 20px 10px 12px; display: flex; flex-direction: column; gap: 18px; position: sticky; top: 0; height: 100vh; height: 100dvh; overflow-y: auto; overflow-x: hidden; }
 .brand { display: flex; align-items: center; gap: 10px; padding: 0 10px; }
-.brand-mark { display: grid; gap: 3px; width: 22px; }
-.brand-mark i { display: block; height: 4px; border-radius: 1px; }
+.brand-mark { display: block; width: 28px; height: 28px; flex: none; }
 .brand-name { font: 680 19px/1 var(--display); letter-spacing: .06em; }
-.brand-name small { display: block; font: 400 11.5px/1.4 var(--body); color: var(--muted); letter-spacing: .01em; margin-top: 4px; }
 .sections { display: grid; gap: 1px; }
 .sections button { all: unset; cursor: pointer; position: relative; box-sizing: border-box; min-height: 34px; padding: 0 10px; border-radius: 8px; color: var(--muted); display: flex; gap: 10px; align-items: center; white-space: nowrap; font: 520 13px/1.2 var(--body); transition: background .12s, color .12s; }
 .sections button svg { width: 17px; height: 17px; flex: none; color: var(--faint); stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; transition: color .12s; }
@@ -650,7 +648,6 @@ dialog::backdrop { background: var(--backdrop); }
 .dock .app { grid-template-columns: minmax(0, 1560px); grid-template-rows: auto minmax(0, 1fr); justify-content: center; }
 .dock .rail { display: contents; }
 .dock .brand { grid-area: 1 / 1; justify-self: start; align-self: center; padding: 10px 0 0 var(--pad); }
-.dock .brand-name small { display: none; }
 .dock .rail-foot { grid-area: 1 / 1; justify-self: end; display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 6px 8px; margin: 0; padding: 10px var(--pad) 0; border-top: 0; }
 .dock:not(.in-oaiy) .rail-foot { padding-left: calc(var(--pad) + 104px); }
 /* (the status as pills of the badges' family: a light, a word, on the card's surface) */
@@ -947,8 +944,8 @@ input.dl-search:focus { outline: none; border-color: var(--gpu); box-shadow: 0 0
 <div class="app">
   <aside class="rail">
     <div class="brand">
-      <div class="brand-mark" aria-hidden="true"><i style="background:var(--ssd)"></i><i style="background:var(--ram)"></i><i style="background:var(--gpu)"></i></div>
-      <div class="brand-name">OAIY<small>NVMe to RAM to GPU</small></div>
+      <svg class="brand-mark" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024"><defs><linearGradient id="oaiyBg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#6366f1"/><stop offset="1" stop-color="#4338ca"/></linearGradient></defs><rect width="1024" height="1024" rx="224" fill="url(#oaiyBg)"/><g fill="none" stroke="#ffffff" stroke-width="30" stroke-linecap="round" opacity="0.92"><path d="M300 320 C 470 360, 545 462, 700 504"/><path d="M300 512 C 470 512, 560 512, 700 512"/><path d="M300 704 C 470 664, 545 562, 700 520"/></g><g fill="#ffffff"><circle cx="300" cy="320" r="46"/><circle cx="300" cy="512" r="46"/><circle cx="300" cy="704" r="46"/><circle cx="720" cy="512" r="112"/></g><path d="M720 430 L745 487 L802 512 L745 537 L720 594 L695 537 L638 512 L695 487 Z" fill="#4338ca"/></svg>
+      <div class="brand-name">OAIY</div>
     </div>
     <nav class="sections" id="sections" aria-label="Sections">
       <button data-view="overview" title="Overview" aria-current="page"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 13h8V3H3zM13 21h8V11h-8zM3 21h8v-6H3zM13 3v6h8V3z"/></svg><span class="label"><span class="not-in-oaiy">Overview</span><span class="only-in-oaiy">Status</span></span></button>
@@ -2107,7 +2104,7 @@ $("#pick-go").onclick = () => browse($("#pick-path").value);
 $("#pick-path").onkeydown = e => { if (e.key === "Enter") browse($("#pick-path").value); };
 
 /* ---------- add model ---------- */
-const kindName = {llm: "Language model", image: "Image model", video: "Video model", vision_projector: "Vision projector", adapter: "LoRA adapter", image_base: "Qwen Image base folder",
+const kindName = {llm: "Language model", image: "Image model", video: "Video model", vision_projector: "Vision projector", llm_adapter: "Language model LoRA adapter", adapter: "LoRA adapter", image_base: "Qwen Image base folder",
   text_encoder: "Image text encoder", video_text_encoder: "Video text encoder", vae: "VAE", audio_vae: "Audio VAE", tokenizer: "Gemma tokenizer", clip_tokenizer: "CLIP tokenizer", ffmpeg: "FFmpeg", sound_model: "Sound effect model", speech_breeze: "Speech model",
   model3d: "3D model", model3d_dino: "3D model part: DINOv3", model3d_naf: "3D model part: NAF",
   model3d_matte: "3D model part: BiRefNet (background removal)", model3d_upscaler: "3D model part: Real-ESRGAN (upscaler)",
@@ -2396,6 +2393,16 @@ document.addEventListener("input", e => {
   for (const field of $$('[data-fermion-ctx], [data-bind="llm.ctx"]')) if (field !== e.target) field.value = e.target.value;
   touch();
 });
+/* The tools the Agent offers a model: OAIY's, or the ones it was trained with (docs/TOOL-SETS.md). */
+function toolSet(m) {
+  const chosen = (m.tools || "").trim(), file = /\.json$/i.test(chosen) || !!m.toolsFile;
+  const at = file ? "file" : chosen;
+  const options = [["", "Automatic (by its name, or a list beside its weights)"], ["oaiy", "OAIY's own"], ["ajax", "Ajax's"], ["file", "A list of my own"]];
+  if (at && !options.some(([v]) => v === at)) options.push([at, at]);
+  return `<label class="f" title="A model trained with one app's tools uses those best. OAIY offers it the same names, and runs its own tools for them."><span>Tools the Agent offers it</span>
+    <select data-tools="${esc(m.name)}">${options.map(([v, t]) => `<option value="${esc(v)}" ${v === at ? "selected" : ""}>${esc(t)}</option>`).join("")}</select></label>
+    ${file ? field("Its tool list (.json)", "llm", m.name, "tools", chosen) : ""}`;
+}
 function renderModels() {
   const llm = cfg.llm.models;
   $("#m-llm").innerHTML = llm.length ? llm.map(m => `<div class="item">
@@ -2408,10 +2415,11 @@ function renderModels() {
     ${neutrinoBackend(m) ? neutrinoControls(m) : ""}
     <details class="item-more" data-item="llm|${esc(m.name)}" ${openItem("llm", m.name, !(m.path || "").trim()) ? "open" : ""}>${itemSummary(m.path)}
     ${neutrinoBackend(m) ? field("Neutrino-2 weights", "llm", m.name, "path", m.path) : `
-    <div class="cols" style="gap:12px">${field("Weights", "llm", m.name, "path", m.path)}${field("Vision projector (optional)", "llm", m.name, "vision_projector", m.vision_projector)}${field("LoRA adapter folder (optional)", "llm", m.name, "lora", m.lora, {dir: true})}<label class="f"><span>LoRA strength (1 = as trained)</span><input type="number" step="0.05" min="-4" max="4" value="${esc(String(m.lora_strength ?? 1))}" data-lorastrength="${esc(m.name)}"></label></div>
+    <div class="cols" style="gap:12px">${field("Weights", "llm", m.name, "path", m.path)}${field("Vision projector (optional)", "llm", m.name, "vision_projector", m.vision_projector)}${field("LoRA adapter: a folder, or a .gguf (optional)", "llm", m.name, "lora", m.lora, {dir: true})}<label class="f"><span>LoRA strength (1 = as trained)</span><input type="number" step="0.05" min="-4" max="4" value="${esc(String(m.lora_strength ?? 1))}" data-lorastrength="${esc(m.name)}"></label></div>
     ${loraList("llm", m.name, m.loras, "More LoRAs (optional; stacked with the one above, each with a strength)")}
     ${m.egpu && egpuOn() ? "" : `<div class="f"><span class="small muted">GPUs of its own (none ticked: the language model GPUs under Memory)</span><div class="row">${gpuList().map(g => `<label class="check"><input type="checkbox" data-mgpu data-model="${esc(m.name)}" data-index="${g.index}" ${(m.devices || []).includes(g.index) ? "checked" : ""}> ${gpuLabel(g)}</label>`).join("")}</div></div>`}
     <label class="check" title="For a model file that has a multi-token-prediction layer: the layer drafts the next few tokens and the model checks them in one run. Experimental: a third to three fifths faster on predictable text (lists, facts, code), a little faster on stories and about even at higher temperatures, with the same replies as without it, holding 0.3 to 1 GB more on the GPU."><input type="checkbox" data-mtp="${esc(m.name)}" ${m.mtp ? "checked" : ""}> Draft tokens with its MTP layer (experimental)</label>
+    ${toolSet(m)}
     ${egpuTick(m)}`}
     </details>
   </div>`).join("") : '<div class="empty">No language model yet. Add weights or a model folder above.</div>';
@@ -2543,6 +2551,13 @@ function renderModels() {
     touch(); shareNote();
   });
   $$("[data-mtp]").forEach(el => el.onchange = () => { const m = modelObj("llm", el.dataset.mtp); if (el.checked) m.mtp = true; else delete m.mtp; touch(); });
+  // (toolsFile is not saved: it keeps the empty field there until a file is chosen)
+  $$("[data-tools]").forEach(el => el.onchange = () => {
+    const m = modelObj("llm", el.dataset.tools), file = el.value === "file";
+    Object.defineProperty(m, "toolsFile", {value: file, configurable: true, enumerable: false});
+    if (file || !el.value) delete m.tools; else m.tools = el.value;
+    renderModels(); touch();
+  });
   $$("[data-egpu]").forEach(el => el.onchange = () => {
     const m = modelObj("llm", el.dataset.egpu);
     if (el.checked) m.egpu = true; else delete m.egpu;

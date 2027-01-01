@@ -212,6 +212,10 @@ pub struct ExpertBlocks {
     pub routing: ggml_rs::exl3::Routing,
 }
 
+/// What changes a dense model's projections as they are read (a LoRA adapter's low-rank updates): the GGUF tensors a
+/// weight is made of, one after the other down its rows and each as many rows as the next, and the weight.
+pub type Adapting<'a> = &'a dyn Fn(&[&str], Weight) -> Result<Weight>;
+
 /// what holds a MoE model's experts (its layer, and the experts' blocks): a backend's (the GPU's
 /// kernels), which only its caller knows.
 pub type ExpertsMaker<'a> = &'a (dyn Fn(usize, ExpertBlocks) -> Result<Box<dyn ggml_rs::exl3::Experts>> + Sync);
@@ -416,6 +420,13 @@ impl Qwen35Model {
     /// its first `leading_dense_block_count` layers' FFNs dense and the rest's experts routed by their logits'
     /// sigmoids and a selection bias, no shared expert ([`ggml_rs::exl3::Routing::Sigmoid`]).
     pub fn from_gguf_with(g: &GgufFile, backend: Arc<dyn Backend>, experts: Option<ExpertsMaker<'_>>) -> Result<Self> {
+        Self::from_gguf_adapted(g, backend, experts, None)
+    }
+
+    /// [`Self::from_gguf_with`], each layer's attention, delta-net and FFN projections given to `adapting` as they are
+    /// read (a dense model's: a MoE model is refused). Its multi-token-prediction layer is not: an adapter is trained on
+    /// the trunk, and the draft layer's tokens are checked by it.
+    pub fn from_gguf_adapted(g: &GgufFile, backend: Arc<dyn Backend>, experts: Option<ExpertsMaker<'_>>, adapting: Option<Adapting<'_>>) -> Result<Self> {
         let arch = g.architecture()?.to_string();
         let lfm2 = arch == "lfm2moe";
         let minicpm5 = arch == "minicpm5_moe";
@@ -426,9 +437,21 @@ impl Qwen35Model {
                 "a MoE model ({arch}: {n_experts} experts, {top_k} a token) needs its experts held by the server's MoE backend (`Qwen35Model::from_gguf_with`)"
             )));
         }
+        if adapting.is_some() && (lfm2 || minicpm5 || n_experts > 0) {
+            return Err(LlamaError::Config(format!("a LoRA adapter for a MoE GGUF ({arch}): only a dense one takes an adapter")));
+        }
         let config = ModelConfig::from_gguf(g)?;
         let tokenizer = Tokenizer::from_gguf(g)?;
         let idx = TensorIndex::new(g);
+        // a layer's projection, with what the adapter adds to it
+        let projection = |i: usize, name: &str| -> Result<Weight> {
+            let name = format!("blk.{i}.{name}");
+            let w = idx.take_weight(&format!("{name}.weight"), &[])?;
+            match adapting {
+                Some(adapt) => adapt(&[&name], w),
+                None => Ok(w),
+            }
+        };
 
         // ----- SSM hyperparameters --------------------------------------
         let get = |suffix: &str| -> Result<u64> {
@@ -506,6 +529,10 @@ impl Qwen35Model {
         let shexp = if n_experts > 0 && !lfm2 && !minicpm5 { "_shexp" } else { "" };
         let ffn_pair = |i: usize| -> Result<FfnPair> {
             let take = |name: &str| idx.take_weight(&format!("blk.{i}.{name}{shexp}.weight"), &[]);
+            // (two updates, each beside its own half)
+            if adapting.is_some() {
+                return Ok(FfnPair::Split { gate: projection(i, "ffn_gate")?, up: projection(i, "ffn_up")? });
+            }
             if backend.streams_weights() {
                 return Ok(FfnPair::Split { gate: take("ffn_gate")?, up: take("ffn_up")? });
             }
@@ -517,7 +544,7 @@ impl Qwen35Model {
             drop(fused);
             Ok(FfnPair::Split { gate: take("ffn_gate")?, up: take("ffn_up")? }.try_to_device(&*backend, VRAM_SAFETY_MARGIN_BYTES))
         };
-        let ffn_down = |i: usize| idx.take_weight(&format!("blk.{i}.ffn_down{shexp}.weight"), &[]);
+        let ffn_down = |i: usize| projection(i, &format!("ffn_down{shexp}"));
         // a MoE layer's experts: the routed ones' blocks to the maker, the shared one's and the router's values here
         let moe = |i: usize| -> Result<Option<Box<Qwen35Moe>>> {
             let Some(make) = experts.filter(|_| n_experts > 0 && i >= dense_layers) else { return Ok(None) };
@@ -645,13 +672,13 @@ impl Qwen35Model {
             } else if is_attn {
                 Qwen35Block::Attention {
                     attn_norm:   idx.take(&format!("blk.{i}.attn_norm.weight"), &[])?,
-                    attn_q:      idx.take_weight(&format!("blk.{i}.attn_q.weight"), &[])?,
+                    attn_q:      projection(i, "attn_q")?,
                     attn_gate:   None,
                     attn_q_norm: Some(idx.take(&format!("blk.{i}.attn_q_norm.weight"), &[])?),
-                    attn_k:      idx.take_weight(&format!("blk.{i}.attn_k.weight"), &[])?,
+                    attn_k:      projection(i, "attn_k")?,
                     attn_k_norm: Some(idx.take(&format!("blk.{i}.attn_k_norm.weight"), &[])?),
-                    attn_v:      idx.take_weight(&format!("blk.{i}.attn_v.weight"), &[])?,
-                    attn_output: idx.take_weight(&format!("blk.{i}.attn_output.weight"), &[])?,
+                    attn_v:      projection(i, "attn_v")?,
+                    attn_output: projection(i, "attn_output")?,
                     post_norm:   idx.take(&format!("blk.{i}.post_attention_norm.weight"), &[])?,
                     ffn_pair:    ffn_pair(i)?,
                     ffn_down:    ffn_down(i)?,
@@ -660,17 +687,20 @@ impl Qwen35Model {
             } else {
                 let ssm_alpha = idx.take_weight(&format!("blk.{i}.ssm_alpha.weight"), &[])?;
                 let ssm_beta  = idx.take_weight(&format!("blk.{i}.ssm_beta.weight"), &[])?;
-                let ssm_ba    = fuse_alpha_beta(ssm_beta, ssm_alpha);
+                let mut ssm_ba = fuse_alpha_beta(ssm_beta, ssm_alpha);
+                if let Some(adapt) = adapting {
+                    ssm_ba = adapt(&[&format!("blk.{i}.ssm_beta"), &format!("blk.{i}.ssm_alpha")], ssm_ba)?;
+                }
                 Qwen35Block::Ssm {
                     attn_norm:   idx.take(&format!("blk.{i}.attn_norm.weight"), &[])?,
-                    attn_qkv:    idx.take_weight(&format!("blk.{i}.attn_qkv.weight"), &[])?,
-                    attn_gate:   idx.take_weight(&format!("blk.{i}.attn_gate.weight"), &[])?,
+                    attn_qkv:    projection(i, "attn_qkv")?,
+                    attn_gate:   projection(i, "attn_gate")?,
                     ssm_conv1d:  idx.take(&format!("blk.{i}.ssm_conv1d.weight"), &[])?,
                     ssm_a:       idx.take(&format!("blk.{i}.ssm_a"), &[])?,
                     ssm_ba,
                     ssm_dt_bias: idx.take(&format!("blk.{i}.ssm_dt.bias"), &[])?,
                     ssm_norm:    idx.take(&format!("blk.{i}.ssm_norm.weight"), &[])?,
-                    ssm_out:     idx.take_weight(&format!("blk.{i}.ssm_out.weight"), &[])?,
+                    ssm_out:     projection(i, "ssm_out")?,
                     post_norm:   idx.take(&format!("blk.{i}.post_attention_norm.weight"), &[])?,
                     ffn_pair:    ffn_pair(i)?,
                     ffn_down:    ffn_down(i)?,

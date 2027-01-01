@@ -2232,10 +2232,11 @@ fn register_in(cfg: &mut Json, e: &Json, dir: &Path, root: &Path) -> Result<Vec<
         if has.iter().any(|p| same_place(p, &path)) {
             continue;
         }
-        // (a model whose file is named for nothing, `model.safetensors`, named as the catalog names it)
+        // (a model whose file is named for nothing, `model.safetensors`, named as the catalog names it; or for a part of
+        // it, "named" in the catalog: Ajax's weights are a file called its base)
         let generic = first.is_none() && path.file_stem().is_some_and(|n| {
             let n = n.to_string_lossy().to_ascii_lowercase();
-            n == "model" || n.starts_with("model-0") || n.starts_with("diffusion_pytorch_model")
+            e.get("named").and_then(Json::as_bool) == Some(true) || n == "model" || n.starts_with("model-0") || n.starts_with("diffusion_pytorch_model")
         });
         let name = generic.then(|| str_or(e, "id", "").to_string());
         let result = registry::add(cfg, &path, name.as_deref(), first.as_ref().map(|(s, n)| (s.as_str(), n.as_str())));
@@ -2381,6 +2382,30 @@ mod tests {
         assert!(register_in(&mut cfg, e, &dir, &root).unwrap().is_empty());
         let model = model_entry(&cfg, "llm", id).unwrap();
         assert_eq!(Path::new(str_or(model, "path", "")), dir.join(&strings(e.get("add"))[0]));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Ajax comes as its base, an adapter and a projector: one model of all three, by the catalog's name.
+    #[test]
+    fn a_model_that_comes_with_its_adapter_is_one_model_by_the_catalogs_name() {
+        let root = std::env::temp_dir().join(crate::util::random_id("oaiy-ajax"));
+        let dir = root.join("models");
+        let e = entry("ajax-9b").unwrap();
+        let adds = strings(e.get("add"));
+        std::fs::create_dir_all(under(&dir, &adds[0]).unwrap().parent().unwrap()).unwrap();
+        let kinds: [&[(&str, &str)]; 3] = [&[("general.architecture", "qwen35")], &[("general.type", "adapter"), ("general.architecture", "qwen35")], &[("general.type", "mmproj"), ("general.architecture", "clip")]];
+        for (rel, kv) in adds.iter().zip(kinds) {
+            crate::models::detect::tests::gguf(&under(&dir, rel).unwrap(), kv, &["blk.0.attn_q.weight"]);
+        }
+        let mut cfg = config::default_json();
+        assert_eq!(register_in(&mut cfg, e, &dir, &root).unwrap().len(), 1);
+        let models = cfg.get("llm").and_then(|l| l.get("models")).and_then(Json::as_array).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(str_or(&models[0], "name", ""), "ajax-9b");
+        for (key, rel) in ["path", "lora", "vision_projector"].iter().zip(&adds) {
+            assert_eq!(Path::new(str_or(&models[0], key, "")), under(&dir, rel).unwrap(), "{key}");
+        }
+        assert!(register_in(&mut cfg, e, &dir, &root).unwrap().is_empty(), "added once");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -249,7 +249,7 @@ fn minicpm5_calls_normalize_plain_cdata_and_edge_cases() {
 // Synthetic GGUF builder & end-to-end math tests for MiniCPM5-MoE & Nanbeige4.3-3B
 // -----------------------------------------------------------------------------
 
-enum GgufVal {
+pub(crate) enum GgufVal {
     U32(u32),
     F32(f32),
     Bool(bool),
@@ -259,12 +259,12 @@ enum GgufVal {
     F32Arr(Vec<f32>),
 }
 
-struct MiniGguf {
+pub(crate) struct MiniGguf {
     kvs: Vec<(String, GgufVal)>,
     tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)>,
 }
 
-fn quantize_q8_0(values: &[f32]) -> Vec<u8> {
+pub(crate) fn quantize_q8_0(values: &[f32]) -> Vec<u8> {
     assert_eq!(values.len() % 32, 0);
     let mut out = Vec::with_capacity((values.len() / 32) * 34);
     for blk in values.chunks_exact(32) {
@@ -281,35 +281,35 @@ fn quantize_q8_0(values: &[f32]) -> Vec<u8> {
 }
 
 impl MiniGguf {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             kvs: Vec::new(),
             tensors: Vec::new(),
         }
     }
-    fn u32(&mut self, k: &str, v: u32) {
+    pub(crate) fn u32(&mut self, k: &str, v: u32) {
         self.kvs.push((k.into(), GgufVal::U32(v)));
     }
-    fn f32(&mut self, k: &str, v: f32) {
+    pub(crate) fn f32(&mut self, k: &str, v: f32) {
         self.kvs.push((k.into(), GgufVal::F32(v)));
     }
     fn bool(&mut self, k: &str, v: bool) {
         self.kvs.push((k.into(), GgufVal::Bool(v)));
     }
-    fn str(&mut self, k: &str, v: &str) {
+    pub(crate) fn str(&mut self, k: &str, v: &str) {
         self.kvs.push((k.into(), GgufVal::Str(v.into())));
     }
-    fn str_arr(&mut self, k: &str, v: Vec<String>) {
+    pub(crate) fn str_arr(&mut self, k: &str, v: Vec<String>) {
         self.kvs.push((k.into(), GgufVal::StrArr(v)));
     }
-    fn i32_arr(&mut self, k: &str, v: Vec<i32>) {
+    pub(crate) fn i32_arr(&mut self, k: &str, v: Vec<i32>) {
         self.kvs.push((k.into(), GgufVal::I32Arr(v)));
     }
     fn f32_arr(&mut self, k: &str, v: Vec<f32>) {
         self.kvs.push((k.into(), GgufVal::F32Arr(v)));
     }
     /// Add an F32 tensor with GGUF shape (innermost-first, matching `llama.cpp`).
-    fn f32_tensor(&mut self, name: &str, gguf_shape: Vec<u64>, data: Vec<f32>) {
+    pub(crate) fn f32_tensor(&mut self, name: &str, gguf_shape: Vec<u64>, data: Vec<f32>) {
         let numel: u64 = gguf_shape.iter().product();
         assert_eq!(data.len() as u64, numel, "tensor {name} len mismatch");
         let mut bytes = Vec::with_capacity(data.len() * 4);
@@ -319,13 +319,13 @@ impl MiniGguf {
         self.tensors.push((name.into(), gguf_shape, 0, bytes));
     }
     /// Add a Q8_0 quantized tensor (ggml type 8, 34 bytes per 32 weights) with GGUF shape.
-    fn q8_0_tensor(&mut self, name: &str, gguf_shape: Vec<u64>, data: Vec<f32>) {
+    pub(crate) fn q8_0_tensor(&mut self, name: &str, gguf_shape: Vec<u64>, data: Vec<f32>) {
         let numel: u64 = gguf_shape.iter().product();
         assert_eq!(data.len() as u64, numel, "tensor {name} len mismatch");
         assert_eq!(gguf_shape[0] % 32, 0, "tensor {name} row width must be a multiple of 32");
         self.tensors.push((name.into(), gguf_shape, 8, quantize_q8_0(&data)));
     }
-    fn write_to(&self, path: &std::path::Path) {
+    pub(crate) fn write_to(&self, path: &std::path::Path) {
         let mut buf = Vec::new();
         let w_str = |b: &mut Vec<u8>, s: &str| {
             b.extend_from_slice(&(s.len() as u64).to_le_bytes());
@@ -406,7 +406,7 @@ impl MiniGguf {
     }
 }
 
-fn det_weights(seed: u64, n: usize, scale: f32) -> Vec<f32> {
+pub(crate) fn det_weights(seed: u64, n: usize, scale: f32) -> Vec<f32> {
     let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
     (0..n)
         .map(|_| {

@@ -682,6 +682,18 @@ fn parse(backing: Backing, bodies: Bodies) -> Result<GgufInner> {
         tensors.push(info);
     }
 
+    // Some writers give every tensor ggml's four dimensions, a matrix's as `[4096, 32, 1, 1]` and a norm's as `[4096,
+    // 1, 1, 1]`. They are the shapes ggml itself writes as `[4096, 32]` and `[4096]` (its `ggml_n_dims`), which is what
+    // a loader looks for. (A file whose tensors do not all have four means the ones it writes: a one-channel
+    // convolution's.)
+    if tensors.iter().all(|t| t.shape.len() == 4) {
+        for t in &mut tensors {
+            while t.shape.len() > 1 && t.shape.last() == Some(&1) {
+                t.shape.pop();
+            }
+        }
+    }
+
     // Pad to alignment.
     let unaligned = c.pos as u64;
     let tensor_data_start = align_up(unaligned, alignment);
@@ -959,6 +971,25 @@ mod tests {
         };
 
         write_to_vec(&md, &[(t1, t1_data), (t2, t2_data)], 32).unwrap()
+    }
+
+    /// A file whose writer gave every tensor four dimensions reads as the one ggml writes; one where only some have
+    /// four keeps them.
+    #[test]
+    fn shapes_padded_to_four_dimensions_read_as_ggmls() {
+        let one = |name: &str, shape: &[u64]| {
+            let n: u64 = shape.iter().product();
+            (TensorInfo { name: name.into(), shape: shape.to_vec(), dtype: GgmlType::F32, offset: 0 }, vec![0u8; n as usize * 4])
+        };
+        let mut md = BTreeMap::new();
+        md.insert("general.architecture".to_string(), Value::String("llama".into()));
+        let shapes = |tensors: &[(TensorInfo, Vec<u8>)]| -> Vec<Vec<u64>> {
+            let f = GgufFile::from_bytes(write_to_vec(&md, tensors, 32).unwrap()).unwrap();
+            tensors.iter().map(|(t, _)| f.tensor_by_name(&t.name).unwrap().shape.clone()).collect()
+        };
+        assert_eq!(shapes(&[one("m", &[8, 3, 1, 1]), one("v", &[8, 1, 1, 1]), one("s", &[1, 1, 1, 1]), one("e", &[8, 3, 2, 1]), one("c", &[1, 1, 1, 4])]),
+            [vec![8, 3], vec![8], vec![1], vec![8, 3, 2], vec![1, 1, 1, 4]]);
+        assert_eq!(shapes(&[one("conv", &[7, 7, 3, 1]), one("bias", &[1])]), [vec![7, 7, 3, 1], vec![1]]);
     }
 
     /// a streaming open serves the same metadata and tensor

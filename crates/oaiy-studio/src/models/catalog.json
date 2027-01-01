@@ -268,6 +268,19 @@
       "add": ["gemma-4-31B-it-GGUF/gemma-4-31B-it-Q4_K_M.gguf", "gemma-4-31B-it-GGUF/mmproj-F16.gguf"]
     },
     {
+      "id": "ajax-9b",
+      "group": "llm",
+      "name": "Ajax 9B",
+      "about": "Qwen3.5 9B trained to work with tools: searching the web, using a browser, reading and writing files, running code. OAIY's Agent offers it the tools it was trained on by itself, under their own names. It reads pictures too. Its makers made it for their own app, Odysseus, and say it declines fewer requests than the model it comes from. For a GPU with 8 GB or more; its adapter and vision projector come with it.",
+      "license": "Apache-2.0",
+      "size_gb": 7.1,
+      "vram_gb": 8,
+      "agent_tools": true,
+      "named": true,
+      "parts": [{ "repo": "pewdsiepie/Ajax-9B-GGUF", "include": ["ajax-base-Q4_K_M.gguf", "ajax-adapter-f32.gguf", "mmproj-ajax-f16.gguf"], "into": "Ajax-9B-GGUF" }],
+      "add": ["Ajax-9B-GGUF/ajax-base-Q4_K_M.gguf", "Ajax-9B-GGUF/ajax-adapter-f32.gguf", "Ajax-9B-GGUF/mmproj-ajax-f16.gguf"]
+    },
+    {
       "id": "minicpm-v-4.7-1b",
       "group": "llm",
       "name": "MiniCPM-V 4.7 1B",

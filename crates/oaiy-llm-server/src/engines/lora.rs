@@ -1,6 +1,6 @@
 //! PEFT LoRA/rsLoRA inference alongside the original packed Orca weights, and
-//! llama.cpp GGUF LoRAs for Qwen3.8-Flash-Next (read into Hugging Face names and
-//! order). Adapter tensors stay separate; only already-dense tiny projections are
+//! llama.cpp GGUF LoRAs: for Qwen3.8-Flash-Next (read into Hugging Face names and
+//! order), and for a dense Qwen3.5 GGUF (the same names and order as the model's). Adapter tensors stay separate; only already-dense tiny projections are
 //! combined in device memory. Never rewrite or requantize the base checkpoint.
 use oaiy_engine::safetensors::{Dtype, StIndex};
 use ggml_rs::{exl3::PackedLinear, Backend, Tensor};
@@ -305,55 +305,27 @@ impl Adapter {
     fn open_gguf(path: &Path, heads: &VHeads) -> Result<Self> {
         let g = gguf::GgufFile::open(path).map_err(|e| bad(format!("opening {}: {e}", path.display())))?;
         let text = |key: &str| g.get_str(key).ok().map(str::to_owned);
-        if text("general.type").as_deref() != Some("adapter") || text("adapter.type").as_deref() != Some("lora") {
-            return Err(bad(format!("{}: not a GGUF LoRA adapter", path.display())));
-        }
-        if text("general.architecture").as_deref() != Some("qwen4exp") {
+        if text("general.architecture").as_deref() != Some("qwen4exp") && is_gguf_lora(&g) {
             return Err(bad(format!("{}: a LoRA for {}, not Qwen3.8-Flash-Next (qwen4exp)", path.display(), text("general.architecture").unwrap_or_default())));
         }
-        let alpha = g.get_f32("adapter.lora.alpha").unwrap_or(0.0);
-        let read = |name: &str| -> Result<Tensor> {
-            let info = g.tensor_by_name(name).ok_or_else(|| bad(format!("{name} is missing its pair")))?;
-            let t = crate::llm::loader::load_tensor_f32(&g, info).map_err(|e| bad(format!("{name}: {e}")))?;
-            if t.data().iter().any(|v| !v.is_finite()) {
-                return Err(bad("nonfinite adapter weights"));
-            }
-            Ok(t)
+        let pairs = gguf_pairs(path, &g, |stem, a, b, rank, k, n| hf_pairs(stem, a, b, rank, k, n, heads))?;
+        let fingerprint = file_fingerprint(b"gguf-flash-next-lora-v1", path)?;
+        Ok(Self { index: None, config: Config { rank: 0, scale: 1.0 }, pairs, used: Default::default(), fingerprint })
+    }
+
+    /// A llama.cpp LoRA (the `.gguf` file, or a folder holding just it) for a GGUF model of `arch`: its tensors are
+    /// named and ordered as the model's are, so each is kept under its tensor's name (`blk.3.ssm_out`).
+    pub fn open_for_gguf(path: &Path, arch: &str) -> Result<Self> {
+        let Some(path) = gguf_lora(path) else {
+            return Err(bad(format!("{}: a GGUF model takes a llama.cpp LoRA (a .gguf file); convert a PEFT folder with llama.cpp's convert_lora_to_gguf.py", path.display())));
         };
-        let mut pairs = BTreeMap::new();
-        for info in g.tensors() {
-            let Some(stem) = info.name.strip_suffix(".weight.lora_a") else {
-                if info.name.ends_with(".weight.lora_b") { continue; }
-                return Err(bad(format!("unsupported tensor {}", info.name)));
-            };
-            let a = read(&info.name)?;
-            let b = read(&format!("{stem}.weight.lora_b"))?;
-            // A is [.., rank, k] and B [.., n, rank]; llama.cpp scales by alpha / rank.
-            let (rank, k) = (a.dim(a.shape().len() - 2), a.dim(a.shape().len() - 1));
-            let n = b.dim(b.shape().len() - 2);
-            if b.dim(b.shape().len() - 1) != rank || a.numel() / (rank * k) != b.numel() / (n * rank) {
-                return Err(bad(format!("{stem}: A {:?} and B {:?} do not pair", a.shape(), b.shape())));
-            }
-            let scale = if alpha != 0.0 { alpha / rank as f32 } else { 1.0 };
-            for (name, a, b) in hf_pairs(stem, a.data(), b.data(), rank, k, n, heads)? {
-                pairs.insert(name, Pair::Loaded { a, b, rank, scale });
-            }
+        let g = gguf::GgufFile::open(&path).map_err(|e| bad(format!("opening {}: {e}", path.display())))?;
+        let of = g.get_str("general.architecture").unwrap_or_default();
+        if of != arch && is_gguf_lora(&g) {
+            return Err(bad(format!("{}: a LoRA for {of}, and the model is {arch}", path.display())));
         }
-        if pairs.is_empty() {
-            return Err(bad(format!("{}: no LoRA tensors", path.display())));
-        }
-        let mut fingerprint = crate::engines::disk::fnv(b"gguf-flash-next-lora-v1", 0);
-        let mut file = std::fs::File::open(path)?;
-        let mut buf = vec![0; 1024 * 1024];
-        loop {
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            for &b in &buf[..n] {
-                fingerprint = (fingerprint ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-            }
-        }
+        let pairs = gguf_pairs(&path, &g, |stem, a, b, _, _, _| Ok(vec![(stem.to_string(), a.to_vec(), b.to_vec())]))?;
+        let fingerprint = file_fingerprint(b"gguf-native-lora-v1", &path)?;
         Ok(Self { index: None, config: Config { rank: 0, scale: 1.0 }, pairs, used: Default::default(), fingerprint })
     }
 
@@ -460,6 +432,110 @@ impl Adapter {
         backend.add_inplace(&mut base, &delta);
         Ok(base)
     }
+}
+
+/// Whether the GGUF at `path` is a LoRA adapter, and so no model itself.
+pub(crate) fn is_gguf_adapter(path: &Path) -> bool {
+    gguf::GgufFile::open(path).is_ok_and(|g| is_gguf_lora(&g))
+}
+
+/// Whether a GGUF is a LoRA adapter.
+fn is_gguf_lora(g: &gguf::GgufFile) -> bool {
+    g.get_str("general.type").ok() == Some("adapter") && g.get_str("adapter.type").ok() == Some("lora")
+}
+
+/// A GGUF LoRA's pairs, each named and ordered by `named` (the tensor's stem, its A and B, rank, k and n).
+fn gguf_pairs(path: &Path, g: &gguf::GgufFile, named: impl Fn(&str, &[f32], &[f32], usize, usize, usize) -> Result<Vec<(String, Vec<f32>, Vec<f32>)>>) -> Result<BTreeMap<String, Pair>> {
+    if !is_gguf_lora(g) {
+        return Err(bad(format!("{}: not a GGUF LoRA adapter", path.display())));
+    }
+    let alpha = g.get_f32("adapter.lora.alpha").unwrap_or(0.0);
+    let read = |name: &str| -> Result<Tensor> {
+        let info = g.tensor_by_name(name).ok_or_else(|| bad(format!("{name} is missing its pair")))?;
+        let t = crate::llm::loader::load_tensor_f32(g, info).map_err(|e| bad(format!("{name}: {e}")))?;
+        if t.data().iter().any(|v| !v.is_finite()) {
+            return Err(bad("nonfinite adapter weights"));
+        }
+        Ok(t)
+    };
+    let mut pairs = BTreeMap::new();
+    for info in g.tensors() {
+        let Some(stem) = info.name.strip_suffix(".weight.lora_a") else {
+            if info.name.ends_with(".weight.lora_b") { continue; }
+            return Err(bad(format!("unsupported tensor {}", info.name)));
+        };
+        let a = read(&info.name)?;
+        let b = read(&format!("{stem}.weight.lora_b"))?;
+        if a.shape().len() < 2 || b.shape().len() < 2 {
+            return Err(bad(format!("{stem}: A {:?} and B {:?} are not matrices", a.shape(), b.shape())));
+        }
+        // A is [.., rank, k] and B [.., n, rank]; llama.cpp scales by alpha / rank.
+        let (rank, k) = (a.dim(a.shape().len() - 2), a.dim(a.shape().len() - 1));
+        let n = b.dim(b.shape().len() - 2);
+        if rank == 0 || k == 0 || n == 0 || b.dim(b.shape().len() - 1) != rank || a.numel() / (rank * k) != b.numel() / (n * rank) {
+            return Err(bad(format!("{stem}: A {:?} and B {:?} do not pair", a.shape(), b.shape())));
+        }
+        let scale = if alpha != 0.0 { alpha / rank as f32 } else { 1.0 };
+        for (name, a, b) in named(stem, a.data(), b.data(), rank, k, n)? {
+            pairs.insert(name, Pair::Loaded { a, b, rank, scale });
+        }
+    }
+    if pairs.is_empty() {
+        return Err(bad(format!("{}: no LoRA tensors", path.display())));
+    }
+    Ok(pairs)
+}
+
+/// The contents of the file at `path`, hashed after `kind`: replacing an adapter in place must not bring back states
+/// another one made.
+fn file_fingerprint(kind: &[u8], path: &Path) -> Result<u64> {
+    let mut fingerprint = crate::engines::disk::fnv(kind, 0);
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = vec![0; 1024 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Ok(fingerprint);
+        }
+        for &b in &buf[..n] {
+            fingerprint = (fingerprint ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+}
+
+/// A dense GGUF model's weight `w`, made of the file's tensors `names` one after the other down its rows
+/// (`qwen35::Adapting`), with what `adapters` add to them: beside a packed weight on a GPU as an update its chain runs,
+/// and into the small fused projection of two tensors (the delta net's beta and alpha), whose values are then f32.
+pub(crate) fn adapt_gguf(adapters: &[Adapter], names: &[&str], w: Weight, backend: &Arc<dyn Backend>) -> Result<Weight> {
+    let (n, k) = (w.shape()[0], w.shape()[1]);
+    let rows = n / names.len().max(1);
+    let parts: Vec<Part<'_>> = names.iter().enumerate().map(|(i, name)| Part { name: (*name).into(), offset: i * rows, rows, output: None }).collect();
+    let Some((a, b, rank)) = stacked(adapters, &parts, k, n, None)? else { return Ok(w) };
+    if names.len() > 1 {
+        let mut values = vec![0f32; n * k];
+        match &w {
+            Weight::Quant(q) => ggml_quants::dequantize(q.dtype(), q.bytes(), &mut values).map_err(|e| bad(format!("{}: {e}", names.join(" and "))))?,
+            Weight::Dense(t) => values.copy_from_slice(t.to_host().data()),
+            _ => return Err(bad(format!("{}: a weight that takes no update", names.join(" and ")))),
+        }
+        for (row, out) in values.chunks_exact_mut(k).enumerate() {
+            for (r, &scale) in b[row * rank..(row + 1) * rank].iter().enumerate() {
+                out.iter_mut().zip(&a[r * k..(r + 1) * k]).for_each(|(v, a)| *v += scale * a);
+            }
+        }
+        return Ok(Weight::Dense(Tensor::from_vec(values, vec![n, k])));
+    }
+    // (on a GPU the weight goes there first: an update beside it joins the chain's runs; one it has no room for is
+    // the host's, and its update an operation of its own)
+    #[cfg(feature = "webgpu")]
+    if let (Weight::Quant(q), Some(gpu)) = (&w, backend.as_any().downcast_ref::<ggml_rs_wgpu::WgpuBackend>()) {
+        if !backend.streams_weights() {
+            if let Ok(packed) = gpu.quant_linear(q.clone()) {
+                return Ok(adapted(Weight::Packed(packed), a, b, rank, Arc::clone(backend)));
+            }
+        }
+    }
+    Ok(adapted(w.to_device(backend.as_ref()), a, b, rank, Arc::clone(backend)))
 }
 
 /// A GGUF LoRA path: the `.gguf` file, or a folder with one and no PEFT config.
@@ -689,6 +765,173 @@ mod tests {
         std::fs::write(dir.join("adapter_model.safetensors"), file).unwrap();
         (a, b)
     }
+    /// A tiny dense Qwen3.5 GGUF (three delta-net layers and a full-attention one), and a llama.cpp LoRA of every
+    /// projection of its layers, rank 3: the model's projections Q8_0 (`added` none), or their values with the
+    /// adapter's sum added to them, f32. The names, as the GGUFs of the 9B and its adapters have them.
+    fn tiny_qwen35(dir: &Path, name: &str, added: Option<f32>) -> std::path::PathBuf {
+        use crate::engines::minicpm5::tests::{det_weights, quantize_q8_0, MiniGguf};
+        let (vocab, d, ff, n_h, n_kv, hd, nk, nv, dk) = (24usize, 64usize, 96usize, 4usize, 2usize, 16usize, 2usize, 4usize, 16usize);
+        let mut g = MiniGguf::new();
+        g.str("general.architecture", "qwen35");
+        for (k, v) in [
+            ("block_count", 4),
+            ("context_length", 64),
+            ("embedding_length", d),
+            ("feed_forward_length", ff),
+            ("attention.head_count", n_h),
+            ("attention.head_count_kv", n_kv),
+            ("attention.key_length", hd),
+            ("attention.value_length", hd),
+            ("rope.dimension_count", hd / 4 * 4),
+            ("full_attention_interval", 4),
+            ("ssm.conv_kernel", 4),
+            ("ssm.state_size", dk),
+            ("ssm.group_count", nk),
+            ("ssm.time_step_rank", nv),
+            ("ssm.inner_size", nv * dk),
+        ] {
+            g.u32(&format!("qwen35.{k}"), v as u32);
+        }
+        g.f32("qwen35.rope.freq_base", 1e7);
+        g.f32("qwen35.attention.layer_norm_rms_epsilon", 1e-6);
+        g.str("tokenizer.ggml.model", "gpt2");
+        g.str("tokenizer.ggml.pre", "qwen35");
+        g.str_arr("tokenizer.ggml.tokens", (0..vocab).map(|i| format!("t{i}")).collect());
+        g.i32_arr("tokenizer.ggml.token_type", vec![1; vocab]);
+        g.u32("tokenizer.ggml.eos_token_id", 1);
+        let near_one = |seed: u64, n: usize| det_weights(seed, n, 0.1).into_iter().map(|v| 1.0 + v).collect::<Vec<_>>();
+        g.q8_0_tensor("token_embd.weight", vec![d as u64, vocab as u64], det_weights(1, vocab * d, 0.3));
+        g.q8_0_tensor("output.weight", vec![d as u64, vocab as u64], det_weights(2, vocab * d, 0.3));
+        g.f32_tensor("output_norm.weight", vec![d as u64], near_one(3, d));
+        let mut lora = MiniGguf::new();
+        lora.str("general.architecture", "qwen35");
+        lora.str("general.type", "adapter");
+        lora.str("adapter.type", "lora");
+        lora.f32("adapter.lora.alpha", 6.0);
+        let rank = 3usize;
+        let mut seed = 100u64;
+        for i in 0..4 {
+            let attention = i == 3;
+            for norm in ["attn_norm", "post_attention_norm"] {
+                seed += 1;
+                g.f32_tensor(&format!("blk.{i}.{norm}.weight"), vec![d as u64], near_one(seed, d));
+            }
+            let ch = 2 * nk * dk + nv * dk;
+            let mut projections = vec![("ffn_gate", d, ff), ("ffn_up", d, ff), ("ffn_down", ff, d)];
+            if attention {
+                projections.extend([("attn_q", d, 2 * n_h * hd), ("attn_k", d, n_kv * hd), ("attn_v", d, n_kv * hd), ("attn_output", n_h * hd, d)]);
+                g.f32_tensor(&format!("blk.{i}.attn_q_norm.weight"), vec![hd as u64], near_one(seed + 1000, hd));
+                g.f32_tensor(&format!("blk.{i}.attn_k_norm.weight"), vec![hd as u64], near_one(seed + 2000, hd));
+            } else {
+                projections.extend([("attn_qkv", d, ch), ("attn_gate", d, nv * dk), ("ssm_alpha", d, nv), ("ssm_beta", d, nv), ("ssm_out", nv * dk, d)]);
+                g.f32_tensor(&format!("blk.{i}.ssm_conv1d.weight"), vec![4, ch as u64], det_weights(seed + 3000, 4 * ch, 0.5));
+                g.f32_tensor(&format!("blk.{i}.ssm_a"), vec![nv as u64], det_weights(seed + 4000, nv, 1.0));
+                g.f32_tensor(&format!("blk.{i}.ssm_dt.bias"), vec![nv as u64], det_weights(seed + 5000, nv, 1.0));
+                g.f32_tensor(&format!("blk.{i}.ssm_norm.weight"), vec![dk as u64], near_one(seed + 6000, dk));
+            }
+            for (what, k, n) in projections {
+                seed += 1;
+                let values = det_weights(seed, n * k, 0.25);
+                let (a, b) = (det_weights(seed + 7000, rank * k, 0.2), det_weights(seed + 8000, n * rank, 0.2));
+                let (name, shape) = (format!("blk.{i}.{what}.weight"), vec![k as u64, n as u64]);
+                match added {
+                    None => g.q8_0_tensor(&name, shape, values),
+                    Some(strength) => {
+                        // (the base as Q8_0 holds it, so the sum is all that differs)
+                        let mut merged = vec![0f32; n * k];
+                        ggml_quants::dequantize(ggml_quants::GgmlType::Q8_0, &quantize_q8_0(&values), &mut merged).unwrap();
+                        for (at, v) in merged.iter_mut().enumerate() {
+                            let (row, col) = (at / k, at % k);
+                            *v += strength * (6.0 / rank as f32) * (0..rank).map(|r| b[row * rank + r] * a[r * k + col]).sum::<f32>();
+                        }
+                        g.f32_tensor(&name, shape, merged);
+                    }
+                }
+                lora.f32_tensor(&format!("blk.{i}.{what}.weight.lora_a"), vec![k as u64, rank as u64], a);
+                lora.f32_tensor(&format!("blk.{i}.{what}.weight.lora_b"), vec![rank as u64, n as u64], b);
+            }
+        }
+        let path = dir.join(name);
+        g.write_to(&path);
+        lora.write_to(&dir.join("adapter.gguf"));
+        path
+    }
+
+    /// The last logits of a five-token prompt, then of two tokens one at a time.
+    fn logits(m: &crate::llm::Qwen35Model, backend: &Arc<dyn Backend>) -> Vec<Vec<f32>> {
+        let mut kv = crate::llm::KvCache::new(backend.as_ref(), 4, 32, 2, 16);
+        [&[2u32, 7, 11, 5, 19][..], &[3], &[8]].iter().map(|t| {
+            let out = m.forward(t, &mut kv).unwrap().to_host();
+            out.data()[out.numel() - 24..].to_vec()
+        }).collect()
+    }
+
+    /// A llama.cpp LoRA beside a dense Qwen3.5 GGUF's quantized projections is the model with the adapter's sum in its
+    /// weights, at its strength; and without it the model answers differently. On the host, and on a GPU where there is
+    /// one (its chain's runs).
+    #[test]
+    fn a_gguf_lora_beside_a_dense_qwen35_is_the_model_with_its_sum_in_the_weights() {
+        let dir = Temp::new();
+        let base = gguf::GgufFile::open(&tiny_qwen35(&dir.0, "base.gguf", None)).unwrap();
+        let cpu: Arc<dyn Backend> = Arc::new(CpuBackend::new());
+        let apart = |x: &[Vec<f32>], y: &[Vec<f32>]| x.iter().flatten().zip(y.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let plain = logits(&crate::llm::Qwen35Model::from_gguf(&base, Arc::clone(&cpu)).unwrap(), &cpu);
+        let size = plain.iter().flatten().fold(0f32, |m, v| m.max(v.abs()));
+        let mut backends = vec![("the host", Arc::clone(&cpu))];
+        #[cfg(feature = "webgpu")]
+        if let Ok(b) = ggml_rs_wgpu::WgpuBackend::new(Some(1 << 30)) {
+            backends.push(("a GPU", Arc::new(b)));
+        }
+        for strength in [1.0f32, 0.5] {
+            let merged = gguf::GgufFile::open(&tiny_qwen35(&dir.0, "merged.gguf", Some(strength))).unwrap();
+            let want = logits(&crate::llm::Qwen35Model::from_gguf(&merged, Arc::clone(&cpu)).unwrap(), &cpu);
+            assert!(apart(&plain, &want) > size * 0.2, "the adapter changes the answer: {} of {size}", apart(&plain, &want));
+            for (what, backend) in &backends {
+                let adapters = [Adapter::open_for_gguf(&dir.0.join("adapter.gguf"), "qwen35").unwrap().with_strength(strength)];
+                let adapting = |names: &[&str], w: Weight| adapt_gguf(&adapters, names, w, backend).map_err(|e| crate::llm::LlamaError::Config(e.to_string()));
+                let m = crate::llm::Qwen35Model::from_gguf_adapted(&base, Arc::clone(backend), None, Some(&adapting)).unwrap();
+                adapters[0].finish().unwrap();
+                // (the delta nets' eight projections three times, the attention layer's seven)
+                assert_eq!(adapters[0].len(), 31);
+                let got = logits(&m, backend);
+                // (a GPU's kernels round a Q8_0 matrix's inputs to int8, which alone puts this model of noise 3% off the
+                // host's without an adapter; with OAIY_NO_Q8=1 they do not, and what is left, 5e-4, is the adapter's
+                // two matrices held as f16)
+                let most = size * if *what != "a GPU" { 1e-4 } else if std::env::var_os("OAIY_NO_Q8").is_some() { 1e-3 } else { 0.12 };
+                assert!(apart(&got, &want) < most, "{what}, strength {strength}: {} of {size} apart", apart(&got, &want));
+                if *what == "a GPU" {
+                    assert!(m.chain.runs.load(std::sync::atomic::Ordering::Relaxed) > 0, "the model with an adapter runs in chains");
+                }
+            }
+        }
+    }
+
+    /// An adapter for another family, one that is no adapter, one naming a projection the model has not, and a PEFT
+    /// folder for a GGUF are each refused by what is wrong with them.
+    #[test]
+    fn a_gguf_lora_that_does_not_fit_its_model_is_refused() {
+        use crate::engines::minicpm5::tests::MiniGguf;
+        let dir = Temp::new();
+        let base = tiny_qwen35(&dir.0, "base.gguf", None);
+        let refused = |path: &Path, arch: &str| Adapter::open_for_gguf(path, arch).err().unwrap().to_string();
+        assert!(refused(&dir.0.join("adapter.gguf"), "qwen3").contains("a LoRA for qwen35, and the model is qwen3"));
+        assert!(refused(&base, "qwen35").contains("not a GGUF LoRA adapter"));
+        assert!(refused(&dir.0, "qwen35").contains("convert_lora_to_gguf.py"), "a folder of two GGUFs is no adapter");
+        let mut odd = MiniGguf::new();
+        odd.str("general.architecture", "qwen35");
+        odd.str("general.type", "adapter");
+        odd.str("adapter.type", "lora");
+        odd.f32_tensor("output.weight.lora_a", vec![64, 2], vec![0.1; 128]);
+        odd.f32_tensor("output.weight.lora_b", vec![2, 24], vec![0.1; 48]);
+        let path = dir.0.join("head.gguf");
+        odd.write_to(&path);
+        let adapters = [Adapter::open_for_gguf(&path, "qwen35").unwrap()];
+        let cpu: Arc<dyn Backend> = Arc::new(CpuBackend::new());
+        let adapting = |names: &[&str], w: Weight| adapt_gguf(&adapters, names, w, &cpu).map_err(|e| crate::llm::LlamaError::Config(e.to_string()));
+        crate::llm::Qwen35Model::from_gguf_adapted(&gguf::GgufFile::open(&base).unwrap(), Arc::clone(&cpu), None, Some(&adapting)).unwrap();
+        assert!(adapters[0].finish().unwrap_err().to_string().contains("output"));
+    }
+
     #[test]
     fn missing_adapter_files_report_the_exact_path() {
         let dir = Temp::new();

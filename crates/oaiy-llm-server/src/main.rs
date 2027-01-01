@@ -88,7 +88,8 @@ const HELP: &str = "Observer: --observer-model FILE.gguf --observer-device auto|
                        0 = off)
   --cpu-threads N      CPU threads for experts that miss VRAM (default 24; 0 = off)
   --lora NAME=DIR[@X]         LoRA adapter for an Orca or Flash-Next model alias (a PEFT
-                              folder; for Flash-Next also a llama.cpp .gguf LoRA); repeat
+                              folder; for Flash-Next also a llama.cpp .gguf LoRA) or a
+                              dense Qwen3.5 GGUF's (a llama.cpp .gguf LoRA); repeat
                               it to stack several, each at strength X (default 1)
   --lora-strength NAME=X      strength of NAME's adapters that give none (default 1; -4..4)
   --vision-projector NAME=PATH  GGUF projector, or original Qwen vision directory for Orca;

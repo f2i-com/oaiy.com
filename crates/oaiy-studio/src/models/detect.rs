@@ -324,6 +324,35 @@ fn read_gguf(path: &Path, max_tensors: usize) -> Result<Gguf, String> {
     Ok(Gguf { kv, tensors, types, embed_dims })
 }
 
+/// The one LoRA adapter published with the language model at `path` (Ajax's: a base file, its adapter and its projector,
+/// the base not the model without the other): a GGUF adapter beside it, the only one there, for the same architecture
+/// and named as it is to the first dash. With it, the folder's projector where it has one.
+fn attach_llm_adapter(path: &Path, arch: &str, d: &mut Detected) {
+    let first = |p: &Path| stem(p).to_ascii_lowercase().split(['-', '_', '.']).next().unwrap_or("").to_string();
+    let beside: Vec<PathBuf> = path.parent().and_then(|dir| std::fs::read_dir(dir).ok()).into_iter().flatten().flatten().map(|e| e.path())
+        .filter(|p| p != path && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) && !stem(p).contains("-of-")).collect();
+    // (a folder with a library's worth of models is not one model's: its headers are not all read for this)
+    if beside.len() > 24 {
+        return;
+    }
+    let projector = |p: &Path| stem(p).to_ascii_lowercase().contains("mmproj");
+    let mut adapters = beside.iter().filter(|p| !projector(p) && first(p) == first(path) && gguf_adapter_for(p).is_some_and(|a| a == arch));
+    let (Some(adapter), None) = (adapters.next(), adapters.next()) else { return };
+    d.fields.push(("lora".into(), path_json(adapter)));
+    d.summary.push_str("; with its LoRA adapter beside it");
+    let mut projectors = beside.iter().filter(|p| projector(p));
+    if let (Some(p), None) = (projectors.next(), projectors.next()) {
+        d.fields.push(("vision_projector".into(), path_json(p)));
+    }
+}
+
+/// The architecture the GGUF LoRA adapter at `path` was made for; None where it is no adapter.
+fn gguf_adapter_for(path: &Path) -> Option<String> {
+    let g = read_gguf(path, 0).ok()?;
+    let get = |k: &str| g.kv.iter().find(|(key, _)| key == k).and_then(|(_, v)| v.as_str());
+    (get("general.type") == Some("adapter")).then(|| get("general.architecture").unwrap_or("").to_string())
+}
+
 /// Look up sibling companion files next to a MiniMax-H3 GGUF or safetensors transformer
 /// (including `../MiniMax-H3/` for the shared Qwen3-VL-32B text encoder).
 fn attach_h3_siblings(path: &Path, is_video: bool, d: &mut Detected) {
@@ -413,6 +442,14 @@ fn gguf_file(path: &Path) -> Result<Detected, String> {
     if arch == "clip" || get("general.type") == "mmproj" {
         return Ok(detected(Role::Component { kind: "vision_projector" }, "gguf",
             format!("Vision projector for an LLM ({label})"), vec![("vision_projector", path_json(path))]));
+    }
+    // A language model's LoRA (llama.cpp's `convert_lora_to_gguf.py`): it says the architecture it was made for, as its
+    // model's file does, and was taken for a model of its own.
+    if get("general.type") == "adapter" {
+        let mut d = detected(Role::Component { kind: "llm_adapter" }, "gguf",
+            format!("LoRA adapter for a language model ({arch}): {}", stem(path)), vec![("lora", path_json(path))]);
+        d.architecture = Some(arch);
+        return Ok(d);
     }
     // One of the files MiniCPM-o hears and speaks with (its folder's audio, tts and token2wav-gguf): the language model
     // they lie beside is what is added, and the engine reads them with it. (Its speech decoder is a llama, which any
@@ -522,6 +559,7 @@ fn gguf_file(path: &Path) -> Result<Detected, String> {
     }
     let itself = if speaks(path) { "; it hears and speaks itself, in live conversations" } else { "" };
     let mut d = detected(Role::Llm, "gguf", format!("{label} — GGUF LLM ({arch}){itself}"), vec![("path", path_json(path))]);
+    attach_llm_adapter(path, &arch, &mut d);
     d.experts = g.kv.iter().find(|(k, _)| *k == format!("{arch}.expert_count")).and_then(|(_, v)| v.as_i64()).filter(|n| *n > 0);
     d.tensor_types = g.types.iter().map(|t| ggml_type(*t)).collect();
     d.architecture = Some(arch);
@@ -1418,6 +1456,10 @@ fn directory(dir: &Path) -> Result<Detected, String> {
     if let Some(g) = first_with_ext(dir, "gguf") {
         // A folder of GGUF shards (or one GGUF and its projector).
         let mut d = gguf_file(&g)?;
+        if d.fields.iter().any(|(k, _)| k == "lora") {
+            // (its adapter is in the folder too: the model is the file, and the folder no one file's name)
+            return Ok(d);
+        }
         if d.role == Role::Llm {
             d.fields = vec![("path".into(), path_json(dir))];
             if let Some(proj) = std::fs::read_dir(dir).ok().into_iter().flatten().flatten().map(|e| e.path())
@@ -1458,6 +1500,12 @@ fn first_with_ext(dir: &Path, ext: &str) -> Option<PathBuf> {
             && !p.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("mmproj")))
         .collect();
     files.sort();
+    // (a LoRA adapter is not the model it lies beside, though its name may sort first)
+    if ext == "gguf" && files.len() > 1 && files.len() <= 24 {
+        if let Some(model) = files.iter().find(|p| stem(p).contains("-of-") || gguf_adapter_for(p).is_none()) {
+            return Some(model.clone());
+        }
+    }
     files.into_iter().next()
 }
 
@@ -1484,7 +1532,7 @@ pub fn model_name(path: &Path) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     struct Tmp(PathBuf);
@@ -1571,7 +1619,7 @@ mod tests {
         }
     }
 
-    fn gguf(path: &Path, kv: &[(&str, &str)], tensors: &[&str]) {
+    pub fn gguf(path: &Path, kv: &[(&str, &str)], tensors: &[&str]) {
         let mut b = b"GGUF".to_vec();
         b.extend(3u32.to_le_bytes());
         b.extend((tensors.len() as u64).to_le_bytes());
@@ -1643,6 +1691,24 @@ mod tests {
         for f in [&turbo, &encoder, &chat] {
             std::fs::remove_file(f).unwrap();
         }
+        // A model published as a base and a LoRA of its own: the adapter is no model, and the base (picked as its file or
+        // as the folder, where the adapter sorts first) comes with it and with the projector.
+        let set = tmp("gguf-set");
+        let (base, lora, eyes) = (set.0.join("kite-base-Q4_K_M.gguf"), set.0.join("kite-adapter-f32.gguf"), set.0.join("mmproj-kite-f16.gguf"));
+        gguf(&base, &[("general.architecture", "qwen35")], &["token_embd.weight"]);
+        gguf(&lora, &[("general.architecture", "qwen35"), ("general.type", "adapter"), ("adapter.type", "lora")], &["blk.0.attn_gate.weight.lora_a"]);
+        gguf(&eyes, &[("general.architecture", "clip")], &[]);
+        assert_eq!((detect(&lora).unwrap().kind(), detect(&lora).unwrap().architecture.as_deref()), ("llm_adapter", Some("qwen35")));
+        for picked in [&base, &set.0] {
+            let r = detect(picked).unwrap();
+            let at = |k: &str| r.fields.iter().find(|(f, _)| f == k).and_then(|(_, v)| v.as_str()).unwrap_or("").to_string();
+            assert_eq!(r.role, Role::Llm);
+            assert!(at("path").ends_with("kite-base-Q4_K_M.gguf") && at("lora").ends_with("kite-adapter-f32.gguf") && at("vision_projector").ends_with("mmproj-kite-f16.gguf"), "{:?}", r.fields);
+        }
+        // Another model's file in the folder is given neither.
+        let other = set.0.join("Qwen3.5-9B-Q4_K_M.gguf");
+        gguf(&other, &[("general.architecture", "qwen35")], &["token_embd.weight"]);
+        assert!(!detect(&other).unwrap().fields.iter().any(|(k, _)| k == "lora"));
         // The folder holding the LLM (and its projector) is the LLM, projector attached.
         std::fs::remove_file(&image).unwrap();
         let folder = detect(&d.0).unwrap();

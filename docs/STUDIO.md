@@ -279,6 +279,7 @@ headers, never its weights, and decides what it is:
 | smaller music language model | GGUF `general.architecture: music3-lm` | the music model's `language_model` |
 | LTX audio VAE | `audio_vae.*` with `vocoder.bwe_generator.*` | the optional audio VAE of every video model that lacks one (LTX 2.3 checkpoints are their own) |
 | LoRA `.safetensors` | `lora_A`/`lora_B` keys | the turbo adapter of a Qwen Image model |
+| LoRA `.gguf` | GGUF `general.type: adapter` | the LoRA adapter of the language model in the same folder |
 | Text encoders | vocabulary size (Qwen3-VL ~152k, Gemma 262k) or `gemma_config` | the encoder of an image or video model |
 | `tokenizer.json` | CLIP or Gemma special tokens | the tokenizer of an SDXL or LTX 2.3 model |
 | EXL3 / DeepSeek folders | `config.json` | a language model |

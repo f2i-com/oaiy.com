@@ -226,6 +226,11 @@ pub fn document(studio: &Studio, base: &str, authorized: bool) -> Json {
                 ]),
                 missing_files(&studio.root, m, &LLM_FILES),
             );
+            // the tools it was trained with, where its owner or its weights' folder says (the Agent offers it those)
+            let tools = crate::models::toolset::of(&studio.root, m);
+            if tools != Json::Null {
+                crate::util::set(&mut entry, "tool_set", tools);
+            }
             // (the model its owner chose to answer in its place where the card does not: the card away, or a picture that
             // tinygrad's server does not read. The answer names that one: `gateway::proxy`)
             let stands_in = crate::llm::egpu::fallback(&llm, name);

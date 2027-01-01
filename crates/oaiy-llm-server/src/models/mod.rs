@@ -105,6 +105,17 @@ impl Kind {
             })
             .collect();
         shards.sort();
+        // (a folder that also holds the model's projector or its LoRA: neither is the model)
+        if shards.len() > 1 {
+            let part = |p: &PathBuf| {
+                let name = p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+                name.contains("mmproj") || !name.contains("-of-") && crate::engines::lora::is_gguf_adapter(p)
+            };
+            let models: Vec<PathBuf> = shards.iter().filter(|p| !part(p)).cloned().collect();
+            if !models.is_empty() {
+                shards = models;
+            }
+        }
         shards.into_iter().next().ok_or_else(|| {
             Error::Arg(format!("no .gguf in {}", path.display()))
         })
@@ -835,8 +846,8 @@ impl Models {
             }
         }
         for name in opts.lora_adapters.keys() {
-            if !specs.iter().any(|s| &s.name==name && matches!(s.kind, Kind::OrcaSaq | Kind::FlashNext)) {
-                return Err(Error::Arg(format!("LoRA {name} must name a configured OrcaSAQ or Flash-Next model")));
+            if !specs.iter().any(|s| &s.name==name && matches!(s.kind, Kind::OrcaSaq | Kind::FlashNext | Kind::Gguf)) {
+                return Err(Error::Arg(format!("LoRA {name} must name a configured OrcaSAQ, Flash-Next or GGUF model")));
             }
         }
         for name in opts.vision_projectors.keys() {
@@ -2348,6 +2359,31 @@ impl Models {
         }
     }
 
+    /// The LoRA adapters given for a GGUF model, opened, each at its strength: llama.cpp LoRAs for a dense Qwen3.5
+    /// (`qwen35`). An adapter for a GGUF of another family is an error.
+    fn gguf_adapters(&self, spec: &Spec, gguf: &gguf::GgufFile) -> Result<Vec<crate::engines::lora::Adapter>> {
+        let o = &self.opts;
+        let Some(list) = o.lora_adapters.get(&spec.name).filter(|l| !l.is_empty()) else { return Ok(Vec::new()) };
+        let arch = gguf.get_str("general.architecture").unwrap_or_default();
+        if arch != "qwen35" || gguf.get_u64("qwen35.expert_count").unwrap_or(0) > 0 {
+            return Err(Error::Arg(format!("{}: a LoRA adapter is applied to a dense Qwen3.5 GGUF (qwen35), and this one is {arch}", spec.name)));
+        }
+        let default_strength = o.lora_strengths.get(&spec.name).copied().unwrap_or(1.0);
+        list.iter().map(|(path, strength)| crate::engines::lora::Adapter::open_for_gguf(path, arch).map(|a| a.with_strength(strength.unwrap_or(default_strength)))).collect()
+    }
+
+    /// A dense Qwen3.5 GGUF with `adapters` beside its projections. One that names a projection the model has not, or
+    /// one that takes no update (the head, the embeddings), is an error: a part of an adapter is not left out unsaid.
+    fn qwen35_adapted(&self, spec: &Spec, gguf: &gguf::GgufFile, backend: &Arc<dyn ggml_rs::Backend>, adapters: &[crate::engines::lora::Adapter]) -> Result<crate::llm::Model> {
+        let adapting = |names: &[&str], w: crate::llm::loader::Weight| crate::engines::lora::adapt_gguf(adapters, names, w, backend).map_err(|e| crate::llm::LlamaError::Config(e.to_string()));
+        let m = crate::llm::Qwen35Model::from_gguf_adapted(gguf, Arc::clone(backend), None, Some(&adapting)).map_err(|e| Error::Arg(e.to_string()))?;
+        for (adapter, (path, _)) in adapters.iter().zip(self.opts.lora_adapters.get(&spec.name).into_iter().flatten()) {
+            adapter.finish().map_err(|e| Error::Arg(format!("{}: {}: {e}", spec.name, path.display())))?;
+            self.say(format!("{}: loaded LoRA {} for {} projections", spec.name, path.display(), adapter.len()));
+        }
+        Ok(crate::llm::Model::Qwen35(m))
+    }
+
     fn load_gguf(&self, spec: &Spec) -> Result<Live> {
         let o = &self.opts;
         let path = Kind::gguf_path(&spec.path)?;
@@ -2362,6 +2398,9 @@ impl Models {
         self.say(format!("{} runs on {}", spec.name, picked.label));
         let backend: Arc<dyn ggml_rs::Backend> = Arc::clone(&picked.backend);
         let gguf = gguf::GgufFile::open(&path).map_err(|e| Error::Arg(e.to_string()))?;
+        // Its adapters, applied together, each at its strength (else the alias's): a dense Qwen3.5's. Any other model
+        // is refused, and not run without what its owner gave it.
+        let adapters = self.gguf_adapters(spec, &gguf)?;
         if matches!(gguf.get_str("general.architecture").ok(), Some("inkling2" | "inkling2_loop")) {
             let model = crate::llm::Inkling2Model::from_gguf(&gguf, Arc::clone(&backend))
                 .map_err(|e| Error::Arg(e.to_string()))?;
@@ -2417,11 +2456,11 @@ impl Models {
             // With a second GPU, a prompt's later layers go to it (copies of their weights and the head): each
             // chunk's first layers run on one as the other runs the chunk before's. The card the host's bytes reach
             // faster carries the model (it moves the more: the cache's rows, the steps), the other the later layers.
-            // (Not a MoE model's: its experts are its card's.)
+            // (Not a MoE model's: its experts are its card's. Nor one with an adapter, whose updates are one card's.)
             #[allow(unused_mut)]
             let (mut backend, mut helper): (Arc<dyn ggml_rs::Backend>, Option<Arc<dyn ggml_rs::Backend>>) = (backend, None);
             #[cfg(feature = "webgpu")]
-            if let Some(b) = backend.as_any().downcast_ref::<ggml_rs_wgpu::WgpuBackend>().filter(|_| !moe && !qwen3vl) {
+            if let Some(b) = backend.as_any().downcast_ref::<ggml_rs_wgpu::WgpuBackend>().filter(|_| !moe && !qwen3vl && adapters.is_empty()) {
                 if let Some(other) = crate::engines::backend::others(o, &devices, b).into_iter().next() {
                     let (mine, theirs) = (b.transfer_rates().0, other.transfer_rates().0);
                     let (bus, other_bus) = (b.adapter().pci_bus_id.clone(), other.adapter().pci_bus_id.clone());
@@ -2432,7 +2471,7 @@ impl Models {
                     helper = Some(if swap { std::mem::replace(&mut backend, other) } else { other });
                 }
             }
-            let mut model = if moe { self.qwen35_moe(&spec.name, &gguf, &backend)? } else { crate::llm::Model::load(&gguf, Arc::clone(&backend)).map_err(|e| Error::Arg(e.to_string()))? };
+            let mut model = if moe { self.qwen35_moe(&spec.name, &gguf, &backend)? } else if !adapters.is_empty() { self.qwen35_adapted(spec, &gguf, &backend, &adapters)? } else { crate::llm::Model::load(&gguf, Arc::clone(&backend)).map_err(|e| Error::Arg(e.to_string()))? };
             // Its multi-token-prediction layer, where asked for: it drafts tokens a chained run checks.
             if o.mtp.contains(&spec.name) {
                 if let crate::llm::Model::Qwen35(m) = &mut model {
@@ -2555,6 +2594,10 @@ impl Models {
                 fingerprint = disk::fnv(&metadata.len().to_le_bytes(), fingerprint);
                 if let Ok(modified) = metadata.modified().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).map_err(std::io::Error::other)) {
                     fingerprint = disk::fnv(&modified.as_nanos().to_le_bytes(), fingerprint);
+                }
+                // (a state made under one set of adapters belongs to another model under another)
+                for adapter in &adapters {
+                    fingerprint = disk::fnv(&adapter.fingerprint.to_le_bytes(), fingerprint);
                 }
                 match disk::DiskCache::open(dir, fingerprint, (o.prompt_cache_gb * 1e9) as u64) {
                     Ok(cache) => {
