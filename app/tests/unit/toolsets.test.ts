@@ -189,11 +189,14 @@ describe('an agent whose model has tools of its own', () => {
   });
 
   it('a model with none gets OAIY\'s own, the web\'s everyday ones among them', async () => {
-    const provider = fakeProvider('openai', [{ calls: [{ name: 'find_tools', input: { query: 'use a website' } }] }, { text: 'Hello.' }]);
+    const provider = fakeProvider('openai', [{ calls: [{ name: 'browser', input: { action: 'open', url: 'https://tides.example/' } }] }, { text: 'Hello.' }]);
     const events = await run(agentWith(null).agent, 'Hi');
-    expect(names(provider.bodies[0]!)).toEqual(expect.arrayContaining(['read_file', 'web_search', 'web_fetch', 'find_tools', 'use_tool']));
-    expect(names(provider.bodies[0]!)).not.toContain('browser');
-    const found = events.find((e) => e.type === 'tool_result');
-    expect(found?.type === 'tool_result' && found.result.content).toContain('browser: Use a real web browser');
+    expect(names(provider.bodies[0]!)).toEqual(expect.arrayContaining(['read_file', 'web_search', 'web_fetch', 'browser', 'find_tools', 'use_tool']));
+    // (in short: it is read before the first word of each conversation)
+    const tool = (provider.bodies[0] as { tools: Array<{ function: { name: string; description: string } }> }).tools.find((t) => t.function.name === 'browser')!.function;
+    expect(tool.description).toContain('ref (e12)');
+    expect(JSON.stringify(tool).length).toBeLessThan(1300);
+    const done = events.find((e) => e.type === 'tool_result');
+    expect(done?.type === 'tool_result' && !done.result.isError).toBe(true);
   });
 });

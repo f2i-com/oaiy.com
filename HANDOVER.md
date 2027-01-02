@@ -155,6 +155,7 @@ Not released yet.
 - Settings → Agent → Looking things up has the search engine and "Show its browser". The code is in `platform/desktop/src-tauri/src/web` and `app/src/agent/web.ts`.
 - The Agent can use the person's own Chrome instead ("My Chrome" in the same place): OAIY's extension in it, which they load themselves and join with a code. It works in a window of its own, asks before each new site and before a press that buys, sends or deletes, and searches with Chrome's search engine. The extension is in `platform/desktop/src-tauri/src/web/extension`, written to OAIY's data folder when it is chosen; `web/chrome.rs` is what it joins. Raise its `version` with every change, or a browser that has it loaded keeps the old one.
 - A model that sees pictures can click a place on a screenshot, and a large pointer shows where, wherever the browser can be seen.
+- The browser is among the few tools every model has in front of it, in a short form. When models had to find it first, Qwen4 35B, asked to use the browser, read the page with `web_fetch` instead and gave a wrong answer.
 - Three tests start a real browser and are left out of the usual run: `cargo test --lib --no-default-features --features web -- --ignored --test-threads 1 a_page_is_used what_a_page_holds the_persons_own`. The last needs Playwright's Chromium: Chrome itself takes an extension only from a person.
 
 **A model's own tools** ([docs/TOOL-SETS.md](docs/TOOL-SETS.md))
@@ -162,6 +163,8 @@ Not released yet.
 - The list for Ajax comes with OAIY. Only the names and arguments of Odysseus's tools are used: its code and texts are under the AGPL and nothing of them is here.
 
 **Ajax 9B** is in Engines → Add a model, at the owner's request. Its LoRA adapter is a GGUF, which the engine now takes for Qwen3.5 models. Measured here on nine small jobs of several steps, each done twice: 16 of 18 right with the adapter and its own tools, 15 of 18 without the adapter, and 14 of 18 with the adapter and OAIY's tools. That is too few runs to tell the three apart for certain. Later, with the fixes below, the job that had failed was right six times out of six, and seven of the other eight; the wrong one was a count in a program it wrote.
+
+**Building needs Rust 1.94 or newer now** (`rustup update`; built and tested with 1.101), for the picture, video and speech programs and the avatar plugin. Their tensor library, candle-core 0.11.1, brings the `zip` library past its security advisories. A picture made before and after with the same seed is the same file, byte for byte.
 
 **A model that stops at a step it announced** ("Let me put it back:") after some work is asked, once each time, to take it. Before, only a run with a plan, or one that had done nothing yet, was.
 

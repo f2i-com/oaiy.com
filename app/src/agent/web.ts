@@ -352,6 +352,8 @@ export async function useBrowser(input: Record<string, unknown>, ctx: WebContext
     if (no) throw new Error(no);
   }
   if (action === 'screenshot' && ctx.images === false) return { text: 'This model does not take pictures: use look or read for what the page says.' };
+  // (as the page's lines write it: `button "Save" [ref=e12]`)
+  const target = /\[ref=(e\d+)\]/.exec(text('target'))?.[1] ?? text('target');
   const amount = Number(input.amount);
   const spot: { x?: number; y?: number } = {};
   if (action === 'click' && !text('target').trim()) {
@@ -370,7 +372,7 @@ export async function useBrowser(input: Record<string, unknown>, ctx: WebContext
       spot.y = y / ctx.sight.height;
     } else throw new Error('give what to click: target (a ref, or the words on it), or x and y on the last screenshot');
   }
-  const ask = { session: ctx.session, action, ...spot, ...(input.marks === true || input.marks === 'true' ? { marks: true } : {}), attended: !!ctx.web.approve, url: text('url'), target: text('target'), text: text('text'), key: text('key'), direction: text('direction'), ...(Number.isFinite(amount) && amount > 0 ? { amount } : {}), submit: input.submit === true || input.submit === 'true' };
+  const ask = { session: ctx.session, action, ...spot, ...(input.marks === true || input.marks === 'true' ? { marks: true } : {}), attended: !!ctx.web.approve, url: text('url'), target, text: text('text'), key: text('key'), direction: text('direction'), ...(Number.isFinite(amount) && amount > 0 ? { amount } : {}), submit: input.submit === true || input.submit === 'true' };
   // (what they said yes to goes with it: where the page has changed since, it is asked about again)
   // (`then` goes on from what was done already, and led somewhere the person has not said yes to)
   const send = (approved?: Approval) => {

@@ -32,6 +32,9 @@ history or extensions are in it, and everything in it is deleted when it closes.
 conversation has pages of its own, closed after ten minutes without use, or sooner when more than four conversations
 have pages open.
 
+Every model the Agent runs on can use it, if it can use tools at all. One that sees pictures can also click by sight (below).
+A model from a company you have connected is sent what the pages say, as with everything else the Agent reads for it.
+
 What it never does:
 
 - **fill in a password, a sign-in code, a card number or a file box**: those are yours;

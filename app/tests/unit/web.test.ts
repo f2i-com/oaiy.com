@@ -250,6 +250,11 @@ describe('the web\'s tools', () => {
     await ask(ctx, 'browser', { action: 'click', target: 'e3', x: 1, y: 1 });
     expect(seen.at(-1)).toMatchObject({ target: 'e3' });
     expect(seen.at(-1)!.x).toBeUndefined();
+    // (and is taken out of the line it was copied with)
+    for (const [target, as] of [['- button "Save" [ref=e12]', 'e12'], ['Protocols [ref=e19]', 'e19'], ['Save e12', 'Save e12']]) {
+      await ask(ctx, 'browser', { action: 'click', target });
+      expect(seen.at(-1)).toMatchObject({ target: as });
+    }
   });
 
   it('say when a page goes on outside its picture', async () => {

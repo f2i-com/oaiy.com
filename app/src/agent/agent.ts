@@ -629,7 +629,7 @@ const GUIDE_TEXT_MARK = /\[(?:OAIY|bot\.computer)\] The (app|web|video|media|doc
  */
 const LISTED = new Set(['list_files', 'read_file', 'write_file', 'append_file', 'edit_file', 'rename_file', 'delete_file', 'grep', 'update_plan', 'guide']);
 /** And these, where the web is there to be looked at (`AgentOptions.web`). */
-const LISTED_WEB = new Set(['web_search', 'web_fetch']);
+const LISTED_WEB = new Set(['web_search', 'web_fetch', 'browser']);
 
 /**
  * The listed tools' short forms where the tools are found: a line each, their parameters as they are (OAIY's engine
@@ -646,7 +646,9 @@ const SHORT: Record<string, string> = {
   delete_file: 'Delete a file or folder (folders recursively).',
   grep: 'Search file contents by regular expression (glob narrows the files): path:line: text.',
   web_search: 'Search the web (titles, addresses, summaries), for what you are not sure of and what changes: news, prices, versions, opening hours. Read the pages that matter with web_fetch and name them as your sources.',
-  web_fetch: 'Read web pages as text: url, or up to five at once (urls); query keeps the parts that speak of it, links shows where links go. For a page that must be used, find the browser tool.',
+  web_fetch: 'Read web pages as text: url, or up to five at once (urls); query keeps the parts that speak of it, links shows where links go. Not for a page that must be used: that is browser.',
+  browser:
+    'A real web browser, where the user says browser or a page has to be used (clicked, filled in, searched): open (url), look, read, find (text), click (target), fill (target, text; submit: true), press (key), scroll, back, wait (text), screenshot, close. Each answers with the page and a ref (e12) for each control: target is one, or the words on it. What has neither: screenshot, then click its place (x, y, 0 to 1000). Do what was asked: OAIY asks the user itself where they must say yes.',
   update_plan:
     'The checklist the user watches: before work of several steps, the goal and 3 to 8 steps (items, each text and status — status MUST be exactly "pending", "active", or "done"). Mark each step done as you finish it ({"step": N, "status": "done"}); send items again to change the plan.',
 };
