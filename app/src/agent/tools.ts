@@ -19,7 +19,7 @@ import type { AppUse } from './appUse';
 import { VIEWPORTS, targetLabel, type PageReport, type PreviewAction, type PreviewResult, type PreviewTarget, type ModelView, type Problem, type Shot, type Viewport, type ViewportInfo } from '../preview/preview';
 import { findPages, resolvePage } from '../preview/page';
 import { findModels, isModelPath, resolveModel } from '../preview/model';
-import { SMALL_APP_FILES, checkEvents, describeExample, docsMap, installExample, listExamples, lookupComponents, readTopic, searchKnowledge } from '../softn/knowledge';
+import { SMALL_APP_FILES, SMALL_APP_TAKES, checkEvents, describeExample, docsMap, installExample, listExamples, lookupComponents, readTopic, searchKnowledge } from '../softn/knowledge';
 import { executeSqlite, inspectSqliteSchema, listSqliteDatabases, querySqlite, validateAppDatabases } from '../softn/sqlite';
 import { DEFAULT_VIEW_SIZE, MAX_VIEW_SIZE, imageMimeFor, imageSize, viewImage, type ImagePart } from './images';
 import { BROWSER, PICTURE_SIDE, WEB_SEARCH, useBrowser, webFetch, webSearch, type WebAccess, type WebContext, type WebSight } from './web';
@@ -2133,7 +2133,7 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       refuseRunaway(newString);
       const text = vfs.readText(`/${key}`);
       if (!oldString) throw new Error('old_string is empty');
-      if (oldString === newString) throw new Error('old_string and new_string are identical (no-op edit)');
+      if (oldString === newString) throw new Error(`old_string and new_string are identical (no-op edit): nothing would change.${oldString.includes('\n') ? ' You copied the text and left out the change. Take only the line that is to change as old_string, and write it as it should be as new_string.' : ' Write in new_string how the line should be.'} Or call write_file with the whole file.`);
       let oldText = oldString;
       let newText = newString;
       let count = text.split(oldText).length - 1;
@@ -2502,7 +2502,7 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
         if (change) {
           const at = (file: string) => `${installed.root}/${file}`;
           for (const file of change) ctx.reads.set(at(file), vfs.version(`/${at(file)}`));
-          return `Copied the example into ${appLabel(installed.root)}. It works as it stands. To make another app of it, change three files and no other: index.html (the title, the words, and a field for each thing), app.js (what is done with them), and the "name" and "description" in manifest.json. They are now:\n\n${change.map((file) => `${at(file)}:\n${vfs.readText(`/${at(file)}`)}`).join('\n\n')}`;
+          return `Copied the example into ${appLabel(installed.root)}. It works as it stands. To make another app of it, change three files and no other: index.html (the title, the words, and a field for each thing), app.js (what is done with them), and the "name" and "description" in manifest.json. They are now:\n\n${change.map((file) => `${at(file)}:\n${vfs.readText(`/${at(file)}`)}`).join('\n\n')}${SMALL_APP_TAKES[installed.slug] ? `\n\n${SMALL_APP_TAKES[installed.slug]}` : ''}`;
         }
         return `Copied the example into ${appLabel(installed.root)} (${installed.files} files).\n${describeApp(vfs, installed.root)}\nRun softn_check with app "${installed.root}" to see it in the preview. It is the example "${installed.name}" as it stands: when you make another app of it, change its files in this folder, its name in manifest.json, and its title and sample content with them.`;
       }

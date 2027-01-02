@@ -73,6 +73,22 @@ function smallAppStarters(): Promise<SoftnExample[]> {
 }
 
 /** What of a small app is to be changed to make another of it: the files, as they are read once it is copied. */
+/**
+ * What the app.js of a small app takes, said once beside the copy. It stood in comments in that file, and Ajax copied
+ * those word for word with each edit: of the change itself nothing was left ("old and new are identical").
+ */
+export const SMALL_APP_TAKES: Record<string, string> = {
+  'kept-list': `In app.js: "key" is the name it is kept under, this app's own. "tick" is whether a row has a box. "line" is what a row shows. "summary" is what is worked out of all the rows, a line for each: put there what was asked to be shown, in place of "In all" and "Left to do". For example:
+- of those not ticked yet: sum(rows.filter((row) => !row.done), 'amount')
+- a sum for each of something: ...totals(rows, 'activity', 'minutes').map(([activity, n]) => \`\${activity}: \${n}\`)
+- how many for each: the same without the third argument, totals(rows, 'activity')
+Other lines it can have: sort: (a, b) => a.name.localeCompare(b.name); edit: true (an Edit on each row); search: true (a box to search); only: 'activity' (a choice to show one of them); ask: 'Are you sure?' (before a delete); buttons: { 'Remove what is done': (rows) => rows.filter((row) => !row.done) }.
+Change one line at a time with edit_file: old_string is that line alone.`,
+};
+
+/** Whether the sums of an app made from the kept list are still those it came with. */
+export const HAS_EXAMPLE_SUMS = (app: string): boolean => /In all: \$\{sum\(rows, '\w+'\)\}[\s\S]{0,20}Left to do: \$\{rows\.filter/.test(app);
+
 export const SMALL_APP_FILES: Record<string, string[]> = { 'kept-list': ['index.html', 'app.js', 'manifest.json'], calculator: ['index.html', 'app.js', 'manifest.json'], timer: ['index.html', 'app.js', 'manifest.json'] };
 
 const components = () => import('./knowledge/components.generated').then((m) => m.COMPONENT_REFERENCE);
