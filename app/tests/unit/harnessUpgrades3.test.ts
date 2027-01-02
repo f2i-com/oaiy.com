@@ -234,6 +234,20 @@ describe('AI Agent Harness Upgrades Wave 3', () => {
     ctx.vfs.writeFile('/src/third.ts', 'key: "books",\n', { parents: true });
     expect((await runTool({ id: 'e2c', ...miss }, ctx)).content).not.toContain('that text is in');
 
+    // Line breaks that are spelled out are read as such where the text is there then, a stray quote at the end and all
+    const spelled = async (file: string, old_string: string, new_string: string) => {
+      ctx.vfs.writeFile('/src/spelled.ts', file, { parents: true });
+      await runTool({ id: 's1', name: 'read_file', input: { path: 'src/spelled.ts' } }, ctx);
+      const done = await runTool({ id: 's2', name: 'edit_file', input: { path: 'src/spelled.ts', old_string, new_string } }, ctx);
+      return done.isError ? 'refused' : [ctx.vfs.readText('/src/spelled.ts'), done.content];
+    };
+    const read = expect.stringContaining('read as line breaks');
+    expect(await spelled('load();\nshow("a");\nend();\n', 'load();\\nshow(\\"a\\");"', 'load();\\nshow(\\"b\\", x.join(\'\\\\n\'));"')).toEqual(['load();\nshow("b", x.join(\'\\n\'));\nend();\n', read]);
+    expect(await spelled('load();\r\nshow();\r\n', 'load();\\nshow();', 'load();\n\nshow();')).toEqual(['load();\r\n\r\nshow();\r\n', read]);
+    // (what the file holds as it was written is that, and what is nowhere is refused)
+    expect(await spelled("a.split('\\n');\n", "split('\\n')", "split('\\t')")).toEqual(["a.split('\\t');\n", 'edited /src/spelled.ts (1 replacement)']);
+    expect(await spelled('load();\n', 'load();\\nhide();', 'x')).toBe('refused');
+
     // Indentation mismatch reports exact line span + indent diff + verbatim lines
     const indent = await runTool(
       { id: 'e3', name: 'edit_file', input: { path: 'src/demo.ts', old_string: '  const x = 1;\n  return x;', new_string: '  const x = 2;\n  return x;' } },

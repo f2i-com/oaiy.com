@@ -193,6 +193,7 @@ Also from these runs:
 - The two small starters have `today()` and `daysBetween(from, to)`.
 - OAIY's own try of an app says when the form is drawn again below the last one at each press.
 - An edit whose text is in the file beside it is told which file that is.
+- An edit with its line breaks spelled out (`});\n}"`) is read as it was meant, where that text is in the file and what was written is not. 26 of 282 edits of Ajax's were such, and it sent one of them four times.
 - A box that is read-only is said to be, and is not typed in.
 - A `files` list in manifest.json is answered with the shape it should have.
 - "Step 1 complete. The app works." as a plan is no open step, nor is "Step 1: Done.", nor anything above a last line "All done.". A line that begins in bold (`**Goal:** …`) was taken for a bullet.

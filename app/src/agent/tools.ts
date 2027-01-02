@@ -1543,6 +1543,23 @@ function describeIndent(line: string): string {
   return `${spaces} space${spaces === 1 ? '' : 's'}`;
 }
 
+/** An edit whose text was escaped once too often, as it was meant: null where that is not in the file either. */
+function spelledOut(text: string, oldString: string, newString: string): [string, string] | null {
+  if (!/\\[nt"']/.test(oldString)) return null;
+  const read = (words: string) => words.replace(/\\([nrt"'`\\])/g, (_, c: string) => ({ n: '\n', r: '\r', t: '\t' })[c] ?? c);
+  const crlf = text.includes('\r\n');
+  const fits = (words: string) => (crlf ? words.replace(/\r?\n/g, '\r\n') : words);
+  for (const stray of ['', '"']) {
+    if (stray && !oldString.endsWith(stray)) break;
+    const was = fits(read(oldString.slice(0, oldString.length - stray.length)));
+    if (!was.trim() || !text.includes(was)) continue;
+    const left = stray && newString.endsWith(stray) ? newString.slice(0, -1) : newString;
+    // (one with line breaks of its own was written as it is meant: a "\n" in it is the code's)
+    return [was, left.includes('\n') ? left : read(left)];
+  }
+  return null;
+}
+
 /**
  * Diagnose why `old_string` was not found in `text`:
  *   Stage A: exact match ignoring leading/trailing horizontal whitespace -> report exact line range,
@@ -2036,14 +2053,25 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       let oldText = oldString;
       let newText = newString;
       let count = text.split(oldText).length - 1;
+      // Written with its line breaks spelled out (`});\\n}"`, a stray quote at the end): read as it was meant, where that is
+      // in the file and what was written is not. 26 of 282 edits of Ajax's were such, and it sent one of them four times.
+      let meant = '';
+      if (count === 0) {
+        const [was, now] = spelledOut(text, oldString, newString) ?? [];
+        if (was !== undefined && now !== undefined) {
+          [oldText, newText] = [was, now];
+          count = text.split(oldText).length - 1;
+          meant = '; the \\n and \\" in it were read as line breaks and quotes';
+        }
+      }
       // A file with Windows line endings: match the model's \n lines against its \r\n and keep inserted newlines CRLF even for single-line old_string matches.
       const hasCrlf = text.includes('\r\n');
       if (count === 0 && hasCrlf && oldString.includes('\n')) {
         oldText = oldString.replace(/\r?\n/g, '\r\n');
         count = text.split(oldText).length - 1;
       }
-      if (count > 0 && hasCrlf && newString.includes('\n')) {
-        newText = newString.replace(/\r?\n/g, '\r\n');
+      if (count > 0 && hasCrlf && newText.includes('\n')) {
+        newText = newText.replace(/\r?\n/g, '\r\n');
       }
       if (count === 0) {
         const beside = besides(vfs, key, oldString);
@@ -2060,7 +2088,7 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       vfs.writeFile(`/${key}`, next);
       ctx.reads.set(key, vfs.version(`/${key}`));
       invalidateReadSpans(ctx, key);
-      return `edited /${key} (${count} replacement${count === 1 ? '' : 's'})`;
+      return `edited /${key} (${count} replacement${count === 1 ? '' : 's'}${meant})`;
     }
     case 'apply_patch': {
       const outcome = applyPatchToVfs(need(input, 'patch'), vfs, ctx.reads);
