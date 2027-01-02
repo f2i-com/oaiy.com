@@ -92,6 +92,9 @@ describe('a plan written another way', () => {
     expect(steps('# Bill - Done\n\nEvery feature works.', now)).toEqual(['done: Write it', 'done: Try it']);
     // a word on how it goes, in place of a list: what is to come is the step, and where nothing is, it is done
     expect(steps('Step 1 complete. Now try the app: add a few books.')).toEqual(['pending: Now try the app: add a few books.']);
+    expect(steps('Step 1: Done. App built and checked.\nStep 2-3: Done.\nStep 4: Done. Now try it.\nStep 5: Complete the page')).toEqual(['done: Step 1: Done. App built and checked.', 'done: Step 2-3: Done.', 'pending: Now try it.', 'pending: Step 5: Complete the page']);
+    expect(steps('Step 1: App built and checked.\nStep 2: Files written.\nAll done.')).toEqual(['done: Step 1: App built and checked.', 'done: Step 2: Files written.']);
+    expect(steps('# Runs\n**Goal:** keep my runs.\n**Files to write:**\n- app.js\n- **index.html**')).toEqual(['pending: app.js', 'pending: index.html']);
     expect(steps('Step 1 complete. The app works: three books added. Final check passed.')).toEqual(['done: Step 1 complete. The app works: three books added. Final check passed.']);
     expect(steps('Step 1 done. Step 2: Change manifest.json.')).toEqual(['pending: Step 2: Change manifest.json.']);
     expect(steps('Complete the page')).toEqual(['pending: Complete the page']);

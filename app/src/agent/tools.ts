@@ -143,7 +143,8 @@ const goesOn = (line: string) => /\b(?:complete|completed|done|finished|works?|w
  */
 function planText(text: string): { items: Array<{ text: string; status: string }>; goal?: string; words: boolean; done: boolean } {
   const written = text.split('\n').filter((l) => l.trim());
-  const lines = written.map((l) => l.trim());
+  // ("**Goal:** a list of…" is a heading in bold: its first star was taken for a bullet, and it for the first step)
+  const lines = written.map((l) => l.trim().replace(/(\*\*|__)(?=\S)([^*_\n]+?)\1/g, '$2'));
   const step = /^(?:[-*+•]|\d+[.)])\s*(?:\[(.?)\]\s*)?([✓✔✅☑]\uFE0F?\s*)?(.+?)(\s*[✓✔✅☑]\uFE0F?)?$/;
   let under = false;
   let level = 0;
@@ -167,7 +168,9 @@ function planText(text: string): { items: Array<{ text: string; status: string }
   });
   const headed = lines.some((l) => /^#/.test(l));
   const goal = lines.find((l) => !step.test(l))?.replace(/^#+\s*|:$/g, '');
-  const items = steps.length || headed ? steps : lines.map(inProse);
+  // (and the last line may say it of all of them)
+  const all = lines.length > 1 && /^(?:all|everything)(?: (?:the )?steps)?(?: (?:is|are))?(?: now)? (?:done|completed?|finished)[\s.!✓✔✅]*$/i.test(lines.at(-1)!);
+  const items = steps.length || headed ? steps : all ? lines.slice(0, -1).map((text) => ({ text, status: 'done' })) : lines.map(inProse);
   return { items, ...(steps.length && goal ? { goal } : {}), words: lines.length > 0, done: lines.some((l) => saysDone(l)) };
 }
 
@@ -176,7 +179,9 @@ function planText(text: string): { items: Array<{ text: string; status: string }
  * works" is none: Ajax was held to that one as an open step until its run was stopped for saying the same again.
  */
 function inProse(line: string): { text: string; status: string } {
-  const m = /^(?:step \d+|all (?:the )?steps|everything|the (?:plan|app|task|work))\s*(?:(?:is|are)\s+)?(?:now\s+)?(?:complete|completed|done|finished)\b[\s.:!,;–—-]*(.*)$/i.exec(line);
+  const m = /^(?:step \d+|all (?:the )?steps|everything|the (?:plan|app|task|work))\s*(?:(?:is|are)\s+)?(?:now\s+)?(?:complete|completed|done|finished)\b[\s.:!,;–—-]*(.*)$/i.exec(line)
+    // ("Step 1: Done. The page is there", and not "Step 1: Complete the page")
+    ?? /^step \d+(?:\s*[-–]\s*\d+)?\s*[:.)–—-]\s*(?:done|completed?|finished)\s*(?:$|[.!,;:–—✓✔✅-]\s*(.*)$)/i.exec(line);
   if (!m) return { text: line, status: 'pending' };
   return m[1] && /\b(?:now|next|then|still|remaining|to do|must|needs?|will)\b|^step \d/i.test(m[1]) ? { text: m[1], status: 'pending' } : { text: line, status: 'done' };
 }

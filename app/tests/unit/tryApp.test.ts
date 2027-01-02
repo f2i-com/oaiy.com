@@ -123,6 +123,51 @@ describe('OAIY using an app its maker calls done', () => {
     expect(await tryApp(counter, 'apps/a', true)).toMatchObject({ wrong: [], page: '3 glasses\n[button "+ 1 glass"]', again: '0 glasses\n[button "+ 1 glass"]' });
   });
 
+  it('sees a form that is drawn again at each press, and not one that a row has too', async () => {
+    let n = 1;
+    const form = '[number input "Guess" = ""]\n[button "Guess"]';
+    const game = (again: string) => ({ forget() { n = 1; }, check: async () => { n = 1; return { ok: true, errors: [], at: 0 }; }, inspect: async () => ({ page: form, problems: [] }),
+      act: async () => ({ page: `${form}${again.repeat(n++)}`, problems: [], done: [] }) }) as unknown as PreviewHost;
+    expect(await tryApp(game(`\n${n} guesses\n${form}`), 'apps/a', true)).toMatchObject({ wrong: ['The form is on the page 4 times now: each time "Guess" is pressed it is drawn again below the last one. Draw in place of what was there, not after it.'] });
+    expect(await tryApp(game('\nHigher\n[button "Guess"]'), 'apps/a', true)).toMatchObject({ wrong: [] });
+  });
+
+  it('puts a name in once more, with another number, where there is one name and a number', async () => {
+    const trial = (await tried()) as Trial;
+    expect(trial.twice).toMatchObject({ what: 'Name: Cedar, Distance: 60' });
+    expect(trial.twice!.page.split('\n').filter((line) => line.startsWith('Cedar ('))).toEqual(['Cedar (90 km)', 'Cedar (60 km)']);
+    expect(trial.did.join(' ')).not.toContain('Cedar, Distance: 60');
+    expect(((await tried({ forgets: true })) as Trial).twice).toBeUndefined();
+  });
+
+  /** A timer of five minutes, as the preview describes it: time passes only as it is waited for, and at each press. */
+  const timer = (is: { goesOn?: boolean; stuck?: boolean; anew?: boolean; still?: boolean } = {}) => {
+    let left = 300;
+    let on = false;
+    let paused = false;
+    const page = () => `# Timer\n[number input "Minutes" = "5"]\n${String(Math.floor(left / 60)).padStart(2, '0')}:${String(left % 60).padStart(2, '0')}\n[button "Start"]${is.stuck && paused ? ' (disabled)' : ''}\n[button "Pause"]${on ? '' : ' (disabled)'}`;
+    return {
+      forget() {}, check: async () => { [left, on, paused] = [300, false, false]; return { ok: true, errors: [], at: 0 }; }, inspect: async () => ({ page: page(), problems: [] }),
+      act: async (_: unknown, actions: PreviewAction[]) => {
+        for (const a of actions as unknown as Array<Record<string, unknown>>) {
+          if (a.click === 'Start') { if (is.anew) left = 300; [on, paused] = [true, false]; }
+          if (a.click === 'Pause') { paused = true; if (!is.goesOn) on = false; }
+          if (on && !is.still) left -= a.wait ? 2 : 0;
+        }
+        return { page: page(), problems: [], done: [] };
+      },
+    } as unknown as PreviewHost;
+  };
+
+  it('starts a timer, pauses it and lets it go on', async () => {
+    const wrong = async (is?: Parameters<typeof timer>[0]) => ((await tryApp(timer(is), 'apps/t', true)) as Trial).wrong;
+    expect(await tryApp(timer(), 'apps/t', true)).toMatchObject({ did: ['pressed "Start"', 'saw it go from 05:00 to 04:58', 'pressed "Pause"', 'pressed "Start" to go on'], wrong: [] });
+    expect(await wrong({ goesOn: true })).toEqual(['"Pause" was pressed, and the time goes on: 04:58, and a moment later 04:56.']);
+    expect(await wrong({ stuck: true })).toEqual(['Once "Pause" was pressed, "Start" is disabled: it cannot be made to go on.']);
+    expect(await wrong({ anew: true })).toEqual(['It was paused at 04:58, and "Start" began again at 05:00: after a pause it has to go on from where it was.']);
+    expect(await wrong({ still: true })).toEqual(['"Start" was pressed, and the time stays at 05:00.']);
+  });
+
   it('chooses an answer before it presses on, and says nothing against a button that waits for another', async () => {
     let [at, chosen] = [1, ''];
     const quiz = { forget() {}, check: async () => { [at, chosen] = [1, '']; return { ok: true, errors: [], at: 0 }; }, inspect: async () => ({ page: page(), problems: [] }),

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { checkProject } from '../../src/softn/softn';
 import { WEB_STARTER_EXAMPLES } from '../../src/softn/knowledge/web-starters.generated';
-import { backendHabits, codeOnly, missingIds, neverSaved, pageGivesAll, pageHabits, scriptHabits, jsxHabits, sqlClock, unsetData } from '../../src/softn/webHabits';
+import { backendHabits, codeOnly, missingIds, neverSaved, notImported, pageGivesAll, pageHabits, scriptHabits, jsxHabits, sqlClock, unsetData } from '../../src/softn/webHabits';
 import { Vfs } from '../../src/vfs/vfs';
 
 const said = (source: string, vue = false) => scriptHabits(source, vue).map((h) => `${h.line}: ${h.message.split(' ')[0]}`);
@@ -208,6 +208,23 @@ describe("habits SoftN's web runtime does not have", () => {
     expect(pageHabits('<body>\n<label id="total">\n<input name="total" id="total">\n</label></body>')).toEqual([{ line: 3, message: expect.stringMatching(/^the id "total" is on 2 elements \(<label>, <input>\).*the <label>/) }]);
     expect(pageHabits('<svg><defs><g id="a"/></defs></svg><svg><g id="a"/></svg><template><i id="b"></i></template><i id="b"></i><!-- <i id="c"> --><i id=c></i><script>x = `<i id="c">`</script>')).toEqual([]);
     pageHabits('<a id="'.repeat(20_000));
+  });
+
+  it('says what is used from another file and not imported, and what a file is asked for and does not give', () => {
+    const list = ['list.js', 'export const sum = (rows) => 0;\nexport function keptList(o) {}\nconst inner = () => 1;\nexport { inner as money };'] as [string, string];
+    const said = (code: string, path = 'app.js', ...more: Array<[string, string]>) => notImported([list, [path, code], ...more]).map((h) => `${h.path}:${h.line} ${h.message}`);
+    expect(said("import { keptList } from './list.js';\nkeptList({\n  summary: (rows) => [money(sum(rows))],\n});")).toEqual([
+      'app.js:3 sum() is given by list.js, and this file does not import it: it stops here with "sum is not defined". Write import { keptList, sum } from that file.',
+      'app.js:3 money() is given by list.js, and this file does not import it: it stops here with "money is not defined". Write import { keptList, money } from that file.',
+    ]);
+    expect(said("import { keptList, date } from './list.js';")).toEqual(['app.js:1 list.js gives no "date": it gives sum, keptList, money.']);
+    expect(said("import { sum, total } from '../list.js';", 'src/app.js')).toEqual(['src/app.js:1 list.js gives no "total": it gives sum, keptList, money.']);
+    for (const fine of [
+      "import { sum as add, money } from './list.js'; add([]); money(1);", "import * as list from './list.js'; list.sum([]);", "const sum = (a) => a; sum(1);", "function money(n) { return n; }\nmoney(1);",
+      "const { sum } = tools; sum(1);", "function show({ money }) { money(1); }", "[1].map((sum) => sum(1));", "class A { sum() { return 1; } }", "'sum(1)'; // money(1)", "import { sum } from './other.js'; sum(1);", "rows.sum(1);", "import x, { sum } from './list.js'; sum(1);",
+    ]) expect(said(fine), fine).toEqual([]);
+    expect(said('sum(1);', 'app.js', ['tools.js', 'window.sum = (a) => a;'])).toEqual([]);
+    expect(notImported([['a.js', 'export const { one } = x;'], ['b.js', "import { two } from './a.js'; one(1);"]])).toEqual([]);
   });
 
   it('reads a page: its own scripts and its Vue marks', () => {

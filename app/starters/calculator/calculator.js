@@ -6,6 +6,12 @@ export const round = (n, places = 2) => Math.round((n + Number.EPSILON) * 10 ** 
 /** An amount of money: money(12.5) is "12.50", money(12.5, '$') is "$12.50". */
 export const money = (amount, sign = '') => `${sign}${Number(amount).toFixed(2)}`;
 
+/** Today's date, as a date field writes it: "2027-01-31". */
+export const today = () => new Date(Date.now() - new Date().getTimezoneOffset() * 60_000).toISOString().slice(0, 10);
+
+/** The days from one date of a date field to another: daysBetween(today(), row.date) is 1 for tomorrow, -1 for yesterday. */
+export const daysBetween = (from, to) => Math.round((Date.parse(to) - Date.parse(from)) / 86_400_000);
+
 /** What this app works out: see app.js for what it takes. */
 export function calculator({ answer }) {
   const form = document.getElementById('ask');

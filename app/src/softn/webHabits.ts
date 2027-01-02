@@ -267,6 +267,54 @@ export function neverSaved(own: Array<[path: string, text: string]>, all: string
   return never ? [{ path: never.path, line: never.line, message: `${never.name}() is never called, and only it keeps anything in localStorage: the app starts empty each time. Call it after every change.` }] : [];
 }
 
+/** What a browser has under these names already: a call of one is not of what a file of the app gives. */
+const WINDOWS_OWN = new Set(['alert', 'atob', 'blur', 'btoa', 'close', 'confirm', 'fetch', 'find', 'focus', 'getSelection', 'moveBy', 'moveTo', 'open', 'print', 'prompt', 'scroll', 'scrollBy', 'scrollTo', 'stop', 'structuredClone', 'require']);
+
+/**
+ * A function called in one file that another file of the app gives and this one does not import, and one that is imported
+ * from a file that has none of that name. The sandbox names the line where it was missed: told of "list.js:40: money is
+ * not defined (in summary)", Ajax went over list.js for a minute, where the call, and the import it lacked, were in app.js.
+ */
+export function notImported(own: Array<[path: string, text: string]>): Array<Habit & { path: string }> {
+  const scripts = scriptsOf(own);
+  const names = (list: string, which: 0 | 1) => list.split(',').map((one) => one.trim().split(/\s+as\s+/)).flatMap((pair) => { const name = pair[which] ?? pair[0]; return name && /^[\w$]+$/.test(name) ? [name] : []; });
+  const gives = new Map<string, Set<string> | null>();
+  for (const { path, code } of scripts) {
+    if (/\.html?$/i.test(path)) continue;
+    const given = [...code.matchAll(/\bexport\s+(?:async\s+)?(?:function\s*\*?|class|const|let|var)\s+([\w$]+)/g)].map((m) => m[1]!);
+    for (const m of code.matchAll(/\bexport\s*\{([^}]*)\}/g)) given.push(...names(m[1]!, 1));
+    // (what is handed on whole, or taken apart as it is given, is not read here)
+    gives.set(path, /\bexport\s*(?:\*|(?:const|let|var)\s*[{[])/.test(code) ? null : new Set(given));
+  }
+  const found: Array<Habit & { path: string }> = [];
+  for (const { path, text, code, lineAt } of scripts) {
+    const has = new Map<string, string[]>();
+    for (const m of code.matchAll(/\bimport\s+(?:[\w$]+\s*,\s*)?\{([^}]*)\}\s*from\s*(["'])/g)) {
+      const quote = m.index + m[0].length;
+      const from = text.slice(quote, text.indexOf(m[2]!, quote));
+      if (!from.startsWith('.')) continue;
+      const at = from.split('/').reduce<string[]>((all, part) => (part === '..' ? all.slice(0, -1) : part === '.' ? all : [...all, part]), path.split('/').slice(0, -1)).join('/');
+      has.set(at, [...(has.get(at) ?? []), ...names(m[1]!, 0)]);
+      const given = gives.get(at);
+      const none = given ? names(m[1]!, 0).filter((name) => name !== 'default' && !given.has(name)) : [];
+      if (given && none.length) found.push({ path, line: lineAt(m.index), message: `${at} gives no ${none.map((n) => `"${n}"`).join(', ')}: ${given.size ? `it gives ${[...given].slice(0, 12).join(', ')}` : 'it exports nothing'}.` });
+    }
+    for (const [at, given] of gives) {
+      if (at === path || !given) continue;
+      for (const name of given) {
+        const n = name.replace(/\$/g, '\\$');
+        const call = new RegExp(`(?<![\\w$.])${n}\\s*\\(`).exec(code);
+        if (!call || WINDOWS_OWN.has(name)) continue;
+        // (declared here, a parameter, imported from anywhere, a method of this name, or put on the window by any file)
+        if (new RegExp(`\\b(?:function\\s*\\*?|class|const|let|var)\\s+${n}(?![\\w$])|\\b(?:import|const|let|var)\\b[^;()]*[{,[\\s]${n}\\s*[,}\\]=]|[({,[]\\s*(?:\\.\\.\\.)?${n}\\s*[,)}\\]=:]|(?<![\\w$.])${n}\\s*=>|(?<![\\w$.])${n}\\s*\\([^()]*\\)\\s*\\{`).test(code)) continue;
+        if (scripts.some((s) => new RegExp(`\\b(?:window|globalThis|self)\\s*\\.\\s*${n}\\s*=`).test(s.code))) continue;
+        found.push({ path, line: lineAt(call.index), message: `${name}() is given by ${at}, and this file does not import it: it stops here with "${name} is not defined". Write import { ${[...new Set([...(has.get(at) ?? []), name])].join(', ')} } from that file.` });
+      }
+    }
+  }
+  return found.slice(0, 4);
+}
+
 /** An id on more than one element of a page: a script looking it up gets the first. (Inside a drawing they are its own affair.) */
 function repeatedIds(markup: string): Array<{ at: number; message: string }> {
   const plain = markup.replace(/<(svg|style|template)\b[\s\S]*?<\/\1>/gi, (part) => part.replace(/[^\n]/g, ' '));

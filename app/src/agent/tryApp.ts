@@ -11,6 +11,8 @@ export interface Trial {
   page: string;
   /** What it showed once one row was ticked: what is counted as left has to be one less. */
   ticked?: { what: string; page: string };
+  /** What it showed once a name that is there already was put in again, with another number: a sum for each name has both. */
+  twice?: { what: string; page: string };
   /** What it showed when it was started again, for an app that was only pressed: whether it should be the same is not known here. */
   again?: string;
 }
@@ -18,13 +20,15 @@ export interface Trial {
 interface Field { kind: string; name: string; options: string[] }
 
 /** Words that are put in, by field: none of them is a word of an app's own. */
-const WORDS = [['Maple', 'Birch', 'Cedar'], ['Anna', 'Bela', 'Carl'], ['first note', 'second note', 'third note']];
+const WORDS = [['Maple', 'Birch', 'Cedar'], ['Anna', 'Bela', 'Anna'], ['first note', 'second note', 'third note']];
 /** What sorts a row, where it is typed: two rows alike, so that what is added up for each has something to add. */
 const SORTS = /categor|type|kind|group|genre|tag|section|room|shelf|aisle|project|status/i;
 const GROUPS = ['Red', 'Blue', 'Red'];
 /** Numbers by field, so that no two answers are alike (months to save, a share of a bill); and small ones, for a field that takes no more. */
 const NUMBERS = [[60, 80, 90], [5, 10, 4], [2, 4, 3]];
 const SMALL = [[4, 2, 3], [2, 3, 4], [3, 4, 2]];
+/** Dates by field: from the one to the other is never the same number of days. */
+const DATES = [['2027-01-01', '2027-01-02', '2027-01-03'], ['2027-01-11', '2027-02-02', '2027-03-15']];
 
 /** A line of the page's description that is a field: what was typed there is not yet on the page. */
 const isField = (line: string) => /^\[(?:[\w-]+ input|text area|select|multi-select|slider|editable) "/.test(line);
@@ -76,6 +80,13 @@ export function firstForm(page: string): { fields: Field[]; button: string | nul
   return fields.length ? { fields, button: null } : null;
 }
 
+/** How often the whole form stands on a page: its button and each of its fields. */
+const formsOn = (page: string, form: { fields: Field[]; button: string | null }) => {
+  const lines = page.split('\n');
+  const often = (is: (line: string) => boolean) => lines.filter(is).reduce((n, line) => n + Number(/\(×(\d+), one after another\)$/.exec(line)?.[1] ?? 1), 0);
+  return Math.min(...form.fields.map((f) => often((line) => isField(line) && line.includes(` "${f.name}" = `))), ...(form.button ? [often((line) => buttonOn(line)?.click === form.button)] : []));
+};
+
 /** The first error that an action raised. */
 const raisedIn = (report: PageReport) => report.problems.find((p) => p.level === 'error' && (report.since === undefined || p.at >= report.since))?.message.slice(0, 300);
 
@@ -83,6 +94,7 @@ const raisedIn = (report: PageReport) => report.problems.find((p) => p.level ===
 function entry(fields: Field[], i: number, small: boolean): PreviewAction[] {
   let words = 0;
   let numbers = 0;
+  let dates = 0;
   const number = (name: string) => String((small || /\b(?:score|rating|stars?|out of)\b/i.test(name) ? SMALL : NUMBERS)[numbers++ % 3]![i]!);
   return fields.flatMap((field): PreviewAction[] => {
     const put = (value: string): PreviewAction[] => [{ fill: field.name, value }];
@@ -91,7 +103,7 @@ function entry(fields: Field[], i: number, small: boolean): PreviewAction[] {
       return real.length ? [{ select: field.name, value: real[GROUPS[i] === 'Red' ? 0 : Math.min(1, real.length - 1)]! }] : [];
     }
     if (field.kind === 'number' || field.kind === 'range') return put(number(field.name));
-    if (field.kind === 'date') return put(`2027-01-0${i + 1}`);
+    if (field.kind === 'date') return put(DATES[dates++ ? 1 : 0]![i]!);
     if (field.kind === 'time') return put(`09:0${i + 1}`);
     if (field.kind === 'month') return put(`2027-0${i + 1}`);
     if (field.kind === 'text' || field.kind === 'search') return put(SORTS.test(field.name) ? GROUPS[i]! : /amount|price|cost|how (?:many|much)|number|quantity|total|percent|score|rating/i.test(field.name) ? number(field.name) : WORDS[words++ % 3]![i]!);
@@ -100,6 +112,56 @@ function entry(fields: Field[], i: number, small: boolean): PreviewAction[] {
 }
 
 const inWords = (actions: PreviewAction[]) => (actions as ReadonlyArray<Record<string, unknown>>).map((a) => (a.fill ?? a.select ? `${String(a.fill ?? a.select)}: ${String(a.value)}` : '')).filter(Boolean).join(', ');
+
+const STARTS = /^\W*(?:start|begin|go|play|resume|continue)\b(?!.*\b(?:again|over|new|game|quiz)\b)/i;
+const PAUSES = /^\W*(?:pause|stop|hold)\b/i;
+/** The times a page shows ("04:59"), in order, and one of them in seconds. */
+const clocksOn = (page: string) => shownOn(page).match(/(?<![\d:])\d{1,3}:\d{2}(?::\d{2})?(?![\d:])/g) ?? [];
+const inSeconds = (clock: string) => clock.split(':').reduce((n, part) => n * 60 + Number(part), 0);
+
+/**
+ * An app with a time that runs: started, paused, and let go on. Ajax's timer went on after Pause, and then could not be
+ * started any more, and it said that it had tried both. Null for an app that is not one.
+ */
+async function startAndPause(preview: PreviewHost, app: PreviewTarget, empty: string, start: () => Promise<string | null>, signal?: AbortSignal): Promise<Trial | null> {
+  const button = (page: string, is: RegExp) => page.split('\n').filter((line) => !isDisabled(line)).map(buttonOn).find((b) => b && is.test(b.text));
+  const go = button(empty, STARTS);
+  if (!go) return null;
+  // (a number it begins with is left as it is)
+  const open = (firstForm(empty)?.fields ?? []).filter((f) => f.kind === 'number' && new RegExp(`" = "0?"\\]`).test(empty.split('\n').find((line) => line.includes(` "${f.name}" = `)) ?? ''));
+  const wait = async () => (await preview.act(app, [{ wait: 1_600 }], signal)).page;
+  const began = await preview.act(app, [...entry(open, 0, true), { click: go.click }], signal);
+  const hold = began.error ? undefined : button(began.page, PAUSES);
+  if (!hold || !clocksOn(began.page).length) return null;
+  const did = [`pressed "${go.click}"`];
+  const first = clocksOn(began.page);
+  const running = await wait();
+  const then = clocksOn(running);
+  const tell = async (wrong: string[], page: string): Promise<Trial> => ({ did, wrong, page, ...(wrong.length ? {} : { again: (await start()) ?? undefined }) });
+  if (running === began.page) return tell([`"${go.click}" was pressed, and the time stays at ${first[0]}.`], running);
+  const runs = first.flatMap((clock, i) => (then.length === first.length && then[i] !== clock ? [i] : []));
+  if (!runs.length) return null;
+  const at = (clocks: string[]) => clocks[runs[0]!] ?? '';
+  did.push(`saw it go from ${at(first)} to ${at(then)}`);
+  const held = await preview.act(app, [{ click: hold.click }], signal);
+  if (held.error) return tell([], running);
+  did.push(`pressed "${hold.click}"`);
+  const paused = await wait();
+  const [stood, stands] = [clocksOn(held.page), clocksOn(paused)];
+  if (stands.length === stood.length && runs.every((i) => stands[i] !== stood[i])) return tell([`"${hold.click}" was pressed, and the time goes on: ${at(stood)}, and a moment later ${at(stands)}.`], paused);
+  // (Stop may be the end of it)
+  if (!/pause/i.test(hold.text) || !at(stands)) return tell([], paused);
+  const on = button(paused, /^\W*(?:resume|continue)\b/i) ?? button(paused, STARTS);
+  if (!on) return tell(paused.split('\n').some((line) => isDisabled(line) && STARTS.test(buttonOn(line)?.text ?? '')) ? [`Once "${hold.click}" was pressed, "${go.click}" is disabled: it cannot be made to go on.`] : [], paused);
+  const again = await preview.act(app, [{ click: on.click }], signal);
+  if (again.error || !at(clocksOn(again.page))) return tell([], paused);
+  did.push(`pressed "${on.click}" to go on`);
+  const down = inSeconds(at(then)) < inSeconds(at(first));
+  const [left, now] = [at(stands), at(clocksOn(again.page))];
+  if (down ? inSeconds(now) > inSeconds(left) : inSeconds(now) < inSeconds(left)) return tell([`It was paused at ${left}, and "${on.click}" began again at ${now}: after a pause it has to go on from where it was.`], again.page);
+  const last = await wait();
+  return tell(at(clocksOn(last)) === now ? [`After "${hold.click}", "${on.click}" was pressed, and the time stays at ${now}.`] : [], last);
+}
 
 /**
  * An app with nothing to fill in: its first button pressed three times (an answer chosen first, where there is one to
@@ -148,6 +210,13 @@ export async function tryApp(preview: PreviewHost, root: string, saves: boolean,
     const empty = await start();
     const form = empty === null ? null : firstForm(empty);
     if (empty === null) return 'it does not start';
+    const clock = await startAndPause(preview, app, empty, start, signal);
+    if (clock) return clock;
+    // (one that only looked like it was pressed, and begins anew)
+    if (empty.split('\n').some((line) => !isDisabled(line) && STARTS.test(buttonOn(line)?.text ?? ''))) {
+      preview.forget(app);
+      await start();
+    }
     if (!form) return await pressOnly(preview, app, empty, start, signal);
     const pages: string[] = [];
     const answers: string[] = [];
@@ -181,7 +250,10 @@ export async function tryApp(preview: PreviewHost, root: string, saves: boolean,
       answers.push(answerOn(report.page, put));
       if (raised) wrong.push(`Pressing ${pressed} raised an error: ${raised}`);
       else if (i === 0 && answers[0] === answerOn(empty, put)) wrong.push(`After ${pressed} was pressed, nothing on the page shows that anything was put in.`);
-      else if (i === 2 && answers[2] === answers[1] && answers[2] === answers[0]) wrong.push(`The page shows the same for all three that were put in: it stays at what the first one showed.`);
+      // (the days until a date that has gone by may be said the same way for each)
+      else if (i === 2 && !form.fields.some((f) => f.kind === 'date') && answers[2] === answers[1] && answers[2] === answers[0]) wrong.push(`The page shows the same for all three that were put in: it stays at what the first one showed.`);
+      const forms = formsOn(report.page, form);
+      if (i === 2 && formsOn(empty, form) === 1 && forms > 2) wrong.push(`The form is on the page ${forms} times now: each time ${pressed} is pressed it is drawn again below the last one. Draw in place of what was there, not after it.`);
       if (wrong.length) return { did, wrong, page: report.page };
     }
     const full = pages[2]!;
@@ -233,15 +305,26 @@ export async function tryApp(preview: PreviewHost, root: string, saves: boolean,
         did.push(`pressed "${remove.click}" on the first`);
         const left = count(report.page);
         const raised = raisedIn(report);
+        now = report.page;
         if (left === before) wrong.push(`"${remove.click}" was pressed, and nothing was deleted.${raised ? ` It raised an error: ${raised}` : ''}`);
         else if (left < before - 1) wrong.push(`"${remove.click}" was pressed on one, and ${before - left} went.`);
         else if (saves) {
           const page = await again('after that');
           if (page !== null && count(page) > left) wrong.push('What was deleted is back when the app starts again: that change is not saved.');
+          now = page ?? now;
         }
       }
     }
-    return { did, wrong, page: full, ...(afterTick ? { ticked: afterTick } : {}) };
+    // (a name that is there already, with another number: nothing else put in is alike twice where there is one name and no sort)
+    let twice: Trial['twice'];
+    const name = names.filter((n) => has(now, n)).at(-1);
+    const words = form.fields.filter((f) => !/^(?:number|range|date|time|month)$/.test(f.kind));
+    if (!wrong.length && name && name !== names[0] && words.length === 1 && form.fields.some((f) => f.kind === 'number')) {
+      const put = (entries[0] as ReadonlyArray<Record<string, unknown>>).map((a) => (a.value === names[0] ? { ...a, value: name } : a)) as PreviewAction[];
+      const report = await preview.act(app, [...put, press], signal);
+      if (!report.error && answerOn(report.page, put) !== answerOn(now, put)) twice = { what: inWords(put), page: report.page };
+    }
+    return { did, wrong, page: full, ...(afterTick ? { ticked: afterTick } : {}), ...(twice ? { twice } : {}) };
   } finally {
     preview.forget(app);
     if (!signal?.aborted) await preview.check(app, signal).catch(() => null);

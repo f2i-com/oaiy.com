@@ -499,7 +499,11 @@
     const inner = matched.filter((el) => !matched.some((other) => other !== el && el.contains(other)));
     // (a label that belongs to no field takes no click: the control it names does)
     const live = inner.filter((el) => el.tagName !== 'LABEL' || el.control);
-    const list = live.length ? live : inner.length ? inner : chosen(target, all);
+    // (what is clicked by a name that a field and a button share is the button: of a box "Guess" beside a button
+    // "Guess", the box was clicked, and the game was said to do nothing)
+    const typedIn = (el) => (el.tagName === 'LABEL' ? el.control : el)?.matches(KEEPS_TEXT);
+    const pressed = withClickable ? live.filter((el) => !typedIn(el)) : live;
+    const list = pressed.length ? pressed : live.length ? live : inner.length ? inner : chosen(target, all);
     // (a box to tick is called by the words beside it: what is called that itself comes first, but for text that can be
     // typed in, which a click is seldom for)
     const last = (el) => (/^(checkbox|radio)$/.test(el.type) && !el.labels?.length && !el.getAttribute('aria-label') ? 1 : withClickable && el.isContentEditable ? 2 : 0);

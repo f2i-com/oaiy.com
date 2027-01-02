@@ -388,6 +388,33 @@ for (const option of list.children) option.addEventListener('click', () => { if 
     expect(trial.wrong?.length === 0 && trial.did[0] === 'put in Kilometres: 60, and pressed "Convert"' && trial.page.includes('[number input "Miles" = "56"] (read-only)'), JSON.stringify(trial));
   });
 
+  await check('a click by a name that a field and a button share is on the button', async () => {
+    await app('guess', {
+      'index.html': html('<label for="g">Guess</label> <input id="g" type="number" placeholder="Guess"><button id="go">Guess</button><label>Name <input id="n"></label><p id="said"></p><script type="module" src="./app.js"></script>'),
+      'app.js': "const at = (id) => document.getElementById(id); let n = 0; at('go').onclick = () => { at('said').textContent = `${at('g').value} is too low, try ${++n}`; }; at('n').onfocus = () => { at('said').textContent += ', named'; };",
+    });
+    const used = await tool('softn_interact', { app: 'guess', actions: [{ fill: 'Guess', value: '40' }, { click: 'Guess' }, { click: 'Guess', nth: 2 }, { click: 'Name' }] });
+    expect(!used.isError && used.content.includes('clicked [button "Guess"]') && used.content.includes('40 is too low, try 2, named'), used.content);
+    const trial = await tried('guess');
+    expect(trial.wrong?.length === 0 && trial.did.length === 3, JSON.stringify(trial));
+  });
+
+  await check('OAIY starts a timer, pauses it and lets it go on', async () => {
+    const timer = (pause) => ({
+      'index.html': html('<label>Minutes <input id="m" type="number" value="5"></label><output id="clock">05:00</output><button id="start">Start</button><button id="pause">Pause</button><script type="module" src="./app.js"></script>'),
+      'app.js': `const at = (id) => document.getElementById(id); let left = 0; let timer = null;
+const show = () => { at('clock').textContent = [Math.floor(left / 60), left % 60].map((n) => String(n).padStart(2, '0')).join(':'); };
+at('start').onclick = () => { if (timer) return; left ||= Number(at('m').value) * 60; show(); timer = setInterval(() => { left--; show(); }, 1000); };
+at('pause').onclick = () => { ${pause} };`,
+    });
+    await app('timer', timer('clearInterval(timer); timer = null;'));
+    const good = await tried('timer');
+    expect(good.wrong?.length === 0 && good.did.length === 4 && /^saw it go from 05:00 to 04:5\d$/.test(good.did[1]), JSON.stringify(good));
+    await app('timer', timer("at('pause').title = 'paused';"));
+    const bad = await tried('timer');
+    expect(bad.wrong?.length === 1 && bad.wrong[0].startsWith('"Pause" was pressed, and the time goes on: 04:'), JSON.stringify(bad));
+  });
+
   await check('OAIY using an app finds what does not work in it', async () => {
     const list = ({ keep = true, drop = 'rows.filter((r) => r !== row)' } = {}) => ({
       'index.html': html('<h1>Jobs</h1><form id="new"><label>Job <input name="job" required></label><button>Add</button></form><ul id="rows"></ul><script type="module" src="./app.js"></script>'),

@@ -181,15 +181,19 @@ Not released yet.
 
 Three things help a small model make a small app that works, whichever model it is:
 - **Two apps that work are there to start from** (`app/starters/kept-list` and `app/starters/calculator`, installed with `softn_examples`). Keeping, ticking, deleting and adding up by category are in a file the model has no reason to touch. It changes the form, what a row shows and the name, and the result of the copy shows it those three files.
-- **OAIY uses a new app itself before the run ends** (`app/src/agent/tryApp.ts`), for every model: it starts it empty, puts three things in, ticks one, starts it again, deletes one and starts it again. What did not come right goes back to the model as what was seen, and the app is tried again once it is changed, three times at most. What still does not work is told to the person. The app is left empty. It says nothing of an app it could not try: one with a server of its own, or a form that wants something particular.
-- **What was asked for is put beside what the page shows**, for a local model: which line shows each thing, and is each number right? It sees the page with three things in it, and again with one ticked. It is asked once, and once more if it changed the app for it. The try-out cannot know that a total for each category was wanted.
+- **OAIY uses a new app itself before the run ends** (`app/src/agent/tryApp.ts`), for every model: it starts it empty, puts three things in, ticks one, starts it again, deletes one and starts it again. What did not come right goes back to the model as what was seen, and the app is tried again once it is changed, three times at most. What still does not work is told to the person. A timer is started, paused and let go on. The app is left empty. It says nothing of an app it could not try: one with a server of its own, or a form that wants something particular.
+- **What was asked for is put beside what the page shows**, for a local model: which line shows each thing, and is each number right? It sees the page with three things in it, again with one ticked, and, where a sum for each of something was asked for, again with a name put in a second time. It is asked once, and once more if it changed the app for it. The try-out cannot know that a total for each category was wanted.
 
 Also from these runs:
 - Quotes around a path are taken off as a call comes in. `{"install_to": "\"apps/trip\""}` made a folder called `"apps`, which nothing could open.
+- A click by a name that a field and a button share is on the button. Of a box "Guess" beside a button "Guess", the box was clicked, for every model, and the game was then said to do nothing.
+- The check names a function that is used from another file of the app and not imported, with the import to write, and a name that is imported from a file that gives no such thing. The sandbox only said "list.js:40: money is not defined". Tried on 94 apps of Ajax's and OAIY's 14 examples: no false alarm.
+- The two small starters have `today()` and `daysBetween(from, to)`.
+- OAIY's own try of an app says when the form is drawn again below the last one at each press.
 - An edit whose text is in the file beside it is told which file that is.
 - A box that is read-only is said to be, and is not typed in.
 - A `files` list in manifest.json is answered with the shape it should have.
-- "Step 1 complete. The app works." as a plan is no open step.
+- "Step 1 complete. The app works." as a plan is no open step, nor is "Step 1: Done.", nor anything above a last line "All done.". A line that begins in bold (`**Goal:** …`) was taken for a bullet.
 
 **A model that stops at a step it announced** ("Let me put it back:") after some work is asked, once each time, to take it. Before, only a run with a plan, or one that had done nothing yet, was.
 
