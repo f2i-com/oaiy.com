@@ -168,7 +168,7 @@ export function scriptHabits(source: string, runtimeVue = false, given: readonly
     find(/(?<![.\w$])template\s*:\s*["'`]/, (m) =>
       /^\s*</.test(source.slice(m.index + m[0].length, m.index + m[0].length + 200)) ? "this app's Vue has no template compiler: a component with a `template` shows nothing. Return h(…) from setup() instead." : null);
   find(/\b(?:const|let|var)\s*\{[^{}=]*\}\s*=\s*new\s+FormData\(/, () => 'the fields of a FormData cannot be taken out by name like this: each of them is undefined. Write = Object.fromEntries(new FormData(…)).');
-  for (const { line, message } of [...placeInAnother(code, source), ...neverBeaten(code, source), ...joinedNumbers(code, source), ...neverTicked(code, source)]) if (!out.some((h) => h.message === message)) out.push({ line, message });
+  for (const { line, message } of [...placeInAnother(code, source), ...neverBeaten(code, source), ...joinedNumbers(code, source), ...neverTicked(code, source), ...declaredTwice(code, source)]) if (!out.some((h) => h.message === message)) out.push({ line, message });
   // (`const rows = db.all(…)` is a promise: the sandbox then says "undefined is not a function" of rows.forEach, and names neither)
   const handles = /\bfrom\s*["'`]softn:sqlite["'`]/.test(source) ? [...code.matchAll(/([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?[\w$]+\.open\(/g)].map((m) => m[1]) : [];
   for (const db of new Set(handles)) {
@@ -239,6 +239,35 @@ function neverTicked(code: string, source: string): Habit[] {
     const kept = /\.\s*(\w+)\s*=\s*(?:![\w$.]|[\w$.]*\.checked\b)|\b(\w+)\s*:\s*(?:![\w$.]|[\w$.]*\.checked\b)/.exec(code);
     const field = kept?.[1] ?? kept?.[2] ?? 'done';
     return [{ line: lineOf(source, m.index), message: `this draws a box to tick in each row, and nothing in it says whether it is ticked: drawn again, every box is empty. Write <input type="checkbox" \${row.${field} ? 'checked' : ''} …>, with the name the entry has here in place of row.` }];
+  }
+  return [];
+}
+
+/**
+ * One name declared twice at the top of a script. Chrome refuses the whole script for it ("Identifier 'render' has
+ * already been declared"), and ZIPP takes the second: Ajax's app ran in OAIY and would not have in a browser.
+ */
+function declaredTwice(code: string, source: string): Habit[] {
+  // (two functions of one name are let be in a script that is no module, and the first is then never called)
+  const module = /^\s*(?:import\b(?!\s*\()|export\b)/m.test(code);
+  const found: Array<{ name: string; kind: string; at: number }> = [];
+  let depth = 0;
+  let from = 0;
+  for (const m of code.matchAll(new RegExp(`[{}()\\[\\]]|(?<![\\w$.])(?:(const|let|var|class|function)\\b\\s*\\*?\\s*(${NAME})|import\\b\\s*([^;'"()]*?)\\bfrom\\b)`, 'g'))) {
+    if (m.index < from) continue;
+    if (m[3] !== undefined) {
+      from = m.index + m[0].length;
+      if (!depth) for (const part of m[3].split(/[{},]/)) { const name = /([\w$]+)\s*$/.exec(part)?.[1]; if (name && name !== 'type') found.push({ name, kind: 'import', at: m.index }); }
+    } else if (m[1]) {
+      // (a function that is a value has a name of its own)
+      if (!depth && !(/^(?:class|function)$/.test(m[1]) && /(?:[=(,:?&|!+]|\breturn|\bnew|=>)\s*(?:async\s*)?$/.test(code.slice(Math.max(0, m.index - 30), m.index)))) found.push({ name: m[2]!, kind: m[1], at: m.index });
+    } else depth += /[{([]/.test(m[0]) ? 1 : -1;
+  }
+  for (const [i, { name, kind, at }] of found.entries()) {
+    const first = found.slice(0, i).find((d) => d.name === name);
+    if (!first || (first.kind === 'var' && kind === 'var')) continue;
+    if (!module && [first.kind, kind].every((k) => k === 'var' || k === 'function') && first.kind !== kind) continue;
+    return [{ line: lineOf(source, at), message: `"${name}" is declared a second time here (the first is in line ${lineOf(source, first.at)}): a browser refuses the whole script for that. Keep one of them, with what both do.` }];
   }
   return [];
 }

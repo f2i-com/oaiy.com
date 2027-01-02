@@ -387,3 +387,19 @@ describe('a box to tick in each row', () => {
     expect(said('root.innerHTML = `<label><input type="checkbox" id="dark"> Dark</label>`;\nstate.dark = !state.dark;')).toEqual([]);
   });
 });
+
+describe('one name declared twice', () => {
+  const twice = (source: string) => scriptHabits(source).filter((h) => h.message.includes('a second time')).map((h) => `${h.line} ${h.message.slice(0, 90)}`);
+  it('is named, with both lines', () => {
+    expect(twice('const a = 1;\nfunction render() {}\nfunction render() {}\n')[0]).toContain('3 "render" is declared a second time here (the first is in line 2');
+    expect(twice("import { clock } from './timer.js';\nconst clock = 1;\n")).toHaveLength(1);
+    expect(twice('let n = 1;\nvar n = 2;\n')).toHaveLength(1);
+  });
+  it('is no fault in two functions, in a value, or where the language allows it', () => {
+    expect(twice('function a() { const n = 1; }\nfunction b() { const n = 2; }\n')).toEqual([]);
+    expect(twice('var n = 1;\nvar n = 2;\n')).toEqual([]);
+    expect(twice('const show = function show() {};\n')).toEqual([]);
+    expect(twice("import { a as b } from './x.js';\nconst a = b;\n")).toEqual([]);
+    expect(twice('// const x = 1;\nconst x = "const x = 2";\n')).toEqual([]);
+  });
+});
