@@ -428,9 +428,9 @@ for (const option of list.children) option.addEventListener('click', () => { if 
     const anew = await use({ click: 'Start' }, { wait: 300 }, { click: 'Pause' });
     expect(anew.includes('Work') && anew.includes('Round 1') && anew.includes('"Continue"'), anew);
     // and a stopwatch, with no form, no Lap and no list in the page
-    await write([[at('index.html'), old.replace(/<form[\s\S]*<\/form>/, '')], [at('app.js'), "import { timer } from './timer.js';\ntimer({ key: 'run' });"]]);
+    await write([[at('index.html'), old.replace(/<form[\s\S]*<\/form>/, '')], [at('app.js'), await guide('js', 3)]]);
     const laps = await use({ click: 'Start' }, { wait: 1200 }, { click: 'Lap' }, { wait: 700 }, { click: 'Lap' }, { click: 'Pause' });
-    expect(/00:01\.[2-9] \(00:01\.[2-9]\)/.test(laps) && /00:0[01]\.\d \(00:0[12]\.\d\)/.test(laps) && laps.includes('Paused'), laps);
+    expect(/00:01\.[2-9] \(00:01\.[2-9]\)/.test(laps) && /00:0[01]\.\d \(00:0[12]\.\d\)/.test(laps) && laps.includes('Paused') && laps.includes('Fastest: lap 2, 00:0'), laps);
     const held = /00:0\d\.\d(?! ?\()/.exec(laps.split('Paused')[1])?.[0];
     await tool('softn_check', { app: 'small/timer' });
     const kept = await shown('small/timer');

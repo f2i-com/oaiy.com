@@ -79,7 +79,16 @@ timer({
 });
 ```
 
-A stopwatch counts up: leave `stages` and `rounds` out (`timer({ key: 'run' })`), and the form out of `index.html`. It has a Lap button and a list of the laps then.
+A stopwatch counts up: leave `stages` and `rounds` out (`timer({ key: 'run' })`), and the form out of `index.html`. It has a Lap button and a list of the laps then. `laps` in its summary is how long each lap took, in seconds:
+
+```js
+import { clock, timer } from './timer.js';
+
+timer({
+  key: 'run',
+  summary: ({ laps }) => laps.length ? [`Fastest: lap ${laps.indexOf(Math.min(...laps)) + 1}, ${clock(Math.min(...laps), 1)}`] : [],
+});
+```
 
 A yes-or-no field is an `<input type="checkbox">`, and a choice a `<select>`. Styles go in `styles.css`.
 

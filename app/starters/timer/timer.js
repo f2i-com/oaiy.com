@@ -82,8 +82,9 @@ export function timer({ key, stages = null, rounds = 1, ready = 'Ready', over = 
     start.textContent = running ? 'Pause' : fresh || state.over ? 'Start' : 'Continue';
     start.disabled = !!stages && !all.length;
     if (lap) lap.disabled = !running;
-    if (lapsShown) lines(lapsShown, state.laps.map((at, i) => `${clock(at - (state.laps[i - 1] ?? 0), 1)} (${clock(at, 1)})`));
-    lines(summaryShown, [summary({ finished: state.finished, today: state.byDay.day === today() ? state.byDay.finished : {}, round: state.round, laps: state.laps, elapsed: ran(), running })]);
+    const laps = state.laps.map((at, i) => at - (state.laps[i - 1] ?? 0));
+    if (lapsShown) lines(lapsShown, laps.map((long, i) => `${clock(long, 1)} (${clock(state.laps[i], 1)})`));
+    lines(summaryShown, [summary({ finished: state.finished, today: state.byDay.day === today() ? state.byDay.finished : {}, round: state.round, laps, elapsed: ran(), running })]);
   }
 
   /** Go on to the next stage where this one's time is up: to more than one, where the app was shut meanwhile. */
