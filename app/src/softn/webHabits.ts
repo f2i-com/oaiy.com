@@ -291,7 +291,11 @@ export function missingIds(own: Array<[path: string, text: string]>, all: string
   // (how an id put together begins: `id="row-${n}"`, `el.id = 'row-' + n`, `id={name}`)
   const begin = all.flatMap((text) => [...text.matchAll(/(?:\bid\s*=\s*\\?["']([^"'$<>\\]*)(?:\$\{|["']\s*\+)|(?<!\bdataset)\.id\s*=(?!=)\s*(?:`([^`$]*)\$\{|["']([^"']*)["']\s*\+|(?=[^"'`\s]))|\bid=\{\s*(?:`([^`$]*)\$\{|(?=[^"'`\s]))|(?:\s:|v-bind:)id=|\(\s*["']id["']\s*,\s*(?:`([^`$]*)\$\{|["']([^"']*)["']\s*\+|(?=[^"'`\s])))/g)].map((m) => m.slice(1).find((g) => g !== undefined) ?? ''));
   const missing = new Map<string, { line: number; ids: string[] }>();
+  // (a script that no other file of a web page names is not run: the calculator.js of a starter that became a stopwatch)
+  const page = own.some(([path, text]) => /\.html?$/i.test(path) && /<script\b[^>]*\bsrc=/i.test(text));
+  const unused = (path: string) => page && !/\.html?$/i.test(path) && !own.some(([other, text]) => other !== path && text.includes(path.split('/').pop()!.replace(/\.\w+$/, '')));
   for (const { path, text, code, lineAt } of scriptsOf(own)) {
+    if (unused(path)) continue;
     for (const m of code.matchAll(/\.(getElementById|querySelector)\(\s*(["'`])/g)) {
       const from = m.index + m[0].length;
       const end = text.indexOf(m[2]!, from);

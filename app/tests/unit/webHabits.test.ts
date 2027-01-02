@@ -336,3 +336,13 @@ describe('a value set on nothing', () => {
     expect(at(99)).toBe('');
   });
 });
+
+describe('an id that no element has', () => {
+  const html = '<p id="clock"></p><script type="module" src="./app.js"></script>';
+  const lib = "export function calculator() { const form = document.getElementById('ask'); form.reset(); }";
+  const said = (own: Array<[string, string]>) => missingIds(own, own.map(([, t]) => t)).map((h) => h.path);
+  it('is not looked for in a script that the page does not run', () => {
+    expect(said([['index.html', html], ['app.js', 'go();'], ['calculator.js', lib]])).toEqual([]);
+    expect(said([['index.html', html], ['app.js', "import { calculator } from './calculator.js';\ncalculator();"], ['calculator.js', lib]])).toEqual(['calculator.js']);
+  });
+});
