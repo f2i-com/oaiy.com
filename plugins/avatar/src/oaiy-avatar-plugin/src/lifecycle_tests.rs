@@ -28,7 +28,9 @@ impl Bench {
         std::fs::create_dir_all(dir.join("packs")).unwrap();
         std::fs::write(dir.join("config.json"), format!(r#"{{"models":{{"right":{{"generator":"longcat"}}}}{config}}}"#)).unwrap();
         let exe = std::env::consts::EXE_SUFFIX;
-        let stub = std::env::current_exe().unwrap().parent().unwrap().join(format!("../examples/stub-avatar-worker{exe}"));
+        // (in the profile's folder, which is further up from this test's program since Cargo 1.101 than before it)
+        let name = format!("examples/stub-avatar-worker{exe}");
+        let stub = std::env::current_exe().unwrap().ancestors().map(|dir| dir.join(&name)).find(|p| p.is_file()).unwrap_or_else(|| name.into());
         let worker = dir.join(format!("oaiy-avatar-worker{exe}"));
         std::fs::copy(&stub, &worker).unwrap_or_else(|e| panic!("{} (a full `cargo test` builds it, one test by name does not): {e}", stub.display()));
 

@@ -79,7 +79,7 @@ pub fn routes_json() -> Value {
 }
 
 /// Where the tests write it: `$OAIY_ACCESS_OUT`, else `$CARGO_TARGET_DIR/access`, else `access` beside
-/// the profile folder of the running test binary (`target/access`). Never inside the source tree.
+/// the profile folder of the running test binary (`target/access`), by the tag Cargo leaves at the top of its folder. Never inside the source tree.
 pub fn output_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("OAIY_ACCESS_OUT") {
         return dir.into();
@@ -87,10 +87,10 @@ pub fn output_dir() -> PathBuf {
     if let Some(target) = std::env::var_os("CARGO_TARGET_DIR") {
         return PathBuf::from(target).join("access");
     }
-    // <target>/<profile>/deps/<test binary>
+    // <target>/<profile>/deps/<test binary>, or from Cargo 1.101 <target>/<profile>/build/<package>/<hash>/out/<test binary>
     std::env::current_exe()
         .ok()
-        .and_then(|exe| exe.ancestors().nth(3).map(|target| target.join("access")))
+        .and_then(|exe| exe.ancestors().find(|dir| dir.join("CACHEDIR.TAG").is_file()).map(|target| target.join("access")))
         .unwrap_or_else(|| std::env::temp_dir().join("oaiy-access"))
 }
 

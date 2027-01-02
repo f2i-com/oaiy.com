@@ -1008,6 +1008,7 @@
       "web-browser": "logs-and-caches",
       "web-chrome.key": "web-chrome-code",
       "chrome-extension": "logs-and-caches",
+      "CACHEDIR.TAG": "not-a-store: what Cargo leaves at the top of its build folder, looked for when the routes are written out by a test (auth/export.rs)",
       "extension/manifest.json": "not-a-store: the extension for the person's Chrome, built into the program (web/chrome.rs)",
       "icons": "not-a-store: the extension's pictures, a folder in chrome-extension (web/chrome.rs)",
       "web-search.key": "web-search-key",

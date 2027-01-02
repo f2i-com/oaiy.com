@@ -205,10 +205,10 @@ Two of those scripts print text worth sending on:
 
 `sh tools/mac/build.sh --media` also builds the worker for pictures, video and speech
 (`oaiy-media`, which the app carries: `mac-build.yml` builds it with the app). It sizes its memory from readings a Mac
-does not give (`nvidia-smi`, Vulkan's heap budget): expect work there. It needs a recent
-Rust: Rust 1.92 refuses the NEON half-float types its tensor library (Candle) uses on
-Apple silicon as unstable (`stdarch_neon_f16`), and the Rust of September 2026 accepts
-them. If the build stops on that name, `rustup update`.
+does not give (`nvidia-smi`, Vulkan's heap budget): expect work there. It needs Rust 1.94
+at least, on any computer, for its tensor library (Candle). On Apple silicon that library
+also uses NEON half-float types, which Rust 1.92 refused as unstable (`stdarch_neon_f16`)
+and the Rust of September 2026 accepts. If the build stops on either, `rustup update`.
 
 **The desktop app** (the window with the Agent, the flows and the plugins) comes as a disk
 image ([above](#the-app-from-a-disk-image)), with nothing to build. To build it on the Mac

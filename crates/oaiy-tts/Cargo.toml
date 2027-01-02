@@ -2,13 +2,15 @@
 name = "oaiy-tts"
 version = "0.1.0"
 edition = "2021"
+# (candle-core 0.11.1, whose zip is past its advisories, does not build with 1.92)
+rust-version = "1.94"
 license = "Apache-2.0"
 description = "OAIY's realtime text to speech: Qwen3-TTS (12 Hz) on the GPU, streaming, in a voice cloned from a short clip"
 
 [dependencies]
 oaiy-engine = { path = "../oaiy-engine" }
-candle-core = "0.11.0"
-candle-nn = "0.11.0"
+candle-core = "0.11.1"
+candle-nn = "0.11.1"
 tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
 
 [features]

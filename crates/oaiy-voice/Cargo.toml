@@ -2,13 +2,15 @@
 name = "oaiy-voice"
 version = "0.1.0"
 edition = "2021"
+# (candle-core 0.11.1, whose zip is past its advisories, does not build with 1.92)
+rust-version = "1.94"
 license = "Apache-2.0"
 description = "OAIY's resident speech server: Parakeet speech-to-text and Qwen3-TTS text-to-speech on Candle, GPU first"
 
 [dependencies]
 oaiy-engine = { path = "../oaiy-engine" }
-candle-core = "0.11.0"
-candle-nn = "0.11.0"
+candle-core = "0.11.1"
+candle-nn = "0.11.1"
 half = "2"
 # Text to speech: Qwen3-TTS, streaming, in a voice from a clip. Its engine on a GPU is oaiy-media's, on WebGPU
 # (tts::realtime: the talker and the codec's decoder there); oaiy-tts has the voices, the audio and the CPU's encoders.
@@ -20,4 +22,4 @@ default = []
 
 # On a Mac, Candle's matrix products through Apple's Accelerate (the CPU's matrix units): speech to text runs there.
 [target.'cfg(target_os = "macos")'.dependencies]
-candle-core = { version = "0.11.0", features = ["accelerate"] }
+candle-core = { version = "0.11.1", features = ["accelerate"] }

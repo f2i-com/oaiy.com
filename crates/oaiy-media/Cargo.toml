@@ -2,6 +2,8 @@
 name = "oaiy-media"
 version = "0.1.0"
 edition = "2021"
+# (candle-core 0.11.1, whose zip is past its advisories, does not build with 1.92)
+rust-version = "1.94"
 license = "Apache-2.0"
 description = "Native Rust Qwen Image and LTX video inference worker for OAIY"
 
@@ -10,8 +12,8 @@ oaiy-engine = { path = "../oaiy-engine" }
 oaiy-image = { path = "../oaiy-image" }
 # Qwen3-TTS's layers, codec and voice encoders (shared with the realtime engine).
 oaiy-tts = { path = "../oaiy-tts" }
-candle-core = "0.11.0"
-candle-nn = "0.11.0"
+candle-core = "0.11.1"
+candle-nn = "0.11.1"
 regex = "1"
 half = "2"
 tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
