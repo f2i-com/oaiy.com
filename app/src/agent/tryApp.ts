@@ -303,6 +303,47 @@ async function sift(preview: PreviewHost, app: PreviewTarget, empty: string, ful
   return { did, wrong };
 }
 
+const EDITS = /^\W*(?:edit|change|rename|modify)\b|^[✎✏🖉]/iu;
+const SAVES = /^\W*(?:save|update|done|ok|apply|confirm|change)\b|^[✓✔]/iu;
+/** What a name is changed to, which none of those that are put in is called. */
+const CHANGED = 'Walnut';
+
+/**
+ * The Edit of a row: pressed, the name changed, and saved. Ajax made a place to change a note, with a Save that nothing
+ * listened to, and said that it had seen it work. Gives the name that was changed, where that came right.
+ */
+async function change(preview: PreviewHost, app: PreviewTarget, full: string, names: string[], button: string | null, signal?: AbortSignal): Promise<Pick<Trial, 'did' | 'wrong'> & { changed?: string; page?: string }> {
+  const buttons = (page: string) => page.split('\n').filter((line) => !isDisabled(line)).map(buttonOn).filter((b) => !!b);
+  const edit = buttons(full).find((b) => EDITS.test(b.text));
+  const did: string[] = [];
+  if (!edit || names.length < 2 || names.some((name) => !has(full, name))) return { did, wrong: [] };
+  const open = await preview.act(app, [{ click: edit.click }], signal);
+  if (open.error) return { did, wrong: [] };
+  did.push(`pressed "${edit.click}"`);
+  const raised = raisedIn(open);
+  if (raised) return { did, wrong: [`Pressing "${edit.click}" raised an error: ${raised}`] };
+  if (open.page === full) return { did, wrong: [`"${edit.click}" was pressed, and nothing on the page changed.`] };
+  // (the field that has the name in it now; of two with one label, the how manieth it is)
+  const field = (line: string) => /^\[(?:text|search) (?:input|area) "([^"]+)" = "([^"]*)"\]$/.exec(line);
+  const fields = open.page.split('\n').map(field).filter((m) => !!m);
+  const held = fields.find((m) => names.includes(m[2]!));
+  if (!held) return { did, wrong: [] };
+  const name = held[2]!;
+  const had = buttons(full).map((b) => b.click);
+  const save = buttons(open.page).find((b) => SAVES.test(b.text) && !had.includes(b.click)) ?? buttons(open.page).find((b) => SAVES.test(b.text)) ?? buttons(open.page).find((b) => b.click === button);
+  const press: PreviewAction = save ? { click: save.click } : { key: 'Enter' };
+  const nth = fields.filter((m) => m[1] === held[1]).indexOf(held) + 1;
+  const report = await preview.act(app, [{ fill: held[1]!, value: CHANGED, ...(nth > 1 ? { nth } : {}) }, press], signal);
+  if (report.error) return { did, wrong: [] };
+  did.push(`changed "${name}" to "${CHANGED}" in "${held[1]}", and pressed ${save ? `"${save.click}"` : 'Enter'}`);
+  const broke = raisedIn(report);
+  const shown = report.page.split('\n').filter((line) => !isField(line)).join('\n');
+  const wrong = broke ? [`Saving what was changed with "${edit.click}" raised an error: ${broke}`]
+    : !has(shown, CHANGED) ? [`"${edit.click}" was pressed on "${name}", "${CHANGED}" put in "${held[1]}", and ${save ? `"${save.click}"` : 'Enter'} pressed: "${CHANGED}" is not in the list. What saves the change has to change that entry, keep it, and draw the list again.`]
+      : has(shown, name) ? [`"${name}" was changed to "${CHANGED}" with "${edit.click}", and both are on the page now: the entry itself has to be changed, not another one added.`] : [];
+  return { did, wrong, ...(wrong.length ? {} : { changed: name, page: report.page }) };
+}
+
 /** The name on the row of the first Delete, where every row has one name and then its Delete; null where that is not so. */
 function rowOfFirst(page: string, names: string[]): string | null {
   return rowNames(page, names)?.[0] ?? null;
@@ -400,10 +441,19 @@ async function useApp(preview: PreviewHost, app: PreviewTarget, saves: boolean, 
     wrong.push(...sifted.wrong);
     if (wrong.length) return { did, wrong, page: full };
   }
-
+  const first = names[0];
   let now = full;
+  if (!wrong.length) {
+    const edited = await change(preview, app, full, names, form.button, signal);
+    did.push(...edited.did);
+    wrong.push(...edited.wrong);
+    if (wrong.length) return { did, wrong, page: full };
+    if (edited.changed) names[names.indexOf(edited.changed)] = CHANGED;
+    if (edited.page) now = edited.page;
+  }
+
   let afterTick: Trial['ticked'];
-  const box = /^\[ \] (?:checkbox|switch) "([^"]+)"/m.exec(full.split('\n').filter((line) => !empty.includes(line)).join('\n'))?.[1];
+  const box = /^\[ \] (?:checkbox|switch) "([^"]+)"/m.exec(now.split('\n').filter((line) => !empty.includes(line)).join('\n'))?.[1];
   if (box) {
     const report = await preview.act(app, [{ click: box }], signal);
     if (!report.error) {
@@ -471,8 +521,8 @@ async function useApp(preview: PreviewHost, app: PreviewTarget, saves: boolean, 
   let twice: Trial['twice'];
   const name = names.filter((n) => has(now, n)).at(-1);
   const words = form.fields.filter((f) => !/^(?:number|range|date|time|month)$/.test(f.kind));
-  if (!wrong.length && name && name !== names[0] && words.length === 1 && form.fields.some((f) => f.kind === 'number')) {
-    const put = (entries[0] as ReadonlyArray<Record<string, unknown>>).map((a) => (a.value === names[0] ? { ...a, value: name } : a)) as PreviewAction[];
+  if (!wrong.length && name && name !== first && words.length === 1 && form.fields.some((f) => f.kind === 'number')) {
+    const put = (entries[0] as ReadonlyArray<Record<string, unknown>>).map((a) => (a.value === first ? { ...a, value: name } : a)) as PreviewAction[];
     const report = await preview.act(app, [...put, press], signal);
     if (!report.error && answerOn(report.page, put) !== answerOn(now, put)) twice = { what: inWords(put), page: report.page };
   }

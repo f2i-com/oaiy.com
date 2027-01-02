@@ -282,3 +282,34 @@ describe('OAIY adding up', () => {
     expect(((await tryApp(counts((sum, n) => Number(sum) + Number(n)), 'apps/g', false)) as Trial).wrong.join()).not.toContain('joined');
   });
 });
+
+describe('OAIY changing an entry with its Edit', () => {
+  const app = (is: 'works' | 'deaf' | 'adds' | 'nothing' | 'forgets' | 'dead' = 'works') => {
+    let rows: string[] = [];
+    let saved: string[] = [];
+    let at = -1;
+    const page = () => ['[text input "Title" = ""]', '[button "Save"]', ...(at >= 0 ? [`[text input "Title" = "${rows[at]!}"]`, '[button "Save"]'] : []), ...rows.flatMap((r) => [r, '[button "Edit"]', '[button "Delete"]'])].join('\n');
+    return { forget() { saved = []; }, check: async () => { rows = [...saved]; at = -1; return { ok: true, errors: [], at: 0 }; }, inspect: async () => ({ page: page(), problems: [] }),
+      act: async (_: unknown, actions: Array<Record<string, string>>) => {
+        const fill = actions.find((a) => a.fill);
+        const click = actions.at(-1)!.click;
+        if (click === 'Edit' && is !== 'dead') at = 0;
+        else if (click === 'Delete') rows = rows.filter((_r, i) => i !== Number(actions[0]!.nth ?? 1) - 1);
+        else if (fill && Number(fill.nth) === 2) { if (is === 'adds') rows.push(fill.value!); else if (is !== 'deaf') rows[at] = fill.value!; if (is !== 'deaf') at = -1; } else if (fill) rows.push(fill.value!);
+        if (!(is === 'forgets' && Number(fill?.nth) === 2)) saved = [...rows];
+        return { page: page(), problems: [], done: [] };
+      } } as unknown as PreviewHost;
+  };
+  const trial = async (is?: Parameters<typeof app>[0]) => (await tryApp(app(is), 'apps/notes', true)) as Trial;
+  it('sees it changed, and there when the app starts again', async () => {
+    const good = await trial();
+    expect(good.wrong).toEqual([]);
+    expect(good.did).toContain('changed "Maple" to "Walnut" in "Title", and pressed "Save"');
+  });
+  it('tells of a Save nothing listens to, of one that adds another, and of an Edit that does nothing', async () => {
+    expect((await trial('deaf')).wrong.join()).toContain('"Walnut" is not in the list');
+    expect((await trial('adds')).wrong.join()).toContain('both are on the page now');
+    expect((await trial('dead')).wrong.join()).toBe('"Edit" was pressed, and nothing on the page changed.');
+    expect((await trial('forgets')).wrong.join()).toContain('Started again, it no longer has "Walnut"');
+  });
+});

@@ -452,6 +452,20 @@ for (const option of list.children) option.addEventListener('click', () => { if 
     expect(trial.wrong?.length === 0 && trial.did[0] === 'put in Kilometres: 60, and pressed "Convert"' && trial.page.includes('[number input "Miles" = "56"] (read-only)'), JSON.stringify(trial));
   });
 
+  await check('OAIY changes an entry with its Edit, and uses the search, when it tries an app', async () => {
+    const js = (saves) => `let notes = JSON.parse(localStorage.getItem('n') ?? '[]'); const at = (id) => document.getElementById(id); let held = null;
+const show = () => { localStorage.setItem('n', JSON.stringify(notes)); at('list').replaceChildren(...notes.filter((n) => n.title.includes(at('find').value)).map((n) => { const li = document.createElement('li'); li.append(n.title); for (const [t, f] of [['Edit', () => { held = n; at('change').hidden = false; at('changed').value = n.title; }], ['Delete', () => { notes = notes.filter((x) => x !== n); show(); }]]) { const b = document.createElement('button'); b.textContent = t; b.onclick = f; li.append(' ', b); } return li; })); };
+at('new').onsubmit = (e) => { e.preventDefault(); notes.push({ title: at('title').value }); e.target.reset(); show(); };
+at('find').oninput = show;${saves ? " at('ok').onclick = () => { held.title = at('changed').value; at('change').hidden = true; show(); };" : ''} show();`;
+    const page = html('<form id="new"><label>Title <input id="title" required></label><button>Save</button></form><div id="change" hidden><label>Title <input id="changed"></label><button id="ok">Save</button></div><label>Search <input id="find"></label><ul id="list"></ul><script type="module" src="./app.js"></script>');
+    await app('edits', { 'index.html': page, 'app.js': js(true) });
+    const good = await tried('edits');
+    expect(good.wrong?.length === 0 && good.did.some((d) => d.includes('to "Walnut"')) && good.did.some((d) => d.includes('into "Search"')), JSON.stringify(good));
+    await app('deaf', { 'index.html': page, 'app.js': js(false) });
+    const deaf = await tried('deaf');
+    expect(deaf.wrong?.join().includes('"Walnut" is not in the list'), JSON.stringify(deaf));
+  });
+
   await check('a box that is drawn again without its tick is said to be, and one that keeps it is not', async () => {
     const rows = (tick) => `const rows = [{ n: 'Ann' }, { n: 'Bob' }]; const list = document.getElementById('list'); const show = () => { list.innerHTML = rows.map((r) => \`<li><label><input type="checkbox" data-n="\${r.n}"${tick}> \${r.n}</label></li>\`).join('') + rows.filter((r) => r.on).length; }; list.addEventListener('change', (e) => { const r = rows.find((x) => x.n === e.target.dataset.n); r.on = !r.on; show(); }); show();`;
     for (const [root, tick, forgets] of [['boxes', '', true], ['ticks', " \${r.on ? 'checked' : ''}", false]]) {
