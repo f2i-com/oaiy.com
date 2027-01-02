@@ -11,7 +11,7 @@ interface Faults {
   forgetsDeletes?: boolean;
   deletes?: 'first' | 'nothing' | 'all' | 'asks' | 'last';
   adds?: 'nothing' | 'last' | 'nameless';
-  ticks?: false;
+  ticks?: false | 'unseen';
   max?: number;
   raises?: string;
 }
@@ -23,8 +23,8 @@ function listApp(faults: Faults = {}) {
   const calls: string[] = [];
   let asking = false;
   const page = () => [...(asking ? ['Delete Maple?', '[button "Yes"]'] : []), '# Runs', 'Name', '[text input "Name" = ""]', 'Distance', '[number input "Distance" = ""]', '[button "Add"]',
-    ...rows.flatMap((r) => [`[${r.done ? 'x' : ' '}] checkbox "${faults.adds === 'nameless' ? '' : r.name}"`, ...(faults.adds === 'nameless' ? [`${r.km} km`] : [`${r.name} (${r.km} km)`]), '[button "Delete"]']),
-    `In all: ${rows.reduce((n, r) => n + r.km, 0)} km`].join('\n');
+    ...rows.flatMap((r) => [`[${r.done && faults.ticks !== 'unseen' ? 'x' : ' '}] checkbox "${faults.adds === 'nameless' ? '' : r.name}"`, ...(faults.adds === 'nameless' ? [`${r.km} km`] : [`${r.name} (${r.km} km)`]), '[button "Delete"]']),
+    ...(faults.ticks === 'unseen' ? [`${rows.filter((r) => r.done).length} done`] : []), `In all: ${rows.reduce((n, r) => n + r.km, 0)} km`].join('\n');
   const report = (done: string[] = [], error?: string): PageReport => ({ ok: true, page: page(), done, problems: faults.raises && done.length ? [{ level: 'error', message: faults.raises, at: 1 }] : [], ...(error ? { error } : {}) }) as unknown as PageReport;
   const keep = () => { if (!faults.forgets) saved = structuredClone(rows); };
   const preview = {
@@ -128,6 +128,7 @@ describe('OAIY using an app its maker calls done', () => {
     expect(await wrong({ adds: 'nothing' })).toContain('nothing on the page shows that anything was put in');
     expect(await wrong({ adds: 'nameless' })).toContain('"Maple" was put in, and shows nowhere on the page.');
     expect(await wrong({ ticks: false })).toBe('"Maple" was clicked to tick it, and is not ticked.');
+    expect(await wrong({ ticks: 'unseen' })).toContain('The page changed, and the box is drawn again without its tick');
     expect(await wrong({ raises: 'total is not defined' })).toContain('Pressing "Add" raised an error: total is not defined');
   });
 

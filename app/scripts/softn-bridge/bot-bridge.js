@@ -727,12 +727,23 @@
       const el = find(action.click, `${CONTROL}, ${COMBOBOX}, label, [onclick], [tabindex]`, action.nth, true, lastUsed?.matches?.(`${KEEPS_TEXT}, select`) ? lastUsed : null);
       lastUsed = el;
       el.scrollIntoView?.({ block: 'center' });
+      const boxes = () => [...pageRoot().querySelectorAll('input[type="checkbox"]')];
+      const box = el.tagName === 'LABEL' ? el.control : el;
+      const place = times === 1 && box?.type === 'checkbox' ? boxes().indexOf(box) : -1;
+      const [was, many] = [place >= 0 && box.checked, place >= 0 && boxes().length];
       for (let i = 0; i < times; i++) {
         if (i) await moment();
         await leaveField(el);
         press(el);
       }
-      return `clicked ${describeControl(el) || `"${action.click}"`}${again}`;
+      // (a list drawn again from what is kept, with a box that is not: it counted, and looked as if it had not)
+      let forgot = '';
+      if (place >= 0) {
+        await moment();
+        const now = boxes();
+        if (!box.isConnected && now.length === many && now[place].checked === was) forgot = ` (the page drew that box again ${was ? 'still ticked' : 'without its tick'}: it has to be drawn from what is kept of its entry, checked where that is)`;
+      }
+      return `clicked ${describeControl(el) || `"${action.click}"`}${again}${forgot}`;
     }
     const FIELDS = 'input, textarea, [contenteditable="true"]';
     const LISTS = `select, ${COMBOBOX}`;

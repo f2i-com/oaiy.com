@@ -452,6 +452,16 @@ for (const option of list.children) option.addEventListener('click', () => { if 
     expect(trial.wrong?.length === 0 && trial.did[0] === 'put in Kilometres: 60, and pressed "Convert"' && trial.page.includes('[number input "Miles" = "56"] (read-only)'), JSON.stringify(trial));
   });
 
+  await check('a box that is drawn again without its tick is said to be, and one that keeps it is not', async () => {
+    const rows = (tick) => `const rows = [{ n: 'Ann' }, { n: 'Bob' }]; const list = document.getElementById('list'); const show = () => { list.innerHTML = rows.map((r) => \`<li><label><input type="checkbox" data-n="\${r.n}"${tick}> \${r.n}</label></li>\`).join('') + rows.filter((r) => r.on).length; }; list.addEventListener('change', (e) => { const r = rows.find((x) => x.n === e.target.dataset.n); r.on = !r.on; show(); }); show();`;
+    for (const [root, tick, forgets] of [['boxes', '', true], ['ticks', " \${r.on ? 'checked' : ''}", false]]) {
+      await app(root, { 'index.html': html('<ul id="list"></ul><script type="module" src="./app.js"></script>'), 'app.js': rows(tick) });
+      const said = (await tool('softn_interact', { app: root, actions: [{ click: 'Bob' }] })).content;
+      expect(said.includes('drew that box again without its tick') === forgets && said.includes('checkbox "Bob"'), said);
+      expect((await tool('softn_check', { app: root })).content.includes('box to tick in each row') === forgets, tick);
+    }
+  });
+
   await check('of two buttons with one name, the one beside the field that was just filled is clicked', async () => {
     await app('two', {
       'index.html': html('<form id="a"><label>Kilometres <input id="km" type="number" required></label><button>Convert</button></form><form id="b"><label>Miles <input id="mi" type="number" required></label><button>Convert</button></form><ul><li><input aria-label="Points"><button class="give">Give</button></li><li><input aria-label="Bonus"><button class="give">Give</button></li></ul><p id="out"></p><script type="module" src="./app.js"></script>'),

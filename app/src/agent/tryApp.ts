@@ -410,6 +410,8 @@ async function useApp(preview: PreviewHost, app: PreviewTarget, saves: boolean, 
       did.push(`ticked "${box}"`);
       // (one that puts what is ticked out of sight has done as it should)
       if (report.page === now) wrong.push(`"${box}" was clicked to tick it, and is not ticked.`);
+      // (it counted, and the box was drawn again empty: a person cannot see who is ticked)
+      else if (ticked(report.page) <= ticked(now) && report.page.split('\n').filter((line) => /^\[ \] (?:checkbox|switch) /.test(line)).length >= now.split('\n').filter((line) => /^\[ \] (?:checkbox|switch) /.test(line)).length) wrong.push(`"${box}" was clicked to tick it. The page changed, and the box is drawn again without its tick: draw it from what is kept of its entry (<input type="checkbox" \${row.done ? 'checked' : ''}>, or box.checked = row.done).`);
       else afterTick = { what: box, page: report.page };
       now = report.page;
     }

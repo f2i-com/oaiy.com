@@ -373,3 +373,17 @@ describe('a script that cannot be read', () => {
     expect(at(`${js}}\n`)).toContain('The "}" in line 6 closes nothing');
   });
 });
+
+describe('a box to tick in each row', () => {
+  const said = (js: string) => scriptHabits(js).filter((h) => /box to tick/.test(h.message)).map((h) => `${h.line}: ${h.message}`);
+  const row = (more = '') => `const show = () => {\n  list.innerHTML = guests.map((g) => \`<li>\${g.name} <label><input type="checkbox" data-name="\${g.name}"\${''}${more}> Coming</label></li>\`).join('');\n};\nlist.onclick = (e) => { const g = find(e); g.coming = !g.coming; show(); };`.replace("${''}", '');
+  it('is missed its tick where the template never gives it one', () => {
+    expect(said(row())[0]).toContain("2: this draws a box to tick in each row");
+    expect(said(row())[0]).toContain("${row.coming ? 'checked' : ''}");
+  });
+  it('and not where it does, or where a script sets it, or where it stands in the page once', () => {
+    expect(said(row(" ${g.coming ? 'checked' : ''}"))).toEqual([]);
+    expect(said(`${row()}\nfor (const box of boxes) box.checked = true;`)).toEqual([]);
+    expect(said('root.innerHTML = `<label><input type="checkbox" id="dark"> Dark</label>`;\nstate.dark = !state.dark;')).toEqual([]);
+  });
+});

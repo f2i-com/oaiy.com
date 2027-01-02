@@ -168,7 +168,7 @@ export function scriptHabits(source: string, runtimeVue = false, given: readonly
     find(/(?<![.\w$])template\s*:\s*["'`]/, (m) =>
       /^\s*</.test(source.slice(m.index + m[0].length, m.index + m[0].length + 200)) ? "this app's Vue has no template compiler: a component with a `template` shows nothing. Return h(…) from setup() instead." : null);
   find(/\b(?:const|let|var)\s*\{[^{}=]*\}\s*=\s*new\s+FormData\(/, () => 'the fields of a FormData cannot be taken out by name like this: each of them is undefined. Write = Object.fromEntries(new FormData(…)).');
-  for (const { line, message } of [...placeInAnother(code, source), ...neverBeaten(code, source), ...joinedNumbers(code, source)]) if (!out.some((h) => h.message === message)) out.push({ line, message });
+  for (const { line, message } of [...placeInAnother(code, source), ...neverBeaten(code, source), ...joinedNumbers(code, source), ...neverTicked(code, source)]) if (!out.some((h) => h.message === message)) out.push({ line, message });
   // (`const rows = db.all(…)` is a promise: the sandbox then says "undefined is not a function" of rows.forEach, and names neither)
   const handles = /\bfrom\s*["'`]softn:sqlite["'`]/.test(source) ? [...code.matchAll(/([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?[\w$]+\.open\(/g)].map((m) => m[1]) : [];
   for (const db of new Set(handles)) {
@@ -223,6 +223,24 @@ function placeInAnother(code: string, source: string): Habit[] {
     if (w) say((m[1] ?? m[2])!, 'that list', w[1]!, w[2]!, end + w[0].length);
   }
   return out;
+}
+
+/**
+ * A box to tick in each row of a list that is drawn from a template, with nothing that says whether it is ticked: once
+ * the list is drawn again, all are empty. Ajax counted who was ticked, saw empty boxes, and looked for the fault in the
+ * clicks until the run was stopped.
+ */
+function neverTicked(code: string, source: string): Habit[] {
+  if (/\.checked\s*=(?!=)|\bsetAttribute\(|\bchecked\s*:/.test(code) || /:checked\b/.test(source)) return [];
+  for (const m of source.matchAll(/<input\b(?:[^<>`]|\$\{[^`]*?\})*?\btype\s*=\s*\\?["']?checkbox\b(?:\$\{[^`]*?\}|[^<>`$]|\$(?!\{))*>/gi)) {
+    if (/\bchecked\b/i.test(m[0]) || /\bchecked\b/i.test(source.slice(source.lastIndexOf('`', m.index), m.index))) continue;
+    // (in the template of a row, whose entry a click changes: not a box that stands in the page once)
+    if (!/\.map\(\s*(?:\([^)]*\)|[\w$]+)\s*=>[^;]{0,200}$/.test(source.slice(Math.max(0, m.index - 600), m.index).split('`').slice(0, -1).join(' ')) || !/\b(?:\w+)\.\w+\s*=\s*(?:![\w$.]|[\w$.]*\.checked\b)|\b\w+\s*:\s*(?:![\w$.]|[\w$.]*\.checked\b)/.test(code)) continue;
+    const kept = /\.\s*(\w+)\s*=\s*(?:![\w$.]|[\w$.]*\.checked\b)|\b(\w+)\s*:\s*(?:![\w$.]|[\w$.]*\.checked\b)/.exec(code);
+    const field = kept?.[1] ?? kept?.[2] ?? 'done';
+    return [{ line: lineOf(source, m.index), message: `this draws a box to tick in each row, and nothing in it says whether it is ticked: drawn again, every box is empty. Write <input type="checkbox" \${row.${field} ? 'checked' : ''} …>, with the name the entry has here in place of row.` }];
+  }
+  return [];
 }
 
 /**
