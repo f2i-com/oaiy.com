@@ -14,7 +14,7 @@ import { VfsError, normalizePath, parentOf, type Vfs } from '../vfs/vfs';
 import type { FrameReview, ToolCall, ToolResult, ToolSpec, Turn, VideoReview } from './protocol';
 import { appFiles, appHolding, appLabel, checkProject, describeApp, findApps, formatFindings, guideFor, importSoftn, isWebApp, logicSyntax, readManifest, resolveApp, softnAppOf } from '../softn/softn';
 import { faultIsAt, sqlClock } from '../softn/webHabits';
-import { previewActions } from './previewActions';
+import { previewActions, shorterWaits, WATCHED_AT_MOST } from './previewActions';
 import type { AppUse } from './appUse';
 import { VIEWPORTS, targetLabel, type PageReport, type PreviewAction, type PreviewResult, type PreviewTarget, type ModelView, type Problem, type Shot, type Viewport, type ViewportInfo } from '../preview/preview';
 import { findPages, resolvePage } from '../preview/page';
@@ -317,6 +317,8 @@ export interface ToolContext {
   webSight?: WebSight;
   /** What came of using the apps and pages in the preview, in this run. */
   appUse?: AppUse;
+  /** How long each app was watched (ms) as its files are now. */
+  watched?: Map<string, { files: string; ms: number }>;
 }
 
 /** Put the active default model first while preserving the relative order of the rest. */
@@ -2524,12 +2526,22 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       if (!target.ok) throw new Error(target.reason);
       if (!ctx.preview) throw new Error('there is no live preview in this session');
       const app: PreviewTarget = { kind: 'app', root: target.root };
-      const actions = call.name === 'softn_inspect' ? null : previewActions(input, 'softn_inspect');
+      let actions = call.name === 'softn_inspect' ? null : previewActions(input, 'softn_inspect');
+      let watched: string | null = null;
+      if (actions?.some((a) => 'wait' in a)) {
+        const files = appFiles(vfs, target.root).map(([path]) => `${path}:${vfs.version(target.root ? `/${target.root}/${path}` : `/${path}`)}`).join();
+        const all = ctx.watched ?? new Map();
+        const before = all.get(target.root);
+        const shorter = shorterWaits(actions, before?.files === files ? before.ms : 0);
+        actions = shorter.actions;
+        all.set(target.root, { files, ms: shorter.waited });
+        if (shorter.cut) watched = `OAIY waited no longer: this app has been watched for ${WATCHED_AT_MOST / 1000} seconds as it is now, and a countdown takes as long as it says. Do not wait for its end. To see that, put a short time into its field (0.05 minutes) and start it anew; where there is no such field, go by the code. Otherwise finish.`;
+      }
       const report = actions ? await ctx.preview.act(app, actions, ctx.signal) : await ctx.preview.inspect(app, ctx.signal);
       // (text that was meant as a button: in classic SoftN that is most often a handler on a component that takes none)
       if (report.error && !isWebApp(vfs, target.root) && /nothing takes a click there/.test(report.error)) report.error += ' In a SoftN app only some components take @click (Button, Box, Card, …); softn_check names a handler that is ignored.';
       const at = faultsOf(vfs, target.root);
-      return pageReport(`App: ${appLabel(target.root)}`, { ...report, problems: report.problems.map((p) => (p.level === 'error' ? { ...p, message: at(p.message) } : p)) }, actions && ctx.appUse?.used(appLabel(target.root), actions, report));
+      return pageReport(`App: ${appLabel(target.root)}`, { ...report, problems: report.problems.map((p) => (p.level === 'error' ? { ...p, message: at(p.message) } : p)) }, [watched, actions && ctx.appUse?.used(appLabel(target.root), actions, report)].filter(Boolean).join('\n'));
     }
     case 'sqlite_list_databases': {
       const target = resolveApp(vfs, input.app);

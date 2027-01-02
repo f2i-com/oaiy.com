@@ -154,3 +154,21 @@ describe('the name an app keeps things under', () => {
     expect(keysGone(was, app("const KEY = 'chores';\nlet all = JSON.parse(localStorage.getItem(KEY) ?? localStorage.getItem('habits') ?? '[]');\nlocalStorage.setItem(\"theme\", 'dark');"))).toEqual([]);
   });
 });
+
+describe('watching an app', () => {
+  it('is cut short after twenty seconds, until the app is changed', async () => {
+    const vfs = new Vfs();
+    vfs.writeFile('/apps/t/manifest.json', '{"name":"T","engine":2,"version":"1.0.0","main":"index.html"}', { parents: true });
+    vfs.writeFile('/apps/t/index.html', '<button>Start</button>');
+    const done: unknown[] = [];
+    const preview = { act: async (_: unknown, actions: unknown[]) => { done.push(actions); return { ok: true, page: '09:42', problems: [], done: ['waited'] }; } };
+    const ctx = { vfs, gate: new NetGate(), reads: new Map(), shell: { cwd: '/', env: {} }, preview, watched: new Map() } as never;
+    const use = async (...actions: unknown[]) => (await runTool({ id: 'c', name: 'softn_interact', input: { app: 'apps/t', actions } }, ctx)).content;
+    expect(await use({ click: 'Start' }, { wait: 3000 })).not.toContain('OAIY waited no longer');
+    expect(await use(...Array.from({ length: 5 }, () => ({ wait: 4000 })))).toContain('OAIY waited no longer');
+    expect(await use({ wait: 5000 })).toContain('09:42');
+    expect(done).toEqual([[{ click: 'Start' }, { wait: 3000 }], [{ wait: 4000 }, { wait: 4000 }, { wait: 4000 }, { wait: 4000 }, { wait: 1000 }], [{ wait: 100 }]]);
+    vfs.writeFile('/apps/t/index.html', '<button>Begin</button>');
+    expect(await use({ wait: 5000 })).not.toContain('OAIY waited no longer');
+  });
+});

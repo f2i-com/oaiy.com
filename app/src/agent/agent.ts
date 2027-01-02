@@ -5020,6 +5020,7 @@ ${personInstructionsText(own)}` : ''}`;
       this.appsAsTheyWere = new Map([...this.appsBefore].filter(Boolean).map((root) => [root, asItIs(this.options.vfs, root)]));
       this.usedAnApp = this.askedToUse = this.askedOfExample = this.askedOfStyles = false;
       this.toolContext.appUse = new AppUse();
+      this.toolContext.watched = new Map();
       this.trials.clear();
       this.started.clear();
       this.begunAgain.clear();

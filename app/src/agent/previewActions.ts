@@ -32,6 +32,27 @@ export function previewActionsLine(input: Record<string, unknown>): string {
   return actions.map((a) => Object.entries(a).filter(([k, v]) => k !== 'nth' && v !== undefined && (k !== 'text' || !('value' in a))).map(([k, v]) => (k === 'value' ? word(v) : `${k} ${word(v)}`)).join(' ')).join(', ');
 }
 
+/** How long an app is watched, in all, before it is changed again. */
+export const WATCHED_AT_MOST = 20_000;
+
+/**
+ * The waits of `actions` cut to what is left of `WATCHED_AT_MOST` after `waited`. A countdown of ten minutes takes ten
+ * minutes to end: Ajax had made one that worked, and watched it until the run's time was up.
+ */
+export function shorterWaits(actions: PreviewAction[], waited: number): { actions: PreviewAction[]; waited: number; cut: boolean } {
+  let left = Math.max(0, WATCHED_AT_MOST - waited);
+  let cut = false;
+  const out = actions.flatMap((action): PreviewAction[] => {
+    if (!('wait' in action)) return [action];
+    const wait = Math.min(action.wait, left);
+    if (wait < action.wait) cut = true;
+    left -= wait;
+    return wait > 0 ? [{ wait }] : [];
+  });
+  // (what it says now is still looked at)
+  return { actions: out.length ? out : [{ wait: 100 }], waited: WATCHED_AT_MOST - left, cut };
+}
+
 const PREVIEW_DOES = ['click', 'fill', 'select', 'key', 'wait'];
 /** What models call the control an action is on. */
 const PREVIEW_ON = ['target', 'selector', 'control', 'element', 'label', 'name', 'placeholder', 'button', 'field', 'id'];
