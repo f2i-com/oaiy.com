@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Kept list</title>
+    <link rel="icon" href="./icon.svg" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main>
+      <h1>Kept list</h1>
+      <p class="about">Add what you want to keep. It is still here the next time you open this.</p>
+
+      <!-- What a row holds: one field for each thing, each with a name of its own. -->
+      <form id="new">
+        <label>Name <input name="name" required /></label>
+        <label>How many <input name="count" type="number" min="1" value="1" required /></label>
+        <button>Add</button>
+      </form>
+
+      <ul id="rows"></ul>
+      <p id="empty">Nothing here yet.</p>
+      <ul id="summary"></ul>
+    </main>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

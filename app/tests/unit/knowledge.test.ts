@@ -12,7 +12,9 @@ const call = async (c: ReturnType<typeof ctx>, name: string, input: Record<strin
 describe('the SoftN reference harness', () => {
   it('finds framework recipes and installs each documented editable starter', async () => {
     for (const [slug, heading, code] of [
-      ['vanilla-js', 'Vanilla JavaScript', 'document.createElement'],
+      ['vanilla-js', 'Vanilla JavaScript', 'localStorage.setItem'],
+      ['kept-list', 'Small apps', 'keptList({'],
+      ['calculator', 'Small apps', 'calculator({'],
       ['react', 'React', 'React.createElement'],
       ['vue', 'Vue', 'createApp'],
     ]) {
@@ -26,6 +28,21 @@ describe('the SoftN reference harness', () => {
       expect(JSON.parse(c.vfs.readText(`${root}/manifest.json`)).engine).toBe(2);
       expect(c.vfs.readText(`${root}/index.html`)).toContain('app.js');
       expect(c.vfs.readText(`${root}/app.js`).length).toBeGreaterThan(0);
+    }
+  });
+  it('copies a small app that works, and shows the files to change for another', async () => {
+    for (const [slug, left] of [['kept-list', 'list.js'], ['calculator', 'calculator.js']] as const) {
+      const c = ctx();
+      const copied = await call(c, 'softn_examples', { name: slug, install_to: 'apps/mine' });
+      expect(copied.content).toContain('It works as it stands');
+      for (const file of ['index.html', 'app.js', 'manifest.json']) {
+        expect(copied.content).toContain(`apps/mine/${file}:\n`);
+        // (shown whole, so it may be written over without being read first)
+        expect((await call(c, 'write_file', { path: `apps/mine/${file}`, content: c.vfs.readText(`/apps/mine/${file}`) })).isError).toBe(false);
+      }
+      expect(copied.content).not.toContain(`apps/mine/${left}:\n`);
+      // nothing in it that the checks would have its maker put right
+      expect((await checkProject(c.vfs, 'apps/mine')).filter((p) => !/Kept list|Work it out/.test(p.message))).toEqual([]);
     }
   });
   it('names the Agent’s own tools where SoftN’s guide names Studio’s, and the guide it points to for games opens', async () => {

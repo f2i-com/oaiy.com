@@ -1,10 +1,10 @@
 # Build a SoftN Container v2 app in OAIY
 
-Choose the stack the user asks for. Vanilla JavaScript is the smallest starting point. React and Vue use the same HTML, CSS and JavaScript project layout. For an app that needs a server and a database, use **React + PHP** (`react-php`: React in TSX, a PHP API) or **Full-Stack SQLite** (`fullstack-sqlite`: plain JavaScript, a JavaScript API). Both keep their data in **XDB SQLite**, and run whole and offline inside the sandboxed Container v2 runtime. The backend can be PHP, JavaScript, TypeScript, Python or Rust, with any frontend.
+Choose the stack the user asks for. Where they ask for none, a small app starts from `kept-list` or `calculator` (see "Small apps"), and any other from Vanilla JavaScript. React and Vue use the same HTML, CSS and JavaScript project layout. For an app that needs a server and a database, use **React + PHP** (`react-php`: React in TSX, a PHP API) or **Full-Stack SQLite** (`fullstack-sqlite`: plain JavaScript, a JavaScript API). Both keep their data in **XDB SQLite**, and run whole and offline inside the sandboxed Container v2 runtime. The backend can be PHP, JavaScript, TypeScript, Python or Rust, with any frontend.
 
 ## Start a project
 
-Call `softn_examples` with `name` set to `vanilla-js`, `react`, `vue`, `react-php`, `fullstack-sqlite` or `two-agents` (an app whose agents are AI models: see "AI agents in an app") and `install_to` set to the new app's own folder, such as `apps/shopping`. The tool returns the new app's path and files. Read its scripts, `index.html`, `manifest.json` (and `backend/` and `db/schema.sql` for full-stack apps) before editing. For example, to build a React app with a PHP API or a React tracker in the workspace:
+Call `softn_examples` with `name` set to `kept-list`, `calculator`, `vanilla-js`, `react`, `vue`, `react-php`, `fullstack-sqlite` or `two-agents` (an app whose agents are AI models: see "AI agents in an app") and `install_to` set to the new app's own folder, such as `apps/shopping`. The tool returns the new app's path and files. Read its scripts, `index.html`, `manifest.json` (and `backend/` and `db/schema.sql` for full-stack apps) before editing. For example, to build a React app with a PHP API or a React tracker in the workspace:
 
 ```json
 {"name":"react-php","install_to":"apps/shopping"}
@@ -16,62 +16,70 @@ Call `softn_examples` with `name` set to `vanilla-js`, `react`, `vue`, `react-ph
 
 Each starter has `"engine": 2` and `"main": "index.html"` in its manifest. Keep these fields when changing the app's name or adding files. Load code with `<script type="module" src="./app.js"></script>` and place a `<div id="app"></div>` before it. Relative imports resolve to files inside the project.
 
-## Vanilla JavaScript
+## Small apps: a list that is kept, or something worked out
 
-Edit the DOM with browser APIs. Most small apps are a form and a list that is kept: a to-do list, expenses, a guest list. This one is whole, and works as it stands. Keep its shape (one list, one function that every change goes through, one that shows it) and change what a row holds. In `index.html`:
+Most small apps are one of two things, and both are there to copy. They work as they stand: change what is particular to yours, and leave the rest.
+
+- `kept-list`: a form and the list it adds to, kept between visits, with a box to tick, Delete, and a summary. A to-do list, expenses, a guest list.
+- `calculator`: fields, a button and the answer. A bill to share, a loan, paint for a wall.
+
+```json
+{"name":"kept-list","install_to":"apps/runs"}
+```
+
+The tool gives back the three files to change. A record of runs, with the distance for each pair of shoes, is these changes to `kept-list`. In `index.html`, the title and the words, and a field for each thing:
 
 ```html
 <form id="new">
-  <label>Name <input name="guest" required></label>
-  <label>Seats <input name="seats" type="number" min="1" value="1"></label>
+  <label>Date <input name="date" type="date" required></label>
+  <label>Kilometres <input name="km" type="number" min="0" step="any" required></label>
+  <label>Shoes <select name="shoes"><option>Trail</option><option>Road</option></select></label>
   <button>Add</button>
 </form>
-<ul id="guests"></ul>
-<p id="total"></p>
-<script type="module" src="./app.js"></script>
 ```
 
-And `app.js`:
+And the whole of `app.js`:
 
 ```js
-let guests = JSON.parse(localStorage.getItem('guests') ?? '[]');
+import { keptList, sum, totals } from './list.js';
+
+keptList({
+  key: 'runs',
+  tick: false,
+  line: (run) => `${run.date}: ${run.km} km, ${run.shoes}`,
+  summary: (runs) => [
+    `In all: ${sum(runs, 'km')} km`,
+    ...totals(runs, 'shoes', 'km').map(([shoes, km]) => `${shoes}: ${km} km`),
+  ],
+});
+```
+
+Then the `name` and `description` in `manifest.json`. A `calculator` is changed the same way: the fields in `index.html`, and `answer` in `app.js`, which gets them by name and gives back the lines to show:
+
+```js
+import { calculator, round } from './calculator.js';
+
+calculator({
+  answer: ({ width, height, coats }) => [`${round((width * height * coats) / 10)} litres of paint`],
+});
+```
+
+A yes-or-no field is an `<input type="checkbox">`, and a choice a `<select>`. Styles go in `styles.css`.
+
+## Vanilla JavaScript
+
+For anything else, `vanilla-js` is an example to take apart. Edit the DOM with browser APIs, and keep this shape: one place for what the app holds, one function that every change goes through (it keeps it, then shows it), and one that shows it.
+
+```js
+let state = JSON.parse(localStorage.getItem('quiz') ?? '{"at":0,"right":0}');
 
 // Every change goes through here: it is kept, then shown.
 function change(next) {
-  guests = next;
-  localStorage.setItem('guests', JSON.stringify(guests));
+  state = next;
+  localStorage.setItem('quiz', JSON.stringify(state));
   show();
 }
-
-function show() {
-  document.getElementById('guests').replaceChildren(...guests.map((guest) => {
-    const here = document.createElement('input');
-    here.type = 'checkbox';
-    here.checked = guest.here;
-    here.addEventListener('change', () => change(guests.map((g) => (g.id === guest.id ? { ...g, here: here.checked } : g))));
-    const label = document.createElement('label');
-    label.append(here, ` ${guest.name} (${guest.seats})`);
-    const remove = document.createElement('button');
-    remove.textContent = 'Remove';
-    remove.addEventListener('click', () => change(guests.filter((g) => g.id !== guest.id)));
-    const row = document.createElement('li');
-    row.append(label, remove);
-    return row;
-  }));
-  document.getElementById('total').textContent = `${guests.reduce((sum, g) => sum + g.seats, 0)} seats`;
-}
-
-document.getElementById('new').addEventListener('submit', (event) => {
-  event.preventDefault();
-  const form = document.getElementById('new');
-  const data = new FormData(form);
-  change([...guests, { id: crypto.randomUUID(), name: data.get('guest').trim(), seats: Number(data.get('seats')), here: false }]);
-  form.reset();
-});
-show();
 ```
-
-An app that works something out needs no list: read the fields when the button is pressed, and write the answer into the page. Leave the button there for the next one.
 
 ## React
 

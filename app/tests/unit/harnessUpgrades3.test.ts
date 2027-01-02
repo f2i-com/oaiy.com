@@ -227,6 +227,13 @@ describe('AI Agent Harness Upgrades Wave 3', () => {
     expect(ambig.isError).toBe(true);
     expect(ambig.content).toContain('lines 6, 7');
 
+    // Text that is in the file beside it is said to be there (one such file only), however it is indented
+    ctx.vfs.writeFile('/src/other.ts', 'keep({\n  key: "books",\n});\n', { parents: true });
+    const miss = { name: 'edit_file', input: { path: 'src/demo.ts', old_string: '  key: "books",', new_string: '  key: "runs",' } };
+    expect((await runTool({ id: 'e2b', ...miss }, ctx)).content).toContain('old_string was not found in /src/demo.ts: that text is in /src/other.ts.');
+    ctx.vfs.writeFile('/src/third.ts', 'key: "books",\n', { parents: true });
+    expect((await runTool({ id: 'e2c', ...miss }, ctx)).content).not.toContain('that text is in');
+
     // Indentation mismatch reports exact line span + indent diff + verbatim lines
     const indent = await runTool(
       { id: 'e3', name: 'edit_file', input: { path: 'src/demo.ts', old_string: '  const x = 1;\n  return x;', new_string: '  const x = 2;\n  return x;' } },

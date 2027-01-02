@@ -668,7 +668,7 @@ export function downloadSoftn(vfs: Vfs, root: string, fallbackName: string): str
 }
 
 /** The starters' own titles (knowledge.ts), which a page made from one may keep by oversight. */
-const STARTER_TITLES = ['Trail log', 'Practice set', 'Reading log', 'SQLite Tracker', 'Repair Desk', 'Rock Paper Scissors'];
+const STARTER_TITLES = ['Kept list', 'Work it out', 'Trail log', 'Practice set', 'Reading log', 'SQLite Tracker', 'Repair Desk', 'Rock Paper Scissors'];
 
 const pageHeads = (html: string) => [...html.matchAll(/<(title|h1)\b[^>]*>([^<]{1,60})<\/\1>/gi)].map((m) => m[2].trim().toLowerCase());
 
@@ -952,7 +952,9 @@ export function checkProject(vfs: Vfs, root = ''): Finding[] {
     else if (!present.has(manifest.main)) err('manifest.json', `\`main\` names ${manifest.main}, which does not exist`);
     else if (!isAppPagePath(manifest.main)) err('manifest.json', `\`main\` names ${manifest.main}, which is not a page: it names the app's main page, e.g. "${MAIN_PAGE}" (or a .ui page)`);
     const listed = new Set<string>();
-    if (manifest.files && typeof manifest.files === 'object') {
+    // (a list of files was told "files.0 must be an array of paths", and what it should be took three more tries)
+    if (Array.isArray(manifest.files)) err('manifest.json', '`files` is a list: give the files by group instead, { "ui": ["index.html"], "logic": ["app.js"], "assets": ["styles.css"] }');
+    else if (manifest.files && typeof manifest.files === 'object') {
       for (const [group, list] of Object.entries(manifest.files)) {
         if (!Array.isArray(list)) {
           err('manifest.json', `\`files.${group}\` must be an array of paths`);

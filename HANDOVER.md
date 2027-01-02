@@ -177,7 +177,19 @@ Not released yet.
 - The check says where a fault inside a function is, and warns of `db.all()` without `await`, of one id on two elements, of `dataset.id` read where no element is given one, of ids looked up that no element has (the sandbox names the line, not the id), of an app that reads `localStorage` and never writes it, and of an app still named or headed after its starter (half of them stood in the list of apps as "Trail log"). Tried on the 42 apps Ajax had made and on OAIY's 20 examples: every warning was a real fault.
 - A new app with buttons or fields that the model never used is asked about once, before the run ends. So is an example that was copied and then left.
 - A plan written as text: headings are no steps, what stands under "Done" or has a ✓ is done, and details under a step are part of it. "# Complete … it works with:" over a list is what was finished.
-- The guide for plain JavaScript has a whole small app (a form and a list that is kept) in place of a button that counts. A starter goes straight into the folder named.
+- A starter goes straight into the folder named.
+
+Three things help a small model make a small app that works, whichever model it is:
+- **Two apps that work are there to start from** (`app/starters/kept-list` and `app/starters/calculator`, installed with `softn_examples`). Keeping, ticking, deleting and adding up by category are in a file the model has no reason to touch. It changes the form, what a row shows and the name, and the result of the copy shows it those three files.
+- **OAIY uses a new app itself before the run ends** (`app/src/agent/tryApp.ts`), for every model: it starts it empty, puts three things in, ticks one, starts it again, deletes one and starts it again. What did not come right goes back to the model as what was seen, and the app is tried again once it is changed, three times at most. What still does not work is told to the person. The app is left empty. It says nothing of an app it could not try: one with a server of its own, or a form that wants something particular.
+- **What was asked for is put beside what the page shows**, for a local model: which line shows each thing, and is each number right? It sees the page with three things in it, and again with one ticked. It is asked once, and once more if it changed the app for it. The try-out cannot know that a total for each category was wanted.
+
+Also from these runs:
+- Quotes around a path are taken off as a call comes in. `{"install_to": "\"apps/trip\""}` made a folder called `"apps`, which nothing could open.
+- An edit whose text is in the file beside it is told which file that is.
+- A box that is read-only is said to be, and is not typed in.
+- A `files` list in manifest.json is answered with the shape it should have.
+- "Step 1 complete. The app works." as a plan is no open step.
 
 **A model that stops at a step it announced** ("Let me put it back:") after some work is asked, once each time, to take it. Before, only a run with a plan, or one that had done nothing yet, was.
 

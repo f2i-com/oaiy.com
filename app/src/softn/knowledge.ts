@@ -52,11 +52,33 @@ function twoAgentsStarter(): Promise<SoftnExample> {
   return twoAgentsCache;
 }
 
+/**
+ * The two small apps most asked for, whole: starters/kept-list (a form and a list that is kept) and starters/calculator
+ * (something worked out). What goes wrong where a small model writes them from nothing (keeping, ticking, deleting,
+ * adding up) is in a file it need not touch; what is particular to an app is in the form and in app.js.
+ */
+let smallAppsCache: Promise<SoftnExample[]> | null = null;
+function smallAppStarters(): Promise<SoftnExample[]> {
+  const sources = import.meta.glob('../../starters/{kept-list,calculator}/*', { query: '?raw', import: 'default' }) as Record<string, () => Promise<string>>;
+  smallAppsCache ??= Promise.all(Object.entries(sources).map(async ([path, load]) => [path.split('/').slice(-2), await load()] as const)).then((all) => {
+    const of = (slug: string) => all.filter(([[folder]]) => folder === slug).map(([[, file], text]): [string, string] => [file!, text]);
+    return [
+      starter('kept-list', 'Kept list', 'A form and a list that is kept: add, tick off, delete and add up. For to-dos, expenses, a guest list.', ['List', 'small app', 'web app'], of('kept-list')),
+      starter('calculator', 'Work it out', 'Fields, a button and the answer. For sharing a bill, or a loan.', ['Calculator', 'small app', 'web app'], of('calculator')),
+    ];
+  });
+  smallAppsCache.catch(() => (smallAppsCache = null));
+  return smallAppsCache;
+}
+
+/** What of a small app is to be changed to make another of it: the files, as they are read once it is copied. */
+export const SMALL_APP_FILES: Record<string, string[]> = { 'kept-list': ['index.html', 'app.js', 'manifest.json'], calculator: ['index.html', 'app.js', 'manifest.json'] };
+
 const components = () => import('./knowledge/components.generated').then((m) => m.COMPONENT_REFERENCE);
 const docs = () => import('./knowledge/docs.generated').then((m) => m.DOC_PAGES);
 const examples = async () => {
-  const [web, classic, reactPhp, twoAgents] = await Promise.all([import('./knowledge/web-starters.generated'), import('./knowledge/examples.generated'), reactPhpStarter(), twoAgentsStarter()]);
-  return [...web.WEB_STARTER_EXAMPLES, reactPhp, fullstackSqliteStarter(), twoAgents, ...classic.SOFTN_EXAMPLES];
+  const [web, classic, reactPhp, twoAgents, small] = await Promise.all([import('./knowledge/web-starters.generated'), import('./knowledge/examples.generated'), reactPhpStarter(), twoAgentsStarter(), smallAppStarters()]);
+  return [...small, ...web.WEB_STARTER_EXAMPLES, reactPhp, fullstackSqliteStarter(), twoAgents, ...classic.SOFTN_EXAMPLES];
 };
 
 /** Each component's events as its reference lists them ("Events …", then "- @name" lines), in lower case. */
@@ -308,11 +330,11 @@ export async function describeExample(slug: string, file?: string): Promise<{ ok
 const HOLDS_APPS = /^(?:apps?|projects?|examples?|samples?|demos?|src|softn|workspace)$/i;
 
 /** Copy an example into the project: into the folder named, or in a new one inside it where that is there already or holds apps. Returns the folder. */
-export async function installExample(vfs: Vfs, slug: string, parent: string): Promise<{ root: string; files: number; name: string }> {
+export async function installExample(vfs: Vfs, slug: string, parent: string): Promise<{ root: string; files: number; name: string; slug: string }> {
   const list = await examples();
   const example = list.find((e) => e.slug === slug) ?? list.find((e) => norm(e.slug) === norm(slug) || norm(e.name) === norm(slug));
   if (!example) throw new Error(`There is no example "${slug}". The examples: ${list.map((e) => e.slug).join(', ')}.`);
-  return importSoftn(vfs, Uint8Array.from(atob(example.softn), (c) => c.charCodeAt(0)), `${example.slug}.softn`, parent, !HOLDS_APPS.test(parent.split('/').pop() ?? ''));
+  return { ...importSoftn(vfs, Uint8Array.from(atob(example.softn), (c) => c.charCodeAt(0)), `${example.slug}.softn`, parent, !HOLDS_APPS.test(parent.split('/').pop() ?? '')), slug: example.slug };
 }
 
 /** The example apps, for choosing one to start from. */

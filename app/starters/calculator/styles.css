@@ -1,0 +1,18 @@
+:root { color-scheme: light dark; --accent: #8a4520; --on-accent: #fff; --page: #f3f0ec; --sheet: #fff; --ink: #2b211b; --quiet: #6d6058; --line: #dfd7d0; }
+@media (prefers-color-scheme: dark) { :root { --accent: #f0b48f; --on-accent: #2e1608; --page: #191512; --sheet: #241e1a; --ink: #f4ece6; --quiet: #b9aaa0; --line: #453a33; } }
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; padding: clamp(.75rem, 5vw, 3rem); background: var(--page); color: var(--ink); font: 1rem/1.5 system-ui, sans-serif; }
+main { max-width: 38rem; margin: 0 auto; padding: clamp(1rem, 4vw, 2rem); background: var(--sheet); border: 1px solid var(--line); border-radius: .75rem; }
+h1 { margin: 0; font-size: clamp(1.5rem, 5vw, 2rem); line-height: 1.15; text-wrap: balance; }
+.about { margin: .35rem 0 0; color: var(--quiet); }
+form { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; margin: 1.5rem 0 1rem; }
+form label { flex: 1 1 9rem; min-width: 0; font-size: .875rem; color: var(--quiet); }
+input, select, textarea { display: block; width: 100%; min-height: 2.75rem; margin-top: .25rem; padding: .5rem .7rem; border: 1px solid var(--line); border-radius: .5rem; background: var(--page); color: var(--ink); font: inherit; font-size: 1rem; }
+input[type="checkbox"], input[type="radio"] { display: inline-block; width: 1.25rem; min-height: 1.25rem; height: 1.25rem; margin: 0; padding: 0; accent-color: var(--accent); flex: none; }
+button { min-height: 2.75rem; padding: .5rem 1.1rem; border: 1px solid var(--accent); border-radius: .5rem; background: var(--accent); color: var(--on-accent); font: inherit; font-weight: 600; cursor: pointer; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+ul { margin: 0; padding: 0; list-style: none; }
+#answer { padding-top: 1rem; border-top: 1px solid var(--line); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+#answer li:first-child { font-size: clamp(1.5rem, 6vw, 2.25rem); font-weight: 700; line-height: 1.2; }
+#answer li + li { margin-top: .25rem; color: var(--quiet); }
+#answer:empty { display: none; }

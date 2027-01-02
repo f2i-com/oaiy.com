@@ -719,6 +719,70 @@ describe('tool rules', () => {
     expect(await run('clicked [button "Delete"]', '# List', 'sessionStorage')).toHaveLength(4);
   });
 
+  it('uses a new app itself before the run ends: has what fails put right, and has a local model hold what was asked against the page', async () => {
+    const write = (script: string) => ({ calls: [
+      { name: 'write_file', input: { path: 'apps/list/manifest.json', content: JSON.stringify({ engine: 2, name: 'List', version: '1.0.0', main: 'index.html' }) } },
+      { name: 'write_file', input: { path: 'apps/list/index.html', content: `<!doctype html><html><body><form><input name="task"><button>Add</button></form><script>${script}</script></body></html>` } },
+    ] });
+    // what the page does is what its script says: GOOD shows what is added
+    const preview = (vfs: Vfs): PreviewHost => {
+      let rows: string[] = [];
+      const works = () => vfs.readText('/apps/list/index.html').includes('GOOD');
+      const page = () => `# List\n[text input "Task" = ""]\n[button "Add"]\n${rows.flatMap((r) => [r, '[button "Delete"]']).join('\n')}`;
+      return { ...quietPreview(), forget: () => { rows = []; }, inspect: async () => ({ ok: true, page: page(), problems: [] }),
+        act: async (_: unknown, actions: Array<Record<string, string>>) => {
+          const typed = actions.find((a) => a.fill)?.value;
+          if (works()) rows = typed ? [...rows, typed] : rows.slice(1);
+          return { ok: true, page: page(), done: ['done'], problems: [] };
+        } } as unknown as PreviewHost;
+    };
+    const run = async (steps: Parameters<typeof fakeProvider>[1], discover: boolean) => {
+      const fake = fakeProvider('openai', steps);
+      const vfs = new Vfs();
+      const events: AgentEvent[] = [];
+      await agentWith({ vfs, preview: preview(vfs), ...(discover ? { provider: () => LOCAL_MODEL, discoverTools: () => true } : {}) }).run('make a list that counts what is left', (e) => events.push(e));
+      expect(events.at(-1)).toMatchObject({ type: 'done' });
+      return { last: JSON.stringify(fake.bodies.at(-1)), requests: fake.bodies.length, events };
+    };
+    const tries = (events: AgentEvent[]) => events.filter((e) => e.type === 'check' && e.id.startsWith('try-') && e.state !== 'running').map((e) => (e as { state: string }).state);
+
+    // one that works: nothing is asked of a model in the cloud
+    const good = await run([write('GOOD'), { text: 'Done.' }], false);
+    expect(good.requests).toBe(2);
+    expect(tries(good.events)).toEqual(['ok']);
+    // one that does not: told what was seen, and tried again once it is changed
+    const mended = await run([write('BAD'), { text: 'Done.' }, write('GOOD'), { text: 'Mended.' }], false);
+    expect(mended.requests).toBe(4);
+    expect(mended.last).toContain('nothing on the page shows that anything was put in');
+    expect(tries(mended.events)).toEqual(['failed', 'ok']);
+    expect(mended.events.some((e) => e.type === 'notice')).toBe(false);
+    // left as it was: the person is told, and it is not tried again
+    const left = await run([write('BAD'), { text: 'Done.' }, { text: 'It is meant to be so.' }], false);
+    expect(tries(left.events)).toEqual(['failed']);
+    expect(left.events.filter((e) => e.type === 'notice').map((e) => (e as { message: string }).message).join()).toContain('OAIY tried apps/list/, and this does not work yet');
+    // and before a model that says it works is held to a step it did not tick
+    const plan = { name: 'update_plan', input: { goal: 'A list', items: [{ text: 'Write it', status: 'active' }] } };
+    const unticked = await run([{ calls: [plan, ...write('BAD').calls] }, { text: 'The app is complete.' }, write('GOOD'), { text: 'Mended.' }, { calls: [{ name: 'update_plan', input: { step: 1, status: 'done' } }] }, { text: 'Done.' }], false);
+    expect(tries(unticked.events)).toEqual(['failed', 'ok']);
+    // a local model has what was asked for put beside the page, once
+    const local = await run([write('GOOD'), { text: 'Done.' }, { text: 'Nothing counts what is left.' }], true);
+    expect(local.requests).toBe(3);
+    expect(local.last).toContain('Now read again what was asked for: \\"make a list that counts what is left\\"');
+    expect(local.last).toContain('Maple');
+  });
+
+  it('takes the quotes off a path a model wrote with them', async () => {
+    fakeProvider('openai', [{ calls: [
+      { name: 'write_file', input: { path: '"notes/a.md"', content: '"Hello"' } },
+      { name: 'use_tool', input: { name: 'softn_examples', arguments: { name: 'calculator', install_to: '"apps/trip"' } } },
+    ] }, { text: 'Done.' }]);
+    const vfs = new Vfs();
+    await agentWith({ vfs, provider: () => LOCAL_MODEL, discoverTools: () => true }).run('Write a note', () => {});
+    expect(vfs.readText('/notes/a.md')).toBe('"Hello"');
+    expect(vfs.exists('/apps/trip/manifest.json')).toBe(true);
+    expect(vfs.list('/').map((f) => f.name).filter((name) => name.includes('"'))).toEqual([]);
+  });
+
   it('says so when a step is the same as the ones before it, and stops a run that goes on repeating it', async () => {
     // the same call, the same arguments and the same result, step after step, nothing changed in between
     const same = { calls: [{ name: 'read_file', input: { path: 'src/app.js' } }] };

@@ -1,0 +1,10 @@
+{
+  "engine": 2,
+  "name": "Work it out",
+  "version": "1.0.0",
+  "description": "Put in what you know, and see the answer.",
+  "main": "index.html",
+  "icon": "icon.svg",
+  "files": { "ui": ["index.html"], "logic": ["calculator.js", "app.js"], "assets": ["styles.css", "icon.svg"] },
+  "config": { "theme": { "mode": "system" } }
+}

@@ -347,6 +347,65 @@ for (const option of list.children) option.addEventListener('click', () => { if 
     const wrong = await tool('softn_interact', { app: 'classic', actions: [{ select: 'Sort', value: 'By date' }] });
     expect(wrong.isError && wrong.content.includes('has no option "By date"; its options: By name | By amount') && !wrong.content.includes('(open)'), wrong.content);
   });
+
+  /** OAIY's own try of an app (src/agent/tryApp.ts). */
+  const tried = (root) => page.evaluate(async (r) => (await import('/src/agent/tryApp.ts')).tryApp(window.harness.preview, r, true), root);
+  /** A file of an example in the guide for web apps: the nth block of its kind under "Small apps". */
+  const guide = async (kind, nth) => [...(await tool('softn_docs', { topic: 'web-starters#Small apps' })).content.matchAll(/```(\w+)\r?\n([\s\S]*?)```/g)].filter((m) => m[1] === kind)[nth][2];
+
+  await check('the small apps to start from work, as they stand and changed as the guide says, when OAIY uses them', async () => {
+    for (const name of ['kept-list', 'calculator']) {
+      const copied = await tool('softn_examples', { name, install_to: `small/${name}` });
+      expect(!copied.isError && copied.content.includes('It works as it stands'), copied.content);
+      const trial = await tried(`small/${name}`);
+      expect(trial.wrong?.length === 0 && trial.did.length === (name === 'calculator' ? 3 : 7), JSON.stringify(trial));
+    }
+    const text = (path) => page.evaluate((p) => new TextDecoder().decode(window.harness.read(p)), path);
+    const put = async (root, form, script) => {
+      const old = await text(`${root}/index.html`);
+      await page.evaluate((files) => { for (const [path, words] of files) window.harness.write(path, words); }, [[`${root}/index.html`, old.replace(/<form[\s\S]*<\/form>/, () => form)], [`${root}/app.js`, script]]);
+    };
+    await put('small/kept-list', await guide('html', 0), await guide('js', 0));
+    const runs = await tried('small/kept-list');
+    expect(runs.wrong?.length === 0 && ['In all: 230 km', 'Trail: 150 km', 'Road: 80 km', '2027-01-01: 60 km, Trail'].every((line) => runs.page.includes(line)), JSON.stringify(runs));
+    await put('small/calculator', `<form id="ask">${['width', 'height', 'coats'].map((n) => `<label>${n} <input name="${n}" type="number"></label>`).join('')}<button>Work it out</button></form>`, await guide('js', 1));
+    const paint = await tried('small/calculator');
+    expect(paint.wrong?.length === 0 && paint.page.includes('108 litres of paint'), JSON.stringify(paint));
+    // nothing of the try is left for the person
+    expect((await shown('small/kept-list')).includes('Nothing here yet.'), await shown('small/kept-list'));
+  });
+
+  await check('a box for the answer is said to be read-only, is not typed in, and its answer counts when OAIY uses the app', async () => {
+    await app('miles', {
+      'index.html': html('<label>Kilometres <input id="km" type="number"></label><label>Miles <input id="mi" type="number" readonly></label><button id="go">Convert</button><script type="module" src="./app.js"></script>'),
+      'app.js': "document.getElementById('go').addEventListener('click', () => { document.getElementById('mi').value = String(Math.round(Number(document.getElementById('km').value) * 0.621371)); });",
+    });
+    const before = await shown('miles');
+    expect(before.includes('[number input "Miles" = ""] (read-only)') && !before.includes('[number input "Kilometres" = ""] (read-only)'), before);
+    const typed = await tool('softn_interact', { app: 'miles', actions: [{ fill: 'Miles', value: '5' }] });
+    expect(typed.isError && typed.content.includes('"Miles" is read-only'), typed.content);
+    const trial = await tried('miles');
+    expect(trial.wrong?.length === 0 && trial.did[0] === 'put in Kilometres: 60, and pressed "Convert"' && trial.page.includes('[number input "Miles" = "56"] (read-only)'), JSON.stringify(trial));
+  });
+
+  await check('OAIY using an app finds what does not work in it', async () => {
+    const list = ({ keep = true, drop = 'rows.filter((r) => r !== row)' } = {}) => ({
+      'index.html': html('<h1>Jobs</h1><form id="new"><label>Job <input name="job" required></label><button>Add</button></form><ul id="rows"></ul><script type="module" src="./app.js"></script>'),
+      'app.js': `let rows = JSON.parse(localStorage.getItem('jobs') ?? '[]');
+const change = (next) => { rows = next; ${keep ? "localStorage.setItem('jobs', JSON.stringify(rows));" : ''} show(); };
+function show() {
+  document.getElementById('rows').replaceChildren(...rows.map((row) => { const li = document.createElement('li'); li.textContent = row; const b = document.createElement('button'); b.textContent = 'Delete'; b.onclick = () => change(${drop}); li.append(b); return li; }));
+}
+document.getElementById('new').addEventListener('submit', (e) => { e.preventDefault(); change([...rows, new FormData(e.target).get('job')]); e.target.reset(); });
+show();`,
+    });
+    const said = async (root, files) => { await app(root, files); const trial = await tried(root); return trial.wrong?.join('\n') ?? String(trial); };
+    const all = [await said('jobs-good', list()), await said('jobs-lost', list({ keep: false })), await said('jobs-stay', list({ drop: 'rows' })), await said('jobs-gone', list({ drop: '[]' }))];
+    expect(all[0] === '', all[0]);
+    expect(all[1].includes('Started again, it no longer has "Maple", "Birch", "Cedar"'), all[1]);
+    expect(all[2] === '"Delete" was pressed, and nothing was deleted.', all[2]);
+    expect(all[3] === '"Delete" was pressed on one, and 3 went.', all[3]);
+  });
 } finally {
   await browser.close();
   await server.close();

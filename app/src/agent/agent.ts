@@ -24,7 +24,7 @@ import { queueFor } from './queue';
 import type { ToolSpec } from './protocol';
 import { ownCall, runsOf, setSpecs, type ToolSet } from './toolsets';
 import { WEB_ACCESS_TOOLS, WEB_FETCH, type WebAccess } from './web';
-import { appFiles, appLabel, findApps, resolveApp, leftOfExample, softnAppOf } from '../softn/softn';
+import { appFiles, appLabel, findApps, leftOfExample, readManifest, resolveApp, softnAppOf } from '../softn/softn';
 import { findPages } from '../preview/page';
 import { findModels } from '../preview/model';
 import { imageMimeFor, viewImage, type ImagePart } from './images';
@@ -38,6 +38,7 @@ import { repairDanglingToolCalls } from './repair';
 import { ASK_USER_TOOL, parseAskUserInput, type AskUserHandler } from './askUser';
 import { useToolArgs } from './useTool';
 import { AppUse } from './appUse';
+import { tryApp } from './tryApp';
 import {
   EXIT_PLAN_MODE_SPEC,
   EXIT_PLAN_MODE_TOOL,
@@ -271,6 +272,8 @@ Be specific, concrete, and brief. Keep code only where essential. At most about 
 const MAX_NUDGES = 30;
 /** …and not again after this many in a row with no progress (no step done, no file changed). */
 const MAX_IDLE_NUDGES = 2;
+/** How often OAIY uses one new app itself in a run, and has what did not come right put right. */
+const MOST_TRIALS = 3;
 /** A run waiting for its calls whose reply has no words is asked to say what it started this many times in all, whatever else it does between. */
 const MAX_SPEAK_NUDGES = 2;
 /** Steps (model replies with tool calls) on one plan step without the plan changing, before a reminder of where the work is. */
@@ -746,6 +749,21 @@ const FIND_TOOLS: ToolSpec = {
   parameters: { type: 'object', properties: { query: { type: 'string' } } },
 };
 
+/** The arguments that name a file, a folder or an app. */
+const NAMES_A_PATH = new Set(['path', 'app', 'install_to', 'from', 'to', 'cwd', 'output', 'image', 'video']);
+
+/**
+ * A call with the quotes round a path taken off: {"install_to": "\"apps/trip\""} made a folder called `"apps`, which no
+ * call that followed could open. It is done as the call is taken in, so that what may not be touched is not either.
+ */
+function unquoted(call: ToolCall): ToolCall {
+  const quoted = Object.entries(call.input).flatMap(([key, value]) => {
+    const inner = NAMES_A_PATH.has(key) && typeof value === 'string' ? /^\s*(["'`])([^"'`]+)\1\s*$/.exec(value)?.[2] : undefined;
+    return inner === undefined ? [] : [[key, inner] as const];
+  });
+  return quoted.length ? { ...call, input: { ...call.input, ...Object.fromEntries(quoted) } } : call;
+}
+
 const USE_TOOL: ToolSpec = {
   name: 'use_tool',
   description: 'Run a tool find_tools gave you: its name, and its arguments as its parameters say.',
@@ -792,7 +810,7 @@ const WEB_FILE = /\.html?$/i;
 const APP_3D = `- A 3D model (a .glb, such as generate_3d_model makes) goes in the app's assets/ folder, listed under "assets" in manifest.json's files, and shows in a Scene3D as an object of type "model" whose modelUrl is asset("assets/…"), written in the page's markup (asset() is not available in logic), for example: <Scene3D fill={true} environment="studio" orbitControls={true} camera={{ position: { x: 1.2, y: 0.8, z: 1.6 }, lookAt: { x: 0, y: 0, z: 0 }, fov: 45 }} lights={[{ id: "key", type: "directional", color: "#ffffff", intensity: 2, position: { x: 3, y: 5, z: 4 } }]} objects={[{ id: "lamp", type: "model", modelUrl: asset("assets/models/lamp.glb"), position: { x: 0, y: 0, z: 0 }, scale: 1 }]} @modelState={onModel} />. A model from generate_3d_model fits a unit cube centred on the origin with its front facing +Z: scale and place it for the scene, and keep environment="studio" (its materials are often metallic, which looks dark under lights alone). @modelState reports a model that failed to load; preview_screenshot shows the scene as the app draws it (WebGL included), and with the model's own path, the model alone from four sides.
 `;
 
-const WEB_APP_START = `Choose the requested stack. For a new Vanilla JavaScript, React, Vue or full-stack (Container v2) app, read softn_docs topic "web-starters" and use softn_examples with name "vanilla-js", "react", "vue", "react-php" (React in TSX, a PHP API and SQLite) or "fullstack-sqlite" (plain JavaScript, a JavaScript API and SQLite) and install_to. Keep "engine": 2. Full-stack apps run embedded backends ("php", "javascript", "typescript", "python", "rust" via manifest.backend) and persistent XDB SQLite databases (manifest.databases, backend sqlite.open("app.db"), frontend "softn:sqlite") offline in the sandbox; use sqlite_list_databases, sqlite_schema, sqlite_query and sqlite_execute to inspect or evolve SQLite databases directly. An app that asks AI models itself (players, characters, staff, a chat) does it through OAIY: read softn_docs topic "web-starters#AI agents" and start from "two-agents"; never put a provider's key in an app. React and Vue run offline. Use softn_check to check files, schemas and live rendering, and use softn_inspect, softn_interact, preview_viewport and preview_screenshot to verify both UI and full-stack CRUD flows. `;
+const WEB_APP_START = `Choose the requested stack. A small app that names none starts from one that works: softn_examples "kept-list" (a form and a list that is kept: to-dos, expenses, guests) or "calculator" (fields and an answer), changed in the three files its result shows. For any other new Vanilla JavaScript, React, Vue or full-stack (Container v2) app, read softn_docs topic "web-starters" and use softn_examples with name "vanilla-js", "react", "vue", "react-php" (React in TSX, a PHP API and SQLite) or "fullstack-sqlite" (plain JavaScript, a JavaScript API and SQLite) and install_to. Keep "engine": 2. Full-stack apps run embedded backends ("php", "javascript", "typescript", "python", "rust" via manifest.backend) and persistent XDB SQLite databases (manifest.databases, backend sqlite.open("app.db"), frontend "softn:sqlite") offline in the sandbox; use sqlite_list_databases, sqlite_schema, sqlite_query and sqlite_execute to inspect or evolve SQLite databases directly. An app that asks AI models itself (players, characters, staff, a chat) does it through OAIY: read softn_docs topic "web-starters#AI agents" and start from "two-agents"; never put a provider's key in an app. React and Vue run offline. Use softn_check to check files, schemas and live rendering, and use softn_inspect, softn_interact, preview_viewport and preview_screenshot to verify both UI and full-stack CRUD flows. `;
 
 /** For a request that says "app" and means a page: the app guide is read with it all the same. */
 const PLAIN_PAGE_NOTE = 'If the user wants a plain web page or a single HTML file, write that instead: no manifest is needed (guide "web"). ';
@@ -814,8 +832,14 @@ const WEB_GUIDE = `- A web page is an .html file of the project with its CSS, im
  * The app and web guides in brief, where the tools are found (`AgentOptions.discoverTools`): a local model's, which reads
  * each guide's every token where a cloud model's provider caches them; the rules the same, their words fewer.
  */
-const APP_BRIEF = `- ${PLAIN_PAGE_NOTE}A SoftN app is a folder whose manifest.json names its main page as "main" (keep it true). For Vanilla JS, React, Vue or a full-stack app (Container v2, "engine": 2), read softn_docs topic "web-starters" and install a starter with softn_examples ("vanilla-js", "react", "vue", "react-php", "fullstack-sqlite"); backends in PHP, JS, TS, Python or Rust and XDB SQLite run in the app (sqlite_schema, sqlite_query, sqlite_execute). An app that needs no server keeps what it remembers in localStorage: give it a backend or a database only where it needs one. An app that asks AI models does it through OAIY: topic "web-starters#AI agents", starter "two-agents". For an existing classic app, follow its writing guide and keep its filenames. Each app has its own folder: edit in place to change one, or write a new folder to rebuild (softn_import unpacks .softn files). Do not guess: use softn_docs, softn_components, softn_examples. OAIY checks after each change: fix errors first. Use softn_inspect, softn_interact, preview_screenshot and preview_viewport to verify both UI and backend/SQLite flows. The preview pane is usually under 768 px wide, where a Sidebar is a Menu button and a wide Table is cards: use preview_viewport (laptop) to check the wide layout, and open Menu before looking for a page's link.
-- The arguments of its tools, for example: softn_docs {"topic": "web-starters"}; softn_examples {"name": "vanilla-js", "install_to": "apps/shopping"}; softn_check {"app": "apps/shopping"}; softn_inspect {"app": "apps/shopping"}; softn_interact {"app": "apps/shopping", "actions": [{"fill": "Item", "value": "Milk"}, {"click": "Add"}]} (each by the words on it).
+const APP_BRIEF = `- ${PLAIN_PAGE_NOTE}A SoftN app is a folder whose manifest.json names its main page as "main" (keep it true).
+- Your first call for a new app is softn_examples: it makes the folder, a manifest.json that is right, and files that work. Never write a new app's manifest.json from nothing. Choose its starter by what the app is:
+  - Starter "kept-list", for entries that are added and kept (to-dos, expenses, guests): softn_examples {"name": "kept-list", "install_to": "apps/…"}.
+  - Starter "calculator", for an answer worked out from what is typed (a share of a bill, a loan): softn_examples {"name": "calculator", "install_to": "apps/…"}.
+  - These two work as they stand, and the result shows the three files to change, and how. Write those three, and leave list.js or calculator.js as it is. No guide needs reading for that.
+  - Starter "vanilla-js", only for an app that is neither (a game, a drawing). Starters "react", "vue", "react-php" and "fullstack-sqlite", where the user asks for them or the app needs a server.
+- For any but the first two, read softn_docs topic "web-starters" first (Container v2, "engine": 2); backends in PHP, JS, TS, Python or Rust and XDB SQLite run in the app (sqlite_schema, sqlite_query, sqlite_execute). An app that needs no server keeps what it remembers in localStorage: give it a backend or a database only where it needs one. An app that asks AI models does it through OAIY: topic "web-starters#AI agents", starter "two-agents". For an existing classic app, follow its writing guide and keep its filenames. Each app has its own folder: edit in place to change one, or write a new folder to rebuild (softn_import unpacks .softn files). Do not guess: use softn_docs, softn_components, softn_examples. OAIY checks after each change: fix errors first. Use softn_inspect, softn_interact, preview_screenshot and preview_viewport to verify both UI and backend/SQLite flows. The preview pane is usually under 768 px wide, where a Sidebar is a Menu button and a wide Table is cards: use preview_viewport (laptop) to check the wide layout, and open Menu before looking for a page's link.
+- The arguments of its tools, for example: softn_docs {"topic": "web-starters"}; softn_examples {"name": "kept-list", "install_to": "apps/shopping"}; softn_check {"app": "apps/shopping"}; softn_inspect {"app": "apps/shopping"}; softn_interact {"app": "apps/shopping", "actions": [{"fill": "Item", "value": "Milk"}, {"click": "Add"}]} (each by the words on it).
 - Run softn_check before finishing. Exercise controls with softn_interact (a list with three things in it; where the app works something out, work out one answer yourself first and compare) and report the interactions actually tested. softn_check starts the app afresh with what it saved: softn_inspect after it shows whether the app remembers. Make what was asked and no more: once that works, stop.
 `;
 
@@ -1804,8 +1828,69 @@ export class Agent {
       return `Your plan still has ${open.length} open step${open.length > 1 ? 's' : ''}: ${open.map(({ item, i }) => `${i + 1}. "${item.text}"`).join(', ')}. Carry on with step ${now.i + 1} "${now.item.text}": work on it until it is done, then mark it done with update_plan ({"step": ${now.i + 1}, "status": "done"}) and go on with the next. If a step is no longer needed or already done, or the plan is wrong, change the plan. When every step is done and checked, finish with a short summary.`;
     }
     if (this.options.conversation) return null;
-    const used = () => this.toolContext.appUse?.unfinished((at) => at.startsWith('/') || findApps(this.options.vfs).some((r) => appLabel(r) === at));
+    const used = () => this.toolContext.appUse?.unfinished((at) => at.startsWith('/') || findApps(this.options.vfs).some((r) => appLabel(r) === at && !this.canTry(r)));
     return this.neverUsed() ?? ([this.exampleLeft(), used()].filter(Boolean).join('\n') || null);
+  }
+
+  /** The new apps of this run that OAIY has used itself: how often, what they were then, and what was wrong; `null`, one it could not try. */
+  private readonly trials = new Map<string, { times: number; files: string; wrong: string[] } | null>();
+  /** What was asked for, and whether it was put beside what the new app shows. */
+  private asked = '';
+  private comparedWithAsked = 0;
+
+  /** Whether OAIY uses this app itself before the run ends: a new one, with a form or so and no server of its own. */
+  private canTry(root: string): boolean {
+    return !!this.toolContext.preview?.forget && !this.options.conversation && !!root && this.trials.get(root) !== null && !this.appsBefore.has(root) && this.checkedRoots.has(root)
+      && readManifest(this.options.vfs, root)?.backend === undefined && leftOfExample(this.options.vfs, root)?.left !== 'copy' && hasControls(this.options.vfs, root);
+  }
+
+  /**
+   * The new apps of this run used by OAIY (tryApp.ts), now that the model says they are done: what did not come right is
+   * for it to fix, three times at most, and the person is told of what is left. Where all of it did, a local model is
+   * asked once to hold what was asked for against what the page shows: Ajax worked out the total for each category,
+   * showed it nowhere, and said that it was there.
+   */
+  private async tryOut(emit: (e: AgentEvent) => void): Promise<{ ask: string; say: string } | null> {
+    const { vfs } = this.options;
+    for (const root of findApps(vfs).filter((r) => this.canTry(r) && !this.failingApps.has(r))) {
+      const files = appFiles(vfs, root).map(([path, data]) => `${path}\n${data.byteLength < 300_000 ? new TextDecoder().decode(data) : data.byteLength}`).join('\n');
+      const before = this.trials.get(root);
+      if (before && (before.files === files || before.times >= MOST_TRIALS)) continue;
+      const id = `try-${Date.now()}-${root}`;
+      emit({ type: 'check', id, root, state: 'running' });
+      const trial = await tryApp(this.toolContext.preview!, root, /\b(?:localStorage|indexedDB|softn:sqlite)\b/.test(files), this.toolContext.signal).catch((err) => {
+        if (this.toolContext.signal?.aborted) throw err;
+        return 'the preview did not answer';
+      });
+      const times = (before?.times ?? 0) + 1;
+      this.trials.set(root, typeof trial === 'string' ? null : { times, files, wrong: trial.wrong });
+      this.toolContext.appUse?.forget(appLabel(root));
+      if (typeof trial === 'string') {
+        emit({ type: 'check', id, root, state: 'ok', text: `OAIY did not try this one by itself: ${trial}.` });
+        // (what there is to ask of an app OAIY does not try)
+        const ask = this.neverUsed();
+        if (ask) return { ask, say: ask };
+        continue;
+      }
+      const did = `OAIY used ${appLabel(root)} itself, starting it empty: ${trial.did.join('; ')}.`;
+      emit({ type: 'check', id, root, state: trial.wrong.length ? 'failed' : 'ok', text: trial.wrong.length ? `${did}\nWhat did not come right:\n${trial.wrong.map((w) => `- ${w}`).join('\n')}` : `${did}\nAll of it came right.` });
+      if (trial.wrong.length) {
+        if (times >= MOST_TRIALS) continue;
+        return { say: `OAIY tried ${appLabel(root)}, and something did not come right (above).`, ask: `${did} What did not come right${times > 1 ? ' this time' : ''}:\n${trial.wrong.map((w) => `- ${w}`).join('\n')}\nThe page then showed:\n${trial.page.slice(0, 1500)}\n\nRead the code, find why, and put it right. OAIY tries it again after that. If it is meant to be so, say that to the user.` };
+      }
+      // (and once more where it was changed for it: "left to do" for each person came to all there was, done or not)
+      if (this.comparedWithAsked > 1 || !this.discovering || !this.asked) continue;
+      this.comparedWithAsked++;
+      return { say: `it holds ${appLabel(root)} against what you asked for.`, ask: `${did} That came right. With all of it put in, the page showed:\n${trial.page.slice(0, 2500)}${trial.ticked ? `\n\nOnce "${trial.ticked.what}" was ticked, it showed:\n${trial.ticked.page.slice(0, 1500)}` : ''}${trial.again && trial.again !== trial.page ? `\n\nStarted again after that, it showed:\n${trial.again.slice(0, 1200)}` : ''}\n\nNow read again what was asked for: "${this.asked.slice(0, 1500)}"\nGo through it point by point. Which line of the page above shows each thing that was asked for? Work out every number yourself from what was put in, and compare. Put right what is missing or wrong, in the files of ${appLabel(root)} (change this app, do not start another). If nothing is, say in a sentence or two what the app does, and finish.` };
+    }
+    return null;
+  }
+
+  /** What did not come right the last time OAIY used a new app, said to the person as the run ends: they are not to find out by themselves. */
+  private sayWhatIsLeft(emit: (e: AgentEvent) => void): void {
+    for (const [root, trial] of this.trials) {
+      if (trial?.wrong.length) emit({ type: 'notice', message: `OAIY tried ${appLabel(root)}, and this does not work yet: ${trial.wrong.join(' ')} Say "continue" to have it looked at again.` });
+    }
   }
 
   private askedOfExample = false;
@@ -1840,7 +1925,7 @@ export class Agent {
   private neverUsed(): string | null {
     if (this.usedAnApp || this.askedToUse || this.options.conversation || !this.toolContext.preview || !this.usable.some((t) => t.name === 'softn_interact')) return null;
     const root = findApps(this.options.vfs).filter((r) => r && !this.appsBefore.has(r) && this.checkedRoots.has(r)).sort((a, b) => [...this.checkedRoots].indexOf(b) - [...this.checkedRoots].indexOf(a))[0];
-    if (!root || !hasControls(this.options.vfs, root)) return null;
+    if (!root || !hasControls(this.options.vfs, root) || this.canTry(root)) return null;
     this.askedToUse = true;
     return `You have not used ${appLabel(root)} yet: that it loads does not show that it works. Use it now with softn_interact, as the person will (for example {"app": "${root}", "actions": [{"fill": "<the words by a field>", "value": "…"}, {"click": "<the words on a button>"}]}): do each thing that was asked for, and see that the page then shows what it should, with any number worked out by you first. Where it keeps a list, put in three things, then change one and remove one, and see that the others stay. Fix what is wrong. Then say what you tried.`;
   }
@@ -2052,7 +2137,7 @@ export class Agent {
   private resolved(call: ToolCall): ToolCall {
     const inner = call.name === 'use_tool' && this.discovering ? this.unwrapped(call) : call;
     const set = this.toolSet;
-    return (set && ownCall(set, inner, this.usable)) ?? inner;
+    return unquoted((set && ownCall(set, inner, this.usable)) ?? inner);
   }
 
   /** The tools each request lists: every one this agent may use, or where the rest are found, the everyday ones and the two that find and run the rest. */
@@ -4832,6 +4917,9 @@ ${personInstructionsText(own)}` : ''}`;
       this.appsBefore = new Set(this.options.conversation ? [] : findApps(this.options.vfs));
       this.usedAnApp = this.askedToUse = this.askedOfExample = false;
       this.toolContext.appUse = new AppUse();
+      this.trials.clear();
+      this.asked = prompt.trim();
+      this.comparedWithAsked = 0;
       this.tasksThisRun = 0;
       let nudges = 0;
       // Tool calls this run, and whether it was asked to start after only saying what it would do.
@@ -5031,7 +5119,11 @@ ${personInstructionsText(own)}` : ''}`;
           }
           // Stopping short of the goal: ask once or twice to carry on.
           // A call this run started is going on: its result comes here by itself, and polling for it would take the engine from the call.
-          const unfinished = this.unfinished(planThisRun, announcesWork(reply.text), startedCalls && !!this.options.waitingOnCall?.(), !!said);
+          const open = this.unfinished(planThisRun, announcesWork(reply.text), startedCalls && !!this.options.waitingOnCall?.(), !!said);
+          // (a model that says all of it works is shown what came of it, before it is held to a step it forgot to tick)
+          const says = !open || (open.startsWith('Your plan still has') && /\b(?:complete|completed|finished|done|works|working|ready)\b/i.test(reply.text));
+          const tried = says && !finish && !reply.truncated && nudges < MAX_NUDGES ? await this.tryOut(emit) : null;
+          const unfinished = tried?.ask ?? open;
           // (writing the plan again is no work: what it finished is counted in `done`)
           const progress = { done: this.plan?.items.filter((i) => i.status === 'done').length ?? 0, changed: changedThisRun.size, acted: acted - planned };
           idleNudges = progress.done > progressAtNudge.done || progress.changed > progressAtNudge.changed || progress.acted > progressAtNudge.acted ? 0 : idleNudges + 1;
@@ -5040,7 +5132,7 @@ ${personInstructionsText(own)}` : ''}`;
           if (unfinished && nudges < MAX_NUDGES && (speak ? speakNudges < MAX_SPEAK_NUDGES : idleNudges < MAX_IDLE_NUDGES) && !reply.truncated) {
             nudges++;
             if (speak) speakNudges++;
-            emit({ type: 'nudge', message: unfinished.split('\n')[0] });
+            emit({ type: 'nudge', message: (tried?.say ?? unfinished).split('\n')[0] });
             this.turns.push({ role: 'user', text: `[OAIY] ${unfinished}`, automatic: true });
             continue;
           }
@@ -5072,6 +5164,7 @@ ${personInstructionsText(own)}` : ''}`;
             }
             if (!speak) emit({ type: 'notice', message: 'The model returned an empty reply, so the run ended here. Say "continue" to let it go on, or choose another model.' });
           }
+          this.sayWhatIsLeft(emit);
           emitDeliverables();
           emit({ type: 'done', text: reply.text, steps: step });
           return;

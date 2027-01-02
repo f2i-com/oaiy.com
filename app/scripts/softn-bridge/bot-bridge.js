@@ -372,7 +372,8 @@
   const describeControl = (el) => {
     const tag = el.tagName.toLowerCase();
     const role = el.getAttribute('role');
-    const disabled = el.disabled || el.getAttribute('aria-disabled') === 'true' ? ' (disabled)' : '';
+    // (a box for the answer is not one to type in: a converter's "Miles" was filled in, and its own answer went over it)
+    const disabled = el.disabled || el.getAttribute('aria-disabled') === 'true' ? ' (disabled)' : el.readOnly === true && el.type !== 'checkbox' && el.type !== 'radio' ? ' (read-only)' : '';
     if (tag === 'input') {
       const type = (el.getAttribute('type') || 'text').toLowerCase();
       if (type === 'checkbox' || type === 'radio') return `[${el.checked ? 'x' : ' '}] ${type} "${labelOf(el)}"${disabled}`;
@@ -722,6 +723,7 @@
     else if (typeof action.select === 'string' && !Array.isArray(action.value) && isOther(action.select, LISTS, FIELDS)) action = { fill: action.select, value: action.value, nth: action.nth };
     if (typeof action.fill === 'string') {
       const el = find(action.fill, FIELDS, action.nth);
+      if (el.readOnly === true) throw new Error(`"${labelOf(el) || action.fill}" is read-only: the page writes in it, and a person cannot. If it opens something to choose from, click it.`);
       lastUsed = el;
       if (el.isContentEditable) {
         focusOn(el);

@@ -1080,6 +1080,12 @@ export class Preview {
     return raceAbort(run, signal);
   }
 
+  /** Forget what an app or a page saved here, so that it starts empty the next time. */
+  forget(target: PreviewTarget): void {
+    this.storage.delete(storageKey(target));
+    if (target.kind === 'app') this.storage.delete(`web:${this.webAppId(target.root)}`);
+  }
+
   /** Render now and wait for the outcome (for the agent's softn_check and page_check). */
   check(target?: PreviewTarget, signal?: AbortSignal): Promise<PreviewResult> {
     return this.exclusive(() => this.checkNow(target, signal), signal);

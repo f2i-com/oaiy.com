@@ -19,7 +19,7 @@ import type { AppUse } from './appUse';
 import { VIEWPORTS, targetLabel, type PageReport, type PreviewAction, type PreviewResult, type PreviewTarget, type ModelView, type Problem, type Shot, type Viewport, type ViewportInfo } from '../preview/preview';
 import { findPages, resolvePage } from '../preview/page';
 import { findModels, isModelPath, resolveModel } from '../preview/model';
-import { checkEvents, describeExample, docsMap, installExample, listExamples, lookupComponents, readTopic, searchKnowledge } from '../softn/knowledge';
+import { SMALL_APP_FILES, checkEvents, describeExample, docsMap, installExample, listExamples, lookupComponents, readTopic, searchKnowledge } from '../softn/knowledge';
 import { executeSqlite, inspectSqliteSchema, listSqliteDatabases, querySqlite, validateAppDatabases } from '../softn/sqlite';
 import { DEFAULT_VIEW_SIZE, MAX_VIEW_SIZE, imageMimeFor, imageSize, viewImage, type ImagePart } from './images';
 import { BROWSER, PICTURE_SIDE, WEB_SEARCH, useBrowser, webFetch, webSearch, type WebAccess, type WebContext, type WebSight } from './web';
@@ -133,7 +133,7 @@ export function readPlan(input: Record<string, unknown>, current: Plan | null = 
 const saysDone = (heading: string) => /^#.*\b(?:complete|completed|done|finished)[\s).:!✓✔✅]*$/i.test(heading) || /(?:^|[-–—:(]\s*|\bsteps\s+|\ball\s+)(?:done|completed?|finished)(?:\s+and\s+(?:tested|checked|working|verified))?[\s).:!✓✔✅]*$/i.test(heading);
 
 /** Whether a line under such a heading goes on about what is finished: "The app works with:", "## Features", not "## Next" or "Still to test:". */
-const goesOn = (line: string) => /\b(?:complete|completed|done|finished|works?|working|with|has|have|includes?|including|features?|tested|verified|built|made)\b/i.test(line) && !/\b(?:next|remaining|left|to[- ]?do|still|open|pending|not|now|then|must|should|will|need|needs)\b/i.test(line);
+const goesOn = (line: string) => /\b(?:complete|completed|done|finished|works?|working|with|has|have|includes?|including|features?|tested|verified|built|made|implemented|created|written|added|ready)\b/i.test(line) && !/\b(?:next|remaining|left|to[- ]?do|to (?:add|change|check|make|test|write)|still|open|pending|not|now|then|must|should|will|need|needs)\b/i.test(line);
 
 /**
  * A checklist written as text ("- [x] Read it", "2. Write it", its heading the goal). A heading is no step, and what
@@ -167,8 +167,18 @@ function planText(text: string): { items: Array<{ text: string; status: string }
   });
   const headed = lines.some((l) => /^#/.test(l));
   const goal = lines.find((l) => !step.test(l))?.replace(/^#+\s*|:$/g, '');
-  const items = steps.length || headed ? steps : lines.map((l) => ({ text: l, status: 'pending' }));
+  const items = steps.length || headed ? steps : lines.map(inProse);
   return { items, ...(steps.length && goal ? { goal } : {}), words: lines.length > 0, done: lines.some((l) => saysDone(l)) };
+}
+
+/**
+ * A line of a plan that is no list. "Step 1 complete. Now try the app" is the next step, and "Step 1 complete. The app
+ * works" is none: Ajax was held to that one as an open step until its run was stopped for saying the same again.
+ */
+function inProse(line: string): { text: string; status: string } {
+  const m = /^(?:step \d+|all (?:the )?steps|everything|the (?:plan|app|task|work))\s*(?:(?:is|are)\s+)?(?:now\s+)?(?:complete|completed|done|finished)\b[\s.:!,;–—-]*(.*)$/i.exec(line);
+  if (!m) return { text: line, status: 'pending' };
+  return m[1] && /\b(?:now|next|then|still|remaining|to do|must|needs?|will)\b|^step \d/i.test(m[1]) ? { text: m[1], status: 'pending' } : { text: line, status: 'done' };
 }
 
 /** One step of the current plan given a new status or wording. */
@@ -239,6 +249,8 @@ export interface PreviewHost {
   screenshot(target: PreviewTarget | undefined, options: { fullPage?: boolean; view?: ModelView; signal?: AbortSignal }): Promise<Shot & { problems: Problem[]; since?: number }>;
   setViewport(size: Viewport | null): ViewportInfo;
   viewport(): ViewportInfo;
+  /** Forget what an app or a page saved: it starts empty the next time it is checked. */
+  forget?(target: PreviewTarget): void;
   /** What it shows now. */
   readonly target: PreviewTarget | null;
 }
@@ -1227,7 +1239,7 @@ export const TOOLS: ToolSpec[] = [
   {
     name: 'softn_examples',
     description:
-      'Editable Container v2 starters (vanilla-js, react, vue, react-php with a PHP backend + XDB SQLite, fullstack-sqlite with a JS one), two-agents (an app whose agents are AI models, asked through OAIY) and complete classic SoftN apps. ' +
+      'Small apps that work as they stand, to change into another: kept-list (a form and a list that is kept: add, tick, delete, totals) and calculator (fields and an answer). Editable Container v2 starters (vanilla-js, react, vue, react-php with a PHP backend + XDB SQLite, fullstack-sqlite with a JS one), two-agents (an app whose agents are AI models, asked through OAIY) and complete classic SoftN apps. ' +
       'No arguments: the list. `name`: an app\'s files and manifest. `name` + `file`: read one of its files. `name` + `install_to`: copy the whole app into the project, into the new folder named, such as apps/shopping (it then shows in the preview; start from it or take parts of it).',
     parameters: { type: 'object', properties: { name: str, file: str, install_to: str } },
   },
@@ -1578,6 +1590,18 @@ function diagnoseEditMismatch(text: string, needle: string): string {
   // Stage B: multi-line fuzzy window across all non-empty needle lines
   const near = nearestBlockHint(fileLines, needleLines, 8);
   return near ? `. The closest lines are:\n${near}` : '';
+}
+
+/** The one other file of the same folder that has this text: a model with two files before it names the wrong one. */
+function besides(vfs: Vfs, key: string, needle: string): string | null {
+  const wanted = needle.trim().replace(/\r\n/g, '\n');
+  if (wanted.length < 12) return null;
+  const folder = key.split('/').slice(0, -1).join('/');
+  const found = vfs.list(`/${folder}`).filter((f) => f.type === 'file').map((f) => (folder ? `${folder}/${f.name}` : f.name)).filter((path) => {
+    if (path === key || !/\.\w+$/.test(path) || /\.(?:png|jpe?g|webp|gif|glb|wasm|mp[34]|wav|zip|softn|pdf|db|sqlite3?)$/i.test(path)) return false;
+    return vfs.stat(`/${path}`)!.size < 300_000 && vfs.readText(`/${path}`).replace(/\r\n/g, '\n').includes(wanted);
+  });
+  return found.length === 1 ? found[0]! : null;
 }
 
 /** 1-based line numbers where `needle` starts inside `text` (up to `limit` positions). */
@@ -2017,6 +2041,8 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
         newText = newString.replace(/\r?\n/g, '\r\n');
       }
       if (count === 0) {
+        const beside = besides(vfs, key, oldString);
+        if (beside) throw new Error(`old_string was not found in /${key}: that text is in /${beside}. Nothing was changed. If it is the one to change, give that path.`);
         const diag = diagnoseEditMismatch(text, oldString);
         throw new Error(`old_string was not found in /${key}${diag}`);
       }
@@ -2334,6 +2360,13 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       if (typeof input.install_to === 'string') {
         const installed = await installExample(vfs, name, normalizePath(input.install_to));
         if (installed.root) invalidateReadTree(ctx, installed.root);
+        // (a small app says what is to be changed, and shows it: the next step is the change)
+        const change = SMALL_APP_FILES[installed.slug];
+        if (change) {
+          const at = (file: string) => `${installed.root}/${file}`;
+          for (const file of change) ctx.reads.set(at(file), vfs.version(`/${at(file)}`));
+          return `Copied the example into ${appLabel(installed.root)}. It works as it stands. To make another app of it, change three files and no other: index.html (the title, the words, and a field for each thing), app.js (what is done with them), and the "name" and "description" in manifest.json. They are now:\n\n${change.map((file) => `${at(file)}:\n${vfs.readText(`/${at(file)}`)}`).join('\n\n')}`;
+        }
         return `Copied the example into ${appLabel(installed.root)} (${installed.files} files).\n${describeApp(vfs, installed.root)}\nRun softn_check with app "${installed.root}" to see it in the preview. It is the example "${installed.name}" as it stands: when you make another app of it, change its files in this folder, its name in manifest.json, and its title and sample content with them.`;
       }
       const shown = await describeExample(name, typeof input.file === 'string' && input.file.trim() ? input.file : undefined);

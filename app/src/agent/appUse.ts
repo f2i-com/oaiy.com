@@ -53,6 +53,12 @@ export class AppUse {
     return vain.length ? `NOTHING CHANGED on the page when ${quoted(vain)} was clicked. ${report.problems.some((p) => p.level === 'error' && /startup/i.test(p.message)) ? 'An error stopped the app\'s script as it started (below), so what comes after it, such as this button\'s handler, was never set up: put that error right first.' : 'If that click should change something there, it does not work yet: find in the code what it is to run.'}` : null;
   }
 
+  /** `at` was started empty, and what was put in before is gone: nothing is missed there. */
+  forget(at: string): void {
+    for (const kept of [this.typed, this.shown, this.lost]) kept.delete(at);
+    for (const [key, { at: where }] of this.dead) if (where === at) this.dead.delete(key);
+  }
+
   /** What was typed into `at` and shown when it was last seen. */
   kept(at: string): string[] {
     return this.shown.get(at) ?? [];

@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Work it out</title>
+    <link rel="icon" href="./icon.svg" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main>
+      <h1>Work it out</h1>
+      <p class="about">How fast was that? Put in how far, and how long it took.</p>
+
+      <!-- What it is worked out from: one field for each thing, each with a name of its own. -->
+      <form id="ask">
+        <label>Kilometres <input name="distance" type="number" min="0" step="any" required /></label>
+        <label>Hours <input name="hours" type="number" min="0" step="any" required /></label>
+        <button>Work it out</button>
+      </form>
+
+      <ul id="answer" aria-live="polite"></ul>
+    </main>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

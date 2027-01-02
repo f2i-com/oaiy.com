@@ -21,6 +21,7 @@ const ICONS: Record<string, { shapes: Shape[]; fill?: boolean }> = {
   'chevron-down': { shapes: [['polyline', '6 9 12 15 18 9']] },
   'chevron-right': { shapes: [['polyline', '9 6 15 12 9 18']] },
   'chevron-up': { shapes: [['polyline', '6 15 12 9 18 15']] },
+  calculator: { shapes: [['rect', 4, 2, 16, 20, 2], ['rect', 8, 6, 8, 4, 0.5], ['line', 8, 14, 8, 14.01], ['line', 12, 14, 12, 14.01], ['line', 16, 14, 16, 14.01], ['line', 8, 18, 8, 18.01], ['line', 12, 18, 12, 18.01], ['line', 16, 18, 16, 18.01]] },
   check: { shapes: [['polyline', '20 6 9 17 4 12']] },
   checklist: { shapes: [['polyline', '2 6 4 8 8 4'], ['line', 11, 6, 22, 6], ['polyline', '2 13 4 15 8 11'], ['line', 11, 13, 22, 13], ['line', 4, 20, 5, 20], ['line', 11, 20, 22, 20]] },
   database: { shapes: [['path', 'M3 6a9 3.5 0 1 0 18 0 9 3.5 0 1 0-18 0M3 6v12a9 3.5 0 0 0 18 0V6M3 12a9 3.5 0 0 0 18 0']] },

@@ -1,0 +1,10 @@
+{
+  "engine": 2,
+  "name": "Kept list",
+  "version": "1.0.0",
+  "description": "A list that is kept: add, tick off and delete.",
+  "main": "index.html",
+  "icon": "icon.svg",
+  "files": { "ui": ["index.html"], "logic": ["list.js", "app.js"], "assets": ["styles.css", "icon.svg"] },
+  "config": { "theme": { "mode": "system" } }
+}

@@ -83,12 +83,18 @@ describe('a plan written another way', () => {
     expect(steps('# To-Do List App Complete\n1. index.html: a form\n2. [ ] Try it')).toEqual(['done: index.html: a form', 'pending: Try it']);
     expect(steps('# Split Bill App - Complete\n\nThe bill splitter app is complete with:\n- A form\n- Rounding\n\nAll tests passed.')).toEqual(['done: A form', 'done: Rounding']);
     expect(steps('# List - Complete and Tested\n\n## Features\n- Adds\n\n## Still to do\n- Deletes\n\n# Ship it\n- Send')).toEqual(['done: Adds', 'pending: Deletes', 'pending: Send']);
+    expect(steps('# Chores App Complete\n\nAll three components are implemented:\n- index.html: a form\n- app.js: a list\n\nFiles to change:\n- styles.css')).toEqual(['done: index.html: a form', 'done: app.js: a list', 'pending: styles.css']);
     expect(steps('# Setup - Done\nThen the tests:\n- Write them')).toEqual(['pending: Write them']);
     expect(steps('# Complete the page\n- [ ] Write it\n- ✅ Read it')).toEqual(['pending: Write it', 'done: Read it']);
     const now: Plan = { goal: 'Bill', items: [{ text: 'Write it', status: 'done' }, { text: 'Try it', status: 'active' }] };
     expect(steps('1. Write the page\n2. Write app.js:\n   - load the tasks\n   - show them\n3. Add "Milk" ✓\n   - [ ] and "Eggs"')).toEqual(['pending: Write the page', 'pending: Write app.js:', 'done: Add "Milk"', 'pending: and "Eggs"']);
     expect(steps('# Bill', now)).toEqual(['done: Write it', 'active: Try it']);
     expect(steps('# Bill - Done\n\nEvery feature works.', now)).toEqual(['done: Write it', 'done: Try it']);
+    // a word on how it goes, in place of a list: what is to come is the step, and where nothing is, it is done
+    expect(steps('Step 1 complete. Now try the app: add a few books.')).toEqual(['pending: Now try the app: add a few books.']);
+    expect(steps('Step 1 complete. The app works: three books added. Final check passed.')).toEqual(['done: Step 1 complete. The app works: three books added. Final check passed.']);
+    expect(steps('Step 1 done. Step 2: Change manifest.json.')).toEqual(['pending: Step 2: Change manifest.json.']);
+    expect(steps('Complete the page')).toEqual(['pending: Complete the page']);
     expect(() => readPlan({ plan: '# Bill' })).toThrow('there are no steps in it');
     expect(readPlan({ plan: 'Read it\nWrite it' }, { goal: 'The page', items: [] })).toMatchObject({ goal: 'The page', items: [{ text: 'Read it' }, { text: 'Write it' }] });
     expect(readPlan({ todos: [{ content: 'Read', status: 'in_progress', priority: 'high' }, { content: 'Write', status: 'completed' }] }).items).toEqual([{ text: 'Read', status: 'active' }, { text: 'Write', status: 'done' }]);
