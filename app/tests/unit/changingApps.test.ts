@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { readPlan, runTool } from '../../src/agent/tools';
-import { asItIs, asSavedBefore, leftBehind, stylesForAll, wordsOf, worksOtherwise } from '../../src/agent/changedApp';
+import { asItIs, asSavedBefore, leftBehind, stylesForAll, wordsGone, wordsOf, worksOtherwise } from '../../src/agent/changedApp';
 import { NetGate } from '../../src/gate/netgate';
 import { appHolding, appsMade } from '../../src/softn/softn';
 import { Vfs } from '../../src/vfs/vfs';
@@ -121,13 +121,25 @@ describe('a look given to every element of a kind', () => {
   const bytes = (files: Record<string, string>) => new Map(Object.entries(files).map(([path, text]) => [path, new TextEncoder().encode(text)]));
   const page = { 'index.html': '<h1>Mine</h1><button id="add">Add</button>', 'app.js': "const del = document.createElement('button');" };
   const was = bytes({ ...page, 'styles.css': 'h1 { font-size: 1rem; }\nbutton { color: #fff; background: #444; }' });
-  const after = (css: string) => stylesForAll(was, bytes({ ...page, 'styles.css': css })).map(({ tag, path }) => `${path}: ${tag}`);
+  const after = (css: string) => stylesForAll(was, bytes({ ...page, 'styles.css': css })).map(({ tag, path, rule }) => `${path}: ${tag}, was ${rule}`);
   it('is named where the app has several of them', () => {
-    expect(after('h1 { font-size: 1rem; }\nbutton { color: #fff; background: green; }')).toEqual(['styles.css: button']);
-    expect(after('h1 { font-size: 1rem; }\nbutton { color: #fff; background: #444; }\nbutton, a { background: green; }')).toEqual(['styles.css: button']);
+    expect(after('h1 { font-size: 1rem; }\nbutton { color: #fff; background: green; }')).toEqual(['styles.css: button, was button { color: #fff; background: #444; }']);
+    expect(after('h1 { font-size: 1rem; }\nbutton { color: #fff; background: #444; }\nbutton, a { background: green; }')).toEqual(['styles.css: button, was button { color: #fff; background: #444; }']);
   });
   it('is not where one was given a look, or there is one of it, or only the spacing is another', () => {
     expect(after('h1 { font-size: 3rem; }\nbutton { color: #fff; background: #444; }\n#add { background: green; }')).toEqual([]);
     expect(after('h1 { font-size: 1rem; }\nbutton {\n  color: #fff;\n  background: #444;\n}')).toEqual([]);
+  });
+});
+
+describe('the words an app shows no more', () => {
+  const bytes = (files: Record<string, string>) => new Map(Object.entries(files).map(([path, text]) => [path, new TextEncoder().encode(text)]));
+  const was = bytes({ 'index.html': '<title>Pay</title><style>p > b { color: red }</style><h1>Pay Calc</h1><button>Calculate</button>', 'app.js': 'const gross = h * r;\nif (a < b) go();\nout.innerHTML = `<p><strong>Gross pay:</strong> <span>${gross}</span></p>\n<p><strong>Tax amount:</strong> ${tax}</p>`;\nhead.textContent = "Your pay";' });
+  it('are those it had in its page and its drawing, and has nowhere now', () => {
+    expect(wordsGone(was, was)).toEqual([]);
+    expect(wordsGone(was, bytes({ 'index.html': '<h1>Pay Calc</h1><button>Calculate</button>', 'app.js': 'out.innerHTML = `<p>Regular pay: ${gross}</p>`; head.textContent = "Your pay";' }))).toEqual(['Gross pay:', 'Tax amount:']);
+  });
+  it('are not those that were moved', () => {
+    expect(wordsGone(was, bytes({ 'index.html': '<h1>Pay Calc</h1><button>Calculate</button><p>Gross pay:</p>', 'app.js': "line('Tax amount:'); head.textContent = 'Your pay';" }))).toEqual([]);
   });
 });

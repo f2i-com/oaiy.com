@@ -86,19 +86,30 @@ export function asSavedBefore(stores: Record<string, string>[], knew: ReadonlySe
  * The rules of the style sheets that the change gave other looks to, and that are for every element of a kind the app
  * has several of. Asked for a green Add button, Ajax made `button` green, and with it every Delete.
  */
-export function stylesForAll(was: AppAsItWas, now: AppAsItWas): Array<{ tag: string; path: string }> {
+export function stylesForAll(was: AppAsItWas, now: AppAsItWas): Array<{ tag: string; path: string; rule: string }> {
   const rules = (data: Uint8Array | undefined, path: string) => {
     const code = words(data).join('\n');
     const css = (/\.css$/i.test(path) ? code : [...code.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/gi)].map((m) => m[1]!).join('\n')).replace(/\/\*[\s\S]*?\*\//g, '');
     const found = new Map<string, string>();
-    for (const m of css.matchAll(/(?<=^|[{}])\s*([^{}@;]+?)\s*\{([^{}]*)\}/g)) for (const one of m[1]!.split(',')) found.set(one.trim(), `${found.get(one.trim()) ?? ''}${m[2]!.replace(/\s+/g, '')}`);
+    for (const m of css.matchAll(/(?<=^|[{}])\s*([^{}@;]+?)\s*\{([^{}]*)\}/g)) for (const one of m[1]!.split(',')) found.set(one.trim(), `${found.get(one.trim()) ?? ''}${m[2]!.trim().replace(/\s+/g, ' ')}`);
     return found;
   };
   const all = [...now].filter(([path]) => PROGRAM.test(path)).map(([, data]) => words(data).join('\n')).join('\n');
+  const bare = (looks = '') => looks.replace(/\s+/g, '');
   const several = (tag: string) => (all.match(new RegExp(`<${tag}[\\s>/]|createElement\\(\\s*['"\`]${tag}['"\`]`, 'gi')) ?? []).length > 1;
   return [...now].flatMap(([path, data]) => {
     if (!/\.(?:css|html?)$/i.test(path) || same(was.get(path), data)) return [];
     const before = rules(was.get(path), path);
-    return [...rules(data, path)].flatMap(([one, looks]) => (/^(?:button|input|select|a|p|li|label|h[2-6]|td|th|tr|img|form|section|article)$/i.test(one) && before.get(one) !== looks && several(one) ? [{ tag: one, path }] : []));
+    return [...rules(data, path)].flatMap(([one, looks]) => (/^(?:button|input|select|a|p|li|label|h[2-6]|td|th|tr|img|form|section|article)$/i.test(one) && bare(before.get(one)) !== bare(looks) && several(one) ? [{ tag: one, path, rule: before.has(one) ? `${one} { ${before.get(one)} }` : '' }] : []));
   });
+}
+
+/**
+ * The words an app showed before the change and has nowhere now: what it did and was not asked about goes as easily as
+ * what was. Asked to hold a right answer against "count overtime", Ajax took out the tax, which nobody had mentioned.
+ */
+export function wordsGone(was: AppAsItWas, now: AppAsItWas, most = 8): string[] {
+  const shown = (files: AppAsItWas) => [...files].filter(([path]) => PROGRAM.test(path)).flatMap(([, data]) => [...words(data).join('\n').replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1>/gi, (all) => (/^<style/i.test(all) ? '' : all.replace(/<[^>]*>/, '').replace(/<\/script>$/i, ''))).matchAll(/<(?!\/|script|style|title)[a-z][\w-]*(?:\s[^<>]*)?>\s*([^<>{}`$]{2,80}?)\s*(?=<|\$\{)|\b(?:textContent|innerText|placeholder|title)\s*=\s*(['"])([^'"\n]{2,80})\2/g)].map((m) => (m[1] ?? m[3]!).replace(/\s+/g, ' ').trim()).filter((w) => /\p{L}{3}/u.test(w)));
+  const text = [...now].filter(([path]) => PROGRAM.test(path)).map(([, data]) => words(data).join(' ').replace(/\s+/g, ' ')).join(' ').toLowerCase();
+  return [...new Set(shown(was))].filter((w) => !text.includes(w.toLowerCase())).slice(0, most);
 }

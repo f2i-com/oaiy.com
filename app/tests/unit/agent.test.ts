@@ -739,7 +739,8 @@ describe('tool rules', () => {
       return { ...quietPreview(), forget: () => { rows = []; }, inspect: async () => ({ ok: true, page: page(), problems: [] }),
         act: async (_: unknown, actions: Array<Record<string, string>>) => {
           const typed = actions.find((a) => a.fill)?.value;
-          if (works()) rows = typed ? [...rows, typed] : rows.slice(1);
+          const row = Number(actions.at(-1)?.nth ?? 1) - 1;
+          if (works()) rows = typed ? [...rows, typed] : rows.filter((_r, i) => i !== row);
           return { ok: true, page: page(), done: ['done'], problems: [] };
         } } as unknown as PreviewHost;
     };
@@ -763,8 +764,10 @@ describe('tool rules', () => {
     expect(mended.last).toContain('nothing on the page shows that anything was put in');
     expect(tries(mended.events)).toEqual(['failed', 'ok']);
     expect(mended.events.some((e) => e.type === 'notice')).toBe(false);
-    // left as it was: the person is told, and it is not tried again
-    const left = await run([write('BAD'), { text: 'Done.' }, { text: 'It is meant to be so.' }], false);
+    // left as it was: told once that nothing was changed, then the person is told, and it is not tried again
+    const left = await run([write('BAD'), { text: 'Done.' }, { text: 'It is meant to be so.' }, { text: 'It is.' }], false);
+    expect(left.requests).toBe(4);
+    expect(left.last).toContain('You changed nothing in apps/list/ since OAIY used it');
     expect(tries(left.events)).toEqual(['failed']);
     expect(left.events.filter((e) => e.type === 'notice').map((e) => (e as { message: string }).message).join()).toContain('OAIY tried apps/list/, and this does not work yet');
     // and before a model that says it works is held to a step it did not tick
@@ -1860,6 +1863,51 @@ describe('an app written file by file', () => {
     expect(messagesOf(fake.bodies[2])).not.toContain('did not fix them');
     expect(messagesOf(fake.bodies[3])).toContain('These are the same errors as before, so this step did not fix them');
     expect(events.at(-1)).toMatchObject({ type: 'error', message: expect.stringContaining('The same errors in app/ came back 3 times') });
+  });
+
+  it('puts an app that was there back as it last started, once, and has the change begun again', async () => {
+    const seeded = () => {
+      const vfs = new Vfs();
+      vfs.writeFile('/apps/pay/manifest.json', '{"name":"Pay","engine":2,"version":"1.0.0","main":"index.html"}', { parents: true });
+      vfs.writeFile('/apps/pay/index.html', '<h1>Pay</h1><script src="app.js"></script>');
+      vfs.writeFile('/apps/pay/app.js', 'const rate = 1;\n');
+      vfs.writeFile('/apps/pay/notes.txt', 'mine');
+      return vfs;
+    };
+    const preview = (vfs: Vfs, starts = (js: string) => !js.includes('BAD')) => ({ ...quietPreview(), check: async () => {
+      const ok = starts(vfs.readText('/apps/pay/app.js'));
+      return { ok, errors: ok ? [] : ['app.js:1 — rows is not iterable'], at: 0 };
+    } }) as unknown as PreviewHost;
+    const change = (content: string) => write('apps/pay/app.js', content);
+    const bad = (n: number) => change(`const BAD = ${n};\n`);
+
+    // what started in this run is what it goes back to, and the rest of the run goes on from there
+    let vfs = seeded();
+    let events: AgentEvent[] = [];
+    const fake = fakeProvider('openai', [{ calls: [{ name: 'read_file', input: { path: 'apps/pay/app.js' } }] }, change('const rate = 2;\n'), bad(1), bad(2), bad(3), change('const rate = 3;\n'), { text: 'Done.' }]);
+    await agentWith({ vfs, preview: preview(vfs) }).run('Change the rate', (e) => events.push(e));
+    expect(messagesOf(fake.bodies[5])).toContain('OAIY put apps/pay/ back as it was when it last started');
+    expect(messagesOf(fake.bodies[5])).toContain('apps/pay/app.js:\\nconst rate = 2;');
+    expect(events.filter((e) => e.type === 'notice').map((e) => (e as { message: string }).message).join()).toContain('so OAIY put apps/pay/ back as it was when it last started');
+    expect(events.at(-1)).toMatchObject({ type: 'done' });
+    expect(vfs.readText('/apps/pay/app.js')).toBe('const rate = 3;\n');
+
+    // broken again in the same way: the run stops, and what the person has works
+    vfs = seeded();
+    events = [];
+    fakeProvider('openai', [{ calls: [{ name: 'read_file', input: { path: 'apps/pay/app.js' } }] }, ...[1, 2, 3, 4, 5, 6].map(bad), { text: 'never asked' }]);
+    await agentWith({ vfs, preview: preview(vfs) }).run('Change the rate', (e) => events.push(e));
+    expect(events.at(-1)).toMatchObject({ type: 'error', message: expect.stringContaining('The app is back as it was when it last started.') });
+    expect(vfs.readText('/apps/pay/app.js')).toBe('const rate = 1;\n');
+    expect(vfs.readText('/apps/pay/notes.txt')).toBe('mine');
+
+    // one that did not start before either is left as the agent has it
+    vfs = seeded();
+    events = [];
+    fakeProvider('openai', [{ calls: [{ name: 'read_file', input: { path: 'apps/pay/app.js' } }] }, ...[1, 2, 3].map(bad), { text: 'never asked' }]);
+    await agentWith({ vfs, preview: preview(vfs, () => false) }).run('Change the rate', (e) => events.push(e));
+    expect(events.at(-1)).toMatchObject({ type: 'error', message: expect.not.stringContaining('The app is back') });
+    expect(vfs.readText('/apps/pay/app.js')).toBe('const BAD = 3;\n');
   });
 
   it('stops in the end where a file more at every step leaves the same errors, told on the way what to write', async () => {

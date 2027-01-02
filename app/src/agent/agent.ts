@@ -38,7 +38,7 @@ import { repairDanglingToolCalls } from './repair';
 import { ASK_USER_TOOL, parseAskUserInput, type AskUserHandler } from './askUser';
 import { useToolArgs } from './useTool';
 import { AppUse } from './appUse';
-import { asItIs, leftBehind, stylesForAll, wordsOf, worksOtherwise, type AppAsItWas } from './changedApp';
+import { asItIs, leftBehind, stylesForAll, wordsGone, wordsOf, worksOtherwise, type AppAsItWas } from './changedApp';
 import { tryApp } from './tryApp';
 import {
   EXIT_PLAN_MODE_SPEC,
@@ -804,6 +804,12 @@ const PREVIEW_TOOLS = new Set(['preview_screenshot', 'preview_viewport']);
 
 /** Files that make an app: writing one reads the app guide. */
 const APP_FILE = /(^|\/)(manifest\.json|[^/]+\.(ui|logic|sql|db|sqlite|sqlite3))$/i;
+/** That a change leaves the rest of an app as it was, and what of it may not have been. */
+const stays = (was: AppAsItWas, now: AppAsItWas) => {
+  const gone = wordsGone(was, now);
+  return `This was a change to an app the user has. All that it showed and did before stays, whether the request speaks of it or not: take nothing out of it.\n${gone.length ? `These words were in it before your change, and are nowhere in it now: ${gone.map((w) => `"${w}"`).join(', ')}. Unless the user asked for that, put back what they belonged to.\n` : ''}${left(leftBehind(was, now))}`;
+};
+
 /** A limit in what was asked for ("the hours above 40", "at least 3"): an answer may be right on one side of it only. */
 const LIMIT = /\b(?:above|over|more than|below|under|less than|at least|at most|up to|beyond|after|first|exceed\w*)\s+(?:the\s+)?[$€£]?\d/i;
 
@@ -1843,7 +1849,7 @@ export class Agent {
   }
 
   /** The new apps of this run that OAIY has used itself: how often, what they were then, and what was wrong; `null`, one it could not try. */
-  private readonly trials = new Map<string, { times: number; files: string; wrong: string[] } | null>();
+  private readonly trials = new Map<string, { times: number; files: string; wrong: string[]; asked?: boolean } | null>();
   /** What was asked for, and whether it was put beside what the new app shows. */
   private asked = '';
   private comparedWithAsked = 0;
@@ -1873,7 +1879,13 @@ export class Agent {
     for (const root of findApps(vfs).filter((r) => this.canTry(r) && !this.failingApps.has(r))) {
       const files = appFiles(vfs, root).map(([path, data]) => `${path}\n${data.byteLength < 300_000 ? new TextDecoder().decode(data) : data.byteLength}`).join('\n');
       const before = this.trials.get(root);
-      if (before && (before.files === files || before.times >= MOST_TRIALS)) continue;
+      if (before && before.times >= MOST_TRIALS) continue;
+      if (before?.files === files) {
+        // (told that Stop then Start began at 00:00, Ajax said that its change was right and an older version was tried)
+        if (!before.wrong.length || before.asked) continue;
+        before.asked = true;
+        return { say: `nothing in ${appLabel(root)} was changed since OAIY tried it, and that did not come right.`, ask: `You changed nothing in ${appLabel(root)} since OAIY used it. It used the files as they are now, no older version, from empty, and this is what it saw:\n${before.wrong.map((w) => `- ${w}`).join('\n')}\nSo the code does not do yet what you think it does. Read it line by line with that in mind, change what causes it, and try the same steps with softn_interact before you say it works.` };
+      }
       const id = `try-${Date.now()}-${root}`;
       emit({ type: 'check', id, root, state: 'running' });
       const trial = await tryApp(this.toolContext.preview!, root, /\b(?:localStorage|indexedDB|softn:sqlite)\b/.test(files), this.toolContext.signal, this.appsAsTheyWere.has(root) && { knew: wordsOf(this.appsAsTheyWere.get(root)!) }).catch((err) => {
@@ -1884,14 +1896,16 @@ export class Agent {
       const times = (before?.times ?? 0) + 1;
       this.trials.set(root, typeof trial === 'string' ? null : { times, files, wrong: trial.wrong });
       this.toolContext.appUse?.forget(appLabel(root));
+      const was = this.appsAsTheyWere.get(root);
       if (typeof trial === 'string') {
         emit({ type: 'check', id, root, state: 'ok', text: `OAIY did not try this one by itself: ${trial}.` });
         // (what there is to ask of an app OAIY does not try)
         const ask = this.neverUsed();
         if (ask) return { ask, say: ask };
-        continue;
+        if (!was || this.comparedWithAsked || !this.discovering || !this.asked) continue;
+        this.comparedWithAsked++;
+        return { say: `it holds ${appLabel(root)} against what you asked for.`, ask: `Before you finish, read again what was asked for: "${this.asked.slice(0, 1500)}"\n${stays(was, asItIs(vfs, root))}Go through the request point by point, and try each with softn_interact. Put right what is missing or wrong, in the files of ${appLabel(root)}. If nothing is, say in a sentence or two what you changed, and finish.` };
       }
-      const was = this.appsAsTheyWere.get(root);
       const did = `OAIY used ${appLabel(root)} itself, starting it empty${was ? ' (what the user has in it was set aside, and is back)' : ''}: ${trial.did.join('; ')}.`;
       emit({ type: 'check', id, root, state: trial.wrong.length ? 'failed' : 'ok', text: trial.wrong.length ? `${did}\nWhat did not come right:\n${trial.wrong.map((w) => `- ${w}`).join('\n')}` : `${did}\nAll of it came right.` });
       if (trial.wrong.length) {
@@ -1901,7 +1915,7 @@ export class Agent {
       // (and once more where it was changed for it: "left to do" for each person came to all there was, done or not)
       if (this.comparedWithAsked > 1 || !this.discovering || !this.asked) continue;
       this.comparedWithAsked++;
-      return { say: `it holds ${appLabel(root)} against what you asked for.`, ask: `${did} That came right. With all of it put in, the page showed:\n${trial.page.slice(0, 2500)}${trial.ticked ? `\n\nOnce "${trial.ticked.what}" was ticked, it showed:\n${trial.ticked.page.slice(0, 1500)}` : ''}${trial.twice && /\b(?:each|every|per|by)\b/i.test(this.asked) ? `\n\nWith one put in that was there already (${trial.twice.what}), it showed:\n${trial.twice.page.slice(0, 1500)}\nWhere a sum was asked for each of something, the two that are alike belong in one sum.` : ''}${trial.again && trial.again !== trial.page ? `\n\nStarted again after that, it showed:\n${trial.again.slice(0, 1200)}` : ''}\n\nNow read again what was asked for: "${this.asked.slice(0, 1500)}"\nGo through it point by point. Which line of the page above shows each thing that was asked for? Work out every number yourself from what was put in, and compare. ${LIMIT.test(this.asked) ? 'There is a limit in it: use the app once more with a number below it, and with one above, and work out both; what was right on one side has to stay right. ' : ''}${was ? left(leftBehind(was, asItIs(vfs, root))) : ''}Put right what is missing or wrong, in the files of ${appLabel(root)} (change this app, do not start another). If nothing is, say in a sentence or two what the app does, and finish.` };
+      return { say: `it holds ${appLabel(root)} against what you asked for.`, ask: `${did} That came right. With all of it put in, the page showed:\n${trial.page.slice(0, 2500)}${trial.ticked ? `\n\nOnce "${trial.ticked.what}" was ticked, it showed:\n${trial.ticked.page.slice(0, 1500)}` : ''}${trial.twice && /\b(?:each|every|per|by)\b/i.test(this.asked) ? `\n\nWith one put in that was there already (${trial.twice.what}), it showed:\n${trial.twice.page.slice(0, 1500)}\nWhere a sum was asked for each of something, the two that are alike belong in one sum.` : ''}${trial.again && trial.again !== trial.page ? `\n\nStarted again after that, it showed:\n${trial.again.slice(0, 1200)}` : ''}\n\nNow read again what was asked for: "${this.asked.slice(0, 1500)}"\nGo through it point by point. Which line of the page above shows each thing that was asked for? Work out every number yourself from what was put in, and compare. ${LIMIT.test(this.asked) ? 'There is a limit in it: use the app once more with a number below it, and with one above, and work out both; what was right on one side has to stay right. ' : ''}${was ? stays(was, asItIs(vfs, root)) : ''}Put right what is missing or wrong, in the files of ${appLabel(root)} (change this app, do not start another). If nothing is, say in a sentence or two what the app does, and finish.` };
     }
     return null;
   }
@@ -1938,7 +1952,7 @@ export class Agent {
   /** A look this run gave every button (or field, or row) of an app that was there, asked about once: only one may have been meant. */
   private styledAll(): string | null {
     if (this.askedOfStyles) return null;
-    const said = [...this.appsAsTheyWere].flatMap(([root, was]) => (this.checkedRoots.has(root) ? stylesForAll(was, asItIs(this.options.vfs, root)).map(({ tag, path }) => `In ${root}/${path} you changed the rule \`${tag}\`, and that is the look of every <${tag}> in the app, not of one. Was it asked for all of them? If only some were meant, put \`${tag}\` back as it was, and give those a rule of their own (by an id or a class they have: #add { … }).`) : []));
+    const said = [...this.appsAsTheyWere].flatMap(([root, was]) => (this.checkedRoots.has(root) ? stylesForAll(was, asItIs(this.options.vfs, root)).map(({ tag, path, rule }) => `In ${root}/${path} you changed the rule \`${tag}\`, and that is the look of every <${tag}> in the app, not of one. Was it asked for all of them? If only some were meant, ${rule ? `put this rule back as it was: \`${rule}\`` : `take \`${tag}\` out again`}, and below it give those a rule of their own (by an id or a class they have: #add { … }).`) : []));
     if (!said.length) return null;
     this.askedOfStyles = true;
     return said.slice(0, 3).join('\n');
@@ -2095,6 +2109,7 @@ export class Agent {
       if (check.ok) {
         this.failingApps.delete(root);
         this.sameCheck = { signature: '', count: 0, steps: 0 };
+        this.started.set(root, asItIs(vfs, root));
         continue;
       }
       this.failingApps.set(root, check.text);
@@ -2102,9 +2117,54 @@ export class Agent {
       const { count, steps } = (this.sameCheck = { signature: check.signature, count: same ? this.sameCheck.count + (added ? 0 : 1) : 1, steps: same ? this.sameCheck.steps + 1 : 1 });
       if (same && (added ? steps % SAME_CHECK_NOTE === 0 : count === SAME_CHECK_LIMIT - 1)) last.content += '\nThese are the same errors as before, so this step did not fix them. Change what they name: a file said to be missing is the next one to write.';
       if (steps >= SAME_CHECK_STEPS) stop = `The same errors in ${appLabel(root)} are still there after ${steps} steps, so the run stopped. Say "continue" to let it try again, or say how to fix it.`;
-      if (count >= SAME_CHECK_LIMIT) stop = `The same errors in ${appLabel(root)} came back ${SAME_CHECK_LIMIT} times after the agent's fixes, so the run stopped rather than keep trying the same thing. Say "continue" to let it try again, or say how to fix it.`;
+      if (count >= SAME_CHECK_LIMIT) {
+        const back = await this.putBack(root);
+        const again = back !== null && !this.begunAgain.has(root);
+        if (again) {
+          // (three repairs of one mistake, and a fourth is seldom the one: the change is begun again from what worked)
+          this.begunAgain.add(root);
+          emit({ type: 'notice', message: `The same error came back ${SAME_CHECK_LIMIT} times, so OAIY put ${appLabel(root)} back as it was when it last started, and the agent begins that change again.` });
+          this.sameCheck = { signature: '', count: 0, steps: 0 };
+          last.content += `\n\n[OAIY] That is the same error ${SAME_CHECK_LIMIT} times, so OAIY put ${appLabel(root)} back as it was when it last started. What you were adding is not in it now. Make the change again, in another way: a small edit at a time, each of which leaves it working.${back}`;
+        } else stop = `The same errors in ${appLabel(root)} came back ${SAME_CHECK_LIMIT} times after the agent's fixes, so the run stopped rather than keep trying the same thing. ${back !== null ? 'The app is back as it was when it last started. ' : ''}Say "continue" to let it try again, or say how to fix it.`;
+      }
     }
     return stop;
+  }
+
+  /** The files of each app as they were when it last started without an error in this run, and the apps begun again from those. */
+  private started = new Map<string, AppAsItWas>();
+  private begunAgain = new Set<string>();
+
+  /**
+   * An app that does not start put back as it was when it did: in this run, or before it (that it starts is looked at
+   * first). Gives what is to be said of its files, or null where there is no such state, and nothing is changed then.
+   */
+  private async putBack(root: string): Promise<string | null> {
+    const { vfs } = this.options;
+    const good = this.started.get(root) ?? this.appsAsTheyWere.get(root);
+    if (!good || !root || !this.toolContext.preview) return null;
+    const now = asItIs(vfs, root);
+    const write = (files: AppAsItWas, than: AppAsItWas) => [...files].filter(([path, data]) => than.get(path) !== data).map(([path, data]) => {
+      vfs.writeFile(`/${root}/${path}`, data, { parents: true });
+      return path;
+    });
+    const back = write(good, now);
+    const check = await checkApp(this.toolContext, root);
+    if (!check.ok) {
+      write(now, good);
+      for (const path of good.keys()) if (!now.has(path)) vfs.remove(`/${root}/${path}`);
+      return null;
+    }
+    this.failingApps.delete(root);
+    const texts = back.filter((path) => /\.(?:html?|[cm]?[jt]sx?|vue|ui|logic|css|json|py|php)$/i.test(path)).map((path) => [path, vfs.readText(`/${root}/${path}`)] as const);
+    const shown = texts.reduce((n, [, text]) => n + text.length, 0) < 14_000;
+    for (const [path] of texts) {
+      const key = `${root}/${path}`;
+      if (shown) this.toolContext.reads.set(key, vfs.version(`/${key}`));
+      else this.toolContext.reads.delete(key);
+    }
+    return shown ? ` The files that were put back are now:\n\n${texts.map(([path, text]) => `${root}/${path}:\n${text}`).join('\n\n')}` : ` Read ${texts.map(([path]) => `${root}/${path}`).join(', ')} again before you edit.`;
   }
 
   /** False when the current model has refused images or discovery reports no vision support. */
@@ -4950,6 +5010,8 @@ ${personInstructionsText(own)}` : ''}`;
       this.usedAnApp = this.askedToUse = this.askedOfExample = this.askedOfStyles = false;
       this.toolContext.appUse = new AppUse();
       this.trials.clear();
+      this.started.clear();
+      this.begunAgain.clear();
       this.asked = prompt.trim();
       this.comparedWithAsked = 0;
       this.tasksThisRun = 0;

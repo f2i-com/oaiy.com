@@ -360,7 +360,7 @@ for (const option of list.children) option.addEventListener('click', () => { if 
       const copied = await tool('softn_examples', { name, install_to: `small/${name}` });
       expect(!copied.isError && copied.content.includes('It works as it stands'), copied.content);
       const trial = await tried(`small/${name}`);
-      expect(trial.wrong?.length === 0 && trial.did.length === (name === 'calculator' ? 3 : 7), JSON.stringify(trial));
+      expect(trial.wrong?.length === 0 && trial.did.length === (name === 'calculator' ? 3 : 8), JSON.stringify(trial));
     }
     const text = (path) => page.evaluate((p) => new TextDecoder().decode(window.harness.read(p)), path);
     const put = async (root, form, script) => {

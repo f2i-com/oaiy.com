@@ -9,7 +9,7 @@ interface Faults {
   forgets?: boolean;
   forgetsTicks?: boolean;
   forgetsDeletes?: boolean;
-  deletes?: 'nothing' | 'all' | 'asks' | 'last';
+  deletes?: 'first' | 'nothing' | 'all' | 'asks' | 'last';
   adds?: 'nothing' | 'last' | 'nameless';
   ticks?: false;
   max?: number;
@@ -45,7 +45,7 @@ function listApp(faults: Faults = {}) {
           keep();
         } else if (a.click === 'Delete') {
           asking = faults.deletes === 'asks';
-          rows = faults.deletes === 'nothing' || asking ? rows : faults.deletes === 'all' ? [] : faults.deletes === 'last' ? rows.slice(0, -1) : rows.slice(1);
+          rows = faults.deletes === 'nothing' || asking ? rows : faults.deletes === 'all' ? [] : faults.deletes === 'last' ? rows.slice(0, -1) : faults.deletes === 'first' ? rows.slice(1) : rows.filter((_, i) => i !== Number(a.nth ?? 1) - 1);
           if (!faults.forgetsDeletes) keep();
         } else {
           if (faults.ticks !== false) rows = rows.map((r) => (r.name === a.click ? { ...r, done: true } : r));
@@ -109,7 +109,7 @@ describe('OAIY using an app its maker calls done', () => {
     const trial = await tried();
     expect(trial.wrong).toEqual([]);
     expect(trial.did).toEqual(['put in Name: Maple, Distance: 60, and pressed "Add"', 'put in Name: Birch, Distance: 80, and pressed "Add"', 'put in Name: Cedar, Distance: 90, and pressed "Add"',
-      'ticked "Maple"', 'started it again', 'pressed "Delete" on the first', 'started it again after that']);
+      'ticked "Maple"', 'started it again', 'pressed "Delete" on the first', 'started it again after that', 'pressed "Delete" on "Cedar", the last']);
     expect(trial.page).toContain('In all: 230 km');
     // (what it shows once one is ticked, for what is counted as left)
     expect(trial.ticked).toMatchObject({ what: 'Maple', page: expect.stringContaining('[x] checkbox "Maple"') });
@@ -124,6 +124,7 @@ describe('OAIY using an app its maker calls done', () => {
     expect(await wrong({ deletes: 'nothing' })).toBe('"Delete" was pressed, and nothing was deleted.');
     expect(await wrong({ deletes: 'asks' })).toBe('');
     expect(await wrong({ deletes: 'all' })).toBe('"Delete" was pressed on one, and 3 went.');
+    expect(await wrong({ deletes: 'first' })).toContain('"Delete" was pressed on the row of "Cedar", and "Birch" went');
     expect(await wrong({ adds: 'nothing' })).toContain('nothing on the page shows that anything was put in');
     expect(await wrong({ adds: 'nameless' })).toContain('"Maple" was put in, and shows nowhere on the page.');
     expect(await wrong({ ticks: false })).toBe('"Maple" was clicked to tick it, and is not ticked.');
@@ -178,9 +179,9 @@ describe('OAIY using an app its maker calls done', () => {
 
   it('puts a name in once more, with another number, where there is one name and a number', async () => {
     const trial = (await tried()) as Trial;
-    expect(trial.twice).toMatchObject({ what: 'Name: Cedar, Distance: 60' });
-    expect(trial.twice!.page.split('\n').filter((line) => line.startsWith('Cedar ('))).toEqual(['Cedar (90 km)', 'Cedar (60 km)']);
-    expect(trial.did.join(' ')).not.toContain('Cedar, Distance: 60');
+    expect(trial.twice).toMatchObject({ what: 'Name: Birch, Distance: 60' });
+    expect(trial.twice!.page.split('\n').filter((line) => line.startsWith('Birch ('))).toEqual(['Birch (80 km)', 'Birch (60 km)']);
+    expect(trial.did.join(' ')).not.toContain('Birch, Distance: 60');
     expect(((await tried({ forgets: true })) as Trial).twice).toBeUndefined();
   });
 
@@ -208,7 +209,7 @@ describe('OAIY using an app its maker calls done', () => {
     expect(await tryApp(timer(), 'apps/t', true)).toMatchObject({ did: ['pressed "Start"', 'saw it go from 05:00 to 04:58', 'pressed "Pause"', 'pressed "Start" to go on'], wrong: [] });
     expect(await wrong({ goesOn: true })).toEqual(['"Pause" was pressed, and the time goes on: 04:58, and a moment later 04:56.']);
     expect(await wrong({ stuck: true })).toEqual(['Once "Pause" was pressed, "Start" is disabled: it cannot be made to go on.']);
-    expect(await wrong({ anew: true })).toEqual(['It was paused at 04:58, and "Start" began again at 05:00: after a pause it has to go on from where it was.']);
+    expect((await wrong({ anew: true })).join()).toMatch(/^It was paused at 04:58, and "Start" began again at 05:00: after a pause it has to go on from where it was\. Count from the time that had run/);
     expect(await wrong({ still: true })).toEqual(['"Start" was pressed, and the time stays at 05:00.']);
   });
 

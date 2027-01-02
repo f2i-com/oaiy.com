@@ -159,7 +159,7 @@ async function startAndPause(preview: PreviewHost, app: PreviewTarget, empty: st
   did.push(`pressed "${on.click}" to go on`);
   const down = inSeconds(at(then)) < inSeconds(at(first));
   const [left, now] = [at(stands), at(clocksOn(again.page))];
-  if (down ? inSeconds(now) > inSeconds(left) : inSeconds(now) < inSeconds(left)) return tell([`It was paused at ${left}, and "${on.click}" began again at ${now}: after a pause it has to go on from where it was.`], again.page);
+  if (down ? inSeconds(now) > inSeconds(left) : inSeconds(now) < inSeconds(left)) return tell([`It was paused at ${left}, and "${on.click}" began again at ${now}: after a pause it has to go on from where it was. Count from the time that had run: where it is started, begin = Date.now() - elapsed, and not begin = Date.now().`], again.page);
   const last = await wait();
   return tell(at(clocksOn(last)) === now ? [`After "${hold.click}", "${on.click}" was pressed, and the time stays at ${now}.`] : [], last);
 }
@@ -248,6 +248,10 @@ const oddOn = (text: string): string | null => {
 
 /** The name on the row of the first Delete, where every row has one name and then its Delete; null where that is not so. */
 function rowOfFirst(page: string, names: string[]): string | null {
+  return rowNames(page, names)?.[0] ?? null;
+}
+const rowOfLast = (page: string, names: string[]) => rowNames(page, names)?.at(-1) ?? null;
+function rowNames(page: string, names: string[]): string[] | null {
   const segments: string[][] = [[]];
   for (const line of shownOn(page).split('\n')) {
     const b = buttonOn(line);
@@ -257,7 +261,8 @@ function rowOfFirst(page: string, names: string[]): string | null {
   }
   const rest = segments.pop()!;
   if (rest.length || segments.length < 2 || segments.slice(1).some((found) => new Set(found).size !== 1)) return null;
-  return segments[0]!.at(-1) ?? null;
+  const first = segments[0]!.at(-1);
+  return first ? [first, ...segments.slice(1).map((found) => found[0]!)] : null;
 }
 
 async function useApp(preview: PreviewHost, app: PreviewTarget, saves: boolean, signal?: AbortSignal): Promise<Trial | string> {
@@ -289,7 +294,9 @@ async function useApp(preview: PreviewHost, app: PreviewTarget, saves: boolean, 
   for (let i = 0; i < 3; i++) {
     let put = entries[i]!;
     let report: PageReport = await preview.act(app, [...put, press], signal);
-    if (!i && /did not send the form\..*\b(?:less|greater|between|at most|no more|valid value)\b/i.test(report.done?.at(-1) ?? '')) {
+    // (too large for it, as the browser says or as the page does: "enter a number from 1 to 20")
+    const limits = /\b(?:less|greater|between|at most|no more|valid value|too (?:large|big|high)|from \d+ to \d+|\d+ ?(?:-|–|to) ?\d+)\b/i;
+    if (!i && form.fields.some((f) => f.kind === 'number') && ((/did not send the form\./.test(report.done?.at(-1) ?? '') && limits.test(report.done!.at(-1)!)) || newOn(report.page, empty).split('\n').some((line) => /\b(?:enter|choose|pick|must|has to|between|invalid|valid|only)\b/i.test(line) && limits.test(line)))) {
       entries = [0, 1, 2].map((n) => entry(form.fields, n, true));
       put = entries[0]!;
       report = await preview.act(app, [...put, press], signal);
@@ -379,6 +386,19 @@ async function useApp(preview: PreviewHost, app: PreviewTarget, saves: boolean, 
         if (page !== null && count(page) > left) wrong.push('What was deleted is back when the app starts again: that change is not saved.');
         now = page ?? now;
       }
+    }
+  }
+  // (and the last of those that are left: one that always takes the first, or the last it was given, was right until here)
+  const still = deletesOn(now).length;
+  const end = rowOfLast(now, names);
+  if (remove && !wrong.length && end && still > 1) {
+    const report = await preview.act(app, [{ click: remove.click, nth: still }], signal);
+    const others = names.filter((name) => name !== end && has(now, name));
+    if (!report.error && count(report.page) < count(now)) {
+      did.push(`pressed "${remove.click}" on "${end}", the last`);
+      const lost = others.find((name) => !has(report.page, name));
+      if (has(report.page, end) && lost) wrong.push(`"${remove.click}" was pressed on the row of "${end}", and "${lost}" went: it deletes another than the one it stands on. Find it by something of its own (an id, or the entry itself: rows.indexOf(row)), not by a place in the page or in a list that is sorted or filtered.`);
+      now = report.page;
     }
   }
   // (a name that is there already, with another number: nothing else put in is alike twice where there is one name and no sort)
