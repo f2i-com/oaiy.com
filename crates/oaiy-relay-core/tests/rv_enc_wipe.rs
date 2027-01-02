@@ -5,7 +5,8 @@
 //! because it fails today (a finding).
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 use oaiy_crypto::zeroize::Secret;
 use oaiy_relay_core::admission::Bearer;
@@ -22,7 +23,11 @@ struct Needle {
     bytes: Vec<u8>,
 }
 
-static ARMED: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    /// Whether this thread is being measured. Only its own blocks are looked at: another thread (the test runner's, as the other test ends) can be given a block that still holds
+    /// what a measurement before this one left in it, and free it now, which is no copy of this crate's. It was counted as one about once in 2,000 runs.
+    static ARMED: Cell<bool> = const { Cell::new(false) };
+}
 static SET: AtomicPtr<Vec<Needle>> = AtomicPtr::new(std::ptr::null_mut());
 static FREED: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
 static MOVED: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
@@ -32,7 +37,7 @@ fn contains(block: &[u8], needle: &[u8]) -> bool {
 }
 
 unsafe fn scan(p: *mut u8, size: usize, counters: &[AtomicUsize; 16]) {
-    if !ARMED.load(Ordering::Relaxed) || p.is_null() || size == 0 || size > 1 << 20 {
+    if !ARMED.try_with(Cell::get).unwrap_or(false) || p.is_null() || size == 0 || size > 1 << 20 {
         return;
     }
     let set = SET.load(Ordering::Acquire);
@@ -76,10 +81,10 @@ fn measure<R>(results: &mut Vec<(String, usize)>, label: &str, needles: Vec<Need
         c.store(0, Ordering::Relaxed);
     }
     SET.store(set, Ordering::Release);
-    ARMED.store(true, Ordering::SeqCst);
+    ARMED.set(true);
     let out = f();
     drop(out);
-    ARMED.store(false, Ordering::SeqCst);
+    ARMED.set(false);
     SET.store(std::ptr::null_mut(), Ordering::Release);
     // SAFETY: `set` came from Box::into_raw above and nothing else frees it.
     let needles = unsafe { Box::from_raw(set) };
@@ -94,7 +99,7 @@ fn measure<R>(results: &mut Vec<(String, usize)>, label: &str, needles: Vec<Need
     results.push((label.to_string(), total));
 }
 
-/// The allocator counts the whole process, so two tests that arm it at once would count each other's blocks: the tests of this file take this lock for the whole of a measurement.
+/// The needles and the counters are the process's, so two tests that measure at once would mix them up: the tests of this file take this lock for the whole of a measurement.
 static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn scenarios() -> Vec<(String, usize)> {
