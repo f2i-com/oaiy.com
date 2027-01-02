@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { checkProject } from '../../src/softn/softn';
 import { WEB_STARTER_EXAMPLES } from '../../src/softn/knowledge/web-starters.generated';
-import { backendHabits, codeOnly, faultIsAt, missingIds, pageIsCut, neverSaved, notImported, pageGivesAll, pageHabits, scriptHabits, jsxHabits, sqlClock, unsetData } from '../../src/softn/webHabits';
+import { backendHabits, codeOnly, faultIsAt, missingIds, pageIsCut, neverSaved, notImported, pageGivesAll, pageHabits, scriptHabits, jsxHabits, sqlClock, unknownField, unsetData } from '../../src/softn/webHabits';
 import { Vfs } from '../../src/vfs/vfs';
 
 const said = (source: string, vue = false) => scriptHabits(source, vue).map((h) => `${h.line}: ${h.message.split(' ')[0]}`);
@@ -401,5 +401,19 @@ describe('one name declared twice', () => {
     expect(twice('const show = function show() {};\n')).toEqual([]);
     expect(twice("import { a as b } from './x.js';\nconst a = b;\n")).toEqual([]);
     expect(twice('// const x = 1;\nconst x = "const x = 2";\n')).toEqual([]);
+  });
+});
+
+describe('a sum of a field that no entry has', () => {
+  const html = '<form id="new"><input name="name"><input name="qty" type="number"><input name="price" type="number"></form>';
+  const of = (summary: string) => { const js = `import { keptList, sum } from './list.js';\nkeptList({ key: 'a', line: (r) => r.name, summary: (rows) => [${summary}] });`; return unknownField([['index.html', html], ['app.js', js]], [html, js]); };
+  it('is named, with the fields there are', () => {
+    expect(of("sum(rows, 'total')")[0]).toMatchObject({ path: 'app.js', line: 2 });
+    expect(of("sum(rows.filter((r) => !r.done), 'total')")[0]!.message).toContain('What an entry has: name, qty, price');
+  });
+  it('is no fault where the field is there, or worked out', () => {
+    expect(of("sum(rows, 'price')")).toEqual([]);
+    expect(of('sum(rows, (r) => r.price * r.qty)')).toEqual([]);
+    expect(of("sum(rows.map((r) => ({ ...r, total: r.price * r.qty })), 'total')")).toEqual([]);
   });
 });

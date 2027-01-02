@@ -55,6 +55,8 @@ keptList({
 });
 ```
 
+To add up what is worked out for each, give `sum` a function: `sum(rows, (row) => row.price * row.count)`.
+
 What else a list is often asked for is a line in the same call, and nothing in `list.js` has to change for it:
 
 ```js

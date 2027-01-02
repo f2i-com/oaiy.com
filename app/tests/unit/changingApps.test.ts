@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { readPlan, runTool } from '../../src/agent/tools';
-import { asItIs, keysGone, asSavedBefore, leftBehind, stylesForAll, wordsGone, wordsOf, worksOtherwise } from '../../src/agent/changedApp';
+import { deleteMoved, newFields, asItIs, keysGone, asSavedBefore, leftBehind, stylesForAll, wordsGone, wordsOf, worksOtherwise } from '../../src/agent/changedApp';
 import { NetGate } from '../../src/gate/netgate';
 import { appHolding, appsMade } from '../../src/softn/softn';
 import { Vfs } from '../../src/vfs/vfs';
@@ -170,5 +170,17 @@ describe('watching an app', () => {
     expect(done).toEqual([[{ click: 'Start' }, { wait: 3000 }], [{ wait: 4000 }, { wait: 4000 }, { wait: 4000 }, { wait: 4000 }, { wait: 1000 }], [{ wait: 100 }]]);
     vfs.writeFile('/apps/t/index.html', '<button>Begin</button>');
     expect(await use({ wait: 5000 })).not.toContain('OAIY waited no longer');
+  });
+});
+
+describe('what a change did to entries', () => {
+  const app = (js: string) => new Map([['app.js', new TextEncoder().encode(js)]]);
+  it('finds the fields that are new, and what they were given', () => {
+    expect([...newFields([{ list: JSON.stringify([{ name: 'Soap', qty: 2 }]), at: '3' }], new Set(['name', 'list']))]).toEqual([['qty', 2]]);
+  });
+  it('sees that Delete was put elsewhere', () => {
+    const was = "  const gone = make('button', 'Delete');\n  li.append(gone);";
+    expect(deleteMoved(app(was), app(`${was}\n  const edit = make('button', 'Edit');`))).toBe(false);
+    expect(deleteMoved(app(was), app("  edit.onclick = () => {\n    const gone = make('button', 'Delete');\n  };"))).toBe(true);
   });
 });

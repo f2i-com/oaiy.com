@@ -1,15 +1,15 @@
 // A list that is kept: this part is the same in every app, and needs no change. What is particular to one is in app.js.
 
-/** The sum of a field of the rows. */
-export const sum = (rows, field) => round(rows.reduce((all, row) => all + (Number(row[field]) || 0), 0));
+/** The sum of a field of the rows: sum(rows, 'price'); or of what is worked out for each: sum(rows, (row) => row.price * row.count). */
+export const sum = (rows, field) => round(rows.reduce((all, row) => all + (Number(of(row, field)) || 0), 0));
 
-/** The average of a field of the rows, to two places; 0 where there are none. */
+/** The average of a field of the rows (or of what is worked out for each), to two places; 0 where there are none. */
 export const average = (rows, field) => (rows.length ? round(sum(rows, field) / rows.length) : 0);
 
 /** The sum of `field` for each value of `by`, the largest first: totals(rows, 'category', 'amount') is [['Food', 20], …]. */
 export function totals(rows, by, field) {
   const all = new Map();
-  for (const row of rows) all.set(row[by], round((all.get(row[by]) ?? 0) + (Number(row[field]) || 0)));
+  for (const row of rows) all.set(row[by], round((all.get(row[by]) ?? 0) + (Number(of(row, field)) || 0)));
   return [...all].sort((a, b) => b[1] - a[1]);
 }
 
@@ -21,6 +21,8 @@ export const today = () => new Date(Date.now() - new Date().getTimezoneOffset() 
 
 /** The days from one date of a date field to another: daysBetween(today(), row.date) is 1 for tomorrow, -1 for yesterday. */
 export const daysBetween = (from, to) => Math.round((Date.parse(to) - Date.parse(from)) / 86_400_000);
+
+const of = (row, field) => (typeof field === 'function' ? field(row) : row[field]);
 
 const round = (n) => Math.round(n * 100) / 100;
 

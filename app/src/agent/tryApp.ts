@@ -1,5 +1,5 @@
 import type { PageReport, PreviewAction, PreviewTarget } from '../preview/preview';
-import { asSavedBefore } from './changedApp';
+import { asSavedBefore, newFields } from './changedApp';
 import type { PreviewHost } from './tools';
 
 /** What came of OAIY using an app by itself. */
@@ -10,6 +10,8 @@ export interface Trial {
   wrong: string[];
   /** What the page showed once everything was put in. */
   page: string;
+  /** Whether what was put in stands on the page as a list. */
+  listed?: boolean;
   /** What it showed once one row was ticked: what is counted as left has to be one less. */
   ticked?: { what: string; page: string };
   /** What it showed once a name that is there already was put in again, with another number: a sum for each name has both. */
@@ -198,7 +200,7 @@ async function pressOnly(preview: PreviewHost, app: PreviewTarget, empty: string
  * before (`changed`) has what it saved set aside meanwhile and put back, and is then looked at once more with that in it.
  * `saves`: whether its code keeps anything; `asked`: whether it was asked to.
  */
-export async function tryApp(preview: PreviewHost, root: string, saves: boolean, signal?: AbortSignal, changed: false | { knew: ReadonlySet<string> } = false, asked = false): Promise<Trial | string> {
+export async function tryApp(preview: PreviewHost, root: string, saves: boolean, signal?: AbortSignal, changed: false | { knew: ReadonlySet<string>; deleteMoved?: boolean } = false, asked = false): Promise<Trial | string> {
   const app: PreviewTarget = { kind: 'app', root };
   if (!preview.forget || (changed && !preview.setAside)) return 'there is no preview to try it in';
   const aside = changed ? preview.setAside!(app) : null;
@@ -209,17 +211,25 @@ export async function tryApp(preview: PreviewHost, root: string, saves: boolean,
     const odd = oddOn((await preview.inspect(app, signal)).page);
     return odd && `the page shows ${odd}`;
   };
-  const lacks = 'What was saved then has none of what is new: where that is missing, leave it out of the line or give it a value. Never delete what is saved.';
+  let fields = new Map<string, unknown>();
+  const lacks = () => {
+    const names = [...fields.keys()];
+    if (!names.length) return 'What was saved then has none of what is new: where that is missing, leave it out of the line or give it a value. Never delete what is saved.';
+    const or = (name: string) => `(row.${name} ?? ${typeof fields.get(name) === 'number' ? (/qty|quant|count|many|number|pieces|people/i.test(name) ? 1 : 0) : "''"})`;
+    return `The form is right, and so is what it saves now. But entries that were saved before have no ${names.map((n) => `"${n}"`).join(', ')}. So give ${names.length > 1 ? 'those values' : 'it a value'} everywhere the code reads ${names.length > 1 ? 'them' : 'it'}, such as ${names.slice(0, 2).map(or).join(' and ')} in place of row.${names[0]}. Never delete what is saved.`;
+  };
   let trial: Trial | string;
   try {
     trial = await useApp(preview, app, saves || asked, signal, asked);
+    if (changed && preview.saved) fields = newFields(preview.saved(app), changed.knew);
+    if (changed && changed.deleteMoved && typeof trial !== 'string' && !trial.wrong.length && trial.listed && !deletesOn(trial.page).length) trial.wrong.push('The entries are on the page, and none has a Delete beside it: your change took it away, or shows it only once something else is pressed. It was not asked for. Draw it on every row, as before.');
     // (where the person has nothing in it here, they may elsewhere: what was just put in, as the app saved it before)
     if (changed && !aside!.had && typeof trial !== 'string' && !trial.wrong.length && preview.saved && preview.save) {
       const before = asSavedBefore(preview.saved(app), changed.knew);
       if (before) {
         preview.save(app, before);
         const bad = await withWhatIsSaved();
-        if (bad) trial.wrong.push(`Started with entries as the app saved them before the change, ${bad}. ${lacks}`);
+        if (bad) trial.wrong.push(`Started with entries as the app saved them before the change, ${bad}. ${lacks()}`);
         else trial.did.push('started it with entries as it saved them before the change');
       }
     }
@@ -233,7 +243,7 @@ export async function tryApp(preview: PreviewHost, root: string, saves: boolean,
     return trial;
   }
   const bad = await withWhatIsSaved().catch(() => null);
-  if (bad) trial.wrong.push(`With what was saved in it before the change, ${bad}. ${lacks}`);
+  if (bad) trial.wrong.push(`With what was saved in it before the change, ${bad}. ${lacks()}`);
   else trial.did.push('looked at it with what had been saved before the change');
   return trial;
 }
@@ -462,7 +472,7 @@ async function useApp(preview: PreviewHost, app: PreviewTarget, saves: boolean, 
     const sifted = await sift(preview, app, empty, full, names, entries, signal);
     did.push(...sifted.did);
     wrong.push(...sifted.wrong);
-    if (wrong.length) return { did, wrong, page: full };
+    if (wrong.length) return { did, wrong, listed: true, page: full };
   }
   const first = names[0];
   let now = full;
@@ -470,7 +480,7 @@ async function useApp(preview: PreviewHost, app: PreviewTarget, saves: boolean, 
     const edited = await change(preview, app, full, names, form.button, signal);
     did.push(...edited.did);
     wrong.push(...edited.wrong);
-    if (wrong.length) return { did, wrong, page: full };
+    if (wrong.length) return { did, wrong, listed: true, page: full };
     if (edited.changed) names[names.indexOf(edited.changed)] = CHANGED;
     if (edited.page) now = edited.page;
   }
@@ -552,5 +562,5 @@ async function useApp(preview: PreviewHost, app: PreviewTarget, saves: boolean, 
     const report = await preview.act(app, [...put, press], signal);
     if (!report.error && answerOn(report.page, put) !== answerOn(now, put)) twice = { what: inWords(put), page: report.page };
   }
-  return { did, wrong, page: full, ...(afterTick ? { ticked: afterTick } : {}), ...(twice ? { twice } : {}) };
+  return { did, wrong, listed: true, page: full, ...(afterTick ? { ticked: afterTick } : {}), ...(twice ? { twice } : {}) };
 }

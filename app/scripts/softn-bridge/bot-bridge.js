@@ -763,7 +763,14 @@
     if (typeof action.fill === 'string' && isOther(action.fill, FIELDS, LISTS)) action = { select: action.fill, value: action.value, nth: action.nth };
     else if (typeof action.select === 'string' && !Array.isArray(action.value) && isOther(action.select, LISTS, FIELDS)) action = { fill: action.select, value: action.value, nth: action.nth };
     if (typeof action.fill === 'string') {
-      const el = find(action.fill, FIELDS, action.nth);
+      let el = find(action.fill, FIELDS, action.nth);
+      // (words are for a field that takes them: one without a label, opened on a row to change "Meditate", was passed
+      // over for the box to tick that is called "Meditate")
+      if (el.type === 'checkbox' && !/^(?:|true|false|on|off|yes|no|0|1|x|(?:un)?(?:checked|ticked))$/i.test(clean(String(action.value ?? '')))) {
+        try {
+          el = find(action.fill, 'textarea, [contenteditable="true"], input:not([type="checkbox"], [type="radio"])', action.nth);
+        } catch { /* (no such field: what is said of the box is right) */ }
+      }
       if (el.readOnly === true) throw new Error(`"${labelOf(el) || action.fill}" is read-only: the page writes in it, and a person cannot. If it opens something to choose from, click it.`);
       if (/^(?:radio|checkbox)$/.test(el.type)) return pick(el, action.value);
       lastUsed = el;

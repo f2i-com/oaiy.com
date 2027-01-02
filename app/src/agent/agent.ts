@@ -38,7 +38,7 @@ import { repairDanglingToolCalls } from './repair';
 import { ASK_USER_TOOL, parseAskUserInput, type AskUserHandler } from './askUser';
 import { useToolArgs } from './useTool';
 import { AppUse } from './appUse';
-import { asItIs, keysGone, leftBehind, stylesForAll, wordsGone, wordsOf, worksOtherwise, type AppAsItWas } from './changedApp';
+import { asItIs, deleteMoved, keysGone, leftBehind, stylesForAll, wordsGone, wordsOf, worksOtherwise, type AppAsItWas } from './changedApp';
 import { tryApp } from './tryApp';
 import {
   EXIT_PLAN_MODE_SPEC,
@@ -1895,7 +1895,7 @@ export class Agent {
       }
       const id = `try-${Date.now()}-${root}`;
       emit({ type: 'check', id, root, state: 'running' });
-      const trial = await tryApp(this.toolContext.preview!, root, /\b(?:localStorage|indexedDB|softn:sqlite)\b/.test(files), this.toolContext.signal, this.appsAsTheyWere.has(root) && { knew: wordsOf(this.appsAsTheyWere.get(root)!) }, TO_KEEP.test(this.asked)).catch((err) => {
+      const trial = await tryApp(this.toolContext.preview!, root, /\b(?:localStorage|indexedDB|softn:sqlite)\b/.test(files), this.toolContext.signal, this.appsAsTheyWere.has(root) && { knew: wordsOf(this.appsAsTheyWere.get(root)!), deleteMoved: deleteMoved(this.appsAsTheyWere.get(root)!, asItIs(vfs, root)) }, TO_KEEP.test(this.asked)).catch((err) => {
         if (this.toolContext.signal?.aborted) throw err;
         return 'the preview did not answer';
       });

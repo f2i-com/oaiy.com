@@ -337,6 +337,25 @@ export function unsetData(own: Array<[path: string, text: string]>, all: string[
   return out.slice(0, 4);
 }
 
+/**
+ * A sum of a field that no entry has: 0, whatever is put in. Asked to count how many of each are needed, Ajax wrote
+ * sum(rows, 'total') of entries with a quantity and a price, and the list said "Total: 0.00".
+ */
+export function unknownField(own: Array<[path: string, text: string]>, all: string[]): Array<Habit & { path: string }> {
+  for (const { path, text, code, lineAt } of scriptsOf(own)) {
+    const taken = /import\s*\{([^}]*)\}\s*from/.exec(code)?.[1]?.match(/\b(?:sum|average|totals)\b/g) ?? [];
+    if (!taken.length || !/from\s*['"]\.\/list\.js['"]/.test(text)) continue;
+    for (const m of code.matchAll(new RegExp(`(?<![\\w$.])(${taken.join('|')})\\(`, 'g'))) {
+      const call = text.slice(m.index, bracketEnd(code, m.index + m[0].length));
+      const field = /,\s*(['"])(\w+)\1\s*\)?$/.exec(call)?.[2];
+      if (!field || all.some((other) => new RegExp(`\\bname\\s*=\\s*["']?${field}\\b|(?<![\\w$])['"]?${field}['"]?\\s*:|\\.${field}\\s*=(?!=)|[{,]\\s*${field}\\s*[,}]`).test(other))) continue;
+      const fields = [...new Set(all.flatMap((other) => [...other.matchAll(/<(?:input|select|textarea)\b[^>]*\bname\s*=\s*["']?(\w+)/gi)].map((f) => f[1]!)))];
+      return [{ path, line: lineAt(m.index), message: `${m[1]}(…, '${field}') is 0 always: no entry has a "${field}". ${fields.length ? `What an entry has: ${fields.join(', ')}. ` : ''}For something worked out of them, write rows.reduce((all, row) => all + row.price * row.count, 0), with the names the entries have here.` }];
+    }
+  }
+  return [];
+}
+
 /** The scripts of an app's own files, each with the line of its file it begins at. */
 const scriptsOf = (own: Array<[path: string, text: string]>) =>
   own.flatMap(([path, text]) => (/\.html?$/i.test(path) ? partsOf(text).scripts : [{ line: 1, text }]).map((script) => ({ path, text: script.text, code: codeOnly(script.text), lineAt: (at: number) => script.line + script.text.slice(0, at).split('\n').length - 1 })));

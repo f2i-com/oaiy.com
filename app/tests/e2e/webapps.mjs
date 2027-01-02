@@ -21,9 +21,11 @@ const browser = await puppeteer.launch({ executablePath, headless: true });
 // what a person's browser gives it. (`overridePermissions` would refuse everything it does not name.)
 await (await browser.target().createCDPSession()).send('Browser.setPermission', { permission: { name: 'clipboard-read' }, setting: 'granted', origin: base });
 let failures = 0;
-// (node tests/e2e/webapps.mjs timer: only those with that in their name)
+// (node tests/e2e/webapps.mjs timer: only those with that in their name; 1/3: every third, to run them side by side)
+const [, part, parts] = /^(\d+)\/(\d+)$/.exec(process.argv[2] ?? '') ?? [];
+let at = 0;
 const check = async (name, fn) => {
-  if (process.argv[2] && !name.includes(process.argv[2])) return;
+  if (parts ? at++ % parts !== part - 1 : process.argv[2] && !name.includes(process.argv[2])) return;
   try {
     await fn();
     console.log(`ok   ${name}`);
@@ -505,6 +507,17 @@ at('find').oninput = show;${saves ? " at('ok').onclick = () => { held.title = at
     }
   });
 
+  await check('words are put in the field that takes them, not in the box to tick that is called as the field reads now', async () => {
+    await app('rename', {
+      'index.html': html('<ul id="l"></ul><script type="module" src="./app.js"></script>'),
+      'app.js': "let name = 'Meditate';\nconst l = document.getElementById('l');\nfunction draw() { l.innerHTML = `<li><label><input type=\"checkbox\"> ${name}</label> <button>Edit</button></li>`; l.querySelector('button').onclick = () => { const f = document.createElement('input'); f.value = name; f.onchange = () => { name = f.value; draw(); }; l.firstChild.append(f); }; }\ndraw();",
+    });
+    const use = async (...actions) => (await tool('softn_interact', { app: 'rename', actions })).content;
+    const said = await use({ click: 'Edit' }, { fill: 'Meditate', value: 'Swim' });
+    expect(said.includes('checkbox "Swim"') && !said.includes('Meditate"]'), said);
+    const box = await use({ fill: 'Swim', value: 'true' });
+    expect(box.includes('[x] checkbox "Swim"'), box);
+  });
   await check('of two buttons with one name, the one beside the field that was just filled is clicked', async () => {
     await app('two', {
       'index.html': html('<form id="a"><label>Kilometres <input id="km" type="number" required></label><button>Convert</button></form><form id="b"><label>Miles <input id="mi" type="number" required></label><button>Convert</button></form><ul><li><input aria-label="Points"><button class="give">Give</button></li><li><input aria-label="Bonus"><button class="give">Give</button></li></ul><p id="out"></p><script type="module" src="./app.js"></script>'),

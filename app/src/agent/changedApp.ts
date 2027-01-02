@@ -82,6 +82,36 @@ export function asSavedBefore(stores: Record<string, string>[], knew: ReadonlySe
   return dropped ? then : null;
 }
 
+/** The fields of the entries in `stores` that the app did not know before the change, each with a value it was given. */
+export function newFields(stores: Record<string, string>[], knew: ReadonlySet<string>): Map<string, unknown> {
+  const found = new Map<string, unknown>();
+  const look = (value: unknown, listed = false): void => {
+    if (typeof value === 'string' && /^\s*[[{]/.test(value)) {
+      try {
+        look(JSON.parse(value));
+      } catch { /* (text that only begins like that) */ }
+    } else if (Array.isArray(value)) for (const v of value) look(v, true);
+    else if (value && typeof value === 'object') {
+      for (const [key, v] of Object.entries(value)) {
+        if (listed && !knew.has(key)) found.set(key, v);
+        else look(v);
+      }
+    }
+  };
+  for (const store of stores) look(store);
+  return found;
+}
+
+/**
+ * Whether the change touched what puts a Delete on the page. Asked for a way to rename, Ajax drew each row's Delete only
+ * once Edit had been pressed.
+ */
+export function deleteMoved(was: AppAsItWas, now: AppAsItWas): boolean {
+  const puts = (app: AppAsItWas) => [...app].filter(([path]) => PROGRAM.test(path)).flatMap(([, data]) => words(data)).filter((line) => /(['"`>])\s*(?:delete|remove|[×✕✖✗❌🗑]\uFE0F?)\s*(?:['"`<]|$)/iu.test(line));
+  const has = new Set(puts(now));
+  return puts(was).some((line) => !has.has(line));
+}
+
 /**
  * The rules of the style sheets that the change gave other looks to, and that are for every element of a kind the app
  * has several of. Asked for a green Add button, Ajax made `button` green, and with it every Delete.
