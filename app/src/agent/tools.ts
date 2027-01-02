@@ -12,7 +12,7 @@ import { SandboxHost, globRegex, summarize } from '../sandbox/host';
 import { runInSandbox } from '../sandbox/runner';
 import { VfsError, normalizePath, parentOf, type Vfs } from '../vfs/vfs';
 import type { FrameReview, ToolCall, ToolResult, ToolSpec, Turn, VideoReview } from './protocol';
-import { appFiles, appLabel, checkProject, describeApp, findApps, formatFindings, guideFor, importSoftn, isWebApp, logicSyntax, resolveApp, softnAppOf } from '../softn/softn';
+import { appFiles, appHolding, appLabel, checkProject, describeApp, findApps, formatFindings, guideFor, importSoftn, isWebApp, logicSyntax, readManifest, resolveApp, softnAppOf } from '../softn/softn';
 import { faultIsAt, sqlClock } from '../softn/webHabits';
 import { previewActions } from './previewActions';
 import type { AppUse } from './appUse';
@@ -122,7 +122,7 @@ export function readPlan(input: Record<string, unknown>, current: Plan | null = 
   const items = raw
     .map((item): Record<string, unknown> => (typeof item === 'string' ? { text: item, status: 'pending' } : { ...(item as Record<string, unknown>), text: (item as Record<string, unknown> | null)?.text ?? (item as Record<string, unknown> | null)?.content }))
     .filter((item) => typeof item?.text === 'string' && item.text.trim())
-    .map((item) => ({ text: String(item.text).trim().slice(0, 200), status: readStatus(item.status) }))
+    .map((item) => standing({ text: String(item.text).trim().slice(0, 200), status: readStatus(item.status) }))
     .slice(0, MAX_PLAN_STEPS);
   if (!items.length) throw new Error('items is empty: give the whole checklist, e.g. [{"text": "Write the page", "status": "active"}, {"text": "Check it", "status": "pending"}], or change one step of the plan with step and status');
   const goal = typeof input.goal === 'string' && input.goal.trim() ? input.goal.trim().slice(0, 300) : current && input.goal === undefined ? current.goal : '';
@@ -184,6 +184,15 @@ function inProse(line: string): { text: string; status: string } {
     ?? /^step \d+(?:\s*[-–]\s*\d+)?\s*[:.)–—-]\s*(?:done|completed?|finished)\s*(?:$|[.!,;:–—✓✔✅-]\s*(.*)$)/i.exec(line);
   if (!m) return { text: line, status: 'pending' };
   return m[1] && /\b(?:now|next|then|still|remaining|to do|must|needs?|will)\b|^step \d/i.test(m[1]) ? { text: m[1], status: 'pending' } : { text: line, status: 'done' };
+}
+
+/** A step's own words for how it stands, where it begins with them: "[DONE] Read the page" is done, as "[x]" says it. */
+const STANDS = /^\[\s*([a-z][a-z _-]{2,14})\s*\]\s*[:–—-]?\s*(?=\S)/i;
+const STANDINGS = /^(?:done|completed?|finished|skipped|cancell?ed|active|in[_ -]progress|doing|running|working|started|current|pending|to[_ -]?do|open|not[_ -]started|waiting|next)$/i;
+function standing(item: { text: string; status: PlanStatus }): { text: string; status: PlanStatus } {
+  const said = STANDS.exec(item.text);
+  if (!said || !STANDINGS.test(said[1]!.trim())) return item;
+  return { text: item.text.slice(said[0].length), status: readStatus(said[1]) };
 }
 
 /** One step of the current plan given a new status or wording. */
@@ -256,6 +265,11 @@ export interface PreviewHost {
   viewport(): ViewportInfo;
   /** Forget what an app or a page saved: it starts empty the next time it is checked. */
   forget?(target: PreviewTarget): void;
+  /** The same for a while: what it saved is put back as it was. */
+  setAside?(target: PreviewTarget): { had: boolean; putBack: () => void };
+  /** What it has saved, and that set to something else. */
+  saved?(target: PreviewTarget): Record<string, string>[];
+  save?(target: PreviewTarget, stores: Record<string, string>[]): void;
   /** What it shows now. */
   readonly target: PreviewTarget | null;
 }
@@ -1244,7 +1258,7 @@ export const TOOLS: ToolSpec[] = [
   {
     name: 'softn_examples',
     description:
-      'Small apps that work as they stand, to change into another: kept-list (a form and a list that is kept: add, tick, delete, totals) and calculator (fields and an answer). Editable Container v2 starters (vanilla-js, react, vue, react-php with a PHP backend + XDB SQLite, fullstack-sqlite with a JS one), two-agents (an app whose agents are AI models, asked through OAIY) and complete classic SoftN apps. ' +
+      'Small apps that work as they stand, to change into another: kept-list (a form and a list that is kept: add, tick, delete, totals) , calculator (fields and an answer) and timer (a time that runs: a countdown, work and breaks, a stopwatch). Editable Container v2 starters (vanilla-js, react, vue, react-php with a PHP backend + XDB SQLite, fullstack-sqlite with a JS one), two-agents (an app whose agents are AI models, asked through OAIY) and complete classic SoftN apps. ' +
       'No arguments: the list. `name`: an app\'s files and manifest. `name` + `file`: read one of its files. `name` + `install_to`: copy the whole app into the project, into the new folder named, such as apps/shopping (it then shows in the preview; start from it or take parts of it).',
     parameters: { type: 'object', properties: { name: str, file: str, install_to: str } },
   },
@@ -1614,6 +1628,47 @@ function diagnoseEditMismatch(text: string, needle: string): string {
   return near ? `. The closest lines are:\n${near}` : '';
 }
 
+/**
+ * The place an edit means where only its spacing is not the file's: whole lines that are the same but for how far in they
+ * stand, in one place of the file and no other. Gives the file's own lines, and the new ones set in as those are. A
+ * third of a small model's edits were refused, many over a `</html>` written two spaces in; refused three times, it
+ * wrote the page again from memory and lost half of it. In Python, where how far in a line stands is what it means, only
+ * where all of them are out by the same.
+ */
+export function spacingAside(text: string, oldString: string, newString: string, strict = false): [was: string, now: string] | null {
+  const lines = (s: string) => s.replace(/\r/g, '').split('\n');
+  const bare = (line: string) => line.trim().replace(/[ \t]+/g, ' ');
+  const lead = (line: string) => /^[ \t]*/.exec(line)![0];
+  const trimmed = (all: string[]) => {
+    const from = all.findIndex((l) => l.trim());
+    return from < 0 ? [] : all.slice(from, all.length - [...all].reverse().findIndex((l) => l.trim()));
+  };
+  const file = lines(text);
+  const old = trimmed(lines(oldString));
+  if (!old.some((l) => /[\p{L}\p{N}]/u.test(l)) || old.join('').trim().length < 6 || old.length > file.length) return null;
+  const want = old.map(bare);
+  const places: number[] = [];
+  for (let at = 0; at + want.length <= file.length && places.length < 2; at++) if (want.every((l, j) => bare(file[at + j]!) === l)) places.push(at);
+  if (places.length !== 1) return null;
+  const was = file.slice(places[0], places[0]! + old.length);
+  const filled = old.flatMap((l, i) => (l.trim() ? [i] : []));
+  const first = filled[0]!;
+  const shifts = new Map(filled.map((i) => [lead(old[i]!), lead(was[i]!)] as const).reverse());
+  // (how far the first line is out, for a line set in as none of the old ones was)
+  const [from, to] = [lead(old[first]!), lead(was[first]!)];
+  if (strict && filled.some((i) => lead(was[i]!).length - lead(old[i]!).length !== to.length - from.length)) return null;
+  const now = (newString.trim() ? trimmed(lines(newString)) : []).map((line) => {
+    if (!line.trim()) return '';
+    const same = old.findIndex((l) => l === line);
+    if (same >= 0) return was[same]!;
+    const own = lead(line);
+    return (shifts.get(own) ?? (own.startsWith(from) ? to + own.slice(from.length) : to.endsWith(from) && own.length < from.length ? to.slice(0, Math.max(0, to.length - (from.length - own.length))) : own)) + line.slice(own.length);
+  });
+  const nl = text.includes('\r\n') ? '\r\n' : '\n';
+  // (taken by line: the same words may begin in the middle of a longer line before)
+  return [was.join(nl), now.join(nl)];
+}
+
 /** The one other file of the same folder that has this text: a model with two files before it names the wrong one. */
 function besides(vfs: Vfs, key: string, needle: string): string | null {
   const wanted = needle.trim().replace(/\r\n/g, '\n');
@@ -1805,6 +1860,31 @@ interface ToolOut {
   review: FrameReview[];
   /** Videos to split into frames and verify automatically (generate_video when vision is enabled). */
   videoReview: VideoReview[];
+}
+
+/** Whether an edit's old text shows that the file is known: a whole line or more of it, with something in it, that is there once. */
+const knowsIt = (text: string, oldString: string): boolean => {
+  const old = oldString.replace(/\r/g, '').trim();
+  const at = `\n${text.replace(/\r/g, '').replace(/[ \t]+$/gm, '')}\n`;
+  return old.length >= 16 && new RegExp(`\\n[ \\t]*${old.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\n`).test(at) && at.split(old).length === 2;
+};
+
+/** What a small app's own files may come to, shown where an example was asked for in its folder. */
+const SHOWN_APP_CHARS = 16_000;
+
+/**
+ * Why no example is copied into an app that is there, and the app's own page and scripts to go on with: the next step is
+ * the change, as it is after an example. A larger app's files are named, to be read as they are needed.
+ */
+function appThere(ctx: ToolContext, root: string): string {
+  const { vfs } = ctx;
+  const name = readManifest(vfs, root)?.name;
+  const own = appFiles(vfs, root).map(([path]) => path).filter((path) => /\.(?:html?|[cm]?[jt]sx?|vue|ui|logic|css|py|php)$/i.test(path) && !/(?:^|\/)(?:vendor|lib)\/|\.min\./i.test(path));
+  const texts = own.map((path) => `${root}/${path}:\n${vfs.readText(`/${root}/${path}`)}`);
+  const head = `${appLabel(root)} is an app already${typeof name === 'string' && name.trim() ? `, "${name.trim().slice(0, 80)}"` : ''}: nothing was copied into it. An example is for a new app, in a folder of its own. To change this one, edit its own files with edit_file, and keep what the user did not ask about.`;
+  if (texts.join('').length > SHOWN_APP_CHARS) return `${head} Read those the change is about first.\n${describeApp(vfs, root)}`;
+  for (const path of own) ctx.reads.set(`${root}/${path}`, vfs.version(`/${root}/${path}`));
+  return `${head} They are now:\n\n${texts.join('\n\n')}`;
 }
 
 async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<string> {
@@ -2045,7 +2125,9 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       const key = normalizePath(need(input, 'path'));
       const oldString = need(input, 'old_string');
       const newString = need(input, 'new_string');
-      requireFreshRead(ctx, key, 'edit');
+      // (one it knows by other means, as `cat` shows it: whole lines it gives, that stand there once, are what it has seen)
+      const unread = ctx.reads.get(key) === undefined && vfs.exists(`/${key}`) && knowsIt(vfs.readText(`/${key}`), oldString);
+      if (!unread) requireFreshRead(ctx, key, 'edit');
       refuseRunaway(newString);
       const text = vfs.readText(`/${key}`);
       if (!oldString) throw new Error('old_string is empty');
@@ -2074,6 +2156,14 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
         newText = newText.replace(/\r?\n/g, '\r\n');
       }
       if (count === 0) {
+        const placed = spacingAside(text, oldString, newString, /\.(?:py|ya?ml)$/i.test(key));
+        if (placed && placed[0] !== placed[1] && text.split(placed[0]).length === 2) {
+          [oldText, newText] = placed;
+          count = 1;
+          meant = '; its lines were found with another indentation, and the file kept its own';
+        }
+      }
+      if (count === 0) {
         const beside = besides(vfs, key, oldString);
         if (beside) throw new Error(`old_string was not found in /${key}: that text is in /${beside}. Nothing was changed. If it is the one to change, give that path.`);
         const diag = diagnoseEditMismatch(text, oldString);
@@ -2088,6 +2178,8 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       vfs.writeFile(`/${key}`, next);
       ctx.reads.set(key, vfs.version(`/${key}`));
       invalidateReadSpans(ctx, key);
+      // (the rest of it may not have been seen: it is not to be written over from memory)
+      if (unread) ctx.reads.set(`${key}#partial`, ctx.reads.get(key)!);
       return `edited /${key} (${count} replacement${count === 1 ? '' : 's'}${meant})`;
     }
     case 'apply_patch': {
@@ -2391,12 +2483,16 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       const name = typeof input.name === 'string' ? input.name.trim() : '';
       if (!name) return listExamples();
       if (typeof input.install_to === 'string') {
+        // (asked to add a field to "my shopping list app", Ajax copied an example into that app's folder, changed the
+        // copy, and said it was done: the app itself was as before)
+        const made = appHolding(vfs, normalizePath(input.install_to));
+        if (made) throw new Error(appThere(ctx, made));
         const installed = await installExample(vfs, name, normalizePath(input.install_to)).catch((err) => {
           // (the new app's own name given for the example's: told only which examples there are, Ajax said "kept-list is
           // what is needed" and made the same call three times more)
           if (!/^There is no example/.test(String(err?.message))) throw err;
           const call = (example: string) => JSON.stringify({ name: example, install_to: input.install_to });
-          throw new Error(`${err.message} "name" is the example to copy, and "install_to" the folder of your new app. For a list that is kept, call softn_examples with ${call('kept-list')}; for something that is worked out, with ${call('calculator')}.`);
+          throw new Error(`${err.message} "name" is the example to copy, and "install_to" the folder of your new app. For a list that is kept, call softn_examples with ${call('kept-list')}; for something that is worked out, with ${call('calculator')}; for a time that runs, with ${call('timer')}.`);
         });
         if (installed.root) invalidateReadTree(ctx, installed.root);
         // (a small app says what is to be changed, and shows it: the next step is the change)

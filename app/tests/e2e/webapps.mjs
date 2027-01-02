@@ -21,7 +21,9 @@ const browser = await puppeteer.launch({ executablePath, headless: true });
 // what a person's browser gives it. (`overridePermissions` would refuse everything it does not name.)
 await (await browser.target().createCDPSession()).send('Browser.setPermission', { permission: { name: 'clipboard-read' }, setting: 'granted', origin: base });
 let failures = 0;
+// (node tests/e2e/webapps.mjs timer: only those with that in their name)
 const check = async (name, fn) => {
+  if (process.argv[2] && !name.includes(process.argv[2])) return;
   try {
     await fn();
     console.log(`ok   ${name}`);
@@ -382,6 +384,59 @@ for (const option of list.children) option.addEventListener('click', () => { if 
     }
     // nothing of the try is left for the person
     expect((await shown('small/kept-list')).includes('Nothing here yet.'), await shown('small/kept-list'));
+    // (an app that was there and was changed: what the person has in it is put back as it was, once OAIY has tried it)
+    const mine = () => page.evaluate(async () => { const { preview } = window.harness; const aside = preview.setAside({ kind: 'app', root: 'small/kept-list' }); aside.putBack(); await preview.check({ kind: 'app', root: 'small/kept-list' }); return aside.had; });
+    expect(!(await mine()), 'nothing is saved in it yet');
+    const added = await tool('softn_interact', { app: 'small/kept-list', actions: [{ fill: 'Date', value: '2027-01-05' }, { fill: 'Kilometres', value: '42' }, { click: 'Add' }] });
+    expect(added.content.includes('2027-01-05: 42 km'), added.content);
+    const changed = await page.evaluate(async () => (await import('/src/agent/tryApp.ts')).tryApp(window.harness.preview, 'small/kept-list', true, undefined, { knew: new Set() }));
+    expect(typeof changed === 'object' && !changed.wrong.length && !changed.page.includes('42 km') && changed.did.at(-1).startsWith('looked at it with what had been saved'), JSON.stringify(changed));
+    await new Promise((done) => setTimeout(done, 400));
+    expect(await mine(), 'what the person had is kept');
+    const back = await shown('small/kept-list');
+    expect(back.includes('2027-01-05: 42 km') && back.split('km').length === (await shown('small/kept-list')).split('km').length && !back.includes('Maple') && !back.includes('60 km'), back);
+    await page.evaluate(() => window.harness.preview.forget({ kind: 'app', root: 'small/kept-list' }));
+    // (and where they have nothing in it, entries are made as the app saved them before its new field)
+    const older = async (words) => { const line = await text('small/kept-list/app.js'); await page.evaluate(([path, script]) => window.harness.write(path, script), ['small/kept-list/app.js', line.replace('${run.shoes}', () => words)]);
+      return page.evaluate(async () => (await import('/src/agent/tryApp.ts')).tryApp(window.harness.preview, 'small/kept-list', true, undefined, { knew: new Set(['id', 'done', 'date', 'km']) })); };
+    const bare = await older('${run.shoes}');
+    expect(bare.wrong?.some((w) => w.startsWith('Started with entries as the app saved them before the change, the page shows "undefined" in')), JSON.stringify(bare));
+  });
+
+  await check('the timer to start from runs down, holds, goes on and takes its stages in turn, and is a stopwatch without them', async () => {
+    const copied = await tool('softn_examples', { name: 'timer', install_to: 'small/timer' });
+    expect(!copied.isError && copied.content.includes('It works as it stands'), copied.content);
+    const trial = await tried('small/timer');
+    expect(trial.wrong?.length === 0 && trial.did.some((d) => d.includes('to go on')), JSON.stringify(trial));
+    const at = (file) => `small/timer/${file}`;
+    const old = await page.evaluate((p) => new TextDecoder().decode(window.harness.read(p)), at('index.html'));
+    const write = async (files) => {
+      await page.evaluate((all) => { for (const [path, words] of all) window.harness.write(path, words); }, files);
+      await tool('softn_check', { app: 'small/timer' });
+    };
+    const use = async (...actions) => (await tool('softn_interact', { app: 'small/timer', actions })).content;
+    // work and breaks in turns, each of them counted, and the time that ran while the app was shut with them
+    await write([[at('index.html'), old.replace(/<form[\s\S]*<\/form>/, '<form id="settings"><label>Work <input name="work" type="number" step="any" value="0.02"></label><label>Rest <input name="rest" type="number" step="any" value="0.02"></label></form>')], [at('app.js'), (await guide('js', 2)).replace('rounds: 8', 'rounds: 2')]]);
+    const turns = await use({ click: 'Start' }, { wait: 1500 });
+    expect(turns.includes('Break') && turns.includes('Done today: 1') && turns.includes('"Pause"'), turns);
+    await new Promise((done) => setTimeout(done, 4500));
+    const over = await shown('small/timer');
+    expect(over.includes('That was the day') && over.includes('Done today: 2') && over.includes('00:00') && over.includes('"Start"'), over);
+    await tool('softn_check', { app: 'small/timer' });
+    const again = await shown('small/timer');
+    expect(again.includes('That was the day') && again.includes('Done today: 2'), again);
+    const anew = await use({ click: 'Start' }, { wait: 300 }, { click: 'Pause' });
+    expect(anew.includes('Work') && anew.includes('Round 1') && anew.includes('"Continue"'), anew);
+    // and a stopwatch, with no form, no Lap and no list in the page
+    await write([[at('index.html'), old.replace(/<form[\s\S]*<\/form>/, '')], [at('app.js'), "import { timer } from './timer.js';\ntimer({ key: 'run' });"]]);
+    const laps = await use({ click: 'Start' }, { wait: 1200 }, { click: 'Lap' }, { wait: 700 }, { click: 'Lap' }, { click: 'Pause' });
+    expect(/00:01\.[2-9] \(00:01\.[2-9]\)/.test(laps) && /00:0[01]\.\d \(00:0[12]\.\d\)/.test(laps) && laps.includes('Paused'), laps);
+    const held = /00:0\d\.\d(?! ?\()/.exec(laps.split('Paused')[1])?.[0];
+    await tool('softn_check', { app: 'small/timer' });
+    const kept = await shown('small/timer');
+    expect(held && kept.includes(held) && kept.includes('"Continue"'), `${held}: ${kept}`);
+    const cleared = await use({ click: 'Reset' });
+    expect(cleared.includes('00:00.0') && cleared.includes('Ready') && !/\(00:0/.test(cleared), cleared);
   });
 
   await check('a box for the answer is said to be read-only, is not typed in, and its answer counts when OAIY uses the app', async () => {

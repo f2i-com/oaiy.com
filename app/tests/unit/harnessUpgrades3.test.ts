@@ -248,15 +248,42 @@ describe('AI Agent Harness Upgrades Wave 3', () => {
     expect(await spelled("a.split('\\n');\n", "split('\\n')", "split('\\t')")).toEqual(["a.split('\\t');\n", 'edited /src/spelled.ts (1 replacement)']);
     expect(await spelled('load();\n', 'load();\\nhide();', 'x')).toBe('refused');
 
-    // Indentation mismatch reports exact line span + indent diff + verbatim lines
+    // Where only the indentation is another, the lines are found, and the new ones set in as the file's are
+    const spaced = async (file: string, old_string: string, new_string: string, path = 'src/spaced.html') => {
+      ctx.vfs.writeFile(`/${path}`, file, { parents: true });
+      await runTool({ id: 's3', name: 'read_file', input: { path } }, ctx);
+      const done = await runTool({ id: 's4', name: 'edit_file', input: { path, old_string, new_string } }, ctx);
+      return done.isError ? 'refused' : ctx.vfs.readText(`/${path}`);
+    };
+    const page = '<body>\n    <main>\n      <p>One</p>\n    </main>\n  </body>\n</html>\n';
+    expect(await spaced(page, '      <p>One</p>\n    </main>\n  </body>\n  </html>', '      <p>One</p>\n      <ul>\n        <li>Two</li>\n      </ul>\n    </main>\n  </body>\n  </html>'))
+      .toBe('<body>\n    <main>\n      <p>One</p>\n      <ul>\n        <li>Two</li>\n      </ul>\n    </main>\n  </body>\n</html>\n');
+    expect(await spaced(page, '\n<main>\n<p>One</p>\n</main>\n', '<main>\n<p>Two</p>\n</main>')).toBe(page.replace('One', 'Two').replace('      <p>', '    <p>'));
+    expect(await spaced(page.replaceAll('\n', '\r\n'), '<p>One</p>\n</main>', '<p>One</p>\n<hr>\n</main>')).toBe('<body>\r\n    <main>\r\n      <p>One</p>\r\n      <hr>\r\n    </main>\r\n  </body>\r\n</html>\r\n');
+    // (not where it stands twice, where a word is another, nor in Python where the lines are not all out by the same)
+    expect(await spaced('  <b>One</b>\n    <b>One</b>\n', '<b>One</b>\n\n', '<b>Two</b>\n\n')).toBe('refused');
+    expect(await spaced(page, '<main>\n<p>Ones</p>', '<main>')).toBe('refused');
+    expect(await spaced('def f():\n    if a:\n        go()\n', 'if a:\n    go()', 'if b:\n    go()\n    stop()', 'src/spaced.py')).toBe('def f():\n    if b:\n        go()\n        stop()\n');
+    expect(await spaced('def f():\n    if a:\n        go()\n', 'if a:\ngo()', 'if b:\ngo()', 'src/spaced.py')).toBe('refused');
+
+    // A file it knows by other means (`cat`) is edited by whole lines of it, and not written over
+    ctx.vfs.writeFile('/src/known.js', 'const first = 1;\nconst second = 2;\n');
+    const known = (name: string, input: Record<string, unknown>) => runTool({ id: 'k', name, input: { path: 'src/known.js', ...input } }, ctx);
+    expect((await known('edit_file', { old_string: 'second = 2', new_string: 'second = 3' })).content).toContain('read /src/known.js before you edit it');
+    expect((await known('edit_file', { old_string: 'const second = 2;', new_string: 'const second = 3;' })).isError).toBe(false);
+    expect((await known('write_file', { content: 'x' })).content).toContain('read all of /src/known.js before replacing it');
+
+    // Indentation mismatch reports exact line span + indent diff + verbatim lines, where it may be meant
+    ctx.vfs.writeFile('/src/demo.py', '# one\n  def f():\n    const = 1\n', { parents: true });
+    await runTool({ id: 'r3', name: 'read_file', input: { path: 'src/demo.py' } }, ctx);
     const indent = await runTool(
-      { id: 'e3', name: 'edit_file', input: { path: 'src/demo.ts', old_string: '  const x = 1;\n  return x;', new_string: '  const x = 2;\n  return x;' } },
+      { id: 'e3', name: 'edit_file', input: { path: 'src/demo.py', old_string: 'def f():\nconst = 1', new_string: 'def f():\nconst = 2' } },
       ctx,
     );
     expect(indent.isError).toBe(true);
     expect(indent.content).toContain('lines 2-3');
     expect(indent.content).toContain('different indentation');
-    expect(indent.content).toContain('2\t    const x = 1;');
+    expect(indent.content).toContain('3\t    const = 1');
 
     // apply_patch blocks runaway nesting
     const runawayPatch = `*** Begin Patch\n*** Add File: bad.js\n+const x = ${'f('.repeat(40)}\n*** End Patch`;

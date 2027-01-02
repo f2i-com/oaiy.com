@@ -1,10 +1,10 @@
 # Build a SoftN Container v2 app in OAIY
 
-Choose the stack the user asks for. Where they ask for none, a small app starts from `kept-list` or `calculator` (see "Small apps"), and any other from Vanilla JavaScript. React and Vue use the same HTML, CSS and JavaScript project layout. For an app that needs a server and a database, use **React + PHP** (`react-php`: React in TSX, a PHP API) or **Full-Stack SQLite** (`fullstack-sqlite`: plain JavaScript, a JavaScript API). Both keep their data in **XDB SQLite**, and run whole and offline inside the sandboxed Container v2 runtime. The backend can be PHP, JavaScript, TypeScript, Python or Rust, with any frontend.
+Choose the stack the user asks for. Where they ask for none, a small app starts from `kept-list`, `calculator` or `timer` (see "Small apps"), and any other from Vanilla JavaScript. React and Vue use the same HTML, CSS and JavaScript project layout. For an app that needs a server and a database, use **React + PHP** (`react-php`: React in TSX, a PHP API) or **Full-Stack SQLite** (`fullstack-sqlite`: plain JavaScript, a JavaScript API). Both keep their data in **XDB SQLite**, and run whole and offline inside the sandboxed Container v2 runtime. The backend can be PHP, JavaScript, TypeScript, Python or Rust, with any frontend.
 
 ## Start a project
 
-Call `softn_examples` with `name` set to `kept-list`, `calculator`, `vanilla-js`, `react`, `vue`, `react-php`, `fullstack-sqlite` or `two-agents` (an app whose agents are AI models: see "AI agents in an app") and `install_to` set to the new app's own folder, such as `apps/shopping`. The tool returns the new app's path and files. Read its scripts, `index.html`, `manifest.json` (and `backend/` and `db/schema.sql` for full-stack apps) before editing. For example, to build a React app with a PHP API or a React tracker in the workspace:
+Call `softn_examples` with `name` set to `kept-list`, `calculator`, `timer`, `vanilla-js`, `react`, `vue`, `react-php`, `fullstack-sqlite` or `two-agents` (an app whose agents are AI models: see "AI agents in an app") and `install_to` set to the new app's own folder, such as `apps/shopping`. The tool returns the new app's path and files. Read its scripts, `index.html`, `manifest.json` (and `backend/` and `db/schema.sql` for full-stack apps) before editing. For example, to build a React app with a PHP API or a React tracker in the workspace:
 
 ```json
 {"name":"react-php","install_to":"apps/shopping"}
@@ -16,12 +16,13 @@ Call `softn_examples` with `name` set to `kept-list`, `calculator`, `vanilla-js`
 
 Each starter has `"engine": 2` and `"main": "index.html"` in its manifest. Keep these fields when changing the app's name or adding files. Load code with `<script type="module" src="./app.js"></script>` and place a `<div id="app"></div>` before it. Relative imports resolve to files inside the project.
 
-## Small apps: a list that is kept, or something worked out
+## Small apps: a list that is kept, something worked out, or a time that runs
 
-Most small apps are one of two things, and both are there to copy. They work as they stand: change what is particular to yours, and leave the rest.
+Most small apps are one of three things, and all are there to copy. They work as they stand: change what is particular to yours, and leave the rest.
 
 - `kept-list`: a form and the list it adds to, kept between visits, with a box to tick, Delete, and a summary. A to-do list, expenses, a guest list.
 - `calculator`: fields, a button and the answer. A bill to share, a loan, paint for a wall.
+- `timer`: a time that runs, with Start, Pause and Reset. A countdown, work and breaks in turns, a stopwatch with laps.
 
 ```json
 {"name":"kept-list","install_to":"apps/runs"}
@@ -63,6 +64,22 @@ calculator({
   answer: ({ width, height, coats }) => [`${round((width * height * coats) / 10)} litres of paint`],
 });
 ```
+
+A `timer` has its stages in `app.js`, one after the other, and the fields of its form set how long each takes. Work and breaks in turns, eight times, with what was done today:
+
+```js
+import { timer } from './timer.js';
+
+timer({
+  key: 'focus',
+  stages: ({ work, rest }) => [{ name: 'Work', seconds: work * 60 }, { name: 'Break', seconds: rest * 60 }],
+  rounds: 8,
+  over: 'That was the day',
+  summary: ({ today, round }) => [`Round ${round}`, `Done today: ${today.Work ?? 0}`],
+});
+```
+
+A stopwatch counts up: leave `stages` and `rounds` out (`timer({ key: 'run' })`), and the form out of `index.html`. It has a Lap button and a list of the laps then.
 
 A yes-or-no field is an `<input type="checkbox">`, and a choice a `<select>`. Styles go in `styles.css`.
 

@@ -23,7 +23,7 @@ import webGuide from './web-starters.md?raw';
 import { NetGate } from '../gate/netgate';
 import { SandboxHost } from '../sandbox/host';
 import { runInSandbox } from '../sandbox/runner';
-import { backendHabits, givesAll, jsxHabits, missingIds, neverSaved, notImported, pageGivesAll, pageHabits, scriptHabits, sqlClock, unsetData } from './webHabits';
+import { backendHabits, givesAll, jsxHabits, missingIds, neverSaved, notImported, pageGivesAll, pageHabits, pageIsCut, scriptHabits, sqlClock, unsetData } from './webHabits';
 
 export interface SoftnManifest {
   name?: unknown;
@@ -518,6 +518,27 @@ export function findApps(vfs: Vfs): string[] {
   return roots;
 }
 
+/**
+ * The apps a project has, for the model, each by its name and folder: "my shopping list app" is none of the file names it
+ * is shown, and a small model asked to change one made another instead. Empty where there are none.
+ */
+export function appsMade(vfs: Vfs, most = 12): string {
+  const apps = findApps(vfs);
+  if (!apps.length) return '';
+  const named = apps.slice(0, most).map((root) => {
+    const name = readManifest(vfs, root)?.name;
+    return `"${typeof name === 'string' && name.trim() ? name.trim().slice(0, 80) : root.split('/').pop()}" in ${appLabel(root)}`;
+  });
+  return `SoftN apps made already: ${named.join(', ')}${apps.length > most ? `, and ${apps.length - most} more` : ''}. To change or fix one of them, read its own files and edit those: no example is needed.`;
+}
+
+/** The app a folder is, or is inside of; null for a folder of no app (the project root's own app holds every other). */
+export function appHolding(vfs: Vfs, folder: string): string | null {
+  const parts = appKey(folder).split('/').filter(Boolean);
+  for (let n = parts.length; n > 0; n--) if (isSoftnApp(vfs, parts.slice(0, n).join('/'))) return parts.slice(0, n).join('/');
+  return null;
+}
+
 export function isSoftnProject(vfs: Vfs): boolean {
   return findApps(vfs).length > 0;
 }
@@ -668,7 +689,7 @@ export function downloadSoftn(vfs: Vfs, root: string, fallbackName: string): str
 }
 
 /** The starters' own titles (knowledge.ts), which a page made from one may keep by oversight. */
-const STARTER_TITLES = ['Kept list', 'Work it out', 'Trail log', 'Practice set', 'Reading log', 'SQLite Tracker', 'Repair Desk', 'Rock Paper Scissors'];
+const STARTER_TITLES = ['Kept list', 'Work it out', 'Tea timer', 'Trail log', 'Practice set', 'Reading log', 'SQLite Tracker', 'Repair Desk', 'Rock Paper Scissors'];
 
 const pageHeads = (html: string) => [...html.matchAll(/<(title|h1)\b[^>]*>([^<]{1,60})<\/\1>/gi)].map((m) => m[2].trim().toLowerCase());
 
@@ -929,6 +950,8 @@ export function checkProject(vfs: Vfs, root = ''): Finding[] {
         const text = vfs.readText(inApp(root, path));
         const habits = /\.html?$/i.test(path) ? pageHabits(text, runtimeVue, given) : [...scriptHabits(text, runtimeVue, given), ...(/x$/i.test(path) ? jsxHabits(text) : [])];
         for (const { line, message } of habits) warn(path, `line ${line}: ${message}`);
+        const cut = /\.html?$/i.test(path) ? pageIsCut(text) : null;
+        if (cut) err(path, cut);
       }
       if (/\.html?$/i.test(path)) {
         const title = starterTitle(vfs.readText(inApp(root, path)), typeof manifest.name === 'string' ? manifest.name : '');

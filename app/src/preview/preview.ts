@@ -426,6 +426,9 @@ export class Preview {
   private readonly fixButton = h('button.primary', { title: 'Send these errors to the agent and ask it to fix it' }, 'Fix with agent');
   /** Each page's localStorage, kept while OAIY is open (the frame starts afresh on every render). */
   private readonly storage = new Map<string, Record<string, string>>();
+  /** Counts up where what is kept was changed under a running frame: one that was given an older state saves nothing more. */
+  private storageEpoch = 0;
+  private frameEpoch = 0;
   /** Set by the page: ask the agent to fix what is shown. Returns false when the agent is busy. */
   onFix: ((target: PreviewTarget, problems: Problem[]) => boolean) | null = null;
 
@@ -873,7 +876,7 @@ export class Preview {
     } else if (data.type === 'bot:storage' && this.target && this.target.kind !== 'model' && data.store && typeof data.store === 'object') {
       // (a web page's, from the facade; a SoftN app's, from the bridge's stand-in for the frame's localStorage)
       const sanitized = sanitizePreviewStorage(data.store);
-      if (sanitized) this.storage.set(storageKey(this.target), sanitized);
+      if (sanitized && this.frameEpoch === this.storageEpoch) this.storage.set(storageKey(this.target), sanitized);
     } else if (data.type === 'bot:dialog' && typeof data.message === 'string') {
       this.setStatus(`${data.kind ?? 'alert'}: ${data.message.slice(0, 120)}`, 'ok');
     } else if (data.type === 'bot:download' && data.bytes instanceof Uint8Array && data.bytes.byteLength <= 64 * 1024 * 1024) {
@@ -1082,8 +1085,38 @@ export class Preview {
 
   /** Forget what an app or a page saved here, so that it starts empty the next time. */
   forget(target: PreviewTarget): void {
-    this.storage.delete(storageKey(target));
-    if (target.kind === 'app') this.storage.delete(`web:${this.webAppId(target.root)}`);
+    for (const key of this.storageKeys(target)) this.storage.delete(key);
+    this.storageEpoch++;
+  }
+
+  /** What an app or a page has saved here, and the same set in its place (read when it starts next). */
+  saved(target: PreviewTarget): Record<string, string>[] {
+    return this.storageKeys(target).map((key) => ({ ...this.storage.get(key) }));
+  }
+
+  save(target: PreviewTarget, stores: Record<string, string>[]): void {
+    this.forget(target);
+    this.storageKeys(target).forEach((key, i) => stores[i] && Object.keys(stores[i]).length && this.storage.set(key, stores[i]));
+  }
+
+  private storageKeys(target: PreviewTarget): string[] {
+    return [storageKey(target), ...(target.kind === 'app' ? [`web:${this.webAppId(target.root)}`] : [])];
+  }
+
+  /**
+   * Put what an app or a page saved here out of its way, so that it starts empty and can be tried, and give back the
+   * function that puts it all back as it was. `had`: whether there was anything.
+   */
+  setAside(target: PreviewTarget): { had: boolean; putBack: () => void } {
+    const kept = this.storageKeys(target).map((key) => [key, this.storage.get(key)] as const);
+    this.forget(target);
+    return {
+      had: kept.some(([, store]) => !!store && Object.keys(store).length > 0),
+      putBack: () => {
+        this.forget(target);
+        for (const [key, store] of kept) if (store) this.storage.set(key, store);
+      },
+    };
   }
 
   /** Render now and wait for the outcome (for the agent's softn_check and page_check). */
@@ -1417,6 +1450,7 @@ export class Preview {
         else this.setStatus(`live · ${new Date().toLocaleTimeString()}`, 'ok');
         this.settle({ ok: all.length === 0, errors: all, warnings: warned });
       };
+      this.frameEpoch = this.storageEpoch;
       frame.contentWindow!.postMessage(
         { type: 'webpage:init', bridgeToken, files: pageFiles(this.vfs, path), page: path, glue, wasm: bytes.slice(0), facade: FACADE, storage: this.storage.get(storageKey({ kind: 'page', path })) ?? {} },
         '*',
@@ -1491,6 +1525,7 @@ export class Preview {
       if (event.source !== frame.contentWindow || event.data?.type !== 'formlogic:ready') return;
       window.removeEventListener('message', onMessage);
       clearTimeout(readyTimer);
+      const epoch = (this.frameEpoch = this.storageEpoch);
       // The app's localStorage as it was left, for the bridge's stand-in (the frame has no origin, and the browser's own
       // store refused every write: a snake game saving its best score failed at every step), before the app is sent.
       if (!web) frame.contentWindow?.postMessage({ __oaiyAgent: true, type: 'bot:storage-init', store: this.storage.get(storageKey({ kind: 'app', root })) ?? {} }, '*');
@@ -1547,6 +1582,11 @@ export class Preview {
             // The lite tier is bundled in the hosted frame; fetch the shared full engine only on request.
             void softnZippBytes().then(engine => respond({ result: engine }), error => respond({ error: String(error) }));
           } else if (web && data.action === 'nativeStorage') {
+            // (what was set aside is not written over by the frame that tried the app without it)
+            if (epoch !== this.storageEpoch) {
+              respond({ result: { saved: true } });
+              return;
+            }
             const applied = applyPreviewStorageOp(this.storage.get(webStorageKey), data.input);
             if (!applied.ok) {
               respond({ error: applied.error });

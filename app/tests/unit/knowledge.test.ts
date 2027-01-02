@@ -15,6 +15,7 @@ describe('the SoftN reference harness', () => {
       ['vanilla-js', 'Vanilla JavaScript', 'localStorage.setItem'],
       ['kept-list', 'Small apps', 'keptList({'],
       ['calculator', 'Small apps', 'calculator({'],
+      ['timer', 'Small apps', 'timer({'],
       ['react', 'React', 'React.createElement'],
       ['vue', 'Vue', 'createApp'],
     ]) {
@@ -31,7 +32,7 @@ describe('the SoftN reference harness', () => {
     }
   });
   it('copies a small app that works, and shows the files to change for another', async () => {
-    for (const [slug, left] of [['kept-list', 'list.js'], ['calculator', 'calculator.js']] as const) {
+    for (const [slug, left] of [['kept-list', 'list.js'], ['calculator', 'calculator.js'], ['timer', 'timer.js']] as const) {
       const c = ctx();
       const copied = await call(c, 'softn_examples', { name: slug, install_to: 'apps/mine' });
       expect(copied.content).toContain('It works as it stands');
@@ -42,7 +43,7 @@ describe('the SoftN reference harness', () => {
       }
       expect(copied.content).not.toContain(`apps/mine/${left}:\n`);
       // nothing in it that the checks would have its maker put right
-      expect((await checkProject(c.vfs, 'apps/mine')).filter((p) => !/Kept list|Work it out/.test(p.message))).toEqual([]);
+      expect((await checkProject(c.vfs, 'apps/mine')).filter((p) => !/Kept list|Work it out|Tea timer/.test(p.message))).toEqual([]);
     }
   });
   it('names the Agent’s own tools where SoftN’s guide names Studio’s, and the guide it points to for games opens', async () => {
@@ -125,7 +126,8 @@ describe('the SoftN reference harness', () => {
     expect(named()).toBe(true);
     c.vfs.writeFile('/apps/shopping/manifest.json', c.vfs.readText('/apps/shopping/manifest.json').replace('"Trail log"', '"Shopping"'));
     expect(headed()).toEqual([]);
-    expect((await call(c, 'softn_examples', { name: 'vanilla-js', install_to: 'apps/shopping' })).content).toContain('Copied the example into apps/shopping/Trail-log/');
+    // (an app that is there has no example copied into it: changingApps.test.ts)
+    expect((await call(c, 'softn_examples', { name: 'vanilla-js', install_to: 'apps/shopping' })).content).toContain('is an app already, "Shopping"');
     expect((await call(c, 'softn_examples', { name: 'nope' })).isError).toBe(true);
   });
 });

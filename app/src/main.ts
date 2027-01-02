@@ -63,7 +63,7 @@ import { isModelPath } from './preview/model';
 import { exampleBundle, exampleCatalogue, warmKnowledge } from './softn/knowledge';
 import { askText, confirmAction } from './ui/modal';
 import { newAppDialog, type NewAppChoice } from './ui/newApp';
-import { MAIN_PAGE, SOFTN_BLANK, SOFTN_STARTER, readManifest, appKey, appLabel, checkProject, describeApp, downloadSoftn, findApps, formatFindings, importSoftn, isSoftnProject, logicSyntax, resolveApp, softnAppOf, starterFolderProblem } from './softn/softn';
+import { MAIN_PAGE, SOFTN_BLANK, SOFTN_STARTER, appsMade, readManifest, appKey, appLabel, checkProject, describeApp, downloadSoftn, findApps, formatFindings, importSoftn, isSoftnProject, logicSyntax, resolveApp, softnAppOf, starterFolderProblem } from './softn/softn';
 import { imageForMessage, imageMimeFor, type ImagePart } from './agent/images';
 import type { Attachment } from './agent/protocol';
 import { flagPicture } from './agent/review';
@@ -186,7 +186,8 @@ function summarizeProject(meta: ProjectMeta, vfs: Vfs, gate: NetGate): string {
   const shallow = walked.entries.filter((e) => e.path.split('/').length <= 3).slice(0, 150);
   const files = walked.entries.filter((e) => e.type === 'file').length;
   const tree = shallow.map((e) => (e.type === 'dir' ? `${e.path}/` : e.path)).join('\n');
-  return `Project "${meta.name}": ${files}${walked.truncated ? '+' : ''} files. Network gate: ${gate.mode}.\n${tree}`;
+  const apps = appsMade(vfs);
+  return `Project "${meta.name}": ${files}${walked.truncated ? '+' : ''} files. Network gate: ${gate.mode}.\n${tree}${apps ? `\n${apps}` : ''}`;
 }
 
 /** How long the welcome waits for a look at OAIY before it asks the person to set up a provider (a nearby OAIY answers at once; one that does not is not waited for). */
@@ -2619,7 +2620,7 @@ async function main(): Promise<void> {
 
   const EXAMPLE_ICONS: Record<string, string> = {
     notes: 'file-text', twenty48: 'hash', showcase: 'layers', 'three-demo': 'cube', 'gpu-demo': 'cpu', 'device-kit': 'camera',
-    'kept-list': 'list', calculator: 'calculator', 'vanilla-js': 'braces', react: 'react', vue: 'vue', 'react-php': 'server', 'fullstack-sqlite': 'database', 'two-agents': 'users',
+    'kept-list': 'list', calculator: 'calculator', timer: 'clock', 'vanilla-js': 'braces', react: 'react', vue: 'vue', 'react-php': 'server', 'fullstack-sqlite': 'database', 'two-agents': 'users',
   };
 
   /**

@@ -168,6 +168,7 @@ export function scriptHabits(source: string, runtimeVue = false, given: readonly
     find(/(?<![.\w$])template\s*:\s*["'`]/, (m) =>
       /^\s*</.test(source.slice(m.index + m[0].length, m.index + m[0].length + 200)) ? "this app's Vue has no template compiler: a component with a `template` shows nothing. Return h(…) from setup() instead." : null);
   find(/\b(?:const|let|var)\s*\{[^{}=]*\}\s*=\s*new\s+FormData\(/, () => 'the fields of a FormData cannot be taken out by name like this: each of them is undefined. Write = Object.fromEntries(new FormData(…)).');
+  for (const { line, message } of [...placeInAnother(code, source), ...neverBeaten(code, source)]) if (!out.some((h) => h.message === message)) out.push({ line, message });
   // (`const rows = db.all(…)` is a promise: the sandbox then says "undefined is not a function" of rows.forEach, and names neither)
   const handles = /\bfrom\s*["'`]softn:sqlite["'`]/.test(source) ? [...code.matchAll(/([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?[\w$]+\.open\(/g)].map((m) => m[1]) : [];
   for (const db of new Set(handles)) {
@@ -177,6 +178,68 @@ export function scriptHabits(source: string, runtimeVue = false, given: readonly
       const said = `${db}.${m[1]}() gives a promise, not the rows: write await ${db}.${m[1]}(…), in an async function.`;
       if (!out.some((h) => h.message === said)) out.push({ line: lineAt(m.index), message: said });
     }
+  }
+  return out;
+}
+
+const NAME = '[A-Za-z_$][\\w$]*';
+const literal = (name: string) => name.replace(/[$.]/g, '\\$&');
+const lineOf = (source: string, index: number) => source.slice(0, index).split('\n').length;
+/** The end of the bracket that is open at `from` (the place after it), or of the text. */
+function bracketEnd(code: string, from: number): number {
+  let deep = 1;
+  for (let i = from; i < code.length; i++) {
+    if (/[([{]/.test(code[i]!)) deep++;
+    else if (/[)\]}]/.test(code[i]!) && --deep === 0) return i;
+  }
+  return code.length;
+}
+
+/**
+ * A place in a list that was sorted or filtered, used on the list it was made from: Delete then takes another row than
+ * the one it stands on. Told of that, and not where it is, Ajax put `const idx = index` before it, and said it was right.
+ */
+function placeInAnother(code: string, source: string): Habit[] {
+  const out: Habit[] = [];
+  const order = '\\.\\s*(?:sort|toSorted|filter|reverse|toReversed)\\s*\\(';
+  const from = `(?:\\[\\s*\\.\\.\\.\\s*(${NAME}(?:\\.${NAME})*)\\s*\\]|(${NAME}(?:\\.${NAME})*?)(?:\\s*\\.\\s*slice\\s*\\(\\s*\\))?)\\s*`;
+  const walk = `\\.\\s*(?:forEach|map)\\s*\\(\\s*(?:function\\s*)?\\(\\s*(${NAME})\\s*,\\s*(${NAME})\\s*\\)`;
+  const say = (base: string, shown: string, item: string, place: string, open: number) => {
+    const body = code.slice(open, bracketEnd(code, open));
+    const used = new RegExp(`(?<![\\w$.])${literal(base)}\\s*(?:\\.\\s*splice\\s*\\(\\s*|\\[\\s*)${literal(place)}\\b`).exec(body) ?? new RegExp(`\\b(?:const|let)\\s+${NAME}\\s*=\\s*${literal(place)}\\s*;`).exec(new RegExp(`(?<![\\w$.])${literal(base)}\\s*\\.\\s*splice\\(`).test(body) ? body : '');
+    if (used) out.push({ line: lineOf(source, open + used.index), message: `"${place}" is the place of "${item}" in ${shown}, which is sorted or filtered, and it is used on ${base}, which is not in that order: another one is taken. Use ${base}.indexOf(${item}) in its place.` });
+  };
+  // const shown = [...rows].sort(…); shown.forEach((row, i) => … rows.splice(i, 1))
+  for (const m of code.matchAll(new RegExp(`\\b(?:const|let|var)\\s+(${NAME})\\s*=\\s*${from}${order}`, 'g'))) {
+    const [shown, base] = [m[1]!, (m[2] ?? m[3])!];
+    if (shown === base) continue;
+    for (const w of code.matchAll(new RegExp(`(?<![\\w$.])${literal(shown)}\\s*${walk}`, 'g'))) say(base, shown, w[1]!, w[2]!, w.index + w[0].length);
+  }
+  // rows.filter(…).forEach((row, i) => … rows.splice(i, 1)), a copy of it or not (a sort of the list itself is its order)
+  for (const m of code.matchAll(new RegExp(`(?<![\\w$.])${from}${order}`, 'g'))) {
+    if (!m[1] && /(?:sort|reverse)\s*\($/.test(m[0]) && !/slice/.test(m[0])) continue;
+    const end = bracketEnd(code, m.index + m[0].length) + 1;
+    const w = new RegExp(`^(?:\\s*${order}\\s*\\))?\\s*${walk}`).exec(code.slice(end));
+    if (w) say((m[1] ?? m[2])!, 'that list', w[1]!, w[2]!, end + w[0].length);
+  }
+  return out;
+}
+
+/**
+ * A least one (the fewest guesses, the best time) that begins as nothing: no number is less than 0, so it is never set.
+ * Ajax looked for it in the page, in the store and in the drawing of it, until its time was up.
+ */
+function neverBeaten(code: string, source: string): Habit[] {
+  const out: Habit[] = [];
+  for (const m of code.matchAll(new RegExp(`\\bif\\s*\\(\\s*(${NAME}(?:\\.${NAME})*)\\s*<\\s*(Number\\(\\s*|parseInt\\(\\s*|\\+\\s*)?(${NAME})\\s*(?:,\\s*10\\s*)?\\)?\\s*\\)`, 'g'))) {
+    const [score, best] = [m[1]!, m[3]!];
+    if (score === best || !new RegExp(`^\\s*\\{?\\s*${literal(best)}\\s*=\\s*(?:String\\(\\s*)?${literal(score)}\\b`).test(code.slice(m.index + m[0].length))) continue;
+    const made = new RegExp(`\\b(?:let|var)\\s+${literal(best)}\\s*=\\s*([^;\\n]*)`).exec(code);
+    if (!made) continue;
+    const given = source.slice(made.index, made.index + made[0].length).replace(/^[^=]*=\s*/, '').trim();
+    const none = /(?:\|\||\?\?)\s*(0|null|'[^'\d]*'|"[^"\d]*")\s*\)*$/.exec(given)?.[1] ?? /^(0|null|''|"")$/.exec(given)?.[1];
+    if (!none) continue;
+    out.push({ line: lineOf(source, m.index), message: `"${best}" begins as ${none}, and ${/\d|null/.test(none) ? 'nothing is less than that' : 'a number is not less than a word'}: it is never set. Write if (${/^['"]./.test(none) ? `${best} === ${none}` : `!${best}`} || ${score} < ${m[2] ?? ''}${best}${m[2]?.includes('(') ? ')' : ''}).` });
   }
   return out;
 }
@@ -209,6 +272,16 @@ const scriptsOf = (own: Array<[path: string, text: string]>) =>
   own.flatMap(([path, text]) => (/\.html?$/i.test(path) ? partsOf(text).scripts : [{ line: 1, text }]).map((script) => ({ path, text: script.text, code: codeOnly(script.text), lineAt: (at: number) => script.line + script.text.slice(0, at).split('\n').length - 1 })));
 
 /**
+ * A page whose beginning is gone: it closes what it never opened. Ajax wrote a page again from its last lines, and looked
+ * for the fault in the script.
+ */
+export function pageIsCut(html: string): string | null {
+  const bare = html.replace(/<!--[\s\S]*?-->|<(script|style|template|textarea)\b[\s\S]*?<\/\1\s*>/gi, '');
+  const shut = ['body', 'head', 'html'].filter((tag) => new RegExp(`</${tag}\\s*>`, 'i').test(bare) && !new RegExp(`<${tag}[\\s>]`, 'i').test(bare));
+  return shut.length ? `the beginning of this page is missing: it closes </${shut[0]}> and never opens it. Write the whole page again, from <!doctype html> and its <head> (the title, the stylesheet) to </html>, with everything the page had before and what you are adding.` : null;
+}
+
+/**
  * The ids a script looks up that no element of the app is given, in a line for each file: what it finds is null, and
  * the script stops where that is used. The sandbox names the line, not the id: told of "null (reading
  * 'addEventListener')", Ajax changed another line each time. Nothing is said of a lookup the script is ready to find
@@ -216,7 +289,7 @@ const scriptsOf = (own: Array<[path: string, text: string]>) =>
  */
 export function missingIds(own: Array<[path: string, text: string]>, all: string[]): Array<Habit & { path: string }> {
   // (how an id put together begins: `id="row-${n}"`, `el.id = 'row-' + n`, `id={name}`)
-  const begin = all.flatMap((text) => [...text.matchAll(/(?:\bid\s*=\s*\\?["']([^"'$<>\\]*)(?:\$\{|["']\s*\+)|\.id\s*=(?!=)\s*(?:`([^`$]*)\$\{|["']([^"']*)["']\s*\+|(?=[^"'`\s]))|\bid=\{\s*(?:`([^`$]*)\$\{|(?=[^"'`\s]))|(?:\s:|v-bind:)id=|\(\s*["']id["']\s*,\s*(?:`([^`$]*)\$\{|["']([^"']*)["']\s*\+|(?=[^"'`\s])))/g)].map((m) => m.slice(1).find((g) => g !== undefined) ?? ''));
+  const begin = all.flatMap((text) => [...text.matchAll(/(?:\bid\s*=\s*\\?["']([^"'$<>\\]*)(?:\$\{|["']\s*\+)|(?<!\bdataset)\.id\s*=(?!=)\s*(?:`([^`$]*)\$\{|["']([^"']*)["']\s*\+|(?=[^"'`\s]))|\bid=\{\s*(?:`([^`$]*)\$\{|(?=[^"'`\s]))|(?:\s:|v-bind:)id=|\(\s*["']id["']\s*,\s*(?:`([^`$]*)\$\{|["']([^"']*)["']\s*\+|(?=[^"'`\s])))/g)].map((m) => m.slice(1).find((g) => g !== undefined) ?? ''));
   const missing = new Map<string, { line: number; ids: string[] }>();
   for (const { path, text, code, lineAt } of scriptsOf(own)) {
     for (const m of code.matchAll(/\.(getElementById|querySelector)\(\s*(["'`])/g)) {
@@ -225,7 +298,7 @@ export function missingIds(own: Array<[path: string, text: string]>, all: string
       const id = /^([A-Za-z][\w-]*)$/.exec(m[1] === 'getElementById' ? text.slice(from, end) : text[from] === '#' ? text.slice(from + 1, end) : '')?.[1];
       if (!id || begin.some((b) => id.startsWith(b))) continue;
       // (ready to find none: `?.`, `?? `, `|| `, in an if, or its name asked about)
-      const to = /(?<![\w$.])([A-Za-z_$][\w$]*)\s*=\s*[\w$.]*$/.exec(code.slice(Math.max(0, m.index - 120), m.index))?.[1]?.replace(/\$/g, '\\$');
+      const to = /(?<![\w$.])([A-Za-z_$][\w$]*)\s*=\s*(?:[\w$.!]+\s*\?\s*)?[\w$.]*$/.exec(code.slice(Math.max(0, m.index - 120), m.index))?.[1]?.replace(/\$/g, '\\$');
       if (/^\s*\)\s*(?:\?|\|\||&&|[!=]=)/.test(code.slice(end + 1)) || /(?:\bif\s*\(\s*!*|!)\s*[\w$.]*$/.test(code.slice(Math.max(0, m.index - 60), m.index))) continue;
       if (to && new RegExp(`(?<![\\w$.])${to}\\s*(?:\\?\\.|\\?\\?|&&|\\|\\||[!=]==?\\s*null)|[(!&|]\\s*${to}\\s*[)&|]`).test(code)) continue;
       if (all.some((text) => new RegExp(`(?<![\\w-])id\\s*[=:]\\s*\\{?\\s*\\\\?(?:["'\`]\\s*${id}\\s*\\\\?["'\`]|${id}[\\s>/])|\\(\\s*["'\`]id["'\`]\\s*,\\s*["'\`]${id}["'\`]`).test(text))) continue;
@@ -269,6 +342,30 @@ export function neverSaved(own: Array<[path: string, text: string]>, all: string
 }
 
 /**
+ * Where a value may have been set on nothing ("cannot set property of non-object"), which the sandbox says with no name,
+ * and of the line that called for it. Ajax was told of `openEdit(item)`, held the item for what was missing, and changed
+ * one thing after another for three minutes: the fields it looked up were not in the page yet.
+ */
+function setsOnNothing(file: string, line: number, own: Array<[path: string, text: string]>): string {
+  const sets = /(?<![\w$.])([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\.([A-Za-z_$][\w$]*)\s*(?:[-+*/]|\|\||\?\?)?=(?![=>])/g;
+  const scripts = scriptsOf(own);
+  const here = scripts.filter(({ path }) => path === file || file.endsWith(`/${path}`)).map(({ code, lineAt }) => ({ code, from: lineAt(0) })).filter(({ from }) => from <= line).at(-1);
+  const said = here?.code.split('\n').slice(line - here.from, line - here.from + 1)[0];
+  if (said === undefined || said.search(sets) >= 0) return '';
+  const names = [...said.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\(/g)].map((m) => m[1]!);
+  for (const name of names) {
+    for (const { path, code, lineAt } of scripts) {
+      const made = new RegExp(`\\bfunction\\s+${literal(name)}\\s*\\([^)]*\\)\\s*\\{|(?<![\\w$.])${literal(name)}\\s*=\\s*(?:async\\s*)?(?:function\\s*)?(?:\\([^)]*\\)|[\\w$]+)\\s*(?:=>\\s*)?\\{`).exec(code);
+      if (!made) continue;
+      const from = made.index + made[0].length;
+      const places = [...code.slice(from, bracketEnd(code, from)).matchAll(sets)].filter((m) => !/^(?:this|document|window|location)$|\.(?:style|dataset|classList)$/.test(m[1]!)).map((m) => `${m[1]}.${m[2]} (${path}:${lineAt(from + m.index)})`);
+      if (places.length) return ` (That line calls ${name}(), and it happened in there: what stands before the dot is null or undefined in one of ${[...new Set(places)].slice(0, 6).join(', ')}. document.getElementById finds an element only once it is in the page: append it first, or look in what it was made in, with .querySelector.)`;
+    }
+  }
+  return '';
+}
+
+/**
  * Where a fault was, when the line the sandbox names has nothing of it. A function of one file that fails while another
  * file calls it is told of by the line of the call: of "calculator.js:26 — undefined is not a function (property
  * "slice")", with no slice there, Ajax went over calculator.js for two minutes, and the slice was in app.js. Empty where
@@ -279,7 +376,7 @@ export function faultIsAt(message: string, own: Array<[path: string, text: strin
   if (!m) return '';
   const property = /\(property "([\w$]+)"\)|\b(?:reading|setting) '([\w$]+)'/.exec(m[3]!);
   const name = property?.[1] ?? property?.[2] ?? /^([\w$]+) is not (?:defined|a function)/.exec(m[3]!)?.[1];
-  if (!name) return '';
+  if (!name) return /cannot set propert(?:y|ies) of (?:a )?(?:non-object|null|undefined)/i.test(m[3]!) ? setsOnNothing(m[1]!, Number(m[2]), own) : '';
   const word = name.replace(/\$/g, '\\$');
   const is = new RegExp(property ? `\\.\\s*${word}(?![\\w$])` : `(?<![\\w$.])${word}(?![\\w$])`, 'g');
   const named = own.find(([path]) => path === m[1] || m[1]!.endsWith(`/${path}`));

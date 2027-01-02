@@ -9,7 +9,7 @@ interface Faults {
   forgets?: boolean;
   forgetsTicks?: boolean;
   forgetsDeletes?: boolean;
-  deletes?: 'nothing' | 'all' | 'asks';
+  deletes?: 'nothing' | 'all' | 'asks' | 'last';
   adds?: 'nothing' | 'last' | 'nameless';
   ticks?: false;
   max?: number;
@@ -29,6 +29,7 @@ function listApp(faults: Faults = {}) {
   const keep = () => { if (!faults.forgets) saved = structuredClone(rows); };
   const preview = {
     forget: () => { calls.push('forget'); saved = []; },
+    setAside: () => { const kept = saved; saved = []; return { had: kept.length > 0, putBack: () => { calls.push('put back'); saved = kept; } }; },
     check: async () => { calls.push('check'); rows = structuredClone(saved); return { ok: true, errors: [], at: 0 }; },
     inspect: async () => report(),
     act: async (_: unknown, actions: PreviewAction[]) => {
@@ -44,7 +45,7 @@ function listApp(faults: Faults = {}) {
           keep();
         } else if (a.click === 'Delete') {
           asking = faults.deletes === 'asks';
-          rows = faults.deletes === 'nothing' || asking ? rows : faults.deletes === 'all' ? [] : rows.slice(1);
+          rows = faults.deletes === 'nothing' || asking ? rows : faults.deletes === 'all' ? [] : faults.deletes === 'last' ? rows.slice(0, -1) : rows.slice(1);
           if (!faults.forgetsDeletes) keep();
         } else {
           if (faults.ticks !== false) rows = rows.map((r) => (r.name === a.click ? { ...r, done: true } : r));
@@ -67,7 +68,43 @@ const tried = async (faults: Faults = {}, saves = true) => {
   return trial as Trial;
 };
 
+describe('OAIY using an app that was there and was changed', () => {
+  it('puts back what was saved in it, and looks at it with that', async () => {
+    const app = listApp();
+    const trial = (await tryApp(app.preview, 'apps/runs', true, undefined, { knew: new Set() })) as Trial;
+    expect(trial.wrong).toEqual([]);
+    expect(app.left()).toEqual([{ name: 'Left by its maker', km: 1, done: false }]);
+    expect(app.calls.slice(-2)).toEqual(['put back', 'check']);
+    expect(trial.did.at(-1)).toBe('looked at it with what had been saved before the change');
+  });
+
+  it('says what an entry from before the change shows', async () => {
+    const app = listApp();
+    const inspect = app.preview.inspect.bind(app.preview);
+    app.preview.inspect = async (...given) => { const report = await inspect(...given); return { ...report, page: report.page.replace('(1 km)', '(undefined km)') }; };
+    const trial = (await tryApp(app.preview, 'apps/runs', true, undefined, { knew: new Set() })) as Trial;
+    expect(trial.wrong.join()).toContain('With what was saved in it before the change, the page shows "undefined" in "Left by its maker (undefined km)"');
+    expect(app.left()).toHaveLength(1);
+  });
+
+  it('puts it back where the preview fails, and tries nothing where it cannot', async () => {
+    const app = listApp();
+    app.preview.act = async () => { throw new Error('gone'); };
+    await expect(tryApp(app.preview, 'apps/runs', true, undefined, { knew: new Set() })).rejects.toThrow('gone');
+    expect(app.left()).toHaveLength(1);
+    const without = listApp();
+    delete without.preview.setAside;
+    expect(await tryApp(without.preview, 'apps/runs', true, undefined, { knew: new Set() })).toBe('there is no preview to try it in');
+    expect(without.left()).toHaveLength(1);
+  });
+});
+
 describe('OAIY using an app its maker calls done', () => {
+  it('says where Delete takes another than the one it stands on', async () => {
+    const trial = await tried({ deletes: 'last' });
+    expect(trial.wrong.join()).toContain('"Delete" was pressed on the row of "Maple", and "Cedar" went');
+  });
+
   it('puts three things in, ticks, starts it again, deletes one, and leaves it empty', async () => {
     const trial = await tried();
     expect(trial.wrong).toEqual([]);

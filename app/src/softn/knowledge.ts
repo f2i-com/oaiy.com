@@ -53,18 +53,19 @@ function twoAgentsStarter(): Promise<SoftnExample> {
 }
 
 /**
- * The two small apps most asked for, whole: starters/kept-list (a form and a list that is kept) and starters/calculator
- * (something worked out). What goes wrong where a small model writes them from nothing (keeping, ticking, deleting,
- * adding up) is in a file it need not touch; what is particular to an app is in the form and in app.js.
+ * The three small apps most asked for, whole: starters/kept-list (a form and a list that is kept), starters/calculator
+ * (something worked out) and starters/timer (a time that runs). What goes wrong where a small model writes them from
+ * nothing (keeping, ticking, deleting, adding up, going on after a pause) is in a file it need not touch; what is particular to an app is in the form and in app.js.
  */
 let smallAppsCache: Promise<SoftnExample[]> | null = null;
 function smallAppStarters(): Promise<SoftnExample[]> {
-  const sources = import.meta.glob('../../starters/{kept-list,calculator}/*', { query: '?raw', import: 'default' }) as Record<string, () => Promise<string>>;
+  const sources = import.meta.glob('../../starters/{kept-list,calculator,timer}/*', { query: '?raw', import: 'default' }) as Record<string, () => Promise<string>>;
   smallAppsCache ??= Promise.all(Object.entries(sources).map(async ([path, load]) => [path.split('/').slice(-2), await load()] as const)).then((all) => {
     const of = (slug: string) => all.filter(([[folder]]) => folder === slug).map(([[, file], text]): [string, string] => [file!, text]);
     return [
       starter('kept-list', 'Kept list', 'A form and a list that is kept: add, tick off, delete and add up. For to-dos, expenses, a guest list.', ['List', 'small app', 'web app'], of('kept-list')),
       starter('calculator', 'Work it out', 'Fields, a button and the answer. For sharing a bill, or a loan.', ['Calculator', 'small app', 'web app'], of('calculator')),
+      starter('timer', 'Tea timer', 'A time that runs, with Start, Pause and Reset. For a countdown, work and break in turns, or a stopwatch with laps.', ['Timer', 'small app', 'web app'], of('timer')),
     ];
   });
   smallAppsCache.catch(() => (smallAppsCache = null));
@@ -72,7 +73,7 @@ function smallAppStarters(): Promise<SoftnExample[]> {
 }
 
 /** What of a small app is to be changed to make another of it: the files, as they are read once it is copied. */
-export const SMALL_APP_FILES: Record<string, string[]> = { 'kept-list': ['index.html', 'app.js', 'manifest.json'], calculator: ['index.html', 'app.js', 'manifest.json'] };
+export const SMALL_APP_FILES: Record<string, string[]> = { 'kept-list': ['index.html', 'app.js', 'manifest.json'], calculator: ['index.html', 'app.js', 'manifest.json'], timer: ['index.html', 'app.js', 'manifest.json'] };
 
 const components = () => import('./knowledge/components.generated').then((m) => m.COMPONENT_REFERENCE);
 const docs = () => import('./knowledge/docs.generated').then((m) => m.DOC_PAGES);

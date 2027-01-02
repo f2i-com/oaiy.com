@@ -670,10 +670,17 @@ describe('tool rules', () => {
     expect(await asked([button, { text: 'Done.' }, { text: 'It works.' }])).toEqual([false, false, true]);
     const use = { calls: [{ name: 'softn_interact', input: { app: 'apps/bill', actions: [{ click: 'Split' }] } }] };
     expect(await asked([button, { text: 'Done.' }, use, { text: 'I pressed Split.' }])).toEqual([false, false, true, true]);
-    // not one that was used, one with nothing to use, nor one that was there before
+    // not one that was used, nor one with nothing to use
     expect(await asked([button, use, { text: 'Done.' }])).toEqual([false, false, false]);
     expect(await asked([page('<h1>Hello</h1>'), { text: 'Done.' }])).toEqual([false, false]);
-    expect(await asked([button, { text: 'Done.' }], (vfs) => { vfs.writeFile('/apps/bill/manifest.json', '{"engine":2,"name":"Bill","version":"1.0.0","main":"index.html"}', { parents: true }); })).toEqual([false, false]);
+    // (one that was there before, where what it does was changed, and not where only its look was)
+    const there = (body: string) => (vfs: Vfs) => {
+      vfs.writeFile('/apps/bill/manifest.json', '{"engine":2,"name":"Bill","version":"1.0.0","main":"index.html"}', { parents: true });
+      vfs.writeFile('/apps/bill/index.html', `<!doctype html><html><body>${body}</body></html>`);
+    };
+    const read = { calls: ['manifest.json', 'index.html'].map((file) => ({ name: 'read_file', input: { path: `apps/bill/${file}` } })) };
+    expect(await asked([read, button, { text: 'Done.' }, { text: 'It works.' }], there('<p>Soon</p>'))).toEqual([false, false, false, true]);
+    expect(await asked([read, button, { text: 'Done.' }], there('<button class="blue">Split</button>'))).toEqual([false, false, false]);
   });
 
   it('asks once of an example that was copied and left, and of its title over another app', async () => {

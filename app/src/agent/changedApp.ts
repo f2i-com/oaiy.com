@@ -1,0 +1,104 @@
+import type { Vfs } from '../vfs/vfs';
+import { appFiles } from '../softn/softn';
+
+/** An app's files as they were, by their path in it: the bytes themselves, which a write replaces and never changes. */
+export type AppAsItWas = Map<string, Uint8Array>;
+export const asItIs = (vfs: Vfs, root: string): AppAsItWas => new Map(appFiles(vfs, root));
+
+const same = (a: Uint8Array | undefined, b: Uint8Array | undefined) => a === b || (!!a && !!b && a.byteLength === b.byteLength && a.every((byte, i) => byte === b[i]));
+const PROGRAM = /\.(?:html?|[cm]?[jt]sx?|vue|ui|logic|py|php)$/i;
+const words = (data: Uint8Array | undefined) => (data && data.byteLength < 300_000 ? new TextDecoder().decode(data).split(/\r?\n/) : []);
+const withoutStyle = (data: Uint8Array | undefined) => words(data).join('\n').replace(/<style[\s\S]*?<\/style>|\s+(?:class|style)="[^"]*"/gi, '');
+
+/** Whether what an app does may have changed: not where only its look did (its styles, its pictures, what it is called). */
+export function worksOtherwise(was: AppAsItWas, now: AppAsItWas): boolean {
+  return [...new Set([...was.keys(), ...now.keys()])].some((path) => {
+    if (!PROGRAM.test(path) || same(was.get(path), now.get(path))) return false;
+    return !/\.html?$/i.test(path) || withoutStyle(was.get(path)) !== withoutStyle(now.get(path));
+  });
+}
+
+const TOKEN = /\d+(?:\.\d+)?|[\p{L}_$][\p{L}\p{N}_$]*|[^\s\p{L}\p{N}_$]/gu;
+/** What may be left by mistake: a number of two digits or more, or a word, not a name of the language. */
+const TELLS = /^(?:\d{2,}(?:\.\d+)?|\d+\.\d+|[\p{L}][\p{L}\p{N}_$]{3,})$/u;
+const COMMON = /^(?:const|function|return|null|true|false|this|class|type|name|value|text|number|label|input|button|span|form|require[d]?|default|import|from|export|async|await|string|length|style)$/i;
+
+/**
+ * What the change put something else in the place of, and is there still somewhere else: a guessing game's 100 was made
+ * 20 in two lines of five, the page went on saying "between 1 and 100", and the model said that it was done. For each,
+ * the value, what took its place, and the lines that have it.
+ */
+export function leftBehind(was: AppAsItWas, now: AppAsItWas, most = 3): Array<{ old: string; now: string; lines: string[] }> {
+  const swapped = new Map<string, string>();
+  for (const [path, data] of now) {
+    if (!PROGRAM.test(path) || !was.has(path) || same(was.get(path), data)) continue;
+    const before = words(was.get(path));
+    const after = words(data);
+    const [had, has] = [new Set(before), new Set(after)];
+    const gone = before.filter((line) => !has.has(line)).map((line): string[] => line.match(TOKEN) ?? []);
+    for (const line of after.filter((l) => !had.has(l)).slice(0, 400)) {
+      const tokens: string[] = line.match(TOKEN) ?? [];
+      if (tokens.length < 3) continue;
+      const from = gone.map((old) => (old.length === tokens.length ? old.flatMap((t, i): Array<[string, string]> => (t === tokens[i] ? [] : [[t, tokens[i]!]])) : [])).filter((d) => d.length && d.length <= 2).sort((a, b) => a.length - b.length)[0];
+      for (const [old, next] of from ?? []) if (TELLS.test(old) && !COMMON.test(old) && !swapped.has(old)) swapped.set(old, next);
+    }
+  }
+  return [...swapped].flatMap(([old, next]) => {
+    const lines = [...now].filter(([path]) => PROGRAM.test(path)).flatMap(([path, data]) => words(data).flatMap((line, i) => (((line.match(TOKEN) ?? []) as string[]).includes(old) ? [`${path}:${i + 1}: ${line.trim().slice(0, 140)}`] : [])));
+    // (one that is all over the app is a name that stays)
+    return lines.length && lines.length <= 8 ? [{ old, now: next, lines }] : [];
+  }).slice(0, most);
+}
+
+/** The words of an app's programs as they were: a field that none of them names was not there before the change. */
+export function wordsOf(was: AppAsItWas): ReadonlySet<string> {
+  return new Set([...was].filter(([path]) => PROGRAM.test(path)).flatMap(([, data]) => words(data).flatMap((line): string[] => line.match(/[\p{L}_$][\p{L}\p{N}_$]*/gu) ?? [])));
+}
+
+/**
+ * What an app saved, as it would have been saved before the change: each entry of a list without the fields the app did
+ * not know then. Null where that is no different. A shop was added to a shopping list, and what was on it already was
+ * shown as "Soap, undefined".
+ */
+export function asSavedBefore(stores: Record<string, string>[], knew: ReadonlySet<string>): Record<string, string>[] | null {
+  let dropped = false;
+  const older = (value: unknown, listed = false): unknown => {
+    if (typeof value === 'string' && /^\s*[[{]/.test(value)) {
+      try {
+        return JSON.stringify(older(JSON.parse(value), false));
+      } catch {
+        return value;
+      }
+    }
+    if (Array.isArray(value)) return value.map((v) => older(v, true));
+    if (!value || typeof value !== 'object') return value;
+    return Object.fromEntries(Object.entries(value).flatMap(([key, v]) => {
+      if (!listed || knew.has(key)) return [[key, older(v)]];
+      dropped = true;
+      return [];
+    }));
+  };
+  const then = stores.map((store) => older(store) as Record<string, string>);
+  return dropped ? then : null;
+}
+
+/**
+ * The rules of the style sheets that the change gave other looks to, and that are for every element of a kind the app
+ * has several of. Asked for a green Add button, Ajax made `button` green, and with it every Delete.
+ */
+export function stylesForAll(was: AppAsItWas, now: AppAsItWas): Array<{ tag: string; path: string }> {
+  const rules = (data: Uint8Array | undefined, path: string) => {
+    const code = words(data).join('\n');
+    const css = (/\.css$/i.test(path) ? code : [...code.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/gi)].map((m) => m[1]!).join('\n')).replace(/\/\*[\s\S]*?\*\//g, '');
+    const found = new Map<string, string>();
+    for (const m of css.matchAll(/(?<=^|[{}])\s*([^{}@;]+?)\s*\{([^{}]*)\}/g)) for (const one of m[1]!.split(',')) found.set(one.trim(), `${found.get(one.trim()) ?? ''}${m[2]!.replace(/\s+/g, '')}`);
+    return found;
+  };
+  const all = [...now].filter(([path]) => PROGRAM.test(path)).map(([, data]) => words(data).join('\n')).join('\n');
+  const several = (tag: string) => (all.match(new RegExp(`<${tag}[\\s>/]|createElement\\(\\s*['"\`]${tag}['"\`]`, 'gi')) ?? []).length > 1;
+  return [...now].flatMap(([path, data]) => {
+    if (!/\.(?:css|html?)$/i.test(path) || same(was.get(path), data)) return [];
+    const before = rules(was.get(path), path);
+    return [...rules(data, path)].flatMap(([one, looks]) => (/^(?:button|input|select|a|p|li|label|h[2-6]|td|th|tr|img|form|section|article)$/i.test(one) && before.get(one) !== looks && several(one) ? [{ tag: one, path }] : []));
+  });
+}

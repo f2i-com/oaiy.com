@@ -1,0 +1,10 @@
+{
+  "engine": 2,
+  "name": "Tea timer",
+  "version": "1.0.0",
+  "description": "A time that runs down, and says when it is over.",
+  "main": "index.html",
+  "icon": "icon.svg",
+  "files": { "ui": ["index.html"], "logic": ["timer.js", "app.js"], "assets": ["styles.css", "icon.svg"] },
+  "config": { "theme": { "mode": "system" } }
+}

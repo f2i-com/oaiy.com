@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Tea timer</title>
+    <link rel="icon" href="./icon.svg" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main>
+      <h1>Tea timer</h1>
+      <p class="about">Say how long, and press Start.</p>
+
+      <!-- What can be set: one field for each thing, each with a name of its own. Where nothing is set, no form. -->
+      <form id="settings">
+        <label>Minutes <input name="minutes" type="number" min="0" step="any" value="3" /></label>
+      </form>
+
+      <p id="stage" aria-live="polite"></p>
+      <p id="time"></p>
+      <div id="controls">
+        <button id="start">Start</button>
+        <button id="reset">Reset</button>
+      </div>
+      <ul id="summary"></ul>
+    </main>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

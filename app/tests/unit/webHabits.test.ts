@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { checkProject } from '../../src/softn/softn';
 import { WEB_STARTER_EXAMPLES } from '../../src/softn/knowledge/web-starters.generated';
-import { backendHabits, codeOnly, faultIsAt, missingIds, neverSaved, notImported, pageGivesAll, pageHabits, scriptHabits, jsxHabits, sqlClock, unsetData } from '../../src/softn/webHabits';
+import { backendHabits, codeOnly, faultIsAt, missingIds, pageIsCut, neverSaved, notImported, pageGivesAll, pageHabits, scriptHabits, jsxHabits, sqlClock, unsetData } from '../../src/softn/webHabits';
 import { Vfs } from '../../src/vfs/vfs';
 
 const said = (source: string, vue = false) => scriptHabits(source, vue).map((h) => `${h.line}: ${h.message.split(' ')[0]}`);
@@ -273,5 +273,66 @@ describe("habits SoftN's web runtime does not have", () => {
       for (const [path, text] of Object.entries(example.files)) if (typeof text === 'string') own.writeFile(`/s/${path}`, text, { parents: true });
       expect(checkProject(own, 's').filter((f) => /^line \d+: /.test(f.message)), example.slug).toEqual([]);
     }
+  });
+});
+
+describe('a page whose beginning is gone', () => {
+  it('is told from a whole one, and from a piece of one', () => {
+    expect(pageIsCut('<p>Total</p>\n</main>\n<script src="./app.js"></script>\n</body>\n</html>')).toContain('closes </body> and never opens it');
+    expect(pageIsCut('<!doctype html><html lang="en"><head></head><body class="x"><p>a</p></body></html>')).toBeNull();
+    expect(pageIsCut('<p>a piece</p>')).toBeNull();
+    expect(pageIsCut('<html><body><script>const end = "</html></head>";</script><!-- </head> --></body></html>')).toBeNull();
+  });
+
+  it('has its missing ids named, where a row keeps its own id in its data', () => {
+    const js = "row.dataset.id = item.id;\ndocument.getElementById('add-form').addEventListener('submit', add);";
+    expect(missingIds([['index.html', '<p id="total"></p>'], ['app.js', js]], ['<p id="total"></p>', js]).map((m) => m.message).join()).toContain('"add-form"');
+  });
+});
+
+describe('a place in a sorted list used on the list it was made from', () => {
+  const said = (code: string) => scriptHabits(code).map((h) => `${h.line}: ${h.message}`).filter((m) => m.includes('which is sorted or filtered'));
+  it('is named, with what to write', () => {
+    const list = (body: string) => `const newest = [...notes].sort((a, b) => b.at - a.at);\nnewest.forEach((note, index) => {\n  button.onclick = () => {\n    ${body}\n  };\n});`;
+    expect(said(list('notes.splice(index, 1);'))).toEqual(['4: "index" is the place of "note" in newest, which is sorted or filtered, and it is used on notes, which is not in that order: another one is taken. Use notes.indexOf(note) in its place.']);
+    expect(said(list('const idx = index; notes.splice(idx, 1);'))).toHaveLength(1);
+    expect(said(list('edit(notes[index]);'))).toHaveLength(1);
+    expect(said('state.rows.filter((r) => r.shown).map((r, i) => { del.onclick = () => state.rows.splice(i, 1); });')).toHaveLength(1);
+    expect(said('rows.slice().sort(by).forEach((r, i) => { del.onclick = () => { rows.splice(i, 1); }; });')).toHaveLength(1);
+  });
+  it('is left where it is the same list, or its own place', () => {
+    expect(said('notes.forEach((note, index) => { b.onclick = () => notes.splice(index, 1); });')).toEqual([]);
+    expect(said('notes.sort(by).forEach((note, index) => { b.onclick = () => notes.splice(index, 1); });')).toEqual([]);
+    expect(said('const newest = [...notes].sort(by);\nnewest.forEach((note, index) => { row.textContent = `${index + 1}. ${note.title}`; b.onclick = () => notes.splice(notes.indexOf(note), 1); });')).toEqual([]);
+    expect(said('notes = notes.filter((n) => n !== note);\nnotes.forEach((n, i) => { b.onclick = () => notes.splice(i, 1); });')).toEqual([]);
+  });
+});
+
+describe('a least one that begins as nothing', () => {
+  const said = (code: string) => scriptHabits(code).map((h) => h.message).filter((m) => m.includes('it is never set'));
+  it('is named, with what to write', () => {
+    expect(said("let best = parseInt(localStorage.getItem('best')) || 0;\nif (tries < best) {\n  best = tries;\n}")).toEqual(['"best" begins as 0, and nothing is less than that: it is never set. Write if (!best || tries < best).']);
+    expect(said("let best = localStorage.getItem('best') ?? '-';\nif (tries < Number(best)) { best = String(tries); }")).toEqual([`"best" begins as '-', and a number is not less than a word: it is never set. Write if (best === '-' || tries < Number(best)).`]);
+    expect(said('let best = null;\nif (state.tries < best) best = state.tries;')).toHaveLength(1);
+  });
+  it('is left where it begins as more, is asked about, or is the most', () => {
+    expect(said("let best = Number(localStorage.getItem('best')) || Infinity;\nif (tries < best) best = tries;")).toEqual([]);
+    expect(said('let best = 0;\nif (!best || tries < best) best = tries;')).toEqual([]);
+    expect(said('let best = 0;\nif (tries > best) best = tries;')).toEqual([]);
+    expect(said('let low = 0;\nif (guess < low) say("more");')).toEqual([]);
+    expect(said('let best = 99;\nif (tries < best) best = tries;')).toEqual([]);
+  });
+});
+
+describe('a value set on nothing', () => {
+  const js = "function openEdit(item) {\n  const field = document.getElementById('edit-what');\n  field.value = item.what;\n  document.title = 'Edit';\n}\nconst show = (row) => {\n  row.onclick = () => openEdit(row.item);\n};\nbutton.addEventListener('click', () => openEdit(item));\nplace.textContent = 'x';";
+  const at = (line: number) => faultIsAt(`[SoftN event] app.js:${line}:7 — cannot set property of non-object`, [['app.js', js]]);
+  it('is looked for in the function its line calls', () => {
+    expect(at(9)).toContain('calls openEdit(), and it happened in there: what stands before the dot is null or undefined in one of field.value (app.js:3).');
+  });
+  it('is the line itself where that sets something, and is not guessed at where it calls nothing known', () => {
+    expect(at(10)).toBe('');
+    expect(at(4)).toBe('');
+    expect(at(99)).toBe('');
   });
 });

@@ -1,4 +1,5 @@
 import type { PageReport, PreviewAction, PreviewTarget } from '../preview/preview';
+import { asSavedBefore } from './changedApp';
 import type { PreviewHost } from './tools';
 
 /** What came of OAIY using an app by itself. */
@@ -149,8 +150,8 @@ async function startAndPause(preview: PreviewHost, app: PreviewTarget, empty: st
   const paused = await wait();
   const [stood, stands] = [clocksOn(held.page), clocksOn(paused)];
   if (stands.length === stood.length && runs.every((i) => stands[i] !== stood[i])) return tell([`"${hold.click}" was pressed, and the time goes on: ${at(stood)}, and a moment later ${at(stands)}.`], paused);
-  // (Stop may be the end of it)
-  if (!/pause/i.test(hold.text) || !at(stands)) return tell([], paused);
+  // (Stop may be the end of it, where there is no other button to set it back)
+  if (!(/pause/i.test(hold.text) || button(paused, /^\W*(?:reset|clear|restart)\b/i)) || !at(stands)) return tell([], paused);
   const on = button(paused, /^\W*(?:resume|continue)\b/i) ?? button(paused, STARTS);
   if (!on) return tell(paused.split('\n').some((line) => isDisabled(line) && STARTS.test(buttonOn(line)?.text ?? '')) ? [`Once "${hold.click}" was pressed, "${go.click}" is disabled: it cannot be made to go on.`] : [], paused);
   const again = await preview.act(app, [{ click: on.click }], signal);
@@ -193,11 +194,73 @@ async function pressOnly(preview: PreviewHost, app: PreviewTarget, empty: string
  * Delete did nothing. What is told here is what was seen. Where there is no form to fill in, or it did not take
  * what was put in (an answer it wants in its own way), nothing is said of the app, only why it was not tried.
  *
- * It is for an app that was made just now: what its maker had put in to try it is forgotten, and it is left empty.
+ * An app that was made just now is left empty: what its maker had put in to try it is forgotten. One that was there
+ * before (`changed`) has what it saved set aside meanwhile and put back, and is then looked at once more with that in it.
  */
-export async function tryApp(preview: PreviewHost, root: string, saves: boolean, signal?: AbortSignal): Promise<Trial | string> {
+export async function tryApp(preview: PreviewHost, root: string, saves: boolean, signal?: AbortSignal, changed: false | { knew: ReadonlySet<string> } = false): Promise<Trial | string> {
   const app: PreviewTarget = { kind: 'app', root };
-  if (!preview.forget) return 'there is no preview to try it in';
+  if (!preview.forget || (changed && !preview.setAside)) return 'there is no preview to try it in';
+  const aside = changed ? preview.setAside!(app) : null;
+  /** What is wrong with the app once it is started with what is saved in it now. */
+  const withWhatIsSaved = async (): Promise<string | null> => {
+    const started = await preview.check(app, signal);
+    if (!started.ok || started.kept) return `it does not start: ${started.errors.slice(0, 2).join('; ').slice(0, 400)}`;
+    const odd = oddOn((await preview.inspect(app, signal)).page);
+    return odd && `the page shows ${odd}`;
+  };
+  const lacks = 'What was saved then has none of what is new: where that is missing, leave it out of the line or give it a value. Never delete what is saved.';
+  let trial: Trial | string;
+  try {
+    trial = await useApp(preview, app, saves, signal);
+    // (where the person has nothing in it here, they may elsewhere: what was just put in, as the app saved it before)
+    if (changed && !aside!.had && typeof trial !== 'string' && !trial.wrong.length && preview.saved && preview.save) {
+      const before = asSavedBefore(preview.saved(app), changed.knew);
+      if (before) {
+        preview.save(app, before);
+        const bad = await withWhatIsSaved();
+        if (bad) trial.wrong.push(`Started with entries as the app saved them before the change, ${bad}. ${lacks}`);
+        else trial.did.push('started it with entries as it saved them before the change');
+      }
+    }
+  } finally {
+    if (aside) aside.putBack();
+    else preview.forget(app);
+  }
+  if (signal?.aborted) return trial;
+  if (!aside?.had || typeof trial === 'string' || trial.wrong.length) {
+    await preview.check(app, signal).catch(() => null);
+    return trial;
+  }
+  const bad = await withWhatIsSaved().catch(() => null);
+  if (bad) trial.wrong.push(`With what was saved in it before the change, ${bad}. ${lacks}`);
+  else trial.did.push('looked at it with what had been saved before the change');
+  return trial;
+}
+
+/** A value that was not read from where the code looks for it, as a page shows it. */
+const oddOn = (text: string): string | null => {
+  for (const line of text.split('\n')) {
+    const word = /\bundefined\b|\bNaN\b|\[object \w+\]|\bInvalid Date\b/.exec(line)?.[0];
+    if (word) return `"${word}" in "${line.slice(0, 120)}"`;
+  }
+  return null;
+};
+
+/** The name on the row of the first Delete, where every row has one name and then its Delete; null where that is not so. */
+function rowOfFirst(page: string, names: string[]): string | null {
+  const segments: string[][] = [[]];
+  for (const line of shownOn(page).split('\n')) {
+    const b = buttonOn(line);
+    if (b && /\(×\d+, one after another\)$/.test(line)) return null;
+    if (b && (DELETES.test(b.text) || DELETES.test(b.click))) segments.push([]);
+    else segments.at(-1)!.push(...names.filter((name) => line.toLowerCase().includes(name.toLowerCase())));
+  }
+  const rest = segments.pop()!;
+  if (rest.length || segments.length < 2 || segments.slice(1).some((found) => new Set(found).size !== 1)) return null;
+  return segments[0]!.at(-1) ?? null;
+}
+
+async function useApp(preview: PreviewHost, app: PreviewTarget, saves: boolean, signal?: AbortSignal): Promise<Trial | string> {
   const did: string[] = [];
   const wrong: string[] = [];
   const start = async () => {
@@ -205,130 +268,127 @@ export async function tryApp(preview: PreviewHost, root: string, saves: boolean,
     if (!started.ok || started.kept) return null;
     return (await preview.inspect(app, signal)).page;
   };
-  try {
-    preview.forget(app);
-    const empty = await start();
-    const form = empty === null ? null : firstForm(empty);
-    if (empty === null) return 'it does not start';
-    const clock = await startAndPause(preview, app, empty, start, signal);
-    if (clock) return clock;
-    // (one that only looked like it was pressed, and begins anew)
-    if (empty.split('\n').some((line) => !isDisabled(line) && STARTS.test(buttonOn(line)?.text ?? ''))) {
-      preview.forget(app);
-      await start();
-    }
-    if (!form) return await pressOnly(preview, app, empty, start, signal);
-    const pages: string[] = [];
-    const answers: string[] = [];
-    let entries = [0, 1, 2].map((i) => entry(form.fields, i, false));
-    if (!entries[0]!.length) return 'its form has nothing OAIY can fill in';
-    const press: PreviewAction = form.button ? { click: form.button } : { key: 'Enter' };
-    const pressed = form.button ? `"${form.button}"` : 'Enter';
-    for (let i = 0; i < 3; i++) {
-      let put = entries[i]!;
-      let report: PageReport = await preview.act(app, [...put, press], signal);
-      if (!i && /did not send the form\..*\b(?:less|greater|between|at most|no more|valid value)\b/i.test(report.done?.at(-1) ?? '')) {
-        entries = [0, 1, 2].map((n) => entry(form.fields, n, true));
-        put = entries[0]!;
-        report = await preview.act(app, [...put, press], signal);
-      }
-      const said = report.done?.at(-1) ?? '';
-      if (/\bdisabled\b/.test(report.error ?? '') && form.button && report.page.split('\n').some((line) => isDisabled(line) && buttonOn(line)?.click === form.button)) {
-        wrong.push(`${inWords(put)} was put in, and ${pressed} is still disabled: it cannot be pressed.`);
-        return { did, wrong, page: report.page };
-      }
-      // (one that shows its answer in the form's place: nothing is wrong with that)
-      if (report.error && pages.length) return { did, wrong, page: report.page || pages.at(-1)! };
-      // (it was not taken: a field that was not filled as it wants to be is this trial's fault, not the app's)
-      if (report.error) return `it could not be used: ${report.error.slice(0, 200)}`;
-      // (one that empties its fields as the button is clicked has taken it, and the browser then misses what was in them)
-      const refused = /did not send the form\. (.*)$/.exec(said)?.[1] ?? /.*\b(?:invalid|required|must (?:be|have)|please (?:enter|fill|choose|select|provide))\b.*/i.exec(newOn(report.page, pages.at(-1) ?? empty))?.[0];
-      if (refused && newOn(report.page, pages.at(-1) ?? empty).split('\n').filter((line) => line && line !== refused).length === 0) return pages.length ? { did, wrong, page: pages.at(-1)! } : `it did not take what OAIY put in (${refused.slice(0, 160)})`;
-      did.push(`put in ${inWords(put)}, and pressed ${pressed}`);
-      const raised = raisedIn(report);
-      pages.push(report.page);
-      answers.push(answerOn(report.page, put));
-      const odd = newOn(report.page, empty).split('\n').flatMap((line) => { const word = /\bundefined\b|\bNaN\b|\[object \w+\]|\bInvalid Date\b/.exec(line)?.[0]; return word ? [`"${word}" in "${line.slice(0, 120)}"`] : []; })[0];
-      if (raised) wrong.push(`Pressing ${pressed} raised an error: ${raised}`);
-      else if (odd) wrong.push(`After ${pressed} was pressed, the page shows ${odd}: a value is not read from where the code looks for it.`);
-      else if (i === 0 && answers[0] === answerOn(empty, put)) wrong.push(`After ${pressed} was pressed, nothing on the page shows that anything was put in.`);
-      // (the days until a date that has gone by may be said the same way for each)
-      else if (i === 2 && !form.fields.some((f) => f.kind === 'date') && answers[2] === answers[1] && answers[2] === answers[0]) wrong.push(`The page shows the same for all three that were put in: it stays at what the first one showed.`);
-      const forms = formsOn(report.page, form);
-      if (i === 2 && formsOn(empty, form) === 1 && forms > 2) wrong.push(`The form is on the page ${forms} times now: each time ${pressed} is pressed it is drawn again below the last one. Draw in place of what was there, not after it.`);
-      if (wrong.length) return { did, wrong, page: report.page };
-    }
-    const full = pages[2]!;
-    const names = (entries as unknown as Array<Array<Record<string, unknown>>>).map((put) => String(put.find((a) => WORDS[0]!.includes(String(a.value)))?.value ?? '')).filter(Boolean);
-    const seen = names.filter((name) => has(pages[names.indexOf(name)]!, name));
-    const rows = deletesOn(full).length;
-    // (an app that works something out keeps no list: what follows is of lists)
-    if (rows < 2 && names.filter((name) => has(full, name)).length < 2) return { did, wrong, page: full };
-    const gone = seen.filter((name) => !has(full, name));
-    if (gone.length) wrong.push(`"${gone[0]}" was on the page, and went when the next was put in.`);
-    for (const name of names.filter((n) => !seen.includes(n)).slice(0, 1)) wrong.push(`"${name}" was put in, and shows nowhere on the page.`);
-
-    let now = full;
-    let afterTick: Trial['ticked'];
-    const box = /^\[ \] (?:checkbox|switch) "([^"]+)"/m.exec(full.split('\n').filter((line) => !empty.includes(line)).join('\n'))?.[1];
-    if (box) {
-      const report = await preview.act(app, [{ click: box }], signal);
-      if (!report.error) {
-        did.push(`ticked "${box}"`);
-        // (one that puts what is ticked out of sight has done as it should)
-        if (report.page === now) wrong.push(`"${box}" was clicked to tick it, and is not ticked.`);
-        else afterTick = { what: box, page: report.page };
-        now = report.page;
-      }
-    }
-    const count = (page: string) => Math.max(deletesOn(page).length, names.filter((name) => has(page, name)).length);
-    const again = async (after: string) => {
-      const page = await start();
-      if (page === null) return null;
-      did.push(`started it again${after ? ` ${after}` : ''}`);
-      return page;
-    };
-    if (saves) {
-      const page = await again('');
-      if (page !== null) {
-        const lost = names.filter((name) => has(now, name) && !has(page, name));
-        if (lost.length || count(page) < count(now)) wrong.push(`Started again, it no longer has ${lost.length ? lost.map((n) => `"${n}"`).join(', ') : 'what was put in'}: what is saved has to be read and drawn when the app starts, and every change has to be saved.`);
-        else if (ticked(page) < ticked(now)) wrong.push('Started again, what was ticked is not ticked any more: that change is not saved.');
-        now = page;
-      }
-    }
-    const remove = deletesOn(now)[0];
-    if (remove && count(now) > 1) {
-      const before = count(now);
-      const report = await preview.act(app, [{ click: remove.click }], signal);
-      // (one that asks first, with a button or a question that was not there, is left at its question)
-      const asks = newOn(report.page, now).split('\n').some((line) => !!buttonOn(line) || /\?$/.test(line));
-      if (!report.error && !asks) {
-        did.push(`pressed "${remove.click}" on the first`);
-        const left = count(report.page);
-        const raised = raisedIn(report);
-        now = report.page;
-        if (left === before) wrong.push(`"${remove.click}" was pressed, and nothing was deleted.${raised ? ` It raised an error: ${raised}` : ''}`);
-        else if (left < before - 1) wrong.push(`"${remove.click}" was pressed on one, and ${before - left} went.`);
-        else if (saves) {
-          const page = await again('after that');
-          if (page !== null && count(page) > left) wrong.push('What was deleted is back when the app starts again: that change is not saved.');
-          now = page ?? now;
-        }
-      }
-    }
-    // (a name that is there already, with another number: nothing else put in is alike twice where there is one name and no sort)
-    let twice: Trial['twice'];
-    const name = names.filter((n) => has(now, n)).at(-1);
-    const words = form.fields.filter((f) => !/^(?:number|range|date|time|month)$/.test(f.kind));
-    if (!wrong.length && name && name !== names[0] && words.length === 1 && form.fields.some((f) => f.kind === 'number')) {
-      const put = (entries[0] as ReadonlyArray<Record<string, unknown>>).map((a) => (a.value === names[0] ? { ...a, value: name } : a)) as PreviewAction[];
-      const report = await preview.act(app, [...put, press], signal);
-      if (!report.error && answerOn(report.page, put) !== answerOn(now, put)) twice = { what: inWords(put), page: report.page };
-    }
-    return { did, wrong, page: full, ...(afterTick ? { ticked: afterTick } : {}), ...(twice ? { twice } : {}) };
-  } finally {
-    preview.forget(app);
-    if (!signal?.aborted) await preview.check(app, signal).catch(() => null);
+  preview.forget!(app);
+  const empty = await start();
+  const form = empty === null ? null : firstForm(empty);
+  if (empty === null) return 'it does not start';
+  const clock = await startAndPause(preview, app, empty, start, signal);
+  if (clock) return clock;
+  // (one that only looked like it was pressed, and begins anew)
+  if (empty.split('\n').some((line) => !isDisabled(line) && STARTS.test(buttonOn(line)?.text ?? ''))) {
+    preview.forget!(app);
+    await start();
   }
+  if (!form) return await pressOnly(preview, app, empty, start, signal);
+  const pages: string[] = [];
+  const answers: string[] = [];
+  let entries = [0, 1, 2].map((i) => entry(form.fields, i, false));
+  if (!entries[0]!.length) return 'its form has nothing OAIY can fill in';
+  const press: PreviewAction = form.button ? { click: form.button } : { key: 'Enter' };
+  const pressed = form.button ? `"${form.button}"` : 'Enter';
+  for (let i = 0; i < 3; i++) {
+    let put = entries[i]!;
+    let report: PageReport = await preview.act(app, [...put, press], signal);
+    if (!i && /did not send the form\..*\b(?:less|greater|between|at most|no more|valid value)\b/i.test(report.done?.at(-1) ?? '')) {
+      entries = [0, 1, 2].map((n) => entry(form.fields, n, true));
+      put = entries[0]!;
+      report = await preview.act(app, [...put, press], signal);
+    }
+    const said = report.done?.at(-1) ?? '';
+    if (/\bdisabled\b/.test(report.error ?? '') && form.button && report.page.split('\n').some((line) => isDisabled(line) && buttonOn(line)?.click === form.button)) {
+      wrong.push(`${inWords(put)} was put in, and ${pressed} is still disabled: it cannot be pressed.`);
+      return { did, wrong, page: report.page };
+    }
+    // (one that shows its answer in the form's place: nothing is wrong with that)
+    if (report.error && pages.length) return { did, wrong, page: report.page || pages.at(-1)! };
+    // (it was not taken: a field that was not filled as it wants to be is this trial's fault, not the app's)
+    if (report.error) return `it could not be used: ${report.error.slice(0, 200)}`;
+    // (one that empties its fields as the button is clicked has taken it, and the browser then misses what was in them)
+    const refused = /did not send the form\. (.*)$/.exec(said)?.[1] ?? /.*\b(?:invalid|required|must (?:be|have)|please (?:enter|fill|choose|select|provide))\b.*/i.exec(newOn(report.page, pages.at(-1) ?? empty))?.[0];
+    if (refused && newOn(report.page, pages.at(-1) ?? empty).split('\n').filter((line) => line && line !== refused).length === 0) return pages.length ? { did, wrong, page: pages.at(-1)! } : `it did not take what OAIY put in (${refused.slice(0, 160)})`;
+    did.push(`put in ${inWords(put)}, and pressed ${pressed}`);
+    const raised = raisedIn(report);
+    pages.push(report.page);
+    answers.push(answerOn(report.page, put));
+    const odd = oddOn(newOn(report.page, empty));
+    if (raised) wrong.push(`Pressing ${pressed} raised an error: ${raised}`);
+    else if (odd) wrong.push(`After ${pressed} was pressed, the page shows ${odd}: a value is not read from where the code looks for it.`);
+    else if (i === 0 && answers[0] === answerOn(empty, put)) wrong.push(`After ${pressed} was pressed, nothing on the page shows that anything was put in.`);
+    // (the days until a date that has gone by may be said the same way for each)
+    else if (i === 2 && !form.fields.some((f) => f.kind === 'date') && answers[2] === answers[1] && answers[2] === answers[0]) wrong.push(`The page shows the same for all three that were put in: it stays at what the first one showed.`);
+    const forms = formsOn(report.page, form);
+    if (i === 2 && formsOn(empty, form) === 1 && forms > 2) wrong.push(`The form is on the page ${forms} times now: each time ${pressed} is pressed it is drawn again below the last one. Draw in place of what was there, not after it.`);
+    if (wrong.length) return { did, wrong, page: report.page };
+  }
+  const full = pages[2]!;
+  const names = (entries as unknown as Array<Array<Record<string, unknown>>>).map((put) => String(put.find((a) => WORDS[0]!.includes(String(a.value)))?.value ?? '')).filter(Boolean);
+  const seen = names.filter((name) => has(pages[names.indexOf(name)]!, name));
+  const rows = deletesOn(full).length;
+  // (an app that works something out keeps no list: what follows is of lists)
+  if (rows < 2 && names.filter((name) => has(full, name)).length < 2) return { did, wrong, page: full };
+  const gone = seen.filter((name) => !has(full, name));
+  if (gone.length) wrong.push(`"${gone[0]}" was on the page, and went when the next was put in.`);
+  for (const name of names.filter((n) => !seen.includes(n)).slice(0, 1)) wrong.push(`"${name}" was put in, and shows nowhere on the page.`);
+
+  let now = full;
+  let afterTick: Trial['ticked'];
+  const box = /^\[ \] (?:checkbox|switch) "([^"]+)"/m.exec(full.split('\n').filter((line) => !empty.includes(line)).join('\n'))?.[1];
+  if (box) {
+    const report = await preview.act(app, [{ click: box }], signal);
+    if (!report.error) {
+      did.push(`ticked "${box}"`);
+      // (one that puts what is ticked out of sight has done as it should)
+      if (report.page === now) wrong.push(`"${box}" was clicked to tick it, and is not ticked.`);
+      else afterTick = { what: box, page: report.page };
+      now = report.page;
+    }
+  }
+  const count = (page: string) => Math.max(deletesOn(page).length, names.filter((name) => has(page, name)).length);
+  const again = async (after: string) => {
+    const page = await start();
+    if (page === null) return null;
+    did.push(`started it again${after ? ` ${after}` : ''}`);
+    return page;
+  };
+  if (saves) {
+    const page = await again('');
+    if (page !== null) {
+      const lost = names.filter((name) => has(now, name) && !has(page, name));
+      if (lost.length || count(page) < count(now)) wrong.push(`Started again, it no longer has ${lost.length ? lost.map((n) => `"${n}"`).join(', ') : 'what was put in'}: what is saved has to be read and drawn when the app starts, and every change has to be saved.`);
+      else if (ticked(page) < ticked(now)) wrong.push('Started again, what was ticked is not ticked any more: that change is not saved.');
+      now = page;
+    }
+  }
+  const remove = deletesOn(now)[0];
+  if (remove && count(now) > 1) {
+    const before = count(now);
+    const [was, row] = [now, rowOfFirst(now, names)];
+    const report = await preview.act(app, [{ click: remove.click }], signal);
+    // (one that asks first, with a button or a question that was not there, is left at its question)
+    const asks = newOn(report.page, now).split('\n').some((line) => !!buttonOn(line) || /\?$/.test(line));
+    if (!report.error && !asks) {
+      did.push(`pressed "${remove.click}" on the first`);
+      const left = count(report.page);
+      const raised = raisedIn(report);
+      now = report.page;
+      if (left === before) wrong.push(`"${remove.click}" was pressed, and nothing was deleted.${raised ? ` It raised an error: ${raised}` : ''}`);
+      else if (left < before - 1) wrong.push(`"${remove.click}" was pressed on one, and ${before - left} went.`);
+      else if (row && has(now, row) && names.some((name) => has(was, name) && !has(now, name))) wrong.push(`"${remove.click}" was pressed on the row of "${row}", and "${names.find((name) => has(was, name) && !has(now, name))}" went: it deletes another than the one it stands on. Find it by something of its own (an id, or the entry itself), not by its place in a list that is sorted or filtered.`);
+      else if (saves) {
+        const page = await again('after that');
+        if (page !== null && count(page) > left) wrong.push('What was deleted is back when the app starts again: that change is not saved.');
+        now = page ?? now;
+      }
+    }
+  }
+  // (a name that is there already, with another number: nothing else put in is alike twice where there is one name and no sort)
+  let twice: Trial['twice'];
+  const name = names.filter((n) => has(now, n)).at(-1);
+  const words = form.fields.filter((f) => !/^(?:number|range|date|time|month)$/.test(f.kind));
+  if (!wrong.length && name && name !== names[0] && words.length === 1 && form.fields.some((f) => f.kind === 'number')) {
+    const put = (entries[0] as ReadonlyArray<Record<string, unknown>>).map((a) => (a.value === names[0] ? { ...a, value: name } : a)) as PreviewAction[];
+    const report = await preview.act(app, [...put, press], signal);
+    if (!report.error && answerOn(report.page, put) !== answerOn(now, put)) twice = { what: inWords(put), page: report.page };
+  }
+  return { did, wrong, page: full, ...(afterTick ? { ticked: afterTick } : {}), ...(twice ? { twice } : {}) };
 }
