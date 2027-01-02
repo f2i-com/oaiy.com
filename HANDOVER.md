@@ -153,7 +153,9 @@ Not released yet.
 - `browser` uses a page in the computer's own Chrome, Edge, Brave or Chromium, in a clean profile. It never fills password, card or file boxes, saves no downloads, and asks before it sends a form with someone's details: also where a link, a box or the Enter key does the sending, and again if the page changes while the person reads.
 - `/internet` and Plan Mode hold for all three, and private addresses are refused. Calls and texts do not have them.
 - Settings → Agent → Looking things up has the search engine and "Show its browser". The code is in `platform/desktop/src-tauri/src/web` and `app/src/agent/web.ts`.
-- Two tests start a real browser and are left out of the usual run: `cargo test --lib --no-default-features --features web -- --ignored --test-threads 1 a_page_is_used what_a_page_holds`.
+- The Agent can use the person's own Chrome instead ("My Chrome" in the same place): OAIY's extension in it, which they load themselves and join with a code. It works in a window of its own, asks before each new site and before a press that buys, sends or deletes, and searches with Chrome's search engine. The extension is in `platform/desktop/src-tauri/src/web/extension`, written to OAIY's data folder when it is chosen; `web/chrome.rs` is what it joins. Raise its `version` with every change, or a browser that has it loaded keeps the old one.
+- A model that sees pictures can click a place on a screenshot, and a large pointer shows where, wherever the browser can be seen.
+- Three tests start a real browser and are left out of the usual run: `cargo test --lib --no-default-features --features web -- --ignored --test-threads 1 a_page_is_used what_a_page_holds the_persons_own`. The last needs Playwright's Chromium: Chrome itself takes an extension only from a person.
 
 **A model's own tools** ([docs/TOOL-SETS.md](docs/TOOL-SETS.md))
 - A model trained on other tools than OAIY's is given those, by their own names, and OAIY's tool that does the same runs them. Engines has the choice for each model; an `oaiy-tools.json` beside the weights is read by itself.

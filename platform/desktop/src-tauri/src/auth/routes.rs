@@ -644,6 +644,8 @@ pub static ROUTES: &[Route] = &[
     scope(Verb::Post, "/api/web/browser", "agent.serve"),
     // agent.settings
     scope(Verb::Put, "/api/web/settings", "agent.settings"),
+    scope(Verb::Post, "/api/web/chrome", "agent.settings"),
+    scope(Verb::Delete, "/api/web/chrome", "agent.settings"),
     scope(Verb::Put, "/api/agent/preferences", "agent.settings"),
     scope_new(Verb::Post, "/api/agent/intents", "agent.settings"),
     // setup.read
@@ -1247,11 +1249,11 @@ mod tests {
         // seven of the receptionist's transfers and messages).
         assert_eq!(
             want.len(),
-            161 + 41 + 60 - 1 + 4 + 7 + 8 + 3 + 6 + 1 + 19 + 1 + 4 + 6 + 5 + 14 + 19 + 1 + 3 + 5,
+            161 + 41 + 60 - 1 + 4 + 7 + 8 + 3 + 6 + 1 + 19 + 1 + 4 + 6 + 5 + 14 + 19 + 1 + 3 + 7,
             "the rows of the design and its documented differences"
         );
         assert_eq!(
-            added, 64 + 14 + 19 + 1 + 3 + 5,
+            added, 64 + 14 + 19 + 1 + 3 + 7,
             "the routes added since the appendix include the local voice backend choice, the lightweight voices, the model that holds calls itself, the speech engines, the orchestration (its owner's side and its apps'), opening the engines' controls, the console's tokens and the Agent's web"
         );
         // Four rows the appendix reserves were built (the messages and the ring's settings): the scope is the

@@ -150,8 +150,8 @@ const AJAX: ToolSet = {
       by: 'action',
       cases: { snapshot: { set: { action: 'look' } } },
       description:
-        'Use a real browser, signed in nowhere: open a page (url), snapshot (what is on it, each control with its ref), read (all of its text), find (text), click (target), fill (target, text), press (key), scroll (direction), wait (for text), screenshot, close. target is a ref from the last snapshot, such as @e12.',
-      parameters: params({ action: { ...s, enum: ['open', 'snapshot', 'read', 'find', 'click', 'fill', 'press', 'scroll', 'wait', 'screenshot', 'close'] }, url: s, target: s, text: s, key: s, direction: { ...s, enum: ['up', 'down', 'left', 'right'] }, amount: { type: 'number' } }, 'action'),
+        'Use a real browser, signed in nowhere unless the user chose their own Chrome: open a page (url), snapshot (what is on it, each control with its ref), read (all of its text), find (text), click (target), fill (target, text), press (key), scroll (direction), wait (for text), screenshot, close. target is a ref from the last snapshot, such as @e12. For what has no ref: screenshot, then click with x and y, its place on that picture (0 to 1000 each way).',
+      parameters: params({ action: { ...s, enum: ['open', 'snapshot', 'read', 'find', 'click', 'fill', 'press', 'scroll', 'wait', 'screenshot', 'close'] }, url: s, target: s, text: s, key: s, direction: { ...s, enum: ['up', 'down', 'left', 'right'] }, amount: { type: 'number' }, x: { type: 'number' }, y: { type: 'number' } }, 'action'),
     },
     { name: 'read_file', runs: 'read_file', description: 'Read a text file, its lines numbered from 1 (400 at most a call: go on with offset). Read a file before you change it.', parameters: params({ path: s, offset: n, limit: n }, 'path') },
     { name: 'write_file', runs: 'write_file', description: 'Create a file, or replace one you have read.', parameters: params({ path: s, content: s }, 'path', 'content') },

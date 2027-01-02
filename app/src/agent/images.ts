@@ -84,6 +84,10 @@ export interface ViewOptions {
   maxSize?: number;
   /** Draw a labelled coordinate grid (in original pixels) to aim the next zoom. */
   grid?: boolean;
+  /** Draw thin lines every so many pixels of what is shown, with their numbers at the edges, to read a place off. */
+  ruler?: number;
+  /** On a square of `maxSize`, from its top left: a place on it is then the same number in pixels and, at 1000, in thousandths. */
+  square?: boolean;
   label?: string;
 }
 
@@ -103,8 +107,12 @@ export async function viewImage(bytes: Uint8Array, mime: string, options: ViewOp
     const scale = Math.min(budget / Math.max(w, h), 4);
     const outW = Math.max(1, Math.round(w * scale));
     const outH = Math.max(1, Math.round(h * scale));
-    const canvas = new OffscreenCanvas(outW, outH);
+    const canvas = options.square ? new OffscreenCanvas(budget, budget) : new OffscreenCanvas(outW, outH);
     const ctx = canvas.getContext('2d')!;
+    if (options.square) {
+      ctx.fillStyle = '#808080';
+      ctx.fillRect(0, 0, budget, budget);
+    }
     ctx.imageSmoothingEnabled = scale < 1;
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(bitmap, x, y, w, h, 0, 0, outW, outH);
@@ -141,6 +149,7 @@ export async function viewImage(bytes: Uint8Array, mime: string, options: ViewOp
       ctx.restore();
     }
     if (options.grid) drawGrid(ctx, { x, y, w, h }, scale, outW, outH);
+    if (options.ruler) drawRuler(ctx, options.ruler, outW, outH);
     // Photos as JPEG (smaller), everything else as PNG (crisp text and lines); fall back to high-quality JPEG
     // when a very large PNG exceeds 2 MB so vision payloads stay under server request-size limits.
     const photo = mime === 'image/jpeg' || mime === 'image/webp' || mime === 'image/avif';
@@ -166,6 +175,38 @@ export async function viewImage(bytes: Uint8Array, mime: string, options: ViewOp
   } finally {
     bitmap.close();
   }
+}
+
+/**
+ * What a small model reads places by: asked to click 70 small things on pictures of a page, Ajax hit 45 with it and 27 with
+ * nothing drawn (and on 40 of them 26, where it hit 17 with drawGrid's lines and labels).
+ */
+function drawRuler(ctx: OffscreenCanvasRenderingContext2D, every: number, outW: number, outH: number): void {
+  ctx.save();
+  ctx.font = '11px sans-serif';
+  ctx.textBaseline = 'top';
+  const line = (x: number, y: number, w: number, h: number) => {
+    ctx.fillStyle = 'rgba(0,0,0,0.28)';
+    ctx.fillRect(x, y, w, h);
+  };
+  const label = (n: number, x: number, y: number) => {
+    const text = String(n);
+    ctx.fillStyle = '#ffe600';
+    ctx.fillRect(x, y, ctx.measureText(text).width + 1, 13);
+    ctx.fillStyle = '#000';
+    ctx.fillText(text, x, y + 1);
+  };
+  for (let at = every; at < Math.max(outW, outH); at += every) {
+    if (at < outW) {
+      line(at, 0, 1, outH);
+      label(at, at + 2, 0);
+    }
+    if (at < outH) {
+      line(0, at, outW, 1);
+      label(at, 0, at + 1);
+    }
+  }
+  ctx.restore();
 }
 
 function drawGrid(ctx: OffscreenCanvasRenderingContext2D, r: { x: number; y: number; w: number; h: number }, scale: number, outW: number, outH: number): void {

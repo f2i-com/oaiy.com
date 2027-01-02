@@ -3183,18 +3183,31 @@ export const agentPreferences = {
 };
 
 /** How the Agent looks things up (Settings → Agent): `braveKey` says only whether a key is kept. */
+export interface AgentWebSettings {
+  searxng: string;
+  showBrowser: boolean;
+  /** The person's own Chrome, rather than a clean browser of the Agent's own. */
+  chrome?: boolean;
+}
+
 export interface AgentWeb {
-  settings: { searxng: string; showBrowser: boolean };
+  settings: AgentWebSettings;
   braveKey: boolean;
   browser: { name: string } | null;
   canShow: boolean;
+  /** The person's own Chrome: its name while it is joined, whether a code was given, and where the extension is to be loaded from. */
+  chrome?: { joined: string | null; code: boolean; folder: string };
 }
 
 export const agentWeb = {
   /** `null`: this desktop does not open the web for the Agent yet. */
   get: () => optional(request<AgentWeb>('/api/web')),
   /** `braveKey` only where it changes: a new one, or '' for none. */
-  set: (next: { searxng: string; showBrowser: boolean; braveKey?: string }) => request<AgentWeb>('/api/web/settings', { method: 'PUT', body: JSON.stringify(next) }),
+  set: (next: AgentWebSettings & { braveKey?: string }) => request<AgentWeb>('/api/web/settings', { method: 'PUT', body: JSON.stringify(next) }),
+  /** A new code for the person's Chrome, said this once: the one before it ends. */
+  chromeCode: () => request<{ code: string }>('/api/web/chrome', { method: 'POST' }),
+  /** No browser of the person's has a code any more. */
+  forgetChrome: () => request<AgentWeb>('/api/web/chrome', { method: 'DELETE' }),
 };
 
 /** One GPU, as Engines reports it. */

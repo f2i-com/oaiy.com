@@ -430,3 +430,5 @@ POST /api/web/fetch scope:agent.serve 1 all  # added since the appendix
 POST /api/web/search scope:agent.serve 1 all  # added since the appendix
 POST /api/web/browser scope:agent.serve 1 all  # added since the appendix
 PUT /api/web/settings scope:agent.settings 1 all  # added since the appendix
+POST /api/web/chrome scope:agent.settings 1 all  # added since the appendix
+DELETE /api/web/chrome scope:agent.settings 1 all  # added since the appendix

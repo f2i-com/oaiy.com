@@ -9,16 +9,19 @@
 //! - **The Agent's `/internet` rules are kept here too** ([`net::Gate`]), for what a page loads by itself.
 //! - **The browser is nobody's.** It runs signed out, in a profile made for the one conversation and deleted with it. It
 //!   fills no password, card or file box, saves no download, and a form with the person's details in it is sent only when
-//!   the person said so ([`browser`]).
+//!   the person said so ([`browser`]). Or it is the person's own Chrome, where they chose that and joined it ([`chrome`]):
+//!   they are then asked before each site, and before a press that does something in their name.
 //! - **A site that turns automated readers away is taken at its word.** A bot check is said as what it is; nothing here
 //!   answers one, or dresses up as a person's browser to avoid it.
 
 pub mod browser;
 mod cdp;
+pub mod chrome;
 pub mod net;
 mod proxy;
 pub mod routes;
 pub mod search;
+mod wire;
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -33,6 +36,8 @@ pub struct Settings {
     pub searxng: String,
     /// The Agent's browser in a window they can watch, where there is a screen.
     pub show_browser: bool,
+    /// The person's own Chrome, joined to OAIY, rather than a clean browser of the Agent's own.
+    pub chrome: bool,
 }
 
 pub struct Web {
@@ -43,13 +48,18 @@ pub struct Web {
     /// When DuckDuckGo last asked that a person answer it: it is left alone for a while then.
     pub(crate) refused: std::sync::Mutex<Option<std::time::Instant>>,
     pub(crate) browser: browser::Browsers,
+    pub(crate) chrome: Arc<chrome::Chrome>,
 }
 
 static SHARED: OnceLock<Arc<Web>> = OnceLock::new();
 
 /// Open the settings in `dir`, once, and clear what a browser left there when OAIY last ended without closing it.
 pub fn init(dir: &std::path::Path) {
-    SHARED.get_or_init(|| Arc::new(Web::open(dir)));
+    SHARED.get_or_init(|| {
+        let web = Web::open(dir);
+        web.chrome.serve(web.settings().chrome);
+        Arc::new(web)
+    });
 }
 
 pub fn shared() -> Option<Arc<Web>> {
@@ -67,11 +77,20 @@ impl Web {
     pub fn open(dir: &std::path::Path) -> Web {
         let file = dir.join("web.json");
         let settings = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Web { file, key_file: dir.join("web-search.key"), settings: RwLock::new(settings), refused: Default::default(), browser: browser::Browsers::new(dir.join("web-browser")) }
+        Web { file, key_file: dir.join("web-search.key"), settings: RwLock::new(settings), refused: Default::default(), browser: browser::Browsers::new(dir.join("web-browser")), chrome: chrome::Chrome::new(dir) }
     }
 
     pub fn settings(&self) -> Settings {
         self.settings.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// The browser for what is asked: the person's own, where they chose it and somebody is there to be asked.
+    pub(crate) fn browser_for(&self, attended: bool, can_show: bool) -> Result<browser::Use, String> {
+        let settings = self.settings();
+        if !(settings.chrome && attended) {
+            return Ok(browser::Use::Own { show: can_show && settings.show_browser });
+        }
+        self.chrome.line().map(browser::Use::Theirs).ok_or_else(|| "the person chose their own Chrome for you to use, and it is not connected to OAIY now. Ask them to open Chrome and look at its OAIY button, or to choose a browser of your own in OAIY's Settings, Agent".into())
     }
 
     pub(crate) fn brave_key(&self) -> Option<String> {
@@ -96,6 +115,7 @@ impl Web {
         let value = serde_json::to_value(&new).map_err(|e| e.to_string())?;
         crate::control::write_atomic(&self.file, &value)?;
         *self.settings.write().unwrap_or_else(|p| p.into_inner()) = new.clone();
+        self.chrome.serve(new.chrome);
         Ok(new)
     }
 }

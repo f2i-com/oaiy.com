@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { partsAbout, readHtml, unescapeHtml } from '../../src/agent/readable';
 import { isToolBlockedInPlanMode } from '../../src/agent/planMode';
 import { runTool, TOOLS, type ToolContext } from '../../src/agent/tools';
-import { readDuckDuckGo, readResults, UNTRUSTED, type BrowserAnswer, type FetchedPage, type WebAccess } from '../../src/agent/web';
+import { readDuckDuckGo, readResults, UNTRUSTED, useBrowser, type BrowserAnswer, type FetchedPage, type WebAccess } from '../../src/agent/web';
 import { Desktop } from '../../src/desktop/bridge';
 import { webAccess } from '../../src/desktop/webAccess';
 import { NetGate } from '../../src/gate/netgate';
@@ -117,9 +117,9 @@ const ask = (ctx: ToolContext, name: string, input: Record<string, unknown>) => 
 describe('the web\'s tools', () => {
   it('search, and say when the web itself was not searched', async () => {
     const asked: unknown[] = [];
-    const ctx = withWeb({ search: async (...a) => { asked.push(a.slice(0, 3)); return { ...page(DDG), engine: 'duckduckgo' }; } });
+    const ctx = withWeb({ search: async (...a) => { asked.push(a.slice(0, 4)); return { ...page(DDG), engine: 'duckduckgo' }; } });
     const found = await ask(ctx, 'web_search', { query: ' port  aster tides ', period: 'week' });
-    expect(asked).toEqual([['port aster tides', 'week', { mode: 'open', allow: [], deny: [] }]]);
+    expect(asked).toEqual([['port aster tides', 'week', 'conversation-1', { mode: 'open', allow: [], deny: [] }]]);
     expect(found.content).toContain('1. Port Aster tides\n   https://tides.example/port?a=1\n   High & low water, daily.');
     expect(found.content).toContain(UNTRUSTED);
     const wiki = withWeb({ search: async () => ({ ...page('{"query":{"search":[{"title":"Tide","snippet":"The rise"}]}}', { url: 'https://en.wikipedia.org/w/api.php' }), engine: 'wikipedia' }) });
@@ -182,6 +182,99 @@ describe('the web\'s tools', () => {
     expect((await ask(withWeb({ browser }, gate), 'browser', { action: 'open', url: 'hire.example' })).isError).toBe(true);
   });
 
+  it('search with the person\'s own Chrome where they chose it, and say when it could not', async () => {
+    const chrome = withWeb({ search: async () => ({ engine: 'chrome', host: 'www.google.com', hits: [{ title: 'Port Aster tides', url: 'https://tides.example/', text: 'High water' }] }) });
+    const found = (await ask(chrome, 'web_search', { query: 'tides' })).content;
+    expect(found).toMatch(/^\(Searched with www\.google\.com in the user's Chrome\.\)\n\n1\. Port Aster tides\n {3}https:\/\/tides\.example\/\n {3}High water/);
+    const other = withWeb({ search: async () => ({ ...page(DDG), engine: 'duckduckgo', note: 'its page wants a person' }) });
+    expect((await ask(other, 'web_search', { query: 'tides' })).content).toMatch(/^\(Not searched in the user's Chrome: its page wants a person\.\)\n\n1\. /);
+  });
+
+  it('ask before a site, and a press in their name, in the person\'s own browser', async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const site = { to: 'shop.example', page: '', button: '', fields: [], more: 0, site: true };
+    const press = { to: 'shop.example', page: 'Basket', button: 'Buy now', fields: [], more: 0, act: true };
+    const there: BrowserAnswer = { url: 'https://shop.example/', title: 'Shop', lines: ['- button "Buy now" [ref=e2]'], theirs: true };
+    const known = new Set<string>();
+    const browser: WebAccess['browser'] = async (a) => {
+      seen.push(a);
+      const yes = a.approved as { to?: string; site?: boolean; act?: boolean } | undefined;
+      if (yes?.site) known.add(yes.to!);
+      if (!known.has('shop.example')) return { needsApproval: site };
+      if (a.action === 'click' && a.target === 'Buy now' && !yes?.act) return { needsApproval: press };
+      if (a.action === 'press' && !yes?.act) return { needsApproval: { ...press, button: '#', key: true } };
+      // (a press that is done, and leads to a site they have not said yes to)
+      if (a.action === 'click' && !known.has('pay.example')) return { needsApproval: { ...site, to: 'pay.example', page: 'Pay', then: 'look' } };
+      return there;
+    };
+    const questions: Array<{ title: string; message: string; ok: string }> = [];
+    let answers: boolean[] = [];
+    const ctx = withWeb({ browser, approve: async (q) => { questions.push(q); return answers.shift() ?? false; } });
+    expect((await ask(ctx, 'browser', { action: 'open', url: 'shop.example' })).content).toContain('The user said no to using shop.example in their Chrome');
+    expect(questions).toHaveLength(1);
+    expect(questions[0]).toMatchObject({ title: 'Let the Agent use shop.example?', ok: 'Allow this site' });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.attended).toBe(true);
+    answers = [true];
+    expect((await ask(ctx, 'browser', { action: 'open', url: 'shop.example' })).content).toContain('This is the user\'s own Chrome');
+    answers = [false];
+    expect((await ask(ctx, 'browser', { action: 'click', target: 'Buy now' })).content).toContain('“Buy now” was not pressed');
+    expect(questions.at(-1)!.title).toBe('Press “Buy now” on shop.example?');
+    answers = [true];
+    expect((await ask(ctx, 'browser', { action: 'press', key: '#' })).content).toContain('This is the user\'s own Chrome');
+    expect(questions.at(-1)).toMatchObject({ title: 'Press the # key on shop.example?', message: expect.stringContaining('take a key as a command') });
+    // (the site it led to is asked about, and what led there is not done twice)
+    answers = [true, true];
+    seen.length = 0;
+    const done = await ask(ctx, 'browser', { action: 'click', target: 'Buy now' });
+    expect(done.content).toContain('[what you did is done, and led here: do not do it again]');
+    expect(seen.map((a) => [a.action, a.target])).toEqual([['click', 'Buy now'], ['click', 'Buy now'], ['look', undefined]]);
+    expect(questions.at(-1)!.message).toContain('Its last step led there (“Pay”)');
+    // (nobody there: their browser is not asked for, and the desktop uses its own)
+    const alone: Array<Record<string, unknown>> = [];
+    await ask(withWeb({ browser: async (a) => { alone.push(a); return there; } }), 'browser', { action: 'look' });
+    expect(alone[0]!.attended).toBe(false);
+  });
+
+  it('click a place the model saw on a picture, and only on one it was shown', async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const ctx = withWeb({ browser: async (a) => { seen.push(a); return { url: 'https://a.example/', title: 'Map', lines: [], hit: 'the words "Harbour"' }; } });
+    expect((await ask(ctx, 'browser', { action: 'click', x: 10, y: 10 })).content).toContain('take a screenshot first');
+    expect((await ask(ctx, 'browser', { action: 'click' })).content).toContain('give what to click');
+    ctx.webSight = { width: 1000, height: 600 };
+    await ask(ctx, 'browser', { action: 'click', x: 250, y: '300' });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({ action: 'click', x: 0.25, y: 0.5, target: '' });
+    expect((await ask(ctx, 'browser', { action: 'click', x: 250, y: 700 })).content).toMatch(/not on the page: its picture goes to x 1000 and y 600 .*scroll to it and take another/);
+    // (a ref goes before a place)
+    await ask(ctx, 'browser', { action: 'click', target: 'e3', x: 1, y: 1 });
+    expect(seen.at(-1)).toMatchObject({ target: 'e3' });
+    expect(seen.at(-1)!.x).toBeUndefined();
+  });
+
+  it('say when a page goes on outside its picture', async () => {
+    const said = async (at: Partial<BrowserAnswer>) => (await useBrowser({ action: 'screenshot' }, { web: { browser: async () => ({ url: 'https://a.example/', title: 'Map', picture: btoa('x'), ...at }) }, gate: new NetGate(), session: 's' } as never)).text;
+    expect(await said({ above: 0, down: 0 })).not.toContain('goes on');
+    expect(await said({ above: 0, down: 900 })).toContain('The page goes on below, out of the picture');
+    expect(await said({ above: 300, down: 900 })).toContain('The page goes on above and below, out of the picture');
+    expect(await said({})).not.toContain('goes on');
+  });
+
+  it('scroll to what is below the picture, and click nothing, where a place under it is given', async () => {
+    const seen: string[] = [];
+    let left = 2;
+    const web = { browser: async (a: Record<string, unknown>) => { seen.push(`${a.action} ${a.direction || ''}`.trim()); if (a.action === 'scroll') left--; return { url: 'https://a.example/', title: 'Map', lines: [], ...(a.action === 'screenshot' ? { picture: btoa('x'), down: left * 300 } : {}) }; } };
+    const at = (below: boolean, y: number) => useBrowser({ action: 'click', x: 500, y }, { web, gate: new NetGate(), session: 's', sight: { width: 1000, height: 750, below } } as never);
+    const first = await at(true, 950);
+    expect(first.text).toMatch(/^Nothing was clicked: .*scrolled down/);
+    expect(first).toMatchObject({ below: true, picture: expect.any(Uint8Array) });
+    expect((await at(true, 950)).below).toBe(false);
+    expect(seen).toEqual(['scroll down', 'screenshot', 'scroll down', 'screenshot']);
+    await expect(at(false, 950)).rejects.toThrow('not on the page');
+    await at(true, 700);
+    expect(seen.at(-1)).toBe('click');
+  });
+
   it('are not there without a desktop that opens the web', async () => {
     const vfs = new Vfs();
     const ctx: ToolContext = { vfs, rawVfs: vfs, gate: new NetGate(), reads: new Map(), shell: { cwd: '/', env: {} }, spoken: new Map() };
@@ -209,7 +302,7 @@ describe('the desktop\'s side of it', () => {
     const got = await web.fetch('https://a.example', { mode: 'allowlist', allow: ['a.example'], deny: [] });
     expect({ ...got, bytes: new TextDecoder().decode(got.bytes) }).toEqual({ url: 'https://a.example/', status: 200, contentType: 'text/plain', cut: true, bytes: 'hello' });
     expect(calls[0]).toMatchObject({ url: 'http://127.0.0.1:17972/api/web/fetch', auth: 'Bearer token', body: { url: 'https://a.example', gate: { mode: 'allowlist', allow: ['a.example'], deny: [] } } });
-    await expect(web.search('x', undefined, { mode: 'blocked', allow: [], deny: [] })).rejects.toThrow('the internet is off');
+    await expect(web.search('x', undefined, 'c', { mode: 'blocked', allow: [], deny: [] })).rejects.toThrow('the internet is off');
     expect(web.approve).toBeUndefined();
   });
 });

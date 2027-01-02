@@ -20,7 +20,7 @@ import { findModels, isModelPath, resolveModel } from '../preview/model';
 import { checkEvents, describeExample, docsMap, installExample, listExamples, lookupComponents, readTopic, searchKnowledge } from '../softn/knowledge';
 import { executeSqlite, inspectSqliteSchema, listSqliteDatabases, querySqlite, validateAppDatabases } from '../softn/sqlite';
 import { DEFAULT_VIEW_SIZE, MAX_VIEW_SIZE, imageMimeFor, imageSize, viewImage, type ImagePart } from './images';
-import { BROWSER, WEB_SEARCH, useBrowser, webFetch, webSearch, type WebAccess, type WebContext } from './web';
+import { BROWSER, PICTURE_SIDE, WEB_SEARCH, useBrowser, webFetch, webSearch, type WebAccess, type WebContext, type WebSight } from './web';
 import { DEFAULT_VIDEO_REVIEW_FRAMES, FRAME_KINDS, MAX_REDOS, MAX_REVIEW_FAILURES, MAX_VIDEO_REDOS, awaitingReview, contentHash, readReviews, reviewOf, storyFolder, writeReviews, type FrameKind } from './review';
 import { VOICES_FILE, keepVoice, ownVoice, projectVoiceList, readProjectVoices, savedName, voiceFor, writeProjectVoices, type ProjectVoices } from './voices';
 import { SOUNDTRACK_FORMATS, SPEECH_FORMATS, applyNoSubtitleDefaults, createVoice, defaultImageEditModel, defaultMediaModel, generate3dModel, generateImage, generateMusic, generateSoundEffect, generateSpeech, generateVideo, mediaBase, mediaReady, removeBackground, upscaleImage, upscaleVideo, type MediaFile, type MediaKind, type MediaSettings, type SpeechFormat } from './media';
@@ -244,6 +244,8 @@ export interface ToolContext {
   /** The web as OAIY Desktop opens it, when one is there (web_search, browser, and any site's page), and this conversation's name for its browser. */
   web?: () => WebAccess | null;
   webSession?: string;
+  /** The last picture of the browser the model was shown: places it clicks are on that one. */
+  webSight?: WebSight;
 }
 
 /** Put the active default model first while preserving the relative order of the rest. */
@@ -3373,10 +3375,11 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
     case 'web_search':
       return webSearch(input, webContext(ctx));
     case 'browser': {
-      const { text, picture } = await useBrowser(input, webContext(ctx));
+      const { text, picture, below } = await useBrowser(input, webContext(ctx));
       if (!picture) return text;
-      const view = await viewImage(picture, 'image/jpeg', { maxSize: Math.min(ctx.viewSize ?? MAX_VIEW_SIZE, MAX_VIEW_SIZE), label: 'the browser' });
+      const view = await viewImage(picture, 'image/jpeg', { maxSize: PICTURE_SIDE, square: true, ...(/\nThe refs drawn on it:/.test(text) ? {} : { ruler: 100 }), label: 'the browser' });
       out.images.push(view.image);
+      ctx.webSight = { width: view.shownWidth, height: view.shownHeight, below };
       return text;
     }
     case 'web_fetch': {
@@ -3403,7 +3406,7 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
 function webContext(ctx: ToolContext): WebContext {
   const web = ctx.web?.();
   if (!web) throw new Error('the web is opened by OAIY Desktop, which is not connected to this page');
-  return { web, gate: ctx.gate, session: ctx.webSession ?? 'page', signal: ctx.signal, images: ctx.images };
+  return { web, gate: ctx.gate, session: ctx.webSession ?? 'page', signal: ctx.signal, images: ctx.images, sight: ctx.webSight };
 }
 
 function htmlToText(html: string): string {

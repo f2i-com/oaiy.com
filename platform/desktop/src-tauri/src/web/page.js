@@ -134,6 +134,59 @@
     return line;
   };
 
+  // ---- what is drawn over the page for whoever watches
+
+  /** Not the page's: nothing here reads it, and no click lands on it. Made without markup, which some pages forbid. */
+  let drawn = null;
+  const styled = (el, style) => Object.assign(el.style, style) && el;
+  const svg = (tag, attributes, ...children) => {
+    const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [k, v] of Object.entries(attributes)) el.setAttribute(k, v);
+    el.append(...children);
+    return el;
+  };
+  const drawing = () => {
+    if (!drawn?.host.isConnected) {
+      const host = document.createElement('div');
+      host.setAttribute('aria-hidden', 'true');
+      host.popover = 'manual';
+      host.style.cssText = 'all:initial;display:block;position:fixed;inset:0;width:auto;height:auto;margin:0;padding:0;border:0;background:none;overflow:visible;pointer-events:none;z-index:2147483647';
+      const pointer = styled(svg('svg', { width: 52, height: 52, viewBox: '0 0 24 24' }, svg('path', { d: 'M3 2 L3 19.5 L7.6 15.4 L10.6 22 L13.9 20.5 L11 14.1 L17.2 13.9 Z', fill: '#7c3aed', stroke: '#fff', 'stroke-width': 1.5, 'stroke-linejoin': 'round' })), { position: 'absolute', left: '-6px', top: '-4px', filter: 'drop-shadow(0 2px 5px rgba(0,0,0,.45))', visibility: 'hidden' });
+      const ring = styled(document.createElement('div'), { position: 'absolute', left: '-28px', top: '-28px', width: '56px', height: '56px', boxSizing: 'border-box', borderRadius: '50%', border: '5px solid #7c3aed', opacity: '0' });
+      const marks = document.createElement('div');
+      host.attachShadow({ mode: 'closed' }).append(marks, ring, pointer);
+      (document.documentElement || document).append(host);
+      drawn = { host, pointer, ring, marks, at: null };
+    }
+    try {
+      // (over a dialog that opened since)
+      drawn.host.hidePopover();
+      drawn.host.showPopover();
+    } catch {
+      // (a browser without them draws it over all but such a dialog)
+    }
+    return drawn;
+  };
+  const still = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+  /** Shown to go from where it was (`from`, on a page it was not on yet) to x and y, and to press there. */
+  const point = async ({ x, y, from, press }) => {
+    const { pointer, ring, at } = drawing();
+    const start = at || from || { x: innerWidth / 2, y: innerHeight / 2 };
+    const to = (p) => `translate(${p.x}px, ${p.y}px)`;
+    const ms = still() ? 0 : Math.min(600, 180 + Math.hypot(x - start.x, y - start.y) * 0.6);
+    pointer.style.visibility = 'visible';
+    const go = pointer.animate([{ transform: to(start) }, { transform: to({ x, y }) }], { duration: ms, easing: 'cubic-bezier(.3,.7,.2,1)' });
+    pointer.style.transform = to({ x, y });
+    // (moved by what its growing does not multiply)
+    ring.style.translate = `${x}px ${y}px`;
+    drawn.at = { x, y };
+    // (a page out of sight does not move: it is not waited for)
+    await Promise.race([go.finished.catch(() => null), pause(ms + 100)]);
+    if (press && !still()) ring.animate([{ opacity: 1, scale: 0.3 }, { opacity: 0, scale: 1.5 }], { duration: 650, easing: 'ease-out' });
+    return {};
+  };
+
   const kids = (node) => (node.shadowRoot ? node.shadowRoot.childNodes : node.tagName === 'SLOT' && node.assignedNodes().length ? node.assignedNodes() : node.childNodes);
   /** An element's place on the whole window, the frames it is in counted. */
   const boxOf = (el) => {
@@ -179,7 +232,7 @@
         if (!named) text += node.data;
         return;
       }
-      if (node.nodeType !== Node.ELEMENT_NODE || SKIP.has(node.tagName.toUpperCase())) return;
+      if (node.nodeType !== Node.ELEMENT_NODE || SKIP.has(node.tagName.toUpperCase()) || node === drawn?.host) return;
       if (node.getAttribute('aria-hidden') === 'true' && !node.contains(node.ownerDocument.activeElement)) return;
       const style = node.ownerDocument.defaultView.getComputedStyle(node);
       if (!shown(node, style)) return;
@@ -344,6 +397,23 @@
   };
   const sure = ({ el }) => /^(email|tel|file|password)$/.test(el.type) || el.tagName === 'TEXTAREA' || el.isContentEditable || AUTO.test(el.autocomplete || '') || SURELY.test(calledBy(el));
 
+  const PRESSABLE = ['button', 'link', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'switch', 'tab', 'option', 'checkbox', 'radio', 'combobox', 'textbox', 'searchbox', 'slider', 'spinbutton', 'treeitem'];
+  /** What is a control: not what only holds some, or is a picture on one (`role=main`, `dialog`, `gridcell`, `img`). */
+  const CONTROLS = `a,area,button,input,select,textarea,label,summary,option,${PRESSABLE.map((r) => `[role~=${r}]`).join()},[contenteditable],[onclick]`;
+  /** What a click at `el` presses: the control it is in, or else what has the hand and so is made one by a script. */
+  const pressed = (el) => {
+    const at = around(el, CONTROLS);
+    if (at) return at.tagName === 'LABEL' && at.control ? at.control : at;
+    const hand = (e) => !!e && getComputedStyle(e).cursor === 'pointer';
+    let it = el;
+    while (hand(it) && hand(it.parentElement)) it = it.parentElement;
+    return it;
+  };
+  /** The form that Enter in the box `at` sends, and the button it is sent by. */
+  const byEnter = (at) => {
+    const form = at.tagName === 'INPUT' && !/^(button|submit|image|reset)$/.test(at.type) ? at.form || around(at, 'form') : null;
+    return { form, button: form ? everything(form).find(isSubmit) : undefined };
+  };
   const isSubmit = (el) => (el.tagName === 'BUTTON' && el.type === 'submit') || (el.tagName === 'INPUT' && /^(submit|image)$/.test(el.type));
   /** A link that only goes to its address: one to nowhere ("#", a script) is a button that looks like a link. */
   const isLink = (el) => {
@@ -357,7 +427,7 @@
   /** A control that shows or changes something of the page's own, and sends nothing. */
   const isChoice = (el) =>
     /^(SELECT|TEXTAREA|OPTION|SUMMARY)$/.test(el.tagName) || (el.tagName === 'INPUT' && !/^(submit|image|button)$/.test(el.type)) || (el.tagName === 'BUTTON' && el.type === 'reset') || el.isContentEditable ||
-    CHOICE.test((el.getAttribute('role') || '').split(' ')[0]) || (!isSubmit(el) && (/^(true|menu|listbox|tree|grid|dialog)$/.test(el.getAttribute('aria-haspopup') || '') || el.hasAttribute('aria-expanded') || /^([\d+<>‹›«»←→−–-]{1,2})$/.test(nameOf(el))));
+    CHOICE.test((el.getAttribute('role') || '').split(' ')[0]) || (!(isSubmit(el) && el.form) && (/^(true|menu|listbox|tree|grid|dialog)$/.test(el.getAttribute('aria-haspopup') || '') || el.hasAttribute('aria-expanded') || /^([\d+<>‹›«»←→−–-]{1,2})$/.test(nameOf(el))));
 
   /**
    * What a click on `el` (or `key` pressed in it: 'enter', 'space') would send of the person's, and where; null where it
@@ -365,8 +435,7 @@
    * is taken to send what the page holds. A search is nobody's details, unless there are some in it.
    */
   const sends = (el, key = '') => {
-    let at = around(el, 'a,area,button,input,select,textarea,label,summary,option,[role],[contenteditable],[onclick]') || el;
-    if (at.tagName === 'LABEL' && at.control) at = at.control;
+    const at = pressed(el);
     if (isLink(at)) return null;
     const typing = key === 'enter' && (/^(INPUT|TEXTAREA)$/.test(at.tagName) ? !/^(button|submit|image|reset)$/.test(at.type) : at.isContentEditable);
     if (!typing && isChoice(at)) return null;
@@ -391,7 +460,110 @@
     } catch {
       // (no address of its own: the page's)
     }
-    return { to: cut(to, 200), page: title(), button: typing ? '' : cut(nameOf(at) || squeeze(at.innerText), 80), fields: held.slice(0, 40).map(({ name, value }) => ({ name, value })), more: Math.max(0, held.length - 40) };
+    return { to: cut(to, 200), page: title(), button: typing ? (byEnter(at).button ? cut(nameOf(byEnter(at).button), 80) : '') : cut(nameOf(at) || squeeze(at.innerText), 80), fields: held.slice(0, 40).map(({ name, value }) => ({ name, value })), more: Math.max(0, held.length - 40) };
+  };
+
+  /**
+   * The words on a button that does something in the person's name: it buys, sends, shares, deletes, or changes what is
+   * theirs. The first are such words only where the button begins with them ("Order history" and "View post" are not).
+   */
+  const ACTS = new RegExp(`^[^\\p{L}]*((yes|ok|now|please)[^\\p{L}]+)*(${[
+    'buy|order(?! (by|details|history|number|status|summary|tracking))|check ?out|proceed to (payment|check ?out)|complete (my |your |the )?(booking|order|payment|purchase)|pay|purchase|place( (my|your|the))? (order|bid)|book|reserve|donate|bid|transfer|withdraw|send|submit|upload|post|publish|share|reply|comment|(re)?tweet|repost|like|vote|rsvp|apply (now|for)|register|sign up|create (an |my |your )?account|accept (the |this )?(offer|invitation|invite|request|terms)|delete|remove|erase|discard|trash|archive|cancel (my |your |the )?(order|subscription|plan|booking|reservation|membership|account|payment)|(un)?subscribe|(un)?follow|block|report|approve|confirm|authori[sz]e|allow|grant|invite|save|update|merge|deploy|deactivate|disable|install|(log|sign) ?out|turn (on|off)|make (public|private)|close (account|issue|pull request)',
+  ].join('|')})(?!\\p{L})|(?<!\\p{L})(${[
+    'buy|pay|purchase|donate|check ?out now|place (my |your |the |an? )?(order|bid)|delete|remove|erase|discard|trash|unsubscribe|deactivate|send|submit|publish|transfer|withdraw|confirm|authori[sz]e|(log|sign) ?out|(cancel|close) (my |your |the |this )?(order|subscription|plan|booking|reservation|membership|account|payment)',
+    'kaufen|bestellen|bezahlen|zahlungspflichtig|senden|absenden|abschicken|l[oö]schen|entfernen|ver[oö]ffentlichen|teilen|speichern|best[aä]tigen|abmelden|k[uü]ndigen',
+    'acheter|commander|payer|envoyer|supprimer|publier|partager|enregistrer|confirmer|valider|r[eé]silier|se d[eé](sabonner|connecter)',
+    'comprar|pagar|pedir|enviar|eliminar|borrar|publicar|compartir|guardar|confirmar|cerrar sesi[oó]n|excluir|apagar|compartilhar|salvar|finalizar',
+    'acquista|compra|paga|ordina|invia|elimina|pubblica|condividi|salva|conferma|esci|kopen|betalen|verzenden|versturen|verwijderen|plaatsen|delen|opslaan|bevestigen|uitloggen',
+    'купить|заказать|оплатить|отправить|удалить|опубликовать|поделиться|сохранить|подтвердить|выйти',
+  ].join('|')})(?!\\p{L})|购买|購買|下单|支付|付款|发送|發送|提交|删除|刪除|发布|發佈|分享|保存|儲存|确认|確認|購入|注文|支払|送信|削除|投稿|共有|ログアウト|구매|주문|결제|보내기|전송|삭제|게시|공유|저장|확인|로그아웃`, 'iu');
+  /** The same of a link, most of which only go to a page that says more. */
+  const LINK_ACTS = /^\W*((place (my |your |the )?order|send|submit|publish|pay|purchase|complete (my |your |the )?(order|purchase|payment))( now)?( ?[$€£¥]? ?[\d.,]+( ?[a-z]{3}| ?[€£¥])?)?\W*$|(delete|remove|unsubscribe|(log|sign) ?out|confirm|approve|deactivate|(buy|pay|order|cancel) now|abmelden|l[oö]schen|supprimer|se d[eé]connecter|eliminar|cerrar sesi[oó]n|excluir|sair|elimina|esci|verwijderen|uitloggen)(?!\p{L}))/iu;
+  /** A link that a script makes more than one. */
+  const DOES = '[data-method],[data-remote],[data-confirm],[onclick],[hx-post],[hx-put],[hx-patch],[hx-delete]';
+  /** Filters, and a site's question about cookies, as the whole of what a button says: nothing of the person's. */
+  const MILD = /^\W*((accept|allow|reject|refuse|decline|deny|manage|save|confirm)( (all|only|and|close|necessary|essential|non-essential|optional|required|selected|our|the|my))* cookies?( (settings|preferences|choices|only))?|(apply|clear|reset|remove|save|update)( (all|these|the|my|this))* filters?)\W*$/i;
+  /**
+   * What a click on `el` would do in the person's name on a site where they are signed in, as far as the page lets it be
+   * known: by the words on it, and by a form that is sent to be kept (POST). Null where nothing says so.
+   */
+  const acts = (el) => {
+    const at = pressed(el);
+    // (an icon may have the words)
+    const called = (e) => nameOf(e) || squeeze(e.innerText) || squeeze(e.querySelector?.('[aria-label]')?.getAttribute('aria-label') || e.querySelector?.('[title]')?.getAttribute('title') || e.querySelector?.('svg title')?.textContent);
+    const whole = called(at);
+    // (what is pressed inside it, where that says something else: "Delete" on a row that is a control itself)
+    const within = [];
+    for (let e = el, i = 0; e && e !== at && i < 12; e = e.parentElement || e.getRootNode().host, i++) {
+      for (const said of [called(e), squeeze(e.getAttribute('title'))]) if (said && said.length <= 80 && said !== whole) within.push(said);
+    }
+    const all = [whole, squeeze(at.getAttribute('title'))].filter(Boolean);
+    const says = (words, some = whole.length <= 80 ? [...all, ...within] : [...within, ...all]) => some.find((n) => n.length <= 400 && words.test(n) && !MILD.test(n));
+    const turns = at.getAttribute('role') === 'switch';
+    const link = isLink(at);
+    const choice = !turns && !link && isChoice(at);
+    const form = at.form || around(at, 'form');
+    const kept = !choice && isSubmit(at) && !!form && (at.getAttribute('formmethod') || form.getAttribute('method') || '').toLowerCase() === 'post' && !around(form, '[role=search],search') && (!SEARCH.test(whole) || /^\W*go(?!\p{L})/iu.test(whole));
+    const word = choice ? says(ACTS, within) : link ? says(LINK_ACTS) ?? (at.matches(DOES) ? says(ACTS) : undefined) : says(ACTS);
+    if (!turns && !kept && word === undefined) return null;
+    const name = cut((word ?? whole) || (turns ? 'a switch with no name' : 'a button with no words'), 80);
+    const held = form && !link ? holds(form) : [];
+    return inName(name, held);
+  };
+  /** What the person is asked about before it is done: `theirs` where the browser is their own. */
+  const judge = (el, key, theirs) => {
+    const sent = sends(el, key);
+    if (sent || !theirs) return sent;
+    const { form, button } = key === 'enter' ? byEnter(pressed(el)) : {};
+    if (button) return acts(button);
+    if (form && (form.getAttribute('method') || '').toLowerCase() === 'post' && !around(form, '[role=search],search')) return inName('', holds(form));
+    return acts(el);
+  };
+  const inName = (button, held, more = {}) => ({ to: cut(location.host, 200), page: title(), button, fields: held.slice(0, 40).map(({ name, value }) => ({ name, value })), more: Math.max(0, held.length - 40), act: true, ...more });
+  /** What was judged last: the same is to be there as it is pressed. */
+  let aimed = null;
+  /** `hit` judged as what a click at a place presses, and where it leads, where it is a link. */
+  const judged = (hit, theirs) => {
+    const at = pressed(hit);
+    aimed = { at: new WeakRef(at), tag: at.tagName, name: nameOf(at) };
+    return { sends: judge(hit, '', theirs), ...(isLink(at) ? { leads: cut(at.href, 4000) } : {}) };
+  };
+  const SAVES = 'this saves a file on the computer, which is the person\'s to do';
+  /** Why `el` is not clicked at all, or ''. */
+  const never = (el) => (isFrame(el) && !inside(el) ? ANOTHERS : around(el, 'a[download]') ? SAVES : around(el, 'input')?.type === 'file' ? 'choosing a file is the person\'s to do' : '');
+
+  /** The page's results, where it is a search engine's: each a heading that leads to another site, and the words by it. */
+  const results = (titles = 'h2,h3,[role=heading]') => {
+    const behind = (a) => {
+      const url = new URL(a.href, location.href);
+      const given = /(^|\.)google\./.test(url.hostname) && url.pathname === '/url' ? url.searchParams.get('q') || url.searchParams.get('url') : /(^|\.)duckduckgo\.com$/.test(url.hostname) ? url.searchParams.get('uddg') : null;
+      const coded = /(^|\.)bing\.com$/.test(url.hostname) && /^a1/.test(url.searchParams.get('u') || '') ? atob(url.searchParams.get('u').slice(2).replace(/-/g, '+').replace(/_/g, '/')) : null;
+      return new URL(given || coded || url.href);
+    };
+    // (what is far down a page has no shown text yet where the page puts off drawing it)
+    const words = (el) => squeeze(el.innerText) || squeeze(el.textContent);
+    const hits = [];
+    const seen = new Set();
+    for (const a of document.querySelectorAll('a[href]')) {
+      const head = a.querySelector(titles) || a.closest(titles);
+      if (!head || !/^https?:/.test(a.href) || !words(head) || a.closest('[data-text-ad],#tads,#tadsb,#bottomads,.b_ad,.result--ad,[data-testid=ad]')) continue;
+      let to;
+      try {
+        to = behind(a);
+      } catch {
+        continue;
+      }
+      const url = to.href.replace(/#.*$/, '');
+      if (to.host === location.host || !/^https?:$/.test(to.protocol) || seen.has(url)) continue;
+      seen.add(url);
+      let box = a;
+      while (box.parentElement && box.parentElement !== document.body && box.parentElement.querySelectorAll(titles).length <= 1) box = box.parentElement;
+      const name = words(head);
+      hits.push({ title: cut(name, 200), url, text: cut(squeeze(words(box).replace(name, '')), 400) });
+      if (hits.length === 10) break;
+    }
+    // (an engine whose titles are no headings)
+    return hits.length || titles === '[class*=title i]' ? hits : results('[class*=title i]');
   };
 
   const deepest = (x, y) => {
@@ -411,6 +583,12 @@
     return el;
   };
 
+  /** How far the page is scrolled, whatever it is enlarged to. */
+  const scrolled = () => {
+    const at = visualViewport;
+    return { left: at ? at.pageLeft - at.offsetLeft : scrollX, top: at ? at.pageTop - at.offsetTop : scrollY };
+  };
+
   const actions = {
     state: () => ({ ready: document.readyState, url: address(), title: title(), size: document.getElementsByTagName('*').length }),
     look: ({ most }) => {
@@ -428,11 +606,10 @@
       return { url: address(), title: title(), count: at.length, lines: at.slice(0, 8).map((i) => lines.slice(Math.max(0, i - 1), i + 2).map((l) => cut(l, 500)).join('\n')) };
     },
     /** Where to click for `target`, in the middle of the window. */
-    aim: ({ target }) => {
+    aim: ({ target, theirs }) => {
       const { el, error } = find(target);
       if (error) return { error };
       if (el.disabled || el.getAttribute('aria-disabled') === 'true') return { error: `${quoted(nameOf(el))} is disabled: something else on the page comes first` };
-      if (el.type === 'file') return { error: 'choosing a file is the person\'s to do' };
       el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
       const box = boxOf(el);
       if (!box.width || !box.height || (el.labels?.length && !shown(el, getComputedStyle(el)))) {
@@ -441,16 +618,86 @@
         if (!label) return { error: `${quoted(nameOf(el))} is not shown on the page now` };
         const b = boxOf(label);
         const [x, y] = [b.left + b.width / 2, b.top + b.height / 2];
-        return { x, y, sends: sends(deepest(x, y) || label) };
+        return { x, y, ...judged(deepest(x, y) || label, theirs) };
       }
       const x = Math.min(Math.max(box.left + box.width / 2, 1), innerWidth - 2);
       const y = Math.min(Math.max(box.top + box.height / 2, 1), innerHeight - 2);
       const hit = deepest(x, y);
       const mine = hit && (el.contains(hit) || hit.contains(el) || el.shadowRoot?.contains(hit) || [...(el.labels || [])].some((l) => l.contains(hit)));
       if (hit && !mine) return { error: `${quoted(nameOf(el))} is covered by ${hit.tagName.toLowerCase()} ${quoted(nameOf(hit) || hit.innerText, 80)} [ref=${refOf(hit)}]: deal with that first (a notice to close, say)` };
-      if (isFrame(hit) && !inside(hit)) return { error: ANOTHERS };
+      const no = never(hit || el);
+      if (no) return { error: no };
       // (what is under the pointer is what is clicked, whatever was named)
-      return { x, y, sends: sends(hit || el) };
+      return { x, y, ...judged(hit || el, theirs) };
+    },
+    /** What is at a place in the window, `x` and `y` as parts of its width and height: where the model saw it on a picture, with the page scrolled to `left` and `top`. */
+    spot: ({ x: across, y: down, left, top, theirs }) => {
+      const now = scrolled();
+      if (Math.abs(now.left - left) > 3 || Math.abs(now.top - top) > 3) return { error: 'the page has moved since that picture was taken: take another, and give the place on that one' };
+      const x = Math.min(Math.max(across * innerWidth, 1), innerWidth - 2);
+      const y = Math.min(Math.max(down * innerHeight, 1), innerHeight - 2);
+      const hit = deepest(x, y);
+      if (!hit) return { error: 'there is nothing of the page there' };
+      const no = never(hit);
+      if (no) return { error: no };
+      const at = pressed(hit);
+      const role = roleOf(at, getComputedStyle(at));
+      return { x, y, hit: cut(role ? `${role} ${quoted(nameOf(at), 80)}` : squeeze(hit.innerText) ? `the words ${quoted(hit.innerText, 80)}` : 'a part of the page with no words', 140), ...judged(hit, theirs) };
+    },
+    /** What is at the place that was judged, now that the pointer is there: a page sees it come, and may put something else under it. */
+    again: ({ x, y, theirs }) => {
+      const hit = deepest(x, y);
+      const at = hit && pressed(hit);
+      const was = aimed?.at.deref();
+      if (!at || !aimed || (at !== was && !(aimed.name && aimed.tag === at.tagName && aimed.name === nameOf(at)))) return { error: 'the page changed under the pointer, so nothing was pressed: look at it again' };
+      const no = never(hit);
+      if (no) return { error: no };
+      const form = theirs && isSubmit(at) ? at.form || around(at, 'form') : null;
+      // (sent where it is, and not in a tab of its own, whose first page is asked for before it can be looked at)
+      for (const [el, name] of [[form, 'target'], [form && at, 'formtarget']]) if (el?.hasAttribute(name)) el.setAttribute(name, '_self');
+      return { sends: judge(hit, '', theirs) };
+    },
+    point,
+    /** The window as it is about to be pictured: without the pointer, and with the ref of each control on it (`marks`). */
+    view: ({ marks }) => {
+      if (drawn) drawn.pointer.style.visibility = drawn.ring.style.visibility = 'hidden';
+      const said = [];
+      if (marks) {
+        const layer = drawing();
+        for (const el of everything()) {
+          if (said.length >= 120) break;
+          const style = getComputedStyle(el);
+          const role = roleOf(el, style);
+          if (!role || !shown(el, style)) continue;
+          const box = boxOf(el);
+          const [x, y] = [box.left + box.width / 2, box.top + box.height / 2];
+          if (box.width < 4 || box.height < 4 || x < 0 || y < 0 || x > innerWidth || y > innerHeight) continue;
+          const hit = deepest(x, y);
+          if (!hit || !(el.contains(hit) || hit.contains(el) || el.shadowRoot?.contains(hit))) continue;
+          const frame = styled(document.createElement('div'), { position: 'absolute', left: `${box.left}px`, top: `${box.top}px`, width: `${box.width}px`, height: `${box.height}px`, boxSizing: 'border-box', border: '2px solid #d4006a' });
+          const tag = styled(document.createElement('div'), { position: 'absolute', left: `${Math.max(0, box.left)}px`, top: `${Math.max(0, box.top - 9)}px`, padding: '0 3px', background: '#ffe600', color: '#000', font: 'bold 12px/15px Arial, sans-serif', borderRadius: '3px', border: '1px solid #000' });
+          tag.textContent = refOf(el);
+          layer.marks.append(frame, tag);
+          said.push(control(el, role));
+        }
+      }
+      const down = Math.max(0, Math.round(document.documentElement.scrollHeight - innerHeight - scrollY));
+      return { width: innerWidth, height: innerHeight, ...scrolled(), above: Math.round(scrollY), down, ratio: devicePixelRatio, marks: said };
+    },
+    viewed: () => {
+      drawn?.marks.replaceChildren();
+      if (drawn?.at) drawn.pointer.style.visibility = drawn.ring.style.visibility = 'visible';
+      return {};
+    },
+    results: () => ({ url: address(), title: title(), hits: results(), text: cut(squeeze(document.body?.innerText), 300) }),
+    /** Whether what has the page's focus is still the box `ref` that was made ready, and may be typed in: a page may move it. */
+    typing: ({ ref }) => {
+      const at = active();
+      if (isFrame(at) && !inside(at)) return { error: ANOTHERS };
+      const why = secret(at);
+      if (why) return { error: NEVER(why) };
+      const box = refs.get(ref)?.deref();
+      return box && at && (box === at || box.contains(at) || at.contains(box)) && at !== at.ownerDocument.body ? {} : { error: 'the page moved to another box as it was about to be typed in: look at it again' };
     },
     /** `target` made ready to be typed in, its text selected; or chosen, where it is a list. */
     ready: ({ target, text }) => {
@@ -494,8 +741,11 @@
       const { el } = find(target);
       return { value: el ? cut(valueOf(el), 2000) : '' };
     },
-    /** What a key would send, pressed where the page's focus is (or in `target`, focused): `key` is 'enter', 'space' or '', and `writes` whether it changes a box's text. */
-    key: ({ target, key, writes }) => {
+    /**
+     * What a key would send, pressed where the page's focus is (or in `target`, focused): `key` is 'enter', 'space' or '',
+     * `writes` whether it changes a box's text, and `command` its name where a site may take it as a command outside one.
+     */
+    key: ({ target, key, writes, command, theirs }) => {
       if (target) {
         const { el, error } = find(target);
         if (error) return { error };
@@ -507,10 +757,13 @@
       if (isFrame(at) && !inside(at)) return { error: ANOTHERS };
       const why = writes ? secret(at) : '';
       if (why) return { error: NEVER(why) };
-      return { sends: key && at && at !== at.ownerDocument.body ? sends(at, key) : null };
+      const box = at && (/^(INPUT|TEXTAREA|SELECT)$/.test(at.tagName) || at.isContentEditable);
+      if (theirs && command && !box) return { sends: inName(command, [], { key: true }) };
+      return { sends: key && at && at !== at.ownerDocument.body ? judge(at, key, theirs) : null };
     },
-    scroll: ({ x, y }) => {
-      scrollBy({ left: x, top: y, behavior: 'instant' });
+    // (most of a window where how far is not said: what was at its edge is still in it)
+    scroll: ({ x, y, by }) => {
+      scrollBy({ left: x * (by ?? innerWidth * 0.85), top: y * (by ?? innerHeight * 0.85), behavior: 'instant' });
       return {};
     },
     has: ({ text }) => ({ has: squeeze(document.body?.innerText).toLowerCase().includes(squeeze(text).toLowerCase()) }),

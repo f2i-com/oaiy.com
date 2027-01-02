@@ -109,13 +109,14 @@ A path is matched without regard to case. The first row that matches counts; a p
 | `engines/**` | excluded | Never | The engines' programs, models and settings (their settings hold a gateway key). To do again: Choose your engine models again. |
 | `hf-token` | excluded | Never | The Hugging Face token. To do again: Enter your Hugging Face token again if you use one. |
 | `web-search.key` | excluded | Never | Your key for Brave's web search. To do again: Enter your Brave Search key again if you use one (Settings, Agent). |
+| `web-chrome.key` | excluded | Never | The code your own Chrome was joined with, for the Agent to use it. To do again: Join your Chrome again if the Agent uses it (Settings, Agent). |
 | `ai/providers.json` | excluded | Never, unless the keys box is ticked when the backup is made | Your API provider keys. Tick "Include my API provider keys" to add them. To do again: Enter your API provider keys again. |
 | `link/**` | excluded | Never | The FormLogic link's own state (events waiting to be sent, delivery markers, its cache): it belongs to the link, which you make again. |
 | `relay/**` | excluded | Never | The link to your own relay: this computer's token and identity at the relay, and the provider keys it pinned on your word. A second live copy would clash with the original, and a key or a pin is never copied into a backup. To do again: Enrol this computer at your relay again, and confirm your provider's keys again. |
 | `keys/**` | excluded | Never | Key and vault files: Keys and vault files are never put into a backup. |
 | `*.key, *.pem, *.dpapi, auth.json, and in plugin data anything named *token*, *secret*, *credential*, *password*, *pairing*, *outbox*` | excluded | Never | Anything that looks like a key, a sign-in or something a plugin ties to this computer: Looks like a key, a sign-in or something a plugin ties to this computer: those cannot be restored on another, and a backup never holds a credential. To do again: Sign in or pair again in each plugin that asks. |
 | `models/**, python/**, venvs/**, node/**, bin/**` | excluded | Never | Programs and downloaded models: large, and installed or downloaded again. |
-| `logs/**, tmp/**, cache/**, web-browser/**, *.log` | excluded | Never | Logs, caches and temporary files. |
+| `logs/**, tmp/**, cache/**, web-browser/**, chrome-extension/**, *.log` | excluded | Never | Logs, caches and temporary files. |
 | `*.bak, *.tmp, *.corrupt, *.corrupt.*, *.part, plugins/.backup-*` | excluded | Never | Rollback copies and half-written files: they can hold older plaintext. |
 | `plugins/**` | excluded | Never | Installed plugin programs, their trust decisions and switches: install and trust the plugins again on the new computer. To do again: Install your plugins again and accept what they may do. |
 | `plugin-backups/**` | excluded | Never | Rollback copies of installed plugins: Copies of plugin programs and their data that OAIY keeps to roll an update back: programs are installed again, and the data in them is the plugin's own state. |

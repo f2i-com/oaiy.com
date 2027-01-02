@@ -1,27 +1,21 @@
 //! A browser of this computer's (Chrome, Edge, Brave or Chromium), started for the Agent and spoken to over its DevTools
 //! protocol: the process, its clean profile, and the one socket every command goes through.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
-use serde_json::{json, Value};
+use serde_json::json;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::{broadcast, mpsc, oneshot};
-use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message};
+
+use super::wire::{self, Wire};
 
 /// A browser to start by its path, before those found: for a computer that keeps one somewhere else. Set where OAIY is
 /// started, and by no request.
 const NAMED: &str = "OAIY_WEB_BROWSER";
 const START_TIME: Duration = Duration::from_secs(25);
-const ANSWER_TIME: Duration = Duration::from_secs(30);
-/// The longest thing it may say at once: a page's text, or a picture of it. Past it the socket ends, and every
-/// conversation's pages with it.
-const MOST_SAID: usize = 64 << 20;
 
 /// A browser on this computer: what it is called, and its program.
 #[derive(Clone, Debug, PartialEq)]
@@ -92,24 +86,11 @@ fn playwrights() -> Option<Program> {
     builds.iter().rev().flat_map(|(_, dir)| inside.iter().map(move |i| dir.join(i))).find(|p| p.is_file()).map(|path| Program { name: "Chromium".into(), path })
 }
 
-/// Something the browser said by itself: in which page's session (none: of the browser's own), what, and its details.
-#[derive(Clone, Debug)]
-pub struct Event {
-    pub session: Option<String>,
-    pub method: String,
-    pub params: Value,
-}
-
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
-
 pub struct Browser {
     /// In a window of its own on the screen.
     pub shown: bool,
-    out: mpsc::UnboundedSender<Message>,
-    pending: Pending,
-    next: AtomicU64,
-    events: broadcast::Sender<Event>,
-    gone: Arc<AtomicBool>,
+    /// The one socket every command goes through.
+    pub wire: Arc<Wire>,
     child: Mutex<Option<tokio::process::Child>>,
     tree: Mutex<Option<crate::services::job_object::Tree>>,
     profile: Mutex<Option<Profile>>,
@@ -196,10 +177,15 @@ fn arguments(profile: &Path, shown: bool) -> Vec<String> {
 
 impl Browser {
     pub async fn start(program: Program, profile: PathBuf, shown: bool) -> Result<Browser, String> {
+        let args = arguments(&profile, shown);
+        Browser::launch(program, profile, args, shown).await
+    }
+
+    async fn launch(program: Program, profile: PathBuf, args: Vec<String>, shown: bool) -> Result<Browser, String> {
         std::fs::create_dir_all(&profile).map_err(|e| format!("the browser's folder could not be made: {e}"))?;
         let profile = Profile(profile);
         let mut cmd = tokio::process::Command::new(&program.path);
-        cmd.args(arguments(&profile.0, shown)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
+        cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         #[cfg(unix)]
@@ -232,89 +218,18 @@ impl Browser {
         };
         // (read on, so that it never waits for its error output to be taken)
         tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
-        let limits = WebSocketConfig { max_message_size: Some(MOST_SAID), max_frame_size: Some(MOST_SAID), ..Default::default() };
-        let (socket, _) = match tokio::time::timeout(START_TIME, tokio_tungstenite::connect_async_with_config(address.as_str(), Some(limits), false)).await {
+        let (socket, _) = match tokio::time::timeout(START_TIME, tokio_tungstenite::connect_async_with_config(address.as_str(), Some(wire::limits()), false)).await {
             Ok(Ok(s)) => s,
             _ => {
                 let _ = child.start_kill();
                 return Err(format!("{} started and could not be spoken to", program.name));
             }
         };
-        let (mut write, mut read) = socket.split();
-        let (out, mut outgoing) = mpsc::unbounded_channel::<Message>();
-        let (events, _) = broadcast::channel(1024);
-        let pending = Pending::default();
-        let gone = Arc::new(AtomicBool::new(false));
-        tokio::spawn(async move {
-            while let Some(m) = outgoing.recv().await {
-                if write.send(m).await.is_err() {
-                    break;
-                }
-            }
-        });
-        let (waiting, told, ended) = (Arc::clone(&pending), events.clone(), Arc::clone(&gone));
-        tokio::spawn(async move {
-            while let Some(Ok(m)) = read.next().await {
-                let Message::Text(text) = m else { continue };
-                let Ok(mut v) = serde_json::from_str::<Value>(&text) else { continue };
-                if let Some(id) = v.get("id").and_then(Value::as_u64) {
-                    let answer = match v.get("error") {
-                        Some(e) => Err(e.get("message").and_then(Value::as_str).unwrap_or("refused").to_string()),
-                        None => Ok(v.get_mut("result").map(Value::take).unwrap_or(Value::Null)),
-                    };
-                    if let Some(tx) = waiting.lock().unwrap_or_else(|p| p.into_inner()).remove(&id) {
-                        let _ = tx.send(answer);
-                    }
-                } else if let Some(method) = v.get("method").and_then(Value::as_str).map(str::to_string) {
-                    let session = v.get("sessionId").and_then(Value::as_str).map(str::to_string);
-                    let _ = told.send(Event { session, method, params: v.get_mut("params").map(Value::take).unwrap_or(Value::Null) });
-                }
-            }
-            // Ended, by itself or by the person who closed its window: who waits is told.
-            ended.store(true, Ordering::SeqCst);
-            waiting.lock().unwrap_or_else(|p| p.into_inner()).clear();
-            let _ = told.send(Event { session: None, method: "gone".into(), params: Value::Null });
-        });
-        let browser = Browser { shown, out, pending, next: AtomicU64::new(1), events, gone, child: Mutex::new(Some(child)), tree: Mutex::new(tree), profile: Mutex::new(Some(profile)) };
-        browser.call(None, "Target.setDiscoverTargets", json!({"discover": true})).await?;
+        let browser = Browser { shown, wire: Wire::over(socket), child: Mutex::new(Some(child)), tree: Mutex::new(tree), profile: Mutex::new(Some(profile)) };
+        browser.wire.call(None, "Target.setDiscoverTargets", json!({"discover": true})).await?;
         Ok(browser)
     }
-
-    pub fn is_gone(&self) -> bool {
-        self.gone.load(Ordering::SeqCst)
-    }
-
-    pub fn events(&self) -> broadcast::Receiver<Event> {
-        self.events.subscribe()
-    }
-
-    /// A command, in a page's `session` or to the browser itself, and what it answered.
-    pub async fn call(&self, session: Option<&str>, method: &str, params: Value) -> Result<Value, String> {
-        if self.is_gone() {
-            return Err(CLOSED.into());
-        }
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap_or_else(|p| p.into_inner()).insert(id, tx);
-        let mut asked = json!({"id": id, "method": method, "params": params});
-        if let Some(s) = session {
-            asked["sessionId"] = json!(s);
-        }
-        if self.out.send(Message::Text(asked.to_string())).is_err() {
-            return Err(CLOSED.into());
-        }
-        match tokio::time::timeout(ANSWER_TIME, rx).await {
-            Ok(Ok(answer)) => answer,
-            Ok(Err(_)) => Err(CLOSED.into()),
-            Err(_) => {
-                self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
-                Err("the page does not answer: it may be busy, or stuck".into())
-            }
-        }
-    }
 }
-
-pub const CLOSED: &str = "the browser was closed";
 
 impl Browser {
     /// End it now.
@@ -346,8 +261,26 @@ impl Drop for Browser {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// A browser as a person has one, with the extension in `folder` loaded, in which the tests' site has its names. Only
+    /// Chromium takes one so (the one Playwright fetched): in Chrome itself it is the person's to load.
+    pub async fn with_extension(profile: PathBuf, folder: &Path, site: std::net::SocketAddr) -> Option<Browser> {
+        let program = playwrights()?;
+        let args = vec![
+            "--remote-debugging-port=0".to_string(),
+            "--no-first-run".into(),
+            "--headless=new".into(),
+            "--mute-audio".into(),
+            "--window-size=1200,900".into(),
+            format!("--user-data-dir={}", profile.display()),
+            format!("--load-extension={}", folder.display()),
+            format!("--host-resolver-rules=MAP site.test {site}, MAP shop.test {site}"),
+            "about:blank".into(),
+        ];
+        Some(Browser::launch(program, profile, args, false).await.unwrap())
+    }
 
     #[test]
     fn it_is_started_signed_out_in_a_profile_of_its_own_with_no_way_out_but_the_one_it_is_given() {

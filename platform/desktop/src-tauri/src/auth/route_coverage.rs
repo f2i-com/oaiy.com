@@ -735,7 +735,7 @@ fn the_walker_finds_the_routes_the_design_counted_and_the_ones_added_since() {
     // Opening the engines' controls (`POST /api/engines/open`) is one, and the console's tokens are three (`since: 2`).
     assert_eq!(
         pairs.len(),
-        165 + 11 + 8 + 3 + 15 + 3 + 6 + 1 + 19 + 1 + 4 + 6 + 5 + 14 + 19 + 1 + 3 + 5,
+        165 + 11 + 8 + 3 + 15 + 3 + 6 + 1 + 19 + 1 + 4 + 6 + 5 + 14 + 19 + 1 + 3 + 7,
         "main-router (method, path) pairs"
     );
     let mut built: Vec<String> = ROUTES
@@ -826,7 +826,7 @@ fn the_table_has_a_row_for_every_route_the_boot_test_probes_and_the_counts_the_d
     let new_or_reserved = ROUTES.iter().filter(|r| r.since == 2).count();
     // 161 in the design, the eleven routes the code gained since (see above), the eight of the encrypted backup, and
     // the eGPU's model.
-    assert_eq!(existing, 165 + 11 + 8 + 3 + 6 + 1 + 19 + 1 + 4 + 6 + 5 + 14 + 1 + 5, "including the owner's voice engine choice, the lightweight voices, the model that holds calls itself, the speech engines, the owner's side of the orchestration, opening the engines' controls and the Agent's web");
+    assert_eq!(existing, 165 + 11 + 8 + 3 + 6 + 1 + 19 + 1 + 4 + 6 + 5 + 14 + 1 + 7, "including the owner's voice engine choice, the lightweight voices, the model that holds calls itself, the speech engines, the owner's side of the orchestration, opening the engines' controls and the Agent's web");
     // 41 new and 60 reserved in the design; `GET /api/update` (reserved) is gone, replaced by the
     // real `GET /api/update/status`, and four reserved rows (`GET|PATCH /api/messages`,
     // `GET|PUT /api/ring/settings`) are `since: 1` now that their routes exist.

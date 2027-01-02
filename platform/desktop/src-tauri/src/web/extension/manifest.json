@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "name": "OAIY",
+  "version": "1.0.0",
+  "description": "Lets the Agent of OAIY on this computer use this browser: in a window of its own, or a tab you hand it, with a pointer you can watch.",
+  "minimum_chrome_version": "120",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzTQnwbwz/zFRD5KeHOtdPiD1XbtZKyah5zwFShCOhbDwvFxGgWaP7Jt+8SM1TSd8YnKzEhCD1TeoHPuT288zvf2uMyWW51sIqGJJ7hH1nc5OcadRrDycAjHDUUdHISmTgQ1MR7j+QWHcz3Xtddctx+1jIQLRBZhIbdEI4ayZDUh+gw8NCbrFHdHPZNgd6ZmN8RRAN83bwKLmb7nLOVe7ahw7hzDNv4GvEDesZ7w3iZHkpzLa8wzMzekDpjBbrjPxLDTBsna6+f6iPIqOIAyaHOwjOxAwmub1IMRjyXYEE8b2o0SS1HltDPy47HbN0dnhnKV86jeJPS/463XUJVIgdwIDAQAB",
+  "icons": {
+    "16": "icons/16.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
+  "action": {
+    "default_title": "OAIY",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/16.png",
+      "32": "icons/32.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "permissions": [
+    "alarms",
+    "debugger",
+    "search",
+    "storage",
+    "tabGroups",
+    "tabs"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*"
+  ]
+}

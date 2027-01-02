@@ -17,9 +17,13 @@ const language = (): string => (typeof navigator === 'undefined' ? 'en' : [...ne
 export function webAccess(desktop: Desktop, approve?: WebAccess['approve']): WebAccess {
   return {
     fetch: async (url, gate, signal) => page(await desktop.webAsk('fetch', { url, gate, language: language() }, signal)),
-    search: async (query, period, gate, signal) => {
-      const r = await desktop.webAsk('search', { query, ...(period ? { period } : {}), gate, language: language() }, signal);
-      return { ...page(r), engine: String(r.engine ?? '') };
+    search: async (query, period, session, gate, signal) => {
+      const r = await desktop.webAsk('search', { query, ...(period ? { period } : {}), session, attended: !!approve, gate, language: language() }, signal);
+      if (r.engine === 'chrome') {
+        const hits = (Array.isArray(r.hits) ? r.hits : []).map((h: Record<string, unknown>) => ({ title: String(h?.title ?? ''), url: String(h?.url ?? ''), text: String(h?.text ?? '') }));
+        return { engine: 'chrome', host: String(r.host ?? ''), hits };
+      }
+      return { ...page(r), engine: String(r.engine ?? ''), ...(typeof r.note === 'string' ? { note: r.note } : {}) };
     },
     browser: async (ask, gate, signal) => (await desktop.webAsk('browser', { ...ask, gate }, signal)) as BrowserAnswer,
     ...(approve ? { approve } : {}),

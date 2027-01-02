@@ -70,7 +70,7 @@ pub async fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
     let bare = bare(host);
     // (a test's own site, by a name that is nobody's: the one way to a server on this computer, and in no build but a test's)
     #[cfg(test)]
-    if let Some(at) = tests::SITE.get().filter(|_| bare == "site.test") {
+    if let Some(at) = tests::SITE.get().filter(|_| matches!(bare, "site.test" | "shop.test")) {
         return Ok(vec![*at]);
     }
     if let Ok(ip) = bare.parse::<IpAddr>() {

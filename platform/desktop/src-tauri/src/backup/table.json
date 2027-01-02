@@ -88,6 +88,14 @@
       "redo": "Enter your Brave Search key again if you use one (Settings, Agent)."
     },
     {
+      "id": "web-chrome-code",
+      "class": "excluded",
+      "paths": ["web-chrome.key"],
+      "what": "The code your own Chrome was joined with",
+      "reason": "The code your own Chrome was joined with, for the Agent to use it.",
+      "redo": "Join your Chrome again if the Agent uses it (Settings, Agent)."
+    },
+    {
       "id": "provider-keys",
       "class": "excluded",
       "paths": ["ai/providers.json"],
@@ -142,8 +150,8 @@
     {
       "id": "logs-and-caches",
       "class": "excluded",
-      "paths": ["logs/**", "tmp/**", "cache/**", "web-browser/**", "**/*.log", "**/*.log.1"],
-      "pattern": "logs/**, tmp/**, cache/**, web-browser/**, *.log",
+      "paths": ["logs/**", "tmp/**", "cache/**", "web-browser/**", "chrome-extension/**", "**/*.log", "**/*.log.1"],
+      "pattern": "logs/**, tmp/**, cache/**, web-browser/**, chrome-extension/**, *.log",
       "what": "Logs, caches and temporary files",
       "reason": "Logs, caches and temporary files."
     },
@@ -998,6 +1006,10 @@
       "voices": "voices",
       "voices/backend.json": "voices",
       "web-browser": "logs-and-caches",
+      "web-chrome.key": "web-chrome-code",
+      "chrome-extension": "logs-and-caches",
+      "extension/manifest.json": "not-a-store: the extension for the person's Chrome, built into the program (web/chrome.rs)",
+      "icons": "not-a-store: the extension's pictures, a folder in chrome-extension (web/chrome.rs)",
       "web-search.key": "web-search-key",
       "web.json": "settings-files",
       "Applications": "not-a-store: the Applications folder of a Mac's user, looked in for a browser the Agent can use (web/cdp.rs); never written",

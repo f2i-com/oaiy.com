@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Check, Loader2, TriangleAlert } from 'lucide-react';
 import { agentWeb, type AgentWeb } from './api';
+import { MyChrome } from './MyChrome';
 import { errorText } from './SetupParts';
 
 type Engine = 'duckduckgo' | 'brave' | 'searxng';
@@ -14,7 +15,7 @@ const ABOUT: Record<Engine, string> = {
 };
 
 /**
- * Settings → Agent: how the Agent looks things up on the web: the search engine, and whether its browser is seen at work.
+ * Settings → Agent: how the Agent looks things up on the web: the browser it uses websites in, and the search engine.
  * Not shown on a desktop that does not open the web for it.
  */
 export function AgentWebSection() {
@@ -54,13 +55,15 @@ export function AgentWebSection() {
       setSaving(false);
     }
   };
-  const showBrowser = web.settings.showBrowser;
+  const { showBrowser, chrome = false } = web.settings;
+  const canChrome = !!web.chrome && web.canShow;
+  const theirs = canChrome && chrome;
   const choose = (next: Engine) => {
     setEngine(next);
     setSaved(false);
     setError(null);
     // (the others are saved with their address or key)
-    if (next === 'duckduckgo' && engineOf(web) !== 'duckduckgo') void save({ searxng: '', showBrowser, braveKey: '' });
+    if (next === 'duckduckgo' && engineOf(web) !== 'duckduckgo') void save({ searxng: '', showBrowser, chrome, braveKey: '' });
   };
 
   return (
@@ -76,25 +79,37 @@ export function AgentWebSection() {
       </div>
       <p className="form-hint">
         The Agent can search the web and read pages.{' '}
-        {web.browser
+        {theirs
+          ? 'It can also use websites in your own Chrome, where you are signed in. It asks you before each new site, and before it buys, sends or deletes something.'
+          : web.browser
           ? `It can also use a website in ${web.browser.name}, in a clean window with none of your sign-ins, and asks you before it sends a form with someone’s details.`
           : 'To use websites it needs Chrome, Edge, Brave or Chromium on this computer.'}
       </p>
+      {canChrome && (
+        <label className="form-row">
+          <span>Browser</span>
+          <select value={theirs ? 'chrome' : 'own'} disabled={saving} onChange={(e) => void save({ searxng: web.settings.searxng, showBrowser, chrome: e.target.value === 'chrome' })}>
+            <option value="own">A clean one of its own</option>
+            <option value="chrome">My Chrome</option>
+          </select>
+        </label>
+      )}
+      {theirs && <MyChrome chrome={web.chrome!} onChange={setWeb} />}
       <label className="form-row">
         <span>Search with</span>
         <select value={engine} disabled={saving} onChange={(e) => choose(e.target.value as Engine)}>
-          <option value="duckduckgo">DuckDuckGo</option>
+          <option value="duckduckgo">{theirs ? 'My Chrome’s search engine' : 'DuckDuckGo'}</option>
           <option value="brave">Brave Search</option>
           <option value="searxng">My own SearXNG</option>
         </select>
       </label>
-      <p className="form-hint">{ABOUT[engine]}</p>
+      <p className="form-hint">{theirs && engine === 'duckduckgo' ? 'Searches are made in your Chrome, so they are in your search history. DuckDuckGo is used while Chrome is not connected.' : ABOUT[engine]}</p>
       {engine !== 'duckduckgo' && (
         <form
           className="form-row"
           onSubmit={(e) => {
             e.preventDefault();
-            void save(engine === 'brave' ? { searxng: '', showBrowser, ...(key.trim() ? { braveKey: key.trim() } : {}) } : { searxng: address.trim(), showBrowser });
+            void save(engine === 'brave' ? { searxng: '', showBrowser, chrome, ...(key.trim() ? { braveKey: key.trim() } : {}) } : { searxng: address.trim(), showBrowser, chrome });
           }}
         >
           <label className="form-row">
@@ -110,14 +125,14 @@ export function AgentWebSection() {
           </button>
         </form>
       )}
-      {web.browser && web.canShow && (
+      {web.browser && web.canShow && !theirs && (
         <label className="agent-switch-row">
           <span className="agent-switch-text">
             <strong>Show its browser</strong>
             <small>Watch the window while the Agent uses a website.</small>
           </span>
           <span className="agent-switch-control">
-            <input type="checkbox" role="switch" className="switch" aria-label="Show its browser" checked={showBrowser} disabled={saving} onChange={(e) => void save({ searxng: web.settings.searxng, showBrowser: e.target.checked })} />
+            <input type="checkbox" role="switch" className="switch" aria-label="Show its browser" checked={showBrowser} disabled={saving} onChange={(e) => void save({ searxng: web.settings.searxng, showBrowser: e.target.checked, chrome })} />
           </span>
         </label>
       )}
