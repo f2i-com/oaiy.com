@@ -226,24 +226,43 @@
       if (!said || !/[\p{L}\p{N}]/u.test(said)) return;
       put(reading ? prefix + said : prefix.startsWith('#') ? `- heading ${quoted(said, 160)}` : `- text: ${cut(said, 300)}`);
     };
+    // (what was scrolled past is not said again, in the window or in the box the page is scrolled in; each part is judged
+    // by its own place, as a bar that stays at the top may be held by something that went)
+    const pane = reading ? null : paneOf(0, 1);
+    const moved = !reading && (scrollY > 0 || pane?.scrollTop > 0);
+    const edge = moved && pane ? Math.max(0, boxOf(pane).top) : 0;
+    let held = false;
+    let past = false;
+    let first = null;
+    const gone = (node) => {
+      const box = boxOf(node);
+      return box.height > 0 && box.top + box.height <= (held ? edge : 0);
+    };
     const visit = (node, prefix) => {
       if (node.nodeType === Node.TEXT_NODE) {
         // (a label's words are its box's name, and said with it)
-        if (!named) text += node.data;
+        if (past) above += squeeze(node.data) ? 1 : 0;
+        else if (!named) text += node.data;
         return;
       }
-      if (node.nodeType !== Node.ELEMENT_NODE || SKIP.has(node.tagName.toUpperCase()) || node === drawn?.host) return;
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      if (node === first) return;
+      if (!moved) {
+        said(node, prefix);
+        return;
+      }
+      const was = [held, past];
+      if (node === pane) held = true;
+      if (!INLINE.test(node.ownerDocument.defaultView.getComputedStyle(node).display)) past = gone(node);
+      said(node, prefix);
+      [held, past] = was;
+    };
+    const said = (node, prefix) => {
+      if (SKIP.has(node.tagName.toUpperCase()) || node === drawn?.host) return;
       if (node.getAttribute('aria-hidden') === 'true' && !node.contains(node.ownerDocument.activeElement)) return;
       const style = node.ownerDocument.defaultView.getComputedStyle(node);
       if (!shown(node, style)) return;
       const inline = INLINE.test(style.display);
-      if (!reading && scrollY > 0 && !inline && node.childElementCount === 0) {
-        const box = boxOf(node);
-        if (box.top + box.height < 0) {
-          above++;
-          return;
-        }
-      }
       if (node.tagName === 'BR') {
         text += reading ? '\n' : ' ';
         return;
@@ -267,6 +286,10 @@
       }
       const role = roleOf(node, style);
       if (role && !reading) {
+        if (moved && gone(node)) {
+          above++;
+          return;
+        }
         flush(prefix);
         put(control(node, role));
         return;
@@ -304,6 +327,15 @@
       if (!inline) flush(mine);
       else if (style.display !== 'contents') text += ' ';
     };
+    // (what lies over the page is dealt with before the page is)
+    const dialog = reading ? null : onTop();
+    if (dialog) {
+      put('- over the page:');
+      visit(dialog, '');
+      flush();
+      put('- the page under it:');
+      first = dialog;
+    }
     if (document.body) for (const child of kids(document.body)) visit(child, '');
     flush();
     return { lines, over, above };
@@ -316,6 +348,16 @@
       if (isFrame(el) && inside(el)) everything(inside(el), out);
     }
     return out;
+  };
+
+  /** The words beside a control, which tell it from others of its name: its row's, or its part's. */
+  const besides = (el, name) => {
+    for (let at = el.parentElement, n = 0; at && n < 6; at = at.parentElement, n++) {
+      const words = squeeze(at.innerText);
+      if (words.length > 200) break;
+      if (words.length > name.length + 2) return ` (in ${quoted(words, 80)})`;
+    }
+    return '';
   };
 
   /** The element a target names: its ref ("e12", "@e12", "[ref=e12]"), a CSS selector, or a control's own words. */
@@ -339,8 +381,10 @@
       .map((el) => ({ el, name: nameOf(el).toLowerCase() }));
     const same = named.filter((n) => n.name === words);
     const near = same.length ? same : named.filter((n) => n.name.includes(words));
-    if (near.length === 1) return { el: near[0].el };
-    if (near.length > 1) return { error: `${near.length} things on the page are called that: ${near.slice(0, 6).map((n) => `${refOf(n.el)} ${quoted(n.name, 50)}`).join(', ')}` };
+    // (a menu's link and the same at the foot of the page are one)
+    const to = near[0]?.el.tagName === 'A' ? near[0].el.href : '';
+    if (near.length === 1 || (to && near.every((n) => n.el.tagName === 'A' && n.el.href === to && n.name === near[0].name))) return { el: near[0].el };
+    if (near.length > 1) return { error: `${near.length} things on the page are called that: ${near.slice(0, 8).map((n) => `${refOf(n.el)} ${quoted(n.name, 50)}${besides(n.el, n.name)}`).join(', ')}. Give the ref of the one you mean` };
     return { error: `nothing on the page is ${quoted(asked)}: look at the page and use a ref from there` };
   };
 
@@ -583,17 +627,79 @@
     return el;
   };
 
-  /** How far the page is scrolled, whatever it is enlarged to. */
+  /** How far the page is scrolled, whatever it is enlarged to; `inner`: the box in it that is scrolled in its place. */
   const scrolled = () => {
     const at = visualViewport;
-    return { left: at ? at.pageLeft - at.offsetLeft : scrollX, top: at ? at.pageTop - at.offsetTop : scrollY };
+    return { left: at ? at.pageLeft - at.offsetLeft : scrollX, top: at ? at.pageTop - at.offsetTop : scrollY, inner: Math.round(paneOf(0, 1)?.scrollTop ?? 0) };
+  };
+
+  /** How far `el` can still be scrolled that way (`x`, `y`: -1, 0 or 1). */
+  const room = (el, x, y) => {
+    if (x) return x < 0 ? el.scrollLeft : el.scrollWidth - el.clientWidth - el.scrollLeft;
+    return y < 0 ? el.scrollTop : el.scrollHeight - el.clientHeight - el.scrollTop;
+  };
+  /** Whether `el` is a box with more in it than it shows, which the person can scroll that way. */
+  const scrolls = (el, x) => {
+    if (el.clientHeight < 60 || el.clientWidth < 60 || (x ? el.scrollWidth - el.clientWidth : el.scrollHeight - el.clientHeight) <= 4) return false;
+    const style = getComputedStyle(el);
+    return /^(auto|scroll|overlay)$/.test(x ? style.overflowX : style.overflowY);
+  };
+  const root = () => document.scrollingElement || document.documentElement;
+  /** Whether the window itself is scrolled by who uses the page: not where the page holds it still (under a dialog, say). */
+  const windowScrolls = (x) => {
+    const over = (el) => (el ? getComputedStyle(el)[x ? 'overflowX' : 'overflowY'] : 'visible');
+    const its = over(document.documentElement);
+    return !/hidden|clip/.test(its === 'visible' ? over(document.body) : its) && (x ? root().scrollWidth - innerWidth : root().scrollHeight - innerHeight) > 4;
+  };
+  /**
+   * The box the page is scrolled in, where that is not the window: mail, a chat and most apps hold the window still and
+   * scroll a part of it. It is the biggest in sight, and not one that lies under something else. Null: the window.
+   */
+  function paneOf(x, y) {
+    if (windowScrolls(x) && (x ? root().scrollWidth - innerWidth : root().scrollHeight - innerHeight) > 60) return null;
+    let best = null;
+    let most = innerWidth * innerHeight * 0.08;
+    for (const el of everything()) {
+      if (el === root() || !scrolls(el, x)) continue;
+      const box = boxOf(el);
+      const [left, top] = [Math.max(0, box.left), Math.max(0, box.top)];
+      const [width, height] = [Math.min(innerWidth, box.left + box.width) - left, Math.min(innerHeight, box.top + box.height) - top];
+      if (width <= 0 || height <= 0 || width * height <= most) continue;
+      if (!holdsIt(el, deepest(left + width / 2, top + height / 2))) continue;
+      best = el;
+      most = width * height;
+    }
+    return best;
+  }
+  /** The dialog or notice that lies over the page now. */
+  const onTop = () => {
+    for (const el of everything().reverse()) {
+      if (!(el.tagName === 'DIALOG' && el.open) && !/^(alert)?dialog$/.test(el.getAttribute('role') || '') && el.getAttribute('aria-modal') !== 'true') continue;
+      if (!shown(el, getComputedStyle(el))) continue;
+      // (its own box may be as good as nothing, where what it shows is placed by itself)
+      const box = boxOf([el, ...el.querySelectorAll('*')].find((n) => { const b = n.getBoundingClientRect(); return b.width > 40 && b.height > 20; }) || el);
+      const [x, y] = [Math.max(1, Math.min(innerWidth - 2, box.left + box.width / 2)), Math.max(1, Math.min(innerHeight - 2, box.top + box.height / 2))];
+      if (holdsIt(el, deepest(x, y))) return el;
+    }
+    return null;
+  };
+  /** Whether `el` is `at` or around it, out of the shadow roots and frames it is in. */
+  const holdsIt = (el, at) => {
+    for (let n = at; n; n = n.parentNode || n.host || n.defaultView?.frameElement) if (n === el) return true;
+    return false;
+  };
+  /** How much there is above and below what is in sight, in the window or the box the page is scrolled in. */
+  const beyond = () => {
+    const box = paneOf(0, 1);
+    const below = windowScrolls(0) || !box ? root().scrollHeight - innerHeight - scrollY : 0;
+    return { above: Math.round(Math.max(0, scrollY) + (box?.scrollTop ?? 0)), down: Math.max(0, Math.round(below + (box ? room(box, 0, 1) : 0))) };
   };
 
   const actions = {
     state: () => ({ ready: document.readyState, url: address(), title: title(), size: document.getElementsByTagName('*').length }),
     look: ({ most }) => {
       const { lines, over, above } = walk(most, false);
-      return { url: address(), title: title(), lines, over, above, down: Math.max(0, Math.round(document.documentElement.scrollHeight - innerHeight - scrollY)) };
+      return { url: address(), title: title(), lines, over, above, down: beyond().down };
     },
     read: ({ most }) => {
       const { lines, over } = walk(most, true);
@@ -631,9 +737,9 @@
       return { x, y, ...judged(hit || el, theirs) };
     },
     /** What is at a place in the window, `x` and `y` as parts of its width and height: where the model saw it on a picture, with the page scrolled to `left` and `top`. */
-    spot: ({ x: across, y: down, left, top, theirs }) => {
+    spot: ({ x: across, y: down, left, top, inner, theirs }) => {
       const now = scrolled();
-      if (Math.abs(now.left - left) > 3 || Math.abs(now.top - top) > 3) return { error: 'the page has moved since that picture was taken: take another, and give the place on that one' };
+      if (Math.abs(now.left - left) > 3 || Math.abs(now.top - top) > 3 || Math.abs(now.inner - inner) > 3) return { error: 'the page has moved since that picture was taken: take another, and give the place on that one' };
       const x = Math.min(Math.max(across * innerWidth, 1), innerWidth - 2);
       const y = Math.min(Math.max(down * innerHeight, 1), innerHeight - 2);
       const hit = deepest(x, y);
@@ -681,8 +787,7 @@
           said.push(control(el, role));
         }
       }
-      const down = Math.max(0, Math.round(document.documentElement.scrollHeight - innerHeight - scrollY));
-      return { width: innerWidth, height: innerHeight, ...scrolled(), above: Math.round(scrollY), down, ratio: devicePixelRatio, marks: said };
+      return { width: innerWidth, height: innerHeight, ...scrolled(), ...beyond(), ratio: devicePixelRatio, marks: said };
     },
     viewed: () => {
       drawn?.marks.replaceChildren();
@@ -761,10 +866,21 @@
       if (theirs && command && !box) return { sends: inName(command, [], { key: true }) };
       return { sends: key && at && at !== at.ownerDocument.body ? judge(at, key, theirs) : null };
     },
-    // (most of a window where how far is not said: what was at its edge is still in it)
-    scroll: ({ x, y, by }) => {
-      scrollBy({ left: x * (by ?? innerWidth * 0.85), top: y * (by ?? innerHeight * 0.85), behavior: 'instant' });
-      return {};
+    /**
+     * Scrolls what holds `target`, or else the page: its window, and where that goes no further the box in it that does.
+     * (Most of what is in sight where how far is not said: what was at its edge is still in it.)
+     */
+    scroll: ({ x, y, by, target }) => {
+      let box = null;
+      if (target) {
+        const { el, error } = find(target);
+        if (error) return { error };
+        for (box = el; box && !(box !== root() && scrolls(box, x) && room(box, x, y) > 1); ) box = box.parentElement || box.getRootNode().host || box.ownerDocument.defaultView?.frameElement || null;
+      } else if (!windowScrolls(x) || room(root(), x, y) <= 1) box = paneOf(x, y);
+      const at = box || root();
+      const was = [at.scrollLeft, at.scrollTop];
+      at.scrollBy({ left: x * (by ?? (box ? box.clientWidth : innerWidth) * 0.85), top: y * (by ?? (box ? box.clientHeight : innerHeight) * 0.85), behavior: 'instant' });
+      return { moved: Math.round(Math.abs(at.scrollLeft - was[0]) + Math.abs(at.scrollTop - was[1])) };
     },
     has: ({ text }) => ({ has: squeeze(document.body?.innerText).toLowerCase().includes(squeeze(text).toLowerCase()) }),
   };

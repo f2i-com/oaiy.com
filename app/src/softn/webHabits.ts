@@ -167,7 +167,118 @@ export function scriptHabits(source: string, runtimeVue = false, given: readonly
   if (runtimeVue && /\b(?:createApp|defineComponent|components|setup|data|props|methods)\b/.test(code))
     find(/(?<![.\w$])template\s*:\s*["'`]/, (m) =>
       /^\s*</.test(source.slice(m.index + m[0].length, m.index + m[0].length + 200)) ? "this app's Vue has no template compiler: a component with a `template` shows nothing. Return h(…) from setup() instead." : null);
+  // (`const rows = db.all(…)` is a promise: the sandbox then says "undefined is not a function" of rows.forEach, and names neither)
+  const handles = /\bfrom\s*["'`]softn:sqlite["'`]/.test(source) ? [...code.matchAll(/([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?[\w$]+\.open\(/g)].map((m) => m[1]) : [];
+  for (const db of new Set(handles)) {
+    for (const m of code.matchAll(new RegExp(`(?<![=!<>])=\\s*${db.replace(/\$/g, '\\$')}\\.(all|get)\\(`, 'g'))) {
+      const to = /([A-Za-z_$][\w$]*)\s*$/.exec(code.slice(Math.max(0, m.index - 80), m.index))?.[1];
+      if (to && new RegExp(`await\\s+${to.replace(/\$/g, '\\$')}\\b|\\b${to.replace(/\$/g, '\\$')}\\.then\\(|Promise\\.\\w+\\([^)]*\\b${to.replace(/\$/g, '\\$')}\\b`).test(code)) continue;
+      const said = `${db}.${m[1]}() gives a promise, not the rows: write await ${db}.${m[1]}(…), in an async function.`;
+      if (!out.some((h) => h.message === said)) out.push({ line: lineAt(m.index), message: said });
+    }
+  }
   return out;
+}
+
+/**
+ * What an app reads of its elements' data (`row.dataset.id`) where nothing in it gives an element that: always
+ * undefined, and then a Delete button finds no row and does nothing. `own`: the app's own scripts and pages by their
+ * paths; `all`: every text of the app, where it may be given. Nothing is said where the names are made as it runs.
+ */
+export function unsetData(own: Array<[path: string, text: string]>, all: string[]): Array<Habit & { path: string }> {
+  if (all.some((text) => /\bdataset\s*[[:,})]|\bdata-\$\{|['"`]data-['"`]/.test(text))) return [];
+  const out: Array<Habit & { path: string }> = [];
+  for (const [path, text] of own) {
+    const scripts = /\.html?$/i.test(path) ? partsOf(text).scripts : [{ line: 1, text }];
+    for (const script of scripts) {
+      const code = codeOnly(script.text);
+      for (const m of code.matchAll(/\.dataset\s*\??\.\s*([A-Za-z_]\w*)(?!\w|\s*=[^=])/g)) {
+        const attribute = `data-${m[1]!.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
+        const given = new RegExp(`\\b${attribute}(?![\\w-])|\\.dataset\\s*\\.\\s*${m[1]}\\s*(?:\\?\\?|\\|\\|)?=[^=]`);
+        if (all.some((text) => given.test(text)) || out.some((h) => h.path === path && h.message.startsWith(`dataset.${m[1]} `))) continue;
+        out.push({ path, line: script.line + code.slice(0, m.index).split('\n').length - 1, message: `dataset.${m[1]} is read here, and nothing in the app gives an element ${attribute}: it is undefined. Write ${attribute}="…" on the element, or set element.dataset.${m[1]}.` });
+      }
+    }
+  }
+  return out.slice(0, 4);
+}
+
+/** The scripts of an app's own files, each with the line of its file it begins at. */
+const scriptsOf = (own: Array<[path: string, text: string]>) =>
+  own.flatMap(([path, text]) => (/\.html?$/i.test(path) ? partsOf(text).scripts : [{ line: 1, text }]).map((script) => ({ path, text: script.text, code: codeOnly(script.text), lineAt: (at: number) => script.line + script.text.slice(0, at).split('\n').length - 1 })));
+
+/**
+ * The ids a script looks up that no element of the app is given, in a line for each file: what it finds is null, and
+ * the script stops where that is used. The sandbox names the line, not the id: told of "null (reading
+ * 'addEventListener')", Ajax changed another line each time. Nothing is said of a lookup the script is ready to find
+ * empty, nor of an id that is put together as the app runs.
+ */
+export function missingIds(own: Array<[path: string, text: string]>, all: string[]): Array<Habit & { path: string }> {
+  // (how an id put together begins: `id="row-${n}"`, `el.id = 'row-' + n`, `id={name}`)
+  const begin = all.flatMap((text) => [...text.matchAll(/(?:\bid\s*=\s*\\?["']([^"'$<>\\]*)(?:\$\{|["']\s*\+)|\.id\s*=(?!=)\s*(?:`([^`$]*)\$\{|["']([^"']*)["']\s*\+|(?=[^"'`\s]))|\bid=\{\s*(?:`([^`$]*)\$\{|(?=[^"'`\s]))|(?:\s:|v-bind:)id=|\(\s*["']id["']\s*,\s*(?:`([^`$]*)\$\{|["']([^"']*)["']\s*\+|(?=[^"'`\s])))/g)].map((m) => m.slice(1).find((g) => g !== undefined) ?? ''));
+  const missing = new Map<string, { line: number; ids: string[] }>();
+  for (const { path, text, code, lineAt } of scriptsOf(own)) {
+    for (const m of code.matchAll(/\.(getElementById|querySelector)\(\s*(["'`])/g)) {
+      const from = m.index + m[0].length;
+      const end = text.indexOf(m[2]!, from);
+      const id = /^([A-Za-z][\w-]*)$/.exec(m[1] === 'getElementById' ? text.slice(from, end) : text[from] === '#' ? text.slice(from + 1, end) : '')?.[1];
+      if (!id || begin.some((b) => id.startsWith(b))) continue;
+      // (ready to find none: `?.`, `?? `, `|| `, in an if, or its name asked about)
+      const to = /(?<![\w$.])([A-Za-z_$][\w$]*)\s*=\s*[\w$.]*$/.exec(code.slice(Math.max(0, m.index - 120), m.index))?.[1]?.replace(/\$/g, '\\$');
+      if (/^\s*\)\s*(?:\?|\|\||&&|[!=]=)/.test(code.slice(end + 1)) || /(?:\bif\s*\(\s*!*|!)\s*[\w$.]*$/.test(code.slice(Math.max(0, m.index - 60), m.index))) continue;
+      if (to && new RegExp(`(?<![\\w$.])${to}\\s*(?:\\?\\.|\\?\\?|&&|\\|\\||[!=]==?\\s*null)|[(!&|]\\s*${to}\\s*[)&|]`).test(code)) continue;
+      if (all.some((text) => new RegExp(`(?<![\\w-])id\\s*[=:]\\s*\\{?\\s*\\\\?(?:["'\`]\\s*${id}\\s*\\\\?["'\`]|${id}[\\s>/])|\\(\\s*["'\`]id["'\`]\\s*,\\s*["'\`]${id}["'\`]`).test(text))) continue;
+      const had = missing.get(path) ?? { line: lineAt(m.index), ids: [] };
+      if (!had.ids.includes(id)) had.ids.push(id);
+      missing.set(path, had);
+    }
+  }
+  return [...missing].slice(0, 3).map(([path, { line, ids }]) => ({
+    path,
+    line,
+    message: `this looks up ${ids.length > 1 ? 'ids' : 'an id'} that no element of the app has: ${ids.slice(0, 8).map((id) => `"${id}"`).join(', ')}. What it finds is null, and the script stops where that is used. Put the element${ids.length > 1 ? 's' : ''} in the page (before this runs), or look up the id${ids.length > 1 ? 's' : ''} it has.`,
+  }));
+}
+
+/**
+ * An app that reads from localStorage what nothing in it puts there, or only a function that is never called: it forgets
+ * everything when it is opened again, and looks right until then.
+ */
+export function neverSaved(own: Array<[path: string, text: string]>, all: string[]): Array<Habit & { path: string }> {
+  const scripts = scriptsOf(own);
+  const reads = scripts.flatMap(({ path, code, lineAt }) => [...code.matchAll(/\blocalStorage\s*\.\s*getItem\(/g)].slice(0, 1).map((m) => ({ path, line: lineAt(m.index) })))[0];
+  if (!reads) return [];
+  const saves = scripts.flatMap((script) => [...script.code.matchAll(/\bsetItem\b|\blocalStorage\s*(?:\[|\.\s*(?!(?:getItem|removeItem|clear|key|length)\b)\w+\s*=[^=])/g)].map((m) => ({ ...script, at: m.index })));
+  if (!saves.length) {
+    // (kept by something that is not among the app's own scripts, or handed on whole)
+    if (all.some((text) => /\bsetItem\b/.test(text)) || scripts.some(({ code }) => /\blocalStorage\b(?!\s*\??\s*[.[])/.test(code))) return [];
+    return [{ ...reads, message: 'this reads what localStorage kept, and nothing in the app ever keeps anything there: it starts empty each time. Call localStorage.setItem(…) after every change.' }];
+  }
+  const idle = saves.map(({ path, code, at, lineAt }) => {
+    for (const m of code.slice(0, at).matchAll(/\bfunction\s+([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{|\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:function\s*)?\(?[^()=;]*\)?\s*(?:=>\s*)?\{/g)) {
+      const name = (m[1] ?? m[2])!;
+      let depth = 1;
+      for (let i = m.index + m[0].length; i < at && depth; i++) depth += code[i] === '{' ? 1 : code[i] === '}' ? -1 : 0;
+      if (depth && all.reduce((n, text) => n + text.split(new RegExp(`(?<![\\w$])${name.replace(/\$/g, '\\$')}(?![\\w$])`)).length - 1, 0) === 1) return { path, line: lineAt(m.index), name };
+    }
+    return null;
+  });
+  const never = idle.every(Boolean) ? idle[0] : null;
+  return never ? [{ path: never.path, line: never.line, message: `${never.name}() is never called, and only it keeps anything in localStorage: the app starts empty each time. Call it after every change.` }] : [];
+}
+
+/** An id on more than one element of a page: a script looking it up gets the first. (Inside a drawing they are its own affair.) */
+function repeatedIds(markup: string): Array<{ at: number; message: string }> {
+  const plain = markup.replace(/<(svg|style|template)\b[\s\S]*?<\/\1>/gi, (part) => part.replace(/[^\n]/g, ' '));
+  const seen = new Map<string, Array<{ at: number; tag: string }>>();
+  for (const m of plain.matchAll(/<([a-z][\w-]*)\b([^<>]*)>/gi)) {
+    const id = /\sid\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'>]+))/i.exec(m[2]);
+    if (id) seen.set(id[1] ?? id[2] ?? id[3], [...(seen.get(id[1] ?? id[2] ?? id[3]) ?? []), { at: m.index, tag: m[1].toLowerCase() }]);
+  }
+  return [...seen].filter(([, on]) => on.length > 1).slice(0, 4).map(([id, on]) => ({
+    at: on[1].at,
+    message: `the id "${id}" is on ${on.length} elements (${on.slice(0, 4).map(({ tag }) => `<${tag}>`).join(', ')}): getElementById('${id}') gives only the first, the <${on[0].tag}>. Give each its own.`,
+  }));
 }
 
 /**
@@ -319,6 +430,7 @@ export function pageHabits(html: string, runtimeVue = false, given: readonly str
   const out: Habit[] = [];
   const lineAt = (index: number) => html.slice(0, index).split('\n').length;
   for (const { line, text } of scripts) for (const habit of scriptHabits(text, runtimeVue, given)) out.push({ line: line - 1 + habit.line, message: habit.message });
+  for (const { at, message } of repeatedIds(markup)) out.push({ line: lineAt(at), message });
   if (runtimeVue) {
     const marks = /\s(?:v-(?:if|for|model|show|on|bind|text|html)\b|@[a-z]+(?:\.[a-z]+)*\s*=)|\{\{/.exec(markup.replace(/<style\b[\s\S]*?<\/style>/gi, (style) => style.replace(/[^\n]/g, ' ')));
     if (marks) out.push({ line: lineAt(marks.index + 1), message: "this app's Vue has no template compiler: {{…}}, v-… and @… in the page are not read. Return h(…) from setup() instead." });

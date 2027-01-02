@@ -24,7 +24,7 @@ import { queueFor } from './queue';
 import type { ToolSpec } from './protocol';
 import { ownCall, runsOf, setSpecs, type ToolSet } from './toolsets';
 import { WEB_ACCESS_TOOLS, WEB_FETCH, type WebAccess } from './web';
-import { appFiles, appLabel, findApps, resolveApp, softnAppOf } from '../softn/softn';
+import { appFiles, appLabel, findApps, resolveApp, leftOfExample, softnAppOf } from '../softn/softn';
 import { findPages } from '../preview/page';
 import { findModels } from '../preview/model';
 import { imageMimeFor, viewImage, type ImagePart } from './images';
@@ -36,6 +36,8 @@ import { WorkspaceInstructions } from './instructions';
 import { abortedToolResult, executeToolBatch, isParallelSafeCall, markParallelImageBatches, type BatchCallSpec } from './toolBatch';
 import { repairDanglingToolCalls } from './repair';
 import { ASK_USER_TOOL, parseAskUserInput, type AskUserHandler } from './askUser';
+import { useToolArgs } from './useTool';
+import { AppUse } from './appUse';
 import {
   EXIT_PLAN_MODE_SPEC,
   EXIT_PLAN_MODE_TOOL,
@@ -491,6 +493,65 @@ export function unlistedCalls(said: string, listed: Set<string>, usable: Set<str
 }
 
 /**
+ * The calls of a reply the server refused for a found tool called by its own name, read from what it quotes of them, each
+ * found one as the use_tool call it should have been; or null, where they are not quoted whole, or one is of no tool
+ * there is. A model trained to call what it knows of by name (Ajax 9B) writes the same again when told of use_tool, and
+ * its work ended there, though it had asked for the right thing.
+ */
+export function quotedCalls(said: string, listed: Set<string>, usable: ToolSpec[]): ToolCall[] | null {
+  const quote = /The model wrote: ("(?:[^"\\]|\\[\s\S])*")(?!…)/.exec(said)?.[1];
+  if (!quote || !/unknown tool|undeclared function/.test(said)) return null;
+  let wrote: string;
+  try {
+    // (quoted as Rust does: two of its escapes are not JSON's)
+    wrote = JSON.parse(quote.replace(/\\(?:u\{([0-9a-f]+)\}|0|[\s\S])/gi, (all, code: string | undefined) => (code ? JSON.stringify(String.fromCodePoint(parseInt(code, 16))).slice(1, -1) : all === '\\0' ? '\\u0000' : all))) as string;
+  } catch {
+    return null;
+  }
+  const calls: ToolCall[] = [];
+  const whole = wrote.replace(/<tool_call>([\s\S]*?)<\/tool_call>/g, (_, block: string) => {
+    const call = quotedCall(block.trim(), usable);
+    if (call) calls.push({ ...call, id: `quoted-${Date.now().toString(36)}-${calls.length}` });
+    return call ? '' : 'unread';
+  });
+  if (whole.trim() || !calls.length || calls.some((c) => !listed.has(c.name) && !usable.some((t) => t.name === c.name))) return null;
+  return calls.map((c) => (listed.has(c.name) ? c : { ...c, name: 'use_tool', input: { name: c.name, arguments: c.input } }));
+}
+
+/** One call as Qwen's models write it: `<function=NAME><parameter=KEY>VALUE</parameter></function>`, or the same in JSON. */
+function quotedCall(block: string, usable: ToolSpec[]): Omit<ToolCall, 'id'> | null {
+  if (block.startsWith('{')) {
+    try {
+      const { name, arguments: args = {} } = JSON.parse(block) as { name?: unknown; arguments?: unknown };
+      const input: unknown = typeof args === 'string' ? JSON.parse(args) : args;
+      return typeof name === 'string' && input && typeof input === 'object' && !Array.isArray(input) ? { name, input: input as Record<string, unknown> } : null;
+    } catch {
+      return null;
+    }
+  }
+  const [, name, inside] = /^<function=([\w.-]+)>([\s\S]*)<\/function>$/.exec(block) ?? [];
+  if (!name) return null;
+  const has = (usable.find((t) => t.name === name)?.parameters as { properties?: Record<string, { type?: unknown }> } | undefined)?.properties;
+  const input: Record<string, unknown> = {};
+  let clear = true;
+  const rest = inside.replace(/<parameter=([\w.-]+)>([\s\S]*?)<\/parameter>/g, (_, key: string, raw: string) => {
+    // (which of two values was meant is not guessed)
+    if (Object.hasOwn(input, key)) clear = false;
+    const value = raw.replace(/^\n|\n$/g, '');
+    input[key] = value;
+    if (has?.[key]?.type !== 'string') {
+      try {
+        input[key] = JSON.parse(value);
+      } catch {
+        // (it is text)
+      }
+    }
+    return '';
+  });
+  return clear && !rest.trim() ? { name, input } : null;
+}
+
+/**
  * What the model is told of a tool call OAIY's engine could not take (`tool_contract_error`), other than one cut off or
  * one of a tool not listed: what was wrong with it, in the engine's words, read as a sentence where it can be ("tool
  * edit_file: $: missing path; required arguments: ["path","old_string","new_string"]" is "called edit_file without
@@ -710,6 +771,10 @@ function firstSentence(text: string): string {
   return (end > 0 ? text.slice(0, end) : text).slice(0, 140);
 }
 
+/** Whether an app has something to press or fill in: one that only shows something has nothing to try. */
+const hasControls = (vfs: Vfs, root: string): boolean =>
+  appFiles(vfs, root).some(([path, data]) => data.byteLength < 300_000 && /\.(?:ui|html?|m?[jt]sx?|vue|logic|py)$/i.test(path) && !/(?:^|\/)(?:vendors?|node_modules)\//i.test(path) && /<(?:button|input|select|textarea|form)\b|\bonclick\b|@click|addEventListener\(|(?:\bh|createElement)\(\s*['"](?:button|input|select|textarea)/i.test(new TextDecoder().decode(data)));
+
 /** The app tools: offered once the app guide is read, or when the project has an app. */
 const SOFTN_TOOLS = new Set(['softn_docs', 'softn_components', 'softn_examples', 'softn_check', 'softn_inspect', 'softn_interact', 'softn_import', 'sqlite_list_databases', 'sqlite_schema', 'sqlite_query', 'sqlite_execute']);
 
@@ -749,8 +814,9 @@ const WEB_GUIDE = `- A web page is an .html file of the project with its CSS, im
  * The app and web guides in brief, where the tools are found (`AgentOptions.discoverTools`): a local model's, which reads
  * each guide's every token where a cloud model's provider caches them; the rules the same, their words fewer.
  */
-const APP_BRIEF = `- ${PLAIN_PAGE_NOTE}A SoftN app is a folder whose manifest.json names its main page as "main" (keep it true). For Vanilla JS, React, Vue or a full-stack app (Container v2, "engine": 2), read softn_docs topic "web-starters" and install a starter with softn_examples ("vanilla-js", "react", "vue", "react-php", "fullstack-sqlite"); backends in PHP, JS, TS, Python or Rust and XDB SQLite run in the app (sqlite_schema, sqlite_query, sqlite_execute). An app that asks AI models does it through OAIY: topic "web-starters#AI agents", starter "two-agents". For an existing classic app, follow its writing guide and keep its filenames. Each app has its own folder: edit in place to change one, or write a new folder to rebuild (softn_import unpacks .softn files). Do not guess: use softn_docs, softn_components, softn_examples. OAIY checks after each change: fix errors first. Use softn_inspect, softn_interact, preview_screenshot and preview_viewport to verify both UI and backend/SQLite flows. The preview pane is usually under 768 px wide, where a Sidebar is a Menu button and a wide Table is cards: use preview_viewport (laptop) to check the wide layout, and open Menu before looking for a page's link.
-- Run softn_check before finishing. Exercise controls with softn_interact and report the interactions actually tested.
+const APP_BRIEF = `- ${PLAIN_PAGE_NOTE}A SoftN app is a folder whose manifest.json names its main page as "main" (keep it true). For Vanilla JS, React, Vue or a full-stack app (Container v2, "engine": 2), read softn_docs topic "web-starters" and install a starter with softn_examples ("vanilla-js", "react", "vue", "react-php", "fullstack-sqlite"); backends in PHP, JS, TS, Python or Rust and XDB SQLite run in the app (sqlite_schema, sqlite_query, sqlite_execute). An app that needs no server keeps what it remembers in localStorage: give it a backend or a database only where it needs one. An app that asks AI models does it through OAIY: topic "web-starters#AI agents", starter "two-agents". For an existing classic app, follow its writing guide and keep its filenames. Each app has its own folder: edit in place to change one, or write a new folder to rebuild (softn_import unpacks .softn files). Do not guess: use softn_docs, softn_components, softn_examples. OAIY checks after each change: fix errors first. Use softn_inspect, softn_interact, preview_screenshot and preview_viewport to verify both UI and backend/SQLite flows. The preview pane is usually under 768 px wide, where a Sidebar is a Menu button and a wide Table is cards: use preview_viewport (laptop) to check the wide layout, and open Menu before looking for a page's link.
+- The arguments of its tools, for example: softn_docs {"topic": "web-starters"}; softn_examples {"name": "vanilla-js", "install_to": "apps/shopping"}; softn_check {"app": "apps/shopping"}; softn_inspect {"app": "apps/shopping"}; softn_interact {"app": "apps/shopping", "actions": [{"fill": "Item", "value": "Milk"}, {"click": "Add"}]} (each by the words on it).
+- Run softn_check before finishing. Exercise controls with softn_interact (a list with three things in it; where the app works something out, work out one answer yourself first and compare) and report the interactions actually tested. softn_check starts the app afresh with what it saved: softn_inspect after it shows whether the app remembers. Make what was asked and no more: once that works, stop.
 `;
 
 /** The app guide's part on 3D models in brief, where none is made (no generate_3d_model). */
@@ -1737,7 +1803,46 @@ export class Agent {
       if (announced) return `You said what you would do next, then stopped before doing it: do it now, with the tool it needs. Step ${now.i + 1} "${now.item.text}" is in progress (${open.length} open step${open.length > 1 ? 's' : ''}): when it is done, mark it done with update_plan ({"step": ${now.i + 1}, "status": "done"}) and go on with the next.`;
       return `Your plan still has ${open.length} open step${open.length > 1 ? 's' : ''}: ${open.map(({ item, i }) => `${i + 1}. "${item.text}"`).join(', ')}. Carry on with step ${now.i + 1} "${now.item.text}": work on it until it is done, then mark it done with update_plan ({"step": ${now.i + 1}, "status": "done"}) and go on with the next. If a step is no longer needed or already done, or the plan is wrong, change the plan. When every step is done and checked, finish with a short summary.`;
     }
-    return null;
+    if (this.options.conversation) return null;
+    const used = () => this.toolContext.appUse?.unfinished((at) => at.startsWith('/') || findApps(this.options.vfs).some((r) => appLabel(r) === at));
+    return this.neverUsed() ?? ([this.exampleLeft(), used()].filter(Boolean).join('\n') || null);
+  }
+
+  private askedOfExample = false;
+
+  /**
+   * What a new app of this run still has of the example it was made from, asked once: Ajax copied a starter into one
+   * folder and made the app in another, or left "Trail log" over a bill splitter, though the check had named it.
+   */
+  private exampleLeft(): string | null {
+    if (this.askedOfExample || !this.checkedRoots.size) return null;
+    const made = findApps(this.options.vfs).filter((r) => r && !this.appsBefore.has(r)).map((root) => ({ root, of: leftOfExample(this.options.vfs, root) }));
+    const own = made.some(({ of }) => of?.left !== 'copy');
+    const said = made.flatMap(({ root, of }) => {
+      if (!of || (of.left === 'copy' && !own)) return [];
+      if (of.left === 'copy') return [`${appLabel(root)} still has the name and the title of the example "${of.title}", beside the app you made. If it is only the copy, and nobody asked for it, delete that folder; if it is an app of its own, give it its own.`];
+      return [of.left === 'name' ? `${appLabel(root)} is still named "${of.title}" in its manifest.json, after the example it was made from, and the user's list of apps shows it so: give it its own "name" and "description".` : `The page of ${appLabel(root)} is still headed "${of.title}", as the example it was made from: give it this app's own title, and its first lines of text with it.`];
+    });
+    if (!said.length) return null;
+    this.askedOfExample = true;
+    return said.slice(0, 3).join('\n');
+  }
+
+  /** The apps there were when this run began, whether it has used one (softn_interact), and whether it was asked to. */
+  private appsBefore = new Set<string>();
+  private usedAnApp = false;
+  private askedToUse = false;
+
+  /**
+   * A new app of this run that was never used: asked once to use it. Ajax made a bill splitter that loaded with no
+   * error and gave $0 each (its label and its field had one id), and said that it was done.
+   */
+  private neverUsed(): string | null {
+    if (this.usedAnApp || this.askedToUse || this.options.conversation || !this.toolContext.preview || !this.usable.some((t) => t.name === 'softn_interact')) return null;
+    const root = findApps(this.options.vfs).filter((r) => r && !this.appsBefore.has(r) && this.checkedRoots.has(r)).sort((a, b) => [...this.checkedRoots].indexOf(b) - [...this.checkedRoots].indexOf(a))[0];
+    if (!root || !hasControls(this.options.vfs, root)) return null;
+    this.askedToUse = true;
+    return `You have not used ${appLabel(root)} yet: that it loads does not show that it works. Use it now with softn_interact, as the person will (for example {"app": "${root}", "actions": [{"fill": "<the words by a field>", "value": "…"}, {"click": "<the words on a button>"}]}): do each thing that was asked for, and see that the page then shows what it should, with any number worked out by you first. Where it keeps a list, put in three things, then change one and remove one, and see that the others stay. Fix what is wrong. Then say what you tried.`;
   }
 
   /** Apps whose last check failed, with what it said: the run is not done while any are here. */
@@ -2203,6 +2308,24 @@ export class Agent {
     return said(`${defaultsBanner(scored.map((x) => x.t))}${found}${moreNote}${guideNote(scored.map((x) => x.t))}\n\nRun one with use_tool: {"name": "…", "arguments": {…}}.`);
   }
 
+  /**
+   * What a found tool takes, with the answer to a call written without having seen it: one with a parameter the tool has
+   * not, or one refused. (A small model calls what its guide names at once, and guesses at the rest.)
+   */
+  private whatItTakes(call: ToolCall, result: ToolResult): string {
+    if (!this.discovering || call.name === 'find_tools') return '';
+    const spec = this.usable.find((t) => t.name === call.name);
+    if (!spec || this.listed.some((t) => t.name === call.name) || this.toolSet?.tools.some((t) => runsOf(t).includes(call.name))) return '';
+    const has = Object.keys((spec.parameters as { properties?: Record<string, unknown> }).properties ?? {});
+    const not = Object.keys(call.input).filter((k) => !has.includes(k) && !/^timeout_(ms|secs)$/.test(k));
+    if (!result.isError && !not.length) return '';
+    const whole = `${spec.name}: ${spec.description}`;
+    const seen = this.view().some((t) => t.role === 'tool' && t.results.some((r) => r.content.includes(whole.slice(0, 150))));
+    const no = not.length ? `${spec.name} has no parameter ${not.join(', ')}` : '';
+    if (seen) return no && `\n\n[${no}: it takes ${has.join(', ') || 'none'}.]`;
+    return `\n\n[${no || `${spec.name} did not run`}. What it takes:]\n${whole}\nParameters: ${JSON.stringify(spec.parameters)}`;
+  }
+
   /** A use_tool call as the call of the tool it names (its arguments a JSON text too: some models write them so). */
   private unwrapped(call: ToolCall): ToolCall {
     if (call.parseError) return call;
@@ -2215,7 +2338,7 @@ export class Agent {
         parseError: name === 'use_tool' ? 'use_tool cannot wrap itself; pass the target tool name in "name"' : 'use_tool requires a non-empty target tool name in "name"',
       };
     }
-    const rawArgs: unknown = call.input.arguments;
+    const rawArgs = useToolArgs(call.input);
     let input: Record<string, unknown> = {};
     let parseError: string | undefined;
     if (typeof rawArgs === 'string') {
@@ -2262,6 +2385,15 @@ export class Agent {
     }
     for (const r of results) read(r.content);
     return given;
+  }
+
+  /** How the model's tool set says it is to be sampled now: another way, for some, while the guide to an app or a page is before it. */
+  private sampling(): { temperature?: number; top_p?: number } | undefined {
+    if (!this.toolSet?.sampling) return undefined;
+    const { coding, ...usual } = this.toolSet.sampling;
+    if (!coding) return usual;
+    const guides = this.guidesGiven();
+    return guides.has('app') || guides.has('web') ? { ...usual, ...coding } : usual;
   }
 
   /** Topics offered by this agent's `guide` tool (includes unlockable domains whose tools load on demand). */
@@ -3927,7 +4059,7 @@ ${personInstructionsText(own)}` : ''}`;
           ...(local ? { beginMs: LOCAL_BEGIN_MS } : {}),
           signal,
           varied,
-          ...(this.toolSet?.sampling ? { sampling: this.toolSet.sampling } : {}),
+          sampling: this.sampling(),
           stripAnthropicThinking,
           ...this.thinking(b.reply),
           onFallback: () => {
@@ -4069,6 +4201,11 @@ ${personInstructionsText(own)}` : ''}`;
         // A tool call the server could not read (OAIY's tool_contract_error): nothing ran, and another sample usually reads.
         // It quotes the call, which may name view_image: that is not the model refusing images.
         const unreadableCall = /tool_contract_error/.test(said);
+        const meant = unreadableCall && this.discovering ? quotedCalls(error.detail ?? error.message, new Set(this.listed.map((t) => t.name)), this.usable) : null;
+        if (meant) {
+          this.answered = true;
+          return { text: this.streamed.trim(), thinking: '', calls: meant, stopReason: 'tool_use', truncated: false, usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 } };
+        }
         if (unreadableCall && callRetries < 2) {
           callRetries++;
           this.varyNext = true;
@@ -4692,10 +4829,14 @@ ${personInstructionsText(own)}` : ''}`;
       let brokeOffAt = 0;
       let progressAtNudge = { done: -1, changed: -1, acted: -1 };
       this.checkedRoots.clear();
+      this.appsBefore = new Set(this.options.conversation ? [] : findApps(this.options.vfs));
+      this.usedAnApp = this.askedToUse = this.askedOfExample = false;
+      this.toolContext.appUse = new AppUse();
       this.tasksThisRun = 0;
       let nudges = 0;
       // Tool calls this run, and whether it was asked to start after only saying what it would do.
       let acted = 0;
+      let planned = 0;
       let startNudged = false;
       // The last reply without a tool call, to notice the same words again.
       let lastSaid = '';
@@ -4891,7 +5032,8 @@ ${personInstructionsText(own)}` : ''}`;
           // Stopping short of the goal: ask once or twice to carry on.
           // A call this run started is going on: its result comes here by itself, and polling for it would take the engine from the call.
           const unfinished = this.unfinished(planThisRun, announcesWork(reply.text), startedCalls && !!this.options.waitingOnCall?.(), !!said);
-          const progress = { done: this.plan?.items.filter((i) => i.status === 'done').length ?? 0, changed: changedThisRun.size, acted };
+          // (writing the plan again is no work: what it finished is counted in `done`)
+          const progress = { done: this.plan?.items.filter((i) => i.status === 'done').length ?? 0, changed: changedThisRun.size, acted: acted - planned };
           idleNudges = progress.done > progressAtNudge.done || progress.changed > progressAtNudge.changed || progress.acted > progressAtNudge.acted ? 0 : idleNudges + 1;
           progressAtNudge = progress;
           const speak = unfinished === CALLS_GOING_NUDGE;
@@ -4935,6 +5077,7 @@ ${personInstructionsText(own)}` : ''}`;
           return;
         }
         acted += reply.calls.length;
+        planned += reply.calls.filter((c) => c.name === 'update_plan').length;
         lastSaid = '';
         const results: ToolResult[] = [];
         // (the calls as they ran, one to a result: a found tool's through use_tool, one a flow changed)
@@ -5122,6 +5265,7 @@ ${personInstructionsText(own)}` : ''}`;
                         : call.name === 'guide'
                       ? this.readGuide(call)
                       : await runTool(call, this.toolContext);
+            result.content += this.whatItTakes(call, result);
             if (flowNote) result.content = `${flowNote}\n${result.content}`;
             return {
               call,
@@ -5252,6 +5396,7 @@ ${personInstructionsText(own)}` : ''}`;
           const instrDelta = this.workspaceInstructions.reconcile(this.options.vfs, touchedPaths);
           if (instrDelta) results[results.length - 1].content += `\n\n${instrDelta}`;
         }
+        if (ran.some((call, i) => call.name === 'softn_interact' && !results[i]?.isError)) this.usedAnApp = true;
         const stop = await this.autoCheck(ran, results, changes, emit);
         // (read from what the tools and the automatic check said, before the notes below are added to it: a step
         // given the plan's reminder read as another step, and a call repeated with the same result 11 times was

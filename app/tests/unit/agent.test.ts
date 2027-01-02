@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Agent, HARDER_THINKING, announcesWork, contractNote, readingStatus, repetitionNote, unlistedCalls, type AgentEvent } from '../../src/agent/agent';
+import { Agent, HARDER_THINKING, announcesWork, contractNote, readingStatus, repetitionNote, unlistedCalls, quotedCalls, type AgentEvent } from '../../src/agent/agent';
 import { TOOLS, browserHint, planAfter, planChanges, readPlan, runTool, runawayNesting, settlePlan, type PreviewHost } from '../../src/agent/tools';
 import { NetGate } from '../../src/gate/netgate';
 import { Vfs } from '../../src/vfs/vfs';
@@ -301,9 +301,52 @@ describe('tool rules', () => {
       expect(events.at(-1)).toMatchObject({ type: 'done', text: 'told' });
     });
 
+    it('runs what the server refused only because the found tool was called by its own name, where the calls are quoted whole', async () => {
+      const wrote = JSON.stringify('<tool_call>\n<function=find_tools>\n<parameter=query>\npage\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=file_info>\n<parameter=path>\nREADME.md\n</parameter>\n</function>\n</tool_call>');
+      const refused = { error: { status: 422, body: JSON.stringify({ error: { message: `tool_contract_error: unknown tool file_info: Qwen called an undeclared function; no tool from this batch was executed. The model wrote: ${wrote}`, code: 'tool_contract_error' } }) } };
+      const fake = fakeProvider('openai', [refused, refused, { text: 'done' }]);
+      const events: AgentEvent[] = [];
+      await make().run('hello', (e) => events.push(e));
+      expect(events.at(-1)).toMatchObject({ type: 'done', text: 'done' });
+      // (it is as if it had been called through use_tool, and each time a step went on)
+      const sent = JSON.stringify(fake.bodies[1].messages);
+      expect(sent).toContain('"name":"use_tool"');
+      expect(sent).not.toContain('not one of your listed tools');
+      expect(events.filter((e) => e.type === 'tool_result')).toHaveLength(4);
+    });
+
+    it('says what a found tool takes with the answer to a call that guessed at it, once in full', async () => {
+      const use = (name: string, args: Record<string, unknown>) => ({ calls: [{ name: 'use_tool', input: { name, arguments: args } }] });
+      const fake = fakeProvider('openai', [use('file_info', { file: 'a.txt' }), use('file_info', { file: 'b.txt' }), { calls: [{ name: 'read_file', input: { file: 'x' } }] }, { text: 'ok' }]);
+      await make().run('hello', () => {});
+      const answers = (fake.bodies.at(-1)!.messages as Array<{ role: string; content: string }>).filter((m) => m.role === 'tool').map((m) => m.content);
+      expect(answers[0]).toMatch(/\[file_info has no parameter file\. What it takes:\]\nfile_info: [\s\S]*\nParameters: \{/);
+      expect(answers[1]).toMatch(/\[file_info has no parameter file: it takes path[^\]]*\.\]$/);
+      // (a listed one it has before it already)
+      expect(answers[2]).not.toContain('What it takes');
+    });
+
+    it('reads quoted calls as they were meant, and not those it would have to guess at', () => {
+      const listed = new Set(['use_tool', 'bash']);
+      const tools = [{ name: 'softn_check', description: '', parameters: { type: 'object', properties: { app: { type: 'string' }, n: { type: 'integer' } } } }, { name: 'send_text', description: '', parameters: { type: 'object', properties: { to: { type: 'string' } } } }];
+      const read = (wrote: string, tail = '') => quotedCalls(`tool_contract_error: unknown tool x: Qwen called an undeclared function; no tool from this batch was executed. The model wrote: ${JSON.stringify(wrote)}${tail}`, listed, tools)?.map(({ name, input }) => ({ name, input }));
+      const call = (name: string, ...args: string[][]) => `<tool_call>\n<function=${name}>\n${args.map(([k, v]) => `<parameter=${k}>\n${v}\n</parameter>\n`).join('')}</function>\n</tool_call>`;
+      expect(read(call('softn_check', ['app', '12'], ['n', '3']))).toEqual([{ name: 'use_tool', input: { name: 'softn_check', arguments: { app: '12', n: 3 } } }]);
+      expect(read(`${call('bash', ['command', 'ls "a b"\n\ncat x'])}\n${call('softn_check')}`)).toEqual([{ name: 'bash', input: { command: 'ls "a b"\n\ncat x' } }, { name: 'use_tool', input: { name: 'softn_check', arguments: {} } }]);
+      expect(read('<tool_call>\n{"name": "softn_check", "arguments": {"app": "todo"}}\n</tool_call>')).toEqual([{ name: 'use_tool', input: { name: 'softn_check', arguments: { app: 'todo' } } }]);
+      // (cut off, with more around them, of no tool there is, or one value given twice)
+      expect(read(call('softn_check', ['app', 'a']), '…')).toBeUndefined();
+      expect(read(`${call('softn_check')}<tool_call>\n<function=softn_check>`)).toBeUndefined();
+      expect(read(call('made_up'))).toBeUndefined();
+      expect(read(call('send_text', ['to', 'a'], ['to', 'b']))).toBeUndefined();
+      expect(quotedCalls(`tool_contract_error: tool bash: $: missing command; required arguments: ["command"]. The model wrote: ${JSON.stringify(call('softn_check'))}`, listed, tools)).toBeNull();
+      // (Rust's own way of quoting)
+      expect(quotedCalls('unknown tool softn_check. The model wrote: "<tool_call><function=softn_check><parameter=app>caf\\u{e9} \\"x\\"</parameter></function></tool_call>"', listed, tools)?.[0]!.input).toEqual({ name: 'softn_check', arguments: { app: 'café "x"' } });
+    });
+
     it('a found tool called by its name beside a listed one is asked for again through use_tool, read from the quoted call', async () => {
-      // the Qwen engine's words before it named the tool: the calls quoted, find_tools listed and file_info found
-      const wrote = '<tool_call><function=find_tools><parameter=query>page</parameter></function></tool_call><tool_call><function=file_info><parameter=path>a.txt</parameter></function></tool_call>';
+      // the Qwen engine's words before it named the tool: the calls quoted (not whole here), find_tools listed and file_info found
+      const wrote = '<tool_call><function=find_tools><parameter=query>page</parameter></function></tool_call><tool_call><function=file_info><parameter=path>a.txt</parameter>';
       const refused = { error: { status: 422, body: JSON.stringify({ error: { message: `tool_contract_error: Qwen called an undeclared function; no tool from this batch was executed. The model wrote: "${wrote}"`, code: 'tool_contract_error' } }) } };
       fakeProvider('openai', [refused, (body) => ({ text: JSON.stringify(body.messages).match(/\[OAIY\] ([^,]*) is not one of your listed tools/)?.[1] ?? 'not told' })]);
       const events: AgentEvent[] = [];
@@ -607,6 +650,73 @@ describe('tool rules', () => {
     const { agent, emit } = setup(OPENAI);
     await agent.run('make an app', emit);
     expect(JSON.stringify(fake.bodies[3].messages)).toContain('still fails its last check, so fix that before marking steps done');
+  });
+
+  it('asks once for a new app to be used that never was', async () => {
+    const page = (body: string) => ({ calls: [
+      { name: 'write_file', input: { path: 'apps/bill/manifest.json', content: JSON.stringify({ engine: 2, name: 'Bill', version: '1.0.0', main: 'index.html' }) } },
+      { name: 'write_file', input: { path: 'apps/bill/index.html', content: `<!doctype html><html><body>${body}</body></html>` } },
+    ] });
+    const asked = async (steps: Parameters<typeof fakeProvider>[1], before = (_: Vfs) => {}) => {
+      const fake = fakeProvider('openai', steps);
+      const vfs = new Vfs();
+      before(vfs);
+      const events: AgentEvent[] = [];
+      await agentWith({ vfs, preview: quietPreview() }).run('make an app that splits a bill', (e) => events.push(e));
+      expect(events.at(-1)).toMatchObject({ type: 'done' });
+      return fake.bodies.map((b) => JSON.stringify(b).includes('You have not used apps/bill/ yet'));
+    };
+    const button = page('<button>Split</button>');
+    expect(await asked([button, { text: 'Done.' }, { text: 'It works.' }])).toEqual([false, false, true]);
+    const use = { calls: [{ name: 'softn_interact', input: { app: 'apps/bill', actions: [{ click: 'Split' }] } }] };
+    expect(await asked([button, { text: 'Done.' }, use, { text: 'I pressed Split.' }])).toEqual([false, false, true, true]);
+    // not one that was used, one with nothing to use, nor one that was there before
+    expect(await asked([button, use, { text: 'Done.' }])).toEqual([false, false, false]);
+    expect(await asked([page('<h1>Hello</h1>'), { text: 'Done.' }])).toEqual([false, false]);
+    expect(await asked([button, { text: 'Done.' }], (vfs) => { vfs.writeFile('/apps/bill/manifest.json', '{"engine":2,"name":"Bill","version":"1.0.0","main":"index.html"}', { parents: true }); })).toEqual([false, false]);
+  });
+
+  it('asks once of an example that was copied and left, and of its title over another app', async () => {
+    const app = (root: string, name: string, h1: string) => [
+      { name: 'write_file', input: { path: `${root}/manifest.json`, content: JSON.stringify({ engine: 2, name, version: '1.0.0', main: 'index.html' }) } },
+      { name: 'write_file', input: { path: `${root}/index.html`, content: `<!doctype html><html><body><h1>${h1}</h1></body></html>` } },
+    ];
+    const asked = async (calls: ReturnType<typeof app>) => {
+      const fake = fakeProvider('openai', [{ calls }, { text: 'Done.' }, { text: 'Done.' }]);
+      await agentWith({ vfs: new Vfs(), preview: quietPreview() }).run('make a bill splitter', () => {});
+      return JSON.stringify(fake.bodies.slice(2));
+    };
+    expect(await asked([...app('apps/bill', 'Trail log', 'Trail log'), ...app('apps/splitter', 'Bill', 'Bill')])).toContain('apps/bill/ still has the name and the title of the example \\"Trail log\\", beside the app you made');
+    expect(await asked(app('apps/bill', 'Trail log', 'Bill'))).toContain('apps/bill/ is still named \\"Trail log\\" in its manifest.json');
+    expect(await asked(app('apps/bill', 'Bill', 'Trail log'))).toContain('The page of apps/bill/ is still headed \\"Trail log\\"');
+    // (the example itself may be what was asked for)
+    expect(await asked(app('apps/trail', 'Trail log', 'Trail log'))).toBe('[]');
+    expect(await asked(app('apps/bill', 'Bill', 'Bill'))).toBe('[]');
+  });
+
+  it('asks once of a button that never did anything, and of what an app did not remember', async () => {
+    const page = (word: string) => ({ calls: [
+      { name: 'write_file', input: { path: 'apps/list/manifest.json', content: JSON.stringify({ engine: 2, name: 'List', version: '1.0.0', main: 'index.html' }) } },
+      { name: 'write_file', input: { path: 'apps/list/index.html', content: `<!doctype html><html><body><button>Delete</button><script>${word}.setItem('a', '1')</script></body></html>` } },
+    ] });
+    const use = { calls: [{ name: 'softn_interact', input: { app: 'apps/list', actions: [{ fill: 'Task', value: 'Milk' }, { click: 'Delete' }] } }] };
+    const check = { calls: [{ name: 'softn_check', input: { app: 'apps/list' } }] };
+    const run = async (did: string, after: string, word = 'localStorage') => {
+      const fake = fakeProvider('openai', [page(word), use, check, { text: 'All of it works.' }, { text: 'I see.' }, { text: 'I see.' }]);
+      const preview = { ...quietPreview(), act: async () => ({ ok: true, page: '# List\nMilk\n[button "Delete"]', done: ['filled "Task" with "Milk"', did], problems: [] }), inspect: async () => ({ ok: true, page: after, problems: [] }) };
+      await agentWith({ vfs: new Vfs(), preview }).run('make a list', () => {});
+      return fake.bodies.map((b) => JSON.stringify(b));
+    };
+    const dead = await run('clicked [button "Delete"], and nothing on the page changed', '# List\nMilk');
+    expect(dead[2]).toContain('NOTHING CHANGED on the page when \\"Delete\\" was clicked');
+    expect(dead.map((b) => b.includes('You clicked \\"Delete\\" in apps/list/ (once) and nothing on the page changed'))).toEqual([false, false, false, false, true]);
+    const lost = await run('clicked [button "Delete"]', '# List');
+    expect(lost[3]).toContain('NOT REMEMBERED: started again, the app no longer shows \\"Milk\\"');
+    expect(lost).toHaveLength(5);
+    expect(lost[4]).toContain('any more when it started again');
+    // one that works, and one that saves nothing
+    expect(await run('clicked [button "Delete"]', '# List\nMilk')).toHaveLength(4);
+    expect(await run('clicked [button "Delete"]', '# List', 'sessionStorage')).toHaveLength(4);
   });
 
   it('says so when a step is the same as the ones before it, and stops a run that goes on repeating it', async () => {

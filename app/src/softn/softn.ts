@@ -23,7 +23,7 @@ import webGuide from './web-starters.md?raw';
 import { NetGate } from '../gate/netgate';
 import { SandboxHost } from '../sandbox/host';
 import { runInSandbox } from '../sandbox/runner';
-import { backendHabits, givesAll, jsxHabits, pageGivesAll, pageHabits, scriptHabits, sqlClock } from './webHabits';
+import { backendHabits, givesAll, jsxHabits, missingIds, neverSaved, pageGivesAll, pageHabits, scriptHabits, sqlClock, unsetData } from './webHabits';
 
 export interface SoftnManifest {
   name?: unknown;
@@ -667,12 +667,39 @@ export function downloadSoftn(vfs: Vfs, root: string, fallbackName: string): str
   return name;
 }
 
+/** The starters' own titles (knowledge.ts), which a page made from one may keep by oversight. */
+const STARTER_TITLES = ['Trail log', 'Practice set', 'Reading log', 'SQLite Tracker', 'Repair Desk', 'Rock Paper Scissors'];
+
+const pageHeads = (html: string) => [...html.matchAll(/<(title|h1)\b[^>]*>([^<]{1,60})<\/\1>/gi)].map((m) => m[2].trim().toLowerCase());
+
+/** The starter's title a page still has in its <title> or <h1>, where the app is called something else. */
+function starterTitle(html: string, name: string): string | null {
+  const heads = pageHeads(html);
+  return STARTER_TITLES.find((title) => !name.toLowerCase().includes(title.toLowerCase()) && heads.includes(title.toLowerCase())) ?? null;
+}
+
 /**
  * Unpack a .softn into a new folder of the project and return that folder.
  * A bundle is flat (manifest.json at its root); one wrapped in a single
  * folder is accepted too. Paths that would leave the folder are dropped.
  */
-export function importSoftn(vfs: Vfs, bytes: Uint8Array, fileName: string, parent = ''): { root: string; files: number; name: string } {
+/**
+ * What an app has left of the example it was copied from: its `name`, though its page has another heading; the heading
+ * of its `page`; or both, as it came (`copy`). Half of the apps Ajax made of a starter stood in the list of apps as
+ * "Trail log", their page headed rightly.
+ */
+export function leftOfExample(vfs: Vfs, root: string): { title: string; left: 'name' | 'page' | 'copy' } | null {
+  const manifest = readManifest(vfs, root);
+  const name = typeof manifest?.name === 'string' ? manifest.name.trim() : '';
+  const main = typeof manifest?.main === 'string' ? inApp(root, normalizePath(manifest.main)) : '';
+  const html = /\.html?$/i.test(main) && vfs.exists(main) ? vfs.readText(main) : '';
+  const named = STARTER_TITLES.find((title) => title.toLowerCase() === name.toLowerCase());
+  const title = named ?? starterTitle(html, name);
+  if (!title) return null;
+  return { title, left: !named ? 'page' : pageHeads(html).some((head) => head && head !== named.toLowerCase()) ? 'name' : 'copy' };
+}
+
+export function importSoftn(vfs: Vfs, bytes: Uint8Array, fileName: string, parent = '', own = false): { root: string; files: number; name: string } {
   let entries: Record<string, Uint8Array>;
   try {
     entries = unzipChecked(bytes);
@@ -695,7 +722,8 @@ export function importSoftn(vfs: Vfs, bytes: Uint8Array, fileName: string, paren
   const cleaned = (manifestName || fileName.replace(/\.softn$/i, '')).replace(/[^\w.-]+/g, '-').replace(/^[.-]+|[.-]+$/g, '');
   const base = !cleaned || cleaned === '.' || cleaned === '..' ? 'app' : cleaned;
   const parentKey = appKey(parent);
-  let root = parentKey ? `${parentKey}/${base}` : base;
+  // (`own`: the folder named is to be the app's own, not one to put it in; there already, it goes inside)
+  let root = own && parentKey && !vfs.exists(`/${parentKey}`) ? parentKey : parentKey ? `${parentKey}/${base}` : base;
   for (let n = 2; vfs.exists(`/${root}`); n++) root = parentKey ? `${parentKey}/${base}-${n}` : `${base}-${n}`;
   let count = 0;
   for (const name of names) {
@@ -871,6 +899,12 @@ export function checkProject(vfs: Vfs, root = ''): Finding[] {
     const ownCode = (path: string, bytes: Uint8Array): boolean =>
       /\.(?:m?[jt]s|[jt]sx|html?)$/i.test(path) && !/^(?:server|backend|private|__softn_generated__)\/|(?:^|\/)(?:vendors?|node_modules)\/|\.min\.m?js$/i.test(path) && bytes.byteLength <= 300_000;
     const given = [...files].filter(([path, bytes]) => ownCode(path, bytes)).flatMap(([path]) => (/\.html?$/i.test(path) ? pageGivesAll : givesAll)(vfs.readText(inApp(root, path))));
+    const texts = [...files].filter(([path, bytes]) => /\.(?:m?[jt]sx?|html?|vue|css|json|php|py|rs)$/i.test(path) && bytes.byteLength <= 300_000).map(([path, bytes]) => [path, vfs.readText(inApp(root, path)), ownCode(path, bytes)] as const);
+    const example = leftOfExample(vfs, root);
+    if (example?.left === 'name') warn('manifest.json', `the app is still named "${example.title}", after the example it was made from, and the user's list of apps shows it so: give it its own "name" and "description".`);
+    const own = texts.filter(([, , mine]) => mine).map(([path, text]): [string, string] => [path, text]);
+    const all = texts.map(([, text]) => text);
+    for (const { path, line, message } of [...missingIds(own, all), ...neverSaved(own, all), ...unsetData(own, all)]) warn(path, `line ${line}: ${message}`);
     const backendEntry = isRecord(manifest.backend) && typeof manifest.backend.entry === 'string' ? normalizePath(manifest.backend.entry) : null;
     for (const [path, bytes] of files) {
       if (/\.(?:db|sqlite|sqlite3)$/i.test(path) && bytes.byteLength > 0 && !isSqliteHeader(bytes)) {
@@ -897,6 +931,8 @@ export function checkProject(vfs: Vfs, root = ''): Finding[] {
         for (const { line, message } of habits) warn(path, `line ${line}: ${message}`);
       }
       if (/\.html?$/i.test(path)) {
+        const title = starterTitle(vfs.readText(inApp(root, path)), typeof manifest.name === 'string' ? manifest.name : '');
+        if (title) warn(path, `the page is still headed "${title}", the title of the example it was made from: give it this app's own title, and its first lines of text with it.`);
         for (const src of pageLogicSources(vfs.readText(inApp(root, path)))) {
           const url = src.split(/[?#]/)[0];
           // (from the site's root: the app's own, or its `frontendRoot`)

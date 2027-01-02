@@ -3,7 +3,7 @@ import { runTool } from '../../src/agent/tools';
 import { NetGate } from '../../src/gate/netgate';
 import { SOFTN_GUIDE_JAVASCRIPT, SOFTN_GUIDE_PYTHON } from '../../src/softn/guide.generated';
 import { checkEvents, componentEvents } from '../../src/softn/knowledge';
-import { findApps, handlersIn, resolveApp } from '../../src/softn/softn';
+import { checkProject, findApps, handlersIn, resolveApp } from '../../src/softn/softn';
 import { Vfs } from '../../src/vfs/vfs';
 
 const ctx = () => ({ vfs: new Vfs(), gate: new NetGate(), reads: new Map(), shell: { cwd: '/', env: {} } });
@@ -91,6 +91,24 @@ describe('the SoftN reference harness', () => {
     const installed = await call(c, 'softn_examples', { name: 'notes', install_to: 'examples' });
     expect(installed.content).toContain('Copied the example into examples/Notes/');
     expect(findApps(c.vfs)).toEqual(['examples/Notes']);
+    // (a folder that is not there is the app's own; one that is, holds it)
+    const own = await call(c, 'softn_examples', { name: 'vanilla-js', install_to: 'apps/shopping' });
+    expect(own.content).toContain('Copied the example into apps/shopping/');
+    expect(own.content).toContain('It is the example "Trail log" as it stands');
+    // (its own title left on another app's page is said)
+    const headed = () => checkProject(c.vfs, 'apps/shopping').filter((f) => f.message.includes('still headed "Trail log"')).map((f) => f.file);
+    expect(headed()).toEqual([]);
+    c.vfs.writeFile('/apps/shopping/manifest.json', c.vfs.readText('/apps/shopping/manifest.json').replace('"Trail log"', '"Shopping"'));
+    expect(headed()).toEqual(['index.html']);
+    c.vfs.writeFile('/apps/shopping/index.html', c.vfs.readText('/apps/shopping/index.html').replaceAll('Trail log', 'Shopping'));
+    // (and so is its name on an app whose page was changed)
+    const named = () => checkProject(c.vfs, 'apps/shopping').some((f) => f.file === 'manifest.json' && f.message.includes('still named "Trail log"'));
+    expect(named()).toBe(false);
+    c.vfs.writeFile('/apps/shopping/manifest.json', c.vfs.readText('/apps/shopping/manifest.json').replace('"Shopping"', '"Trail log"'));
+    expect(named()).toBe(true);
+    c.vfs.writeFile('/apps/shopping/manifest.json', c.vfs.readText('/apps/shopping/manifest.json').replace('"Trail log"', '"Shopping"'));
+    expect(headed()).toEqual([]);
+    expect((await call(c, 'softn_examples', { name: 'vanilla-js', install_to: 'apps/shopping' })).content).toContain('Copied the example into apps/shopping/Trail-log/');
     expect((await call(c, 'softn_examples', { name: 'nope' })).isError).toBe(true);
   });
 });

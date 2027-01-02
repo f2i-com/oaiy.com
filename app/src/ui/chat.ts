@@ -48,6 +48,7 @@ import { thinkingLabel, thinkingStatus, type ThinkingCount } from './chat/thinki
 import { renderDeliverablesCard, showReverted } from './chat/deliverablesCard';
 import { SLASH_COMMANDS, attachComposerAutocomplete, type ComposerAutocomplete, type SlashCommandItem } from './chat/mentions';
 import { asideAfterLoading, asideAfterPuttingBack, composerHint, isCommand, keySends, touchScreen, waitingPlaceholder, type Aside, type Waiting } from './chat/composer';
+import { useToolArgs } from '../agent/useTool';
 
 /** Format a byte size compactly for attachment chips. */
 function formatBytes(n: number): string {
@@ -2800,7 +2801,7 @@ export class ChatPane {
       for (const rawCall of turn.calls) {
         let call = rawCall;
         if (rawCall.name === 'use_tool' && typeof rawCall.input.name === 'string' && rawCall.input.name.trim()) {
-          const innerArgs = rawCall.input.arguments;
+          const innerArgs = useToolArgs(rawCall.input);
           let input: Record<string, unknown> = {};
           if (innerArgs && typeof innerArgs === 'object' && !Array.isArray(innerArgs)) {
             input = innerArgs as Record<string, unknown>;

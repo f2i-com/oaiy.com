@@ -4,31 +4,74 @@ Choose the stack the user asks for. Vanilla JavaScript is the smallest starting 
 
 ## Start a project
 
-Call `softn_examples` with `name` set to `vanilla-js`, `react`, `vue`, `react-php`, `fullstack-sqlite` or `two-agents` (an app whose agents are AI models: see "AI agents in an app") and `install_to` set to a project folder. The tool returns the new app's path and files. Read its scripts, `index.html`, `manifest.json` (and `backend/` and `db/schema.sql` for full-stack apps) before editing. For example, to build a React app with a PHP API or a React tracker in the workspace:
+Call `softn_examples` with `name` set to `vanilla-js`, `react`, `vue`, `react-php`, `fullstack-sqlite` or `two-agents` (an app whose agents are AI models: see "AI agents in an app") and `install_to` set to the new app's own folder, such as `apps/shopping`. The tool returns the new app's path and files. Read its scripts, `index.html`, `manifest.json` (and `backend/` and `db/schema.sql` for full-stack apps) before editing. For example, to build a React app with a PHP API or a React tracker in the workspace:
 
 ```json
-{"name":"react-php","install_to":"apps"}
+{"name":"react-php","install_to":"apps/shopping"}
 ```
 
 ```json
-{"name":"react","install_to":"apps"}
+{"name":"react","install_to":"apps/tracker"}
 ```
 
 Each starter has `"engine": 2` and `"main": "index.html"` in its manifest. Keep these fields when changing the app's name or adding files. Load code with `<script type="module" src="./app.js"></script>` and place a `<div id="app"></div>` before it. Relative imports resolve to files inside the project.
 
 ## Vanilla JavaScript
 
-Edit the DOM with browser APIs. For example, this entry creates a button and counts clicks:
+Edit the DOM with browser APIs. Most small apps are a form and a list that is kept: a to-do list, expenses, a guest list. This one is whole, and works as it stands. Keep its shape (one list, one function that every change goes through, one that shows it) and change what a row holds. In `index.html`:
+
+```html
+<form id="new">
+  <label>Name <input name="guest" required></label>
+  <label>Seats <input name="seats" type="number" min="1" value="1"></label>
+  <button>Add</button>
+</form>
+<ul id="guests"></ul>
+<p id="total"></p>
+<script type="module" src="./app.js"></script>
+```
+
+And `app.js`:
 
 ```js
-const button = document.createElement('button');
-let count = 0;
-button.textContent = 'Count 0';
-button.addEventListener('click', () => {
-  button.textContent = `Count ${++count}`;
+let guests = JSON.parse(localStorage.getItem('guests') ?? '[]');
+
+// Every change goes through here: it is kept, then shown.
+function change(next) {
+  guests = next;
+  localStorage.setItem('guests', JSON.stringify(guests));
+  show();
+}
+
+function show() {
+  document.getElementById('guests').replaceChildren(...guests.map((guest) => {
+    const here = document.createElement('input');
+    here.type = 'checkbox';
+    here.checked = guest.here;
+    here.addEventListener('change', () => change(guests.map((g) => (g.id === guest.id ? { ...g, here: here.checked } : g))));
+    const label = document.createElement('label');
+    label.append(here, ` ${guest.name} (${guest.seats})`);
+    const remove = document.createElement('button');
+    remove.textContent = 'Remove';
+    remove.addEventListener('click', () => change(guests.filter((g) => g.id !== guest.id)));
+    const row = document.createElement('li');
+    row.append(label, remove);
+    return row;
+  }));
+  document.getElementById('total').textContent = `${guests.reduce((sum, g) => sum + g.seats, 0)} seats`;
+}
+
+document.getElementById('new').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const form = document.getElementById('new');
+  const data = new FormData(form);
+  change([...guests, { id: crypto.randomUUID(), name: data.get('guest').trim(), seats: Number(data.get('seats')), here: false }]);
+  form.reset();
 });
-document.getElementById('app').appendChild(button);
+show();
 ```
+
+An app that works something out needs no list: read the fields when the button is pressed, and write the answer into the page. Leave the button there for the next one.
 
 ## React
 

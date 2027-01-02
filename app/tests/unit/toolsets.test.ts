@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Agent, breaksOff, GO_ON_NUDGE, type AgentEvent, type AgentOptions } from '../../src/agent/agent';
-import { readPlan, TOOLS } from '../../src/agent/tools';
+import { readPlan, TOOLS, type Plan } from '../../src/agent/tools';
 import { chosenToolSet, ownCall, parseToolSet, runsOf, toolSetFor, type ToolSet } from '../../src/agent/toolsets';
 import type { WebAccess } from '../../src/agent/web';
 import { NetGate } from '../../src/gate/netgate';
@@ -76,6 +76,20 @@ describe('a plan written another way', () => {
       items: [{ text: 'Read the files', status: 'done' }, { text: 'Write it', status: 'active' }, { text: 'Check it', status: 'pending' }],
     });
     expect(readPlan({ plan: '1. Read\n2) Write' }).items.map((i) => i.text)).toEqual(['Read', 'Write']);
+    // what stands under a heading that says so is done, and a heading or a sentence is no step
+    const steps = (plan: string, current: Plan | null = null) => readPlan({ plan }, current).items.map((i) => `${i.status}: ${i.text}`);
+    expect(steps('# Bill\n\n## Steps Completed\n- Made the folder\n\n## Next\n- Try it\n\nIt splits a bill.')).toEqual(['done: Made the folder', 'pending: Try it']);
+    expect(steps('# Bill - Complete\n\nAll steps done and tested:\n1. ✓ Fields\n2. Clear button')).toEqual(['done: Fields', 'done: Clear button']);
+    expect(steps('# To-Do List App Complete\n1. index.html: a form\n2. [ ] Try it')).toEqual(['done: index.html: a form', 'pending: Try it']);
+    expect(steps('# Split Bill App - Complete\n\nThe bill splitter app is complete with:\n- A form\n- Rounding\n\nAll tests passed.')).toEqual(['done: A form', 'done: Rounding']);
+    expect(steps('# List - Complete and Tested\n\n## Features\n- Adds\n\n## Still to do\n- Deletes\n\n# Ship it\n- Send')).toEqual(['done: Adds', 'pending: Deletes', 'pending: Send']);
+    expect(steps('# Setup - Done\nThen the tests:\n- Write them')).toEqual(['pending: Write them']);
+    expect(steps('# Complete the page\n- [ ] Write it\n- ✅ Read it')).toEqual(['pending: Write it', 'done: Read it']);
+    const now: Plan = { goal: 'Bill', items: [{ text: 'Write it', status: 'done' }, { text: 'Try it', status: 'active' }] };
+    expect(steps('1. Write the page\n2. Write app.js:\n   - load the tasks\n   - show them\n3. Add "Milk" ✓\n   - [ ] and "Eggs"')).toEqual(['pending: Write the page', 'pending: Write app.js:', 'done: Add "Milk"', 'pending: and "Eggs"']);
+    expect(steps('# Bill', now)).toEqual(['done: Write it', 'active: Try it']);
+    expect(steps('# Bill - Done\n\nEvery feature works.', now)).toEqual(['done: Write it', 'done: Try it']);
+    expect(() => readPlan({ plan: '# Bill' })).toThrow('there are no steps in it');
     expect(readPlan({ plan: 'Read it\nWrite it' }, { goal: 'The page', items: [] })).toMatchObject({ goal: 'The page', items: [{ text: 'Read it' }, { text: 'Write it' }] });
     expect(readPlan({ todos: [{ content: 'Read', status: 'in_progress', priority: 'high' }, { content: 'Write', status: 'completed' }] }).items).toEqual([{ text: 'Read', status: 'active' }, { text: 'Write', status: 'done' }]);
     expect(() => readPlan({ plan: ' ' })).toThrow('items is empty');
@@ -99,6 +113,21 @@ describe('an agent whose model has tools of its own', () => {
     await agent.run(text, (e) => events.push(e));
     return events;
   };
+
+  it('samples the model another way while it builds an app, where the set says so', async () => {
+    const provider = fakeProvider('openai', [{ calls: [{ name: 'guide', input: { topic: 'app' } }] }, { text: 'Read.' }]);
+    await run(agentWith(ajax).agent, 'Hello there.');
+    expect(provider.bodies.map((b) => b.temperature)).toEqual([1, 0.6]);
+    expect(provider.bodies.map((b) => b.top_p)).toEqual([0.95, 0.95]);
+    expect(provider.bodies[1]).not.toHaveProperty('coding');
+    // (a request for an app brings the guide with it)
+    const asked = fakeProvider('openai', [{ text: 'Which?' }]);
+    await run(agentWith(ajax).agent, 'Make a SoftN app that keeps a list.');
+    expect(asked.bodies[0].temperature).toBe(0.6);
+    const own = (sampling: unknown) => parseToolSet({ name: 'x', sampling, tools: [{ name: 'sh', runs: 'sandbox_shell' }] });
+    expect(own({ coding: { temperature: 0.5, top_p: 9 } })).toMatchObject({ sampling: { coding: { temperature: 0.5 } } });
+    expect(own({ coding: { temperature: 9 } })).not.toHaveProperty('sampling');
+  });
 
   it('lists them, runs OAIY\'s in their place, and keeps the model\'s own words in its history', async () => {
     const provider = fakeProvider('openai', [

@@ -156,7 +156,10 @@ Not released yet.
 - The Agent can use the person's own Chrome instead ("My Chrome" in the same place): OAIY's extension in it, which they load themselves and join with a code. It works in a window of its own, asks before each new site and before a press that buys, sends or deletes, and searches with Chrome's search engine. The extension is in `platform/desktop/src-tauri/src/web/extension`, written to OAIY's data folder when it is chosen; `web/chrome.rs` is what it joins. Raise its `version` with every change, or a browser that has it loaded keeps the old one.
 - A model that sees pictures can click a place on a screenshot, and a large pointer shows where, wherever the browser can be seen.
 - The browser is among the few tools every model has in front of it, in a short form. When models had to find it first, Qwen4 35B, asked to use the browser, read the page with `web_fetch` instead and gave a wrong answer.
-- Three tests start a real browser and are left out of the usual run: `cargo test --lib --no-default-features --features web -- --ignored --test-threads 1 a_page_is_used what_a_page_holds the_persons_own`. The last needs Playwright's Chromium: Chrome itself takes an extension only from a person.
+- Pages that scroll in a part of themselves (mail, chat, most web apps) are read and scrolled there, a dialog is listed before the page under it, and a scroll that moves nothing says so. Before, such a page looked as if it ended at the first screen.
+- A tab can be handed to the Agent from the page's own menu (right-click), only while OAIY is connected.
+- Tried in the installed Chrome 159 with an empty profile, never in the owner's own: the extension loads, joins, takes a handed tab, and Ajax did nine jobs of nine in it (the handed page, Wikipedia, GitHub's releases, Hacker News, a to-do page, YouTube, a map, an order form, IANA). Google, Brave and DuckDuckGo may ask an empty profile to prove it is a person; that is left alone.
+- Four tests start a real browser and are left out of the usual run: `cargo test --lib --no-default-features --features web -- --ignored --test-threads 1 a_page_is_used an_app_that what_a_page_holds the_persons_own`. The last needs Playwright's Chromium: Chrome itself takes an extension only from a person.
 
 **A model's own tools** ([docs/TOOL-SETS.md](docs/TOOL-SETS.md))
 - A model trained on other tools than OAIY's is given those, by their own names, and OAIY's tool that does the same runs them. Engines has the choice for each model; an `oaiy-tools.json` beside the weights is read by itself.
@@ -166,11 +169,21 @@ Not released yet.
 
 **Building needs Rust 1.94 or newer now** (`rustup update`; built and tested with 1.101), for the picture, video and speech programs and the avatar plugin. Their tensor library, candle-core 0.11.1, brings the `zip` library past its security advisories. A picture made before and after with the same seed is the same file, byte for byte.
 
+**Ajax and SoftN apps.** Asked for a to-do list, a bill splitter and an expenses list, each app then used by hand or by a script: about half fully worked (16 of 31), in half a minute to two minutes each; the rest looked right and were not. What its runs showed to be OAIY's doing is fixed, for every model:
+- The preview is used as a person uses it: a box with no label is called by the words beside it, a list can be "filled", a button the page has hidden is said to be hidden, and the page hears that a field was entered or left. It never did before: Chrome gives no focus to a frame that nobody has clicked in.
+- A press that changes nothing on the page is said to have changed nothing (a dark-mode button, which changes its looks, is not), and so is a word that is no key. What was typed in and then shows nowhere is mentioned, and what was typed into an app that saves is looked for when it starts again. Before the run ends, the model is asked once about a button that never did anything and an app that forgets: Ajax had been told four times that Delete changed nothing, and wrote "Delete worked".
+- Ajax is sampled at 0.6 while the guide to apps or pages is before it, and at its makers' 1.0 otherwise: `sampling.coding` of a tool set (docs/TOOL-SETS.md).
+- Arguments of `use_tool` written beside the name are taken, and so are actions of `softn_interact` written one inside another. `{"fill": {"key": "amount", …}}` was read as a key of the keyboard; it is the field now.
+- The check says where a fault inside a function is, and warns of `db.all()` without `await`, of one id on two elements, of `dataset.id` read where no element is given one, of ids looked up that no element has (the sandbox names the line, not the id), of an app that reads `localStorage` and never writes it, and of an app still named or headed after its starter (half of them stood in the list of apps as "Trail log"). Tried on the 42 apps Ajax had made and on OAIY's 20 examples: every warning was a real fault.
+- A new app with buttons or fields that the model never used is asked about once, before the run ends. So is an example that was copied and then left.
+- A plan written as text: headings are no steps, what stands under "Done" or has a ✓ is done, and details under a step are part of it. "# Complete … it works with:" over a list is what was finished.
+- The guide for plain JavaScript has a whole small app (a form and a list that is kept) in place of a button that counts. A starter goes straight into the folder named.
+
 **A model that stops at a step it announced** ("Let me put it back:") after some work is asked, once each time, to take it. Before, only a run with a plan, or one that had done nothing yet, was.
 
 **What a program of the Agent's deletes is kept until the request is done**, in `/.oaiy/deleted` of the project, and the model is told so. Asked to run a script with its data file away and put it back, Ajax ran `rm -f` on the file and made up new rows.
 
-**The Engines page** has OAIY's current logo, in the sidebar and as its tab's icon, and no tagline.
+**The Engines page** has OAIY's current logo, in the sidebar and as its tab's icon, and no tagline. The Agent's page has the logo in its top bar too.
 
 **SoftN v0.0.72.** PHP apps keep accented names in the text handed to them. ZIPP, XDB and the runtime packs are the same. The packs are still refused in OAIY: `apps/formlogic-host/src/web.ts:201` still passes `hostKind: 'formlogic'`.
 

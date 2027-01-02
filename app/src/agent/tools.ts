@@ -14,6 +14,8 @@ import { VfsError, normalizePath, parentOf, type Vfs } from '../vfs/vfs';
 import type { FrameReview, ToolCall, ToolResult, ToolSpec, Turn, VideoReview } from './protocol';
 import { appFiles, appLabel, checkProject, describeApp, findApps, formatFindings, guideFor, importSoftn, isWebApp, logicSyntax, resolveApp, softnAppOf } from '../softn/softn';
 import { sqlClock } from '../softn/webHabits';
+import { previewActions } from './previewActions';
+import type { AppUse } from './appUse';
 import { VIEWPORTS, targetLabel, type PageReport, type PreviewAction, type PreviewResult, type PreviewTarget, type ModelView, type Problem, type Shot, type Viewport, type ViewportInfo } from '../preview/preview';
 import { findPages, resolvePage } from '../preview/page';
 import { findModels, isModelPath, resolveModel } from '../preview/model';
@@ -100,7 +102,13 @@ export function readPlan(input: Record<string, unknown>, current: Plan | null = 
   // (a checklist written as text, or under the name other agents' tools give it: a model trained on those)
   if (input.items === undefined) {
     if (Array.isArray(input.todos)) input = { ...input, items: input.todos };
-    else if (typeof input.plan === 'string') input = { goal: undefined, ...input, ...planText(input.plan) };
+    else if (typeof input.plan === 'string') {
+      const written = planText(input.plan);
+      // (a title and some words, with no step: what was finished is, and the list stays as it was)
+      if (!written.items.length && written.words && current?.items.length) return { ...current, items: written.done ? current.items.map((item) => ({ ...item, status: 'done' })) : current.items };
+      if (!written.items.length && written.words) throw new Error('there are no steps in it: write each on a line of its own, e.g. "- [>] Write the page" and "- [ ] Check it". For work with no steps left, leave the plan out');
+      input = { goal: undefined, ...input, items: written.items, ...(written.goal ? { goal: written.goal } : {}) };
+    }
   }
   const hasItems = Array.isArray(input.items) || (typeof input.items === 'string' && input.items.trim() !== '');
   if (!hasItems && input.step !== undefined) return changeStep(input, current);
@@ -121,16 +129,46 @@ export function readPlan(input: Record<string, unknown>, current: Plan | null = 
   return { goal, items };
 }
 
-/** A checklist written as text ("- [x] Read it", "2. Write it", its heading the goal), as update_plan's arguments. */
-function planText(text: string): Record<string, unknown> {
-  const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
-  const step = /^(?:[-*+•]|\d+[.)])\s*(?:\[(.?)\]\s*)?(.+)$/;
-  const steps = lines.flatMap((l) => {
-    const m = step.exec(l);
-    return m ? [{ text: m[2]!, status: !m[1] || m[1] === ' ' ? 'pending' : /[xX✓]/.test(m[1]) ? 'done' : 'active' }] : [];
+/** Whether a heading says that what is under it is finished: "Done", "Steps completed:", "The page - Complete", "# The page complete", not "Complete the page". */
+const saysDone = (heading: string) => /^#.*\b(?:complete|completed|done|finished)[\s).:!✓✔✅]*$/i.test(heading) || /(?:^|[-–—:(]\s*|\bsteps\s+|\ball\s+)(?:done|completed?|finished)(?:\s+and\s+(?:tested|checked|working|verified))?[\s).:!✓✔✅]*$/i.test(heading);
+
+/** Whether a line under such a heading goes on about what is finished: "The app works with:", "## Features", not "## Next" or "Still to test:". */
+const goesOn = (line: string) => /\b(?:complete|completed|done|finished|works?|working|with|has|have|includes?|including|features?|tested|verified|built|made)\b/i.test(line) && !/\b(?:next|remaining|left|to[- ]?do|still|open|pending|not|now|then|must|should|will|need|needs)\b/i.test(line);
+
+/**
+ * A checklist written as text ("- [x] Read it", "2. Write it", its heading the goal). A heading is no step, and what
+ * stands under one that says Done is done: Ajax ends its work with a plan of what it made, and a last one that is only
+ * the title, and was sent back to "# Bill Splitter" as its open step a dozen times. What is set in under a step, with no
+ * mark of its own, says more of that step: its seven steps were counted as ten.
+ */
+function planText(text: string): { items: Array<{ text: string; status: string }>; goal?: string; words: boolean; done: boolean } {
+  const written = text.split('\n').filter((l) => l.trim());
+  const lines = written.map((l) => l.trim());
+  const step = /^(?:[-*+•]|\d+[.)])\s*(?:\[(.?)\]\s*)?([✓✔✅☑]\uFE0F?\s*)?(.+?)(\s*[✓✔✅☑]\uFE0F?)?$/;
+  let under = false;
+  let level = 0;
+  let indent = Infinity;
+  const steps = lines.flatMap((l, i) => {
+    const m = /^#|^-{3,}$/.test(l) ? null : step.exec(l);
+    if (!m && (/^#/.test(l) || /:$/.test(l))) {
+      // (a line that ends in a colon stands below every heading)
+      const at = /^#+/.exec(l)?.[0].length ?? 9;
+      if (saysDone(l)) [under, level] = [true, at];
+      else if (!(under && at > level && goesOn(l))) under = false;
+      indent = Infinity;
+    }
+    if (!m) return [];
+    const marked = m[1] !== undefined && m[1] !== '';
+    const ticked = !!(m[2] || m[4]);
+    const at = /^\s*/.exec(written[i]!)![0].length;
+    if (at > indent && !marked && !ticked) return [];
+    indent = Math.min(indent, at);
+    return [{ text: m[3]!, status: marked ? (m[1] === ' ' ? 'pending' : /[xX✓✔]/.test(m[1]!) ? 'done' : 'active') : ticked || under ? 'done' : 'pending' }];
   });
-  const heading = lines.find((l) => !step.test(l))?.replace(/^#+\s*|:$/g, '');
-  return { items: steps.length ? steps : lines, ...(steps.length && heading ? { goal: heading } : {}) };
+  const headed = lines.some((l) => /^#/.test(l));
+  const goal = lines.find((l) => !step.test(l))?.replace(/^#+\s*|:$/g, '');
+  const items = steps.length || headed ? steps : lines.map((l) => ({ text: l, status: 'pending' }));
+  return { items, ...(steps.length && goal ? { goal } : {}), words: lines.length > 0, done: lines.some((l) => saysDone(l)) };
 }
 
 /** One step of the current plan given a new status or wording. */
@@ -246,6 +284,8 @@ export interface ToolContext {
   webSession?: string;
   /** The last picture of the browser the model was shown: places it clicks are on that one. */
   webSight?: WebSight;
+  /** What came of using the apps and pages in the preview, in this run. */
+  appUse?: AppUse;
 }
 
 /** Put the active default model first while preserving the relative order of the rest. */
@@ -1188,7 +1228,7 @@ export const TOOLS: ToolSpec[] = [
     name: 'softn_examples',
     description:
       'Editable Container v2 starters (vanilla-js, react, vue, react-php with a PHP backend + XDB SQLite, fullstack-sqlite with a JS one), two-agents (an app whose agents are AI models, asked through OAIY) and complete classic SoftN apps. ' +
-      'No arguments: the list. `name`: an app\'s files and manifest. `name` + `file`: read one of its files. `name` + `install_to`: copy the whole app into the project, in a new folder (named after the app) inside install_to (it then shows in the preview; start from it or take parts of it).',
+      'No arguments: the list. `name`: an app\'s files and manifest. `name` + `file`: read one of its files. `name` + `install_to`: copy the whole app into the project, into the new folder named, such as apps/shopping (it then shows in the preview; start from it or take parts of it).',
     parameters: { type: 'object', properties: { name: str, file: str, install_to: str } },
   },
   {
@@ -1722,7 +1762,8 @@ interface ToolOut {
 }
 
 async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<string> {
-  const input = call.input;
+  // (an app's folder is its `app`, which models call its path, as every other tool does)
+  const input = /^(softn_(check|inspect|interact)|sqlite_)/.test(call.name) && call.input.app === undefined && typeof call.input.path === 'string' ? { ...call.input, app: call.input.path } : call.input;
   const vfs = ctx.vfs;
   switch (call.name) {
     case 'list_files': {
@@ -2293,7 +2334,7 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       if (typeof input.install_to === 'string') {
         const installed = await installExample(vfs, name, normalizePath(input.install_to));
         if (installed.root) invalidateReadTree(ctx, installed.root);
-        return `Copied the example into ${appLabel(installed.root)} (${installed.files} files).\n${describeApp(vfs, installed.root)}\nRun softn_check with app "${installed.root}" to see it in the preview.`;
+        return `Copied the example into ${appLabel(installed.root)} (${installed.files} files).\n${describeApp(vfs, installed.root)}\nRun softn_check with app "${installed.root}" to see it in the preview. It is the example "${installed.name}" as it stands: when you make another app of it, change its files in this folder, its name in manifest.json, and its title and sample content with them.`;
       }
       const shown = await describeExample(name, typeof input.file === 'string' && input.file.trim() ? input.file : undefined);
       if (!shown.ok) throw new Error(shown.text);
@@ -2315,10 +2356,11 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       if (!target.ok) throw new Error(target.reason);
       if (!ctx.preview) throw new Error('there is no live preview in this session');
       const app: PreviewTarget = { kind: 'app', root: target.root };
-      const report = call.name === 'softn_inspect' ? await ctx.preview.inspect(app, ctx.signal) : await ctx.preview.act(app, Array.isArray(input.actions) ? (input.actions as PreviewAction[]) : [], ctx.signal);
+      const actions = call.name === 'softn_inspect' ? null : previewActions(input, 'softn_inspect');
+      const report = actions ? await ctx.preview.act(app, actions, ctx.signal) : await ctx.preview.inspect(app, ctx.signal);
       // (text that was meant as a button: in classic SoftN that is most often a handler on a component that takes none)
       if (report.error && !isWebApp(vfs, target.root) && /nothing takes a click there/.test(report.error)) report.error += ' In a SoftN app only some components take @click (Button, Box, Card, …); softn_check names a handler that is ignored.';
-      return pageReport(`App: ${appLabel(target.root)}`, report);
+      return pageReport(`App: ${appLabel(target.root)}`, report, actions && ctx.appUse?.used(appLabel(target.root), actions, report));
     }
     case 'sqlite_list_databases': {
       const target = resolveApp(vfs, input.app);
@@ -2384,8 +2426,9 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
     case 'page_inspect': case 'page_interact': {
       if (!ctx.preview) throw new Error('there is no live preview in this session');
       const page = pageTarget(ctx, input.path, true);
-      const report = call.name === 'page_inspect' ? await ctx.preview.inspect(page, ctx.signal) : await ctx.preview.act(page, Array.isArray(input.actions) ? (input.actions as PreviewAction[]) : [], ctx.signal);
-      return pageReport(`Page: /${page.path}`, report);
+      const actions = call.name === 'page_inspect' ? null : previewActions(input, 'page_inspect');
+      const report = actions ? await ctx.preview.act(page, actions, ctx.signal) : await ctx.preview.inspect(page, ctx.signal);
+      return pageReport(`Page: /${page.path}`, report, actions && ctx.appUse?.used(`/${page.path}`, actions, report));
     }
     case 'preview_viewport': {
       if (!ctx.preview) throw new Error('there is no live preview in this session');
@@ -3376,10 +3419,13 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       return webSearch(input, webContext(ctx));
     case 'browser': {
       const { text, picture, below } = await useBrowser(input, webContext(ctx));
-      if (!picture) return text;
+      if (!picture) {
+        if (ctx.webSight) ctx.webSight.now = false;
+        return text;
+      }
       const view = await viewImage(picture, 'image/jpeg', { maxSize: PICTURE_SIDE, square: true, ...(/\nThe refs drawn on it:/.test(text) ? {} : { ruler: 100 }), label: 'the browser' });
       out.images.push(view.image);
-      ctx.webSight = { width: view.shownWidth, height: view.shownHeight, below };
+      ctx.webSight = { width: view.shownWidth, height: view.shownHeight, below, now: true };
       return text;
     }
     case 'web_fetch': {
@@ -3452,9 +3498,10 @@ function viewportText(info: ViewportInfo): string {
 }
 
 /** An inspect or interact report for the agent (an error when something went wrong). */
-function pageReport(title: string, report: PageReport): string {
+function pageReport(title: string, report: PageReport, note?: string | null): string {
   const lines = [title];
   if (report.done?.length) lines.push(`Done: ${report.done.join('; ')}`);
+  if (note) lines.push(note);
   if (report.error) lines.push(`Could not: ${report.error}`);
   lines.push(formatProblems(report.problems, report.since) || 'Errors: none reported.');
   lines.push('The page now shows:', report.page || '(nothing)');
@@ -3470,6 +3517,28 @@ function pageReport(title: string, report: PageReport): string {
  * getElementById, and checked the app again and again on "Cannot read properties of null (reading 'setAttribute')".
  */
 const ELEMENTS_HINT = 'Hint: the logic looks elements up (document.getElementById, querySelector), which finds the page\'s plain HTML only. What sits inside a SoftN component (<Container>, <Stack>, <Card>, …), a {…} value, #if or #each is drawn by SoftN and is not found: null. Keep what changes in state and bind it in the markup (transform={`rotate(${angle} 110 222)`} on the SVG element), changing the state in the timer or a <Loop>\'s @tick; or put the element in plain HTML outside the components.';
+
+/**
+ * Where a fault is that the sandbox reports at the line its function was called from: it names that line, and not what
+ * is missing. Ajax was told of "undefined is not a function" at `render();`, and rewrote Object.keys.
+ */
+export function insideHint(vfs: Vfs, root: string, errors: string[]): string | null {
+  for (const error of errors) {
+    const at = /(?:^|[\s(])([\w./-]+\.(?:m?[jt]sx?|html?)):(\d+):\d+/.exec(error);
+    if (!at || !/not a function|non-object|of (?:undefined|null)|is (?:undefined|null)|not iterable/.test(error)) continue;
+    const path = `/${root ? `${root}/` : ''}${at[1].replace(/^\.?\//, '')}`;
+    if (!vfs.exists(path)) continue;
+    const lines = vfs.readText(path).split('\n');
+    for (const [, name] of (lines[Number(at[2]) - 1] ?? '').matchAll(/(?<![.\w$])([A-Za-z_$][\w$]*)\s*\(/g)) {
+      const own = lines.findIndex((line) => new RegExp(`\\bfunction\\s*\\*?\\s*${name.replace(/\$/g, '\\$')}\\s*\\(|\\b(?:const|let|var)\\s+${name.replace(/\$/g, '\\$')}\\s*=\\s*(?:async\\b|function\\b|\\(|[\\w$]+\\s*=>)`).test(line));
+      if (own < 0 || own === Number(at[2]) - 1) continue;
+      return `Hint: ${at[1]}:${at[2]} is where ${name}() is called; the fault is inside ${name}(), which begins at line ${own + 1}. ${/not a function/.test(error)
+        ? 'Something is called there that does not exist: a method its value has not got, often because the value is a promise that was not awaited (await db.all(…), await fetch(…), await response.json()).'
+        : 'Something there is null or undefined: often document.getElementById of an id the page does not have, or a value that is not there yet.'}`;
+    }
+  }
+  return null;
+}
 
 /** Whether an app's logic looks elements up the way browser code does. */
 function looksUpElements(vfs: Vfs, root: string): boolean {
@@ -3490,6 +3559,21 @@ async function showsNothing(ctx: ToolContext, root: string): Promise<boolean> {
     if (!report?.ok || report.page.trim() !== PAGE_SHOWS_NOTHING) return false;
   }
   return true;
+}
+
+/** Whether an app that saves shows, now that it has started again, what was typed into it before: a line for the model where it does not. */
+async function forgets(ctx: ToolContext, root: string): Promise<string | null> {
+  const use = ctx.appUse;
+  const at = appLabel(root);
+  if (!ctx.preview || !use?.kept(at).length || !appFiles(ctx.vfs, root).some(([path, data]) => data.byteLength < 300_000 && /\.(?:html?|m?[jt]sx?|vue)$/i.test(path) && /\blocalStorage\b/.test(ctx.vfs.readText(`/${root ? `${root}/` : ''}${path}`)))) return null;
+  const now = async () => (await ctx.preview!.inspect({ kind: 'app', root }, ctx.signal).catch(() => null))?.page;
+  let page = await now();
+  // (one that reads what it saved in its own time is given some)
+  if (page !== undefined && use.kept(at).some((value) => !page!.includes(value))) {
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    page = await now();
+  }
+  return page === undefined ? null : use.startedAgain(at, page);
 }
 
 export async function checkApp(ctx: ToolContext, root: string): Promise<{ ok: boolean; text: string; signature: string }> {
@@ -3518,8 +3602,14 @@ export async function checkApp(ctx: ToolContext, root: string): Promise<{ ok: bo
     // (the frame kept the last version that started: what the page tools see is that one, not the files as they are now)
     // A page that shows nothing has "rendered without errors" too. One that loads something first is given a moment.
     if (result.ok && (await showsNothing(ctx, root))) lines.push('But the page has no text, control or picture on it. Unless it is meant to look like that, look for code that never ran (an event that does not come, an element it did not find) before you say the app works.');
+    if (result.ok && !result.kept) {
+      const forgot = await forgets(ctx, root);
+      if (forgot) lines.push(forgot);
+    }
     if (result.kept) lines.push('The preview still shows the last version that worked, because this one does not start: softn_inspect, softn_interact and preview_screenshot see that older version until the errors above are fixed.');
     if (!result.ok && !isWebApp(ctx.vfs, root) && result.errors.some((e) => /of null|is null|of undefined/.test(e)) && looksUpElements(ctx.vfs, root)) lines.push(ELEMENTS_HINT);
+    const inside = result.ok ? null : insideHint(ctx.vfs, root, result.errors);
+    if (inside) lines.push(inside);
     if (result.warnings?.length) lines.push(`Warnings while it loaded (often a handler or name the logic does not define):\n${[...new Set(result.warnings)].slice(0, 8).map((w) => `- ${w}`).join('\n')}`);
   }
   // The same errors again mean the fixes are not working.

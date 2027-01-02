@@ -789,11 +789,12 @@ fn text_until(job: &Job, image_disk_cache: bool, len: usize) -> usize {
     }
 }
 
-/// The start of a rejected tool call, as the model wrote it, for the error.
-fn call_excerpt(raw: &str) -> String {
+/// A rejected tool call as the model wrote it, for the error: its start, and all of it where only its tool was not among
+/// those listed (`unlisted`), as the Agent runs it then under the name it has it by.
+fn call_excerpt(raw: &str, unlisted: bool) -> String {
     let from = raw.find("<tool_call").unwrap_or(0);
     let call = &raw[from..];
-    let mut end = call.len().min(300);
+    let mut end = call.len().min(if unlisted { 8000 } else { 300 });
     while !call.is_char_boundary(end) { end -= 1; }
     format!("{:?}{}", &call[..end], if end < call.len() { "…" } else { "" })
 }
@@ -2283,7 +2284,7 @@ impl QwenEngine {
             String::new()
         } else {
             stream.push(raw, &job.tools, true)
-                .map_err(|e| format!("tool_contract_error: {e}; no tool from this batch was executed. The model wrote: {}", call_excerpt(raw)))?
+                .map_err(|e| format!("tool_contract_error: {e}; no tool from this batch was executed. The model wrote: {}", call_excerpt(raw, e.starts_with("unknown tool"))))?
         };
         if self.log { eprintln!("  Qwen: {} prompt tokens ({} cached) in {:.2}s; {} generated in {:.2}s (sampling {t_sample:.2}s, text {t_text:.2}s, model {t_model:.2}s){}", job.prompt.len(),start,prefill_secs,generated.len(),decode_clock.elapsed().as_secs_f64(), if drafts_checked > 0 { format!("; {drafts_taken} of {drafts_checked} drafts taken ({checks} checks of {rows_checked} rows {t_check:.2}s, drafting {t_draft:.2}s, undoing {t_undo:.2}s)") } else { String::new() }); }
         #[cfg(feature = "webgpu")]

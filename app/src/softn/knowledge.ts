@@ -271,7 +271,7 @@ export async function searchKnowledge(query: string, guide: string, limit = 10):
 export async function listExamples(): Promise<string> {
   const list = await examples();
   return [
-    'Complete SoftN apps from softn.com\'s catalogue. name "<slug>" lists an app\'s files with its manifest; add file "<path>" to read one; install_to "<folder>" copies the app into the project (to run it in the preview, or start from it).',
+    'Complete SoftN apps from softn.com\'s catalogue. name "<slug>" lists an app\'s files with its manifest; add file "<path>" to read one; install_to "apps/<your app>" copies the app into that new folder (to run it in the preview, or start from it).',
     ...list.map((e) => `- ${e.slug}: ${e.name}: ${e.description} [${e.tags.join(', ')}] (${e.files.length} files)`),
   ].join('\n');
 }
@@ -304,12 +304,15 @@ export async function describeExample(slug: string, file?: string): Promise<{ ok
   };
 }
 
-/** Copy an example into the project; returns the folder. */
+/** Folders that hold apps, by their names: an example goes inside one of these, and is any other new folder itself. */
+const HOLDS_APPS = /^(?:apps?|projects?|examples?|samples?|demos?|src|softn|workspace)$/i;
+
+/** Copy an example into the project: into the folder named, or in a new one inside it where that is there already or holds apps. Returns the folder. */
 export async function installExample(vfs: Vfs, slug: string, parent: string): Promise<{ root: string; files: number; name: string }> {
   const list = await examples();
   const example = list.find((e) => e.slug === slug) ?? list.find((e) => norm(e.slug) === norm(slug) || norm(e.name) === norm(slug));
   if (!example) throw new Error(`There is no example "${slug}". The examples: ${list.map((e) => e.slug).join(', ')}.`);
-  return importSoftn(vfs, Uint8Array.from(atob(example.softn), (c) => c.charCodeAt(0)), `${example.slug}.softn`, parent);
+  return importSoftn(vfs, Uint8Array.from(atob(example.softn), (c) => c.charCodeAt(0)), `${example.slug}.softn`, parent, !HOLDS_APPS.test(parent.split('/').pop() ?? ''));
 }
 
 /** The example apps, for choosing one to start from. */

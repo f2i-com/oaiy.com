@@ -31,7 +31,7 @@ describe('the errors a running app raised', () => {
     const timer: Problem = { level: 'error', message: "[SoftN] A timer callback in the logic failed: TypeError: Cannot read properties of null (reading 'setAttribute') (in step)", at: 1000 };
     const ctx = context(preview([timer], 5000));
     for (const name of ['softn_inspect', 'softn_interact']) {
-      const result = await runTool({ id: '1', name, input: { app: 'apps/cat' } }, ctx);
+      const result = await runTool({ id: '1', name, input: { app: 'apps/cat', actions: [{ wait: 1 }] } }, ctx);
       expect(result.isError, name).toBe(true);
       expect(result.content).toContain("Cannot read properties of null (reading 'setAttribute')");
       expect(result.content).toContain('raised earlier, since the app loaded: still unfixed');

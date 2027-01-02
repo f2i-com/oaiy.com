@@ -214,9 +214,9 @@ fn a_function_tag_behind_a_stray_template_token_is_read_as_the_function() {
 }
 #[test]
 fn rejected_calls_are_quoted_from_their_start() {
-    assert_eq!(call_excerpt("prose <tool_call>\n{\"name\":\"x\"}"), "\"<tool_call>\\n{\\\"name\\\":\\\"x\\\"}\"");
+    assert_eq!(call_excerpt("prose <tool_call>\n{\"name\":\"x\"}", false), "\"<tool_call>\\n{\\\"name\\\":\\\"x\\\"}\"");
     let long = format!("<tool_call>{}", "é".repeat(400));
-    assert!(call_excerpt(&long).ends_with('…'));
+    assert!(call_excerpt(&long, false).ends_with('…') && call_excerpt(&long, true).len() > long.len());
 }
 #[test]
 fn template_keeps_tool_images_and_non_thinking_prefix() {

@@ -47,6 +47,9 @@ So that searching stays quick, it does not ask about a search box or a page's fi
 details, it asks about any button that might send them, so now and then it asks about one that would not have. A page's
 own scripts can read a box as soon as it is filled: do not have the Agent type your details into a site you do not trust.
 
+Many sites scroll in a part of the page, as a mail program or a chat does, or open a dialog over it. The Agent is shown what is in
+view there, scrolls that part, and is told which things are under the dialog. When there is nothing more to scroll to, it is told so.
+
 For what has no words to click, such as a map, a model that sees pictures takes a screenshot and clicks a place on it. Where
 you can see the browser, a large purple pointer shows what it is about to click.
 
@@ -63,8 +66,8 @@ OAIY then says *Connected to Google Chrome*. Now ask: "Search for a tide table f
 tell me what is waiting".
 
 **Where it works.** The Agent opens a window of its own, its tabs in a purple group called OAIY. It cannot see your other tabs. To
-have it use one, open that tab, press the OAIY button and choose *Hand this tab to the Agent*, then ask about it within ten
-minutes. That is a yes to the site the tab shows then, and to no other it goes to.
+have it use one, right-click the page and choose *Hand this tab to OAIY's Agent*, or press the OAIY button and choose *Hand this tab
+to the Agent*. The OAIY button then says *tab*. Ask about it within ten minutes. That is a yes to the site the tab shows then, and to no other it goes to.
 
 Chrome shows a bar saying that OAIY is debugging the browser while the Agent has a tab. **Cancel** there, or *Stop the Agent*
 under the OAIY button, stops it at once.

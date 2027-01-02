@@ -1,5 +1,5 @@
 // OAIY's Agent in this browser. It works in tabs it opened, in a window of its own, and in a tab the person hands it from
-// the toolbar; no other tab is seen or touched, whatever OAIY asks. What it may do on a page is OAIY's to judge (it asks
+// the toolbar or the page's menu (a right click); no other tab is seen or touched, whatever OAIY asks. What it may do on a page is OAIY's to judge (it asks
 // the person there); what it can reach at all is kept here.
 import { PORTS, connect, secretOf } from './link.js';
 
@@ -89,6 +89,7 @@ const own = {
   'Oaiy.adopt': async ({ session }) => {
     const was = handed;
     handed = null;
+    if (was) void show();
     if (!was || tabs.has(was.id) || Date.now() - was.at > HANDED_FOR) return null;
     await attach(was.id, String(session), false);
     return { ...(await take(was.id)), given: was.url };
@@ -137,7 +138,9 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   void show();
 });
 chrome.tabs.onRemoved.addListener((tabId) => {
-  if (handed?.id === tabId) handed = null;
+  if (handed?.id !== tabId) return;
+  handed = null;
+  void show();
 });
 chrome.windows.onRemoved.addListener((id) => {
   if (windowId === id) windowId = null;
@@ -247,8 +250,12 @@ async function set(next, reason = '') {
 
 async function show() {
   const working = tabs.size > 0;
-  await chrome.action.setBadgeBackgroundColor({ color: state === 'on' ? (working ? '#7c3aed' : '#16a34a') : '#64748b' });
-  await chrome.action.setBadgeText({ text: state === 'on' ? (working ? String(tabs.size) : 'on') : '' });
+  const waits = state === 'on' && handed && Date.now() - handed.at <= HANDED_FOR;
+  await chrome.action.setBadgeBackgroundColor({ color: state !== 'on' ? '#64748b' : waits ? '#d97706' : working ? '#7c3aed' : '#16a34a' });
+  await chrome.action.setBadgeText({ text: state !== 'on' ? '' : waits ? 'tab' : working ? String(tabs.size) : 'on' });
+  await chrome.action.setTitle({ title: waits ? 'OAIY: a tab waits for the Agent. Ask it there to look at the tab you handed it' : 'OAIY' });
+  // (in the page's menu only while there is an Agent to hand it to)
+  await chrome.contextMenus.update('hand', { visible: state === 'on' }).catch(() => undefined);
   chrome.runtime.sendMessage({ changed: true }).catch(() => undefined);
 }
 
@@ -257,12 +264,24 @@ setInterval(() => tell('Oaiy.here', {}), 20_000);
 chrome.alarms.create('line', { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener(() => void line());
 chrome.runtime.onStartup.addListener(() => void line());
-chrome.runtime.onInstalled.addListener(() => void line());
+chrome.runtime.onInstalled.addListener(() => {
+  chrome.contextMenus.create({ id: 'hand', title: 'Hand this tab to OAIY\'s Agent', contexts: ['page', 'selection', 'link', 'image'], documentUrlPatterns: ['http://*/*', 'https://*/*'], visible: false }, () => void (chrome.runtime.lastError, show()));
+  void line();
+});
 void line();
 
-// ---- the toolbar's window (popup.js), the only other that may ask
+// ---- the person: the page's menu, and the toolbar's window (popup.js), the only other that may ask
 
 const USABLE = /^(https?:|about:blank)/;
+/** Hand a tab over, as the page it shows now. */
+async function hand(tab) {
+  handed = { id: tab.id, url: tab.url, at: Date.now() };
+  await show();
+  setTimeout(() => void show(), HANDED_FOR + 1000);
+}
+chrome.contextMenus.onClicked.addListener((_, tab) => {
+  if (state === 'on' && tab && USABLE.test(tab.url || '') && !tabs.has(tab.id)) void hand(tab);
+});
 /** What the window shows: how things stand, and the tab in front (or the one just handed over). */
 const shown = async (of) => {
   const { secret, paused } = await settings();
@@ -283,7 +302,10 @@ const popup = {
   hand: async ({ tab: id }) => {
     const tab = await chrome.tabs.get(id).catch(() => null);
     if (!tab || !USABLE.test(tab.url || '') || tabs.has(tab.id)) return { error: 'The Agent cannot use this page.' };
-    handed = handed?.id === tab.id ? null : { id: tab.id, url: tab.url, at: Date.now() };
+    if (handed?.id === tab.id) {
+      handed = null;
+      await show();
+    } else await hand(tab);
     return shown(tab);
   },
   stop: async () => {

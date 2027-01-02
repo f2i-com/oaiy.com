@@ -597,7 +597,7 @@ impl Session {
         self.on(&at, "viewed", json!({})).await?;
         let shot = shot?;
         self.told = Some(at.clone());
-        self.pictured = Some((at, json!({"left": view["left"], "top": view["top"]})));
+        self.pictured = Some((at, json!({"left": view["left"], "top": view["top"], "inner": view["inner"]})));
         let mut answer = json!({"url": state["url"], "title": state["title"], "picture": shot["data"], "mime": "image/jpeg", "above": view["above"], "down": view["down"]});
         if marks {
             answer["lines"] = view["marks"].clone();
@@ -729,7 +729,7 @@ impl Session {
                         if of != at {
                             return Err(CHANGED.into());
                         }
-                        self.on(&at, "spot", json!({"x": x, "y": y, "left": scrolled["left"], "top": scrolled["top"], "theirs": theirs})).await?
+                        self.on(&at, "spot", json!({"x": x, "y": y, "left": scrolled["left"], "top": scrolled["top"], "inner": scrolled["inner"], "theirs": theirs})).await?
                     }
                     None => self.on(&at, "aim", json!({"target": ask.target, "theirs": theirs})).await?,
                 };
@@ -833,9 +833,17 @@ impl Session {
                     "right" => (1, 0),
                     _ => return Err("direction is up, down, left or right".into()),
                 };
-                self.run("scroll", json!({"x": x, "y": y, "by": by})).await?;
+                let went = self.run("scroll", json!({"x": x, "y": y, "by": by, "target": ask.target})).await?;
+                if let Some(e) = failed(&went) {
+                    return Err(e);
+                }
                 self.settle().await;
-                self.look().await
+                let mut look = self.look().await?;
+                if went["moved"] == json!(0) && look["needsApproval"].is_null() {
+                    let way = if ask.direction.is_empty() { "down" } else { ask.direction.as_str() };
+                    look["still"] = json!(way);
+                }
+                Ok(look)
             }
             "back" => {
                 let page = self.page().ok_or(NO_PAGE)?;
@@ -1281,6 +1289,7 @@ mod tests {
                 .route("/forms", page(FORMS))
                 .route("/map", page(MAP))
                 .route("/tricks", page(TRICKS))
+                .route("/mail", page(MAIL))
                 .route("/found", get(|uri: axum::http::Uri| async move { Html(format!("<title>Found</title><h2>Results for {}</h2>", uri.query().unwrap_or(""))) }))
                 .route("/tab", get(|| async { Html("<title>Prices</title><p>Trencher: $120 a day</p>") }))
                 .route("/file", get(|| async { ([(header::CONTENT_TYPE, "application/zip"), (header::CONTENT_DISPOSITION, "attachment; filename=tools.zip")], "zip") }))
@@ -1302,6 +1311,12 @@ mod tests {
 <label>Comment <textarea></textarea></label> <button onclick="document.title='filtered'">Apply filters</button>
 <a href="/tab" onclick="document.title='left';return false">Sign out</a> <a href="http://shop.test/tab">The shop</a> <a href="http://127.0.0.1:PORT/inner">Inner</a>
 <a href="/tab" target=_blank>Prices</a> <a href=/file>The file</a> <a href="/tab" download>Save it</a>"##;
+
+    /// An app as many are: its window held still, a list in it that scrolls, and a question over it.
+    const MAIL: &str = r##"<!doctype html><title>Mail</title><style>body{margin:0;height:100vh;overflow:hidden;display:flex}nav{width:150px}main{flex:1;height:100vh;overflow-y:auto}main div{height:40px}</style>
+<nav><a href="/help">Help</a></nav><main id=list></main><footer style="position:absolute;right:20px;bottom:0"><a href="/help">Help</a></footer>
+<div role=dialog id=over style="position:fixed;left:30%;top:30%;width:300px;height:100px;background:#fff">New here? <button onclick="over.remove()">Not now</button></div>
+<script>for(let i=1;i<=400;i++)list.insertAdjacentHTML('beforeend',`<div>Letter ${i} <button>Open</button></div>`)</script>"##;
 
     /// Buttons whose words are not where they are looked for first, and a page that changes as it is used.
     const TRICKS: &str = r##"<!doctype html><title>Tricks</title>
@@ -1623,6 +1638,41 @@ popin.addEventListener('click',()=>window.open('http://127.0.0.1:PORT/inner-pop'
     }
 
     /// The whole of it on a page of this test's own, in a browser of this computer's.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "starts a browser: cargo test -- --ignored a_page_is_used"]
+    async fn an_app_that_scrolls_in_a_part_of_itself_is_used_as_well_as_a_page_that_does_not() {
+        site();
+        let dir = std::env::temp_dir().join(format!("oaiy-web-app-{}", std::process::id()));
+        let browsers = Browsers::new(dir);
+        let act = |action: &str, more: Value| browsers.act(ask("app", action, more), HIDDEN);
+        let lines = |v: &Value| v["lines"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect::<Vec<_>>().join("\n") + "\n";
+
+        // What lies over it comes first, and is gone once it is answered.
+        let page = act("open", json!({"url": "http://site.test/mail"})).await.unwrap();
+        let text = lines(&page);
+        assert!(text.starts_with("- over the page:") && text.find("Not now") < text.find("Letter 1\n"), "{text}");
+        assert!(page["down"].as_f64().unwrap() > 10_000.0 && page["above"] == 0, "{}", page["down"]);
+        assert!(!lines(&act("click", json!({"target": "Not now"})).await.unwrap()).contains("over the page"));
+
+        // Its list is scrolled where its window cannot be, and what went by is not said again.
+        let on = act("scroll", json!({})).await.unwrap();
+        assert!(!lines(&on).contains("Letter 2\n") && lines(&on).contains("Letter 30\n") && on["above"].as_u64() > Some(10) && on["still"].is_null(), "{on:#}");
+        act("screenshot", json!({})).await.unwrap();
+        act("scroll", json!({"amount": 300})).await.unwrap();
+        assert!(act("click", json!({"x": 0.5, "y": 0.5})).await.unwrap_err().contains("moved since"));
+        let end = act("scroll", json!({"amount": 20_000})).await.unwrap();
+        assert!(lines(&end).contains("Letter 400\n") && end["down"] == 0, "{end:#}");
+        assert_eq!(act("scroll", json!({})).await.unwrap()["still"], "down");
+        let first = act("scroll", json!({"direction": "up", "amount": 20_000, "target": "main"})).await.unwrap();
+        assert!(lines(&first).contains("Letter 1\n") && first["still"].is_null(), "{first:#}");
+
+        // Things of one name are told apart by what is beside them; the same link twice is one.
+        let which = act("click", json!({"target": "Open"})).await.unwrap_err();
+        assert!(which.starts_with("400 things") && which.contains("(in \"Letter 1 Open\")"), "{which}");
+        assert!(act("click", json!({"target": "Help"})).await.unwrap()["url"].as_str().unwrap().ends_with("/help"));
+        act("close", json!({})).await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "starts a browser: cargo test -- --ignored a_page_is_used"]
     async fn a_page_is_used_as_a_person_would_within_what_the_agent_may_do() {

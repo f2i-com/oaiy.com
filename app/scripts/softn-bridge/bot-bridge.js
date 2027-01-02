@@ -311,6 +311,10 @@
     const box = el.tagName === 'INPUT' ? el.closest(COMBOBOX) : null;
     const boxed = box ? clean(box.getAttribute('aria-label')) || named(box) : '';
     if (boxed) return boxed;
+    if (el.type === 'checkbox' || el.type === 'radio') {
+      const words = clean(el.getAttribute('title')) || beside(el);
+      if (words) return words;
+    }
     // A field drawn round its input names the group they are in, not the input (SoftN's `<Field label="Name">`). Where
     // the group holds more than that one control ("Filters" round a search box and its button), or only says its name
     // to a screen reader, what the input says of itself comes first.
@@ -319,6 +323,18 @@
     if (inside.filter((c) => /^(INPUT|TEXTAREA|SELECT)$/.test(c.tagName) || isListbox(c)).length !== 1) return ownName(el);
     const field = named(group);
     return (inside.length === 1 && field) || ownName(el) || field || clean(group.getAttribute('aria-label'));
+  };
+  /** A box to tick that has no label: the words in its row, as a person reads it. (A to-do list whose boxes were all
+   * called "" could not be ticked here, and Ajax rewrote an app that worked.) */
+  const beside = (el) => {
+    for (let row = el.parentElement, up = 0; row && up < 4; row = row.parentElement, up++) {
+      if (row === pageRoot() || row.tagName === 'BODY' || row.querySelectorAll('input[type="checkbox"], input[type="radio"]').length > 1 || row.querySelector('h1, h2, h3')) return '';
+      const copy = row.cloneNode(true);
+      for (const other of copy.querySelectorAll('button, input, select, textarea, [role="button"], script, style')) other.remove();
+      const words = clean(copy.textContent);
+      if (words) return words.length <= 120 ? words : '';
+    }
+    return '';
   };
   /** What an input says of itself, where nothing labels it. */
   const ownName = (el) => clean(el.getAttribute('placeholder') || el.getAttribute('name') || el.getAttribute('title') || '');
@@ -389,9 +405,17 @@
   const describe = () => {
     const lines = [];
     let chars = 0;
+    // (the same line again is counted, not left out: an app that wrote each row's words twice looked right here, and of
+    // two things called the same on a list there was one)
+    let last = '';
+    let times = 1;
     const push = (line) => {
       if (!line || chars > 12_000) return;
-      if (lines[lines.length - 1] === line) return;
+      if (last === line) {
+        lines[lines.length - 1] = `${line}   (×${++times}, one after another)`;
+        return;
+      }
+      [last, times] = [line, 1];
       lines.push(line);
       chars += line.length + 1;
     };
@@ -444,12 +468,21 @@
     if (withClickable) for (const el of rootNode.querySelectorAll('*')) if (!all.includes(el) && clickable(el)) all.push(el);
     return all.filter((el) => !hidden(el));
   };
+  /** The controls a CSS selector names, as who wrote the page's code calls them ("#add", "button[type=submit]"). */
+  const chosen = (target, all) => {
+    if (!/[#.[>:]/.test(target)) return [];
+    try {
+      return [...new Set([...pageRoot().querySelectorAll(target)].map((el) => all.find((c) => c === el) || all.find((c) => c.contains(el))).filter(Boolean))];
+    } catch {
+      return [];
+    }
+  };
   const find = (target, selector, nth = 1, withClickable = false) => {
     const want = clean(target).toLowerCase();
     const all = candidates(selector, withClickable);
     const shownAs = new Map();
     const texts = all.map((el) => {
-      const text = clean(el.tagName === 'INPUT' ? el.value || labelOf(el) : el.textContent || labelOf(el));
+      const text = clean(el.tagName === 'INPUT' ? (!/^(checkbox|radio)$/.test(el.type) && el.value) || labelOf(el) : el.textContent || labelOf(el));
       const label = labelOf(el);
       // (named as the page's description names it: a field by its label, anything else by its text)
       shownAs.set(el, /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || isListbox(el) ? label || text : text || label);
@@ -465,7 +498,11 @@
     const inner = matched.filter((el) => !matched.some((other) => other !== el && el.contains(other)));
     // (a label that belongs to no field takes no click: the control it names does)
     const live = inner.filter((el) => el.tagName !== 'LABEL' || el.control);
-    const list = live.length ? live : inner;
+    const list = live.length ? live : inner.length ? inner : chosen(target, all);
+    // (a box to tick is called by the words beside it: what is called that itself comes first, but for text that can be
+    // typed in, which a click is seldom for)
+    const last = (el) => (/^(checkbox|radio)$/.test(el.type) && !el.labels?.length && !el.getAttribute('aria-label') ? 1 : withClickable && el.isContentEditable ? 2 : 0);
+    list.sort((a, b) => last(a) - last(b));
     const at = Math.max(1, Math.floor(Number(nth)) || 1);
     // (one match and an "nth" past it: that one. A model counts the page's lines or its controls, where nth counts
     // what matches, and was told nothing matched a button that was there)
@@ -476,16 +513,46 @@
       const there = names.map((n) => `"${n.slice(0, 40)}"`).join(', ') || 'nothing';
       // (shown, and not a control: text that looks like a button and has nothing behind it is said to be that)
       const rootNode = pageRoot();
+      // (a control of that name the page has hidden: an app that hides its button too soon was told the word is only text)
+      const away = rootNode && [...rootNode.querySelectorAll('button, input, select, textarea, a[href], [role="button"]')].find((el) => hidden(el) && el.type !== 'hidden' && [el.textContent, el.tagName === 'INPUT' && /^(submit|button|reset)$/.test(el.type) ? el.value : '', labelOf(el)].some((name) => clean(name).toLowerCase() === want));
+      if (away) throw new Error(`"${target}" is there, but the page has hidden it, so a person cannot use it now. What can be used: ${there}.`);
       const shown = withClickable && rootNode && [...rootNode.querySelectorAll('*')].some((el) => el.children.length === 0 && !hidden(el) && clean(el.textContent).toLowerCase().includes(want));
       if (shown) throw new Error(`"${target}" is on the page as text, but nothing takes a click there. What can be clicked: ${there}.`);
       throw new Error(`nothing matches "${target}". On the page: ${there}`);
     }
     return el;
   };
+  /**
+   * Put the focus on a control, or on none. Chrome gives none to a frame no person has clicked in, and tells of it only
+   * in the window that has the keyboard, which is the chat's while the agent works: the page is told here then, and the
+   * control is remembered. (An app that kept a field as it was left did nothing when the agent used it.)
+   */
+  let heldBy = null;
+  const focused = () => {
+    const now = queryRoot().activeElement;
+    return now && now !== document.body ? now : heldBy?.isConnected ? heldBy : null;
+  };
+  const focusOn = (el) => {
+    const was = focused();
+    if (was === el) return;
+    let told = false;
+    const hear = () => { told = true; };
+    const at = el || was;
+    const first = el ? 'focus' : 'blur';
+    at.addEventListener(first, hear, true);
+    if (el) el.focus({ preventScroll: true });
+    else was.blur();
+    at.removeEventListener(first, hear, true);
+    heldBy = told ? null : el;
+    if (told) return;
+    const tell = (on, type, other) => on.dispatchEvent(new FocusEvent(type, { bubbles: type.startsWith('focus') && type !== 'focus', composed: true, relatedTarget: other }));
+    if (was) for (const type of ['blur', 'focusout']) tell(was, type, el);
+    if (el) for (const type of ['focus', 'focusin']) tell(el, type, was);
+  };
   const setValue = (el, value) => {
     const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : el.tagName === 'SELECT' ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
     const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-    el.focus();
+    focusOn(el);
     if (setter) setter.call(el, value);
     else el.value = value;
     el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
@@ -496,9 +563,22 @@
     for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
       const taken = !el.dispatchEvent(new (type.startsWith('pointer') ? PointerEvent : MouseEvent)(type, { bubbles: true, cancelable: true, composed: true }));
       // (the button pressed has the focus from here, unless the page keeps it where it is)
-      if (type === 'mousedown' && !taken) el.closest('input, textarea, select, button, a[href], [tabindex]')?.focus({ preventScroll: true });
+      if (type === 'mousedown' && !taken) {
+        const takes = el.closest('input, textarea, select, button, a[href], [tabindex], [contenteditable="true"]');
+        if (!takes?.matches(':disabled')) focusOn(takes || null);
+      }
     }
     el.click();
+  };
+  /**
+   * A button that is greyed out takes no focus, and the field that had it loses it. Where the page lets go of the button
+   * then, a person's press goes through: so it is given a moment for that first (its scripts answer a little later).
+   */
+  const leaveField = async (el) => {
+    const field = el.matches(':disabled') && focused();
+    if (!field?.matches?.('input, textarea, select, [contenteditable]')) return;
+    focusOn(null);
+    for (let i = 0; i < 6 && el.matches(':disabled'); i++) await new Promise((resolve) => setTimeout(resolve, 25));
   };
   /** Choose in a select the app's components draw: open it, and press the options asked for. */
   const chooseIn = async (el, value) => {
@@ -591,7 +671,19 @@
       if (!send.matches(':disabled')) send.click();
     } else if (its.filter((el) => /^(?:text|search|url|tel|email|password|date|month|week|time|datetime-local|number)$/.test(el.type)).length <= 1) form.requestSubmit?.();
   };
+  /** What a click puts the caret in, and changes nothing else. */
+  const KEEPS_TEXT = 'textarea, select, [contenteditable="true"], input:not([type="checkbox"], [type="radio"], [type="button"], [type="submit"], [type="reset"], [type="image"])';
   const KEY_CODES = { Enter: 13, Escape: 27, Tab: 9, Backspace: 8, Delete: 46, Shift: 16, Control: 17, Alt: 18, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Home: 36, End: 35, PageUp: 33, PageDown: 34 };
+  const OTHER_KEYS = { space: ' ', spacebar: ' ', return: 'Enter', esc: 'Escape', del: 'Delete', ctrl: 'Control', cmd: 'Meta', command: 'Meta', option: 'Alt', left: 'ArrowLeft', up: 'ArrowUp', right: 'ArrowRight', down: 'ArrowDown' };
+  const MORE_KEYS = ['Insert', 'CapsLock', 'Meta', 'ContextMenu', 'Pause', ...Array.from({ length: 12 }, (_, i) => `F${i + 1}`)];
+  /** A key as the browser names it, from what it was called ("enter", "Esc", "KeyW"). A word that is no key is a mistake: "pressed amount" was said, and nothing done. */
+  const keyOf = (said) => {
+    if ([...said].length === 1) return said;
+    const plain = said.toLowerCase().replace(/[\s_-]+/g, '');
+    const key = OTHER_KEYS[plain] ?? [...Object.keys(KEY_CODES), ...MORE_KEYS].find((k) => k.toLowerCase() === plain) ?? /^(?:key([a-z])|digit(\d))$/.exec(plain)?.slice(1).find(Boolean);
+    if (!key) throw new Error(`"${said}" is no key of the keyboard: keys are such as "Enter", "Escape", "ArrowLeft", "Space" or "a". To press a button of the page: {"click": "its words"}; to write in a field: {"fill": "its label", "value": "…"}`);
+    return key;
+  };
   /** The key's place on the keyboard, which games read. */
   const codeOf = (key) => (key === ' ' ? 'Space' : /^[a-z]$/i.test(key) ? `Key${key.toUpperCase()}` : /^\d$/.test(key) ? `Digit${key}` : key);
   const act = async (action) => {
@@ -606,22 +698,40 @@
       el.scrollIntoView?.({ block: 'center' });
       for (let i = 0; i < times; i++) {
         if (i) await moment();
+        await leaveField(el);
         press(el);
       }
       return `clicked ${describeControl(el) || `"${action.click}"`}${again}`;
     }
+    const FIELDS = 'input, textarea, [contenteditable="true"]';
+    const LISTS = `select, ${COMBOBOX}`;
+    /** Whether `target` is not among these controls and is among those: a list "filled", a field "selected" from. */
+    const isOther = (target, these, those) => {
+      try {
+        find(target, these, action.nth);
+        return false;
+      } catch {
+        try {
+          return !!find(target, those, action.nth);
+        } catch {
+          return false;
+        }
+      }
+    };
+    if (typeof action.fill === 'string' && isOther(action.fill, FIELDS, LISTS)) action = { select: action.fill, value: action.value, nth: action.nth };
+    else if (typeof action.select === 'string' && !Array.isArray(action.value) && isOther(action.select, LISTS, FIELDS)) action = { fill: action.select, value: action.value, nth: action.nth };
     if (typeof action.fill === 'string') {
-      const el = find(action.fill, 'input, textarea, [contenteditable="true"]', action.nth);
+      const el = find(action.fill, FIELDS, action.nth);
       lastUsed = el;
       if (el.isContentEditable) {
-        el.focus();
+        focusOn(el);
         el.textContent = String(action.value ?? '');
         el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
       } else setValue(el, String(action.value ?? ''));
       return `filled "${labelOf(el) || action.fill}" with "${action.value ?? ''}"`;
     }
     if (typeof action.select === 'string') {
-      const el = find(action.select, `select, ${COMBOBOX}`, action.nth);
+      const el = find(action.select, LISTS, action.nth);
       lastUsed = el;
       if (el.tagName !== 'SELECT') return chooseIn(el, action.value);
       const optionFor = (value) => {
@@ -633,7 +743,7 @@
       const wanted = Array.isArray(action.value) ? action.value : [action.value];
       if (el.multiple) {
         const chosen = wanted.map(optionFor);
-        el.focus();
+        focusOn(el);
         for (const option of el.options) option.selected = chosen.includes(option);
         el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
         el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
@@ -645,10 +755,13 @@
       return `chose "${clean(option.textContent)}" in "${labelOf(el)}"`;
     }
     if (typeof action.key === 'string') {
-      const key = action.key === 'Space' ? ' ' : action.key;
+      // ("Control+Enter": the key, with those held)
+      const parts = action.key.length > 1 ? action.key.split('+').filter(Boolean) : [action.key];
+      const key = keyOf(parts.pop() ?? '+');
+      const held = parts.map(keyOf);
       // (`keyCode` and `keypress` are old, and much code still asks them for Enter)
       const keyCode = KEY_CODES[key] ?? (/^[a-z0-9 ]$/i.test(key) ? key.toUpperCase().charCodeAt(0) : 0);
-      const init = { key, code: codeOf(key), keyCode, bubbles: true, cancelable: true, composed: true };
+      const init = { key, code: codeOf(key), keyCode, ctrlKey: held.includes('Control'), shiftKey: held.includes('Shift'), altKey: held.includes('Alt'), metaKey: held.includes('Meta'), bubbles: true, cancelable: true, composed: true };
       // `hold`: the key kept down that long (ms) before it is let go, as a game that moves while a key is down reads
       // it: down and up in one instant is no time held, and nothing moves. A call's holds are HOLD_MOST in all: a
       // model that saw a game not do what it wanted asked for 20 s, 60 s, 120 s, a call after another (each 44 s
@@ -929,19 +1042,31 @@
         holdLeft = HOLD_MOST;
         // (a call waits for the backend this long in all, ms: an app may ask it something without end)
         let patience = 8000;
+        // (a press that came to nothing is said to have: a Delete button with nothing behind it was pressed over and over)
+        const pressed = (action) => typeof action.click === 'string' && !lastUsed?.matches?.(KEEPS_TEXT) && !pageRoot()?.querySelector('canvas, softn-scene3d, video, audio');
         for (const action of actions.slice(0, MOST_ACTIONS)) {
           const asked = backend.asked;
           refused = [];
+          // (a press that changes how the page looks, such as its colours, has done something)
+          const now = () => `${describe()}\n${activeShadow()?.innerHTML ?? document.documentElement.outerHTML}`;
+          const before = typeof action.click === 'string' ? now() : '';
+          const came = () => {
+            if (!refused.length && pressed(action) && now() === before) done[done.length - 1] += ', and nothing on the page changed';
+          };
           done.push(await act(action));
           await settle();
           if (refused.length && (action.click || action.key)) done[done.length - 1] += `, but the browser did not send the form. ${[...new Set(refused)].join(' ')}`;
           // (what the page shows of an action follows its backend's answer)
-          if (backend.asked === asked && !backend.waiting.size) continue;
+          if (backend.asked === asked && !backend.waiting.size) {
+            came();
+            continue;
+          }
           const from = performance.now();
           const unanswered = await backendAnswered(patience);
           patience -= performance.now() - from;
           await settle();
           if (unanswered) done[done.length - 1] += `, but the app's backend ${unanswered}: the page is as it was before that`;
+          else came();
         }
         if (actions.length > MOST_ACTIONS) done.push(`the other ${actions.length - MOST_ACTIONS} actions were not run (${MOST_ACTIONS} a call at most; "times" repeats one)`);
         result = { ok: true, done, page: describe() };

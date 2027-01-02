@@ -469,7 +469,8 @@ async function providerRequest<T>(
       const retryAfterMs = parseRetryAfter(resp.headers.get('retry-after'));
       const overloaded = resp.status === 529 || (resp.status === 503 && code !== 'unavailable' && (code === 'busy' || retryAfterMs !== undefined || /overloaded/i.test(raw)));
       if (overloaded) throw new AIProviderError('rate-limited', said, { status: resp.status, retryAfterMs, detail: detail ?? text, code });
-      throw new AIProviderError('http', said, { status: resp.status, detail: detail ?? text, code });
+      // (the tool calls it could not take are quoted after what was wrong, and read from there: agent.ts `quotedCalls`)
+      throw new AIProviderError('http', said, { status: resp.status, detail: (code === 'tool_contract_error' ? providerMessage(raw, 10_000) : detail) ?? text, code });
     }
     touch();
     return await read(resp, controller.signal, touch);
@@ -504,12 +505,12 @@ function providerCode(text: string): string | undefined {
 }
 
 /** The message in a provider's error body, or a short plain body, for showing. */
-function providerMessage(text: string): string | undefined {
+function providerMessage(text: string, most = 240): string | undefined {
   try {
     const body: unknown = JSON.parse(text);
     const error = isRecord(body) ? body.error : undefined;
     const message = isRecord(error) ? error.message : typeof error === 'string' ? error : undefined;
-    if (typeof message === 'string' && message.trim()) return message.trim().slice(0, 240);
+    if (typeof message === 'string' && message.trim()) return message.trim().slice(0, most);
   } catch {
     // Not JSON.
   }

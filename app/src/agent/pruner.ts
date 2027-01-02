@@ -10,6 +10,7 @@
  *     and preserving any spill-path retrieval footer in the tail.
  *   - Strictly preserves assistant tool-call / tool-result pairing (never drops a tool result).
  */
+import { useToolArgs } from './useTool';
 import type { ToolCall, ToolResult, Turn } from './protocol';
 import { codePointLength } from './spill';
 import { normalizePath } from '../vfs/vfs';
@@ -67,7 +68,7 @@ function unwrapUseTool(call: ToolCall): ToolCall {
   if (call.name !== 'use_tool') return call;
   const innerName = typeof call.input.name === 'string' ? call.input.name.trim() : '';
   if (!innerName) return call;
-  const rawArgs = call.input.arguments;
+  const rawArgs = useToolArgs(call.input);
   let innerInput: Record<string, unknown> = {};
   if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
     innerInput = rawArgs as Record<string, unknown>;

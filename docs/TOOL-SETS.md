@@ -30,7 +30,7 @@ Save this as `oaiy-tools.json` in the folder of the model's weights:
 {
   "name": "kite",
   "notes": "Work in small steps. Read a file before you change it.",
-  "sampling": { "temperature": 0.7, "top_p": 0.9 },
+  "sampling": { "temperature": 0.7, "top_p": 0.9, "coding": { "temperature": 0.5 } },
   "others": true,
   "tools": [
     {
@@ -70,7 +70,7 @@ Save this as `oaiy-tools.json` in the folder of the model's weights:
 | --- | --- |
 | `name` | What the set is called. |
 | `notes` | Added to the model's instructions. Optional. |
-| `sampling` | The `temperature` and `top_p` the model is to be asked with. Optional; only servers on your own computers are asked. |
+| `sampling` | The `temperature` and `top_p` the model is to be asked with, and under `coding` what is different while it builds an app or a web page. Optional; only servers on your own computers are asked. |
 | `others` | `false` keeps the model to this list. Otherwise it can also find and run OAIY's other tools (pictures, video, apps, OAIY itself) with `find_tools` and `use_tool`. |
 | `tools[].name`, `description`, `parameters` | What the model sees. `parameters` is a JSON Schema of an object. |
 | `tools[].runs` | The tool of OAIY's that runs it. |

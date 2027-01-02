@@ -2,6 +2,7 @@
  * Tool calls as the chat shows them: in plain words, with an icon, what they
  * worked on, and how long they took.
  */
+import { previewActionsLine } from '../../agent/previewActions';
 import type { ToolCall } from '../../agent/protocol';
 
 /** Each tool in plain words, and its icon. */
@@ -287,7 +288,7 @@ export function summarizeCall(call: ToolCall): string {
     case 'present_file': case 'view_image': case 'file_info': case 'search_file': return s('path');
     case 'softn_import': return s('path');
     case 'softn_check': case 'softn_inspect': return s('app');
-    case 'softn_interact': return Array.isArray(i.actions) ? i.actions.filter((a): a is Record<string, unknown> => !!a && typeof a === 'object').map((a) => Object.entries(a).filter(([k]) => k !== 'nth').map(([k, v]) => (k === 'value' ? `"${v}"` : `${k} ${typeof v === 'string' ? `"${v}"` : v}`)).join(' ')).join(', ') : '';
+    case 'softn_interact': case 'page_interact': return previewActionsLine(i);
     case 'softn_docs': return s('search') ? `search: ${s('search')}` : s('topic') || s('section') || 'map';
     case 'softn_components': return Array.isArray(i.names) ? i.names.join(', ') : s('names');
     case 'softn_examples': return [s('name'), s('file'), s('install_to') && `→ ${s('install_to')}`].filter(Boolean).join(' ') || 'list';

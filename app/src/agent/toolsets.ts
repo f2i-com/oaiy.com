@@ -29,12 +29,14 @@ export interface ToolSetTool extends Mapping {
   cases?: Record<string, Partial<Mapping>>;
 }
 
+type Sampling = { temperature?: number; top_p?: number };
+
 export interface ToolSet {
   name: string;
   /** What the model is told of them, in its instructions. */
   notes?: string;
-  /** How the model is to be sampled, where its server can be asked. */
-  sampling?: { temperature?: number; top_p?: number };
+  /** How the model is to be sampled, where its server can be asked; `coding`: what is otherwise while it builds an app or a page. */
+  sampling?: Sampling & { coding?: Sampling };
   /** Whether it may find and run OAIY's other tools too (find_tools, use_tool): yes unless it says no. */
   others: boolean;
   tools: ToolSetTool[];
@@ -77,13 +79,17 @@ export function parseToolSet(value: unknown): ToolSet | { error: string } {
     }
     tools.push({ name: t.name, description: text(t.description, 2000) || t.name, parameters: { ...parameters, type: 'object' } as ToolSpec['parameters'], ...(own as Mapping), ...(t.cases !== undefined ? { by: t.by as string, cases } : {}) });
   }
-  const sampling = isRecord(value.sampling) ? value.sampling : {};
   const between = (v: unknown, low: number, high: number) => (typeof v === 'number' && v >= low && v <= high ? v : undefined);
-  const [temperature, top_p] = [between(sampling.temperature, 0, 2), between(sampling.top_p, 0, 1)];
+  const sampled = (v: unknown): Sampling => {
+    const [temperature, top_p] = isRecord(v) ? [between(v.temperature, 0, 2), between(v.top_p, 0, 1)] : [];
+    return { ...(temperature !== undefined ? { temperature } : {}), ...(top_p !== undefined ? { top_p } : {}) };
+  };
+  const coding = isRecord(value.sampling) ? sampled(value.sampling.coding) : {};
+  const sampling = { ...sampled(value.sampling), ...(Object.keys(coding).length ? { coding } : {}) };
   return {
     name: text(value.name, 60) || 'its own',
     ...(text(value.notes, 4000) ? { notes: text(value.notes, 4000) } : {}),
-    ...(temperature !== undefined || top_p !== undefined ? { sampling: { ...(temperature !== undefined ? { temperature } : {}), ...(top_p !== undefined ? { top_p } : {}) } } : {}),
+    ...(Object.keys(sampling).length ? { sampling } : {}),
     others: value.others !== false,
     tools,
   };
@@ -135,7 +141,8 @@ const params = (properties: Record<string, unknown>, ...required: string[]) => (
 const AJAX: ToolSet = {
   name: 'ajax',
   others: true,
-  sampling: { temperature: 1, top_p: 0.95 },
+  // (1.0 is what Ajax's makers start it with; 0.6 for web pages is what those of Qwen3.5 9B, which it is made from, say)
+  sampling: { temperature: 1, top_p: 0.95, coding: { temperature: 0.6 } },
   notes:
     'bash and python run in a sandbox on the project\'s files: nothing can be installed there, and python has the standard library\'s common modules only. Files are the project\'s, "/" its root. web_search finds pages and web_fetch reads them; use private_browser only for a page that has to be used or that web_fetch cannot read. Say where facts from the web came from.',
   tools: [

@@ -254,7 +254,7 @@ select.chip:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px
 /* ---------- the top bar: the project, its menu, and the dashboard's pills ---------- */
 .topbar { display: flex; align-items: center; gap: 8px; min-height: 48px; padding: 7px 12px; border-bottom: 1px solid var(--border); background: var(--panel); flex-wrap: nowrap; }
 .brand { display: inline-flex; align-items: center; gap: 6px; font-weight: 720; letter-spacing: 0.14em; font-size: 12.5px; margin-right: 4px; white-space: nowrap; }
-.logo { color: var(--accent-text); font-size: 13px; text-shadow: var(--glow) color-mix(in srgb, var(--accent) 60%, transparent); }
+.logo { width: 20px; height: 20px; border-radius: 5px; }
 .spacer { flex: 1; }
 .project-switch { position: relative; min-width: 0; }
 .menu-toggle { display: inline-grid; place-items: center; width: 32px; height: 32px; padding: 0; border-color: transparent; background: transparent; color: var(--muted); border-radius: var(--r-ctl); anchor-name: --project-menu; }

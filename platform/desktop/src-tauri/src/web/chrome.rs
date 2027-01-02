@@ -371,7 +371,7 @@ mod tests {
         let id: String = sha2::Sha256::digest(&key)[..16].iter().flat_map(|b| [b >> 4, b & 15]).map(|n| (b'a' + n) as char).collect();
         assert_eq!(ORIGIN, format!("chrome-extension://{id}"));
         // It asks for no site's data, and for nothing beyond what is said of it.
-        assert_eq!(manifest["permissions"], json!(["alarms", "debugger", "search", "storage", "tabGroups", "tabs"]));
+        assert_eq!(manifest["permissions"], json!(["alarms", "contextMenus", "debugger", "search", "storage", "tabGroups", "tabs"]));
         assert_eq!(manifest["host_permissions"], json!(["http://127.0.0.1/*"]));
         let link = std::str::from_utf8(FILES[2].1).unwrap();
         assert!(link.contains(&format!("PORTS = {PORTS:?}")));

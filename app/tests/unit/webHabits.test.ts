@@ -1,10 +1,61 @@
 import { describe, expect, it } from 'vitest';
 import { checkProject } from '../../src/softn/softn';
 import { WEB_STARTER_EXAMPLES } from '../../src/softn/knowledge/web-starters.generated';
-import { backendHabits, codeOnly, pageGivesAll, pageHabits, scriptHabits, jsxHabits, sqlClock } from '../../src/softn/webHabits';
+import { backendHabits, codeOnly, missingIds, neverSaved, pageGivesAll, pageHabits, scriptHabits, jsxHabits, sqlClock, unsetData } from '../../src/softn/webHabits';
 import { Vfs } from '../../src/vfs/vfs';
 
 const said = (source: string, vue = false) => scriptHabits(source, vue).map((h) => `${h.line}: ${h.message.split(' ')[0]}`);
+
+describe('the data of an element that is read', () => {
+  const found = (files: Record<string, string>) => unsetData(Object.entries(files), Object.values(files)).map((h) => `${h.path}:${h.line} ${h.message.split(':')[0]}`);
+
+  it('is warned of where nothing in the app gives it', () => {
+    const list = "list.innerHTML = rows.map((r) => `<li><button class=\"del\">Delete</button></li>`).join('');\nlist.onclick = (e) => {\n  remove(e.target.dataset.id, e.target.dataset.rowId);\n  remove(e.target.dataset.id);\n};";
+    expect(found({ 'app.js': list })).toEqual(['app.js:3 dataset.id is read here, and nothing in the app gives an element data-id', 'app.js:3 dataset.rowId is read here, and nothing in the app gives an element data-row-id']);
+    expect(found({ 'index.html': `<ul></ul>\n<script>\n${list}\n</script>` })).toEqual([expect.stringContaining('index.html:5 dataset.id'), expect.stringContaining('index.html:5 dataset.rowId')]);
+  });
+
+  it('is left alone where it is given, or may be', () => {
+    const read = 'go(row.dataset.rowId);';
+    for (const given of ['<li data-row-id="1">', 'li.dataset.rowId = row.id;', "li.setAttribute('data-row-id', row.id);", 'li.dataset.rowId ??= 1;', 'li.dataset[key] = 1;', "h('li', { dataset: { rowId } });", 'Object.assign(li.dataset, row);', '`<li data-${key}="1">`', "li.setAttribute('data-' + key, 1);"]) expect(found({ 'app.js': read, 'rows.js': given }), given).toEqual([]);
+    expect(found({ 'app.js': 'row.dataset.rowId = 1; // row.dataset.other\nsay("row.dataset.third");' })).toEqual([]);
+  });
+});
+
+describe('the ids a script looks up', () => {
+  const found = (files: Record<string, string>) => missingIds(Object.entries(files), Object.values(files)).map((h) => `${h.path}:${h.line} ${/has: ([^.]*)\./.exec(h.message)?.[1]}`);
+
+  it('are named where no element has them', () => {
+    const script = "const app = document.getElementById('app');\nconst total = document.getElementById('total');\nconst send = document.querySelector('#send');\nsend.addEventListener('click', () => { app.textContent = total.value; });";
+    expect(found({ 'index.html': `<div id="app"></div>\n<script>\n${script}\n</script>` })).toEqual(['index.html:4 "total", "send"']);
+    expect(found({ 'index.html': '<div id=app></div>', 'app.js': script })).toEqual(['app.js:2 "total", "send"']);
+  });
+
+  it('are left alone where they are given, may be, or need not be there', () => {
+    const read = "const row = document.getElementById('row-1');\nrow.remove();";
+    for (const given of ['<li id="row-1">', "<li id='row-1'>", '<li id=row-1>', 'el.innerHTML = `<li id="row-${n}">`;', "el.innerHTML = '<li id=\"' + name + '\">';", 'li.id = `row-${n}`;', "li.id = 'row-' + n;", 'li.id = name;', "li.id = 'row-1';", "li.setAttribute('id', 'row-1');", "li.setAttribute('id', name);", 'return <li id={name} />;', "return <li id={'row-1'} />;", "h('li', { id: 'row-1' });", '<li :id="name">', 'say("<li id=\\"row-1\\">")']) expect(found({ 'app.js': read, 'rows.js': given }), given).toEqual([]);
+    expect(found({ 'app.js': read, 'rows.js': '<li id="cell-${n}"><li data-id="row-1">' })).toEqual(['app.js:1 "row-1"']);
+    for (const ready of ["document.getElementById('x')?.remove();", "if (document.getElementById('x')) go();", "const x = document.getElementById('x'); if (x) x.remove();", "const x = document.getElementById('x'); if (!x) return;", "const x = document.getElementById('x'); x?.remove();", "const x = document.getElementById('x') || make();", "// document.getElementById('x')", "document.querySelector('#x .y');", 'document.getElementById(name);']) expect(found({ 'app.js': ready }), ready).toEqual([]);
+  });
+});
+
+describe('what an app keeps', () => {
+  const found = (files: Record<string, string>) => neverSaved(Object.entries(files), Object.values(files)).map((h) => `${h.path}:${h.line} ${h.message.slice(0, 34)}`);
+  const read = "let tasks = JSON.parse(localStorage.getItem('tasks') || '[]');\n";
+
+  it('is missed where it is read and never written, or by a function nobody calls', () => {
+    expect(found({ 'app.js': `\n${read}` })).toEqual(['app.js:2 this reads what localStorage kept,']);
+    expect(found({ 'app.js': `${read}function save() {\n  if (tasks) { localStorage.setItem('tasks', JSON.stringify(tasks)); }\n}` })).toEqual(['app.js:2 save() is never called, and only i']);
+    expect(found({ 'app.js': `${read}const keep = () => {\n  localStorage.tasks = JSON.stringify(tasks);\n};` })).toEqual(['app.js:2 keep() is never called, and only i']);
+  });
+
+  it('is left alone where it is written', () => {
+    for (const write of ["function save() { localStorage.setItem('tasks', '[]'); }\nsave();", "function unused() { go(); }\nlocalStorage.setItem('tasks', '[]');", "localStorage['tasks'] = '[]';", 'const store = localStorage;', "store(localStorage, 'tasks');"]) expect(found({ 'app.js': read + write }), write).toEqual([]);
+    expect(found({ 'app.js': `${read}function save() { localStorage.setItem('tasks', '[]'); }`, 'index.html': '<button onclick="save()">' })).toEqual([]);
+    expect(found({ 'app.js': read, 'keep.js': "export const save = (v) => localStorage.setItem('tasks', v);\nsave(1);" })).toEqual([]);
+    expect(found({ 'app.js': "localStorage.setItem('a', 1);" })).toEqual([]);
+  });
+});
 
 describe('what is code in a script', () => {
   it('blanks comments, strings, templates and regular expressions, each character in its place', () => {
@@ -143,6 +194,20 @@ describe("habits SoftN's web runtime does not have", () => {
     ] as const)
       expect(line(fine, language), fine).toBeNull();
     for (const fine of ["INSERT INTO a (at) VALUES ('2026-12-30');", 'SELECT date(at) FROM a;', '-- the time now']) expect(line(fine), fine).toBeNull();
+  });
+
+  it('says when rows are used before they are there', () => {
+    const from = "import sqlite from 'softn:sqlite';\nconst db = await sqlite.open('app.db');\n";
+    expect(said(`${from}function render() {\n  const rows = db.all('SELECT 1');\n  rows.forEach(draw);\n}`)).toEqual(['4: db.all()']);
+    expect(said(`${from}let one = db.get('SELECT 1');`)).toEqual(['3: db.get()']);
+    for (const fine of ["const rows = await db.all('SELECT 1');", "const p = db.all('SELECT 1');\nconst rows = await p;", "const p = db.all('a'), q = 1;\np.then(draw);", "const a = db.all('a');\nconst b = await Promise.all([a, 2]);", "const all = () => db.all('SELECT 1');", "db.run('DELETE FROM n');"]) expect(said(from + fine), fine).toEqual([]);
+    expect(said("const db = open();\nconst rows = db.all('SELECT 1');")).toEqual([]);
+  });
+
+  it('says when one id is on two elements', () => {
+    expect(pageHabits('<body>\n<label id="total">\n<input name="total" id="total">\n</label></body>')).toEqual([{ line: 3, message: expect.stringMatching(/^the id "total" is on 2 elements \(<label>, <input>\).*the <label>/) }]);
+    expect(pageHabits('<svg><defs><g id="a"/></defs></svg><svg><g id="a"/></svg><template><i id="b"></i></template><i id="b"></i><!-- <i id="c"> --><i id=c></i><script>x = `<i id="c">`</script>')).toEqual([]);
+    pageHabits('<a id="'.repeat(20_000));
   });
 
   it('reads a page: its own scripts and its Vue marks', () => {

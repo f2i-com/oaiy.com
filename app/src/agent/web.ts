@@ -33,6 +33,8 @@ export interface BrowserAnswer {
   down?: number;
   count?: number;
   filled?: string;
+  /** Nothing could be scrolled that way any more. */
+  still?: string;
   notes?: string[];
   picture?: string;
   closed?: boolean;
@@ -72,6 +74,8 @@ export interface WebSight {
   height: number;
   /** The page goes on below it. */
   below?: boolean;
+  /** Nothing else of the browser was shown since: the model is going by what it sees. */
+  now?: boolean;
 }
 /** The square such a picture is on: a place on it is the same number in pixels and in thousandths, whichever a model counts in. */
 export const PICTURE_SIDE = 1000;
@@ -109,7 +113,7 @@ export const BROWSER: ToolSpec = {
   name: 'browser',
   description:
     'Use a real web browser, for a page web_fetch cannot read or that has to be used (written by scripts, a search box, filters, several steps). Each action answers with the page as it is then: its text, and each control with a ref such as e12. ' +
-    'action: open (url); look (the page again); read (all of its text, with its links); find (text); click (target); fill (target, text; submit: true presses Enter after); press (key, such as Enter or Escape); scroll (direction, amount in px); back; wait (for text, up to amount seconds); screenshot; close (when you are done). ' +
+    'action: open (url); look (the page again); read (all of its text, with its links); find (text); click (target); fill (target, text; submit: true presses Enter after); press (key, such as Enter or Escape); scroll (direction; amount in px; target: something in the part of the page to scroll, where it has several); back; wait (for text, up to amount seconds); screenshot; close (when you are done). ' +
     'target is a ref from the latest answer, or the words on the control. For what has neither (a map, a drawing, a game): screenshot, then click with x and y, its place on that picture (0 to 1000 each way). It never fills password, card or file boxes, and saves no downloads. It is signed in nowhere, unless the user chose their own Chrome for it. Sending a form with the user\'s details in it asks them first, and in their Chrome so does each new site, and a press that does something in their name: just do it, they are asked by themselves.',
   parameters: {
     type: 'object',
@@ -284,9 +288,12 @@ function asText(page: FetchedPage, query: string, links: boolean): string {
   return `${head(title, date)}\n\n${text}${cut}`;
 }
 
+/** An address without the quotes or brackets some models put around it. */
+const bare = (url: string) => url.trim().replace(/^(?:"(.*)"|'(.*)'|`(.*)`|<(.*)>)$/, '$1$2$3$4').trim();
+
 export async function webFetch(input: Record<string, unknown>, ctx: WebContext): Promise<string> {
   const given = [input.url, ...(Array.isArray(input.urls) ? input.urls : typeof input.urls === 'string' ? [input.urls] : [])];
-  const urls = [...new Set(given.filter((u): u is string => typeof u === 'string' && !!u.trim()).map((u) => u.trim()))];
+  const urls = [...new Set(given.filter((u): u is string => typeof u === 'string' && !!u.trim()).map(bare))];
   if (!urls.length) throw new Error('give the page to read (url)');
   if (urls.length > 5) throw new Error(`${urls.length} pages at once: give five at most`);
   const query = typeof input.query === 'string' ? squeeze(input.query) : '';
@@ -304,6 +311,8 @@ export async function webFetch(input: Record<string, unknown>, ctx: WebContext):
   return `${each.map((t) => (t.length > room ? `${t.slice(0, room)}\n[… ${(t.length - room).toLocaleString()} more characters: read this page by itself for them]` : t)).join('\n\n---\n\n')}\n\n${UNTRUSTED}`;
 }
 
+const stillAt = (way: string) => `Nothing was scrolled: there is no more ${{ up: 'above', left: 'to the left', right: 'to the right' }[way] ?? 'below'}.`;
+
 /** The page, as an action of the browser left it. */
 function pageText(action: string, a: BrowserAnswer): string {
   const lines = a.lines ?? [];
@@ -317,6 +326,7 @@ function pageText(action: string, a: BrowserAnswer): string {
     ...(a.notes ?? []).map((n) => `[${n}]`),
     a.theirs ? '[This is the user\'s own Chrome: they may be signed in here.]' : '',
     a.filled !== undefined ? `[The box now holds: ${a.filled || '(nothing)'}]` : '',
+    a.still ? `[${stillAt(a.still)}]` : '',
     action === 'find' ? (a.count ? `Found ${a.count === 1 ? 'once' : `${a.count} times`}:\n${lines.join('\n…\n')}` : 'That text is not on the page.') : lines.join('\n') || '(The page shows nothing.)',
     more && `[${more}]`,
     UNTRUSTED,
@@ -348,7 +358,7 @@ export async function useBrowser(input: Record<string, unknown>, ctx: WebContext
   const text = (k: string) => (typeof input[k] === 'string' ? String(input[k]) : typeof input[k] === 'number' ? String(input[k]) : '');
   if (action === 'open') {
     if (!text('url').trim()) throw new Error('give the page to open (url)');
-    const no = refused(ctx.gate, text('url'), 'browser');
+    const no = refused(ctx.gate, bare(text('url')), 'browser');
     if (no) throw new Error(no);
   }
   if (action === 'screenshot' && ctx.images === false) return { text: 'This model does not take pictures: use look or read for what the page says.' };
@@ -362,7 +372,7 @@ export async function useBrowser(input: Record<string, unknown>, ctx: WebContext
       if (!ctx.sight) throw new Error('x and y are a place on a picture of the page: take a screenshot first');
       // (a small model gives a place under the picture for what it knows is further down: it is shown what is there)
       if (ctx.sight.below && x >= 0 && x <= ctx.sight.width && y > ctx.sight.height) {
-        const moved = await useBrowser({ action: 'scroll', direction: 'down' }, ctx);
+        const moved = await useBrowser({ action: 'scroll', direction: 'down' }, { ...ctx, sight: undefined });
         if (moved.no) return moved;
         const now = await useBrowser({ action: 'screenshot' }, ctx);
         return { ...now, text: `Nothing was clicked: that place is below the picture. The page was scrolled down, so look for it in this one. ${now.text}` };
@@ -372,7 +382,7 @@ export async function useBrowser(input: Record<string, unknown>, ctx: WebContext
       spot.y = y / ctx.sight.height;
     } else throw new Error('give what to click: target (a ref, or the words on it), or x and y on the last screenshot');
   }
-  const ask = { session: ctx.session, action, ...spot, ...(input.marks === true || input.marks === 'true' ? { marks: true } : {}), attended: !!ctx.web.approve, url: text('url'), target, text: text('text'), key: text('key'), direction: text('direction'), ...(Number.isFinite(amount) && amount > 0 ? { amount } : {}), submit: input.submit === true || input.submit === 'true' };
+  const ask = { session: ctx.session, action, ...spot, ...(input.marks === true || input.marks === 'true' ? { marks: true } : {}), attended: !!ctx.web.approve, url: bare(text('url')), target, text: text('text'), key: text('key'), direction: text('direction'), ...(Number.isFinite(amount) && amount > 0 ? { amount } : {}), submit: input.submit === true || input.submit === 'true' };
   // (what they said yes to goes with it: where the page has changed since, it is asked about again)
   // (`then` goes on from what was done already, and led somewhere the person has not said yes to)
   const send = (approved?: Approval) => {
@@ -413,10 +423,15 @@ export async function useBrowser(input: Record<string, unknown>, ctx: WebContext
     if (!yes) return { text: 'The user said no, so nothing was sent. Do not try it again, here or another way, unless they ask.' };
     answer = await send(wants);
   }
+  // (a model that goes by the picture goes on by one)
+  if (action === 'scroll' && ctx.sight?.now && ctx.images !== false && !answer.needsApproval) {
+    const seen = await useBrowser({ action: 'screenshot' }, ctx);
+    return { ...seen, text: `${answer.still ? stillAt(answer.still) : `Scrolled ${text('direction') || 'down'}.`} ${seen.text}` };
+  }
   if (answer.closed !== undefined) return { text: answer.closed ? 'The browser is closed.' : 'No page was open.' };
   const notes = (answer.notes ?? []).map((n) => `\n[${n}]`).join('');
   const beyond = [Number(answer.above) > 40 ? 'above' : '', Number(answer.down) > 40 ? 'below' : ''].filter(Boolean).join(' and ');
-  const more = beyond ? ` The page goes on ${beyond}, out of the picture: what you cannot see in it is there, so scroll and take another.` : '';
+  const more = beyond ? ` The page goes on ${beyond}, out of the picture: what you cannot see in it is there, so scroll to it.` : '';
   const marked = input.marks && answer.lines?.length ? `\nThe refs drawn on it:\n${answer.lines.join('\n')}` : '';
   if (answer.picture && ctx.images === false) return { text: `${answer.hit ? `Clicked ${answer.hit}. ` : ''}This model does not take pictures: use look for what the page says now.${notes}` };
   if (answer.picture) return { text: `${answer.hit ? `Clicked ${answer.hit}. ` : ''}A picture of ${answer.title || 'the page'} (${answer.url ?? ''}) as it is in the browser now.${more} To click something on it that has no ref, give its x and y on it, 0 to 1000 each way${marked ? '' : ' (the thin lines and their numbers are there to read them by, and are not the page\'s)'}.${notes}${marked}\n\n${UNTRUSTED}`, below: Number(answer.down) > 40, picture: Uint8Array.from(atob(answer.picture), (c) => c.charCodeAt(0)) };

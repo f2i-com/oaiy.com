@@ -283,7 +283,8 @@ $('move').onclick = async () => {
 
   await check("a Vue template is named, as the starter's Vue shows nothing for it", async () => {
     const made = await tool('softn_examples', { name: 'vue', install_to: 'vue' });
-    const root = made.content.match(/vue\/[\w-]+/)[0];
+    expect(made.content.startsWith('Copied the example into vue/ ('), made.content);
+    const root = 'vue';
     await page.evaluate((path) => window.harness.write(path, "import { createApp } from './vendor/vue.js';\ncreateApp({ template: '<b>From a template</b>' }).mount('#app');\n"), `${root}/app.js`);
     const checked = await tool('softn_check', { app: root });
     expect(checked.content.includes('no template compiler'), checked.content);

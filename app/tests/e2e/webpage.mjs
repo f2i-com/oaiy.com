@@ -190,6 +190,38 @@ await check('the agent uses the page like a person: listeners, on* attributes an
   expect(await frame().evaluate(() => document.getElementById('add').className === 'btn used'), 'the listener did not see its event');
 });
 
+await check('boxes with no label, lists and greyed buttons are used as a person uses them', async () => {
+  await write({ 'list/index.html': `<!doctype html><title>List</title><h1>List</h1><p id="said">nothing yet</p><ul><li><input type="checkbox"><span contenteditable="true">Milk</span><button>Delete</button></li><li><input type="checkbox"><span contenteditable="true">Bread</span><button>Delete</button></li></ul>
+<label>Kind <select id="kind"><option value="">Choose</option><option value="food">Food</option></select></label><label>Name <input id="name"></label><button id="send" disabled>Send</button>
+<script>
+const said = document.getElementById('said'), send = document.getElementById('send');
+document.querySelectorAll('[type=checkbox]').forEach((box) => box.addEventListener('change', () => { said.textContent = 'ticked ' + box.parentElement.querySelector('span').textContent; }));
+document.getElementById('name').addEventListener('blur', () => { send.disabled = false; });
+send.addEventListener('click', () => { said.textContent = 'sent ' + document.getElementById('kind').value + ' ' + document.getElementById('name').value; });
+</script>` });
+  const shown = await tool('page_inspect', { path: 'list/index.html' });
+  expect(shown.content.includes('[ ] checkbox "Milk"') && shown.content.includes('[ ] checkbox "Bread"'), shown.content);
+  const ticked = await tool('page_interact', { path: 'list/index.html', actions: [{ click: 'Bread' }] });
+  expect(!ticked.isError && ticked.content.includes('ticked Bread') && ticked.content.includes('[x] checkbox "Bread"'), ticked.content);
+  // (a list "filled", and a field "selected"; the button is greyed out until the field is left)
+  const sent = await tool('page_interact', { path: 'list/index.html', actions: [{ fill: 'Kind', value: 'food' }, { select: 'Name', value: 'Sam' }, { click: 'Send' }] });
+  expect(!sent.isError && sent.content.includes('sent food Sam'), sent.content);
+  // (a button the page hides is said to be hidden, not to be only text)
+  await write({ 'bill/index.html': '<!doctype html><title>Bill</title><h1>Split a bill</h1><button id="b">Split</button><button>Reset</button><button onclick="document.documentElement.classList.toggle(\'dark\')">Dark</button><script>document.getElementById("b").addEventListener("click", (e) => { e.target.style.display = "none"; });</script>' });
+  const gone = await tool('page_interact', { path: 'bill/index.html', actions: [{ click: 'Split' }, { click: 'Split' }] });
+  expect(gone.isError && gone.content.includes('"Split" is there, but the page has hidden it') && gone.content.includes('"Reset"'), gone.content);
+  // (words that stand there twice are said to)
+  await write({ 'twice/index.html': '<!doctype html><title>Twice</title><ul><li>Milk</li><li>Milk</li><li>Bread</li></ul><p id="p"></p><script>document.getElementById("p").append("12.50", "12.50");</script>' });
+  const twice = (await tool('page_inspect', { path: 'twice/index.html' })).content;
+  expect(twice.includes('Milk   (×2, one after another)\nBread\n12.50   (×2, one after another)'), twice);
+  // (a press with nothing behind it is said to have changed nothing, and a word that is no key is no press)
+  const dead = await tool('page_interact', { path: 'bill/index.html', actions: [{ click: 'Dark' }, { click: 'Reset' }] });
+  expect(!dead.isError && dead.content.includes('clicked [button "Dark"]; clicked [button "Reset"], and nothing on the page changed'), dead.content);
+  expect(![ticked, sent].some((r) => /nothing on the page changed|NOTHING CHANGED/.test(r.content)), ticked.content + sent.content);
+  const word = await tool('page_interact', { path: 'bill/index.html', actions: [{ key: 'amount' }] });
+  expect(word.isError && word.content.includes('"amount" is no key of the keyboard'), word.content);
+});
+
 await check('a select that takes several: every chosen option is said, and a list of options is chosen', async () => {
   await write({ 'order/index.html': '<!doctype html><title>Order</title><h1>Order</h1><label for="t">Toppings</label><select id="t" multiple><option selected>Cheese</option><option>Ham</option><option selected>Olives</option><option>Basil</option></select><label for="s">Size</label><select id="s"><option>Small</option><option selected>Large</option></select>' });
   const shown = await tool('page_inspect', { path: 'order/index.html' });

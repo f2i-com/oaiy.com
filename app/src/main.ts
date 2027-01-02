@@ -2941,7 +2941,7 @@ A project can hold several apps, each in its own folder (any folder whose manife
   }, icon('more')) as HTMLButtonElement;
   const header = h(
     'header.topbar',
-    h('div.brand', h('span.logo', '◆'), h('span.brand-name', ' OAIY')),
+    h('div.brand', h('img.logo', { src: `${import.meta.env.BASE_URL}icon.svg`, alt: '' }), h('span.brand-name', ' OAIY')),
     incognitoChip,
     new ProjectPicker(projectSelect).element,
     menuToggle,

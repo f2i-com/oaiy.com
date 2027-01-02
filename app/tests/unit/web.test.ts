@@ -265,6 +265,29 @@ describe('the web\'s tools', () => {
     expect(await said({})).not.toContain('goes on');
   });
 
+  it('take an address with the quotes a model put around it', async () => {
+    const seen: string[] = [];
+    const ctx = withWeb({ browser: async (a) => { seen.push(String(a.url)); return { url: 'https://a.example/', title: 'A', lines: [] }; } });
+    for (const url of ['"https://a.example/x"', '<https://a.example/x>', ' https://a.example/x ', "'https://a.example/x'"]) await ask(ctx, 'browser', { action: 'open', url });
+    expect(new Set(seen)).toEqual(new Set(['https://a.example/x']));
+  });
+
+  it('say where a page ends, and go on by pictures where the model went by one', async () => {
+    const seen: string[] = [];
+    let still: string | undefined;
+    const ctx = withWeb({ browser: async (a) => { seen.push(String(a.action)); return { url: 'https://a.example/', title: 'Map', lines: ['- text: Words'], ...(a.action === 'screenshot' ? { picture: btoa('x') } : a.action === 'scroll' && still ? { still } : {}) }; } });
+    const run = (sight: object | undefined, direction = '') => useBrowser({ action: 'scroll', direction }, { web: ctx.web!()!, gate: new NetGate(), session: 's', sight } as never);
+    expect((await run(undefined)).picture).toBeUndefined();
+    expect((await run({ width: 1000, height: 750 })).picture).toBeUndefined();
+    expect(seen).toEqual(['scroll', 'scroll']);
+    const on = await run({ width: 1000, height: 750, now: true }, 'up');
+    expect(on.text).toMatch(/^Scrolled up\. A picture of Map/);
+    expect(on.picture).toBeDefined();
+    still = 'down';
+    expect((await run(undefined)).text).toContain('[Nothing was scrolled: there is no more below.]');
+    expect((await run({ width: 1000, height: 750, now: true })).text).toMatch(/^Nothing was scrolled: there is no more below\. A picture/);
+  });
+
   it('scroll to what is below the picture, and click nothing, where a place under it is given', async () => {
     const seen: string[] = [];
     let left = 2;

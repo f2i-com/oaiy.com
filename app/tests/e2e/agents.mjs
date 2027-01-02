@@ -66,12 +66,13 @@ const open = async (root, files) => page.evaluate(async (root, files) => {
   return window.harness.tool('softn_check', { app: root });
 }, root, files);
 let app = '';
+const look = () => page.evaluate((app) => window.harness.tool('softn_inspect', { app }), app);
 const act = (actions) => page.evaluate((actions, app) => window.harness.tool('softn_interact', { actions, app }), actions, app);
 /** What the app shows, once it shows `wanted`. */
 const shown = async (wanted, ms = 25_000) => {
   let text = '';
   for (const until = Date.now() + ms; Date.now() < until;) {
-    text = (await act([])).content;
+    text = (await look()).content;
     const found = wanted.exec(text);
     if (found) return found;
     await new Promise((r) => setTimeout(r, 250));
@@ -121,7 +122,7 @@ try {
     const ask = await oaiy.letIn(code, ['blue']);
     assert.deepEqual([ask.app, ask.from.kind, ask.from.project], [{ id: 'rock-paper-scissors', name: 'Rock Paper Scissors' }, 'preview', 'Harness']);
     await shown(/Finished\./);
-    const text = (await act([])).content;
+    const text = (await look()).content;
     assert.match(text, /Round 5: Red shows \w+, Blue shows \w+\./);
     assert.match(text, /small-local, on this computer/);
     assert.match(text, /big-hosted, from a company/);
