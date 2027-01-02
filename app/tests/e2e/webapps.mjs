@@ -452,6 +452,23 @@ for (const option of list.children) option.addEventListener('click', () => { if 
     expect(trial.wrong?.length === 0 && trial.did[0] === 'put in Kilometres: 60, and pressed "Convert"' && trial.page.includes('[number input "Miles" = "56"] (read-only)'), JSON.stringify(trial));
   });
 
+  await check('of two buttons with one name, the one beside the field that was just filled is clicked', async () => {
+    await app('two', {
+      'index.html': html('<form id="a"><label>Kilometres <input id="km" type="number" required></label><button>Convert</button></form><form id="b"><label>Miles <input id="mi" type="number" required></label><button>Convert</button></form><ul><li><input aria-label="Points"><button class="give">Give</button></li><li><input aria-label="Bonus"><button class="give">Give</button></li></ul><p id="out"></p><script type="module" src="./app.js"></script>'),
+      'app.js': "const say = (t) => { document.getElementById('out').textContent = t; };\nfor (const id of ['a', 'b']) document.getElementById(id).addEventListener('submit', (e) => { e.preventDefault(); say(`form ${id}`); });\ndocument.querySelectorAll('.give').forEach((b, i) => b.addEventListener('click', () => say(`row ${i + 1}`)));",
+    });
+    const use = async (...actions) => (await tool('softn_interact', { app: 'two', actions })).content;
+    let said = await use({ fill: 'Miles', value: '10' }, { click: 'Convert' });
+    expect(said.includes('form b') && !said.includes('did not send'), said);
+    said = await use({ fill: 'Kilometres', value: '10' }, { click: 'Convert' });
+    expect(said.includes('form a'), said);
+    said = await use({ fill: 'Bonus', value: '1' }, { click: 'Give' });
+    expect(said.includes('row 2'), said);
+    // (said which, it is that one)
+    said = await use({ fill: 'Miles', value: '10' }, { click: 'Convert', nth: 1 });
+    expect(said.includes('form a'), said);
+  });
+
   await check('a click by a name that a field and a button share is on the button', async () => {
     await app('guess', {
       'index.html': html('<label for="g">Guess</label> <input id="g" type="number" placeholder="Guess"><button id="go">Guess</button><label>Name <input id="n"></label><p id="said"></p><script type="module" src="./app.js"></script>'),

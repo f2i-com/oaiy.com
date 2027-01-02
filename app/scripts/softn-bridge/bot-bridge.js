@@ -478,7 +478,15 @@
       return [];
     }
   };
-  const find = (target, selector, nth = 1, withClickable = false) => {
+  /** Of controls with one name, those in what is around `el` (its form, its row), looked for outwards: none of them is nearer. */
+  const nearest = (el, list) => {
+    for (let around = el.form ?? el.parentElement; around; around = around.parentElement) {
+      const there = list.filter((one) => around.contains(one));
+      if (there.length) return there;
+    }
+    return list;
+  };
+  const find = (target, selector, nth, withClickable = false, near = null) => {
     const want = clean(target).toLowerCase();
     const all = candidates(selector, withClickable);
     const shownAs = new Map();
@@ -508,6 +516,9 @@
     // typed in, which a click is seldom for)
     const last = (el) => (/^(checkbox|radio)$/.test(el.type) && !el.labels?.length && !el.getAttribute('aria-label') ? 1 : withClickable && el.isContentEditable ? 2 : 0);
     list.sort((a, b) => last(a) - last(b));
+    // ("Miles" filled and "Convert" clicked is the Convert of that form, as a person means it: the first of two was
+    // clicked, the other form's, which then only asked for its own field)
+    if (near?.isConnected && nth === undefined && list.length > 1) list.splice(0, list.length, ...nearest(near, list));
     const at = Math.max(1, Math.floor(Number(nth)) || 1);
     // (one match and an "nth" past it: that one. A model counts the page's lines or its controls, where nth counts
     // what matches, and was told nothing matched a button that was there)
@@ -713,7 +724,7 @@
     const again = times > 1 ? ` ${times} times` : '';
     const moment = () => new Promise((resolve) => setTimeout(resolve, 40));
     if (typeof action.click === 'string') {
-      const el = find(action.click, `${CONTROL}, ${COMBOBOX}, label, [onclick], [tabindex]`, action.nth, true);
+      const el = find(action.click, `${CONTROL}, ${COMBOBOX}, label, [onclick], [tabindex]`, action.nth, true, lastUsed?.matches?.(`${KEEPS_TEXT}, select`) ? lastUsed : null);
       lastUsed = el;
       el.scrollIntoView?.({ block: 'center' });
       for (let i = 0; i < times; i++) {
