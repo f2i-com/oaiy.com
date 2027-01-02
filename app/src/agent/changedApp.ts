@@ -113,3 +113,25 @@ export function wordsGone(was: AppAsItWas, now: AppAsItWas, most = 8): string[] 
   const text = [...now].filter(([path]) => PROGRAM.test(path)).map(([, data]) => words(data).join(' ').replace(/\s+/g, ' ')).join(' ').toLowerCase();
   return [...new Set(shown(was))].filter((w) => !text.includes(w.toLowerCase())).slice(0, most);
 }
+
+/**
+ * The names an app kept things under in localStorage and knows no more, and the one that took their place: what the
+ * person has is still there, and the app no longer finds it. Asked to say Chore in place of Habit, Ajax changed
+ * `KEY = 'habits'` as well, and said that the list was as before.
+ */
+export function keysGone(was: AppAsItWas, now: AppAsItWas): Array<{ key: string; to: string | null }> {
+  const keys = (files: AppAsItWas) => {
+    const texts = [...files].filter(([path]) => PROGRAM.test(path)).map(([, data]) => words(data).join('\n'));
+    const found = new Set<string>();
+    for (const text of texts) {
+      for (const m of text.matchAll(/\blocalStorage\s*\.\s*(?:getItem|setItem)\(\s*(?:(['"`])([^'"`$]+)\1|(?:this\.|[A-Za-z_$][\w$]*\.)?([A-Za-z_$][\w$]*))\s*[,)]/g)) {
+        if (m[2]) found.add(m[2]);
+        else for (const other of texts) for (const made of other.matchAll(new RegExp(`(?<![\\w$])${m[3]!.replace(/\$/g, '\\$')}\\s*[:=]\\s*(['"\`])([^'"\`$]+)\\1`, 'g'))) found.add(made[2]!);
+      }
+    }
+    return { found, all: texts.join('\n') };
+  };
+  const [before, after] = [keys(was), keys(now)];
+  const fresh = [...after.found].filter((key) => !before.found.has(key));
+  return [...before.found].filter((key) => !['\'', '"', '`'].some((q) => after.all.includes(`${q}${key}${q}`))).map((key) => ({ key, to: fresh.length === 1 ? fresh[0]! : null }));
+}

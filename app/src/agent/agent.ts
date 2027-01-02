@@ -38,7 +38,7 @@ import { repairDanglingToolCalls } from './repair';
 import { ASK_USER_TOOL, parseAskUserInput, type AskUserHandler } from './askUser';
 import { useToolArgs } from './useTool';
 import { AppUse } from './appUse';
-import { asItIs, leftBehind, stylesForAll, wordsGone, wordsOf, worksOtherwise, type AppAsItWas } from './changedApp';
+import { asItIs, keysGone, leftBehind, stylesForAll, wordsGone, wordsOf, worksOtherwise, type AppAsItWas } from './changedApp';
 import { tryApp } from './tryApp';
 import {
   EXIT_PLAN_MODE_SPEC,
@@ -804,10 +804,14 @@ const PREVIEW_TOOLS = new Set(['preview_screenshot', 'preview_viewport']);
 
 /** Files that make an app: writing one reads the app guide. */
 const APP_FILE = /(^|\/)(manifest\.json|[^/]+\.(ui|logic|sql|db|sqlite|sqlite3))$/i;
+/** What a change made an app look for under another name, as it is told. */
+const keysLost = (was: AppAsItWas, now: AppAsItWas) => keysGone(was, now).map(({ key, to }) => `The user's list is kept in localStorage under '${key}', and the app no longer reads that${to ? `: it reads '${to}' now` : ''}. What they have is gone from it. Use '${key}' as before: nobody sees that name.`);
+
 /** That a change leaves the rest of an app as it was, and what of it may not have been. */
 const stays = (was: AppAsItWas, now: AppAsItWas) => {
   const gone = wordsGone(was, now);
-  return `This was a change to an app the user has. All that it showed and did before stays, whether the request speaks of it or not: take nothing out of it.\n${gone.length ? `These words were in it before your change, and are nowhere in it now: ${gone.map((w) => `"${w}"`).join(', ')}. Unless the user asked for that, put back what they belonged to.\n` : ''}${left(leftBehind(was, now))}`;
+  const lost = keysLost(was, now).join('\n');
+  return `${lost && `${lost}\n`}This was a change to an app the user has. All that it showed and did before stays, whether the request speaks of it or not: take nothing out of it.\n${gone.length ? `These words were in it before your change, and are nowhere in it now: ${gone.map((w) => `"${w}"`).join(', ')}. Unless the user asked for that, put back what they belonged to.\n` : ''}${left(leftBehind(was, now))}`;
 };
 
 /** A limit in what was asked for ("the hours above 40", "at least 3"): an answer may be right on one side of it only. */
@@ -1892,7 +1896,11 @@ export class Agent {
         if (this.toolContext.signal?.aborted) throw err;
         return 'the preview did not answer';
       });
-      if (typeof trial !== 'string') trial.wrong = trial.wrong.map(faultsOf(vfs, root));
+      if (typeof trial !== 'string') {
+        trial.wrong = trial.wrong.map(faultsOf(vfs, root));
+        const had = this.appsAsTheyWere.get(root);
+        if (had) trial.wrong.push(...keysLost(had, asItIs(vfs, root)));
+      }
       const times = (before?.times ?? 0) + 1;
       this.trials.set(root, typeof trial === 'string' ? null : { times, files, wrong: trial.wrong });
       this.toolContext.appUse?.forget(appLabel(root));

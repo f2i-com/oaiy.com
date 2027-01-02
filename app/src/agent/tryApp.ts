@@ -237,6 +237,17 @@ export async function tryApp(preview: PreviewHost, root: string, saves: boolean,
   return trial;
 }
 
+/** The numbers of a field as one after the other on the page ("06080" of 60 and 80), where they should have been added up. */
+function joined(page: string, empty: string, entries: PreviewAction[][], fields: Field[]): string | null {
+  const shown = newOn(page, empty).split('\n').filter((line) => !isField(line)).join('\n');
+  for (const field of fields.filter((f) => f.kind === 'number')) {
+    const put = (entries as unknown as Array<Array<Record<string, unknown>>>).map((actions) => String(actions.find((a) => a.fill === field.name)?.value ?? ''));
+    const found = put.every(Boolean) && new RegExp(`(?<![\\d.,])0?${put.join('')}(?![\\d])`).exec(shown)?.[0];
+    if (found && put.join('').length > 3) return found;
+  }
+  return null;
+}
+
 /** A value that was not read from where the code looks for it, as a page shows it. */
 const oddOn = (text: string): string | null => {
   for (const line of text.split('\n')) {
@@ -366,6 +377,7 @@ async function useApp(preview: PreviewHost, app: PreviewTarget, saves: boolean, 
     const odd = oddOn(newOn(report.page, empty));
     if (raised) wrong.push(`Pressing ${pressed} raised an error: ${raised}`);
     else if (odd) wrong.push(`After ${pressed} was pressed, the page shows ${odd}: a value is not read from where the code looks for it.`);
+    else if (i && joined(report.page, empty, entries.slice(0, i + 1), form.fields)) wrong.push(`After ${pressed} was pressed, the page shows "${joined(report.page, empty, entries.slice(0, i + 1), form.fields)}": the numbers that were put in are joined as text, not added up. What is read from a field is text: keep Number(field.value), and add up Number(…) of what was saved before.`);
     else if (i === 0 && answers[0] === answerOn(empty, put)) wrong.push(`After ${pressed} was pressed, nothing on the page shows that anything was put in.`);
     // (the days until a date that has gone by may be said the same way for each)
     else if (i === 2 && !form.fields.some((f) => f.kind === 'date') && answers[2] === answers[1] && answers[2] === answers[0]) wrong.push(`The page shows the same for all three that were put in: it stays at what the first one showed.`);

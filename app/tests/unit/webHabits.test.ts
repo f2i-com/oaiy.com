@@ -346,3 +346,30 @@ describe('an id that no element has', () => {
     expect(said([['index.html', html], ['app.js', "import { calculator } from './calculator.js';\ncalculator();"], ['calculator.js', lib]])).toEqual(['calculator.js']);
   });
 });
+
+describe('numbers that are kept as they were typed', () => {
+  const said = (js: string) => scriptHabits(js).filter((h) => /034/.test(h.message)).map((h) => `${h.line}: ${h.message}`);
+  const sum = 'const n = guests.reduce((n, g) => n + g.people, 0);\n';
+  it('are named where they are added up, with what to write', () => {
+    expect(said(`${sum}guests.push({ name: form.elements.name.value, people: form.elements.people.value });`)).toEqual(['1: this adds up "people", which line 2 keeps as the text that was typed: 0 + "3" + "4" is "034", not 7. Keep a number there: people: Number(form.elements.people.value). And add up Number(g.people), for what was saved as text already.']);
+    expect(said(`${sum}const people = document.getElementById('people').value;\nguests.push({ name, people });`)[0]).toContain("people = Number(document.getElementById('people').value)");
+    expect(said("let all = 0;\nfor (const g of guests) all += g.people;\nguests.push({ people: data.get('people') });")[0]).toMatch(/^2: /);
+  });
+  it('and not where one is made of them, nor where words are put together', () => {
+    expect(said(`${sum}guests.push({ people: Number(form.elements.people.value) });`)).toEqual([]);
+    expect(said(`${sum}const people = +field.value;\nguests.push({ people });`)).toEqual([]);
+    expect(said("let all = '';\nfor (const g of guests) all += g.people;\nguests.push({ people: data.get('people') });")).toEqual([]);
+    expect(said(sum)).toEqual([]);
+  });
+});
+
+describe('a script that cannot be read', () => {
+  const at = (js: string) => faultIsAt("This app has stopped — [SoftN init] SyntaxError: expected RParen\n    at app.js:5:1", [['app.js', js]]);
+  const js = "form.addEventListener('submit', (event) => {\n  event.preventDefault(); // :)\n  keep(`${a ? '}' : '{'}`);\n});\ndraw();\n";
+  it('has the bracket named that is open, or one too many', () => {
+    expect(at(js)).toBe('');
+    expect(at(js.replace('});', '}'))).toBe(" (A \")\" is missing: the \"(\" of line 1 (`form.addEventListener('submit', (event) => {`) is never closed. It may belong right after the \"}\" of line 4.)");
+    expect(at(js.replace('});', ');'))).toContain('A "}" is missing: the "{" of line 1');
+    expect(at(`${js}}\n`)).toContain('The "}" in line 6 closes nothing');
+  });
+});

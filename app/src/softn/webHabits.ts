@@ -168,7 +168,7 @@ export function scriptHabits(source: string, runtimeVue = false, given: readonly
     find(/(?<![.\w$])template\s*:\s*["'`]/, (m) =>
       /^\s*</.test(source.slice(m.index + m[0].length, m.index + m[0].length + 200)) ? "this app's Vue has no template compiler: a component with a `template` shows nothing. Return h(…) from setup() instead." : null);
   find(/\b(?:const|let|var)\s*\{[^{}=]*\}\s*=\s*new\s+FormData\(/, () => 'the fields of a FormData cannot be taken out by name like this: each of them is undefined. Write = Object.fromEntries(new FormData(…)).');
-  for (const { line, message } of [...placeInAnother(code, source), ...neverBeaten(code, source)]) if (!out.some((h) => h.message === message)) out.push({ line, message });
+  for (const { line, message } of [...placeInAnother(code, source), ...neverBeaten(code, source), ...joinedNumbers(code, source)]) if (!out.some((h) => h.message === message)) out.push({ line, message });
   // (`const rows = db.all(…)` is a promise: the sandbox then says "undefined is not a function" of rows.forEach, and names neither)
   const handles = /\bfrom\s*["'`]softn:sqlite["'`]/.test(source) ? [...code.matchAll(/([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?[\w$]+\.open\(/g)].map((m) => m[1]) : [];
   for (const db of new Set(handles)) {
@@ -221,6 +221,29 @@ function placeInAnother(code: string, source: string): Habit[] {
     const end = bracketEnd(code, m.index + m[0].length) + 1;
     const w = new RegExp(`^(?:\\s*${order}\\s*\\))?\\s*${walk}`).exec(code.slice(end));
     if (w) say((m[1] ?? m[2])!, 'that list', w[1]!, w[2]!, end + w[0].length);
+  }
+  return out;
+}
+
+/**
+ * A number that is kept as it was typed, and then added up: 0 + "3" + "4" is "034". Ajax saw "023 people", took the
+ * sum for right and the page for wrong, and wrote five lines of console.log until its time was up.
+ */
+function joinedNumbers(code: string, source: string): Habit[] {
+  const out: Habit[] = [];
+  const typed = String.raw`[\w$.()\[\]?!'" ]*(?:\.value|(?<![\w$])[\w$]+\.get\([^()]*\))(?:\s*\.trim\(\))?`;
+  const sums = [...code.matchAll(new RegExp(`\\breduce\\(\\s*\\(\\s*(${NAME})\\s*,\\s*(${NAME})\\s*\\)\\s*=>\\s*\\(?\\s*\\1\\s*\\+\\s*(\\2\\.(${NAME}))\\s*\\)?\\s*,\\s*0\\s*\\)`, 'g'))].map((m) => ({ at: m.index, added: m[3]!, name: m[4]! }));
+  for (const m of code.matchAll(new RegExp(`(?<![\\w$.])(${NAME})\\s*\\+=\\s*(${NAME}\\.(${NAME}))\\s*(?=[;,)}\\n])`, 'g'))) if (new RegExp(`\\b(?:let|var)\\s+(?:[^;\\n]*,\\s*)?${literal(m[1]!)}\\s*=\\s*0\\s*[;,\\n]`).test(code)) sums.push({ at: m.index, added: m[2]!, name: m[3]! });
+  for (const { at, added, name } of sums) {
+    const word = literal(name);
+    if (new RegExp(`(?<![\\w$])${word}\\s*[:=]\\s*(?:\\+|Number\\b|parse(?:Int|Float)\\b|Math\\.)`).test(code)) continue;
+    const direct = new RegExp(`(?<![\\w$.])${word}\\s*:\\s*(${typed})\\s*[,}\\n]`).exec(code);
+    const apart = new RegExp(`\\b(?:const|let|var)\\s+${word}\\s*=\\s*(${typed})\\s*[;,\\n]`).exec(code);
+    const given = direct ?? (apart && new RegExp(`[{,]\\s*${word}\\s*(?:[,}]|:\\s*${word}\\s*[,}])`).test(code) ? apart : null);
+    if (!given) continue;
+    const from = given.index + given[0].indexOf(given[1]!);
+    const value = source.slice(from, from + given[1]!.length);
+    out.push({ line: lineOf(source, at), message: `this adds up "${name}", which line ${lineOf(source, given.index)} keeps as the text that was typed: 0 + "3" + "4" is "034", not 7. Keep a number there: ${direct ? `${name}: Number(${value})` : `${name} = Number(${value})`}. And add up Number(${added}), for what was saved as text already.` });
   }
   return out;
 }
@@ -370,12 +393,44 @@ function setsOnNothing(file: string, line: number, own: Array<[path: string, tex
 }
 
 /**
+ * Which bracket a script that cannot be read leaves open, or shuts twice. The sandbox says "expected RParen" and the
+ * place where it gave up: an edit of Ajax's had left out one "}", and it looked for a hidden character.
+ */
+function openBracket(message: string, own: Array<[path: string, text: string]>): string {
+  const file = /([\w./@-]+\.(?:m?[jt]s|html?)):\d+/.exec(message)?.[1];
+  const scripts = scriptsOf(own).filter(({ path }) => file && (path === file || file.endsWith(`/${path}`)));
+  for (const { text, code, lineAt } of scripts) {
+    const line = (at: number) => `line ${lineAt(at)} (\`${text.slice(text.lastIndexOf('\n', at) + 1).split('\n', 1)[0]!.trim().slice(0, 90)}\`)`;
+    const open: Array<{ at: number; last: number }> = [];
+    for (let i = 0; i < code.length; i++) {
+      const c = code[i]!;
+      if (/[([{]/.test(c)) open.push({ at: i, last: -1 });
+      else if (/[)\]}]/.test(c)) {
+        const begun = open.at(-1);
+        if (!begun) return ` (The "${c}" in line ${lineAt(i)} closes nothing: it is one too many, or what it closed was taken out.)`;
+        const needs = CLOSES[code[begun.at]!]!;
+        if (needs !== c) return ` (A "${needs}" is missing: the "${code[begun.at]}" of ${line(begun.at)} is still open where the "${c}" of line ${lineAt(i)} stands. Put "${needs}" in before that.)`;
+        open.pop();
+        // (the first after which a line begins anew: what follows was not to be inside)
+        const around = open.at(-1);
+        if (around && around.last < 0 && /^\s*(?:\n\s*[\w$]|$)/.test(code.slice(i + 1, i + 200))) around.last = i;
+      }
+    }
+    const begun = open.at(-1);
+    if (begun) return ` (A "${CLOSES[code[begun.at]!]}" is missing: the "${code[begun.at]}" of ${line(begun.at)} is never closed.${begun.last >= 0 && open.length === 1 ? ` It may belong right after the "${code[begun.last]}" of line ${lineAt(begun.last)}.` : ''})`;
+  }
+  return '';
+}
+const CLOSES: Record<string, string> = { '(': ')', '[': ']', '{': '}' };
+
+/**
  * Where a fault was, when the line the sandbox names has nothing of it. A function of one file that fails while another
  * file calls it is told of by the line of the call: of "calculator.js:26 — undefined is not a function (property
  * "slice")", with no slice there, Ajax went over calculator.js for two minutes, and the slice was in app.js. Empty where
  * the line named is the right one, or nothing better is known.
  */
 export function faultIsAt(message: string, own: Array<[path: string, text: string]>): string {
+  if (/\bSyntaxError\b/.test(message)) return openBracket(message, own);
   const m = /([\w./@-]+\.(?:m?[jt]sx?|html?)):(\d+)(?::\d+)?\s*[—–-]+\s*([\s\S]*)/.exec(message);
   if (!m) return '';
   const property = /\(property "([\w$]+)"\)|\b(?:reading|setting) '([\w$]+)'/.exec(m[3]!);

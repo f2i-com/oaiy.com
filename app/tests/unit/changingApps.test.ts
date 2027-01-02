@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { readPlan, runTool } from '../../src/agent/tools';
-import { asItIs, asSavedBefore, leftBehind, stylesForAll, wordsGone, wordsOf, worksOtherwise } from '../../src/agent/changedApp';
+import { asItIs, keysGone, asSavedBefore, leftBehind, stylesForAll, wordsGone, wordsOf, worksOtherwise } from '../../src/agent/changedApp';
 import { NetGate } from '../../src/gate/netgate';
 import { appHolding, appsMade } from '../../src/softn/softn';
 import { Vfs } from '../../src/vfs/vfs';
@@ -141,5 +141,16 @@ describe('the words an app shows no more', () => {
   });
   it('are not those that were moved', () => {
     expect(wordsGone(was, bytes({ 'index.html': '<h1>Pay Calc</h1><button>Calculate</button><p>Gross pay:</p>', 'app.js': "line('Tax amount:'); head.textContent = 'Your pay';" }))).toEqual([]);
+  });
+});
+
+describe('the name an app keeps things under', () => {
+  const app = (js: string) => new Map([['app.js', new TextEncoder().encode(js)]]);
+  const was = app("const KEY = 'habits';\nlet all = JSON.parse(localStorage.getItem(KEY) ?? '[]');\nlocalStorage.setItem('theme', 'dark');");
+  it('is missed where it was changed, and not where it is still there', () => {
+    expect(keysGone(was, was)).toEqual([]);
+    expect(keysGone(was, app("const KEY = 'chores';\nlet all = JSON.parse(localStorage.getItem(KEY) ?? '[]');\nlocalStorage.setItem('theme', 'dark');"))).toEqual([{ key: 'habits', to: 'chores' }]);
+    // (moved to another name by the app itself)
+    expect(keysGone(was, app("const KEY = 'chores';\nlet all = JSON.parse(localStorage.getItem(KEY) ?? localStorage.getItem('habits') ?? '[]');\nlocalStorage.setItem(\"theme\", 'dark');"))).toEqual([]);
   });
 });

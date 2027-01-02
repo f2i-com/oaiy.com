@@ -268,3 +268,16 @@ describe('OAIY using what shows only some of the entries', () => {
     expect((await trial({ search: 'deaf' })).wrong.join()).toContain('typed "Birch" into "Search", and "Maple" is still in the list');
   });
 });
+
+describe('OAIY adding up', () => {
+  it('sees numbers that are joined as text', async () => {
+    const counts = (add: (sum: unknown, n: string) => unknown) => {
+      let rows: string[] = [];
+      const page = () => `[text input "Name" = ""]\n[number input "People" = ""]\n[button "Add"]\n${rows.map((r, i) => `Guest ${i + 1} (${r})`).join('\n')}\n${String(rows.reduce<unknown>(add, 0))} people`;
+      return { forget() { rows = []; }, check: async () => ({ ok: true, errors: [], at: 0 }), inspect: async () => ({ page: page(), problems: [] }),
+        act: async (_: unknown, actions: Array<Record<string, string>>) => { const n = actions.find((a) => a.fill === 'People')?.value; if (n) rows.push(n); return { page: page(), problems: [], done: [] }; } } as unknown as PreviewHost;
+    };
+    expect(((await tryApp(counts((sum, n) => `${String(sum)}${n}`), 'apps/g', false)) as Trial).wrong.join()).toContain('the page shows "06080": the numbers that were put in are joined as text');
+    expect(((await tryApp(counts((sum, n) => Number(sum) + Number(n)), 'apps/g', false)) as Trial).wrong.join()).not.toContain('joined');
+  });
+});
