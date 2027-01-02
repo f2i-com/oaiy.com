@@ -41,7 +41,7 @@ use super::feed::platform_key;
 use super::updater::AutoUpdate;
 
 /// Whether an install on `os` and `arch` (`std::env::consts` spellings) of bundle type `bundle`
-/// (`nsis`, `msi`, `appimage`, `deb`, `rpm`, `app`; None: not installed from a package) can update itself.
+/// (`nsis`, `msi`, `appimage`, `deb`, `rpm`, `pacman`, `app`; None: not installed from a package) can update itself.
 /// `exe` is the program's path, which says on a Mac where the app is (see [`mac_app_problem`]).
 pub fn auto_update_for(os: &str, arch: &str, bundle: Option<&str>, exe: Option<&Path>) -> AutoUpdate {
     let manual = |why: &str| AutoUpdate::No(why.to_string());
@@ -76,6 +76,8 @@ pub fn bundle_name(bundle: Option<tauri::utils::config::BundleType>, exe: Option
         BundleType::AppImage => Some("appimage"),
         BundleType::Deb => Some("deb"),
         BundleType::Rpm => Some("rpm"),
+        // (OAIY makes none; one that is, is a manual download as every other package is)
+        BundleType::Pacman => Some("pacman"),
         BundleType::App | BundleType::Dmg => exe.and_then(app_bundle_of).map(|_| "app"),
     })
 }

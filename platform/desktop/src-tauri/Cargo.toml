@@ -225,8 +225,8 @@ zeroize = "1"
 # turned on, and GTK, to lay the pages over the dashboard (embed.rs). Already in the tree (tauri,
 # wry); named here because a crate cannot `use` an undeclared transitive dependency.
 [target.'cfg(target_os = "linux")'.dependencies]
-webkit2gtk = { version = "2.0", optional = true }
-gtk = { version = "0.18", optional = true }
+webkit2gtk = { version = "3.1", optional = true }
+gtk = { version = "0.19", optional = true }
 
 # Unix (a Mac is what needs it): whether this user may move the installed app, as the updater does before it puts the
 # new one in its place (update::kind, access(2)). Already in the tree (tokio, tauri); named here because a crate
@@ -254,7 +254,7 @@ windows-sys = { version = "0.61", features = [
 # keyboard`). Already in the tree (tauri, wry), and it has to stay the one copy they build: Tauri hands out a
 # webview's controller as this crate's type, so with a second copy `keyboard::join` does not compile. Named here
 # because a crate cannot `use` an undeclared transitive dependency.
-webview2-com = { version = "0.38", optional = true }
+webview2-com = { version = "0.39", optional = true }
 
 # An unoptimised Argon2 at 64 MiB and three passes takes seconds, and the estimate of a password
 # scans dictionaries: the tests that hash and judge would each wait for them. Only these crates are
