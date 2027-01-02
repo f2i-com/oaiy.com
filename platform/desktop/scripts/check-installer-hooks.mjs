@@ -4,7 +4,7 @@
 //
 // Makes a small installer around the hooks, in the order of Tauri's own (hook, files, hook), and runs it over folders
 // whose programs are in use. It touches nothing but a folder of its own under the temporary one: no registry, no
-// shortcuts, no OAIY. It needs makensis, which `tauri build` leaves in %LOCALAPPDATA%\tauri\NSIS, or MAKENSIS=<path>.
+// shortcuts, no OAIY. It needs makensis, which `tauri build` leaves in %LOCALAPPDATA%\tauri, or MAKENSIS=<path>.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,7 +14,12 @@ import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 
 if (process.platform !== 'win32') { console.log('The installer hooks are for Windows: nothing to check here'); process.exit(0); }
-const makensis = process.env.MAKENSIS ?? path.join(process.env.LOCALAPPDATA ?? '', 'tauri', 'NSIS', 'makensis.exe');
+// Tauri 2.13 keeps it in a folder with its version in the name (NSIS-3.13), and before that in NSIS, which stays where it was: the newest is the one that builds the installer.
+const tools = path.join(process.env.LOCALAPPDATA ?? '', 'tauri');
+const nsis = (fs.existsSync(tools) ? fs.readdirSync(tools) : []).filter(name => /^NSIS(-[\d.]+)?$/.test(name) && fs.existsSync(path.join(tools, name, 'makensis.exe')))
+  .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }))[0];
+const makensis = process.env.MAKENSIS ?? path.join(tools, nsis ?? 'NSIS', 'makensis.exe');
+console.log(`makensis: ${makensis}`);
 assert.ok(fs.existsSync(makensis), `no makensis at ${makensis}: run a Tauri build once, or set MAKENSIS`);
 const hooks = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'src-tauri', 'windows', 'hooks.nsh');
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'oaiy-hooks-'));
