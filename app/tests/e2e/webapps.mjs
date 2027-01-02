@@ -399,6 +399,22 @@ for (const option of list.children) option.addEventListener('click', () => { if 
     expect(trial.wrong?.length === 0 && trial.did.length === 3, JSON.stringify(trial));
   });
 
+  await check('a fault in a function that another file calls is told with the place it is in', async () => {
+    await app('called', {
+      'index.html': html('<button id="go">Go</button><p id="said"></p><script type="module" src="./app.js"></script>'),
+      'lib.js': "export const run = (f) => {\n  document.getElementById('said').textContent = [f(1)].join();\n};",
+      'app.js': "import { run } from './lib.js';\ndocument.getElementById('go').onclick = () => run(() => {\n  const kept = { one: 1 };\n  return kept.slice();\n});",
+    });
+    const used = await tool('softn_interact', { app: 'called', actions: [{ click: 'Go' }] });
+    // (when SoftN names app.js:4 itself, the sentence goes, and this with it)
+    expect(used.isError && used.content.includes('lib.js:2:') && used.content.includes('.slice is in app.js:4.'), used.content);
+  });
+
+  await check('an example asked for by the name of the new app is told which name is which', async () => {
+    const asked = await tool('softn_examples', { name: 'owed-list', install_to: 'small/owed-list' });
+    expect(asked.isError && asked.content.includes('{"name":"kept-list","install_to":"small/owed-list"}') && asked.content.includes('There is no example "owed-list"'), asked.content);
+  });
+
   await check('OAIY starts a timer, pauses it and lets it go on', async () => {
     const timer = (pause) => ({
       'index.html': html('<label>Minutes <input id="m" type="number" value="5"></label><output id="clock">05:00</output><button id="start">Start</button><button id="pause">Pause</button><script type="module" src="./app.js"></script>'),

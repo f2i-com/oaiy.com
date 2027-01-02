@@ -13,7 +13,7 @@ import { runInSandbox } from '../sandbox/runner';
 import { VfsError, normalizePath, parentOf, type Vfs } from '../vfs/vfs';
 import type { FrameReview, ToolCall, ToolResult, ToolSpec, Turn, VideoReview } from './protocol';
 import { appFiles, appLabel, checkProject, describeApp, findApps, formatFindings, guideFor, importSoftn, isWebApp, logicSyntax, resolveApp, softnAppOf } from '../softn/softn';
-import { sqlClock } from '../softn/webHabits';
+import { faultIsAt, sqlClock } from '../softn/webHabits';
 import { previewActions } from './previewActions';
 import type { AppUse } from './appUse';
 import { VIEWPORTS, targetLabel, type PageReport, type PreviewAction, type PreviewResult, type PreviewTarget, type ModelView, type Problem, type Shot, type Viewport, type ViewportInfo } from '../preview/preview';
@@ -2363,7 +2363,13 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       const name = typeof input.name === 'string' ? input.name.trim() : '';
       if (!name) return listExamples();
       if (typeof input.install_to === 'string') {
-        const installed = await installExample(vfs, name, normalizePath(input.install_to));
+        const installed = await installExample(vfs, name, normalizePath(input.install_to)).catch((err) => {
+          // (the new app's own name given for the example's: told only which examples there are, Ajax said "kept-list is
+          // what is needed" and made the same call three times more)
+          if (!/^There is no example/.test(String(err?.message))) throw err;
+          const call = (example: string) => JSON.stringify({ name: example, install_to: input.install_to });
+          throw new Error(`${err.message} "name" is the example to copy, and "install_to" the folder of your new app. For a list that is kept, call softn_examples with ${call('kept-list')}; for something that is worked out, with ${call('calculator')}.`);
+        });
         if (installed.root) invalidateReadTree(ctx, installed.root);
         // (a small app says what is to be changed, and shows it: the next step is the change)
         const change = SMALL_APP_FILES[installed.slug];
@@ -2398,7 +2404,8 @@ async function execute(call: ToolCall, ctx: ToolContext, out: ToolOut): Promise<
       const report = actions ? await ctx.preview.act(app, actions, ctx.signal) : await ctx.preview.inspect(app, ctx.signal);
       // (text that was meant as a button: in classic SoftN that is most often a handler on a component that takes none)
       if (report.error && !isWebApp(vfs, target.root) && /nothing takes a click there/.test(report.error)) report.error += ' In a SoftN app only some components take @click (Button, Box, Card, …); softn_check names a handler that is ignored.';
-      return pageReport(`App: ${appLabel(target.root)}`, report, actions && ctx.appUse?.used(appLabel(target.root), actions, report));
+      const at = faultsOf(vfs, target.root);
+      return pageReport(`App: ${appLabel(target.root)}`, { ...report, problems: report.problems.map((p) => (p.level === 'error' ? { ...p, message: at(p.message) } : p)) }, actions && ctx.appUse?.used(appLabel(target.root), actions, report));
     }
     case 'sqlite_list_databases': {
       const target = resolveApp(vfs, input.app);
@@ -3614,6 +3621,15 @@ async function forgets(ctx: ToolContext, root: string): Promise<string | null> {
   return page === undefined ? null : use.startedAgain(at, page);
 }
 
+/** An error of an app, with the place it really happened in where the sandbox names another (webHabits.ts). */
+export function faultsOf(vfs: Vfs, root: string): (message: string) => string {
+  let own: Array<[string, string]> | null = null;
+  return (message) => {
+    own ??= !isWebApp(vfs, root) ? [] : appFiles(vfs, root).filter(([path, data]) => data.byteLength < 300_000 && /\.(?:m?[jt]sx?|html?)$/i.test(path) && !/^(?:server|backend|private)\/|(?:^|\/)(?:vendors?|node_modules)\/|\.min\.m?js$/i.test(path)).map(([path, data]) => [path, new TextDecoder().decode(data)]);
+    return message + faultIsAt(message, own);
+  };
+}
+
 export async function checkApp(ctx: ToolContext, root: string): Promise<{ ok: boolean; text: string; signature: string }> {
   const dbFindings = isWebApp(ctx.vfs, root)
     ? await validateAppDatabases(ctx.vfs, root, ctx.signal).catch((err) => {
@@ -3636,7 +3652,8 @@ export async function checkApp(ctx: ToolContext, root: string): Promise<{ ok: bo
   } else {
     const result = await ctx.preview.check({ kind: 'app', root }, ctx.signal);
     problems.push(...result.errors);
-    lines.push(result.ok ? 'Render: the app loaded and rendered without reported errors (the user sees it in the preview).' : `Render errors:\n${result.errors.map((e) => `- ${e}`).join('\n')}`);
+    const at = faultsOf(ctx.vfs, root);
+    lines.push(result.ok ? 'Render: the app loaded and rendered without reported errors (the user sees it in the preview).' : `Render errors:\n${result.errors.map((e) => `- ${at(e)}`).join('\n')}`);
     // (the frame kept the last version that started: what the page tools see is that one, not the files as they are now)
     // A page that shows nothing has "rendered without errors" too. One that loads something first is given a moment.
     if (result.ok && (await showsNothing(ctx, root))) lines.push('But the page has no text, control or picture on it. Unless it is meant to look like that, look for code that never ran (an event that does not come, an element it did not find) before you say the app works.');

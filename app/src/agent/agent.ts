@@ -14,7 +14,7 @@ import { DEFAULT_COMPACT_AT, budgetFor, contextWindow, formatTokens, outputLimit
 import { normalizePath, type Vfs } from '../vfs/vfs';
 import type { ProviderConfig } from './providers/types';
 import { isLocalLike, isOaiyLike, parseToolArgs, replaysReasoning, sendTurn, type Attachment, type FrameReview, type Reasoning, type Reply, type ToolCall, type ToolResult, type Turn, type Usage, type VideoReview } from './protocol';
-import { EDIT_TOOLS, EDIT_TOOLS_WINDOW, IMAGE_EDIT_TOOLS, MAIN_AGENT_ONLY, SENT_CODE_FILE, TOOLS, VIDEO_EDIT_TOOLS, checkApp, forgetDeleted, mediaDefaultsNote, mediaTools, planChanges, readPlan, readTasks, runTool, settlePlan, type Plan, type PreviewHost, type ReadSpanRecord, type ToolContext } from './tools';
+import { EDIT_TOOLS, EDIT_TOOLS_WINDOW, IMAGE_EDIT_TOOLS, MAIN_AGENT_ONLY, SENT_CODE_FILE, TOOLS, VIDEO_EDIT_TOOLS, checkApp, faultsOf, forgetDeleted, mediaDefaultsNote, mediaTools, planChanges, readPlan, readTasks, runTool, settlePlan, type Plan, type PreviewHost, type ReadSpanRecord, type ToolContext } from './tools';
 import { readProjectVoices } from './voices';
 import { DEFAULT_VIDEO_REVIEW_FRAMES, MAX_REDOS, MAX_REVIEW_FAILURES, MAX_VIDEO_REDOS, checklist, contentHash, countProblems, type PersonCount, type VideoCheck, readReviews, reviewOf, scriptExcerpt, storyFolder, videoChecklist, videoVerdictProblems, writeReviews } from './review';
 import { findProjectFiles, isStoryboardConceptImage, readVideoProject, recordSceneCheck } from '../media/project';
@@ -1862,6 +1862,7 @@ export class Agent {
         if (this.toolContext.signal?.aborted) throw err;
         return 'the preview did not answer';
       });
+      if (typeof trial !== 'string') trial.wrong = trial.wrong.map(faultsOf(vfs, root));
       const times = (before?.times ?? 0) + 1;
       this.trials.set(root, typeof trial === 'string' ? null : { times, files, wrong: trial.wrong });
       this.toolContext.appUse?.forget(appLabel(root));

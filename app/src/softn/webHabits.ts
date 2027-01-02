@@ -267,6 +267,28 @@ export function neverSaved(own: Array<[path: string, text: string]>, all: string
   return never ? [{ path: never.path, line: never.line, message: `${never.name}() is never called, and only it keeps anything in localStorage: the app starts empty each time. Call it after every change.` }] : [];
 }
 
+/**
+ * Where a fault was, when the line the sandbox names has nothing of it. A function of one file that fails while another
+ * file calls it is told of by the line of the call: of "calculator.js:26 — undefined is not a function (property
+ * "slice")", with no slice there, Ajax went over calculator.js for two minutes, and the slice was in app.js. Empty where
+ * the line named is the right one, or nothing better is known.
+ */
+export function faultIsAt(message: string, own: Array<[path: string, text: string]>): string {
+  const m = /([\w./@-]+\.(?:m?[jt]sx?|html?)):(\d+)(?::\d+)?\s*[—–-]+\s*([\s\S]*)/.exec(message);
+  if (!m) return '';
+  const property = /\(property "([\w$]+)"\)|\b(?:reading|setting) '([\w$]+)'/.exec(m[3]!);
+  const name = property?.[1] ?? property?.[2] ?? /^([\w$]+) is not (?:defined|a function)/.exec(m[3]!)?.[1];
+  if (!name) return '';
+  const word = name.replace(/\$/g, '\\$');
+  const is = new RegExp(property ? `\\.\\s*${word}(?![\\w$])` : `(?<![\\w$.])${word}(?![\\w$])`, 'g');
+  const named = own.find(([path]) => path === m[1] || m[1]!.endsWith(`/${path}`));
+  // (a statement of several lines is named by its first)
+  if (!named || named[1].split('\n').slice(Number(m[2]) - 1, Number(m[2]) + 3).some((line) => line.search(is) >= 0)) return '';
+  const places = scriptsOf(own).flatMap(({ path, code, lineAt }) => [...code.matchAll(is)].map((found) => `${path}:${lineAt(found.index)}`));
+  const at = [...new Set(places.length > 4 ? places.map((p) => p.replace(/:\d+$/, '')) : places)];
+  return at.length && at.length <= 4 ? ` (That line has no ${property ? '.' : ''}${name}: it calls the code where this happened. ${property ? '.' : ''}${name} is in ${at.join(', ')}.)` : '';
+}
+
 /** What a browser has under these names already: a call of one is not of what a file of the app gives. */
 const WINDOWS_OWN = new Set(['alert', 'atob', 'blur', 'btoa', 'close', 'confirm', 'fetch', 'find', 'focus', 'getSelection', 'moveBy', 'moveTo', 'open', 'print', 'prompt', 'scroll', 'scrollBy', 'scrollTo', 'stop', 'structuredClone', 'require']);
 

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { checkProject } from '../../src/softn/softn';
 import { WEB_STARTER_EXAMPLES } from '../../src/softn/knowledge/web-starters.generated';
-import { backendHabits, codeOnly, missingIds, neverSaved, notImported, pageGivesAll, pageHabits, scriptHabits, jsxHabits, sqlClock, unsetData } from '../../src/softn/webHabits';
+import { backendHabits, codeOnly, faultIsAt, missingIds, neverSaved, notImported, pageGivesAll, pageHabits, scriptHabits, jsxHabits, sqlClock, unsetData } from '../../src/softn/webHabits';
 import { Vfs } from '../../src/vfs/vfs';
 
 const said = (source: string, vue = false) => scriptHabits(source, vue).map((h) => `${h.line}: ${h.message.split(' ')[0]}`);
@@ -225,6 +225,15 @@ describe("habits SoftN's web runtime does not have", () => {
     ]) expect(said(fine), fine).toEqual([]);
     expect(said('sum(1);', 'app.js', ['tools.js', 'window.sum = (a) => a;'])).toEqual([]);
     expect(notImported([['a.js', 'export const { one } = x;'], ['b.js', "import { two } from './a.js'; one(1);"]])).toEqual([]);
+  });
+
+  it('says where a fault is when the line named is only that of the call', () => {
+    const own: Array<[string, string]> = [['lib.js', 'export const run = (f) => {\n  show([f(1)]);\n};'], ['app.js', "import { run } from './lib.js';\n// e.slice()\nrun(() => {\n  const e = {};\n  return e.slice();\n});\nrun(() => nothere(1));"], ['index.html', '<p>slice</p>']];
+    expect(faultIsAt('[SoftN event] lib.js:2:9 — undefined is not a function (property "slice")', own)).toBe(' (That line has no .slice: it calls the code where this happened. .slice is in app.js:5.)');
+    expect(faultIsAt("lib.js:2:9 — Cannot read properties of null (reading 'slice') (in <anonymous>)", own)).toContain('.slice is in app.js:5.');
+    expect(faultIsAt('lib.js:2:9 — nothere is not defined (in <anonymous>)', own)).toBe(' (That line has no nothere: it calls the code where this happened. nothere is in app.js:7.)');
+    // the right line, a statement that goes on below it, what is nowhere, another file, and words with no place
+    for (const fine of ['app.js:5:10 — undefined is not a function (property "slice")', 'app.js:3:1 — undefined is not a function (property "slice")', 'lib.js:2:9 — x is not defined', 'other.js:2:9 — nothere is not defined', 'nothere is not defined', 'app.js:5:1 — Failed to fetch']) expect(faultIsAt(fine, own), fine).toBe('');
   });
 
   it('reads a page: its own scripts and its Vue marks', () => {
