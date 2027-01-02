@@ -145,7 +145,7 @@ After those runs only documents changed: this file and one paragraph of `docs/AG
 
 ## Update of 2 January 2027
 
-Not released yet.
+Released in OAIY 0.1.41, with Aokie 0.0.14 offered.
 
 **The Agent looks things up** ([docs/WEB.md](docs/WEB.md))
 - `web_search` searches with DuckDuckGo, Brave Search (the owner's key) or the owner's SearXNG. Where DuckDuckGo wants a person to answer a check, Wikipedia is searched instead and the Agent is told so. On this computer that check came at once, so Brave or SearXNG is worth setting up.

@@ -109,10 +109,10 @@ describe('the Plugins page', () => {
     const buttons = host.querySelectorAll('button');
     buttons[0].click();
     expect(m.external).toHaveBeenCalledWith(
-      'https://github.com/f2i-com/aokie.com/releases/download/v0.0.13-managed-beta/aokie-plugin-' + name + '-v0.0.13-managed-beta.zip',
+      'https://github.com/f2i-com/aokie.com/releases/download/v0.0.14-managed-beta/aokie-plugin-' + name + '-v0.0.14-managed-beta.zip',
     );
     buttons[1].click();
-    expect(m.external).toHaveBeenLastCalledWith('https://github.com/f2i-com/aokie.com/releases/tag/v0.0.13-managed-beta');
+    expect(m.external).toHaveBeenLastCalledWith('https://github.com/f2i-com/aokie.com/releases/tag/v0.0.14-managed-beta');
   });
 
   it('puts a copy found on this computer in the install box with one press', async () => {
