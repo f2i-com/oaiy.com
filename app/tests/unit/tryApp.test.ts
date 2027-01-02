@@ -132,6 +132,13 @@ describe('OAIY using an app its maker calls done', () => {
     expect(await tryApp(game('\nHigher\n[button "Guess"]'), 'apps/a', true)).toMatchObject({ wrong: [] });
   });
 
+  it('sees a value that the page shows as undefined', async () => {
+    let n = 0;
+    const weights = { forget() {}, check: async () => { n = 0; return { ok: true, errors: [], at: 0 }; }, inspect: async () => ({ page: '[number input "Kilos" = ""]\n[button "Add"]', problems: [] }),
+      act: async () => ({ page: `[number input "Kilos" = ""]\n[button "Add"]\nEntry ${++n}: undefined kg`, problems: [], done: [] }) } as unknown as PreviewHost;
+    expect(await tryApp(weights, 'apps/w', true)).toMatchObject({ did: ['put in Kilos: 60, and pressed "Add"'], wrong: ['After "Add" was pressed, the page shows "undefined" in "Entry 1: undefined kg": a value is not read from where the code looks for it.'] });
+  });
+
   it('puts a name in once more, with another number, where there is one name and a number', async () => {
     const trial = (await tried()) as Trial;
     expect(trial.twice).toMatchObject({ what: 'Name: Cedar, Distance: 60' });

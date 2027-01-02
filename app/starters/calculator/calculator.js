@@ -14,8 +14,9 @@ export const daysBetween = (from, to) => Math.round((Date.parse(to) - Date.parse
 
 /** What this app works out: see app.js for what it takes. */
 export function calculator({ answer }) {
-  const form = document.getElementById('ask');
-  const shown = document.getElementById('answer');
+  const form = document.getElementById('ask') ?? document.querySelector('form');
+  // (where index.html has no place for the answer, it goes below everything)
+  const shown = document.getElementById('answer') ?? form.parentElement.appendChild(Object.assign(document.createElement('ul'), { id: 'answer' }));
   let asked = false;
 
   function show() {

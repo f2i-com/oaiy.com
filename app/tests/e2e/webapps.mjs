@@ -371,6 +371,15 @@ for (const option of list.children) option.addEventListener('click', () => { if 
     await put('small/calculator', `<form id="ask">${['width', 'height', 'coats'].map((n) => `<label>${n} <input name="${n}" type="number"></label>`).join('')}<button>Work it out</button></form>`, await guide('js', 1));
     const paint = await tried('small/calculator');
     expect(paint.wrong?.length === 0 && paint.page.includes('108 litres of paint'), JSON.stringify(paint));
+    // and with a place for the rows, the sums or the answer taken out of the page
+    for (const [name, drop] of [['kept-list', /<ul id="rows">[\s\S]*<ul id="summary"><\/ul>/], ['calculator', /<(\w+) id="answer"[\s\S]*?<\/\1>/]]) {
+      const old = await text(`small/${name}/index.html`);
+      expect(drop.test(old), `${name} has no such place: ${old}`);
+      await page.evaluate(([path, words]) => window.harness.write(path, words), [`small/${name}/index.html`, old.replace(drop, '')]);
+      const bare = await tried(`small/${name}`);
+      expect(bare.wrong?.length === 0 && bare.page.includes(name === 'calculator' ? 'litres of paint' : 'Trail: 150 km'), JSON.stringify(bare));
+      await page.evaluate(([path, words]) => window.harness.write(path, words), [`small/${name}/index.html`, old]);
+    }
     // nothing of the try is left for the person
     expect((await shown('small/kept-list')).includes('Nothing here yet.'), await shown('small/kept-list'));
   });

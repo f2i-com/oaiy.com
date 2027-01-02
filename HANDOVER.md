@@ -179,6 +179,8 @@ Not released yet.
 - A plan written as text: headings are no steps, what stands under "Done" or has a ✓ is done, and details under a step are part of it. "# Complete … it works with:" over a list is what was finished.
 - A starter goes straight into the folder named.
 
+**Measured on 18 requests that nothing had been tuned on** (one run each, each app then used by a script and the doubtful ones looked at by hand): 6 of 18 did all that was asked with the code before, and 6 of 18 with the first versions of what follows; only the time differed, 95 and 66 seconds on average, with three and no runs cut off. After the faults those runs showed were put right, the same 18 gave 10 (73 seconds on average, two cut off). That last figure is of requests the fixes were made from, so new ones may do worse. What still goes wrong is Ajax's: a total it did not show, timers of its own, a converter that wants both boxes filled. A starter for timers would be the next thing to try.
+
 Three things help a small model make a small app that works, whichever model it is:
 - **Two apps that work are there to start from** (`app/starters/kept-list` and `app/starters/calculator`, installed with `softn_examples`). Keeping, ticking, deleting and adding up by category are in a file the model has no reason to touch. It changes the form, what a row shows and the name, and the result of the copy shows it those three files.
 - **OAIY uses a new app itself before the run ends** (`app/src/agent/tryApp.ts`), for every model: it starts it empty, puts three things in, ticks one, starts it again, deletes one and starts it again. What did not come right goes back to the model as what was seen, and the app is tried again once it is changed, three times at most. What still does not work is told to the person. A timer is started, paused and let go on. The app is left empty. It says nothing of an app it could not try: one with a server of its own, or a form that wants something particular.
@@ -196,6 +198,8 @@ Also from these runs:
 - An edit whose text is in the file beside it is told which file that is.
 - An edit with its line breaks spelled out (`});\n}"`) is read as it was meant, where that text is in the file and what was written is not. 26 of 282 edits of Ajax's were such, and it sent one of them four times.
 - A box that is read-only is said to be, and is not typed in.
+- Destructuring a `FormData` (`const { date } = new FormData(form)`) is named by the check: each field is undefined. OAIY's own try says when a page shows "undefined", "NaN" or "[object Object]".
+- The two small starters work with a place for the rows, the sums or the answer taken out of the page.
 - A `files` list in manifest.json is answered with the shape it should have.
 - "Step 1 complete. The app works." as a plan is no open step, nor is "Step 1: Done.", nor anything above a last line "All done.". A line that begins in bold (`**Goal:** …`) was taken for a bullet.
 

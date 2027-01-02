@@ -236,6 +236,12 @@ describe("habits SoftN's web runtime does not have", () => {
     for (const fine of ['app.js:5:10 — undefined is not a function (property "slice")', 'app.js:3:1 — undefined is not a function (property "slice")', 'lib.js:2:9 — x is not defined', 'other.js:2:9 — nothere is not defined', 'nothere is not defined', 'app.js:5:1 — Failed to fetch']) expect(faultIsAt(fine, own), fine).toBe('');
   });
 
+  it('says that the fields of a FormData are not its properties', () => {
+    const said = (code: string) => scriptHabits(code).map((h) => `${h.line} ${h.message}`);
+    expect(said('form.onsubmit = (e) => {\n  const { date, weight } = new FormData(form);\n};')).toEqual([expect.stringMatching(/^2 the fields of a FormData .*Object\.fromEntries\(new FormData/)]);
+    for (const fine of ['const { date } = Object.fromEntries(new FormData(form));', 'const data = new FormData(form); const { get } = data;', 'const [a] = new FormData(form);']) expect(said(fine), fine).toEqual([]);
+  });
+
   it('reads a page: its own scripts and its Vue marks', () => {
     const page = '<!doctype html>\n<body onload="go()">\n<p title="{{ a }}">{{ n }}</p>\n<script>\n  confirm("a");\n</script>\n<script src="a.js"></script>\n<script type="application/json">{"a": "confirm(1)"}</script></body>';
     expect(pageHabits(page).map((h) => h.line)).toEqual([5]);

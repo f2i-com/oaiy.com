@@ -248,7 +248,9 @@ export async function tryApp(preview: PreviewHost, root: string, saves: boolean,
       const raised = raisedIn(report);
       pages.push(report.page);
       answers.push(answerOn(report.page, put));
+      const odd = newOn(report.page, empty).split('\n').flatMap((line) => { const word = /\bundefined\b|\bNaN\b|\[object \w+\]|\bInvalid Date\b/.exec(line)?.[0]; return word ? [`"${word}" in "${line.slice(0, 120)}"`] : []; })[0];
       if (raised) wrong.push(`Pressing ${pressed} raised an error: ${raised}`);
+      else if (odd) wrong.push(`After ${pressed} was pressed, the page shows ${odd}: a value is not read from where the code looks for it.`);
       else if (i === 0 && answers[0] === answerOn(empty, put)) wrong.push(`After ${pressed} was pressed, nothing on the page shows that anything was put in.`);
       // (the days until a date that has gone by may be said the same way for each)
       else if (i === 2 && !form.fields.some((f) => f.kind === 'date') && answers[2] === answers[1] && answers[2] === answers[0]) wrong.push(`The page shows the same for all three that were put in: it stays at what the first one showed.`);

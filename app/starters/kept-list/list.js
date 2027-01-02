@@ -27,7 +27,10 @@ const round = (n) => Math.round(n * 100) / 100;
 /** The list of this app: see app.js for what it takes. */
 export function keptList({ key, line, tick = true, summary = () => [], sort }) {
   const at = (id) => document.getElementById(id);
-  const form = at('new');
+  const form = at('new') ?? document.querySelector('form');
+  // (what index.html has no place for goes below everything)
+  const place = (id, tag) => at(id) ?? form.parentElement.appendChild(Object.assign(document.createElement(tag), { id }));
+  const [list, sums] = [place('rows', 'ul'), place('summary', 'ul')];
   let rows = JSON.parse(localStorage.getItem(key) ?? '[]');
 
   // Every change goes through here: it is kept, then shown.
@@ -39,9 +42,9 @@ export function keptList({ key, line, tick = true, summary = () => [], sort }) {
 
   function show() {
     const inOrder = sort ? [...rows].sort(sort) : rows;
-    at('rows').replaceChildren(...inOrder.map(drawn));
-    at('empty').hidden = rows.length > 0;
-    at('summary').replaceChildren(...(rows.length ? [summary(rows)].flat() : []).map((words) => element('li', words)));
+    list.replaceChildren(...inOrder.map(drawn));
+    if (at('empty')) at('empty').hidden = rows.length > 0;
+    sums.replaceChildren(...(rows.length ? [summary(rows)].flat() : []).map((words) => element('li', words)));
   }
 
   function drawn(row) {

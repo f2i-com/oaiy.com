@@ -167,6 +167,7 @@ export function scriptHabits(source: string, runtimeVue = false, given: readonly
   if (runtimeVue && /\b(?:createApp|defineComponent|components|setup|data|props|methods)\b/.test(code))
     find(/(?<![.\w$])template\s*:\s*["'`]/, (m) =>
       /^\s*</.test(source.slice(m.index + m[0].length, m.index + m[0].length + 200)) ? "this app's Vue has no template compiler: a component with a `template` shows nothing. Return h(…) from setup() instead." : null);
+  find(/\b(?:const|let|var)\s*\{[^{}=]*\}\s*=\s*new\s+FormData\(/, () => 'the fields of a FormData cannot be taken out by name like this: each of them is undefined. Write = Object.fromEntries(new FormData(…)).');
   // (`const rows = db.all(…)` is a promise: the sandbox then says "undefined is not a function" of rows.forEach, and names neither)
   const handles = /\bfrom\s*["'`]softn:sqlite["'`]/.test(source) ? [...code.matchAll(/([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?[\w$]+\.open\(/g)].map((m) => m[1]) : [];
   for (const db of new Set(handles)) {
