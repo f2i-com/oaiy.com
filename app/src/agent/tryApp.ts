@@ -56,6 +56,8 @@ const deletesOn = (page: string): Button[] =>
     const b = buttonOn(line);
     return b && !isDisabled(line) && (DELETES.test(b.text) || DELETES.test(b.click)) ? Array.from({ length: Number(/\(×(\d+), one after another\)$/.exec(line)?.[1] ?? 1) }, () => b) : [];
   });
+/** A button that is for the whole list. */
+const FOR_ALL = /^\W*(?:clear|delete|remove|empty|erase)\b.*\b(?:all|list|everything|done|completed?|ticked|checked|bought|finished)\b|^\W*clear\W*$/i;
 /** The lines of a page that another does not have. */
 const newOn = (page: string, before: string) => {
   const had = new Set(before.split('\n'));
@@ -94,7 +96,7 @@ const formsOn = (page: string, form: { fields: Field[]; button: string | null })
 const raisedIn = (report: PageReport) => report.problems.find((p) => p.level === 'error' && (report.since === undefined || p.at >= report.since))?.message.slice(0, 300);
 
 /** What is put into each field the `i`th time. */
-function entry(fields: Field[], i: number, small: boolean): PreviewAction[] {
+function entry(fields: Field[], i: number, small: boolean, past = false): PreviewAction[] {
   let words = 0;
   let numbers = 0;
   let dates = 0;
@@ -102,7 +104,8 @@ function entry(fields: Field[], i: number, small: boolean): PreviewAction[] {
   return fields.flatMap((field): PreviewAction[] => {
     const put = (value: string): PreviewAction[] => [{ fill: field.name, value }];
     if (field.kind === 'select') {
-      const real = field.options.filter((o) => o && !/^(?:[-–—.…\s]*$|(?:select|choose|pick|all|any)\b|[-–—])/i.test(o));
+      // (past the first, where that is the field's own name and no choice: "Day")
+      const real = field.options.filter((o) => o && !/^(?:[-–—.…\s]*$|(?:select|choose|pick|all|any)\b|[-–—])/i.test(o)).slice(past ? 1 : 0);
       return real.length ? [{ select: field.name, value: real[GROUPS[i] === 'Red' ? 0 : Math.min(1, real.length - 1)]! }] : [];
     }
     if (field.kind === 'number' || field.kind === 'range') return put(number(field.name));
@@ -423,6 +426,11 @@ async function useApp(preview: PreviewHost, app: PreviewTarget, saves: boolean, 
       put = entries[0]!;
       report = await preview.act(app, [...put, press], signal);
     }
+    if (!i && form.fields.some((f) => f.kind === 'select' && f.options.length > 1) && /did not send the form\..*\bselect an item\b/i.test(report.done?.at(-1) ?? '')) {
+      entries = [0, 1, 2].map((n) => entry(form.fields, n, false, true));
+      put = entries[0]!;
+      report = await preview.act(app, [...put, press], signal);
+    }
     const said = report.done?.at(-1) ?? '';
     if (/\bdisabled\b/.test(report.error ?? '') && form.button && report.page.split('\n').some((line) => isDisabled(line) && buttonOn(line)?.click === form.button)) {
       wrong.push(`${inWords(put)} was put in, and ${pressed} is still disabled: it cannot be pressed.`);
@@ -468,6 +476,16 @@ async function useApp(preview: PreviewHost, app: PreviewTarget, saves: boolean, 
   const gone = seen.filter((name) => !has(full, name));
   if (gone.length) wrong.push(`"${gone[0]}" was on the page, and went when the next was put in.`);
   for (const name of names.filter((n) => !seen.includes(n)).slice(0, 1)) wrong.push(`"${name}" was put in, and shows nowhere on the page.`);
+  // (a field whose values are neither shown nor saved: Ajax put a day in the form, and never read it)
+  const stores = !wrong.length && saves && preview.saved ? JSON.stringify(preview.saved(app)).toLowerCase() : '';
+  if (names.some((name) => stores.includes(name.toLowerCase()))) {
+    for (const field of form.fields.filter((f) => /^(?:select|text|number)$/.test(f.kind))) {
+      const values = (entries as unknown as Array<Array<Record<string, unknown>>>).map((put) => put.find((a) => (field.kind === 'select' ? a.select : a.fill) === field.name)?.value).filter((v) => v !== undefined).map(String);
+      if (!values.length || values.some((v) => stores.includes(v.toLowerCase()) || newOn(full, empty).split('\n').some((line) => !isField(line) && line.toLowerCase().includes(v.toLowerCase())))) continue;
+      wrong.push(`"${values[0]}" was put in "${field.name}", and it is neither on the page nor in what the app saves: the code does not read that field when ${pressed} is pressed. Keep it with the entry, and show it.`);
+      break;
+    }
+  }
   if (!wrong.length) {
     const sifted = await sift(preview, app, empty, full, names, entries, signal);
     did.push(...sifted.did);
@@ -491,8 +509,12 @@ async function useApp(preview: PreviewHost, app: PreviewTarget, saves: boolean, 
     const report = await preview.act(app, [{ click: box }], signal);
     if (!report.error) {
       did.push(`ticked "${box}"`);
+      const hit = names.find((name) => has(box, name));
+      const kept = preview.saved ? JSON.stringify(preview.saved(app)).toLowerCase() : '';
       // (one that puts what is ticked out of sight has done as it should)
       if (report.page === now) wrong.push(`"${box}" was clicked to tick it, and is not ticked.`);
+      // (out of sight is one thing, and no longer saved another: a click on the list that deletes took a click on the box too)
+      else if (hit && !has(report.page, hit) && !kept.includes(hit.toLowerCase()) && names.some((name) => name !== hit && kept.includes(name.toLowerCase()))) wrong.push(`"${box}" was clicked to tick it, and the entry was deleted: what listens for clicks on Delete takes the clicks on the box too. Ask for the button itself: if (event.target.closest('button')) ….`);
       // (it counted, and the box was drawn again empty: a person cannot see who is ticked)
       else if (ticked(report.page) <= ticked(now) && report.page.split('\n').filter((line) => /^\[ \] (?:checkbox|switch) /.test(line)).length >= now.split('\n').filter((line) => /^\[ \] (?:checkbox|switch) /.test(line)).length) wrong.push(`"${box}" was clicked to tick it. The page changed, and the box is drawn again without its tick: draw it from what is kept of its entry (<input type="checkbox" \${row.done ? 'checked' : ''}>, or box.checked = row.done).`);
       else afterTick = { what: box, page: report.page };
@@ -561,6 +583,24 @@ async function useApp(preview: PreviewHost, app: PreviewTarget, saves: boolean, 
     const put = (entries[0] as ReadonlyArray<Record<string, unknown>>).map((a) => (a.value === first ? { ...a, value: name } : a)) as PreviewAction[];
     const report = await preview.act(app, [...put, press], signal);
     if (!report.error && answerOn(report.page, put) !== answerOn(now, put)) twice = { what: inWords(put), page: report.page };
+  }
+  // (last, as it may take everything: the buttons for the whole list. Ajax's "Clear all" called a function of another file)
+  if (!wrong.length) {
+    const forAll = now.split('\n').filter((line) => !isDisabled(line)).map(buttonOn).filter((b): b is Button => !!b && FOR_ALL.test(b.text)).slice(0, 2);
+    for (const button of forAll) {
+      const empties = !/\b(?:done|completed?|ticked|checked|bought|finished|selected|old|past)\b/i.test(button.text);
+      const open = empties ? null : /^\[ \] (?:checkbox|switch) "([^"]+)"/m.exec(now)?.[1];
+      const report = await preview.act(app, [...(open ? [{ click: open }] : []), { click: button.click }], signal);
+      if (report.error) continue;
+      did.push(`pressed "${button.text}"`);
+      const raised = raisedIn(report);
+      if (raised) wrong.push(`Pressing "${button.text}" raised an error: ${raised}`);
+      else if (empties && report.page === now && names.some((name) => has(now, name))) wrong.push(`"${button.text}" was pressed, and nothing on the page changed.`);
+      if (wrong.length) break;
+      // (one that asks first is left at its question)
+      if (newOn(report.page, now).split('\n').some((line) => !!buttonOn(line))) break;
+      now = report.page;
+    }
   }
   return { did, wrong, listed: true, page: full, ...(afterTick ? { ticked: afterTick } : {}), ...(twice ? { twice } : {}) };
 }

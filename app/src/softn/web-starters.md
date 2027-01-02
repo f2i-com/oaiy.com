@@ -55,7 +55,7 @@ keptList({
 });
 ```
 
-To add up what is worked out for each, give `sum` a function: `sum(rows, (row) => row.price * row.count)`.
+To add up what is worked out for each, give `sum` a function: `sum(rows, (row) => row.price * row.count)`. `totals` without a third argument counts: how many each shoe still has to do is `totals(runs.filter((run) => !run.done), 'shoes')`.
 
 What else a list is often asked for is a line in the same call, and nothing in `list.js` has to change for it:
 
@@ -79,6 +79,8 @@ calculator({
   answer: ({ width, height, coats }) => [`${round((width * height * coats) / 10)} litres of paint`],
 });
 ```
+
+Something that is worked out both ways has one number field, and a `<select name="to">` for which way: `` answer: ({ amount, to }) => [to === 'gallons' ? `${round(amount / 4.546)} gallons` : `${round(amount * 4.546)} litres`] ``. With a field for each, a person would have to fill in both.
 
 A `timer` has its stages in `app.js`, one after the other, and the fields of its form set how long each takes. Work and breaks in turns, eight times, with what was done today:
 

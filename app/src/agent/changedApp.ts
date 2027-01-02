@@ -82,6 +82,23 @@ export function asSavedBefore(stores: Record<string, string>[], knew: ReadonlySe
   return dropped ? then : null;
 }
 
+/**
+ * What an app that was there opened with, where it opens with another page now and its own is still there. To look for a
+ * fault, Ajax wrote a debug.html, named it in the manifest, and left the person's guest list as "Debug".
+ */
+export function pageMoved(was: AppAsItWas, now: AppAsItWas): string | null {
+  const of = (app: AppAsItWas): { main?: unknown; name?: unknown } => {
+    try {
+      return JSON.parse(new TextDecoder().decode(app.get('manifest.json'))) ?? {};
+    } catch {
+      return {};
+    }
+  };
+  const [had, has] = [of(was), of(now)];
+  if (typeof had.main !== 'string' || typeof has.main !== 'string' || had.main === has.main || !now.has(had.main)) return null;
+  return `The app opens with "${has.main}" now. It opened with "${had.main}" before, which is still there: whoever opens the app does not see it any more. Put "main": ${JSON.stringify(had.main)}${had.name === has.name || typeof had.name !== 'string' ? '' : ` and "name": ${JSON.stringify(had.name)}`} back in manifest.json, and delete a page that was only for looking into something.`;
+}
+
 /** The fields of the entries in `stores` that the app did not know before the change, each with a value it was given. */
 export function newFields(stores: Record<string, string>[], knew: ReadonlySet<string>): Map<string, unknown> {
   const found = new Map<string, unknown>();

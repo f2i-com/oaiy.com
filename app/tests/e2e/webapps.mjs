@@ -507,6 +507,24 @@ at('find').oninput = show;${saves ? " at('ok').onclick = () => { held.title = at
     }
   });
 
+  await check('OAIY chooses past the name of a list, presses what is for the whole list, and sees a tick that deletes', async () => {
+    const wrong = async (name, form, js) => {
+      await app(name, { 'index.html': html(`<form id="new"><label>Name <input id="name" required></label>${form}<button>Add</button></form><ul id="list"></ul><button id="clear">Clear all</button><script type="module" src="./app.js"></script>`), 'app.js': js });
+      const t = await tried(name);
+      return typeof t === 'string' ? t : t.wrong.join() || t.did.join('; ');
+    };
+    const js = (row, list, clear) => `let rows = JSON.parse(localStorage.getItem('rows') ?? '[]');\nconst at = (id) => document.getElementById(id);\nconst keep = () => { localStorage.setItem('rows', JSON.stringify(rows)); draw(); };\nconst draw = () => { at('list').innerHTML = rows.map((r) => \`<li><label><input type="checkbox" \${r.done ? 'checked' : ''}> \${r.name} ${row}</label> <button>Delete</button></li>\`).join(''); };\nat('new').addEventListener('submit', (e) => { e.preventDefault(); rows.push({ name: at('name').value, day: at('day')?.value }); e.target.reset(); keep(); });\nat('list').addEventListener('click', (e) => { const i = [...at('list').children].indexOf(e.target.closest('li')); ${list} });\nat('clear').addEventListener('click', () => { ${clear} });\ndraw();`;
+    const good = "if (e.target.closest('button')) { rows.splice(i, 1); keep(); } else if (e.target.matches('input')) { rows[i].done = e.target.checked; keep(); }";
+    const day = ' <label>Day <select id="day" required><option value="">Day</option><option>Sunday</option><option>Monday</option></select></label>';
+    let said = await wrong('whole', day, js('${r.day}', good, 'rows = []; keep();'));
+    expect(said.includes('Day: Sunday') && said.includes('pressed "Clear all"'), said);
+    said = await wrong('whole4', day, js('', good, 'rows = []; keep();').replace(', day: at(\'day\')?.value', ''));
+    expect(said.includes('"Sunday" was put in "Day", and it is neither on the page nor in what the app saves'), said);
+    said = await wrong('whole2', '', js('', good, 'change([]);'));
+    expect(said.includes('Pressing "Clear all" raised an error') && said.includes('change'), said);
+    said = await wrong('whole3', '', js('', "if (e.target.matches('input, button')) { rows.splice(i, 1); keep(); }", 'rows = []; keep();'));
+    expect(said.includes('the entry was deleted'), said);
+  });
   await check('words are put in the field that takes them, not in the box to tick that is called as the field reads now', async () => {
     await app('rename', {
       'index.html': html('<ul id="l"></ul><script type="module" src="./app.js"></script>'),

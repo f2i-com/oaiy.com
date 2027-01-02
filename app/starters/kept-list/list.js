@@ -6,10 +6,10 @@ export const sum = (rows, field) => round(rows.reduce((all, row) => all + (Numbe
 /** The average of a field of the rows (or of what is worked out for each), to two places; 0 where there are none. */
 export const average = (rows, field) => (rows.length ? round(sum(rows, field) / rows.length) : 0);
 
-/** The sum of `field` for each value of `by`, the largest first: totals(rows, 'category', 'amount') is [['Food', 20], …]. */
+/** The sum of `field` for each value of `by`, the largest first: totals(rows, 'category', 'amount') is [['Food', 20], …]. Without a field, how many there are of each: totals(rows, 'who') is [['Anna', 3], …]. */
 export function totals(rows, by, field) {
   const all = new Map();
-  for (const row of rows) all.set(row[by], round((all.get(row[by]) ?? 0) + (Number(of(row, field)) || 0)));
+  for (const row of rows) all.set(row[by], round((all.get(row[by]) ?? 0) + (field === undefined ? 1 : Number(of(row, field)) || 0)));
   return [...all].sort((a, b) => b[1] - a[1]);
 }
 

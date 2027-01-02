@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { readPlan, runTool } from '../../src/agent/tools';
-import { deleteMoved, newFields, asItIs, keysGone, asSavedBefore, leftBehind, stylesForAll, wordsGone, wordsOf, worksOtherwise } from '../../src/agent/changedApp';
+import { deleteMoved, newFields, pageMoved, asItIs, keysGone, asSavedBefore, leftBehind, stylesForAll, wordsGone, wordsOf, worksOtherwise } from '../../src/agent/changedApp';
 import { NetGate } from '../../src/gate/netgate';
 import { appHolding, appsMade } from '../../src/softn/softn';
 import { Vfs } from '../../src/vfs/vfs';
@@ -182,5 +182,15 @@ describe('what a change did to entries', () => {
     const was = "  const gone = make('button', 'Delete');\n  li.append(gone);";
     expect(deleteMoved(app(was), app(`${was}\n  const edit = make('button', 'Edit');`))).toBe(false);
     expect(deleteMoved(app(was), app("  edit.onclick = () => {\n    const gone = make('button', 'Delete');\n  };"))).toBe(true);
+  });
+});
+
+describe('the page an app opens with', () => {
+  const app = (main: string, name: string, ...pages: string[]) => new Map([['manifest.json', JSON.stringify({ name, main })], ...pages.map((p) => [p, '<p>'])].map(([path, text]) => [path!, new TextEncoder().encode(text)] as const));
+  it('is missed where a change put another in its place', () => {
+    const was = app('index.html', 'Guests', 'index.html');
+    expect(pageMoved(was, app('debug.html', 'Debug', 'index.html', 'debug.html'))).toContain('Put "main": "index.html" and "name": "Guests" back');
+    expect(pageMoved(was, app('index.html', 'Guest list', 'index.html'))).toBeNull();
+    expect(pageMoved(was, app('home.html', 'Guests', 'home.html'))).toBeNull();
   });
 });
