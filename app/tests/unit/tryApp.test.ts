@@ -231,3 +231,40 @@ describe('OAIY using an app its maker calls done', () => {
     expect(firstForm('# Nothing')).toBeNull();
   });
 });
+
+describe('OAIY using what shows only some of the entries', () => {
+  type Is = { list?: 'all' | 'none'; stays?: true; search?: 'deaf' | 'works'; buttons?: true };
+  const app = (is: Is = {}) => {
+    let rows: Array<{ name: string; kind: string }> = [];
+    let [only, word] = ['All', ''];
+    const page = () => ['# Spent', '[text input "What" = ""]', '[select "Category" = "Food" options: Food | Travel]', '[button "Add"]',
+      ...(is.buttons ? ['[button "All"]', '[button "Food"]'] : [`[select "Only" = "${only}" options: All | Food | Travel]`]), ...(is.search ? [`[text input "Search" = "${word}"]`] : []),
+      ...rows.filter((r) => is.list === 'all' || ((only === 'All' || (r.kind === only && is.list !== 'none')) && (is.search === 'deaf' || r.name.includes(word)))).flatMap((r) => [`${r.name} ${r.kind}`, '[button "Delete"]'])].join('\n');
+    return { forget() { rows = []; }, check: async () => { [only, word] = ['All', '']; return { ok: true, errors: [], at: 0 }; }, inspect: async () => ({ page: page(), problems: [] }),
+      act: async (_: unknown, actions: Array<Record<string, string>>) => {
+        const put: Record<string, string> = {};
+        for (const a of actions) {
+          if (a.select === 'Only') { if (!(is.stays && a.value === 'All')) only = a.value!; } else if (a.fill === 'Search') word = a.value!;
+          else if (a.fill ?? a.select) put[(a.fill ?? a.select)!] = a.value!;
+          else if (a.click === 'Add') rows.push({ name: put.What!, kind: put.Category! });
+          else if (a.click === 'Food' || a.click === 'All') only = a.click;
+          else if (a.click === 'Delete') rows = rows.filter((_r, i) => i !== Number(a.nth ?? 1) - 1);
+        }
+        return { page: page(), problems: [], done: [] };
+      } } as unknown as PreviewHost;
+  };
+  const trial = async (is?: Is) => (await tryApp(app(is), 'apps/spent', true)) as Trial;
+  it('chooses one, looks at who is left, and takes it back', async () => {
+    const good = await trial({ search: 'works' });
+    expect(good.wrong).toEqual([]);
+    expect(good.did).toContain('chose "Food" in "Only"');
+    expect(good.did).toContain('typed "Birch" into "Search"');
+    expect((await trial({ buttons: true })).did).toContain('pressed "Food"');
+  });
+  it('tells of rows that stay, that go and that do not come back', async () => {
+    expect((await trial({ list: 'all' })).wrong.join()).toContain('chose "Food" in "Only", and "Birch" is still in the list, which does not fit that.');
+    expect((await trial({ list: 'none' })).wrong.join()).toContain('"Maple" is not in the list, which does fit that.');
+    expect((await trial({ stays: true })).wrong.join()).toContain('when that was taken back "Birch" did not come back');
+    expect((await trial({ search: 'deaf' })).wrong.join()).toContain('typed "Birch" into "Search", and "Maple" is still in the list');
+  });
+});

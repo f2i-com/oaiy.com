@@ -246,6 +246,52 @@ const oddOn = (text: string): string | null => {
   return null;
 };
 
+/**
+ * A choice that shows only some of the entries, or a box to search in: each used once, and put back. Asked to show one
+ * category and the total of it, Ajax had the total right, left every row in the list, and read the total as the proof.
+ * `names` are the entries as they were put in, each with what was chosen for it.
+ */
+async function sift(preview: PreviewHost, app: PreviewTarget, empty: string, full: string, names: string[], entries: PreviewAction[][], signal?: AbortSignal): Promise<Pick<Trial, 'did' | 'wrong'>> {
+  const did: string[] = [];
+  const wrong: string[] = [];
+  if (names.length < 3 || names.some((name) => !has(full, name))) return { did, wrong };
+  const chosen = (entries as unknown as Array<Array<Record<string, unknown>>>).map((put) => put.flatMap((a) => (a.select ? [String(a.value)] : [])));
+  const inForm = new Set((entries[0] as unknown as Array<Record<string, unknown>>).map((a) => String(a.select ?? a.fill)));
+  const alone = (name: string) => full.split('\n').filter((line) => isField(line) && line.includes(` "${name}" = `)).length === 1;
+  const use = async (said: string, actions: PreviewAction[], fits: (i: number) => boolean, back: PreviewAction[]): Promise<void> => {
+    const report = await preview.act(app, actions, signal);
+    if (report.error) return;
+    did.push(said);
+    const raised = raisedIn(report);
+    const [still, went] = [names.find((name, i) => !fits(i) && has(report.page, name)), names.find((name, i) => fits(i) && !has(report.page, name))];
+    if (raised) wrong.push(`${said}: that raised an error: ${raised}`);
+    else if (still) wrong.push(`${said}, and "${still}" is still in the list, which does not fit that. The list has to be drawn from the entries that fit, and drawn again at each change, and not only the sums.`);
+    else if (went) wrong.push(`${said}, and "${went}" is not in the list, which does fit that.`);
+    const after = await preview.act(app, back, signal);
+    const lost = names.find((name) => !has(after.page, name));
+    if (!wrong.length && !after.error && lost) wrong.push(`${said}, and when that was taken back "${lost}" did not come back into the list.`);
+  };
+  for (const line of empty.split('\n')) {
+    const list = /^\[select "([^"]+)" = "([^"]*)" options: (.*)\]$/.exec(line);
+    const button = list ? null : buttonOn(line);
+    const options = list ? list[3]!.split(' | ') : button ? [button.text] : [];
+    const at = chosen[0]?.findIndex((value, n) => options.includes(value) && chosen.some((others) => others[n] !== value)) ?? -1;
+    if (wrong.length || at < 0 || (list && (inForm.has(list[1]!) || !alone(list[1]!)))) continue;
+    const value = chosen[0]![at]!;
+    const all = list ? null : empty.split('\n').map(buttonOn).find((b) => b && /^(?:show )?(?:all|everything)\b/i.test(b.text));
+    if (!list && !all) continue;
+    await use(list ? `chose "${value}" in "${list[1]}"` : `pressed "${button!.click}"`, [list ? { select: list[1]!, value } : { click: button!.click }], (i) => chosen[i]![at] === value, [list ? { select: list[1]!, value: list[2]! } : { click: all!.click }]);
+    if (did.length) break;
+  }
+  const search = /^\[(?:text|search) input "([^"]*\b(?:search|find|filter)\b[^"]*)" = ""\]$/im.exec(empty)?.[1];
+  if (search && !wrong.length && alone(search)) {
+    const press = empty.split('\n').map(buttonOn).find((b) => b && /^\W*(?:search|find|filter)\b/i.test(b.text));
+    const then: PreviewAction = press ? { click: press.click } : { key: 'Enter' };
+    await use(`typed "${names[1]}" into "${search}"`, [{ fill: search, value: names[1]! }, then], (i) => i === 1, [{ fill: search, value: '' }, then]);
+  }
+  return { did, wrong };
+}
+
 /** The name on the row of the first Delete, where every row has one name and then its Delete; null where that is not so. */
 function rowOfFirst(page: string, names: string[]): string | null {
   return rowNames(page, names)?.[0] ?? null;
@@ -336,6 +382,12 @@ async function useApp(preview: PreviewHost, app: PreviewTarget, saves: boolean, 
   const gone = seen.filter((name) => !has(full, name));
   if (gone.length) wrong.push(`"${gone[0]}" was on the page, and went when the next was put in.`);
   for (const name of names.filter((n) => !seen.includes(n)).slice(0, 1)) wrong.push(`"${name}" was put in, and shows nowhere on the page.`);
+  if (!wrong.length) {
+    const sifted = await sift(preview, app, empty, full, names, entries, signal);
+    did.push(...sifted.did);
+    wrong.push(...sifted.wrong);
+    if (wrong.length) return { did, wrong, page: full };
+  }
 
   let now = full;
   let afterTick: Trial['ticked'];
