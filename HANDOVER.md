@@ -187,6 +187,7 @@ Three things help a small model make a small app that works, whichever model it 
 Also from these runs:
 - Quotes around a path are taken off as a call comes in. `{"install_to": "\"apps/trip\""}` made a folder called `"apps`, which nothing could open.
 - A click by a name that a field and a button share is on the button. Of a box "Guess" beside a button "Guess", the box was clicked, for every model, and the game was then said to do nothing.
+- A choice or a box that is "filled" is chosen or ticked. `{"fill": "action", "value": "out"}` of an In and an Out wrote over a value nobody sees, and was said to be done.
 - The check names a function that is used from another file of the app and not imported, with the import to write, and a name that is imported from a file that gives no such thing. The sandbox only said "list.js:40: money is not defined". Tried on 94 apps of Ajax's and OAIY's 14 examples: no false alarm.
 - An error in a function that another file calls is told with the place it is in. The sandbox names the line of the call: of "calculator.js:26 — undefined is not a function (property "slice")" the slice was in app.js, and Ajax went over calculator.js for two minutes. That it names the call is ZIPP's or SoftN's to put right.
 - `softn_examples` asked with the new app's name for the example's says which name is which, with the call to make. Ajax made the same call four times, and the run ended with no app.

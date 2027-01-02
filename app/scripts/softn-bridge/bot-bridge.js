@@ -585,6 +585,21 @@
     focusOn(null);
     for (let i = 0; i < 6 && el.matches(':disabled'); i++) await new Promise((resolve) => setTimeout(resolve, 25));
   };
+  /**
+   * A box or a choice that is "filled" is ticked or chosen, as a person would: its `value` was written over, which shows
+   * nowhere and chose nothing ({"fill": "action", "value": "out"} of an In and an Out).
+   */
+  const pick = (el, value) => {
+    const said = clean(String(value ?? '')).toLowerCase();
+    const called = (one) => [labelOf(one), one.value].map((name) => clean(name).toLowerCase());
+    const group = el.name ? [...queryRoot().querySelectorAll(`input[type="${el.type}"]`)].filter((one) => one.name === el.name && one.form === el.form) : [el];
+    const no = /^(?:false|off|no|0|unchecked|unticked)$/.test(said);
+    const one = group.find((g) => called(g).includes(said)) ?? (/^(?:|true|on|yes|1|checked|ticked|x)$/.test(said) || (no && el.type === 'checkbox') ? el : null);
+    if (!one) throw new Error(`"${el.name || labelOf(el)}" has no choice "${value}": ${group.length > 1 ? `its choices are ${group.map((g) => `"${labelOf(g) || g.value}"`).join(', ')}` : 'it is a box to tick, so click it'}`);
+    lastUsed = one;
+    if (one.checked === (no && one === el && !called(el).includes(said))) press(one);
+    return `${el.type === 'radio' ? 'chose' : one.checked ? 'ticked' : 'unticked'} "${labelOf(one) || one.value}"`;
+  };
   /** Choose in a select the app's components draw: open it, and press the options asked for. */
   const chooseIn = async (el, value) => {
     const name = labelOf(el);
@@ -728,6 +743,7 @@
     if (typeof action.fill === 'string') {
       const el = find(action.fill, FIELDS, action.nth);
       if (el.readOnly === true) throw new Error(`"${labelOf(el) || action.fill}" is read-only: the page writes in it, and a person cannot. If it opens something to choose from, click it.`);
+      if (/^(?:radio|checkbox)$/.test(el.type)) return pick(el, action.value);
       lastUsed = el;
       if (el.isContentEditable) {
         focusOn(el);

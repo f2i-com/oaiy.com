@@ -399,6 +399,21 @@ for (const option of list.children) option.addEventListener('click', () => { if 
     expect(trial.wrong?.length === 0 && trial.did.length === 3, JSON.stringify(trial));
   });
 
+  await check('a choice or a box that is filled is chosen or ticked', async () => {
+    await app('jar', {
+      'index.html': html('<form id="f"><label><input type="radio" name="action" value="in" checked> Put in</label><label><input type="radio" name="action" value="out"> Take out</label><label><input type="checkbox" name="late"> Late</label><button>Add</button></form><p id="said"></p><script type="module" src="./app.js"></script>'),
+      'app.js': "let changes = 0; const form = document.getElementById('f'); form.onchange = () => { changes++; }; form.onsubmit = (e) => { e.preventDefault(); const d = new FormData(form); document.getElementById('said').textContent = `${d.get('action')}, ${d.get('late') ?? 'in time'}, ${changes} changes`; };",
+    });
+    const used = async (...actions) => (await tool('softn_interact', { app: 'jar', actions: [...actions, { click: 'Add' }] })).content;
+    const out = await used({ fill: 'action', value: 'out' }, { fill: 'Late', value: 'true' });
+    expect(out.includes('chose "Take out"; ticked "Late"') && out.includes('out, on, 2 changes'), out);
+    // (said again, nothing is pressed; by its words; and a box is unticked)
+    const back = await used({ fill: 'action', value: 'out' }, { fill: 'Late', value: 'true' }, { select: 'action', value: 'Put in' }, { fill: 'Late', value: 'false' });
+    expect(back.includes('chose "Put in"; unticked "Late"') && back.includes('in, in time, 4 changes'), back);
+    const wrong = await tool('softn_interact', { app: 'jar', actions: [{ fill: 'action', value: 'borrow' }] });
+    expect(wrong.isError && wrong.content.includes('"action" has no choice "borrow": its choices are "Put in", "Take out"'), wrong.content);
+  });
+
   await check('a fault in a function that another file calls is told with the place it is in', async () => {
     await app('called', {
       'index.html': html('<button id="go">Go</button><p id="said"></p><script type="module" src="./app.js"></script>'),
