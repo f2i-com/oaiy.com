@@ -20,3 +20,11 @@ ul { margin: 0; padding: 0; list-style: none; }
 #empty { margin: 0; padding: 1rem 0; border-top: 1px solid var(--line); color: var(--quiet); }
 #summary { margin-top: .25rem; padding-top: .85rem; border-top: 1px solid var(--line); font-weight: 600; font-variant-numeric: tabular-nums; }
 #summary:empty { display: none; }
+#above, #below { display: flex; flex-wrap: wrap; gap: .75rem; margin: 0 0 1rem; }
+#below { margin: .75rem 0 0; }
+#above label { flex: 1 1 9rem; font-size: .875rem; color: var(--quiet); }
+#above:empty, #below:empty, [hidden] { display: none !important; }
+#below button, form button[type="button"] { border-color: var(--line); background: none; color: var(--ink); }
+dialog { padding: 1.25rem; border: 1px solid var(--line); border-radius: .75rem; background: var(--sheet); color: var(--ink); }
+dialog p { margin: 0 0 1rem; }
+dialog button + button { margin-left: .75rem; border-color: var(--line); background: none; color: var(--ink); }

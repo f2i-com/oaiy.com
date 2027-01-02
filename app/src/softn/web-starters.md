@@ -55,6 +55,19 @@ keptList({
 });
 ```
 
+What else a list is often asked for is a line in the same call, and nothing in `list.js` has to change for it:
+
+```js
+  sort: (a, b) => a.date.localeCompare(b.date),
+  edit: true,
+  search: true,
+  only: 'shoes',
+  ask: 'Are you sure?',
+  buttons: { 'Remove what is done': (rows) => rows.filter((row) => !row.done) },
+```
+
+`edit` gives each row an Edit, `only` a choice to show one value of a field (the summary is then of the rows shown; all of them are its second argument), `ask` a question before one is deleted, and each of `buttons` gives the rows that are to be there after it is pressed: `(rows) => rows.map((row) => ({ ...row, done: false }))` unticks all.
+
 Then the `name` and `description` in `manifest.json`. A `calculator` is changed the same way: the fields in `index.html`, and `answer` in `app.js`, which gets them by name and gives back the lines to show:
 
 ```js

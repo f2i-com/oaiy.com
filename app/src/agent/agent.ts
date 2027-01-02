@@ -804,6 +804,9 @@ const PREVIEW_TOOLS = new Set(['preview_screenshot', 'preview_viewport']);
 
 /** Files that make an app: writing one reads the app guide. */
 const APP_FILE = /(^|\/)(manifest\.json|[^/]+\.(ui|logic|sql|db|sqlite|sqlite3))$/i;
+/** That something is to be there the next time, in what was asked for ("keep the last five"), and not that the rest is to stay as it is. */
+const TO_KEEP = /\b(?:remembers?|saves?|stores?|history|next time|keeps?(?! (?:everything|all|it|them|the (?:rest|app|look|design|colou?rs?|style|same)|in mind|going|track|score|time)\b))\b/i;
+
 /** What a change made an app look for under another name, as it is told. */
 const keysLost = (was: AppAsItWas, now: AppAsItWas) => keysGone(was, now).map(({ key, to }) => `The user's list is kept in localStorage under '${key}', and the app no longer reads that${to ? `: it reads '${to}' now` : ''}. What they have is gone from it. Use '${key}' as before: nobody sees that name.`);
 
@@ -1892,7 +1895,7 @@ export class Agent {
       }
       const id = `try-${Date.now()}-${root}`;
       emit({ type: 'check', id, root, state: 'running' });
-      const trial = await tryApp(this.toolContext.preview!, root, /\b(?:localStorage|indexedDB|softn:sqlite)\b/.test(files), this.toolContext.signal, this.appsAsTheyWere.has(root) && { knew: wordsOf(this.appsAsTheyWere.get(root)!) }).catch((err) => {
+      const trial = await tryApp(this.toolContext.preview!, root, /\b(?:localStorage|indexedDB|softn:sqlite)\b/.test(files), this.toolContext.signal, this.appsAsTheyWere.has(root) && { knew: wordsOf(this.appsAsTheyWere.get(root)!) }, TO_KEEP.test(this.asked)).catch((err) => {
         if (this.toolContext.signal?.aborted) throw err;
         return 'the preview did not answer';
       });

@@ -313,3 +313,36 @@ describe('OAIY changing an entry with its Edit', () => {
     expect((await trial('forgets')).wrong.join()).toContain('Started again, it no longer has "Walnut"');
   });
 });
+
+describe('OAIY starting an app again', () => {
+  const at = { check: async () => ({ ok: true, errors: [], at: 0 }) };
+  it('sees a sum that was not drawn again when an entry went', async () => {
+    const months = (fresh: boolean) => {
+      let rows: Array<{ n: string; km: number }> = [];
+      let sum = 0;
+      const all = () => rows.reduce((n, r) => n + r.km, 0);
+      const page = () => `[text input "Name" = ""]\n[number input "Km" = ""]\n[button "Add"]\n${rows.map((r) => `${r.n} ${r.km} km\n[button "Delete"]`).join('\n')}\nJanuary: ${sum}`;
+      return { ...at, forget() { rows = []; sum = 0; }, check: async () => { sum = all(); return at.check(); }, inspect: async () => ({ page: page(), problems: [] }),
+        act: async (_: unknown, actions: Array<Record<string, string>>) => {
+          const [name, km] = ['Name', 'Km'].map((f) => actions.find((a) => a.fill === f)?.value);
+          if (name) { rows.push({ n: name, km: Number(km) }); sum = all(); }
+          else if (actions.at(-1)!.click === 'Delete') { rows = rows.filter((_r, i) => i !== Number(actions.at(-1)!.nth ?? 1) - 1); if (fresh) sum = all(); }
+          return { page: page(), problems: [], done: [] };
+        } } as unknown as PreviewHost;
+    };
+    expect(((await tryApp(months(true), 'apps/m', true)) as Trial).wrong).toEqual([]);
+    expect(((await tryApp(months(false), 'apps/m', true)) as Trial).wrong.join()).toContain('After "Delete" the page showed "January: 230", and "January: 170" once it was started again');
+  });
+  it('misses the last sums of an app that was asked to keep them, and of no other', async () => {
+    const sums = (keeps: boolean) => {
+      let last: string[] = [];
+      const page = () => `[number input "Km" = ""]\n[button "Convert"]\n${last.map((k) => `${k} km is ${Number(k) * 2} miles`).join('\n')}`;
+      return { forget() { last = []; }, check: async () => { if (!keeps) last = []; return at.check(); }, inspect: async () => ({ page: page(), problems: [] }),
+        act: async (_: unknown, actions: Array<Record<string, string>>) => { const km = actions.find((a) => a.fill)?.value; if (km) last = [km, ...last]; return { page: page(), problems: [], done: [] }; } } as unknown as PreviewHost;
+    };
+    const wrong = async (keeps: boolean, asked: boolean) => ((await tryApp(sums(keeps), 'apps/k', false, undefined, false, asked)) as Trial).wrong;
+    expect((await wrong(false, true)).join()).toContain('It was asked to keep something');
+    expect(await wrong(true, true)).toEqual([]);
+    expect(await wrong(false, false)).toEqual([]);
+  });
+});

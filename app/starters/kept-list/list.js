@@ -25,13 +25,44 @@ export const daysBetween = (from, to) => Math.round((Date.parse(to) - Date.parse
 const round = (n) => Math.round(n * 100) / 100;
 
 /** The list of this app: see app.js for what it takes. */
-export function keptList({ key, line, tick = true, summary = () => [], sort }) {
+export function keptList({ key, line, tick = true, summary = () => [], sort, edit = false, search = false, only = null, ask = '', buttons = {} }) {
   const at = (id) => document.getElementById(id);
   const form = at('new') ?? document.querySelector('form');
   // (what index.html has no place for goes below everything)
   const place = (id, tag) => at(id) ?? form.parentElement.appendChild(Object.assign(document.createElement(tag), { id }));
   const [list, sums] = [place('rows', 'ul'), place('summary', 'ul')];
   let rows = JSON.parse(localStorage.getItem(key) ?? '[]');
+
+  // Above the list: a box to search in, and a choice of one value of a field. Below it: the buttons for all of it.
+  const above = element('div', '', 'above');
+  const below = element('div', '', 'below');
+  list.before(above);
+  list.after(below);
+  const find = search ? labelled(above, 'Search', element('input', '', 'find')) : null;
+  const choice = only ? labelled(above, `Show ${only}`, element('select', '', 'only')) : null;
+  find?.addEventListener('input', show);
+  choice?.addEventListener('change', show);
+  for (const [words, next] of Object.entries(buttons)) pressed(below, words, () => change(next(rows)));
+
+  // The row that is being changed: its values are in the form, and the form's button saves them.
+  let held = null;
+  const add = form.querySelector('button:not([type="button"]), input[type="submit"]');
+  const adds = add?.textContent;
+  const cancel = edit ? pressed(form, 'Cancel', () => hold(null)) : null;
+  if (cancel) cancel.hidden = true;
+  function hold(row) {
+    held = row;
+    form.reset();
+    for (const field of row ? form.elements : []) {
+      if (!field.name || row[field.name] === undefined) continue;
+      if (field.type === 'checkbox') field.checked = row[field.name];
+      else if (field.type === 'radio') field.checked = field.value === row[field.name];
+      else field.value = row[field.name];
+    }
+    if (add) add.textContent = row ? 'Save' : adds;
+    if (cancel) cancel.hidden = !row;
+    form.querySelector('input, select, textarea')?.focus();
+  }
 
   // Every change goes through here: it is kept, then shown.
   function change(next) {
@@ -41,10 +72,18 @@ export function keptList({ key, line, tick = true, summary = () => [], sort }) {
   }
 
   function show() {
-    const inOrder = sort ? [...rows].sort(sort) : rows;
-    list.replaceChildren(...inOrder.map(drawn));
+    if (choice) {
+      const now = choice.value;
+      const values = [...new Set(rows.map((row) => String(row[only] ?? '')))].filter(Boolean).sort();
+      choice.replaceChildren(...['All', ...values].map((value) => element('option', value)));
+      choice.value = values.includes(now) ? now : 'All';
+    }
+    const words = find?.value.trim().toLowerCase() ?? '';
+    const fits = rows.filter((row) => (!choice || choice.value === 'All' || String(row[only] ?? '') === choice.value) && line(row).toLowerCase().includes(words));
+    list.replaceChildren(...(sort ? [...fits].sort(sort) : fits).map(drawn));
     if (at('empty')) at('empty').hidden = rows.length > 0;
-    sums.replaceChildren(...(rows.length ? [summary(rows)].flat() : []).map((words) => element('li', words)));
+    below.hidden = !rows.length;
+    sums.replaceChildren(...(rows.length ? [summary(fits, rows)].flat() : []).map((words) => element('li', words)));
   }
 
   function drawn(row) {
@@ -57,33 +96,64 @@ export function keptList({ key, line, tick = true, summary = () => [], sort }) {
       words.append(box);
     }
     words.append(element('span', line(row)));
-    const remove = element('button', 'Delete');
-    remove.type = 'button';
-    remove.addEventListener('click', () => change(rows.filter((r) => r.id !== row.id)));
     const item = element('li', '');
     item.classList.toggle('done', !!row.done);
-    item.append(words, remove);
+    item.append(words);
+    if (edit) pressed(item, 'Edit', () => hold(row));
+    pressed(item, 'Delete', () => sure(ask, () => {
+      if (held?.id === row.id) hold(null);
+      change(rows.filter((r) => r.id !== row.id));
+    }));
     return item;
   }
 
   form.addEventListener('submit', (event) => {
     event.preventDefault();
-    const row = { id: crypto.randomUUID(), done: false };
+    const row = held ? { ...rows.find((r) => r.id === held.id) } : { id: crypto.randomUUID(), done: false };
     for (const field of form.elements) {
       if (!field.name) continue;
       if (field.type === 'radio' && !field.checked) continue;
       row[field.name] = field.type === 'checkbox' ? field.checked : field.type === 'number' || field.type === 'range' ? Number(field.value) : field.value.trim();
     }
-    change([...rows, row]);
-    form.reset();
-    form.querySelector('input, select, textarea')?.focus();
+    change(held ? rows.map((r) => (r.id === row.id ? row : r)) : [...rows, row]);
+    hold(null);
   });
 
   show();
 }
 
-function element(tag, words) {
+function element(tag, words, id = '') {
   const made = document.createElement(tag);
   made.textContent = words;
+  if (id) made.id = id;
   return made;
+}
+
+/** A button put into `where`, and what it does. */
+function pressed(where, words, does) {
+  const button = element('button', words);
+  button.type = 'button';
+  button.addEventListener('click', does);
+  where.append(button);
+  return button;
+}
+
+/** Ask `question` in the page, and do it on Yes; at once where there is nothing to ask. (confirm() is not there in every app's window.) */
+function sure(question, does) {
+  if (!question) return does();
+  const dialog = element('dialog', '');
+  dialog.append(element('p', question));
+  const close = () => { dialog.close(); dialog.remove(); };
+  pressed(dialog, 'Yes', () => { close(); does(); });
+  pressed(dialog, 'No', close);
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
+/** A field put into `where`, with its label. */
+function labelled(where, words, field) {
+  const label = element('label', `${words} `);
+  label.append(field);
+  where.append(label);
+  return field;
 }

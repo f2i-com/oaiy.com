@@ -13,5 +13,11 @@ keptList({
   // Also there: average(rows, 'count'), money(amount), today(), daysBetween(from, to),
   // and the totals of one field for each value of another: totals(rows, 'name', 'count').map(([name, n]) => `${name}: ${n}`)
   summary: (rows) => [`In all: ${sum(rows, 'count')}`, `Left to do: ${rows.filter((row) => !row.done).length}`],
-  // the order they are shown in: sort: (a, b) => a.name.localeCompare(b.name),
+  // More that it does when a line of these is put in:
+  // sort: (a, b) => a.name.localeCompare(b.name),   the order they are shown in
+  // edit: true,                                     an Edit on each row, to change it in the form
+  // search: true,                                   a box to search the list
+  // only: 'name',                                   a choice to show only one value of that field (the summary is then of those shown)
+  // ask: 'Are you sure?',                           asked before one is deleted
+  // buttons: { 'Remove what is done': (rows) => rows.filter((row) => !row.done) },   buttons for the whole list: each gives the rows that are to be there then
 });

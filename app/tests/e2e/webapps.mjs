@@ -370,7 +370,7 @@ for (const option of list.children) option.addEventListener('click', () => { if 
     await put('small/kept-list', await guide('html', 0), await guide('js', 0));
     const runs = await tried('small/kept-list');
     expect(runs.wrong?.length === 0 && ['In all: 230 km', 'Trail: 150 km', 'Road: 80 km', '2027-01-01: 60 km, Trail'].every((line) => runs.page.includes(line)), JSON.stringify(runs));
-    await put('small/calculator', `<form id="ask">${['width', 'height', 'coats'].map((n) => `<label>${n} <input name="${n}" type="number"></label>`).join('')}<button>Work it out</button></form>`, await guide('js', 1));
+    await put('small/calculator', `<form id="ask">${['width', 'height', 'coats'].map((n) => `<label>${n} <input name="${n}" type="number"></label>`).join('')}<button>Work it out</button></form>`, await guide('js', 2));
     const paint = await tried('small/calculator');
     expect(paint.wrong?.length === 0 && paint.page.includes('108 litres of paint'), JSON.stringify(paint));
     // and with a place for the rows, the sums or the answer taken out of the page
@@ -403,6 +403,35 @@ for (const option of list.children) option.addEventListener('click', () => { if 
     expect(bare.wrong?.some((w) => w.startsWith('Started with entries as the app saved them before the change, the page shows "undefined" in')), JSON.stringify(bare));
   });
 
+  await check('the list to start from takes an edit, a search, a choice, a question and buttons, each as a line in app.js', async () => {
+    const copied = await tool('softn_examples', { name: 'kept-list', install_to: 'small/more' });
+    expect(!copied.isError && copied.content.includes('edit: true'), copied.content);
+    const at = (file) => `small/more/${file}`;
+    const old = await page.evaluate((p) => new TextDecoder().decode(window.harness.read(p)), at('index.html'));
+    const js = (await guide('js', 0)).replace('tick: false,', `tick: true,\n${(await guide('js', 1)).trimEnd()}`);
+    await page.evaluate((all) => { for (const [path, words] of all) window.harness.write(path, words); }, [[at('index.html'), old.replace(/<form[\s\S]*<\/form>/, `<form id="new"><label>Route <input name="route" required></label>${(await guide('html', 0)).replace(/<\/?form[^>]*>/g, '')}</form>`)], [at('app.js'), js.replace('${run.date}:', '${run.route} ${run.date}:')]]);
+    const trial = await tried('small/more');
+    expect(trial.wrong?.length === 0, JSON.stringify(trial));
+    for (const part of ['in "Show shoes"', 'into "Search"', 'to "Walnut" in "Route", and pressed "Save"']) expect(trial.did.some((d) => d.includes(part)), `${part}: ${JSON.stringify(trial.did)}`);
+    const use = async (...actions) => (await tool('softn_interact', { app: 'small/more', actions })).content;
+    const put = (route, km, shoes, date) => [{ fill: 'Route', value: route }, { fill: 'Date', value: date }, { fill: 'Kilometres', value: km }, { select: 'Shoes', value: shoes }, { click: 'Add' }];
+    const two = await use(...put('Lake', '7', 'Trail', '2027-01-02'), ...put('Hill', '5', 'Road', '2027-01-01'));
+    expect(two.indexOf('Hill 2027') < two.indexOf('Lake 2027') && two.includes('In all: 12 km'), two);
+    const road = await use({ select: 'Show shoes', value: 'Road' });
+    expect(road.includes('In all: 5 km') && !road.includes('Lake 2027'), road);
+    const changed = await use({ select: 'Show shoes', value: 'All' }, { click: 'Edit', nth: 2 }, { fill: 'Kilometres', value: '8' }, { click: 'Save' }, { click: 'Lake 2027-01-02: 8 km, Trail' });
+    expect(changed.includes('In all: 13 km') && changed.includes('[button "Add"]') && !changed.includes('"Cancel"') && /\[x\] checkbox "Lake/.test(changed), changed);
+    const cleared = await use({ click: 'Remove what is done' });
+    expect(!cleared.includes('Lake') && cleared.includes('In all: 5 km'), cleared);
+    await tool('softn_check', { app: 'small/more' });
+    const again = await shown('small/more');
+    expect(again.includes('Hill 2027') && !again.includes('Lake'), again);
+    const no = await use({ click: 'Delete' }, { click: 'No' });
+    expect(no.includes('Hill 2027') && !no.includes('Are you sure?'), no);
+    const yes = await use({ click: 'Delete' }, { click: 'Yes' });
+    expect(!yes.includes('Hill 2027') && yes.includes('Nothing here yet'), yes);
+  });
+
   await check('the timer to start from runs down, holds, goes on and takes its stages in turn, and is a stopwatch without them', async () => {
     const copied = await tool('softn_examples', { name: 'timer', install_to: 'small/timer' });
     expect(!copied.isError && copied.content.includes('It works as it stands'), copied.content);
@@ -416,7 +445,7 @@ for (const option of list.children) option.addEventListener('click', () => { if 
     };
     const use = async (...actions) => (await tool('softn_interact', { app: 'small/timer', actions })).content;
     // work and breaks in turns, each of them counted, and the time that ran while the app was shut with them
-    await write([[at('index.html'), old.replace(/<form[\s\S]*<\/form>/, '<form id="settings"><label>Work <input name="work" type="number" step="any" value="0.02"></label><label>Rest <input name="rest" type="number" step="any" value="0.02"></label></form>')], [at('app.js'), (await guide('js', 2)).replace('rounds: 8', 'rounds: 2')]]);
+    await write([[at('index.html'), old.replace(/<form[\s\S]*<\/form>/, '<form id="settings"><label>Work <input name="work" type="number" step="any" value="0.02"></label><label>Rest <input name="rest" type="number" step="any" value="0.02"></label></form>')], [at('app.js'), (await guide('js', 3)).replace('rounds: 8', 'rounds: 2')]]);
     const turns = await use({ click: 'Start' }, { wait: 1500 });
     expect(turns.includes('Break') && turns.includes('Done today: 1') && turns.includes('"Pause"'), turns);
     await new Promise((done) => setTimeout(done, 4500));
@@ -428,7 +457,7 @@ for (const option of list.children) option.addEventListener('click', () => { if 
     const anew = await use({ click: 'Start' }, { wait: 300 }, { click: 'Pause' });
     expect(anew.includes('Work') && anew.includes('Round 1') && anew.includes('"Continue"'), anew);
     // and a stopwatch, with no form, no Lap and no list in the page
-    await write([[at('index.html'), old.replace(/<form[\s\S]*<\/form>/, '')], [at('app.js'), await guide('js', 3)]]);
+    await write([[at('index.html'), old.replace(/<form[\s\S]*<\/form>/, '')], [at('app.js'), await guide('js', 4)]]);
     const laps = await use({ click: 'Start' }, { wait: 1200 }, { click: 'Lap' }, { wait: 700 }, { click: 'Lap' }, { click: 'Pause' });
     expect(/00:01\.[2-9] \(00:01\.[2-9]\)/.test(laps) && /00:0[01]\.\d \(00:0[12]\.\d\)/.test(laps) && laps.includes('Paused') && laps.includes('Fastest: lap 2, 00:0'), laps);
     const held = /00:0\d\.\d(?! ?\()/.exec(laps.split('Paused')[1])?.[0];

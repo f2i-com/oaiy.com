@@ -196,8 +196,9 @@ async function pressOnly(preview: PreviewHost, app: PreviewTarget, empty: string
  *
  * An app that was made just now is left empty: what its maker had put in to try it is forgotten. One that was there
  * before (`changed`) has what it saved set aside meanwhile and put back, and is then looked at once more with that in it.
+ * `saves`: whether its code keeps anything; `asked`: whether it was asked to.
  */
-export async function tryApp(preview: PreviewHost, root: string, saves: boolean, signal?: AbortSignal, changed: false | { knew: ReadonlySet<string> } = false): Promise<Trial | string> {
+export async function tryApp(preview: PreviewHost, root: string, saves: boolean, signal?: AbortSignal, changed: false | { knew: ReadonlySet<string> } = false, asked = false): Promise<Trial | string> {
   const app: PreviewTarget = { kind: 'app', root };
   if (!preview.forget || (changed && !preview.setAside)) return 'there is no preview to try it in';
   const aside = changed ? preview.setAside!(app) : null;
@@ -211,7 +212,7 @@ export async function tryApp(preview: PreviewHost, root: string, saves: boolean,
   const lacks = 'What was saved then has none of what is new: where that is missing, leave it out of the line or give it a value. Never delete what is saved.';
   let trial: Trial | string;
   try {
-    trial = await useApp(preview, app, saves, signal);
+    trial = await useApp(preview, app, saves || asked, signal, asked);
     // (where the person has nothing in it here, they may elsewhere: what was just put in, as the app saved it before)
     if (changed && !aside!.had && typeof trial !== 'string' && !trial.wrong.length && preview.saved && preview.save) {
       const before = asSavedBefore(preview.saved(app), changed.knew);
@@ -282,9 +283,9 @@ async function sift(preview: PreviewHost, app: PreviewTarget, empty: string, ful
     const lost = names.find((name) => !has(after.page, name));
     if (!wrong.length && !after.error && lost) wrong.push(`${said}, and when that was taken back "${lost}" did not come back into the list.`);
   };
-  for (const line of empty.split('\n')) {
+  for (const line of full.split('\n')) {
     const list = /^\[select "([^"]+)" = "([^"]*)" options: (.*)\]$/.exec(line);
-    const button = list ? null : buttonOn(line);
+    const button = list || !empty.split('\n').includes(line) ? null : buttonOn(line);
     const options = list ? list[3]!.split(' | ') : button ? [button.text] : [];
     const at = chosen[0]?.findIndex((value, n) => options.includes(value) && chosen.some((others) => others[n] !== value)) ?? -1;
     if (wrong.length || at < 0 || (list && (inForm.has(list[1]!) || !alone(list[1]!)))) continue;
@@ -344,6 +345,19 @@ async function change(preview: PreviewHost, app: PreviewTarget, full: string, na
   return { did, wrong, ...(wrong.length ? {} : { changed: name, page: report.page }) };
 }
 
+/**
+ * A number that a page goes on showing as it was, until the app starts again: the same lines, with another number in
+ * one. Ajax drew the total of each month when something was added, and not when something was deleted.
+ */
+function stale(before: string, after: string): string | null {
+  const [was, is] = [before, after].map((page) => shownOn(page).split('\n').filter(Boolean));
+  const bare = (line: string) => line.replace(/\d[\d.,]*/g, '#');
+  if (was!.length !== is!.length || was!.some((line, i) => bare(line) !== bare(is![i]!))) return null;
+  // (a time of day, or how long ago, is another each time)
+  const i = was!.findIndex((line, n) => line !== is![n] && !/\d:\d\d|\b(?:seconds?|minutes?|ago|now)\b/i.test(line));
+  return i < 0 ? null : `"${was![i]!.slice(0, 80)}", and "${is![i]!.slice(0, 80)}" once it was started again`;
+}
+
 /** The name on the row of the first Delete, where every row has one name and then its Delete; null where that is not so. */
 function rowOfFirst(page: string, names: string[]): string | null {
   return rowNames(page, names)?.[0] ?? null;
@@ -363,7 +377,7 @@ function rowNames(page: string, names: string[]): string[] | null {
   return first ? [first, ...segments.slice(1).map((found) => found[0]!)] : null;
 }
 
-async function useApp(preview: PreviewHost, app: PreviewTarget, saves: boolean, signal?: AbortSignal): Promise<Trial | string> {
+async function useApp(preview: PreviewHost, app: PreviewTarget, saves: boolean, signal?: AbortSignal, asked = false): Promise<Trial | string> {
   const did: string[] = [];
   const wrong: string[] = [];
   const start = async () => {
@@ -431,7 +445,16 @@ async function useApp(preview: PreviewHost, app: PreviewTarget, saves: boolean, 
   const seen = names.filter((name) => has(pages[names.indexOf(name)]!, name));
   const rows = deletesOn(full).length;
   // (an app that works something out keeps no list: what follows is of lists)
-  if (rows < 2 && names.filter((name) => has(full, name)).length < 2) return { did, wrong, page: full };
+  if (rows < 2 && names.filter((name) => has(full, name)).length < 2) {
+    // (what was to be kept, of an app that works something out: the last five sums were a list in memory)
+    const shown = asked && !wrong.length ? newOn(full, empty).split('\n').filter((line) => /\d/.test(line)) : [];
+    const page = shown.length ? await start() : null;
+    if (page !== null) {
+      did.push('started it again');
+      if (!shown.some((line) => page.includes(line))) wrong.push(`It was asked to keep something, and started again the page has nothing left of what was put in ("${shown[0]!.slice(0, 80)}"): keep it with localStorage.setItem(…) at every change, and read and draw it when the app starts.`);
+    }
+    return { did, wrong, page: full };
+  }
   const gone = seen.filter((name) => !has(full, name));
   if (gone.length) wrong.push(`"${gone[0]}" was on the page, and went when the next was put in.`);
   for (const name of names.filter((n) => !seen.includes(n)).slice(0, 1)) wrong.push(`"${name}" was put in, and shows nowhere on the page.`);
@@ -479,6 +502,7 @@ async function useApp(preview: PreviewHost, app: PreviewTarget, saves: boolean, 
       const lost = names.filter((name) => has(now, name) && !has(page, name));
       if (lost.length || count(page) < count(now)) wrong.push(`Started again, it no longer has ${lost.length ? lost.map((n) => `"${n}"`).join(', ') : 'what was put in'}: what is saved has to be read and drawn when the app starts, and every change has to be saved.`);
       else if (ticked(page) < ticked(now)) wrong.push('Started again, what was ticked is not ticked any more: that change is not saved.');
+      else if (stale(now, page)) wrong.push(`With what was put in${did.some((d) => d.startsWith('ticked')) ? ' and ticked' : ''}, the page showed ${stale(now, page)}: that part is not drawn again after every change. Draw it in the same function as the list.`);
       now = page;
     }
   }
@@ -499,7 +523,9 @@ async function useApp(preview: PreviewHost, app: PreviewTarget, saves: boolean, 
       else if (row && has(now, row) && names.some((name) => has(was, name) && !has(now, name))) wrong.push(`"${remove.click}" was pressed on the row of "${row}", and "${names.find((name) => has(was, name) && !has(now, name))}" went: it deletes another than the one it stands on. Find it by something of its own (an id, or the entry itself), not by its place in a list that is sorted or filtered.`);
       else if (saves) {
         const page = await again('after that');
+        const old = page === null ? null : stale(now, page);
         if (page !== null && count(page) > left) wrong.push('What was deleted is back when the app starts again: that change is not saved.');
+        else if (old) wrong.push(`After "${remove.click}" the page showed ${old}: that part is not drawn again when an entry is deleted. Draw it in the same function as the list, after every change.`);
         now = page ?? now;
       }
     }
