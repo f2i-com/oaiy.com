@@ -408,6 +408,24 @@ export function missingIds(own: Array<[path: string, text: string]>, all: string
 }
 
 /**
+ * What was saved taken away each time the app is opened: a line that was put in to begin afresh while a fault was looked
+ * for, and left there.
+ */
+export function wipesSaved(own: Array<[path: string, text: string]>): Array<Habit & { path: string }> {
+  for (const { path, code, text, lineAt } of scriptsOf(own)) {
+    for (const m of code.matchAll(/(?<![\w$.])(?:window\.)?localStorage\s*\.\s*(?:clear|removeItem)\(/g)) {
+      const before = code.slice(0, m.index);
+      if ((before.match(/[{(]/g)?.length ?? 0) !== (before.match(/[})]/g)?.length ?? 0)) continue;
+      // (only where something is so, or on a click)
+      const line = before.slice(Math.max(before.lastIndexOf('\n'), before.lastIndexOf(';')) + 1);
+      if (/\bif\b|=>|&&|\|\||\?|\belse\b/.test(line) || /(?:\)|\belse|=>)\s*$/.test(before)) continue;
+      return [{ path, line: lineAt(m.index), message: `"${text.slice(m.index, text.indexOf(')', m.index) + 1).slice(0, 60)}" stands outside any function: everything the user has saved is deleted each time the app is opened. Take this line out. (To try the app from empty, delete what you put in with its own buttons.)` }];
+    }
+  }
+  return [];
+}
+
+/**
  * An app that reads from localStorage what nothing in it puts there, or only a function that is never called: it forgets
  * everything when it is opened again, and looks right until then.
  */

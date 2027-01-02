@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { checkProject } from '../../src/softn/softn';
 import { WEB_STARTER_EXAMPLES } from '../../src/softn/knowledge/web-starters.generated';
-import { backendHabits, codeOnly, faultIsAt, missingIds, pageIsCut, neverSaved, notImported, pageGivesAll, pageHabits, scriptHabits, jsxHabits, sqlClock, unknownField, unsetData } from '../../src/softn/webHabits';
+import { backendHabits, codeOnly, faultIsAt, missingIds, pageIsCut, neverSaved, notImported, pageGivesAll, pageHabits, scriptHabits, jsxHabits, sqlClock, unknownField, unsetData, wipesSaved } from '../../src/softn/webHabits';
 import { Vfs } from '../../src/vfs/vfs';
 
 const said = (source: string, vue = false) => scriptHabits(source, vue).map((h) => `${h.line}: ${h.message.split(' ')[0]}`);
@@ -415,5 +415,16 @@ describe('a sum of a field that no entry has', () => {
     expect(of("sum(rows, 'price')")).toEqual([]);
     expect(of('sum(rows, (r) => r.price * r.qty)')).toEqual([]);
     expect(of("sum(rows.map((r) => ({ ...r, total: r.price * r.qty })), 'total')")).toEqual([]);
+  });
+});
+
+describe('saved entries deleted as the app opens', () => {
+  const of = (js: string) => wipesSaved([['app.js', js]]).map((h) => h.line);
+  it('are missed', () => {
+    expect(of("const KEY = 'habits';\nlocalStorage.removeItem(KEY);\nlet habits = [];")).toEqual([2]);
+    expect(of('localStorage.clear();')).toEqual([1]);
+  });
+  it('are not where a function, a click or a condition does it', () => {
+    expect(of("function reset() {\n  localStorage.clear();\n}\nat.onclick = () => localStorage.removeItem('a');\nif (old) localStorage.removeItem('b');\nif (old)\n  localStorage.removeItem('b');\nold && localStorage.clear();")).toEqual([]);
   });
 });

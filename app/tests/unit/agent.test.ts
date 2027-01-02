@@ -1865,6 +1865,24 @@ describe('an app written file by file', () => {
     expect(events.at(-1)).toMatchObject({ type: 'error', message: expect.stringContaining('The same errors in app/ came back 3 times') });
   });
 
+  it('brings back the list a person had in an app, where the change or its tries emptied it', async () => {
+    const vfs = new Vfs();
+    vfs.writeFile('/apps/h/manifest.json', '{"name":"H","engine":2,"version":"1.0.0","main":"index.html"}', { parents: true });
+    vfs.writeFile('/apps/h/index.html', '<h1>H</h1><script src="app.js"></script>');
+    vfs.writeFile('/apps/h/app.js', 'let a = 1;');
+    const list = '[{"name":"Walk"}]';
+    const runWith = async (script: string) => {
+      let store: Record<string, string>[] = [{ habits: list }];
+      const preview = { ...quietPreview(), saved: () => store.map((s) => ({ ...s })), save: (_: unknown, to: Record<string, string>[]) => { store = to; }, check: async () => { store = [{}]; return { ok: true, errors: [], at: 0 }; } } as unknown as PreviewHost;
+      const events: AgentEvent[] = [];
+      fakeProvider('openai', [{ calls: [{ name: 'read_file', input: { path: 'apps/h/app.js' } }] }, write('apps/h/app.js', script), { text: 'Done.' }, { text: 'Done.' }]);
+      await agentWith({ vfs, preview }).run('Change it', (e) => events.push(e));
+      return { store, said: events.filter((e) => e.type === 'notice').map((e) => (e as { message: string }).message).join() };
+    };
+    const changed = await runWith('let a = 2;');
+    expect(changed.store).toEqual([{ habits: list }]);
+    expect(changed.said).toContain('What you had saved in apps/h/ was gone after this change, so OAIY put it back.');
+  });
   it('puts an app that was there back as it last started, once, and has the change begun again', async () => {
     const seeded = () => {
       const vfs = new Vfs();

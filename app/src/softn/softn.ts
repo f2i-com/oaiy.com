@@ -23,7 +23,7 @@ import webGuide from './web-starters.md?raw';
 import { NetGate } from '../gate/netgate';
 import { SandboxHost } from '../sandbox/host';
 import { runInSandbox } from '../sandbox/runner';
-import { backendHabits, givesAll, jsxHabits, missingIds, neverSaved, notImported, pageGivesAll, pageHabits, pageIsCut, scriptHabits, sqlClock, unknownField, unsetData } from './webHabits';
+import { backendHabits, givesAll, jsxHabits, missingIds, neverSaved, notImported, pageGivesAll, pageHabits, pageIsCut, scriptHabits, sqlClock, unknownField, wipesSaved, unsetData } from './webHabits';
 
 export interface SoftnManifest {
   name?: unknown;
@@ -925,7 +925,7 @@ export function checkProject(vfs: Vfs, root = ''): Finding[] {
     if (example?.left === 'name') warn('manifest.json', `the app is still named "${example.title}", after the example it was made from, and the user's list of apps shows it so: give it its own "name" and "description".`);
     const own = texts.filter(([, , mine]) => mine).map(([path, text]): [string, string] => [path, text]);
     const all = texts.map(([, text]) => text);
-    for (const { path, line, message } of [...notImported(own), ...missingIds(own, all), ...neverSaved(own, all), ...unsetData(own, all), ...unknownField(own, all)]) warn(path, `line ${line}: ${message}`);
+    for (const { path, line, message } of [...notImported(own), ...missingIds(own, all), ...neverSaved(own, all), ...unsetData(own, all), ...unknownField(own, all), ...wipesSaved(own)]) warn(path, `line ${line}: ${message}`);
     const backendEntry = isRecord(manifest.backend) && typeof manifest.backend.entry === 'string' ? normalizePath(manifest.backend.entry) : null;
     for (const [path, bytes] of files) {
       if (/\.(?:db|sqlite|sqlite3)$/i.test(path) && bytes.byteLength > 0 && !isSqliteHeader(bytes)) {

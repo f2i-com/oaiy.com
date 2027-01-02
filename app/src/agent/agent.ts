@@ -38,8 +38,9 @@ import { repairDanglingToolCalls } from './repair';
 import { ASK_USER_TOOL, parseAskUserInput, type AskUserHandler } from './askUser';
 import { useToolArgs } from './useTool';
 import { AppUse } from './appUse';
+import { wipesSaved } from '../softn/webHabits';
 import { HAS_EXAMPLE_SUMS } from '../softn/knowledge';
-import { asItIs, deleteMoved, keysGone, leftBehind, pageMoved, stylesForAll, wordsGone, wordsOf, worksOtherwise, type AppAsItWas } from './changedApp';
+import { asItIs, deleteMoved, keysGone, leftBehind, listsBack, pageMoved, stylesForAll, wordsGone, wordsOf, worksOtherwise, type AppAsItWas } from './changedApp';
 import { tryApp } from './tryApp';
 import {
   EXIT_PLAN_MODE_SPEC,
@@ -1864,10 +1865,28 @@ export class Agent {
 
   /** The files an app had when the run began, where it was there then. */
   private appsAsTheyWere = new Map<string, AppAsItWas>();
+  /** What those apps had saved here as the run began. */
+  private savedBefore = new Map<string, Record<string, string>[]>();
   /** Whether this run made the app, or changed what it does. */
   private newOrChanged(root: string): boolean {
     const was = this.appsAsTheyWere.get(root);
     return !this.appsBefore.has(root) || (!!was && worksOtherwise(was, asItIs(this.options.vfs, root)));
+  }
+
+  /** The lists a person had in an app that was changed, where the run has left them empty. Of one that was only used, they may have asked for that. */
+  private bringListsBack(emit: (e: AgentEvent) => void): void {
+    const { preview } = this.toolContext;
+    if (!preview?.saved || !preview.save) return;
+    for (const [root, had] of this.savedBefore) {
+      const was = this.appsAsTheyWere.get(root);
+      const now = asItIs(this.options.vfs, root);
+      if (!was || !now.size || !worksOtherwise(was, now)) continue;
+      const back = listsBack(had, preview.saved({ kind: 'app', root }));
+      if (!back) continue;
+      preview.save({ kind: 'app', root }, back);
+      emit({ type: 'notice', message: `What you had saved in ${appLabel(root)} was gone after this change, so OAIY put it back.` });
+    }
+    this.savedBefore.clear();
   }
 
   /** Whether OAIY uses this app itself before the run ends: one made or changed, with a form or so and no server of its own. */
@@ -1905,6 +1924,7 @@ export class Agent {
         trial.wrong = trial.wrong.map(faultsOf(vfs, root));
         const had = this.appsAsTheyWere.get(root);
         if (had) trial.wrong.push(...keysLost(had, asItIs(vfs, root)));
+        trial.wrong.push(...wipesSaved(appFiles(vfs, root).filter(([path]) => /\.(?:html?|m?js)$/i.test(path)).map(([path, data]) => [path, new TextDecoder().decode(data)])).map((w) => `${w.path}, line ${w.line}: ${w.message}`));
       }
       const times = (before?.times ?? 0) + 1;
       this.trials.set(root, typeof trial === 'string' ? null : { times, files, wrong: trial.wrong });
@@ -5020,6 +5040,7 @@ ${personInstructionsText(own)}` : ''}`;
       this.checkedRoots.clear();
       this.appsBefore = new Set(this.options.conversation ? [] : findApps(this.options.vfs));
       this.appsAsTheyWere = new Map([...this.appsBefore].filter(Boolean).map((root) => [root, asItIs(this.options.vfs, root)]));
+      this.savedBefore = new Map([...this.appsAsTheyWere.keys()].map((root) => [root, this.toolContext.preview?.saved?.({ kind: 'app', root }) ?? []]));
       this.usedAnApp = this.askedToUse = this.askedOfExample = this.askedOfStyles = false;
       this.toolContext.appUse = new AppUse();
       this.toolContext.watched = new Map();
@@ -5730,6 +5751,7 @@ ${personInstructionsText(own)}` : ''}`;
       this.streamed = '';
     } finally {
       unwatch();
+      this.bringListsBack(emit);
       if (ownRun) forgetDeleted(this.options.vfs);
       this.running = false;
     }

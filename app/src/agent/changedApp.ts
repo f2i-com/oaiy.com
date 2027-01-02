@@ -99,6 +99,48 @@ export function pageMoved(was: AppAsItWas, now: AppAsItWas): string | null {
   return `The app opens with "${has.main}" now. It opened with "${had.main}" before, which is still there: whoever opens the app does not see it any more. Put "main": ${JSON.stringify(had.main)}${had.name === has.name || typeof had.name !== 'string' ? '' : ` and "name": ${JSON.stringify(had.name)}`} back in manifest.json, and delete a page that was only for looking into something.`;
 }
 
+/**
+ * What an app has saved (`now`) with the lists in it that were there before (`had`) and are gone or empty, or null where
+ * none is. While it looked for a fault, Ajax wrote `localStorage.removeItem('habits')` at the top of a person's app.
+ */
+export function listsBack(had: Record<string, string>[], now: Record<string, string>[]): Record<string, string>[] | null {
+  let lost = false;
+  const read = (text: unknown): unknown => {
+    if (typeof text !== 'string' || !/^\s*[[{]/.test(text)) return undefined;
+    try {
+      return JSON.parse(text);
+    } catch {
+      return undefined;
+    }
+  };
+  const back = (before: unknown, after: unknown): unknown => {
+    const text = read(before);
+    if (text !== undefined) {
+      const was = read(after);
+      const made = back(text, was);
+      return made === was ? after : JSON.stringify(made);
+    }
+    if (Array.isArray(before)) {
+      if (!before.length || (Array.isArray(after) && after.length)) return after;
+      lost = true;
+      return before;
+    }
+    if (!before || typeof before !== 'object') return after;
+    const then = after && typeof after === 'object' && !Array.isArray(after) ? (after as Record<string, unknown>) : {};
+    const out: Record<string, unknown> = { ...then };
+    let changed = false;
+    for (const [key, value] of Object.entries(before)) {
+      const made = back(value, then[key]);
+      if (made === then[key]) continue;
+      out[key] = made;
+      changed = true;
+    }
+    return changed ? out : after;
+  };
+  const stores = had.map((store, i) => (back(store, now[i] ?? {}) ?? {}) as Record<string, string>);
+  return lost ? stores : null;
+}
+
 /** The fields of the entries in `stores` that the app did not know before the change, each with a value it was given. */
 export function newFields(stores: Record<string, string>[], knew: ReadonlySet<string>): Map<string, unknown> {
   const found = new Map<string, unknown>();

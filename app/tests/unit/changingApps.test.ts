@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { readPlan, runTool } from '../../src/agent/tools';
-import { deleteMoved, newFields, pageMoved, asItIs, keysGone, asSavedBefore, leftBehind, stylesForAll, wordsGone, wordsOf, worksOtherwise } from '../../src/agent/changedApp';
+import { deleteMoved, newFields, listsBack, pageMoved, asItIs, keysGone, asSavedBefore, leftBehind, stylesForAll, wordsGone, wordsOf, worksOtherwise } from '../../src/agent/changedApp';
 import { NetGate } from '../../src/gate/netgate';
 import { appHolding, appsMade } from '../../src/softn/softn';
 import { Vfs } from '../../src/vfs/vfs';
@@ -192,5 +192,19 @@ describe('the page an app opens with', () => {
     expect(pageMoved(was, app('debug.html', 'Debug', 'index.html', 'debug.html'))).toContain('Put "main": "index.html" and "name": "Guests" back');
     expect(pageMoved(was, app('index.html', 'Guest list', 'index.html'))).toBeNull();
     expect(pageMoved(was, app('home.html', 'Guests', 'home.html'))).toBeNull();
+  });
+});
+
+describe('what a person had saved in an app that is changed', () => {
+  const list = '[{"name":"Walk"}]';
+  it('is brought back where a list is gone or empty', () => {
+    expect(listsBack([{ habits: list, last: '3' }, {}], [{ last: '4' }, {}])).toEqual([{ habits: list, last: '4' }, {}]);
+    expect(listsBack([{ habits: list }], [{ habits: '[]' }])).toEqual([{ habits: list }]);
+    expect(listsBack([{ local: JSON.stringify({ habits: list }) }], [{ local: '{}' }])).toEqual([{ local: JSON.stringify({ habits: list }) }]);
+  });
+  it('is left alone where entries are still there', () => {
+    expect(listsBack([{ habits: list }], [{ habits: '[{"name":"Run"}]' }])).toBeNull();
+    expect(listsBack([{ habits: '[]', note: 'x' }], [{}])).toBeNull();
+    expect(listsBack([], [{ a: list }])).toBeNull();
   });
 });
