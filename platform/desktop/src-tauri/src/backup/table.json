@@ -1048,6 +1048,7 @@
       "sessions": "agent-desk-sessions"
     },
     "agentModules": {
+      "agent/agent.ts": "stores nothing in the browser itself: it looks for the word indexedDB in the text of an app it is about to try, to know whether the app keeps something",
       "desktop/backup.ts": "The Agent's half of the backup: it reads its storage to export it, and writes only what the desktop lists when a restore is applied.",
       "main.ts": "Only asks the browser to keep its storage (navigator.storage.persist): it writes nothing.",
       "settings.ts": "IndexedDB (database oaiy-agent, store kv): the Agent's settings.",

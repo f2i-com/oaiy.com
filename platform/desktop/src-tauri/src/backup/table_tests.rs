@@ -645,8 +645,8 @@ fn every_name_the_agents_page_stores_under_is_classified_or_declared_not_a_store
     }
     let listed: BTreeSet<String> = t.scan.agent_modules.keys().cloned().collect();
     assert_eq!(touching, listed, "the modules of the Agent's page that touch browser storage must be exactly the ones in scan.agentModules (a module that starts to store something is a store to classify)");
-    // The two that are listed and do not store anything must go on not doing so.
-    let not_storing: [(&str, &[&str]); 2] = [("main.ts", &["createWritable", "getFileHandle", "getDirectoryHandle", "indexedDB", "getDirectory("]), ("vfs/transfer.ts", &["navigator.storage", "indexedDB", "getDirectory("])];
+    // The three that are listed and do not store anything must go on not doing so.
+    let not_storing: [(&str, &[&str]); 3] = [("agent/agent.ts", &["navigator.storage", "createWritable", "getFileHandle", "getDirectoryHandle", "indexedDB.", "getDirectory("]), ("main.ts", &["createWritable", "getFileHandle", "getDirectoryHandle", "indexedDB", "getDirectory("]), ("vfs/transfer.ts", &["navigator.storage", "indexedDB", "getDirectory("])];
     for (file, forbidden) in not_storing {
         let source = &sources.iter().find(|(f, _)| f == file).unwrap_or_else(|| panic!("{file} is gone: update scan.agentModules")).1;
         for word in forbidden {
